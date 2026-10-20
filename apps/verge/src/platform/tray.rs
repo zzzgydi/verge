@@ -103,22 +103,44 @@ impl TrayMenuState {
 struct ProxyInteraction {
     issued: u64,
     pending: Option<u64>,
+    desired: Option<bool>,
+    started: Option<std::time::Instant>,
 }
 
 impl ProxyInteraction {
-    fn begin(&mut self) -> Option<u64> {
+    fn begin(&mut self, enabled: bool) -> Option<u64> {
         if self.pending.is_some() {
             return None;
         }
         self.issued += 1;
         self.pending = Some(self.issued);
+        self.desired = Some(enabled);
+        self.started = Some(std::time::Instant::now());
         self.pending
     }
 
     fn complete(&mut self, completed: u64) {
         if self.pending.is_some_and(|id| completed >= id) {
+            if let Some(started) = self.started.take() {
+                eprintln!(
+                    "[verge] [info] Tray system proxy completed: elapsed_ms={}",
+                    started.elapsed().as_millis()
+                );
+            }
             self.pending = None;
+            self.desired = None;
         }
+    }
+
+    fn displayed_enabled(&self, confirmed: bool) -> bool {
+        self.desired.unwrap_or(confirmed)
+    }
+
+    fn displayed_indicator(&self, confirmed: TrayIndicator) -> TrayIndicator {
+        TrayIndicator::from_state(
+            self.displayed_enabled(confirmed == TrayIndicator::SystemProxy),
+            confirmed == TrayIndicator::Tun,
+        )
     }
 }
 
@@ -605,12 +627,20 @@ impl TrayService {
             if !can_change_proxy(state) {
                 return None;
             }
-            let request_id = self.proxy_interaction.borrow_mut().begin()?;
+            let enabled = !state.system_proxy_enabled;
+            let request_id = self.proxy_interaction.borrow_mut().begin(enabled)?;
             command = TrayCommand::SetSystemProxy {
-                enabled: !state.system_proxy_enabled,
+                enabled,
                 request_id,
             };
             self.update_proxy_item(state);
+            let indicator = self
+                .proxy_interaction
+                .borrow()
+                .displayed_indicator(self.indicator.get());
+            if let Err(error) = self.update_indicator(indicator) {
+                eprintln!("[verge] tray proxy icon: {}", error.message);
+            }
         } else {
             self.clicked.set(true);
         }
@@ -666,12 +696,13 @@ impl TrayService {
         self.proxy_interaction
             .borrow_mut()
             .complete(snapshot.completed_system_proxy_request);
-        if self.indicator.get() != snapshot.indicator {
-            self.animation_generation
-                .set(self.animation_generation.get().wrapping_add(1));
-            self.set_icon(snapshot.indicator, Frame::REST)?;
-            self.indicator.set(snapshot.indicator);
-        }
+        // Keep the user's intent visible until this request completes. Completion snapshots
+        // contain confirmed state, so a failed write restores the previous icon and checkmark.
+        let indicator = self
+            .proxy_interaction
+            .borrow()
+            .displayed_indicator(snapshot.indicator);
+        self.update_indicator(indicator)?;
         self.update_menu(&snapshot.menu)?;
         if was_pending {
             self.update_proxy_item(&snapshot.menu);
@@ -770,7 +801,7 @@ impl TrayService {
                 MenuItemKind::Predefined(_) => {}
             }
         }
-        self.tray.set_title(Some(label));
+        // Preserve the static Dev badge; shutdown progress belongs in the menu and tooltip.
         if let Err(error) = self.tray.set_tooltip(Some(label)) {
             eprintln!("[verge] tray shutdown feedback: {error}");
         }
@@ -778,18 +809,23 @@ impl TrayService {
 
     fn update_proxy_item(&self, state: &TrayMenuState) {
         if let Some(item) = self.proxy_item.borrow().as_ref() {
-            let pending = self.proxy_interaction.borrow().pending.is_some();
+            let interaction = self.proxy_interaction.borrow();
+            let pending = interaction.pending.is_some();
             let lang = Lang::from_code(&state.language);
-            let label = tr(lang, "tray.system_proxy");
-            item.set_text(if pending {
-                format!("{label} · {}", tr(lang, "proxy.switching"))
-            } else {
-                label.into()
-            });
+            item.set_text(tr(lang, "tray.system_proxy"));
             item.set_enabled(!pending && can_change_proxy(state));
-            // A pending action is not a successful OS write. Undo muda's automatic toggle.
-            item.set_checked(state.system_proxy_enabled);
+            item.set_checked(interaction.displayed_enabled(state.system_proxy_enabled));
         }
+    }
+
+    fn update_indicator(&self, indicator: TrayIndicator) -> Result<(), AppError> {
+        if self.indicator.get() != indicator {
+            self.animation_generation
+                .set(self.animation_generation.get().wrapping_add(1));
+            self.set_icon(indicator, Frame::REST)?;
+            self.indicator.set(indicator);
+        }
+        Ok(())
     }
 
     fn set_icon(&self, indicator: TrayIndicator, frame: Frame) -> Result<(), AppError> {
@@ -948,17 +984,46 @@ mod tests {
     #[test]
     fn proxy_pending_rejects_duplicate_clicks_and_stale_completions() {
         let mut interaction = ProxyInteraction::default();
-        assert_eq!(interaction.begin(), Some(1));
-        assert_eq!(interaction.begin(), None);
+        assert_eq!(interaction.begin(true), Some(1));
+        assert_eq!(interaction.begin(false), None);
+        assert!(interaction.displayed_enabled(false));
         interaction.complete(0);
         assert_eq!(interaction.pending, Some(1));
+        assert!(interaction.displayed_enabled(false));
         interaction.complete(1);
         assert_eq!(interaction.pending, None);
-        assert_eq!(interaction.begin(), Some(2));
+        assert!(!interaction.displayed_enabled(false));
+        assert_eq!(interaction.begin(false), Some(2));
         interaction.complete(1);
         assert_eq!(interaction.pending, Some(2));
+        assert!(!interaction.displayed_enabled(true));
         interaction.complete(2);
         assert_eq!(interaction.pending, None);
+        assert!(interaction.displayed_enabled(true));
+    }
+
+    #[test]
+    fn optimistic_proxy_indicator_waits_for_completion_and_preserves_tun_priority() {
+        for enabled in [true, false] {
+            let mut interaction = ProxyInteraction::default();
+            let previous = TrayIndicator::from_state(!enabled, false);
+            let desired = TrayIndicator::from_state(enabled, false);
+            interaction.begin(enabled).unwrap();
+            assert_eq!(interaction.displayed_indicator(previous), desired);
+            assert_eq!(
+                interaction.displayed_indicator(TrayIndicator::Tun),
+                TrayIndicator::Tun
+            );
+            interaction.complete(0);
+            assert_eq!(interaction.displayed_indicator(previous), desired);
+            interaction.complete(1);
+            assert_eq!(interaction.displayed_indicator(previous), previous);
+            assert_eq!(interaction.displayed_indicator(desired), desired);
+            assert_eq!(
+                interaction.displayed_indicator(TrayIndicator::Tun),
+                TrayIndicator::Tun
+            );
+        }
     }
 
     #[test]

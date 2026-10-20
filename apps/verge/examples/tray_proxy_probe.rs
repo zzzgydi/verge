@@ -45,6 +45,19 @@ mod native {
         let quit = menu.itemAtIndex(index).unwrap();
         let status = tray.tray.ns_status_item().unwrap();
         let button = status.button(marker).unwrap();
+        let expected_title = if crate::identity::AppChannel::current().is_dev() {
+            "Dev"
+        } else {
+            ""
+        };
+        assert_eq!(button.title().to_string(), expected_title);
+        let original_width = button.frame().size.width;
+        let original_image = button
+            .image()
+            .unwrap()
+            .TIFFRepresentation()
+            .unwrap()
+            .to_vec();
         let old_animation = tray.start_click_animation().unwrap();
         let mut stale = snapshot.clone();
         Arc::make_mut(&mut stale.menu).language = "en".into();
@@ -81,7 +94,21 @@ mod native {
         assert!(tray.shutting_down.get());
         assert!(!quit.isEnabled());
         assert_eq!(quit.title().to_string(), "正在退出…");
-        assert_eq!(button.title().to_string(), "正在退出…");
+        assert_eq!(
+            button.title().to_string(),
+            expected_title,
+            "shutdown must not add menu-bar text"
+        );
+        assert_eq!(button.frame().size.width, original_width);
+        assert_eq!(
+            button
+                .image()
+                .unwrap()
+                .TIFFRepresentation()
+                .unwrap()
+                .to_vec(),
+            original_image
+        );
         assert!(tray.deferred_menu.borrow().is_none());
         assert_ne!(tray.animation_generation.get(), old_animation);
         for id in tray.commands.borrow().keys() {
@@ -112,7 +139,17 @@ mod native {
                 );
             }
         }
-        assert_eq!(button.title().to_string(), "正在退出…");
+        assert_eq!(button.title().to_string(), expected_title);
+        assert_eq!(button.frame().size.width, original_width);
+        assert_eq!(
+            button
+                .image()
+                .unwrap()
+                .TIFFRepresentation()
+                .unwrap()
+                .to_vec(),
+            original_image
+        );
         assert!(!quit.isEnabled());
         assert!(std::ptr::eq(
             tray.menu.borrow().ns_menu().cast::<NSMenu>(),
@@ -145,10 +182,10 @@ mod native {
                 .unwrap()
                 .title()
                 .to_string(),
-            "Quitting..."
+            expected_title
         );
         println!(
-            "PASS: native quit feedback in real menu tracking, disabled commands, stale update protection, stable tracking menu and backend shutdown delivery; feedback_us={feedback_us}"
+            "PASS: no shutdown text beside tray icon, static Dev badge preserved, unchanged image and width, menu-only quit progress, disabled commands, stale update protection and stable tracking menu; feedback_us={feedback_us}"
         );
     }
 
@@ -221,18 +258,57 @@ mod native {
             }
         );
         assert!(!proxy.isEnabled());
-        assert_eq!(proxy.state(), 0);
-        assert!(proxy.title().to_string().contains("Switching..."));
+        assert_eq!(proxy.state(), 1);
+        assert_eq!(proxy.title().to_string(), "System Proxy");
+        assert!(
+            status
+                .button(marker)
+                .unwrap()
+                .title()
+                .to_string()
+                .is_empty()
+        );
+        let enabled_image = status
+            .button(marker)
+            .unwrap()
+            .image()
+            .unwrap()
+            .TIFFRepresentation()
+            .unwrap()
+            .to_vec();
+        assert_ne!(
+            enabled_image, original_image,
+            "click must change the icon immediately"
+        );
+        assert_eq!(tray.indicator.get(), TrayIndicator::SystemProxy);
+        assert!(
+            !status
+                .button(marker)
+                .unwrap()
+                .toolTip()
+                .unwrap()
+                .to_string()
+                .contains("Switching"),
+            "tooltip must keep the normal traffic information"
+        );
         assert!(
             tray.menu_command(tray.proxy_item.borrow().as_ref().unwrap().id().as_ref())
                 .is_none()
         );
         assert!(rx.try_recv().is_err());
 
-        // Stale traffic must neither clear pending nor show successful proxy state.
+        // Stale traffic must neither clear pending nor undo the optimistic icon/checkmark.
         tray.update(&snapshot).unwrap();
         assert!(!proxy.isEnabled());
-        assert_eq!(proxy.state(), 0);
+        assert!(
+            status
+                .button(marker)
+                .unwrap()
+                .title()
+                .to_string()
+                .is_empty()
+        );
+        assert_eq!(proxy.state(), 1);
         assert_eq!(
             status
                 .button(marker)
@@ -242,7 +318,7 @@ mod native {
                 .TIFFRepresentation()
                 .unwrap()
                 .to_vec(),
-            original_image
+            enabled_image
         );
 
         // Failure acknowledges the request while retaining confirmed state and native items.
@@ -250,7 +326,28 @@ mod native {
         tray.update(&snapshot).unwrap();
         assert!(proxy.isEnabled());
         assert_eq!(proxy.state(), 0);
+        assert_eq!(tray.indicator.get(), TrayIndicator::None);
+        assert_eq!(
+            status
+                .button(marker)
+                .unwrap()
+                .image()
+                .unwrap()
+                .TIFFRepresentation()
+                .unwrap()
+                .to_vec(),
+            original_image,
+            "failed enable must restore the original icon"
+        );
         assert!(!proxy.title().to_string().contains("Switching..."));
+        assert!(
+            status
+                .button(marker)
+                .unwrap()
+                .title()
+                .to_string()
+                .is_empty()
+        );
         menu.performActionForItemAtIndex(7);
         assert_eq!(
             rx.try_recv().unwrap(),
@@ -264,6 +361,8 @@ mod native {
             !proxy.isEnabled(),
             "old completion cannot clear second request"
         );
+        assert_eq!(proxy.state(), 1);
+        assert_eq!(tray.indicator.get(), TrayIndicator::SystemProxy);
 
         let updates = TrayUpdateSender::new(bound.clone());
         let mut success = snapshot.clone();
@@ -293,6 +392,14 @@ mod native {
             "completion did not run in menu-tracking mode"
         );
         let delivered = started.elapsed();
+        assert!(
+            status
+                .button(marker)
+                .unwrap()
+                .title()
+                .to_string()
+                .is_empty()
+        );
         assert_eq!(proxy.state(), 1);
         assert_eq!(tray.indicator.get(), TrayIndicator::SystemProxy);
         assert_ne!(
@@ -320,12 +427,62 @@ mod native {
                 request_id: 3
             }
         );
+        assert_eq!(proxy.state(), 0);
+        assert_eq!(tray.indicator.get(), TrayIndicator::None);
+        assert_eq!(
+            status
+                .button(marker)
+                .unwrap()
+                .image()
+                .unwrap()
+                .TIFFRepresentation()
+                .unwrap()
+                .to_vec(),
+            original_image,
+            "disable must restore the normal icon before the backend responds"
+        );
+
+        let mut failed_disable = TraySnapshot {
+            menu: tray.state.borrow().as_ref().unwrap().clone(),
+            indicator: TrayIndicator::SystemProxy,
+            completed_system_proxy_request: 2,
+            ..Default::default()
+        };
+        tray.update(&failed_disable).unwrap();
+        assert!(!proxy.isEnabled());
+        assert_eq!(proxy.state(), 0);
+        assert_eq!(tray.indicator.get(), TrayIndicator::None);
+        failed_disable.completed_system_proxy_request = 3;
+        tray.update(&failed_disable).unwrap();
+        assert!(proxy.isEnabled());
+        assert_eq!(proxy.state(), 1);
+        assert_eq!(tray.indicator.get(), TrayIndicator::SystemProxy);
+        assert_eq!(
+            status
+                .button(marker)
+                .unwrap()
+                .image()
+                .unwrap()
+                .TIFFRepresentation()
+                .unwrap()
+                .to_vec(),
+            enabled_image,
+            "failed disable must restore the enabled icon"
+        );
+        menu.performActionForItemAtIndex(7);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            TrayCommand::SetSystemProxy {
+                enabled: false,
+                request_id: 4
+            }
+        );
 
         // Disable completion also uses normal run-loop mode, retaining TUN precedence.
         let mut disabled = TraySnapshot {
             menu: tray.state.borrow().as_ref().unwrap().clone(),
             indicator: TrayIndicator::Tun,
-            completed_system_proxy_request: 3,
+            completed_system_proxy_request: 4,
             ..Default::default()
         };
         Arc::make_mut(&mut disabled.menu).system_proxy_enabled = false;
@@ -344,8 +501,52 @@ mod native {
         assert!(proxy.isEnabled());
         assert_eq!(proxy.state(), 0);
         assert_eq!(tray.indicator.get(), TrayIndicator::Tun);
+
+        // Rebuilding/localizing the menu while pending must retain the user's intent.
+        menu.performActionForItemAtIndex(7);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            TrayCommand::SetSystemProxy {
+                enabled: true,
+                request_id: 5
+            }
+        );
+        assert_eq!(proxy.state(), 1);
+        assert_eq!(tray.indicator.get(), TrayIndicator::Tun);
+        let mut localized = TraySnapshot {
+            menu: tray.state.borrow().as_ref().unwrap().clone(),
+            indicator: TrayIndicator::Tun,
+            completed_system_proxy_request: 4,
+            ..Default::default()
+        };
+        Arc::make_mut(&mut localized.menu).language = "zh-CN".into();
+        tray.update(&localized).unwrap();
+        let localized_menu = unsafe {
+            objc2::rc::Retained::retain(
+                tray.menu.borrow().ns_menu().cast::<objc2_app_kit::NSMenu>(),
+            )
+            .unwrap()
+        };
+        let localized_proxy = localized_menu.itemAtIndex(7).unwrap();
+        assert_eq!(localized_proxy.title().to_string(), "系统代理");
+        assert!(!localized_proxy.isEnabled());
+        assert_eq!(localized_proxy.state(), 1);
+        assert!(
+            status
+                .button(marker)
+                .unwrap()
+                .title()
+                .to_string()
+                .is_empty()
+        );
+        assert_eq!(tray.indicator.get(), TrayIndicator::Tun);
+        localized.completed_system_proxy_request = 5;
+        tray.update(&localized).unwrap();
+        assert!(localized_proxy.isEnabled());
+        assert_eq!(localized_proxy.state(), 0);
+        assert_eq!(tray.indicator.get(), TrayIndicator::Tun);
         println!(
-            "PASS: native pending, failure, stale completion, duplicate click, enable/disable intent, latest-only delivery, tracking/default modes, icon change, TUN precedence, stable 300-node menu; feedback_us={}, completion_us={}",
+            "PASS: immediate enable/disable icons and checkmarks, rollback in both directions, no switching title, stale completion, duplicate click, latest-only delivery, tracking/default modes, TUN precedence, stable 300-node menu; feedback_us={}, completion_us={}",
             feedback.as_micros(),
             delivered.as_micros()
         );
@@ -414,8 +615,10 @@ mod native {
             tray.update(&refreshed).unwrap();
             menu.performActionForItemAtIndex(7);
             observations.push((
-                "visible proxy shows pending",
-                proxy.title().to_string().contains("Switching..."),
+                "visible proxy changes immediately without a pending label",
+                proxy.state() == 1
+                    && proxy.title().to_string() == "System Proxy"
+                    && tray.indicator.get() == TrayIndicator::SystemProxy,
             ));
             // Completion must update the visible item even while structure is deferred.
             refreshed.completed_system_proxy_request = 1;
