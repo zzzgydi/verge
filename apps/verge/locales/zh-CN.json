@@ -566,6 +566,7 @@
   "tray.restart_core": "重启内核",
   "tray.show": "显示 Verge",
   "tray.system_proxy": "系统代理",
+  "tray.system_proxy_failed": "系统代理切换失败。{error}",
   "tray.update_profile": "更新当前订阅",
   "settings.app.version": "应用版本",
   "ai.api_key": "API 密钥",

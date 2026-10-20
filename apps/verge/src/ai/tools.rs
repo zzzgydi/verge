@@ -3,7 +3,7 @@ use super::{bounded, error};
 use crate::{
     domain::{AppError, ConnectionSnapshot, LogEvent},
     mihomo::{MihomoClient, TcpControllerTransport},
-    platform::{MacSystemProxy, SystemProxyRunner},
+    platform::MacSystemProxy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -180,8 +180,7 @@ pub fn collect(context: ToolContext, cancelled: &std::sync::atomic::AtomicBool) 
                 )
             }
             "system_proxy_status" => {
-                let mut platform =
-                    MacSystemProxy::new(SystemProxyRunner, context.recovery_path.clone());
+                let mut platform = MacSystemProxy::system(context.recovery_path.clone());
                 let state = platform.state(&context.services)?;
                 Ok(
                     json!({"unified_enabled":state.unified_enabled(),"recovery_pending":state.recovery_pending,"services":state.services.iter().take(12).map(|s| json!({"name":label(&s.service),"http":s.web.enabled,"https":s.secure_web.enabled,"socks":s.socks.enabled,"pac":s.auto_proxy.enabled})).collect::<Vec<_>>()}),

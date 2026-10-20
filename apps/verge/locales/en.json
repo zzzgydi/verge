@@ -566,6 +566,7 @@
   "tray.restart_core": "Restart Core",
   "tray.show": "Show Verge",
   "tray.system_proxy": "System Proxy",
+  "tray.system_proxy_failed": "Could not switch the system proxy. {error}",
   "tray.update_profile": "Update Current Subscription",
   "settings.app.version": "App Version",
   "ai.api_key": "API Key",

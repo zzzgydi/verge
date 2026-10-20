@@ -195,6 +195,93 @@ fn four_service_enable_reuses_transaction_snapshot_and_only_writes_switches() {
 }
 
 #[test]
+fn normal_disable_only_restores_changed_fields_and_verifies_all_services() {
+    let (_dir, mut proxy, services, target) = fixture(7897, false);
+    let original = proxy.runner.services.clone();
+    proxy.configure(&services, &target).unwrap();
+    proxy.runner.calls.clear();
+    proxy.runner.writes = 0;
+    assert_eq!(proxy.disable(&services).unwrap().services, original);
+    assert_eq!(proxy.runner.calls.len(), 52, "40 reads + 12 switch writes");
+    assert_eq!(proxy.runner.writes, 12);
+    assert!(
+        proxy
+            .runner
+            .calls
+            .iter()
+            .filter(|c| c[0].starts_with("-set"))
+            .all(|c| c[0].ends_with("state"))
+    );
+    assert!(!proxy.recovery_path.exists());
+}
+
+#[test]
+fn normal_disable_preserves_recovery_when_delta_write_does_not_apply() {
+    let (_dir, mut proxy, services, target) = fixture(7897, false);
+    proxy.configure(&services, &target).unwrap();
+    proxy.runner.ignore_writes = true;
+    assert!(proxy.disable(&services).is_err());
+    assert!(proxy.recovery_path.exists());
+    proxy.runner.ignore_writes = false;
+    assert!(!proxy.disable(&services).unwrap().unified_enabled());
+    assert!(!proxy.recovery_path.exists());
+}
+
+#[test]
+fn normal_disable_restores_external_changes_and_retries_each_failed_write() {
+    for fail in 1..=12 {
+        let (_dir, mut proxy, services, target) = fixture(7897, false);
+        let original = proxy.runner.services.clone();
+        proxy.configure(&services, &target).unwrap();
+        let record = fs::read(&proxy.recovery_path).unwrap();
+        proxy.runner.writes = 0;
+        proxy.runner.fail_write = Some(fail);
+        assert!(proxy.disable(&services).is_err());
+        assert_eq!(fs::read(&proxy.recovery_path).unwrap(), record);
+        proxy.runner.fail_write = None;
+        assert_eq!(proxy.disable(&services).unwrap().services, original);
+        assert!(!proxy.recovery_path.exists());
+    }
+    let (_dir, mut proxy, services, target) = fixture(7897, false);
+    let original = proxy.runner.services.clone();
+    proxy.configure(&services, &target).unwrap();
+    for state in &mut proxy.runner.services {
+        state.web.endpoint.port = 9999;
+        state.auto_proxy = AutoProxyState {
+            enabled: true,
+            url: Some("http://localhost/external.pac".into()),
+        };
+        state.bypass = vec!["external.local".into()];
+    }
+    assert_eq!(proxy.disable(&services).unwrap().services, original);
+}
+
+#[test]
+fn normal_disable_handles_empty_original_endpoints_without_rewriting_addresses() {
+    let (_dir, mut proxy, services, target) = fixture(7897, false);
+    for state in &mut proxy.runner.services {
+        for protocol in [&mut state.web, &mut state.secure_web, &mut state.socks] {
+            protocol.endpoint = ProxyEndpoint {
+                host: String::new(),
+                port: 0,
+            };
+        }
+    }
+    proxy.configure(&services, &target).unwrap();
+    proxy.runner.calls.clear();
+    assert!(!proxy.disable(&services).unwrap().unified_enabled());
+    assert!(
+        proxy
+            .runner
+            .calls
+            .iter()
+            .filter(|c| c[0].starts_with("-set"))
+            .all(|c| c[0].ends_with("state"))
+    );
+    assert!(!proxy.recovery_path.exists());
+}
+
+#[test]
 fn changed_endpoints_are_written_and_pac_is_disabled_first() {
     let (_dir, mut proxy, services, target) = fixture(8080, false);
     for service in &mut proxy.runner.services {

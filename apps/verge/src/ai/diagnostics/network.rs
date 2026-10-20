@@ -1,7 +1,7 @@
 //! On-demand network evidence. Raw configs and unfiltered traffic never enter model context.
 use super::*;
 use crate::domain::{ConnectionSnapshot, HelperStatus, ProviderKind};
-use crate::platform::{MacHelperClient, MacSystemProxy, SystemProxyRunner};
+use crate::platform::{MacHelperClient, MacSystemProxy};
 
 pub(super) const NAMES: [&str; 8] = [
     "query_dns",
@@ -203,8 +203,7 @@ impl Session {
         if self.context.network.dev_mode {
             return Err(error("System proxy is unavailable in Dev"));
         }
-        let mut platform =
-            MacSystemProxy::new(SystemProxyRunner, self.context.recovery_path.clone());
+        let mut platform = MacSystemProxy::system(self.context.recovery_path.clone());
         let previous = platform.state(&self.context.services)?;
         if request.enabled && previous.recovery_pending {
             return Err(error(

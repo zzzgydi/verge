@@ -1,7 +1,7 @@
 //! Narrow proxy preference patches. The saved PAC script stays local and immutable.
 use super::*;
 use crate::domain::{DEFAULT_PROXY_BYPASS, SystemProxySettings};
-use crate::platform::{MacSystemProxy, SystemProxyRunner};
+use crate::platform::MacSystemProxy;
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,7 +55,7 @@ impl Session {
         }
         let state = if self.context.network.proxy_owned {
             Some(
-                MacSystemProxy::new(SystemProxyRunner, self.context.recovery_path.clone())
+                MacSystemProxy::system(self.context.recovery_path.clone())
                     .state(&self.context.services)?,
             )
         } else {

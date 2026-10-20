@@ -344,7 +344,7 @@ fn render_json_value(value: &serde_json::Value) -> String {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct FileSettingsStore {
     path: PathBuf,
     settings: ApplicationSettings,

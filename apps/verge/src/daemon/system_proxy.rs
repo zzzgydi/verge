@@ -27,7 +27,7 @@ impl Backend {
         }
     }
 
-    fn proxy_target(
+    pub(super) fn proxy_target(
         &mut self,
         settings: &SystemProxySettings,
     ) -> Result<SystemProxyTarget, AppError> {
@@ -406,7 +406,7 @@ fn should_resume_proxy(
     !channel.is_dev() && enabled && running && !owned
 }
 
-fn enable_and_remember<P: crate::platform::SystemProxyPlatform>(
+pub(super) fn enable_and_remember<P: crate::platform::SystemProxyPlatform>(
     proxy: &mut PlatformSystemProxy<P>,
     settings: &mut FileSettingsStore,
     target: &SystemProxyTarget,
@@ -431,7 +431,7 @@ fn enable_and_remember<P: crate::platform::SystemProxyPlatform>(
     Ok(state)
 }
 
-fn disable_and_remember<P: crate::platform::SystemProxyPlatform>(
+pub(super) fn disable_and_remember<P: crate::platform::SystemProxyPlatform>(
     proxy: &mut PlatformSystemProxy<P>,
     settings: &mut FileSettingsStore,
     session: &mut ProxySession,

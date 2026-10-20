@@ -3,7 +3,7 @@ use crate::{
     config::FileProfileStore,
     domain::{ProxyGroup, ProxySnapshot, RunMode, SystemProxyState, SystemProxyTarget},
     mihomo::{ControllerTransport, MihomoClient, TcpControllerTransport},
-    platform::{MacSystemProxy, SystemProxyRunner},
+    platform::MacSystemProxy,
 };
 use std::{
     path::PathBuf,
@@ -283,8 +283,7 @@ pub(super) fn check(
             .take(32)
             .map(|g| g.name.clone())
             .collect();
-        let platform = MacSystemProxy::new(SystemProxyRunner, context.recovery.clone())
-            .state(&context.services);
+        let platform = MacSystemProxy::system(context.recovery.clone()).state(&context.services);
         let proxy_severity = proxy_severity(&platform, context.target.as_ref());
         finding(&mut report, "system_proxy", proxy_severity, "");
         match client.network_settings() {

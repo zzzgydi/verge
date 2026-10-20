@@ -174,6 +174,7 @@ fn current_app_version() -> Option<String> {
 mod ai;
 mod dev;
 mod optimization;
+mod proxy_job;
 mod scripts;
 mod system_proxy;
 pub use dev::stop_dev_daemon;
@@ -202,6 +203,8 @@ struct Backend {
     system_proxy: PlatformSystemProxy<MacSystemProxy<crate::platform::SystemProxyRunner>>,
     login_item: Box<dyn LoginItemService + Send>,
     proxy_session: system_proxy::ProxySession,
+    proxy_job_running: bool,
+    proxy_job_operation: Option<(u64, u64)>,
     update_scheduler: UpdateScheduler,
     profile_fetcher: ReqwestProfileFetcher,
     artifact_fetcher: ReqwestArtifactFetcher,
@@ -237,10 +240,7 @@ impl Backend {
         }
         profiles.set_internal_socket(config.internal_socket());
         let settings = FileSettingsStore::open(&config.data_dir)?;
-        let mut platform = MacSystemProxy::new(
-            crate::platform::SystemProxyRunner,
-            config.recovery_path.clone(),
-        );
+        let mut platform = MacSystemProxy::system(config.recovery_path.clone());
         if config.channel.is_dev() {
             platform.set_read_only();
         }
@@ -271,6 +271,8 @@ impl Backend {
             system_proxy,
             login_item: default_login_item_service(),
             proxy_session: system_proxy::ProxySession::default(),
+            proxy_job_running: false,
+            proxy_job_operation: None,
             update_scheduler: UpdateScheduler::default(),
             profile_fetcher: ReqwestProfileFetcher::new(Duration::from_secs(20), 8 * 1024 * 1024)?,
             artifact_fetcher: ReqwestArtifactFetcher::new(
@@ -1060,10 +1062,7 @@ impl Backend {
             old_socks = Some(endpoint.clone());
         }
         let services = self.system_proxy.managed_services().to_vec();
-        let mut proxy = MacSystemProxy::new(
-            crate::platform::SystemProxyRunner,
-            self.config.recovery_path.clone(),
-        );
+        let mut proxy = MacSystemProxy::system(self.config.recovery_path.clone());
         if self.config.channel.is_dev() {
             proxy.set_read_only();
         }
@@ -1925,12 +1924,36 @@ fn run_daemon_backend(
     let mut command_buses = std::collections::HashMap::<u64, CommandBus>::new();
     let mut isolated_jobs = 0_usize;
     let mut quit = false;
-    while !quit {
-        let event = match event_rx.recv() {
+    let mut deferred = std::collections::VecDeque::new();
+    while !quit || backend.proxy_job_running {
+        let next = if !backend.proxy_job_running {
+            deferred.pop_front()
+        } else {
+            None
+        };
+        let event = match next.map(Ok).unwrap_or_else(|| event_rx.recv()) {
             Ok(event) => event,
             Err(_) => break,
         };
+        if backend.proxy_job_running && proxy_job::deferred(&event, backend.proxy_job_operation) {
+            // A long transaction must not accumulate periodic guard/update work.
+            if !matches!(event, DaemonEvent::PollTick)
+                || !deferred.iter().any(|e| matches!(e, DaemonEvent::PollTick))
+            {
+                deferred.push_back(event);
+            }
+            continue;
+        }
         match event {
+            DaemonEvent::ProxyCompleted(completed) => {
+                proxy_job::finish(
+                    &mut backend,
+                    &server,
+                    &mut command_buses,
+                    &mut tray_state,
+                    *completed,
+                );
+            }
             DaemonEvent::Ipc(IpcServerEvent::Connected {
                 conn_id,
                 protocol_version,
@@ -2048,12 +2071,28 @@ fn run_daemon_backend(
                 backend.log_app("info", "收到托盘退出请求，正在清理系统状态");
                 quit = true;
             }
-            DaemonEvent::Tray(command @ TrayCommand::SetSystemProxy { request_id, .. }) => {
+            DaemonEvent::Tray(TrayCommand::SetSystemProxy {
+                request_id,
+                enabled,
+            }) => {
                 tray_state.invalidate_system_proxy();
-                if let Some(state) = tray::execute(&mut backend, &server, command) {
-                    tray_state.accept_system_proxy(state);
+                let command = SystemProxyCommand::SetEnabled { enabled };
+                if let Err(error) = proxy_job::start(
+                    &mut backend,
+                    command.clone(),
+                    proxy_job::Origin::Tray(request_id),
+                    &event_tx,
+                ) {
+                    proxy_job::respond(
+                        &mut backend,
+                        &server,
+                        &mut command_buses,
+                        &mut tray_state,
+                        proxy_job::Origin::Tray(request_id),
+                        command,
+                        Err(error),
+                    );
                 }
-                tray_state.complete_system_proxy_request(request_id);
             }
             DaemonEvent::Tray(command) => {
                 tray_state.invalidate();
@@ -2167,7 +2206,9 @@ fn run_daemon_backend(
             quit = true;
         } else {
             tray_state.publish(&backend, |snapshot| tray_updates.send(snapshot));
-            tray_state.refresh(&backend, &event_tx);
+            if !backend.proxy_job_running {
+                tray_state.refresh(&backend, &event_tx);
+            }
         }
     }
     backend.optimization.cancel();
@@ -2429,6 +2470,34 @@ fn handle_daemon_request(
         });
         return None;
     }
+    if let UiRequest::SystemProxy(command) = &request
+        && !matches!(command, SystemProxyCommand::GetState)
+    {
+        let result = command_bus
+            .authorize(envelope.operation_id, envelope.context, risk)
+            .and_then(|()| {
+                proxy_job::start(
+                    backend,
+                    command.clone(),
+                    proxy_job::Origin::Ipc {
+                        conn_id,
+                        envelope: envelope.clone(),
+                    },
+                    event_tx,
+                )
+            });
+        if let Err(error) = result {
+            command_bus.complete(envelope.operation_id, risk, false, last_in_operation);
+            let _ = server.send(
+                conn_id,
+                ClientMessage::Response(UiResponseEnvelope::for_request(
+                    &envelope,
+                    failed_response(request, error),
+                )),
+            );
+        }
+        return None;
+    }
     let response = match command_bus.authorize(envelope.operation_id, envelope.context, risk) {
         Ok(()) => {
             let response = backend.execute(request);
@@ -2565,6 +2634,7 @@ fn spawn_gui_process() -> std::io::Result<()> {
 
 /// 守护进程事件队列的统一事件。
 enum DaemonEvent {
+    ProxyCompleted(Box<proxy_job::Completion>),
     GeoDownloaded {
         conn_id: u64,
         envelope: UiRequestEnvelope,

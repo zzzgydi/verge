@@ -1,6 +1,7 @@
 mod tun;
 pub(crate) use tun::TunLease;
 mod pac;
+mod proxy_snapshot;
 #[cfg(unix)]
 mod rotating_log;
 pub use pac::PacServer;
@@ -97,7 +98,8 @@ impl LoginItemService for UnsupportedLoginItem {
 
 #[cfg(test)]
 const NETWORK_SETUP: &str = "/usr/sbin/networksetup";
-pub use sysproxy::macos::ProcessRunner as SystemProxyRunner;
+mod proxy_runner;
+pub use proxy_runner::SystemProxyRunner;
 use sysproxy::macos::{Networksetup, ProxyType};
 const SECURITY: &str = "/usr/bin/security";
 const OSASCRIPT: &str = "/usr/bin/osascript";
@@ -420,6 +422,16 @@ pub struct MacSystemProxy<R> {
     runner: R,
     read_only: bool,
     recovery_path: PathBuf,
+    native_snapshot: bool,
+}
+
+impl MacSystemProxy<SystemProxyRunner> {
+    pub fn system(recovery_path: impl Into<PathBuf>) -> Self {
+        Self {
+            native_snapshot: true,
+            ..Self::new(SystemProxyRunner, recovery_path)
+        }
+    }
 }
 
 impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
@@ -428,6 +440,7 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
             runner,
             recovery_path: recovery_path.into(),
             read_only: false,
+            native_snapshot: false,
         }
     }
 
@@ -437,6 +450,19 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
 
     pub fn state(&mut self, services: &[String]) -> Result<SystemProxyState, AppError> {
         validate_services(services)?;
+        if self.native_snapshot {
+            match proxy_snapshot::read(services) {
+                Ok(states) => {
+                    return Ok(SystemProxyState {
+                        services: states,
+                        recovery_pending: self.recovery_pending(),
+                    });
+                }
+                Err(_) => eprintln!(
+                    "[verge] [info] Native proxy snapshot unavailable; using networksetup"
+                ),
+            }
+        }
         let mut states = Vec::with_capacity(services.len());
         for service in services {
             states.push(self.snapshot(service)?);
@@ -499,7 +525,21 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
 
     pub fn disable(&mut self, services: &[String]) -> Result<SystemProxyState, AppError> {
         if self.recovery_pending() {
-            return self.recover_pending();
+            let previous = read_recovery(&self.recovery_path)?;
+            let names = previous
+                .services
+                .iter()
+                .map(|s| s.service.clone())
+                .collect::<Vec<_>>();
+            // A fresh snapshot permits delta writes. Crash recovery and rollback retain
+            // the unconditional path, including when the current OS state is unreadable.
+            let started = std::time::Instant::now();
+            let current = self.state(&names).ok();
+            self.log_proxy_phase("restore_snapshot", started);
+            let mut restored = self.restore_services_from(&previous.services, current.as_ref())?;
+            remove_recovery(&self.recovery_path)?;
+            restored.recovery_pending = false;
+            return Ok(restored);
         }
         // A proxy may have been enabled outside Verge. Turning it off must also work
         // without a Verge recovery file. The master switch includes SOCKS and PAC.
@@ -665,17 +705,23 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
             return Err(crate::identity::dev_restriction());
         }
         validate_services(services)?;
+        let started = std::time::Instant::now();
         let previous = self.state(services)?;
+        self.log_proxy_phase("snapshot", started);
         let created_record = !self.recovery_path.exists();
         if created_record {
             write_recovery(&self.recovery_path, &previous)?;
         }
         let result = (|| {
+            let started = std::time::Instant::now();
             for current in &previous.services {
                 apply(self, current)?;
             }
+            self.log_proxy_phase("write", started);
+            let started = std::time::Instant::now();
             let state = self.state(services)?;
             verify(&state)?;
+            self.log_proxy_phase("verify", started);
             Ok(state)
         })();
         match result {
@@ -703,6 +749,15 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
             auto_proxy: self.get_auto_proxy(service)?,
             bypass: self.get_bypass(service)?,
         })
+    }
+
+    fn log_proxy_phase(&self, phase: &str, started: std::time::Instant) {
+        if self.native_snapshot {
+            eprintln!(
+                "[verge] [info] System proxy phase={phase}, elapsed_ms={}",
+                started.elapsed().as_millis()
+            );
+        }
     }
 
     fn get_protocol(
@@ -780,6 +835,14 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
         &mut self,
         states: &[SystemProxyServiceState],
     ) -> Result<SystemProxyState, AppError> {
+        self.restore_services_from(states, None)
+    }
+
+    fn restore_services_from(
+        &mut self,
+        states: &[SystemProxyServiceState],
+        current: Option<&SystemProxyState>,
+    ) -> Result<SystemProxyState, AppError> {
         if self.read_only {
             return Err(crate::identity::dev_restriction());
         }
@@ -790,43 +853,59 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
                 .collect::<Vec<_>>(),
         )?;
         let mut errors = Vec::new();
+        let started = std::time::Instant::now();
         for state in states {
-            for (protocol, name, value) in [
-                (ProxyType::Http, "web", &state.web),
-                (ProxyType::Https, "secure web", &state.secure_web),
-                (ProxyType::Socks, "socks", &state.socks),
+            let old = current.and_then(|s| s.services.iter().find(|s| s.service == state.service));
+            for (protocol, name, value, before) in [
+                (ProxyType::Http, "web", &state.web, old.map(|s| &s.web)),
+                (
+                    ProxyType::Https,
+                    "secure web",
+                    &state.secure_web,
+                    old.map(|s| &s.secure_web),
+                ),
+                (
+                    ProxyType::Socks,
+                    "socks",
+                    &state.socks,
+                    old.map(|s| &s.socks),
+                ),
             ] {
-                if let Err(error) = self.set_protocol(protocol, &state.service, value) {
+                let result = match before {
+                    Some(before) if restored_protocol_matches(value, before) => Ok(()),
+                    Some(before) => self.change_protocol(protocol, &state.service, before, value),
+                    None => self.set_protocol(protocol, &state.service, value),
+                };
+                if let Err(error) = result {
                     errors.push(format!("{} {name}: {error}", state.service));
                 }
             }
-            if let Err(error) = self.apply_auto_proxy(&state.service, &state.auto_proxy) {
+            let pac = match old.map(|s| &s.auto_proxy) {
+                Some(before) if before == &state.auto_proxy => Ok(()),
+                Some(before) if before.url == state.auto_proxy.url => {
+                    self.set_auto_proxy_enabled(&state.service, state.auto_proxy.enabled)
+                }
+                _ => self.apply_auto_proxy(&state.service, &state.auto_proxy),
+            };
+            if let Err(error) = pac {
                 errors.push(format!("{} automatic proxy: {error}", state.service));
             }
-            if let Err(error) = self.apply_bypass(&state.service, &state.bypass) {
+            if old.is_none_or(|s| s.bypass != state.bypass)
+                && let Err(error) = self.apply_bypass(&state.service, &state.bypass)
+            {
                 errors.push(format!("{} bypass domains: {error}", state.service));
             }
         }
+        self.log_proxy_phase("restore_write", started);
         if !errors.is_empty() {
             return Err(platform_error(format!(
                 "system proxy recovery was incomplete: {}",
                 errors.join("; ")
             )));
         }
-        let mut restored = SystemProxyState {
-            services: Vec::with_capacity(states.len()),
-            recovery_pending: self.recovery_pending(),
-        };
-        for expected in states {
-            let service = &expected.service;
-            let actual = SystemProxyServiceState {
-                service: service.clone(),
-                web: self.get_protocol(ProxyType::Http, service)?,
-                secure_web: self.get_protocol(ProxyType::Https, service)?,
-                socks: self.get_protocol(ProxyType::Socks, service)?,
-                auto_proxy: self.get_auto_proxy(service)?,
-                bypass: self.get_bypass(service)?,
-            };
+        let started = std::time::Instant::now();
+        let restored = self.state(&states.iter().map(|s| s.service.clone()).collect::<Vec<_>>())?;
+        for (expected, actual) in states.iter().zip(&restored.services) {
             if !restored_protocol_matches(&expected.web, &actual.web)
                 || !restored_protocol_matches(&expected.secure_web, &actual.secure_web)
                 || !restored_protocol_matches(&expected.socks, &actual.socks)
@@ -838,8 +917,8 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
                     expected.service
                 )));
             }
-            restored.services.push(actual);
         }
+        self.log_proxy_phase("restore_verify", started);
         Ok(restored)
     }
 
@@ -1561,9 +1640,13 @@ mod tests {
             write_recovery(&recovery, &recovery_fixture()).unwrap();
             let original = fs::read(&recovery).unwrap();
             let mut runner = FakeRunner::default();
+            // Normal disable tries a fresh snapshot before falling back to recovery.
+            runner
+                .outputs
+                .push_back(Err(platform_error("initial read unavailable")));
             runner.outputs.extend((0..9).map(|_| Ok(String::new())));
             snapshot_outputs(&mut runner, 1);
-            runner.outputs[9 + index] = Ok(actual);
+            runner.outputs[10 + index] = Ok(actual);
             let mut proxy = MacSystemProxy::new(runner, &recovery);
             let error = proxy.disable(&["Wi-Fi".into()]).unwrap_err();
             assert!(error.message.contains("did not match"));

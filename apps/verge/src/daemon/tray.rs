@@ -112,11 +112,7 @@ impl TrayState {
                 .groups
                 .sort_by_key(|g| indices.get(g.name.as_str()).copied().unwrap_or(usize::MAX));
             let system_proxy = read_system
-                .then(|| {
-                    MacSystemProxy::new(crate::platform::SystemProxyRunner, recovery)
-                        .state(&services)
-                        .ok()
-                })
+                .then(|| MacSystemProxy::system(recovery).state(&services).ok())
                 .flatten();
             let _ = events.send(DaemonEvent::TrayRefreshed(Box::new(RefreshResult {
                 generation,
