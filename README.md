@@ -58,9 +58,17 @@ The earlier React/Tauri/sing-box implementation and the Phase 0 spike projects h
 
 UI dependency setup and API conventions: [GPUI Kit integration](docs/gpui-kit.md).
 
-macOS system proxy operations use [sysproxy-rs](https://github.com/zzzgydi/sysproxy-rs)
+macOS system proxy writes use [sysproxy-rs](https://github.com/zzzgydi/sysproxy-rs)
 from its Git `main` branch, with the resolved commit recorded in `Cargo.lock`.
-Verge owns recovery snapshots, rollback, post-write verification, and the proxy guard.
+Fresh read-only snapshots use SystemConfiguration, falling back to `networksetup`
+when unavailable. UI/tray switches run as exclusive background transactions, and
+normal disable restores only changed fields. Verge retains recovery records,
+rollback, post-write verification, and the proxy guard; subprocesses have a five-second timeout.
+Clicking the tray's system proxy toggle updates its icon and checkmark immediately, without
+a switching label. A failed transaction restores the confirmed state and sends a system
+notification. TUN retains icon priority while enabled.
+The menu bar adds no progress text beside the icon, including during shutdown. Dev builds
+retain a static `Dev` badge; quit progress appears only in the menu and hover tooltip.
 
 ## Runtime configuration
 

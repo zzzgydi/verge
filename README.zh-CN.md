@@ -55,7 +55,11 @@ workspace 包含主应用、特权 helper 及共用协议：
 
 UI 依赖和 API 使用约定见 [GPUI Kit 接入说明](docs/gpui-kit.md)。
 
-macOS 系统代理读写使用 [sysproxy-rs](https://github.com/zzzgydi/sysproxy-rs) 的 Git `main` 分支，实际提交记录在 `Cargo.lock` 中。恢复快照、回滚、写后验证和代理守卫仍由 Verge 管理。
+macOS 系统代理写入使用 [sysproxy-rs](https://github.com/zzzgydi/sysproxy-rs) 的 Git `main` 分支，实际提交记录在 `Cargo.lock` 中。状态通过 SystemConfiguration 读取最新快照，不可用时回退到 `networksetup`。窗口和托盘的开关事务在后台独占执行，正常关闭只恢复变化字段；恢复记录、失败回滚、写后校验和代理守卫保留，单次系统命令最多等待五秒。
+
+点击托盘的系统代理开关后，图标和勾选立即更新，不显示“正在切换”。后台操作失败时恢复已确认的状态，并发送系统通知。TUN 开启时仍优先显示 TUN 图标。
+
+菜单栏不在托盘图标旁添加操作进度文字，退出时也不例外；开发版保留固定的 `Dev` 标识。退出进度仅显示在菜单项和鼠标悬停提示中。
 
 ## TUN 状态
 
