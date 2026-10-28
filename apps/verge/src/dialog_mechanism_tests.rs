@@ -2066,6 +2066,73 @@ fn navigation_shortcuts_follow_sidebar_including_ai(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn settings_menu_and_standard_shortcut_preserve_modal_context(cx: &mut TestAppContext) {
+    use crate::{i18n::tr, ui::Page, view::GoToSettings};
+    let (_, holder, cx) = setup(cx);
+    let view = holder.borrow().clone().unwrap();
+    cx.update(|_, cx| {
+        let bindings = crate::view::navigation::key_bindings("cmd");
+        // The macOS menu adapter displays the earliest binding for this action.
+        let settings = bindings
+            .iter()
+            .find(|binding| binding.action().as_any().is::<GoToSettings>())
+            .unwrap();
+        assert_eq!(settings.keystrokes()[0].unparse(), "cmd-,");
+        cx.bind_keys(bindings);
+        crate::gui::set_app_menus(Lang::En, cx);
+        let menus = cx.get_menus().unwrap();
+        assert!(menus[0].items.iter().any(|item| matches!(item,
+            gpui_kit::OwnedMenuItem::Action { name, action, .. }
+                if name == tr(Lang::En, "menu.settings") && action.as_any().is::<GoToSettings>())));
+    });
+    cx.simulate_keystrokes("cmd-,");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            assert_eq!(v.state.page, Page::Settings);
+            v.state.page = Page::Home;
+            v.filters
+                .rule_search
+                .update(cx, |input, cx| input.focus(window, cx));
+            cx.notify();
+        })
+    });
+    // A real page input remains in the key dispatch tree.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Rules;
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.filters
+                .rule_search
+                .update(cx, |input, cx| input.focus(window, cx));
+        })
+    });
+    cx.simulate_keystrokes("cmd-,");
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| view.read(cx).state.page), Page::Settings);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Home;
+            v.open_import_dialog(window, cx);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("cmd-,");
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| view.read(cx).state.page), Page::Home);
+    cx.update(|window, cx| window.dispatch_action(Box::new(GoToSettings), cx));
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| view.read(cx).state.page), Page::Home);
+    assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+}
+
+#[gpui_kit::test]
 fn home_and_settings_switches_have_localized_names(cx: &mut TestAppContext) {
     use crate::{domain::*, ui::Page};
     let (_, holder, cx) = setup(cx);

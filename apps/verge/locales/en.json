@@ -769,5 +769,6 @@
   "sidebar.toggle": "Toggle sidebar",
   "home.download": "Download",
   "home.upload": "Upload",
-  "home.view_all": "View all"
+  "home.view_all": "View all",
+  "menu.settings": "Settings…"
 }

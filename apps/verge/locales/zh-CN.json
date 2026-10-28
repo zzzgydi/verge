@@ -769,5 +769,6 @@
   "sidebar.toggle": "显示或隐藏侧栏",
   "home.download": "下载",
   "home.upload": "上传",
-  "home.view_all": "查看全部"
+  "home.view_all": "查看全部",
+  "menu.settings": "设置…"
 }

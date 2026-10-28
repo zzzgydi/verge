@@ -12,23 +12,27 @@ pub(crate) const ENTRIES: [(Page, &str, IconName); 8] = [
 ];
 
 pub(crate) fn key_bindings(modifier: &str) -> Vec<KeyBinding> {
-    ENTRIES
-        .iter()
-        .enumerate()
-        .map(|(index, (page, _, _))| {
-            let key = format!("{modifier}-{}", index + 1);
-            match page {
-                Page::Home => KeyBinding::new(&key, GoToHome, Some("Verge")),
-                Page::Proxies => KeyBinding::new(&key, GoToProxies, Some("Verge")),
-                Page::Profiles => KeyBinding::new(&key, GoToProfiles, Some("Verge")),
-                Page::Rules => KeyBinding::new(&key, GoToRules, Some("Verge")),
-                Page::Connections => KeyBinding::new(&key, GoToConnections, Some("Verge")),
-                Page::Logs => KeyBinding::new(&key, GoToLogs, Some("Verge")),
-                Page::Ai => KeyBinding::new(&key, GoToAi, Some("Verge")),
-                Page::Settings => KeyBinding::new(&key, GoToSettings, Some("Verge")),
-            }
-        })
-        .collect()
+    let page_bindings = ENTRIES.iter().enumerate().map(|(index, (page, _, _))| {
+        let key = format!("{modifier}-{}", index + 1);
+        match page {
+            Page::Home => KeyBinding::new(&key, GoToHome, Some("Verge")),
+            Page::Proxies => KeyBinding::new(&key, GoToProxies, Some("Verge")),
+            Page::Profiles => KeyBinding::new(&key, GoToProfiles, Some("Verge")),
+            Page::Rules => KeyBinding::new(&key, GoToRules, Some("Verge")),
+            Page::Connections => KeyBinding::new(&key, GoToConnections, Some("Verge")),
+            Page::Logs => KeyBinding::new(&key, GoToLogs, Some("Verge")),
+            Page::Ai => KeyBinding::new(&key, GoToAi, Some("Verge")),
+            Page::Settings => KeyBinding::new(&key, GoToSettings, Some("Verge")),
+        }
+    });
+    // AppKit displays the first binding for an action; keep the standard shortcut first.
+    std::iter::once(KeyBinding::new(
+        &format!("{modifier}-,"),
+        GoToSettings,
+        Some("Verge"),
+    ))
+    .chain(page_bindings)
+    .collect()
 }
 
 // Critically damped: responsive without overshoot. Stable IDs preserve position

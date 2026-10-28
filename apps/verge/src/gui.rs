@@ -42,10 +42,12 @@ actions!(
     ]
 );
 
-fn set_app_menus(lang: Lang, cx: &mut App) {
+pub(crate) fn set_app_menus(lang: Lang, cx: &mut App) {
     cx.set_menus([
         Menu::new(crate::identity::AppChannel::current().name()).items([
             MenuItem::action(tr(lang, "menu.about"), AboutVerge),
+            MenuItem::separator(),
+            MenuItem::action(tr(lang, "menu.settings"), crate::view::GoToSettings),
             MenuItem::separator(),
             MenuItem::os_submenu(tr(lang, "menu.services"), SystemMenuType::Services),
             MenuItem::separator(),
