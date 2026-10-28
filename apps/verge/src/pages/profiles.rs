@@ -22,6 +22,12 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
+#[derive(Default)]
+pub(crate) struct ImportDialogState {
+    pub pending: Option<u64>,
+    pub error: Option<String>,
+}
+
 fn policy_summary(lang: Lang, profile: &Profile) -> String {
     let policy = match profile.update_policy {
         UpdatePolicy::Manual => tr(lang, "profiles.policy.manual").to_owned(),

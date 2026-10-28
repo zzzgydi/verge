@@ -60,9 +60,217 @@ fn deliver(
     window: &mut gpui_kit::Window,
     cx: &mut gpui_kit::Context<MainView>,
 ) {
+    view.finish_profile_import(&response, window, cx);
     view.profile_sheet_response(&response, window, cx);
     view.state.apply_response_envelope(response);
     cx.notify();
+}
+
+#[gpui_kit::test]
+fn profile_import_waits_for_own_result_and_preserves_failed_drafts(cx: &mut TestAppContext) {
+    let (view, rx, cx) = setup(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(960.), gpui_kit::px(640.)));
+    for remote in [false, true] {
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.profile_id
+                    .update(cx, |s, cx| s.set_value("test-import", window, cx));
+                v.profile_name
+                    .update(cx, |s, cx| s.set_value("Test Import", window, cx));
+                v.profile_url.update(cx, |s, cx| {
+                    s.set_value("https://example.org/test.yaml", window, cx)
+                });
+                v.open_import_dialog(window, cx);
+            })
+        });
+        cx.run_until_parked();
+        let button = if remote {
+            "import-remote"
+        } else {
+            "import-local"
+        };
+        let bounds = cx.update(|window, _| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|s| s.visible() && s.path().contains(&gpui_kit::ElementId::from(button)))
+                .unwrap()
+                .bounds()
+        });
+        cx.simulate_click(bounds.center(), Default::default());
+        cx.run_until_parked();
+        let feedback = cx.debug_bounds("profile-import-feedback").unwrap();
+        assert!(feedback.top() >= gpui_kit::px(0.));
+        assert!(feedback.size.height > gpui_kit::px(0.));
+        assert!(feedback.bottom() <= gpui_kit::px(640.));
+        assert!(
+            feedback.bottom() <= bounds.top(),
+            "pending feedback stays above the fixed buttons"
+        );
+        let request = rx.try_recv().unwrap();
+        let list = rx.try_recv().unwrap();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                assert_eq!(v.profile_import.read(cx).pending, Some(request.request_id));
+                v.import_profile(remote, cx);
+                assert!(rx.try_recv().is_err(), "busy submit must not send again");
+                deliver(
+                    v,
+                    response(
+                        &list,
+                        Ok(AppCommandOutput::Profiles {
+                            profiles: Vec::new(),
+                            selected: None,
+                        }),
+                    ),
+                    window,
+                    cx,
+                );
+                assert_eq!(v.profile_import.read(cx).pending, Some(request.request_id));
+                deliver(
+                    v,
+                    response(
+                        &request,
+                        Err(AppError::new(ErrorCode::ValidationFailed, "invalid YAML")),
+                    ),
+                    window,
+                    cx,
+                );
+                assert!(v.profile_import.read(cx).pending.is_none());
+                assert_eq!(
+                    v.profile_import.read(cx).error.as_deref(),
+                    Some("invalid YAML")
+                );
+                assert_eq!(v.profile_id.read(cx).value().as_str(), "test-import");
+            })
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        let feedback = cx.debug_bounds("profile-import-feedback").unwrap();
+        assert!(feedback.top() >= gpui_kit::px(0.));
+        assert!(feedback.size.height > gpui_kit::px(0.));
+        assert!(feedback.bottom() <= gpui_kit::px(640.));
+        assert!(
+            feedback.bottom() <= bounds.top(),
+            "errors stay visible without scrolling the form"
+        );
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.import_profile(remote, cx);
+                let retry = rx.try_recv().unwrap();
+                let _list = rx.try_recv().unwrap();
+                deliver(
+                    v,
+                    response(
+                        &retry,
+                        Ok(AppCommandOutput::Profiles {
+                            profiles: Vec::new(),
+                            selected: None,
+                        }),
+                    ),
+                    window,
+                    cx,
+                );
+                assert!(v.profile_id.read(cx).value().is_empty());
+            })
+        });
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+    }
+}
+
+#[gpui_kit::test]
+fn profile_import_closed_or_disconnected_reply_cannot_clear_new_draft(cx: &mut TestAppContext) {
+    let (view, rx, cx) = setup(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    for exit in ["escape", "close", "disconnect"] {
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.profile_id
+                    .update(cx, |s, cx| s.set_value("old", window, cx));
+                v.profile_name
+                    .update(cx, |s, cx| s.set_value("Old", window, cx));
+                v.open_import_dialog(window, cx);
+                v.import_profile(false, cx);
+            })
+        });
+        cx.run_until_parked();
+        let old = rx.try_recv().unwrap();
+        let _list = rx.try_recv().unwrap();
+        if exit == "disconnect" {
+            cx.update(|window, cx| {
+                view.update(cx, |v, cx| {
+                    v.daemon_disconnected(window, cx);
+                    assert!(v.profile_import.read(cx).pending.is_none());
+                    assert!(v.profile_import.read(cx).error.is_some());
+                    assert_eq!(v.profile_id.read(cx).value().as_str(), "old");
+                })
+            });
+        } else {
+            if exit == "close" {
+                let bounds = cx.update(|window, _| {
+                    gpui_kit::base::test_support::snapshots(window)
+                        .into_iter()
+                        .find(|s| {
+                            s.visible() && s.path().contains(&gpui_kit::ElementId::from("cancel"))
+                        })
+                        .unwrap()
+                        .bounds()
+                });
+                cx.simulate_click(bounds.center(), Default::default());
+            } else {
+                cx.simulate_keystrokes("escape");
+            }
+            cx.run_until_parked();
+            assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+            cx.update(|window, cx| view.update(cx, |v, cx| v.open_import_dialog(window, cx)));
+        }
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.profile_id
+                    .update(cx, |s, cx| s.set_value("new-draft", window, cx));
+                deliver(
+                    v,
+                    response(
+                        &old,
+                        Ok(AppCommandOutput::Profiles {
+                            profiles: Vec::new(),
+                            selected: None,
+                        }),
+                    ),
+                    window,
+                    cx,
+                );
+                assert_eq!(v.profile_id.read(cx).value().as_str(), "new-draft");
+            })
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+    }
+}
+
+#[gpui_kit::test]
+fn profile_import_dispatch_failure_stays_in_dialog(cx: &mut TestAppContext) {
+    let (view, rx, cx) = setup(cx);
+    drop(rx);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.profile_id
+                .update(cx, |s, cx| s.set_value("unsent", window, cx));
+            v.profile_name
+                .update(cx, |s, cx| s.set_value("Unsent", window, cx));
+            v.open_import_dialog(window, cx);
+            v.import_profile(false, cx);
+            assert!(v.profile_import.read(cx).pending.is_none());
+            assert!(v.profile_import.read(cx).error.is_some());
+            assert_eq!(v.profile_id.read(cx).value().as_str(), "unsent");
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
 }
 
 #[gpui_kit::test]

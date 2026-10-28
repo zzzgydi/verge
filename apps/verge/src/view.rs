@@ -64,6 +64,7 @@ pub struct MainView {
     pub sheet_state: Entity<SheetState>,
     pub script_editor: Option<Entity<pages::profiles::scripts::ScriptEditor>>,
     pub details_request: Entity<Option<u64>>,
+    pub profile_import: Entity<pages::profiles::ImportDialogState>,
     /// 当前设置分类。
     pub settings_category: pages::settings::SettingsCategory,
     pub network_form: pages::settings::network::NetworkForm,
@@ -271,6 +272,7 @@ impl MainView {
             sheet_state: cx.new(|_| SheetState::default()),
             script_editor: None,
             details_request: cx.new(|_| None),
+            profile_import: cx.new(|_| pages::profiles::ImportDialogState::default()),
             settings_category: pages::settings::SettingsCategory::General,
             focus_handle,
             sidebar_collapsed: false,
@@ -717,6 +719,13 @@ impl MainView {
 
     pub(crate) fn daemon_disconnected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ai_form.disconnected();
+        let message = tr(self.lang(), "connection.reconnecting");
+        self.profile_import.update(cx, |state, cx| {
+            if state.pending.take().is_some() {
+                state.error = Some(message.into());
+                cx.notify();
+            }
+        });
         self.script_disconnected(cx);
         self.details_request.update(cx, |request, cx| {
             *request = None;

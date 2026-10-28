@@ -770,5 +770,7 @@
   "home.download": "Download",
   "home.upload": "Upload",
   "home.view_all": "View all",
-  "menu.settings": "Settings…"
+  "menu.settings": "Settings…",
+  "common.close": "Close",
+  "dialog.import.pending": "Importing… Closing this dialog does not cancel the import."
 }

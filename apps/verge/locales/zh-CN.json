@@ -770,5 +770,7 @@
   "home.download": "下载",
   "home.upload": "上传",
   "home.view_all": "查看全部",
-  "menu.settings": "设置…"
+  "menu.settings": "设置…",
+  "common.close": "关闭",
+  "dialog.import.pending": "正在导入… 关闭此窗口不会取消导入。"
 }

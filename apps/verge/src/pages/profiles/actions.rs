@@ -1,35 +1,52 @@
 use crate::{
     domain::{AppError, ErrorCode, ProfileId, ProfileSource, UpdatePolicy},
     i18n::{self, tr},
-    ui::UiAction,
+    ui::{UiAction, UiResponseEnvelope},
     view::MainView,
 };
 use gpui_kit::component::{
-    WindowExt as _,
+    Disableable as _, WindowExt as _,
+    alert::Alert,
     button::{Button, ButtonVariants as _},
     dialog::DialogButtonProps,
     form::{field, v_form},
     h_flex,
     input::{Editor, Input, InputState},
     notification::Notification,
+    v_flex,
 };
-use gpui_kit::*;
+use gpui_kit::{prelude::FluentBuilder as _, *};
 
 impl MainView {
     pub(crate) fn finish_profile_import(
         &mut self,
-        response: &crate::ui::UiResponse,
+        envelope: &UiResponseEnvelope,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         use crate::domain::AppCommand;
-        let crate::ui::UiResponse::Profile {
-            request,
-            result: Ok(_),
-        } = response
-        else {
+        if envelope.request_id.is_none()
+            || envelope.request_id != self.profile_import.read(cx).pending
+        {
+            return;
+        }
+        let crate::ui::UiResponse::Profile { request, result } = &envelope.response else {
             return;
         };
+        if !matches!(
+            request,
+            AppCommand::ImportProfile { .. } | AppCommand::ImportRemoteProfile { .. }
+        ) {
+            return;
+        }
+        self.profile_import.update(cx, |state, cx| {
+            state.pending = None;
+            state.error = result.as_ref().err().map(|error| error.message.clone());
+            cx.notify();
+        });
+        if result.is_err() {
+            return;
+        }
         let matches = match request {
             AppCommand::ImportProfile { id, name, yaml, .. } => {
                 self.profile_id.read(cx).value().as_str() == id.as_str()
@@ -71,71 +88,73 @@ impl MainView {
                     )
                 });
             }
+            window.close_dialog(cx);
         }
     }
 
-    pub fn import_profile(&mut self, cx: &mut Context<Self>) -> Result<(), AppError> {
-        let id = self.profile_id.read(cx).value().to_string();
-        let name = self.profile_name.read(cx).value().to_string();
-        let yaml = self.profile_yaml.read(cx).value().to_string();
-        match ProfileId::parse(id) {
-            Ok(id) => {
-                self.dispatch(
-                    UiAction::ImportProfile {
-                        id,
-                        name,
-                        yaml,
-                        source: ProfileSource::Local,
-                        update_policy: UpdatePolicy::Manual,
-                    },
-                    cx,
-                );
-                Ok(())
-            }
-            Err(error) => {
-                self.state.set_error(error.clone());
-                cx.notify();
-                Err(error)
-            }
+    pub fn import_profile(&mut self, remote: bool, cx: &mut Context<Self>) {
+        if self.profile_import.read(cx).pending.is_some() {
+            return;
         }
-    }
-
-    pub fn import_remote_profile(&mut self, cx: &mut Context<Self>) -> Result<(), AppError> {
-        let id = self.profile_id.read(cx).value().to_string();
-        let name = self.profile_name.read(cx).value().to_string();
-        let url = self.profile_url.read(cx).value().to_string();
-        let interval = self.profile_interval.read(cx).value().parse::<u64>();
-        let user_agent = self.profile_user_agent.read(cx).value().trim().to_string();
-        let user_agent = (!user_agent.is_empty()).then_some(user_agent);
-        match (ProfileId::parse(id), interval) {
-            (Ok(id), Ok(seconds)) if seconds > 0 => {
-                self.dispatch(
-                    UiAction::ImportRemoteProfile {
-                        id,
-                        name,
-                        url,
-                        update_policy: UpdatePolicy::Interval { seconds },
-                        user_agent,
-                    },
-                    cx,
-                );
-                Ok(())
+        let action = (|| -> Result<UiAction, AppError> {
+            let id = ProfileId::parse(self.profile_id.read(cx).value().to_string())?;
+            let name = self.profile_name.read(cx).value().to_string();
+            if remote {
+                let seconds = self
+                    .profile_interval
+                    .read(cx)
+                    .value()
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|seconds| *seconds > 0)
+                    .ok_or_else(|| {
+                        AppError::new(
+                            ErrorCode::InvalidInput,
+                            tr(self.lang(), "profiles.interval.invalid"),
+                        )
+                    })?;
+                let user_agent = self.profile_user_agent.read(cx).value().trim().to_string();
+                Ok(UiAction::ImportRemoteProfile {
+                    id,
+                    name,
+                    url: self.profile_url.read(cx).value().to_string(),
+                    update_policy: UpdatePolicy::Interval { seconds },
+                    user_agent: (!user_agent.is_empty()).then_some(user_agent),
+                })
+            } else {
+                Ok(UiAction::ImportProfile {
+                    id,
+                    name,
+                    yaml: self.profile_yaml.read(cx).value().to_string(),
+                    source: ProfileSource::Local,
+                    update_policy: UpdatePolicy::Manual,
+                })
             }
-            (Err(error), _) => {
-                self.state.set_error(error.clone());
-                cx.notify();
-                Err(error)
+        })();
+        let (pending, error) = match action {
+            Ok(action) => {
+                let pending = self.dispatch_sheet_request(action, cx);
+                let error = pending.is_none().then(|| {
+                    self.state
+                        .connection_notice
+                        .clone()
+                        .or_else(|| {
+                            self.state
+                                .last_error
+                                .as_ref()
+                                .map(|error| error.message.clone())
+                        })
+                        .unwrap_or_else(|| tr(self.lang(), "connection.action_unavailable").into())
+                });
+                (pending, error)
             }
-            _ => {
-                let error = AppError::new(
-                    ErrorCode::InvalidInput,
-                    tr(self.lang(), "profiles.interval.invalid"),
-                );
-                self.state.set_error(error.clone());
-                cx.notify();
-                Err(error)
-            }
-        }
+            Err(error) => (None, Some(error.message)),
+        };
+        self.profile_import.update(cx, |state, cx| {
+            state.pending = pending;
+            state.error = error;
+            cx.notify();
+        });
     }
 
     pub fn set_update_interval(
@@ -169,15 +188,26 @@ impl MainView {
 
     /// 导入配置对话框：表单字段持有 MainView 上的输入状态，确认后 dispatch。
     pub fn open_import_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.profile_import.update(cx, |state, cx| {
+            *state = Default::default();
+            cx.notify();
+        });
         let lang = self.lang();
         let view = cx.entity();
+        let state = self.profile_import.clone();
+        let observation = std::rc::Rc::new(cx.observe(&state, |_, _, cx| cx.notify()));
         let id_input = self.profile_id.clone();
         let name_input = self.profile_name.clone();
         let url_input = self.profile_url.clone();
         let interval_input = self.profile_interval.clone();
         let ua_input = self.profile_user_agent.clone();
         let yaml_input = self.profile_yaml.clone();
-        window.open_dialog(cx, move |dialog, window, _| {
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let _observation = &observation;
+            let busy = state.read(cx).pending.is_some();
+            let error = state.read(cx).error.clone();
+            let closed_state = state.clone();
+            let cancel_state = state.clone();
             let view_local = view.clone();
             let view_remote = view.clone();
             dialog
@@ -189,76 +219,107 @@ impl MainView {
                             field()
                                 .label(tr(lang, "dialog.import.id"))
                                 .required(true)
-                                .child(Input::new(&id_input)),
+                                .child(Input::new(&id_input).readonly(busy)),
                         )
                         .child(
                             field()
                                 .label(tr(lang, "dialog.import.name"))
                                 .required(true)
-                                .child(Input::new(&name_input)),
+                                .child(Input::new(&name_input).readonly(busy)),
                         )
                         .child(
                             field()
                                 .label(tr(lang, "dialog.import.url"))
                                 .description(tr(lang, "dialog.import.url.desc"))
-                                .child(Input::new(&url_input)),
+                                .child(Input::new(&url_input).readonly(busy)),
                         )
                         .child(
                             field()
                                 .label(tr(lang, "dialog.import.interval"))
-                                .child(Input::new(&interval_input)),
+                                .child(Input::new(&interval_input).readonly(busy)),
                         )
                         .child(
                             field()
                                 .label("User-Agent")
                                 .description(tr(lang, "dialog.import.user_agent.desc"))
-                                .child(Input::new(&ua_input)),
+                                .child(Input::new(&ua_input).readonly(busy)),
                         )
                         .child(
                             field()
                                 .label(tr(lang, "dialog.import.yaml"))
-                                .child(Editor::new(&yaml_input).h_32()),
+                                .child(Editor::new(&yaml_input).readonly(busy).h_32()),
                         ),
                 )
+                .on_close(move |_, _, cx| {
+                    closed_state.update(cx, |state, cx| {
+                        state.pending = None;
+                        cx.notify();
+                    });
+                })
+                .on_ok(|_, _, _| false)
                 .footer(
-                    h_flex()
+                    v_flex()
+                        .w_full()
                         .gap_2()
-                        .justify_end()
+                        .when_some(error, |footer, error| {
+                            footer.child(
+                                div()
+                                    .debug_selector(|| "profile-import-feedback".into())
+                                    .child(Alert::error("profile-import-error", error)),
+                            )
+                        })
+                        .when(busy, |footer| {
+                            footer.child(
+                                div()
+                                    .debug_selector(|| "profile-import-feedback".into())
+                                    .text_sm()
+                                    .child(tr(lang, "dialog.import.pending")),
+                            )
+                        })
                         .child(
-                            Button::new("cancel")
-                                .label(tr(lang, "common.cancel"))
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("import-local")
-                                .label(tr(lang, "dialog.import.local"))
-                                .outline()
-                                .on_click(move |_, window, cx| {
-                                    match view_local.update(cx, |this, cx| this.import_profile(cx))
-                                    {
-                                        Ok(()) => window.close_dialog(cx),
-                                        Err(error) => window.push_notification(
-                                            Notification::error(error.message).autohide(false),
-                                            cx,
-                                        ),
-                                    }
-                                }),
-                        )
-                        .child(
-                            Button::new("import-remote")
-                                .label(tr(lang, "dialog.import.remote"))
-                                .primary()
-                                .on_click(move |_, window, cx| {
-                                    match view_remote
-                                        .update(cx, |this, cx| this.import_remote_profile(cx))
-                                    {
-                                        Ok(()) => window.close_dialog(cx),
-                                        Err(error) => window.push_notification(
-                                            Notification::error(error.message).autohide(false),
-                                            cx,
-                                        ),
-                                    }
-                                }),
+                            h_flex()
+                                .gap_2()
+                                .justify_end()
+                                .child(
+                                    Button::new("cancel")
+                                        .label(tr(
+                                            lang,
+                                            if busy {
+                                                "common.close"
+                                            } else {
+                                                "common.cancel"
+                                            },
+                                        ))
+                                        .on_click(move |_, window, cx| {
+                                            cancel_state.update(cx, |state, cx| {
+                                                state.pending = None;
+                                                cx.notify();
+                                            });
+                                            window.close_dialog(cx);
+                                        }),
+                                )
+                                .child(
+                                    Button::new("import-local")
+                                        .label(tr(lang, "dialog.import.local"))
+                                        .outline()
+                                        .disabled(busy)
+                                        .on_click(move |_, _, cx| {
+                                            view_local.update(cx, |this, cx| {
+                                                this.import_profile(false, cx)
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new("import-remote")
+                                        .label(tr(lang, "dialog.import.remote"))
+                                        .primary()
+                                        .disabled(busy)
+                                        .on_click(move |_, _, cx| {
+                                            view_remote.update(cx, |this, cx| {
+                                                this.import_profile(true, cx)
+                                            });
+                                        }),
+                                ),
                         ),
                 )
         });

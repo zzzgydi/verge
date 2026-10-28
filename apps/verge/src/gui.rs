@@ -260,7 +260,7 @@ pub fn run() {
                                     let optimization_finished = matches!(&envelope.response, UiResponse::Optimization { result: Ok(snapshot), .. }
                                         if view.state.optimization.phase == crate::optimization::Phase::Verifying && snapshot.phase == crate::optimization::Phase::Idle);
                                     let refresh_settings = matches!(&envelope.response, UiResponse::Profile { request: AppCommand::ImportApplicationSettings { .. } | AppCommand::ResetApplicationSettingsScope { .. }, result: Ok(_) });
-                                    view.finish_profile_import(&envelope.response, window, cx);
+                                    view.finish_profile_import(&envelope, window, cx);
                                     view.ai_response(&envelope.response, window, cx);
                                     view.script_response(&envelope, window, cx);
                                     view.details_response(&envelope, window, cx);
