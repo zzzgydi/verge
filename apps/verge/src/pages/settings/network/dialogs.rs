@@ -51,6 +51,7 @@ impl MainView {
                                     .debug_selector(|| "dialog-dns-enabled".into())
                                     .child(
                                         Switch::new("dialog-dns-enabled")
+                                            .accessibility_label(tr(lang, "network.dns"))
                                             .checked(state.settings.dns_override)
                                             .on_click(move |checked, _, cx| {
                                                 toggle.update(cx, |draft, cx| {
@@ -67,6 +68,7 @@ impl MainView {
                         .child(
                             field().label(tr(lang, "network.controller.enable")).child(
                                 Switch::new("dialog-controller-enabled")
+                                    .accessibility_label(tr(lang, "network.controller.enable"))
                                     .checked(state.settings.external_controller.enabled)
                                     .on_click(move |checked, _, cx| {
                                         toggle.update(cx, |draft, cx| {

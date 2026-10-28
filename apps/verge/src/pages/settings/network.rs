@@ -90,6 +90,11 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                 .child(
                     h_flex().justify_end().child(
                         Switch::new(id)
+                            .accessibility_label(if title == "IPv6" {
+                                title
+                            } else {
+                                tr(lang, title)
+                            })
                             .checked(value)
                             .disabled(busy)
                             .on_click(cx.listener(move |this, checked: &bool, _, cx| {
@@ -133,6 +138,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                     )
                     .child(
                         Switch::new("dns-override")
+                            .accessibility_label(tr(lang, "network.dns"))
                             .checked(settings.dns_override)
                             .disabled(busy)
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
@@ -262,6 +268,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                 .child(
                     h_flex().justify_end().child(
                         Switch::new("switch-tun")
+                            .accessibility_label(tr(lang, "settings.network.tun"))
                             .checked(network.tun_enabled)
                             .disabled(
                                 crate::identity::AppChannel::current().is_dev()

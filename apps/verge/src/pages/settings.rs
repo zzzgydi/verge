@@ -139,6 +139,7 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                             let current = settings.clone();
                             h_flex().child(
                                 Switch::new("switch-launch-at-login")
+                                    .accessibility_label(tr(lang, "settings.launch_at_login"))
                                     .checked(settings.launch_at_login)
                                     .disabled(
                                         dev || view.is_pending(&["application_settings_write"]),

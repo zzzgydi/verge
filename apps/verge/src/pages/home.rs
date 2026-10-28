@@ -164,6 +164,7 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
                         .child(tr(lang, "home.system_proxy"))
                         .child(
                             Switch::new("system-proxy")
+                                .accessibility_label(tr(lang, "home.system_proxy"))
                                 .checked(view.state.system_proxy_enabled())
                                 .disabled(
                                     crate::identity::AppChannel::current().is_dev()

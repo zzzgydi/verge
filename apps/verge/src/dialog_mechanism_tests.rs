@@ -2066,6 +2066,92 @@ fn navigation_shortcuts_follow_sidebar_including_ai(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn home_and_settings_switches_have_localized_names(cx: &mut TestAppContext) {
+    use crate::{domain::*, ui::Page};
+    let (_, holder, cx) = setup(cx);
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(1600.)));
+    for language in ["en", "zh-CN"] {
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.state.application_settings = Some(ApplicationSettingsSnapshot {
+                    settings: ApplicationSettings {
+                        language: language.into(),
+                        ..Default::default()
+                    },
+                    data_directory: "/tmp/hig-tests".into(),
+                    app_version: None,
+                });
+                v.state.runtime_settings = Some(RuntimeSettings {
+                    system_proxy_services: vec!["Wi-Fi".into()],
+                    system_proxy_endpoint: ProxyEndpoint::new("127.0.0.1", 7897).unwrap(),
+                    system_proxy_socks_endpoint: None,
+                });
+                v.state.core_network_settings = Some(CoreNetworkSettings::default());
+                v.state.network_settings = Some(NetworkSettings {
+                    tun_enabled: false,
+                    dns_enabled: true,
+                    ipv6_enabled: true,
+                });
+                cx.notify();
+            })
+        });
+        for page in [Page::Home, Page::Settings] {
+            for category in [
+                crate::pages::settings::SettingsCategory::General,
+                crate::pages::settings::SettingsCategory::Network,
+            ] {
+                cx.update(|_, cx| {
+                    view.update(cx, |v, cx| {
+                        v.state.page = page;
+                        v.settings_category = category;
+                        cx.notify();
+                    })
+                });
+                cx.run_until_parked();
+                cx.update(|window, _| {
+                    let switches: Vec<_> = gpui_kit::base::test_support::snapshots(window)
+                        .into_iter()
+                        .filter(|s| s.visible() && s.role() == Some(gpui_kit::Role::Switch))
+                        .collect();
+                    assert!(!switches.is_empty());
+                    for switch in switches {
+                        assert!(
+                            switch.label().is_some_and(|label| !label.is_empty()),
+                            "{switch:?}"
+                        );
+                    }
+                });
+            }
+        }
+        for dialog in [0, 1, 2] {
+            cx.update(|window, cx| {
+                view.update(cx, |v, cx| match dialog {
+                    0 => v.open_core_network_dialog(true, window, cx),
+                    1 => v.open_core_network_dialog(false, window, cx),
+                    _ => v.open_system_proxy_dialog(window, cx),
+                })
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let switches: Vec<_> = gpui_kit::base::test_support::snapshots(window)
+                    .into_iter()
+                    .filter(|s| s.visible() && s.role() == Some(gpui_kit::Role::Switch))
+                    .collect();
+                assert!(!switches.is_empty());
+                for switch in switches {
+                    assert!(
+                        switch.label().is_some_and(|label| !label.is_empty()),
+                        "{switch:?}"
+                    );
+                }
+                window.close_dialog(cx);
+            });
+        }
+    }
+}
+
+#[gpui_kit::test]
 fn cancelling_network_save_clears_its_request_marker(cx: &mut TestAppContext) {
     use crate::domain::CoreNetworkSettings;
     cx.update(gpui_kit::init);

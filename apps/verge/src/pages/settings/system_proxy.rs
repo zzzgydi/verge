@@ -50,6 +50,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                         )
                         .child(
                             Switch::new("settings-system-proxy-toggle")
+                                .accessibility_label(tr(lang, "home.system_proxy"))
                                 .checked(enabled)
                                 .disabled(busy || (!enabled && runtime.is_none()))
                                 .on_click(cx.listener(move |this, checked: &bool, _, cx| {
@@ -152,6 +153,7 @@ impl MainView {
                         h_flex().justify_end().child(
                             div().debug_selector(move || id.into()).child(
                                 Switch::new(id)
+                                    .accessibility_label(tr(lang, key))
                                     .checked(value)
                                     .on_click(move |checked, _, cx| {
                                         draft.update(cx, |draft, cx| {
@@ -198,10 +200,11 @@ impl MainView {
                     let draft = draft.clone();
                     content = content.child(
                         field().label(tr(lang, key)).child(
-                            h_flex()
-                                .justify_end()
-                                .child(Switch::new(id).checked(value).on_click(
-                                    move |checked, _, cx| {
+                            h_flex().justify_end().child(
+                                Switch::new(id)
+                                    .accessibility_label(tr(lang, key))
+                                    .checked(value)
+                                    .on_click(move |checked, _, cx| {
                                         draft.update(cx, |draft, cx| {
                                             if id == "proxy-default-bypass" {
                                                 draft.settings.use_default_bypass = *checked;
@@ -210,8 +213,8 @@ impl MainView {
                                             }
                                             cx.notify();
                                         });
-                                    },
-                                )),
+                                    }),
+                            ),
                         ),
                     );
                 }
