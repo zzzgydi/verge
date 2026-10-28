@@ -772,5 +772,8 @@
   "home.view_all": "查看全部",
   "menu.settings": "设置…",
   "common.close": "关闭",
-  "dialog.import.pending": "正在导入… 关闭此窗口不会取消导入。"
+  "dialog.import.pending": "正在导入… 关闭此窗口不会取消导入。",
+  "home.chart_empty": "网络流量折线图，尚无流量采样。",
+  "home.chart_summary": "网络流量折线图，共 {count} 个采样。横轴从旧到新，不代表固定时间间隔；纵轴为速率，范围为 0 至 {maximum} {unit}。下载为实线，上传为虚线。",
+  "home.chart_series": "{series}：首个值 {first}，最新值 {last}，峰值 {peak}，出现在第 {index} 个采样。"
 }

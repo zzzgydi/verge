@@ -1,5 +1,14 @@
 use gpui_kit::{Bounds, PathBuilder, Pixels, point, px};
 
+pub(super) fn series_stroke(upload: bool) -> PathBuilder {
+    let line = PathBuilder::stroke(px(1.75));
+    if upload {
+        line.dash_array(&[px(6.), px(4.)])
+    } else {
+        line
+    }
+}
+
 pub(super) struct Axis {
     pub maximum: f64,
     pub unit: &'static str,

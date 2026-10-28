@@ -4,8 +4,9 @@ use crate::pages::components::panel;
 use crate::{
     domain::{MemoryEvent, RealtimeEvent, TrafficEvent},
     format,
-    i18n::{Lang, tr},
+    i18n::{self, Lang, tr},
 };
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use std::collections::VecDeque;
@@ -66,6 +67,57 @@ impl Telemetry {
         if changed {
             cx.notify();
         }
+    }
+
+    fn chart_summary(&self, axis: &chart::Axis) -> String {
+        let lang = self.language;
+        if self.history.is_empty() {
+            return tr(lang, "home.chart_empty").into();
+        }
+        let mut summary = i18n::fmt(
+            lang,
+            "home.chart_summary",
+            &[
+                ("count", &self.history.len().to_string()),
+                ("maximum", &axis.label(1.)),
+                ("unit", axis.unit),
+            ],
+        );
+        for upload in [false, true] {
+            let values: Vec<_> = self
+                .history
+                .iter()
+                .map(|s| if upload { s.up } else { s.down })
+                .collect();
+            let (peak_index, peak) = values
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, value)| *value)
+                .unwrap();
+            summary.push(' ');
+            summary.push_str(&i18n::fmt(
+                lang,
+                "home.chart_series",
+                &[
+                    (
+                        "series",
+                        tr(
+                            lang,
+                            if upload {
+                                "home.upload"
+                            } else {
+                                "home.download"
+                            },
+                        ),
+                    ),
+                    ("first", &format::rate(values[0])),
+                    ("last", &format::rate(*values.last().unwrap())),
+                    ("peak", &format::rate(*peak)),
+                    ("index", &(peak_index + 1).to_string()),
+                ],
+            ));
+        }
+        summary
     }
 }
 
@@ -142,8 +194,8 @@ impl Render for Telemetry {
                         window.paint_path(path, color.opacity(0.08));
                     }
                 }
-                for (values, color) in series.iter().zip(colors) {
-                    let mut line = PathBuilder::stroke(px(1.75));
+                for (index, (values, color)) in series.iter().zip(colors).enumerate() {
+                    let mut line = chart::series_stroke(index == 1);
                     chart::curve(&mut line, values, bounds, maximum, HISTORY_SAMPLES, false);
                     if let Ok(path) = line.build() {
                         window.paint_path(path, color);
@@ -191,15 +243,41 @@ impl Render for Telemetry {
                                 .build(window, cx)
                             }),
                     )
-                    .child(
+                    .child(h_flex().gap_3().children([false, true].map(|upload| {
+                        let color = colors[usize::from(upload)];
                         h_flex()
-                            .gap_3()
-                            .child(div().text_color(colors[0]).child(tr(lang, "home.download")))
-                            .child(div().text_color(colors[1]).child(tr(lang, "home.upload"))),
-                    ),
+                            .gap_1()
+                            .text_color(color)
+                            .child(
+                                canvas(
+                                    |_, _, _| (),
+                                    move |bounds, _, window, _| {
+                                        let mut line = chart::series_stroke(upload);
+                                        line.move_to(point(bounds.left(), bounds.center().y));
+                                        line.line_to(point(bounds.right(), bounds.center().y));
+                                        if let Ok(path) = line.build() {
+                                            window.paint_path(path, color);
+                                        }
+                                    },
+                                )
+                                .w(px(24.))
+                                .h(px(12.)),
+                            )
+                            .child(tr(
+                                lang,
+                                if upload {
+                                    "home.upload"
+                                } else {
+                                    "home.download"
+                                },
+                            ))
+                    }))),
             )
             .child(
                 h_flex()
+                    .id("traffic-chart")
+                    .role(Role::Image)
+                    .aria_label(self.chart_summary(&axis))
                     .debug_selector(|| "home-traffic-chart".into())
                     .flex_1()
                     .min_h(px(168.))
@@ -241,7 +319,8 @@ impl Render for Telemetry {
                                         .child(tr(lang, "home.traffic_waiting")),
                                 )
                             }),
-                    ),
+                    )
+                    .test_support(),
             )
             .child(
                 h_flex()
@@ -384,6 +463,75 @@ mod tests {
     use super::{HISTORY_SAMPLES, Telemetry};
     use crate::domain::{ConnectionSnapshot, RealtimeEvent, TrafficEvent};
     use gpui_kit::{AppContext as _, TestAppContext};
+
+    #[gpui_kit::test]
+    fn chart_summary_describes_actual_samples_in_both_languages(cx: &mut TestAppContext) {
+        use crate::i18n::{Lang, tr};
+        let telemetry = cx.new(|_| Telemetry::new());
+        for lang in [Lang::En, Lang::ZhCn] {
+            telemetry.update(cx, |t, cx| {
+                t.language = lang;
+                t.history.clear();
+                let axis = super::chart::Axis::new(4096);
+                assert_eq!(t.chart_summary(&axis), tr(lang, "home.chart_empty"));
+                t.apply(
+                    &[RealtimeEvent::Traffic(TrafficEvent { down: 1024, up: 0 })],
+                    cx,
+                );
+                let single = t.chart_summary(&axis);
+                assert!(single.contains("1.0 KB/s"));
+                assert!(single.contains("0 B/s"));
+                t.apply(
+                    &[
+                        RealtimeEvent::Traffic(TrafficEvent { down: 4096, up: 0 }),
+                        RealtimeEvent::Traffic(TrafficEvent {
+                            down: 1024,
+                            up: 2048,
+                        }),
+                    ],
+                    cx,
+                );
+                let summary = t.chart_summary(&axis);
+                assert!(summary.contains("4.0 KB/s"));
+                assert!(summary.contains("2.0 KB/s"));
+                assert!(summary.contains(if lang == Lang::En {
+                    "at sample 2"
+                } else {
+                    "第 2 个采样"
+                }));
+                assert!(summary.contains(if lang == Lang::En {
+                    "upload is dashed"
+                } else {
+                    "上传为虚线"
+                }));
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn chart_exposes_its_summary_as_an_image_name(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let telemetry = cx.new(|_| Telemetry::new());
+            gpui_kit::component::Root::new(telemetry, window, cx)
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| {
+            let snapshots = gpui_kit::base::test_support::snapshots(window);
+            let chart = snapshots
+                .iter()
+                .find(|s| {
+                    s.path()
+                        .contains(&gpui_kit::ElementId::from("traffic-chart"))
+                })
+                .unwrap();
+            assert_eq!(chart.role(), Some(gpui_kit::Role::Image));
+            assert_eq!(
+                chart.label(),
+                Some(crate::i18n::tr(crate::i18n::Lang::En, "home.chart_empty"))
+            );
+        });
+    }
 
     #[gpui_kit::test]
     fn long_running_traffic_keeps_only_recent_samples(cx: &mut TestAppContext) {

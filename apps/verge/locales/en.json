@@ -772,5 +772,8 @@
   "home.view_all": "View all",
   "menu.settings": "Settings…",
   "common.close": "Close",
-  "dialog.import.pending": "Importing… Closing this dialog does not cancel the import."
+  "dialog.import.pending": "Importing… Closing this dialog does not cancel the import.",
+  "home.chart_empty": "Network activity line chart. No traffic samples yet.",
+  "home.chart_summary": "Network activity line chart with {count} samples. Horizontal axis: oldest to newest, not fixed time intervals. Vertical axis: rate from 0 to {maximum} {unit}. Download is solid; upload is dashed.",
+  "home.chart_series": "{series}: first {first}, latest {last}, peak {peak} at sample {index}."
 }
