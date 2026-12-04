@@ -820,6 +820,9 @@ impl MainView {
     /// 切换页面，并触发该页需要的首批数据加载。
     pub fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
         self.dispatch(UiAction::Navigate(page), cx);
+        if page == Page::Connections {
+            self.sync_connections(cx);
+        }
         self.refresh_current_page(cx);
     }
 

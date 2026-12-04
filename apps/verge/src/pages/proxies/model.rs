@@ -1,7 +1,7 @@
 use crate::domain::{ProxySnapshot, RunMode};
 use std::collections::HashSet;
 
-use crate::appearance::metrics;
+use crate::{appearance::metrics, pages::filters::contains_ignore_case};
 
 pub const GROUP_HEIGHT: f32 = metrics::PROXY_ITEM + metrics::ITEM_GAP;
 pub const NODES_HEIGHT: f32 = metrics::PROXY_ITEM + metrics::ITEM_GAP;
@@ -44,7 +44,7 @@ pub fn rows(
             rows.push(Row::Group(index));
             continue;
         }
-        let group_matches = !global && group.name.to_lowercase().contains(&query);
+        let group_matches = !global && contains_ignore_case(&group.name, &query);
         let members: Vec<_> = group
             .members
             .iter()
@@ -52,11 +52,11 @@ pub fn rows(
             .filter_map(|(ix, name)| {
                 let matches = query.is_empty()
                     || group_matches
-                    || name.to_lowercase().contains(&query)
+                    || contains_ignore_case(name, &query)
                     || snapshot
                         .proxies
                         .get(name)
-                        .is_some_and(|p| p.kind.to_lowercase().contains(&query));
+                        .is_some_and(|p| contains_ignore_case(&p.kind, &query));
                 matches.then_some(ix)
             })
             .collect();

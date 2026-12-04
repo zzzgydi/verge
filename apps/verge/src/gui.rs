@@ -278,7 +278,11 @@ pub fn run() {
                                     view.sync_theme(window, cx);
                                     // 设置首次到达后同步一次表单初值。
                                     view.sync_form_inputs(window, cx);
-                                    view.sync_connections(cx);
+                                    if view.state.page == crate::ui::Page::Connections
+                                        || view.lang() != lang
+                                    {
+                                        view.sync_connections(cx);
+                                    }
                                     view.sync_proxies(cx);
                                     // 设置导入预览到达后打开差异确认弹窗。
                                     view.maybe_open_import_preview_dialog(window, cx);
@@ -298,19 +302,33 @@ pub fn run() {
                                 view.telemetry
                                     .update(cx, |telemetry, cx| telemetry.apply(&events, cx));
                                 let mut redraw = false;
+                                let mut connections_updated = false;
+                                let mut reconnecting = false;
                                 for event in events {
                                     redraw |= match &event {
                                         crate::domain::RealtimeEvent::Log(_) => {
                                             view.state.page == crate::ui::Page::Logs
                                         }
-                                        crate::domain::RealtimeEvent::Connections(_) => view.state.page == crate::ui::Page::Connections,
-                                        crate::domain::RealtimeEvent::Reconnecting { .. } => true,
+                                        crate::domain::RealtimeEvent::Connections(_) => {
+                                            connections_updated = true;
+                                            view.state.page == crate::ui::Page::Connections
+                                        }
+                                        crate::domain::RealtimeEvent::Reconnecting { .. } => {
+                                            reconnecting = true;
+                                            true
+                                        }
                                         _ => false,
                                     };
                                     view.state.apply_realtime(event);
                                 }
-                                view.sync_connections(cx);
-                                view.sync_proxies(cx);
+                                if connections_updated
+                                    && view.state.page == crate::ui::Page::Connections
+                                {
+                                    view.sync_connections(cx);
+                                }
+                                if reconnecting {
+                                    view.sync_proxies(cx);
+                                }
                                 if redraw {
                                     cx.notify();
                                 }

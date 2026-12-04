@@ -1,5 +1,9 @@
 use super::{ProxyPage, model::Row};
-use crate::{i18n::tr, ui::UiAction};
+use crate::{
+    i18n::tr,
+    pages::filters::{cmp_ignore_case, contains_ignore_case},
+    ui::UiAction,
+};
 use gpui_kit::component::{
     Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -73,27 +77,31 @@ impl ProxyPage {
                         .get(name)
                         .copied()
                         .or_else(|| detail.and_then(|p| p.delay));
-                    let matches = name.to_lowercase().contains(&query)
-                        || detail.is_some_and(|p| p.kind.to_lowercase().contains(&query));
+                    let matches = query.is_empty()
+                        || contains_ignore_case(name, &query)
+                        || detail.is_some_and(|p| contains_ignore_case(&p.kind, &query));
                     matches
                         && (!filter.available_only
                             || (!self.delay_errors.contains_key(name) && delay != Some(0)))
                 });
                 if filter.sort != 0 {
-                    members.sort_by_key(|&ix| {
-                        let name = &entry.members[ix];
-                        let delay = self
-                            .delays
+                    let delay_key = |name: &String| {
+                        self.delays
                             .get(name)
                             .copied()
-                            .or_else(|| self.snapshot.proxies.get(name).and_then(|p| p.delay));
-                        let delay = delay
+                            .or_else(|| self.snapshot.proxies.get(name).and_then(|p| p.delay))
                             .filter(|ms| *ms > 0 && !self.delay_errors.contains_key(name))
-                            .unwrap_or(u32::MAX);
-                        (
-                            if filter.sort == 2 { delay } else { 0 },
-                            name.to_lowercase(),
-                        )
+                            .unwrap_or(u32::MAX)
+                    };
+                    members.sort_by(|&a, &b| {
+                        let name_a = &entry.members[a];
+                        let name_b = &entry.members[b];
+                        let delay_ord = if filter.sort == 2 {
+                            delay_key(name_a).cmp(&delay_key(name_b))
+                        } else {
+                            std::cmp::Ordering::Equal
+                        };
+                        delay_ord.then_with(|| cmp_ignore_case(name_a, name_b))
                     });
                 }
             }
@@ -109,7 +117,7 @@ impl ProxyPage {
         for name in &self.snapshot.groups[group].members {
             if self.snapshot.proxies.contains_key(name)
                 && !self.pending.contains(name)
-                && !self.test_queue.contains(name)
+                && self.test_queued.insert(name.clone())
             {
                 self.test_queue.push_back(name.clone());
             }
@@ -123,6 +131,7 @@ impl ProxyPage {
             let Some(proxy) = self.test_queue.pop_front() else {
                 break;
             };
+            self.test_queued.remove(&proxy);
             self.pending.insert(proxy.clone());
             self.test_reserved.insert(proxy.clone());
             let actions = self.actions.clone();
@@ -146,6 +155,7 @@ impl ProxyPage {
                     if !accepted {
                         this.pending.remove(&proxy);
                         this.test_queue.clear();
+                        this.test_queued.clear();
                     }
                     cx.notify();
                 });
@@ -161,7 +171,7 @@ pub(super) fn render(group: usize, page: &ProxyPage, cx: &mut Context<ProxyPage>
     let busy = page.snapshot.groups[group]
         .members
         .iter()
-        .any(|n| page.pending.contains(n) || page.test_queue.contains(n));
+        .any(|n| page.pending.contains(n) || page.test_queued.contains(n));
     let filter = page.group_filters.get(&name);
     let sort = filter.map_or(0, |f| f.sort);
     let available = filter.is_some_and(|f| f.available_only);

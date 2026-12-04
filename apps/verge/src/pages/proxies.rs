@@ -58,6 +58,7 @@ pub struct ProxyPage {
     animation_task: Option<Task<()>>,
     prepare_task: Option<Task<()>>,
     test_queue: VecDeque<String>,
+    test_queued: HashSet<String>,
     test_reserved: HashSet<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -113,6 +114,7 @@ impl ProxyPage {
             animation_task: None,
             prepare_task: None,
             test_queue: VecDeque::new(),
+            test_queued: HashSet::new(),
             test_reserved: HashSet::new(),
             _subscriptions: vec![subscription, bounds],
         }
@@ -239,6 +241,7 @@ impl ProxyPage {
             self.group_subscriptions.clear();
             self.animation.clear();
             self.test_queue.clear();
+            self.test_queued.clear();
         }
         if self.mode != state.mode || self.profile != state.selected_profile {
             self.scroll.set_offset(point(px(0.), px(0.)));
@@ -247,6 +250,7 @@ impl ProxyPage {
             self.animation.clear();
             self.animation_task = None;
             self.test_queue.clear();
+            self.test_queued.clear();
         }
         self.core_status = state.core_status;
         self.loading = loading;
@@ -267,6 +271,8 @@ impl ProxyPage {
             .retain(|name, _| self.group_searches.contains_key(name));
         self.test_queue
             .retain(|name| self.snapshot.proxies.contains_key(name));
+        self.test_queued
+            .retain(|name| self.snapshot.proxies.contains_key(name));
         self.mode = state.mode;
         self.profile = state.selected_profile.clone();
         self.revision = state.proxy_revision;
@@ -279,7 +285,9 @@ impl ProxyPage {
         self.pending.extend(self.test_reserved.iter().cloned());
         self.expanded
             .retain(|name| self.snapshot.groups.iter().any(|g| &g.name == name));
-        self.rebuild();
+        if layout_changed || !self.group_filters.is_empty() {
+            self.rebuild();
+        }
         self.pump_tests(cx);
         cx.notify();
     }
@@ -302,12 +310,17 @@ impl ProxyPage {
             self.columns,
         );
         let rows = self.filter_rows(rows);
+        self.rows = Rc::new(rows);
+        self.rebuild_sizes();
+    }
+
+    fn rebuild_sizes(&mut self) {
         self.sizes = Rc::new(
-            rows.iter()
+            self.rows
+                .iter()
                 .map(|row| size(px(0.), px(self.row_height(row))))
                 .collect(),
         );
-        self.rows = Rc::new(rows);
     }
 
     fn is_expanded(&self, name: &str) -> bool {
@@ -358,16 +371,28 @@ impl ProxyPage {
                     .timer(std::time::Duration::from_millis(16))
                     .await;
                 let Ok(active) = this.update(cx, |this, cx| {
-                    let names: Vec<_> = this.animation.keys().cloned().collect();
-                    for name in names {
-                        let target = if this.is_expanded(&name) { 1. } else { 0. };
-                        let progress = this.animation.get_mut(&name).unwrap();
+                    let query_empty = this.query.trim().is_empty();
+                    let mut finished = false;
+                    this.animation.retain(|name, progress| {
+                        let open = if query_empty {
+                            this.expanded.contains(name)
+                        } else {
+                            !this.filter_collapsed.contains(name)
+                        };
+                        let target = if open { 1. } else { 0. };
                         *progress += (target - *progress).clamp(-0.1, 0.1);
                         if (*progress - target).abs() < 0.001 {
-                            this.animation.remove(&name);
+                            finished = true;
+                            false
+                        } else {
+                            true
                         }
+                    });
+                    if finished {
+                        this.rebuild();
+                    } else {
+                        this.rebuild_sizes();
                     }
-                    this.rebuild();
                     cx.notify();
                     !this.animation.is_empty()
                 }) else {
