@@ -54,6 +54,9 @@ impl AiService {
     pub fn snapshot(&self) -> AiSnapshot {
         self.state.lock().unwrap().clone()
     }
+    pub fn is_busy(&self) -> bool {
+        self.state.lock().unwrap().busy
+    }
     pub fn revision(&self) -> u64 {
         self.state.lock().unwrap().revision
     }

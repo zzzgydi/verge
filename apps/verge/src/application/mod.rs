@@ -443,6 +443,42 @@ impl<T: ControllerTransport> RuntimeControl for MihomoRuntime<T> {
     }
 }
 
+pub fn redact_sensitive_text<'a>(
+    text: &'a str,
+    secret: &str,
+    sensitive_values: &[&str],
+) -> std::borrow::Cow<'a, str> {
+    let mut out: std::borrow::Cow<'a, str> = std::borrow::Cow::Borrowed(text);
+    if !secret.is_empty() && out.contains(secret) {
+        out = std::borrow::Cow::Owned(out.replace(secret, "[REDACTED_SECRET]"));
+    }
+    for &value in sensitive_values {
+        if !value.is_empty() && out.contains(value) {
+            out = std::borrow::Cow::Owned(out.replace(value, "[REDACTED]"));
+        }
+    }
+    for marker in ["Authorization: Bearer ", "Proxy-Authorization: "] {
+        if !out.contains(marker) {
+            continue;
+        }
+        let mut redacted = out.into_owned();
+        let mut search_from = 0;
+        while let Some(relative) = redacted
+            .get(search_from..)
+            .and_then(|rest| rest.find(marker))
+        {
+            let value_start = search_from + relative + marker.len();
+            let value_end = redacted[value_start..]
+                .find(char::is_whitespace)
+                .map_or(redacted.len(), |offset| value_start + offset);
+            redacted.replace_range(value_start..value_end, "[REDACTED]");
+            search_from = value_start + "[REDACTED]".len();
+        }
+        out = std::borrow::Cow::Owned(redacted);
+    }
+    out
+}
+
 fn redact_realtime_event(
     event: RealtimeEvent,
     secret: &str,
@@ -451,20 +487,12 @@ fn redact_realtime_event(
     let RealtimeEvent::Log(mut log) = event else {
         return event;
     };
-    let mut payload = log.payload.replace(secret, "[REDACTED_SECRET]");
-    for value in sensitive_values {
-        payload = payload.replace(value, "[REDACTED]");
+    let refs: Vec<&str> = sensitive_values.iter().map(String::as_str).collect();
+    if let std::borrow::Cow::Owned(redacted) =
+        redact_sensitive_text(&log.payload, secret, &refs)
+    {
+        log.payload = redacted;
     }
-    for marker in ["Authorization: Bearer ", "Proxy-Authorization: "] {
-        if let Some(start) = payload.find(marker) {
-            let value_start = start + marker.len();
-            let value_end = payload[value_start..]
-                .find(char::is_whitespace)
-                .map_or(payload.len(), |offset| value_start + offset);
-            payload.replace_range(value_start..value_end, "[REDACTED]");
-        }
-    }
-    log.payload = payload;
     RealtimeEvent::Log(log)
 }
 

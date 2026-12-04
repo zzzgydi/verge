@@ -273,7 +273,13 @@ impl IpcServer {
             return;
         }
         let connections = self.connections.lock().unwrap();
+        if connections.is_empty() {
+            return;
+        }
         let subscriptions = self.subscriptions.lock().unwrap();
+        if subscriptions.is_empty() {
+            return;
+        }
         for (conn_id, handle) in connections.iter() {
             let Some(topics) = subscriptions.get(conn_id) else {
                 continue;

@@ -59,13 +59,24 @@ pub fn read_message<T: DeserializeOwned>(reader: &mut impl Read) -> io::Result<T
 
 /// 序列化并写一帧。
 pub fn write_message<W: Write, T: Serialize>(writer: &mut W, message: &T) -> io::Result<()> {
-    let payload = serde_json::to_vec(message).map_err(|error| {
+    let mut frame = Vec::with_capacity(128);
+    frame.extend_from_slice(&[0_u8; 4]);
+    serde_json::to_writer(&mut frame, message).map_err(|error| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("IPC message encode failed: {error}"),
         )
     })?;
-    write_frame(writer, &payload)
+    let payload_len = frame.len() - 4;
+    if payload_len == 0 || payload_len as u64 > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "IPC frame payload out of range",
+        ));
+    }
+    frame[..4].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    writer.write_all(&frame)?;
+    writer.flush()
 }
 
 #[cfg(test)]

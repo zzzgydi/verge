@@ -50,6 +50,10 @@ impl FileProfileStore {
         self.network.clone()
     }
 
+    pub fn network_override_ref(&self) -> Option<&CoreNetworkSettings> {
+        self.network.as_ref()
+    }
+
     /// Before first save, initialize controls from the selected subscription + Merge.
     pub fn network_settings(&self) -> Result<CoreNetworkSettings, AppError> {
         if let Some(settings) = &self.network {

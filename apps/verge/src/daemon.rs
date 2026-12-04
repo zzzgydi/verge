@@ -1102,43 +1102,30 @@ impl Backend {
     /// 诊断导出的文本脱敏:controller secret、订阅地址、用户目录、认证头。
     /// 在写入 JSON 之前作用于各自由文本字段,保持结构与既有脱敏规则不变。
     fn redact_text(&self, text: &str) -> String {
-        let mut redacted = text.replace(&self.config.secret, "[REDACTED_SECRET]");
         let mut sensitive = self
             .profiles
             .list()
             .iter()
             .filter_map(|profile| match &profile.source {
-                crate::domain::ProfileSource::Remote { url } => Some(url.clone()),
-                crate::domain::ProfileSource::Local => None,
+                crate::domain::ProfileSource::Remote { url } if !url.is_empty() => {
+                    Some(url.as_str())
+                }
+                _ => None,
             })
             .collect::<Vec<_>>();
-        if let Some(settings) = self.profiles.network_override() {
-            sensitive.push(settings.external_controller.secret);
+        if let Some(settings) = self.profiles.network_override_ref()
+            && !settings.external_controller.secret.is_empty()
+        {
+            sensitive.push(settings.external_controller.secret.as_str());
         }
-        if let Ok(home) = env::var("HOME") {
+        let home = env::var("HOME").ok();
+        if let Some(home) = home.as_deref().filter(|value| !value.is_empty()) {
             sensitive.push(home);
         }
-        sensitive.retain(|value| !value.is_empty());
         sensitive.sort_by_key(|value| std::cmp::Reverse(value.len()));
         sensitive.dedup();
-        for value in sensitive {
-            redacted = redacted.replace(&value, "[REDACTED]");
-        }
-        for marker in ["Authorization: Bearer ", "Proxy-Authorization: "] {
-            let mut search_from = 0;
-            while let Some(relative) = redacted
-                .get(search_from..)
-                .and_then(|rest| rest.find(marker))
-            {
-                let value_start = search_from + relative + marker.len();
-                let value_end = redacted[value_start..]
-                    .find(char::is_whitespace)
-                    .map_or(redacted.len(), |offset| value_start + offset);
-                redacted.replace_range(value_start..value_end, "[REDACTED]");
-                search_from = value_start + "[REDACTED]".len();
-            }
-        }
-        redacted
+        crate::application::redact_sensitive_text(text, &self.config.secret, &sensitive)
+            .into_owned()
     }
 
     fn helper_status(&self) -> crate::domain::HelperStatus {
@@ -2147,9 +2134,12 @@ fn run_daemon_backend(
                     backend.optimization.observe(event);
                     match event {
                         RealtimeEvent::Connections(sample) => {
-                            let mut sample = sample.clone();
-                            sample.connections.clear();
-                            backend.ai_connections_sample = Some(sample);
+                            backend.ai_connections_sample = Some(crate::domain::ConnectionSnapshot {
+                                upload_total: sample.upload_total,
+                                download_total: sample.download_total,
+                                connection_count: sample.connection_count,
+                                connections: Vec::new(),
+                            });
                         }
                         RealtimeEvent::Log(log)
                             if ["error", "warn", "warning", "info"]
@@ -2173,9 +2163,13 @@ fn run_daemon_backend(
                 }
             }
             DaemonEvent::PollTick => {
-                if !backend.ai.snapshot().busy {
-                    let context = backend.optimization_context();
-                    backend.optimization.tick(context);
+                if !backend.ai.is_busy()
+                    && let Some((errors, connections)) = backend.optimization.poll_scheduled()
+                {
+                    let mut context = backend.optimization_context();
+                    context.errors = errors;
+                    context.connections = connections;
+                    backend.optimization.start_scheduled_check(context);
                 }
                 if let Some(error) = backend.poll().err() {
                     backend.log_app("error", format!("内核轮询失败: {}", error.message));

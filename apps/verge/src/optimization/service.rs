@@ -106,6 +106,10 @@ impl Service {
     pub fn snapshot(&self) -> Snapshot {
         self.state.lock().unwrap().snapshot.clone()
     }
+
+    pub fn active_probes(&self) -> bool {
+        self.state.lock().unwrap().snapshot.active_probes
+    }
     pub fn revision(&self) -> u64 {
         self.state.lock().unwrap().snapshot.revision
     }
@@ -193,9 +197,10 @@ impl Service {
     }
 
     /// Called at the daemon's existing one-second tick. No network IO on this path.
-    pub(crate) fn tick(&mut self, mut context: checks::Context) {
-        {
-            let mut state = self.state.lock().unwrap();
+    /// Returns `(errors, connections)` only when a scheduled background check should start,
+    /// avoiding expensive context cloning on idle ticks.
+    pub(crate) fn poll_scheduled(&mut self) -> Option<(Option<usize>, Option<usize>)> {
+        let mut state = self.state.lock().unwrap();
             let woke = state.last_tick.elapsed() > Duration::from_secs(30);
             state.last_tick = Instant::now();
             if state
@@ -288,10 +293,10 @@ impl Service {
                 || state.network.is_none()
                 || state.pending.is_some()
             {
-                return;
+            return None;
             }
-            context.errors = Some(state.observed_errors.len());
-            context.connections = state
+        let errors = Some(state.observed_errors.len());
+        let connections = state
                 .connections
                 .filter(|(t, _)| now().saturating_sub(*t) <= 10)
                 .map(|(_, n)| n);
@@ -300,9 +305,12 @@ impl Service {
             if persist(&self.directory, &saved_state(&state)).is_err() {
                 state.snapshot.error = Some("optimization.storage_failed".into());
                 state.snapshot.revision += 1;
-                return;
+            return None;
             }
+        Some((errors, connections))
         }
+
+    pub(crate) fn start_scheduled_check(&mut self, context: checks::Context) {
         let _ = self.start_check(context, None, true);
     }
 
@@ -311,7 +319,7 @@ impl Service {
         command: Command,
         mut context: checks::Context,
     ) -> Result<Snapshot, AppError> {
-        context.active_probes = self.snapshot().active_probes;
+        context.active_probes = self.active_probes();
         match command {
             Command::AllowProbesAndCheck => {
                 self.handle(Command::SetActiveProbes { enabled: true }, context.clone())?;

@@ -16,7 +16,7 @@ impl Backend {
             errors,
             connections,
             epoch: self.optimization.epoch.clone(),
-            active_probes: self.optimization.snapshot().active_probes,
+            active_probes: self.optimization.active_probes(),
             sample_cursor: 0,
         }
     }
