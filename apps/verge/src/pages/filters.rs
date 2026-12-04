@@ -1,5 +1,9 @@
 //! Local display filters. No filter changes subscriptions or backend data.
-use std::collections::BTreeSet;
+use std::{
+    borrow::Cow,
+    cmp::Ordering,
+    collections::HashSet,
+};
 
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
@@ -19,16 +23,77 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
-/// Every whitespace-separated term must occur in at least one field.
-fn includes(query: &str, fields: &[&str]) -> bool {
-    if query.trim().is_empty() {
+pub fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
         return true;
     }
-    let fields: Vec<_> = fields.iter().map(|s| s.to_lowercase()).collect();
-    query.split_whitespace().all(|term| {
-        let term = term.to_lowercase();
-        fields.iter().any(|field| field.contains(&term))
-    })
+    if needle_lower.is_ascii() {
+        let needle = needle_lower.as_bytes();
+        let bytes = haystack.as_bytes();
+        if needle.len() > bytes.len() {
+            return false;
+        }
+        let first = needle[0];
+        let first_upper = first.to_ascii_uppercase();
+        let tail = &needle[1..];
+        if needle.len() == 1 {
+            if bytes.iter().any(|&b| b == first || b == first_upper) {
+                return true;
+            }
+        } else {
+            let end = bytes.len() - needle.len();
+            let mut ix = 0;
+            while ix <= end {
+                let b = bytes[ix];
+                if (b == first || b == first_upper)
+                    && bytes[ix + 1..ix + needle.len()].eq_ignore_ascii_case(tail)
+                {
+                    return true;
+                }
+                ix += 1;
+            }
+        }
+        // Only U+212A ('K' -> 'k') and U+017F ('ſ' -> 's') fold non-ASCII to ASCII.
+        if haystack.is_ascii() || !needle.iter().any(|&b| b == b'k' || b == b's') {
+            return false;
+        }
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+pub fn cmp_ignore_case(left: &str, right: &str) -> Ordering {
+    if left.is_ascii() && right.is_ascii() {
+        left.bytes()
+            .map(|b| b.to_ascii_lowercase())
+            .cmp(right.bytes().map(|b| b.to_ascii_lowercase()))
+    } else {
+        left.to_lowercase().cmp(&right.to_lowercase())
+    }
+}
+
+/// Pre-split, lowercased terms so multi-row scans allocate once per filter instead of per row.
+pub struct QueryTerms(Vec<String>);
+
+impl QueryTerms {
+    pub fn new(query: &str) -> Self {
+        let mut terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        // Evaluate longer (typically more selective) terms first to short-circuit earlier.
+        terms.sort_unstable_by_key(|term| std::cmp::Reverse(term.len()));
+        terms.dedup();
+        Self(terms)
+    }
+
+    fn all_in(&self, fields: &[&str]) -> bool {
+        self.0
+            .iter()
+            .all(|term| fields.iter().any(|field| contains_ignore_case(field, term)))
+    }
+
+    fn any_in(&self, field: &str) -> bool {
+        self.0
+            .iter()
+            .any(|term| contains_ignore_case(field, term))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -38,18 +103,41 @@ pub struct RuleFilter {
     pub target: Option<String>,
 }
 impl RuleFilter {
-    pub fn matches(&self, rule: &RuleEntry) -> bool {
-        self.kind.as_ref().is_none_or(|v| v == &rule.kind)
-            && self.target.as_ref().is_none_or(|v| v == &rule.proxy)
-            && includes(&self.query, &[&rule.kind, &rule.payload, &rule.proxy])
+    pub fn prepare(&self) -> PreparedRuleFilter<'_> {
+        PreparedRuleFilter {
+            filter: self,
+            terms: QueryTerms::new(&self.query),
+        }
     }
+    #[cfg(test)]
+    pub fn matches(&self, rule: &RuleEntry) -> bool {
+        self.prepare().matches(rule)
+    }
+    #[cfg(test)]
     pub fn matches_provider(&self, provider: &ProviderSummary) -> bool {
-        self.kind.is_none()
-            && self.target.is_none()
-            && includes(&self.query, &[&provider.name, &provider.vehicle])
+        self.prepare().matches_provider(provider)
     }
     fn active(&self) -> bool {
         !self.query.trim().is_empty() || self.kind.is_some() || self.target.is_some()
+    }
+}
+
+pub struct PreparedRuleFilter<'a> {
+    filter: &'a RuleFilter,
+    terms: QueryTerms,
+}
+impl PreparedRuleFilter<'_> {
+    pub fn matches(&self, rule: &RuleEntry) -> bool {
+        self.filter.kind.as_ref().is_none_or(|v| v == &rule.kind)
+            && self.filter.target.as_ref().is_none_or(|v| v == &rule.proxy)
+            && self
+                .terms
+                .all_in(&[&rule.kind, &rule.payload, &rule.proxy])
+    }
+    pub fn matches_provider(&self, provider: &ProviderSummary) -> bool {
+        self.filter.kind.is_none()
+            && self.filter.target.is_none()
+            && self.terms.all_in(&[&provider.name, &provider.vehicle])
     }
 }
 
@@ -61,28 +149,15 @@ pub struct ConnectionFilter {
     pub chain: Option<String>,
 }
 impl ConnectionFilter {
+    pub fn prepare(&self) -> PreparedConnectionFilter<'_> {
+        PreparedConnectionFilter {
+            filter: self,
+            terms: QueryTerms::new(&self.query),
+        }
+    }
+    #[cfg(test)]
     pub fn matches(&self, row: &Connection) -> bool {
-        self.network
-            .as_ref()
-            .is_none_or(|v| row.network.eq_ignore_ascii_case(v))
-            && self.process.as_ref().is_none_or(|v| v == &row.process)
-            && self
-                .chain
-                .as_ref()
-                .is_none_or(|v| row.chains.contains(v) || (row.chains.is_empty() && v == "DIRECT"))
-            && includes(
-                &self.query,
-                &[
-                    &row.process,
-                    &row.host,
-                    &row.destination,
-                    &row.source,
-                    &row.network,
-                    &row.rule,
-                    &row.rule_payload,
-                    &row.chains.join(" "),
-                ],
-            )
+        self.prepare().matches(row)
     }
     fn active(&self) -> bool {
         !self.query.trim().is_empty()
@@ -92,10 +167,65 @@ impl ConnectionFilter {
     }
 }
 
-pub fn normalized_level(level: &str) -> String {
-    match level.to_ascii_lowercase().as_str() {
-        "warn" => "warning".into(),
-        other => other.into(),
+pub struct PreparedConnectionFilter<'a> {
+    filter: &'a ConnectionFilter,
+    terms: QueryTerms,
+}
+impl PreparedConnectionFilter<'_> {
+    pub fn matches(&self, row: &Connection) -> bool {
+        self.filter
+            .network
+            .as_ref()
+            .is_none_or(|v| row.network.eq_ignore_ascii_case(v))
+            && self
+                .filter
+                .process
+                .as_ref()
+                .is_none_or(|v| v == &row.process)
+            && self
+                .filter
+                .chain
+                .as_ref()
+                .is_none_or(|v| row.chains.contains(v) || (row.chains.is_empty() && v == "DIRECT"))
+            && self.terms.0.iter().all(|term| {
+                [
+                    row.process.as_str(),
+                    row.host.as_str(),
+                    row.destination.as_str(),
+                    row.source.as_str(),
+                    row.network.as_str(),
+                    row.rule.as_str(),
+                    row.rule_payload.as_str(),
+                ]
+                .into_iter()
+                .any(|field| contains_ignore_case(field, term))
+                    || row
+                        .chains
+                        .iter()
+                        .any(|chain| contains_ignore_case(chain, term))
+            })
+    }
+}
+
+pub fn normalized_level(level: &str) -> Cow<'_, str> {
+    if level.eq_ignore_ascii_case("warn") || level.eq_ignore_ascii_case("warning") {
+        Cow::Borrowed("warning")
+    } else if level.eq_ignore_ascii_case("error") {
+        Cow::Borrowed("error")
+    } else if level.eq_ignore_ascii_case("info") {
+        Cow::Borrowed("info")
+    } else if level.eq_ignore_ascii_case("debug") {
+        Cow::Borrowed("debug")
+    } else if level.eq_ignore_ascii_case("fatal") {
+        Cow::Borrowed("fatal")
+    } else if level.eq_ignore_ascii_case("panic") {
+        Cow::Borrowed("panic")
+    } else if level.eq_ignore_ascii_case("trace") {
+        Cow::Borrowed("trace")
+    } else if !level.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(level)
+    } else {
+        Cow::Owned(level.to_ascii_lowercase())
     }
 }
 
@@ -106,22 +236,38 @@ pub struct LogFilter {
     pub level: Option<String>,
 }
 impl LogFilter {
+    pub fn prepare(&self) -> PreparedLogFilter<'_> {
+        PreparedLogFilter {
+            filter: self,
+            include: QueryTerms::new(&self.query),
+            exclude: QueryTerms::new(&self.exclude),
+        }
+    }
+    #[cfg(test)]
     pub fn matches(&self, row: &LogEvent) -> bool {
-        let level = normalized_level(&row.level);
-        self.level.as_ref().is_none_or(|value| {
-            if value == "problems" {
-                matches!(level.as_str(), "warning" | "error" | "fatal" | "panic")
-            } else {
-                value == &level
-            }
-        }) && includes(&self.query, &[&row.payload])
-            && !self
-                .exclude
-                .split_whitespace()
-                .any(|word| includes(word, &[&row.payload]))
+        self.prepare().matches(row)
     }
     fn active(&self) -> bool {
         !self.query.trim().is_empty() || !self.exclude.trim().is_empty() || self.level.is_some()
+    }
+}
+
+pub struct PreparedLogFilter<'a> {
+    filter: &'a LogFilter,
+    include: QueryTerms,
+    exclude: QueryTerms,
+}
+impl PreparedLogFilter<'_> {
+    pub fn matches(&self, row: &LogEvent) -> bool {
+        let level = normalized_level(&row.level);
+        self.filter.level.as_ref().is_none_or(|value| {
+            if value == "problems" {
+                matches!(level.as_ref(), "warning" | "error" | "fatal" | "panic")
+            } else {
+                value == level.as_ref()
+            }
+        }) && self.include.all_in(&[&row.payload])
+            && !self.exclude.any_in(&row.payload)
     }
 }
 
@@ -262,12 +408,18 @@ pub fn clear_button(view: &MainView, page: Page, cx: &mut Context<MainView>) -> 
         .on_click(cx.listener(move |view, _, window, cx| clear(view, page, window, cx)))
 }
 
-pub fn choices(values: impl IntoIterator<Item = String>) -> Vec<(String, String)> {
-    values
+pub fn choices<'a>(values: impl IntoIterator<Item = Cow<'a, str>>) -> Vec<(String, String)> {
+    let mut seen: HashSet<Cow<'a, str>> = HashSet::new();
+    for value in values {
+        if !seen.contains(&value) {
+            seen.insert(value);
+        }
+    }
+    let mut unique: Vec<String> = seen.into_iter().map(Cow::into_owned).collect();
+    unique.sort_unstable();
+    unique
         .into_iter()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|v| (v.clone(), v))
+        .map(|value| (value.clone(), value))
         .collect()
 }
 

@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{borrow::Cow, collections::HashMap, sync::Arc, time::Instant};
 
 use crate::domain::{Connection, ConnectionSnapshot};
 use crate::ui::UiAction;
@@ -48,7 +48,10 @@ pub struct ConnectionsDelegate {
     actions: WeakEntity<MainView>,
     language: Lang,
     sampled_at: Option<Instant>,
-    rates: HashMap<String, (u64, u64)>,
+    rates: Vec<(u64, u64)>,
+    network_choices: Vec<(String, String)>,
+    process_choices: Vec<(String, String)>,
+    chain_choices: Vec<(String, String)>,
     sort: Option<(usize, ColumnSort)>,
 }
 
@@ -95,7 +98,10 @@ impl ConnectionsDelegate {
             actions,
             language,
             sampled_at: None,
-            rates: HashMap::new(),
+            rates: Vec::new(),
+            network_choices: Vec::new(),
+            process_choices: Vec::new(),
+            chain_choices: Vec::new(),
             sort: None,
         }
     }
@@ -127,37 +133,70 @@ impl ConnectionsDelegate {
                 .sampled_at
                 .map(|at| now.saturating_duration_since(at).as_secs_f64())
                 .unwrap_or(0.);
-            let previous: HashMap<_, _> = self
-                .snapshot
-                .as_ref()
-                .into_iter()
-                .flat_map(|s| &s.connections)
-                .map(|r| (r.id.as_str(), r))
-                .collect();
-            self.rates = snapshot
-                .as_ref()
-                .into_iter()
-                .flat_map(|s| &s.connections)
-                .map(|r| {
-                    let rate = previous
-                        .get(r.id.as_str())
-                        .filter(|old| old.start == r.start && elapsed > 0. && elapsed <= 10.)
-                        .map_or((0, 0), |old| {
-                            (
-                                (r.upload.saturating_sub(old.upload) as f64 / elapsed) as u64,
-                                (r.download.saturating_sub(old.download) as f64 / elapsed) as u64,
-                            )
-                        });
-                    (r.id.clone(), rate)
-                })
-                .collect();
+            if let Some(new_snapshot) = snapshot.as_ref() {
+                let conns = new_snapshot.connections.as_slice();
+                self.rates.clear();
+                if elapsed > 0.
+                    && elapsed <= 10.
+                    && let Some(old_snapshot) = self.snapshot.as_ref()
+                    && !old_snapshot.connections.is_empty()
+                {
+                    let inv_elapsed = 1.0 / elapsed;
+                    let previous: HashMap<&str, &Connection> = old_snapshot
+                        .connections
+                        .iter()
+                        .map(|r| (r.id.as_str(), r))
+                        .collect();
+                    self.rates.extend(conns.iter().map(|r| {
+                        previous
+                            .get(r.id.as_str())
+                            .filter(|old| old.start == r.start)
+                            .map_or((0, 0), |old| {
+                                (
+                                    (r.upload.saturating_sub(old.upload) as f64 * inv_elapsed)
+                                        as u64,
+                                    (r.download.saturating_sub(old.download) as f64 * inv_elapsed)
+                                        as u64,
+                                )
+                            })
+                    }));
+                } else {
+                    self.rates.resize(conns.len(), (0, 0));
+                }
+                self.network_choices = filters::choices(conns.iter().filter_map(|r| {
+                    if r.network.is_empty() {
+                        None
+                    } else if r.network.eq_ignore_ascii_case("tcp") {
+                        Some(Cow::Borrowed("TCP"))
+                    } else if r.network.eq_ignore_ascii_case("udp") {
+                        Some(Cow::Borrowed("UDP"))
+                    } else {
+                        Some(Cow::Owned(r.network.to_ascii_uppercase()))
+                    }
+                }));
+                self.process_choices =
+                    filters::choices(conns.iter().map(|r| Cow::Borrowed(r.process.as_str())));
+                self.chain_choices = filters::choices(conns.iter().flat_map(|r| {
+                    r.chains
+                        .is_empty()
+                        .then_some(Cow::Borrowed("DIRECT"))
+                        .into_iter()
+                        .chain(r.chains.iter().map(|c| Cow::Borrowed(c.as_str())))
+                }));
+            } else {
+                self.rates.clear();
+                self.network_choices.clear();
+                self.process_choices.clear();
+                self.chain_choices.clear();
+            }
             self.sampled_at = snapshot.as_ref().map(|_| now);
         }
+        let prepared = filter.prepare();
         self.rows = snapshot.as_ref().map_or_else(Vec::new, |s| {
             s.connections
                 .iter()
                 .enumerate()
-                .filter(|(_, row)| filter.matches(row))
+                .filter(|(_, row)| prepared.matches(row))
                 .map(|(i, _)| i)
                 .collect()
         });
@@ -165,6 +204,15 @@ impl ConnectionsDelegate {
         self.filter = filter;
         self.sort_rows();
         true
+    }
+
+    #[cfg(test)]
+    fn rate_of(&self, id: &str) -> (u64, u64) {
+        self.snapshot
+            .as_ref()
+            .and_then(|s| s.connections.iter().position(|r| r.id == id))
+            .and_then(|ix| self.rates.get(ix).copied())
+            .unwrap_or_default()
     }
 
     pub fn retain_widths(&mut self, widths: &[Pixels]) {
@@ -182,8 +230,9 @@ impl ConnectionsDelegate {
         };
         let rates = &self.rates;
         self.rows.sort_by(|&a, &b| {
-            let a = &snapshot.connections[a];
-            let b = &snapshot.connections[b];
+            let (a_ix, b_ix) = (a, b);
+            let a = &snapshot.connections[a_ix];
+            let b = &snapshot.connections[b_ix];
             let order = match column {
                 0 => a.process.cmp(&b.process),
                 1 => a.host.cmp(&b.host).then(a.destination.cmp(&b.destination)),
@@ -195,13 +244,13 @@ impl ConnectionsDelegate {
                 4 => a.upload.cmp(&b.upload),
                 5 => a.download.cmp(&b.download),
                 6 => rates
-                    .get(&a.id)
+                    .get(a_ix)
                     .map(|r| r.0)
-                    .cmp(&rates.get(&b.id).map(|r| r.0)),
+                    .cmp(&rates.get(b_ix).map(|r| r.0)),
                 7 => rates
-                    .get(&a.id)
+                    .get(a_ix)
                     .map(|r| r.1)
-                    .cmp(&rates.get(&b.id).map(|r| r.1)),
+                    .cmp(&rates.get(b_ix).map(|r| r.1)),
                 _ => std::cmp::Ordering::Equal,
             };
             (if direction == ColumnSort::Descending {
@@ -284,10 +333,10 @@ impl TableDelegate for ConnectionsDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let Some(connection) = self.snapshot.as_ref().and_then(|s| {
+        let Some((source_ix, connection)) = self.snapshot.as_ref().and_then(|s| {
             self.rows
                 .get(row_ix)
-                .and_then(|&index| s.connections.get(index))
+                .and_then(|&index| s.connections.get(index).map(|conn| (index, conn)))
         }) else {
             return div().into_any_element();
         };
@@ -353,7 +402,7 @@ impl TableDelegate for ConnectionsDelegate {
                 .child(format::bytes(connection.download))
                 .into_any_element(),
             6 | 7 => {
-                let (up, down) = self.rates.get(&connection.id).copied().unwrap_or_default();
+                let (up, down) = self.rates.get(source_ix).copied().unwrap_or_default();
                 div()
                     .text_sm()
                     .child(format::rate(if col_ix == 6 { up } else { down }))
@@ -500,14 +549,11 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
 }
 
 fn toolbar(view: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
-    let rows = view
-        .state
-        .connections
-        .as_ref()
-        .map(|s| s.connections.as_slice())
-        .unwrap_or(&[]);
     let filter = &view.filters.connections;
-    let mut processes = filters::choices(rows.iter().map(|r| r.process.clone()));
+    let delegate = view.connections_table.read(cx).delegate();
+    let network_options = delegate.network_choices.clone();
+    let mut processes = delegate.process_choices.clone();
+    let chain_options = delegate.chain_choices.clone();
     for (value, label) in &mut processes {
         if value.is_empty() {
             *label = tr(view.lang(), "connections.unknown_process").into();
@@ -528,11 +574,7 @@ fn toolbar(view: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
                 label: "connections.network",
                 page: Page::Connections,
                 selected: filter.network.clone(),
-                options: filters::choices(
-                    rows.iter()
-                        .map(|r| r.network.to_ascii_uppercase())
-                        .filter(|n| !n.is_empty()),
-                ),
+                options: network_options,
                 set: |v, value| v.filters.connections.network = value,
             },
             cx,
@@ -556,13 +598,7 @@ fn toolbar(view: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
                 label: "connections.col.chains",
                 page: Page::Connections,
                 selected: filter.chain.clone(),
-                options: filters::choices(rows.iter().flat_map(|r| {
-                    if r.chains.is_empty() {
-                        vec!["DIRECT".into()]
-                    } else {
-                        r.chains.clone()
-                    }
-                })),
+                options: chain_options,
                 set: |v, value| v.filters.connections.chain = value,
             },
             cx,

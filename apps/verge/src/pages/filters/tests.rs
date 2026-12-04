@@ -295,3 +295,38 @@ fn rule_and_log_inputs_filter_real_rows_and_clear_all_conditions(cx: &mut TestAp
     cx.run_until_parked();
     assert!(cx.debug_bounds("rule-row-1").is_none());
 }
+
+#[test]
+fn case_insensitive_helpers_match_ascii_and_unicode_and_normalize_levels() {
+    use std::borrow::Cow;
+    use std::cmp::Ordering;
+
+    assert!(super::contains_ignore_case("Example.COM", "example"));
+    assert!(super::contains_ignore_case("Example.COM", "m"));
+    assert!(!super::contains_ignore_case("abc", "abcd"));
+    assert!(super::contains_ignore_case("工作代理-HK", "工作"));
+    assert!(super::contains_ignore_case("Über-Node", "über"));
+    assert!(super::contains_ignore_case("300\u{212A}", "k"));
+
+    assert_eq!(super::cmp_ignore_case("Alpha", "beta"), Ordering::Less);
+    assert_eq!(super::cmp_ignore_case("alpha", "ALPHA"), Ordering::Equal);
+    assert_eq!(super::cmp_ignore_case("Über", "über"), Ordering::Equal);
+
+    assert!(matches!(super::normalized_level("WARN"), Cow::Borrowed("warning")));
+    assert!(matches!(super::normalized_level("Error"), Cow::Borrowed("error")));
+    assert!(matches!(super::normalized_level("custom"), Cow::Borrowed("custom")));
+    assert_eq!(super::normalized_level("CUSTOM"), "custom");
+
+    let options = super::choices([
+        Cow::Borrowed("UDP"),
+        Cow::Borrowed("TCP"),
+        Cow::Borrowed("UDP"),
+    ]);
+    assert_eq!(
+        options,
+        vec![
+            ("TCP".into(), "TCP".into()),
+            ("UDP".into(), "UDP".into()),
+        ]
+    );
+}

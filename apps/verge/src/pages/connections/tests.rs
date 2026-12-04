@@ -53,8 +53,8 @@ fn connection_rates_sort_and_widths_survive_live_updates(cx: &mut TestAppContext
                 Default::default(),
                 now + Duration::from_secs(2),
             );
-            assert_eq!(data.rates["a"], (100, 200));
-            assert_eq!(data.rates["b"], (400, 100));
+            assert_eq!(data.rate_of("a"), (100, 200));
+            assert_eq!(data.rate_of("b"), (400, 100));
             data.perform_sort(6, ColumnSort::Descending, window, cx);
             assert_eq!(data.rows, [1, 0]);
             let same = data.snapshot.clone();
@@ -67,26 +67,26 @@ fn connection_rates_sort_and_widths_survive_live_updates(cx: &mut TestAppContext
                 now + Duration::from_secs(3),
             );
             assert_eq!(data.rows, [0]);
-            assert_eq!(data.rates["a"], (100, 200));
+            assert_eq!(data.rate_of("a"), (100, 200));
             data.sync_at(
                 Some(snapshot((2000, 1100), (1200, 1000))),
                 Default::default(),
                 now + Duration::from_secs(4),
             );
-            assert_eq!(data.rates["a"], (850, 100));
+            assert_eq!(data.rate_of("a"), (850, 100));
             assert_eq!(data.rows, [0, 1]);
             data.sync_at(
                 Some(snapshot((1, 2), (1, 2))),
                 Default::default(),
                 now + Duration::from_secs(5),
             );
-            assert_eq!(data.rates["a"], (0, 0));
+            assert_eq!(data.rate_of("a"), (0, 0));
             data.sync_at(
                 Some(snapshot((2000, 1100), (1200, 1000))),
                 Default::default(),
                 now + Duration::from_secs(20),
             );
-            assert_eq!(data.rates["a"], (0, 0));
+            assert_eq!(data.rate_of("a"), (0, 0));
         });
     });
     cx.update(|_, cx| {

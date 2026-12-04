@@ -1,5 +1,5 @@
 //! Cache dimensions only: unchanged messages are not shaped again on every frame.
-use std::collections::VecDeque;
+use std::{collections::VecDeque, rc::Rc};
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
@@ -12,8 +12,11 @@ pub struct LogLayout {
     font: Option<Font>,
     revision: u64,
     epoch: u64,
+    levels_key: Option<(u64, u64)>,
+    extra_levels: Vec<String>,
     filter_key: Option<(u64, u64, crate::pages::filters::LogFilter)>,
-    filtered: std::rc::Rc<Vec<usize>>,
+    filtered: Rc<Vec<usize>>,
+    filtered_sizes: Rc<Vec<Size<Pixels>>>,
     entries: VecDeque<(u64, Size<Pixels>)>,
 }
 
@@ -60,30 +63,55 @@ impl LogLayout {
         }
         self.revision = state.log_revision;
         self.epoch = state.log_layout_epoch;
+        let levels_key = (state.log_revision, state.log_layout_epoch);
+        if self.levels_key != Some(levels_key) {
+            let mut extra = std::collections::BTreeSet::new();
+            for log in &state.logs {
+                let level = crate::pages::filters::normalized_level(&log.level);
+                if !matches!(
+                    level.as_ref(),
+                    "problems" | "error" | "warning" | "info" | "debug"
+                ) {
+                    extra.insert(level);
+                }
+            }
+            self.extra_levels = extra.into_iter().map(std::borrow::Cow::into_owned).collect();
+            self.levels_key = Some(levels_key);
+        }
     }
 
     pub fn filtered(
         &mut self,
         state: &UiState,
         filter: &crate::pages::filters::LogFilter,
-    ) -> std::rc::Rc<Vec<usize>> {
+    ) -> (Rc<Vec<usize>>, Rc<Vec<Size<Pixels>>>) {
         let key = (state.log_revision, state.log_layout_epoch, filter.clone());
         if self.filter_key.as_ref() != Some(&key) {
-            self.filtered = std::rc::Rc::new(
-                state
-                    .logs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, log)| filter.matches(log))
-                    .map(|(ix, _)| ix)
-                    .collect(),
-            );
+            let prepared = filter.prepare();
+            let rows: Vec<usize> = state
+                .logs
+                .iter()
+                .enumerate()
+                .filter(|(_, log)| prepared.matches(log))
+                .map(|(ix, _)| ix)
+                .collect();
+            let width = rows
+                .iter()
+                .map(|&ix| self.entries[ix].1.width)
+                .max()
+                .unwrap_or_default();
+            let sizes = rows
+                .iter()
+                .map(|&ix| size(width, self.entries[ix].1.height))
+                .collect();
+            self.filtered = Rc::new(rows);
+            self.filtered_sizes = Rc::new(sizes);
             self.filter_key = Some(key);
         }
-        self.filtered.clone()
+        (self.filtered.clone(), self.filtered_sizes.clone())
     }
 
-    pub fn size(&self, index: usize) -> Size<Pixels> {
-        self.entries[index].1
+    pub fn extra_levels(&self) -> &[String] {
+        &self.extra_levels
     }
 }

@@ -11,7 +11,7 @@ use gpui_kit::component::{
     v_flex, v_virtual_list,
 };
 use gpui_kit::*;
-use std::rc::Rc;
+use std::{borrow::Cow, rc::Rc};
 
 const ROW_HEIGHT: f32 = 36.;
 #[derive(Clone, Copy)]
@@ -35,13 +35,24 @@ impl RuleRow {
 #[derive(Default)]
 pub struct RuleLayout {
     key: Option<(u64, usize, usize, filters::RuleFilter)>,
+    choices_key: Option<(u64, usize)>,
     rows: Rc<Vec<RuleRow>>,
     sizes: Rc<Vec<Size<Pixels>>>,
+    kind_options: Vec<(String, String)>,
+    target_options: Vec<(String, String)>,
     rule_count: usize,
     provider_count: usize,
 }
 impl RuleLayout {
     fn sync(&mut self, state: &crate::ui::UiState, filter: &filters::RuleFilter) {
+        let choices_key = (state.rules_revision, state.rules.len());
+        if self.choices_key != Some(choices_key) {
+            self.kind_options =
+                filters::choices(state.rules.iter().map(|r| Cow::Borrowed(r.kind.as_str())));
+            self.target_options =
+                filters::choices(state.rules.iter().map(|r| Cow::Borrowed(r.proxy.as_str())));
+            self.choices_key = Some(choices_key);
+        }
         let key = (
             state.rules_revision,
             state.rules.len(),
@@ -51,18 +62,19 @@ impl RuleLayout {
         if self.key.as_ref() == Some(&key) {
             return;
         }
+        let prepared = filter.prepare();
         let rules: Vec<_> = state
             .rules
             .iter()
             .enumerate()
-            .filter(|(_, r)| filter.matches(r))
+            .filter(|(_, r)| prepared.matches(r))
             .map(|(i, _)| i)
             .collect();
         let providers: Vec<_> = state
             .providers
             .iter()
             .enumerate()
-            .filter(|(_, p)| filter.matches_provider(p))
+            .filter(|(_, p)| prepared.matches_provider(p))
             .map(|(i, _)| i)
             .collect();
         self.rule_count = rules.len();
@@ -359,7 +371,7 @@ fn toolbar(view: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
                 label: "rules.column.type",
                 page: Page::Rules,
                 selected: view.filters.rules.kind.clone(),
-                options: filters::choices(view.state.rules.iter().map(|r| r.kind.clone())),
+                options: view.rule_layout.kind_options.clone(),
                 set: |v, value| v.filters.rules.kind = value,
             },
             cx,
@@ -371,7 +383,7 @@ fn toolbar(view: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
                 label: "rules.column.target",
                 page: Page::Rules,
                 selected: view.filters.rules.target.clone(),
-                options: filters::choices(view.state.rules.iter().map(|r| r.proxy.clone())),
+                options: view.rule_layout.target_options.clone(),
                 set: |v, value| v.filters.rules.target = value,
             },
             cx,

@@ -10,6 +10,24 @@ struct NodeSummary {
     untested: usize,
 }
 
+fn is_non_node_kind(kind: &str) -> bool {
+    [
+        "direct",
+        "reject",
+        "rejectdrop",
+        "pass",
+        "dns",
+        "compatible",
+        "selector",
+        "urltest",
+        "fallback",
+        "loadbalance",
+        "relay",
+    ]
+    .iter()
+    .any(|non_node| kind.eq_ignore_ascii_case(non_node))
+}
+
 impl NodeSummary {
     fn from_snapshot(
         snapshot: &ProxySnapshot,
@@ -19,23 +37,7 @@ impl NodeSummary {
         let groups: HashSet<_> = snapshot.groups.iter().map(|group| &group.name).collect();
         let mut summary = Self::default();
         for (name, node) in &snapshot.proxies {
-            if node.hidden
-                || groups.contains(name)
-                || matches!(
-                    node.kind.to_ascii_lowercase().as_str(),
-                    "direct"
-                        | "reject"
-                        | "rejectdrop"
-                        | "pass"
-                        | "dns"
-                        | "compatible"
-                        | "selector"
-                        | "urltest"
-                        | "fallback"
-                        | "loadbalance"
-                        | "relay"
-                )
-            {
+            if node.hidden || groups.contains(name) || is_non_node_kind(&node.kind) {
                 continue;
             }
             let delay = if errors.contains_key(name) {

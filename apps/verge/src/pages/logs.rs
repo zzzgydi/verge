@@ -3,8 +3,6 @@ pub use layout::LogLayout;
 #[cfg(test)]
 mod tests;
 
-use std::rc::Rc;
-
 use gpui_kit::component::{
     ActiveTheme as _, h_flex,
     scroll::{Scrollbar, ScrollbarMode},
@@ -24,10 +22,32 @@ const LOG_INSET: f32 = 8.;
 
 fn display_text(row: &crate::domain::LogEvent) -> String {
     // Preserve physical lines, with identical text for measuring and painting.
-    format!("[{}] {}", row.level, row.payload)
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .replace('\t', "    ")
+    let payload = &row.payload;
+    if !payload.contains(['\r', '\t']) && !row.level.contains(['\r', '\t']) {
+        return format!("[{}] {payload}", row.level);
+    }
+    let mut out = String::with_capacity(row.level.len() + payload.len() + 3);
+    out.push('[');
+    append_normalized(&mut out, &row.level);
+    out.push_str("] ");
+    append_normalized(&mut out, payload);
+    out
+}
+
+fn append_normalized(out: &mut String, text: &str) {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\t' => out.push_str("    "),
+            _ => out.push(ch),
+        }
+    }
 }
 
 /// Keep message text neutral; color only the severity marker.
@@ -78,7 +98,7 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
     let view_entity = cx.entity();
     let mut content = v_flex().flex_1().min_h_0().gap_4();
     // Retain only indices; clone/format payloads only for the visible range.
-    let rows = view.log_layout.filtered(&view.state, &view.filters.logs);
+    let (rows, item_sizes) = view.log_layout.filtered(&view.state, &view.filters.logs);
     content = content
         .child(
             PageHeader::new(tr(lang, "logs.title")).child(filters::count(
@@ -110,16 +130,6 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
         ));
     } else {
         // 按行虚拟列表：每行独立渲染并带级别着色；长日志滚动不卡。
-        let width = rows
-            .iter()
-            .map(|&ix| view.log_layout.size(ix).width)
-            .max()
-            .unwrap_or_default();
-        let item_sizes = Rc::new(
-            rows.iter()
-                .map(|&ix| size(width, view.log_layout.size(ix).height))
-                .collect::<Vec<_>>(),
-        );
         let row_sizes = item_sizes.clone();
         content = content.child(
             div()
@@ -173,15 +183,8 @@ fn toolbar(view: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
     .into_iter()
     .map(|(value, label)| (value.into(), tr(lang, label).into()))
     .collect();
-    for (value, label) in filters::choices(
-        view.state
-            .logs
-            .iter()
-            .map(|r| filters::normalized_level(&r.level)),
-    ) {
-        if !options.iter().any(|(v, _)| v == &value) {
-            options.push((value, label));
-        }
+    for level in view.log_layout.extra_levels() {
+        options.push((level.clone(), level.clone()));
     }
     h_flex()
         .debug_selector(|| "logs-filters".into())
