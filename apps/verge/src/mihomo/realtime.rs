@@ -6,6 +6,7 @@ use super::{
 use std::{
     collections::VecDeque,
     io,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -112,8 +113,47 @@ impl EventBuffer {
     }
 }
 
+#[cfg(unix)]
+struct WakePipe {
+    read: OwnedFd,
+    write: OwnedFd,
+}
+
+#[cfg(unix)]
+impl WakePipe {
+    fn new() -> io::Result<Self> {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: fds points to a valid 2-int buffer; returned descriptors are owned uniquely.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        for fd in [read.as_raw_fd(), write.as_raw_fd()] {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags >= 0 {
+                unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+            }
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+        Ok(Self { read, write })
+    }
+
+    fn wake(&self) {
+        let byte = [1u8];
+        // SAFETY: non-blocking 1-byte write to owned pipe fd; EAGAIN simply means already woken.
+        let _ = unsafe { libc::write(self.write.as_raw_fd(), byte.as_ptr().cast(), 1) };
+    }
+
+    fn read_fd(&self) -> libc::c_int {
+        self.read.as_raw_fd()
+    }
+}
+
 pub struct RealtimeSubscription {
     cancel: Arc<AtomicBool>,
+    #[cfg(unix)]
+    wake: Option<Arc<WakePipe>>,
     events: EventBuffer,
     worker: Option<JoinHandle<()>>,
 }
@@ -123,6 +163,8 @@ impl RealtimeSubscription {
     pub(crate) fn for_shutdown_test(cancel: Arc<AtomicBool>, worker: JoinHandle<()>) -> Self {
         Self {
             cancel,
+            #[cfg(unix)]
+            wake: None,
             events: EventBuffer::new(1),
             worker: Some(worker),
         }
@@ -151,8 +193,12 @@ impl RealtimeSubscription {
         }
 
         let cancel = Arc::new(AtomicBool::new(false));
+        #[cfg(unix)]
+        let wake = WakePipe::new().ok().map(Arc::new);
         let events = EventBuffer::new(options.buffer_capacity);
         let worker_cancel = Arc::clone(&cancel);
+        #[cfg(unix)]
+        let worker_wake = wake.clone();
         let worker_events = events.clone();
         let worker = thread::spawn(move || {
             run_subscription(
@@ -161,11 +207,15 @@ impl RealtimeSubscription {
                 topic,
                 &options,
                 &worker_cancel,
+                #[cfg(unix)]
+                worker_wake.as_deref(),
                 &worker_events,
             );
         });
         Ok(Self {
             cancel,
+            #[cfg(unix)]
+            wake,
             events,
             worker: Some(worker),
         })
@@ -177,6 +227,10 @@ impl RealtimeSubscription {
 
     pub(crate) fn cancel(&self) {
         self.cancel.store(true, Ordering::Release);
+        #[cfg(unix)]
+        if let Some(wake) = &self.wake {
+            wake.wake();
+        }
     }
 
     pub fn stop(&mut self) {
@@ -199,14 +253,21 @@ fn run_subscription(
     topic: RealtimeTopic,
     options: &RealtimeOptions,
     cancel: &AtomicBool,
+    #[cfg(unix)] wake: Option<&WakePipe>,
     events: &EventBuffer,
 ) {
     let mut attempt = 0_u32;
     while !cancel.load(Ordering::Acquire) {
         if let Ok(mut socket) = connect_stream(controller, secret, topic, options) {
+            #[cfg(unix)]
+            let nonblocking = wake.is_some() && socket.get_ref().set_nonblocking(true).is_ok();
             let mut received_event = false;
             loop {
                 if cancel.load(Ordering::Acquire) {
+                    #[cfg(unix)]
+                    if nonblocking {
+                        let _ = socket.get_ref().set_nonblocking(false);
+                    }
                     let _ = socket.close(None);
                     return;
                 }
@@ -231,7 +292,28 @@ fn run_subscription(
                         if matches!(
                             error.kind(),
                             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        ) => {}
+                        ) =>
+                    {
+                        #[cfg(unix)]
+                        if nonblocking && let Some(wake) = wake {
+                            let mut fds = [
+                                libc::pollfd {
+                                    fd: socket.get_ref().as_raw_fd(),
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                },
+                                libc::pollfd {
+                                    fd: wake.read_fd(),
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                },
+                            ];
+                            // SAFETY: fds points to 2 valid pollfd entries with open descriptors.
+                            unsafe {
+                                libc::poll(fds.as_mut_ptr(), 2, -1);
+                            }
+                        }
+                    }
                     Err(_) => break,
                 }
             }
@@ -249,6 +331,9 @@ fn run_subscription(
             .saturating_mul(multiplier)
             .min(options.max_backoff);
         events.push(RealtimeEvent::Reconnecting { attempt, delay });
+        #[cfg(unix)]
+        cancellable_sleep(delay, cancel, wake);
+        #[cfg(not(unix))]
         cancellable_sleep(delay, cancel);
     }
 }
@@ -413,6 +498,39 @@ fn format_endpoint(host: &str, port: u16) -> String {
     }
 }
 
+#[cfg(unix)]
+fn cancellable_sleep(delay: Duration, cancel: &AtomicBool, wake: Option<&WakePipe>) {
+    if let Some(wake) = wake {
+        let deadline = Instant::now() + delay;
+        while !cancel.load(Ordering::Acquire) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as i32;
+            let mut fds = [libc::pollfd {
+                fd: wake.read_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            }];
+            // SAFETY: single valid pollfd pointing to owned wake pipe read end.
+            unsafe {
+                libc::poll(fds.as_mut_ptr(), 1, timeout_ms.max(1));
+            }
+        }
+        return;
+    }
+    let deadline = Instant::now() + delay;
+    while !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10).min(remaining));
+    }
+}
+
+#[cfg(not(unix))]
 fn cancellable_sleep(delay: Duration, cancel: &AtomicBool) {
     let deadline = Instant::now() + delay;
     while !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
@@ -450,7 +568,10 @@ mod tests {
             endpoint,
             "test",
             RealtimeTopic::Traffic,
-            RealtimeOptions::default(),
+            RealtimeOptions {
+                read_timeout: Duration::from_secs(5),
+                ..RealtimeOptions::default()
+            },
         )
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -465,8 +586,13 @@ mod tests {
             assert!(Instant::now() < deadline, "subscription did not establish");
             thread::sleep(Duration::from_millis(5));
         }
+        let stop_started = Instant::now();
         subscription.cancel();
         subscription.stop();
+        assert!(
+            stop_started.elapsed() < Duration::from_millis(200),
+            "idle realtime stop should wake immediately instead of waiting for read_timeout"
+        );
         subscription.stop();
         assert!(subscription.worker.is_none());
         peer.join().unwrap();

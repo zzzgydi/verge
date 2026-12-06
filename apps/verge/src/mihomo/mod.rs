@@ -477,7 +477,7 @@ impl CoreSupervisor {
                     self.finish_stop();
                     return Ok(());
                 }
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(2));
             }
             child.kill().map_err(core_io_error)?;
             child.wait().map_err(core_io_error)?;

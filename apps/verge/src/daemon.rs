@@ -2215,6 +2215,8 @@ fn run_daemon_backend(
         }
     }
     backend.optimization.cancel();
+    // 立刻通知已连接的 GUI 关闭窗口退出，再执行后台代理恢复与内核停机。
+    server.disconnect_clients();
     backend.shutdown();
     let ipc_started = Instant::now();
     server.shutdown();

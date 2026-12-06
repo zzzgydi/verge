@@ -350,8 +350,7 @@ impl IpcServer {
     }
 
     /// 关闭全部连接并停止 accept。进程退出时兜底。
-    pub fn shutdown(&self) {
-        self.shutdown.store(true, Ordering::Release);
+    pub fn disconnect_clients(&self) {
         // Drain a final Closed frame before closing sockets. A stalled peer is bounded
         // by the common deadline and socket write timeout, never by queue capacity.
         let handles: Vec<_> = self
@@ -379,6 +378,12 @@ impl IpcServer {
         }
         *self.primary.lock().unwrap() = None;
         self.subscriptions.lock().unwrap().clear();
+    }
+
+    /// 关闭全部连接并停止 accept。进程退出时兜底。
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.disconnect_clients();
         let _ = fs::remove_file(&self.socket_path);
     }
 }
@@ -598,5 +603,32 @@ mod tests {
         assert!(server.try_claim_primary(2));
         server.shutdown();
         let _ = std::fs::remove_file(&socket);
+    }
+
+    #[test]
+    fn disconnect_clients_delivers_daemon_shutdown_while_keeping_socket_bound() {
+        let socket = temp_socket("disconnect-clients");
+        let (server, _events) = IpcServer::bind(&socket).unwrap();
+        server.spawn_accept();
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while server.connections.lock().unwrap().is_empty()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        server.disconnect_clients();
+        assert!(
+            socket.exists(),
+            "socket file stays bound until server.shutdown() completes cleanup"
+        );
+        assert!(matches!(
+            frame::read_message::<ClientMessage>(&mut stream).unwrap(),
+            ClientMessage::Closed { reason } if reason == "daemon_shutdown"
+        ));
+        server.shutdown();
     }
 }

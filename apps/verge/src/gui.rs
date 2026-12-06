@@ -174,8 +174,16 @@ pub fn run() {
         bind_window_actions(cx);
         let quit_requests = quit_sender.clone();
         cx.on_action(move |_: &QuitVerge, cx| {
-            if quit_requests.lock().unwrap().as_ref().is_none_or(|sender| sender.try_send(quit_request()).is_err()) {
+            if quit_requests
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|sender| sender.try_send(quit_request()).is_err())
+            {
                 cx.quit();
+            } else {
+                // Immediately hide UI while the daemon finishes proxy restore and core stop.
+                cx.hide();
             }
         });
         // 窗口级快捷键：cmd+1…8 切页面、cmd+r 刷新当前页（“Verge” key context）。

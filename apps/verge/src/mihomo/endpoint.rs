@@ -57,6 +57,15 @@ pub enum ControllerStream {
     Unix(std::os::unix::net::UnixStream),
 }
 impl ControllerStream {
+    #[cfg(unix)]
+    pub fn as_raw_fd(&self) -> std::os::unix::io::RawFd {
+        use std::os::unix::io::AsRawFd as _;
+        match self {
+            Self::Tcp(stream) => stream.as_raw_fd(),
+            Self::Unix(stream) => stream.as_raw_fd(),
+        }
+    }
+
     pub fn set_nonblocking(&self, enabled: bool) -> io::Result<()> {
         match self {
             Self::Tcp(stream) => stream.set_nonblocking(enabled),

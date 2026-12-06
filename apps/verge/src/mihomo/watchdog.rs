@@ -98,7 +98,7 @@ pub(super) fn stop_group(child: &mut Child, timeout: Duration) -> io::Result<()>
         }
         let deadline = Instant::now() + timeout;
         while !exited(child)? && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(2));
         }
         Ok::<_, io::Error>(())
     })();
