@@ -10,7 +10,12 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
-use crate::{i18n::tr, ui::Page, view::MainView};
+use crate::{
+    appearance::{self, metrics},
+    i18n::tr,
+    ui::Page,
+    view::MainView,
+};
 
 use super::components::PageHeader;
 use super::filters::{self, Choice};
@@ -138,9 +143,11 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
                 .flex_1()
                 .min_h_0()
                 .overflow_hidden()
-                .border_t_1()
+                .border_1()
                 .border_color(cx.theme().border)
-                .bg(cx.theme().group_box)
+                .rounded(px(metrics::PANEL_RADIUS))
+                .bg(appearance::well_background(cx))
+                .shadow(appearance::panel_shadows(cx))
                 .p(px(LOG_INSET))
                 .child(
                     v_virtual_list(

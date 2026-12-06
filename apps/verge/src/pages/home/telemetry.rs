@@ -1,6 +1,7 @@
 //! The only dashboard entity invalidated by traffic samples. History is bounded.
 mod chart;
-use crate::pages::components::panel;
+use crate::appearance;
+use crate::pages::components::{inset_well, panel};
 use crate::{
     domain::{MemoryEvent, RealtimeEvent, TrafficEvent},
     format,
@@ -160,24 +161,26 @@ impl Render for Telemetry {
         let maximum = axis.maximum;
         let samples = self.history.clone();
         let colors = [cx.theme().chart_1, cx.theme().chart_2];
-        let grid_color = cx.theme().border.opacity(0.55);
+        let dark = cx.theme().is_dark();
+        let grid_color = cx.theme().border.opacity(if dark { 0.45 } else { 0.65 });
+        let dot_ring_bg = cx.theme().group_box;
         let chart = canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
                 let bounds = chart::plot_bounds(bounds);
-                let mut grid = PathBuilder::stroke(px(1.));
-                for row in 0..=4 {
-                    let y = bounds.top() + bounds.size.height * (row as f32 / 4.);
-                    grid.move_to(point(bounds.left(), y));
-                    grid.line_to(point(bounds.right(), y));
-                }
-                for column in 0..=8 {
-                    let x = bounds.left() + bounds.size.width * (column as f32 / 8.);
-                    grid.move_to(point(x, bounds.top()));
-                    grid.line_to(point(x, bounds.bottom()));
-                }
-                if let Ok(path) = grid.build() {
-                    window.paint_path(path, grid_color);
+                // Minimal Linear/Activity-Monitor horizontal guides only (top, mid, baseline).
+                for row in 0..=2 {
+                    let y = bounds.top() + bounds.size.height * (row as f32 / 2.);
+                    let mut guide = if row == 2 {
+                        PathBuilder::stroke(px(1.))
+                    } else {
+                        PathBuilder::stroke(px(1.)).dash_array(&[px(3.), px(4.)])
+                    };
+                    guide.move_to(point(bounds.left(), y));
+                    guide.line_to(point(bounds.right(), y));
+                    if let Ok(path) = guide.build() {
+                        window.paint_path(path, grid_color);
+                    }
                 }
                 if samples.len() < 2 {
                     return;
@@ -186,12 +189,17 @@ impl Render for Telemetry {
                     samples.iter().map(|sample| sample.down as f64).collect(),
                     samples.iter().map(|sample| sample.up as f64).collect(),
                 ];
-                // Paint both fills before the strokes so neither series obscures the other.
+                // Paint translucent gradient fills before strokes so neither series obscures the other.
                 for (values, color) in series.iter().zip(colors) {
                     let mut area = PathBuilder::fill();
                     chart::curve(&mut area, values, bounds, maximum, HISTORY_SAMPLES, true);
                     if let Ok(path) = area.build() {
-                        window.paint_path(path, color.opacity(0.08));
+                        let fill = linear_gradient(
+                            180.,
+                            linear_color_stop(color.opacity(if dark { 0.22 } else { 0.14 }), 0.),
+                            linear_color_stop(color.opacity(0.0), 1.),
+                        );
+                        window.paint_path(path, fill);
                     }
                 }
                 for (index, (values, color)) in series.iter().zip(colors).enumerate() {
@@ -199,6 +207,19 @@ impl Render for Telemetry {
                     chart::curve(&mut line, values, bounds, maximum, HISTORY_SAMPLES, false);
                     if let Ok(path) = line.build() {
                         window.paint_path(path, color);
+                    }
+                    if let Some(end) = chart::last_point(values, bounds, maximum, HISTORY_SAMPLES) {
+                        let halo = Bounds::new(end - point(px(5.), px(5.)), size(px(10.), px(10.)));
+                        window.paint_quad(
+                            gpui_kit::fill(halo, color.opacity(0.24)).corner_radii(px(5.)),
+                        );
+                        let dot = Bounds::new(end - point(px(3.), px(3.)), size(px(6.), px(6.)));
+                        window.paint_quad(
+                            gpui_kit::fill(dot, color)
+                                .corner_radii(px(3.))
+                                .border_widths(px(1.))
+                                .border_color(dot_ring_bg),
+                        );
                     }
                 }
             },
@@ -214,12 +235,22 @@ impl Render for Telemetry {
                     .h(px(28.))
                     .pb_2()
                     .border_b_1()
-                    .border_color(cx.theme().border)
+                    .border_color(cx.theme().border.opacity(0.8))
                     .justify_between()
-                    .child(div().font_medium().child(tr(lang, "home.traffic")))
                     .child(
                         div()
-                            .text_xs()
+                            .text_sm()
+                            .font_semibold()
+                            .child(tr(lang, "home.traffic")),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py(px(1.))
+                            .rounded(px(5.))
+                            .bg(cx.theme().muted)
+                            .text_size(px(11.))
+                            .font_medium()
                             .text_color(cx.theme().muted_foreground)
                             .child(tr(lang, "home.samples")),
                     ),
@@ -291,6 +322,7 @@ impl Render for Telemetry {
                             .text_xs()
                             .line_height(px(12.))
                             .text_right()
+                            .font_features(appearance::tabular_nums())
                             .text_color(cx.theme().muted_foreground)
                             .children(ticks.into_iter().enumerate().map(|(index, label)| {
                                 div()
@@ -366,20 +398,38 @@ impl Render for Telemetry {
                     .text_color(cx.theme().muted_foreground)
                     .pt_2()
                     .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(format!(
-                        "{} {}",
-                        tr(lang, "home.core_memory"),
-                        self.memory
-                            .as_ref()
-                            .map_or_else(|| "—".into(), |m| format::bytes(m.inuse)),
-                    ))
-                    .child(format!(
-                        "{} {}",
-                        tr(lang, "home.tile.connections"),
-                        self.connections
-                            .map_or_else(|| "—".into(), |n| n.to_string()),
-                    )),
+                    .border_color(cx.theme().border.opacity(0.8))
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(tr(lang, "home.core_memory"))
+                            .child(
+                                div()
+                                    .font_medium()
+                                    .font_features(appearance::tabular_nums())
+                                    .text_color(cx.theme().foreground)
+                                    .child(
+                                        self.memory
+                                            .as_ref()
+                                            .map_or_else(|| "—".into(), |m| format::bytes(m.inuse)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(tr(lang, "home.tile.connections"))
+                            .child(
+                                div()
+                                    .font_medium()
+                                    .font_features(appearance::tabular_nums())
+                                    .text_color(cx.theme().foreground)
+                                    .child(
+                                        self.connections
+                                            .map_or_else(|| "—".into(), |n| n.to_string()),
+                                    ),
+                            ),
+                    ),
             )
     }
 }
@@ -394,6 +444,7 @@ fn traffic_metric(
     cx: &App,
 ) -> impl IntoElement {
     let (color, icon) = style;
+    let dark = cx.theme().is_dark();
     let detail = |label: &'static str, value: String| {
         h_flex()
             .justify_between()
@@ -402,33 +453,39 @@ fn traffic_metric(
             .line_height(px(16.))
             .text_color(cx.theme().muted_foreground)
             .child(label)
-            .child(value)
+            .child(
+                div()
+                    .font_medium()
+                    .font_features(appearance::tabular_nums())
+                    .text_color(cx.theme().foreground.opacity(0.88))
+                    .child(value),
+            )
     };
-    v_flex()
+    inset_well(cx)
         .flex_1()
         .min_w_0()
         .px_3()
-        .py_2()
-        .gap_1()
-        .border_1()
-        .border_color(cx.theme().border)
-        .rounded(px(8.))
+        .py_2p5()
+        .gap_1p5()
         .child(
             h_flex()
                 .gap_2()
                 .text_xs()
+                .font_medium()
                 .line_height(px(16.))
                 .text_color(color)
                 .child(
                     div()
-                        .size(px(24.))
+                        .size(px(22.))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
                         .justify_center()
                         .rounded(px(6.))
-                        .bg(color.opacity(0.08))
-                        .child(Icon::new(icon).size_4()),
+                        .bg(color.opacity(if dark { 0.16 } else { 0.1 }))
+                        .border_1()
+                        .border_color(color.opacity(if dark { 0.3 } else { 0.2 }))
+                        .child(Icon::new(icon).size(px(13.))),
                 )
                 .child(label),
         )
@@ -436,7 +493,8 @@ fn traffic_metric(
             div()
                 .debug_selector(move || format!("traffic-rate-{label}"))
                 .text_2xl()
-                .font_medium()
+                .font_semibold()
+                .font_features(appearance::tabular_nums())
                 .line_height(px(32.))
                 .text_color(color)
                 .child(value),
@@ -446,7 +504,7 @@ fn traffic_metric(
                 .gap_1()
                 .pt_2()
                 .border_t_1()
-                .border_color(cx.theme().border)
+                .border_color(cx.theme().border.opacity(0.7))
                 .child(detail(
                     tr(lang, "home.core_total"),
                     total.map_or_else(|| "—".into(), format::bytes),

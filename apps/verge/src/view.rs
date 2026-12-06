@@ -898,6 +898,7 @@ impl MainView {
                     Button::new("theme-toggle")
                         .ghost()
                         .small()
+                        .rounded(px(6.))
                         .icon(Icon::new(icon).size_4())
                         .accessibility_label(tooltip)
                         .tooltip(tooltip)
@@ -979,6 +980,7 @@ impl Render for MainView {
                             .border_1()
                             .border_color(cx.theme().border)
                             .rounded(px(crate::appearance::metrics::CONTENT_RADIUS))
+                            .shadow(crate::appearance::content_pane_shadows(cx))
                             .overflow_hidden()
                             .when_some(self.state.connection_notice.clone(), |this, message| {
                                 this.child(

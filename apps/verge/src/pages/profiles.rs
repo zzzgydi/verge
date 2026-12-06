@@ -4,7 +4,8 @@ pub(crate) mod scripts;
 mod sheets;
 #[cfg(test)]
 mod tests;
-use super::components::{PageHeader, panel};
+use super::components::{PageHeader, hero_panel, panel, status_pill, tag_pill};
+use crate::appearance;
 use crate::{
     domain::{Profile, ProfileSource, UpdatePolicy},
     format,
@@ -268,26 +269,43 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                         }
                     }),
             );
+        let dark = cx.theme().is_dark();
+        let card = if selected { hero_panel(cx) } else { panel(cx) };
         list = list.child(
-            panel(cx)
-                .id(SharedString::from(format!("profile-{}", id.as_str())))
+            card.id(SharedString::from(format!("profile-{}", id.as_str())))
                 .p_0()
                 .gap_0()
                 .overflow_hidden()
                 .when(selected, |card| {
                     card.border_color(cx.theme().list_active_border)
-                        .bg(cx.theme().list_active)
                 })
                 .child(
                     h_flex()
-                        .px_3()
+                        .px_4()
                         .py_3()
-                        .gap_4()
+                        .gap_3()
                         .child(
                             div()
-                                .size_8()
+                                .size(px(36.))
                                 .flex_shrink_0()
-                                .text_color(cx.theme().muted_foreground)
+                                .rounded(px(8.))
+                                .border_1()
+                                .when(selected, |el| {
+                                    el.bg(appearance::emblem_surface(cx))
+                                        .border_color(
+                                            cx.theme().list_active_border.opacity(if dark {
+                                                0.5
+                                            } else {
+                                                0.7
+                                            }),
+                                        )
+                                        .text_color(cx.theme().primary)
+                                })
+                                .when(!selected, |el| {
+                                    el.bg(cx.theme().muted)
+                                        .border_color(cx.theme().border.opacity(0.8))
+                                        .text_color(cx.theme().muted_foreground)
+                                })
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -297,7 +315,7 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                                     } else {
                                         IconName::File
                                     })
-                                    .size_5(),
+                                    .size_4(),
                                 ),
                         )
                         .child(
@@ -308,40 +326,35 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                                 .child(
                                     div()
                                         .text_base()
-                                        .font_medium()
+                                        .font_semibold()
                                         .truncate()
                                         .child(profile.name.clone()),
                                 )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(source),
-                                ),
+                                .child(h_flex().gap_2().child(tag_pill(source, selected, cx))),
                         )
                         .when(selected, |row| {
-                            row.child(
-                                h_flex()
-                                    .gap_2()
-                                    .text_xs()
-                                    .child(div().size(px(6.)).rounded_full().bg(cx.theme().success))
-                                    .child(tr(lang, "profiles.current")),
-                            )
+                            row.child(status_pill(
+                                cx.theme().success,
+                                tr(lang, "profiles.current"),
+                                cx,
+                            ))
                         }),
                 )
                 .child(
                     h_flex()
-                        .px_3()
+                        .px_4()
                         .py_2()
                         .gap_3()
                         .flex_wrap()
+                        .bg(appearance::well_background(cx))
                         .border_t_1()
-                        .border_color(cx.theme().border)
+                        .border_color(cx.theme().border.opacity(0.8))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(160.))
                                 .text_xs()
+                                .font_features(appearance::tabular_nums())
                                 .text_color(cx.theme().muted_foreground)
                                 .child(policy_summary(lang, profile)),
                         )

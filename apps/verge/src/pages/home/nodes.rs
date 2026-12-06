@@ -67,23 +67,66 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> impl IntoEl
         &view.state.delays,
         &view.state.delay_errors,
     );
+    let total = summary.total();
     let row = |key: &'static str, count: usize, color: Hsla| {
         h_flex()
             .h(px(24.))
             .gap_2()
             .text_xs()
             .child(div().size(px(6.)).rounded_full().bg(color))
-            .child(div().flex_1().child(tr(lang, key)))
-            .child(div().font_medium().child(count.to_string()))
+            .child(
+                div()
+                    .flex_1()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr(lang, key)),
+            )
+            .child(
+                div()
+                    .font_semibold()
+                    .font_features(crate::appearance::tabular_nums())
+                    .child(count.to_string()),
+            )
     };
+    let bar_segments = [
+        (summary.low, cx.theme().success),
+        (summary.slow, cx.theme().warning),
+        (summary.failed, cx.theme().danger),
+        (summary.untested, cx.theme().muted_foreground.opacity(0.45)),
+    ];
+    let distribution_bar = h_flex()
+        .w_full()
+        .h(px(6.))
+        .rounded_full()
+        .overflow_hidden()
+        .bg(cx.theme().muted)
+        .gap(px(1.))
+        .when(total > 0, |bar| {
+            bar.children(
+                bar_segments
+                    .into_iter()
+                    .filter(|(count, _)| *count > 0)
+                    .map(|(count, color)| {
+                        div()
+                            .h_full()
+                            .flex_grow(count as f32)
+                            .min_w(px(3.))
+                            .bg(color)
+                    }),
+            )
+        });
     panel(cx)
         .debug_selector(|| "home-nodes-panel".into())
-        .gap_1()
+        .gap_2()
         .child(
             h_flex()
                 .h(px(24.))
                 .justify_between()
-                .child(div().font_medium().child(tr(lang, "home.node_latency")))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .child(tr(lang, "home.node_latency")),
+                )
                 .child(
                     Button::new("home-view-nodes")
                         .small()
@@ -94,6 +137,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> impl IntoEl
                         .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Proxies, cx))),
                 ),
         )
+        .child(distribution_bar)
         .child(
             v_flex()
                 .child(row("home.nodes_low", summary.low, cx.theme().success))
@@ -109,15 +153,24 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> impl IntoEl
             h_flex()
                 .pt_2()
                 .border_t_1()
-                .border_color(cx.theme().border)
+                .border_color(cx.theme().border.opacity(0.8))
                 .justify_between()
                 .text_xs()
-                .child(tr(lang, "home.nodes_total"))
-                .child(summary.total().to_string()),
+                .child(
+                    div()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr(lang, "home.nodes_total")),
+                )
+                .child(
+                    div()
+                        .font_semibold()
+                        .font_features(crate::appearance::tabular_nums())
+                        .child(total.to_string()),
+                ),
         )
         .child(
             div()
-                .text_xs()
+                .text_size(px(11.))
                 .text_color(cx.theme().muted_foreground)
                 .child(tr(lang, "home.nodes_evidence")),
         )

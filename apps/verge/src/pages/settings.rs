@@ -8,6 +8,7 @@ use crate::ui::UiAction;
 use components::{SettingsSection, field, v_form};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, NumberInput},
@@ -507,34 +508,44 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
             IconName::Settings,
         ),
     ];
-    let tabs = h_flex()
-        .flex_shrink_0()
-        .gap_2()
-        .pb_2()
-        .border_b_1()
-        .border_color(cx.theme().border)
-        .children(categories.map(|(category, label, icon)| {
-            Button::new(format!("settings-category-{label}"))
-                .debug_selector(move || format!("settings-category-{label}"))
-                .label(tr(lang, label))
-                .icon(Icon::new(icon).size_4())
-                .small()
-                .h(px(crate::appearance::metrics::COMPACT_CONTROL))
-                .ghost()
-                .selected(view.settings_category == category)
-                .when(view.settings_category == category, |button| {
-                    button
-                        .bg(cx.theme().list_active)
-                        .text_color(cx.theme().accent_foreground)
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.settings_category = category;
-                    if category == SettingsCategory::Ai {
-                        this.dispatch(UiAction::Ai(crate::ai::AiCommand::GetState), cx);
-                    }
-                    cx.notify();
-                }))
-        }));
+    let tabs = h_flex().flex_shrink_0().child(
+        h_flex()
+            .p(px(3.))
+            .gap(px(2.))
+            .rounded(px(9.))
+            .bg(cx.theme().muted)
+            .border_1()
+            .border_color(cx.theme().border)
+            .children(categories.map(|(category, label, icon)| {
+                let active = view.settings_category == category;
+                Button::new(format!("settings-category-{label}"))
+                    .debug_selector(move || format!("settings-category-{label}"))
+                    .label(tr(lang, label))
+                    .icon(Icon::new(icon).size_4())
+                    .small()
+                    .h(px(crate::appearance::metrics::COMPACT_CONTROL))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(gpui_kit::transparent_black())
+                    .ghost()
+                    .selected(active)
+                    .when(active, |button| {
+                        button
+                            .bg(cx.theme().group_box)
+                            .border_color(cx.theme().list_active_border.opacity(0.75))
+                            .shadow(crate::appearance::elevated_pill_shadows(cx))
+                            .text_color(cx.theme().accent_foreground)
+                            .font_medium()
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings_category = category;
+                        if category == SettingsCategory::Ai {
+                            this.dispatch(UiAction::Ai(crate::ai::AiCommand::GetState), cx);
+                        }
+                        cx.notify();
+                    }))
+            })),
+    );
     if view.settings_category == SettingsCategory::Ai {
         return v_flex()
             .h_full()

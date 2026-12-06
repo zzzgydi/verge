@@ -14,7 +14,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, Context, Div, ElementId, IntoElement, ParentElement as _, RenderOnce,
-    SharedString, Styled, Window, div, prelude::FluentBuilder as _,
+    SharedString, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::view::MainView;
@@ -92,21 +92,36 @@ impl EmptyState {
 
 impl RenderOnce for EmptyState {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let dark = cx.theme().is_dark();
         gpui_kit::component::v_flex()
             .w_full()
             .items_center()
             .justify_center()
-            .gap_2()
+            .gap_3()
             .py_12()
             .child(
-                Icon::new(self.icon)
-                    .size_8()
-                    .text_color(cx.theme().muted_foreground),
+                div()
+                    .size(px(52.))
+                    .rounded(px(14.))
+                    .bg(crate::appearance::emblem_surface(cx))
+                    .border_1()
+                    .border_color(cx.theme().list_active_border.opacity(if dark {
+                        0.4
+                    } else {
+                        0.55
+                    }))
+                    .shadow(crate::appearance::panel_shadows(cx))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::new(self.icon).size_6().text_color(cx.theme().primary)),
             )
-            .child(div().text_sm().font_semibold().child(self.title))
+            .child(div().text_base().font_semibold().child(self.title))
             .child(
                 div()
+                    .max_w(px(360.))
                     .text_sm()
+                    .text_center()
                     .text_color(cx.theme().muted_foreground)
                     .child(self.description),
             )

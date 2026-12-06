@@ -1,4 +1,6 @@
 use super::*;
+use crate::appearance::{self, metrics};
+use crate::pages::components::{inset_well, tag_pill};
 use gpui_kit::component::{Icon, IconName};
 
 const CHAT_WIDTH: f32 = 780.;
@@ -31,14 +33,11 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
     ) || ai.operation.is_none();
     let mut header = PageHeader::new(tr(lang, "ai.title"));
     if ready {
-        header = header.child(
-            div()
-                .max_w(px(200.))
-                .truncate()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(ai.config.model.clone()),
-        );
+        header = header.child(div().max_w(px(220.)).overflow_hidden().child(tag_pill(
+            ai.config.model.clone(),
+            true,
+            cx,
+        )));
     }
     header = header
         .child(
@@ -111,19 +110,29 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
             )
     });
     let mut content = v_flex().w_full().min_w_0().gap_6();
+    let dark = cx.theme().is_dark();
     if ai.messages.is_empty() && ai.proposals.is_empty() {
         let mut welcome = v_flex()
             .w_full()
             .gap_4()
-            .py_6()
+            .py_8()
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size_10()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(Icon::new(IconName::Bot).size_5()),
+                    .size(px(48.))
+                    .rounded(px(12.))
+                    .bg(appearance::emblem_surface(cx))
+                    .border_1()
+                    .border_color(cx.theme().list_active_border.opacity(if dark {
+                        0.5
+                    } else {
+                        0.68
+                    }))
+                    .shadow(appearance::panel_shadows(cx))
+                    .text_color(cx.theme().primary)
+                    .child(Icon::new(IconName::Bot).size_6()),
             )
             .child(div().text_xl().font_semibold().child(tr(
                 lang,
@@ -173,10 +182,16 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                 starters = starters.child(
                     Button::new(("ai-starter", index))
                         .debug_selector(move || format!("ai-starter-{index}"))
+                        .ghost()
                         .flex_1()
                         .min_w_0()
-                        .h(px(40.))
-                        .icon(icon)
+                        .h(px(44.))
+                        .rounded(px(8.))
+                        .bg(cx.theme().group_box)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .shadow(appearance::panel_shadows(cx))
+                        .icon(Icon::new(icon).size_4().text_color(cx.theme().primary))
                         .label(tr(lang, title))
                         .accessibility_label(tr(lang, prompt))
                         .tooltip(tr(lang, prompt))
@@ -220,8 +235,14 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                 .px_4()
                 .pr_12()
                 .py_3()
-                .rounded(px(8.))
-                .bg(cx.theme().muted)
+                .rounded(px(10.))
+                .bg(cx.theme().list_active)
+                .border_1()
+                .border_color(
+                    cx.theme()
+                        .list_active_border
+                        .opacity(if dark { 0.45 } else { 0.65 }),
+                )
                 .child(
                     div()
                         .text_sm()
@@ -229,17 +250,38 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                         .child(message.text.clone()),
                 );
         } else {
-            block = block
-                .flex_1()
-                .child(div().text_sm().font_medium().child("Verge"));
+            block = block.flex_1().child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .size(px(20.))
+                            .rounded(px(6.))
+                            .bg(appearance::emblem_surface(cx))
+                            .border_1()
+                            .border_color(cx.theme().list_active_border.opacity(0.5))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                svg()
+                                    .path("branding/logo.svg")
+                                    .size(px(12.))
+                                    .text_color(cx.theme().primary),
+                            ),
+                    )
+                    .child(div().text_sm().font_semibold().child("Verge")),
+            );
             if !message.reasoning.is_empty() {
                 let open = form.reasoning_open(index, &message.text);
-                let mut reasoning = v_flex()
+                let mut reasoning = inset_well(cx)
                     .min_w_0()
                     .gap_2()
+                    .px_3()
+                    .py_2()
                     .border_l_2()
-                    .border_color(cx.theme().border)
-                    .pl_3()
+                    .border_color(cx.theme().list_active_border.opacity(0.75))
                     .child(
                         h_flex().child(
                             Button::new(("ai-reasoning", index))
@@ -589,9 +631,11 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                     .debug_selector(|| "ai-composer".into())
                     .w_full()
                     .max_w(px(CHAT_WIDTH))
+                    .bg(cx.theme().group_box)
                     .border_1()
                     .border_color(cx.theme().border)
-                    .rounded(px(8.))
+                    .rounded(px(metrics::PANEL_RADIUS))
+                    .shadow(appearance::panel_shadows(cx))
                     .p_3()
                     .gap_2()
                     .child(

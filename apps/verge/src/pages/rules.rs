@@ -1,5 +1,6 @@
-use super::components::PageHeader;
+use super::components::{PageHeader, tag_pill};
 use super::filters::{self, Choice};
+use crate::appearance::{self, metrics};
 use crate::ui::Page;
 use crate::{domain::ProviderKind, i18n::tr, ui::UiAction, view::MainView};
 use gpui_kit::component::{
@@ -118,36 +119,46 @@ pub fn render(view: &mut MainView, cx: &mut Context<MainView>) -> AnyElement {
                         .gap_3()
                         .overflow_hidden();
                     match row {
-                        RuleRow::Providers | RuleRow::Rules => base
-                            .font_medium()
-                            .text_sm()
-                            .child(if matches!(row, RuleRow::Providers) {
-                                format!(
-                                    "{}   {} / {}",
-                                    tr(lang, "rules.providers"),
-                                    provider_count,
-                                    this.state.providers.len()
-                                )
-                            } else {
-                                format!(
-                                    "{}   {} / {}",
-                                    tr(lang, "rules.section"),
-                                    rule_count,
-                                    this.state.rules.len()
-                                )
-                            })
-                            .into_any_element(),
+                        RuleRow::Providers | RuleRow::Rules => {
+                            base.font_semibold()
+                                .text_sm()
+                                .font_features(appearance::tabular_nums())
+                                .child(if matches!(row, RuleRow::Providers) {
+                                    h_flex().gap_2().child(tr(lang, "rules.providers")).child(
+                                        tag_pill(
+                                            format!(
+                                                "{provider_count} / {}",
+                                                this.state.providers.len()
+                                            ),
+                                            false,
+                                            cx,
+                                        ),
+                                    )
+                                } else {
+                                    h_flex().gap_2().child(tr(lang, "rules.section")).child(
+                                        tag_pill(
+                                            format!("{rule_count} / {}", this.state.rules.len()),
+                                            false,
+                                            cx,
+                                        ),
+                                    )
+                                })
+                                .into_any_element()
+                        }
                         RuleRow::Provider(ix) => {
                             let provider = &this.state.providers[ix];
                             let name = provider.name.clone();
                             let kind = provider.kind;
                             div()
                                 .h(row.height())
+                                .px_3()
                                 .pb_2()
                                 .child(
                                     base.h(px(56.))
-                                        .rounded(px(6.))
-                                        .bg(cx.theme().muted.opacity(0.5))
+                                        .rounded(px(8.))
+                                        .bg(appearance::well_background(cx))
+                                        .border_1()
+                                        .border_color(cx.theme().border.opacity(0.8))
                                         .justify_between()
                                         .child(
                                             v_flex()
@@ -155,11 +166,16 @@ pub fn render(view: &mut MainView, cx: &mut Context<MainView>) -> AnyElement {
                                                 .min_w_0()
                                                 .gap_1()
                                                 .child(
-                                                    div().text_sm().truncate().child(name.clone()),
+                                                    div()
+                                                        .text_sm()
+                                                        .font_medium()
+                                                        .truncate()
+                                                        .child(name.clone()),
                                                 )
                                                 .child(
                                                     div()
                                                         .text_xs()
+                                                        .font_features(appearance::tabular_nums())
                                                         .text_color(cx.theme().muted_foreground)
                                                         .truncate()
                                                         .child(format!(
@@ -205,9 +221,11 @@ pub fn render(view: &mut MainView, cx: &mut Context<MainView>) -> AnyElement {
                         }
                         RuleRow::Columns => base
                             .text_xs()
+                            .font_medium()
                             .text_color(cx.theme().muted_foreground)
-                            .border_b_1()
-                            .border_color(cx.theme().border)
+                            .bg(appearance::well_background(cx))
+                            .border_y_1()
+                            .border_color(cx.theme().border.opacity(0.8))
                             .child(div().w(px(160.)).child(tr(lang, "rules.column.type")))
                             .child(div().flex_1().child(tr(lang, "rules.column.match")))
                             .child(div().w(px(150.)).child(tr(lang, "rules.column.target")))
@@ -237,10 +255,10 @@ pub fn render(view: &mut MainView, cx: &mut Context<MainView>) -> AnyElement {
                                         })
                                         .w(px(160.))
                                         .flex_shrink_0()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .truncate()
-                                        .child(rule.kind.clone()),
+                                        .overflow_hidden()
+                                        .flex()
+                                        .items_center()
+                                        .child(tag_pill(rule.kind.clone(), false, cx)),
                                 )
                                 .child(
                                     div()
@@ -267,6 +285,8 @@ pub fn render(view: &mut MainView, cx: &mut Context<MainView>) -> AnyElement {
                                         .w(px(150.))
                                         .flex_shrink_0()
                                         .truncate()
+                                        .text_xs()
+                                        .font_medium()
                                         .child(rule.proxy.clone()),
                                 )
                                 .child(
@@ -351,6 +371,11 @@ pub fn render(view: &mut MainView, cx: &mut Context<MainView>) -> AnyElement {
                 .flex_1()
                 .min_h_0()
                 .overflow_hidden()
+                .bg(cx.theme().group_box)
+                .border_1()
+                .border_color(cx.theme().border)
+                .rounded(px(metrics::PANEL_RADIUS))
+                .shadow(appearance::panel_shadows(cx))
                 .child(list)
                 .child(Scrollbar::vertical(&view.rule_scroll))
                 .into_any_element()

@@ -57,61 +57,98 @@ impl MainView {
         let collapsed = self.sidebar_collapsed;
         let expanded = if collapsed { 0. } else { 1. };
         let lang = self.lang();
-        let navigation =
-            v_flex()
-                .gap_1()
-                .children(ENTRIES.into_iter().map(|(page, label, icon)| {
-                    Button::new(format!("nav-{page:?}"))
-                        .debug_selector(move || format!("nav-{page:?}"))
-                        .ghost()
+        let dark = cx.theme().is_dark();
+        let mut navigation = v_flex().gap(px(3.));
+        for (index, (page, label, icon)) in ENTRIES.into_iter().enumerate() {
+            if index == 6 {
+                navigation = navigation.child(
+                    div()
+                        .h(px(1.))
+                        .mx_2()
+                        .my_1()
+                        .bg(cx.theme().border.opacity(if dark { 0.85 } else { 0.9 })),
+                );
+            }
+            let active = self.state.page == page;
+            let button = Button::new(format!("nav-{page:?}"))
+                .debug_selector(move || format!("nav-{page:?}"))
+                .ghost()
+                .w_full()
+                .h(px(crate::appearance::metrics::NAV_ROW))
+                // Leave room for the icon and button borders when collapsed.
+                .px(px(11.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(gpui_kit::transparent_black())
+                .text_color(if active {
+                    cx.theme().foreground
+                } else {
+                    cx.theme().sidebar_foreground
+                })
+                .accessibility_label(tr(lang, label))
+                .toggled(active)
+                .child(
+                    h_flex()
                         .w_full()
-                        .h(px(crate::appearance::metrics::NAV_ROW))
-                        // Leave room for the icon and button borders when collapsed.
-                        .px(px(13.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(gpui_kit::transparent_black())
-                        .text_color(cx.theme().foreground)
-                        .accessibility_label(tr(lang, label))
-                        .toggled(self.state.page == page)
-                        .child(
-                            h_flex()
-                                .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(Icon::new(icon).size(px(17.)).flex_shrink_0().text_color(
+                            if active {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().sidebar_foreground
+                            },
+                        ))
+                        .child(reveal(
+                            div()
+                                .flex_1()
                                 .min_w_0()
                                 .overflow_hidden()
-                                .child(Icon::new(icon).size(px(18.)).flex_shrink_0())
-                                .child(reveal(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_size(px(14.))
-                                        .child(tr(lang, label)),
-                                    SharedString::from(format!("sidebar-label-{page:?}")),
-                                    expanded,
-                                ))
-                                .with_spring(
-                                    SharedString::from(format!("sidebar-label-gap-{page:?}")),
-                                    sidebar_motion(12. * expanded),
-                                    |row, gap| row.gap(px(gap.max(0.))),
-                                ),
-                        )
-                        .when(self.state.page == page, |button| {
-                            button
-                                .bg(cx.theme().list_active)
-                                .text_color(cx.theme().accent_foreground)
-                                .font_medium()
-                        })
-                        .tooltip(tr(lang, label))
-                        .on_click(cx.listener(move |this, _, _, cx| this.navigate(page, cx)))
+                                .whitespace_nowrap()
+                                .text_size(px(13.5))
+                                .child(tr(lang, label)),
+                            SharedString::from(format!("sidebar-label-{page:?}")),
+                            expanded,
+                        ))
+                        .with_spring(
+                            SharedString::from(format!("sidebar-label-gap-{page:?}")),
+                            sidebar_motion(11. * expanded),
+                            |row, gap| row.gap(px(gap.max(0.))),
+                        ),
+                )
+                .when(active, |button| {
+                    button
+                        .bg(cx.theme().sidebar_accent)
+                        .border_color(cx.theme().list_active_border.opacity(if dark {
+                            0.5
+                        } else {
+                            0.7
+                        }))
+                        .shadow(crate::appearance::elevated_pill_shadows(cx))
+                        .font_medium()
+                })
+                .tooltip(tr(lang, label))
+                .on_click(cx.listener(move |this, _, _, cx| this.navigate(page, cx)));
+            navigation =
+                navigation.child(div().relative().w_full().child(button).when(active, |row| {
+                    row.child(
+                        div()
+                            .absolute()
+                            .left(px(2.))
+                            .top(px(9.))
+                            .bottom(px(9.))
+                            .w(px(3.))
+                            .rounded_full()
+                            .bg(cx.theme().primary),
+                    )
                 }));
+        }
         v_flex()
             .id("verge-sidebar")
             .debug_selector(|| "verge-sidebar".into())
             .h_full()
             .flex_shrink_0()
-            .px(px(4.))
+            .px(px(6.))
             .bg(cx.theme().sidebar)
             .overflow_hidden()
             .gap_2()
@@ -120,26 +157,43 @@ impl MainView {
                     .h(px(56.))
                     .w_full()
                     .flex_shrink_0()
-                    .px(px(8.))
+                    .px(px(6.))
                     .child(reveal(
                         h_flex()
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
-                            .gap_2()
+                            .gap_2p5()
                             .whitespace_nowrap()
                             .child(
-                                svg()
-                                    .path("branding/logo.svg")
-                                    .size_6()
+                                div()
+                                    .size(px(28.))
                                     .flex_shrink_0()
-                                    .text_color(cx.theme().primary),
+                                    .rounded(px(8.))
+                                    .bg(crate::appearance::emblem_surface(cx))
+                                    .border_1()
+                                    .border_color(cx.theme().list_active_border.opacity(if dark {
+                                        0.48
+                                    } else {
+                                        0.65
+                                    }))
+                                    .shadow(crate::appearance::elevated_pill_shadows(cx))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        svg()
+                                            .path("branding/logo.svg")
+                                            .size(px(17.))
+                                            .text_color(cx.theme().primary),
+                                    ),
                             )
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_lg()
+                                    .text_base()
                                     .font_semibold()
+                                    .text_color(cx.theme().foreground)
                                     .child("Verge"),
                             ),
                         "sidebar-brand",

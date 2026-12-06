@@ -1,12 +1,26 @@
-use gpui_kit::{Bounds, PathBuilder, Pixels, point, px};
+use gpui_kit::{Bounds, PathBuilder, Pixels, Point, point, px};
 
 pub(super) fn series_stroke(upload: bool) -> PathBuilder {
-    let line = PathBuilder::stroke(px(1.75));
+    let line = PathBuilder::stroke(px(2.));
     if upload {
         line.dash_array(&[px(6.), px(4.)])
     } else {
         line
     }
+}
+
+pub(super) fn last_point(
+    values: &[f64],
+    bounds: Bounds<Pixels>,
+    maximum: f64,
+    capacity: usize,
+) -> Option<Point<Pixels>> {
+    let &last = values.last()?;
+    if values.len() < 2 || capacity < 2 {
+        return None;
+    }
+    let y = bounds.bottom() - bounds.size.height * (last / maximum) as f32;
+    Some(point(bounds.right(), y))
 }
 
 pub(super) struct Axis {
@@ -114,8 +128,8 @@ pub(super) fn curve(
 
 pub(super) fn plot_bounds(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
     Bounds::new(
-        bounds.origin + point(px(1.), px(2.)),
-        bounds.size - gpui_kit::size(px(2.), px(4.)),
+        bounds.origin + point(px(2.), px(4.)),
+        bounds.size - gpui_kit::size(px(6.), px(8.)),
     )
 }
 

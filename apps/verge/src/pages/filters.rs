@@ -1,12 +1,8 @@
 //! Local display filters. No filter changes subscriptions or backend data.
-use std::{
-    borrow::Cow,
-    cmp::Ordering,
-    collections::HashSet,
-};
+use std::{borrow::Cow, cmp::Ordering, collections::HashSet};
 
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
@@ -90,9 +86,7 @@ impl QueryTerms {
     }
 
     fn any_in(&self, field: &str) -> bool {
-        self.0
-            .iter()
-            .any(|term| contains_ignore_case(field, term))
+        self.0.iter().any(|term| contains_ignore_case(field, term))
     }
 }
 
@@ -130,9 +124,7 @@ impl PreparedRuleFilter<'_> {
     pub fn matches(&self, rule: &RuleEntry) -> bool {
         self.filter.kind.as_ref().is_none_or(|v| v == &rule.kind)
             && self.filter.target.as_ref().is_none_or(|v| v == &rule.proxy)
-            && self
-                .terms
-                .all_in(&[&rule.kind, &rule.payload, &rule.proxy])
+            && self.terms.all_in(&[&rule.kind, &rule.payload, &rule.proxy])
     }
     pub fn matches_provider(&self, provider: &ProviderSummary) -> bool {
         self.filter.kind.is_none()
@@ -388,7 +380,15 @@ pub fn search(input: &Entity<InputState>, id: &'static str) -> impl IntoElement 
 
 pub fn count(visible: usize, total: usize, cx: &Context<MainView>) -> impl IntoElement {
     div()
+        .px_2()
+        .py(px(2.))
+        .rounded(px(6.))
+        .bg(cx.theme().muted)
+        .border_1()
+        .border_color(cx.theme().border.opacity(0.75))
         .text_xs()
+        .font_medium()
+        .font_features(crate::appearance::tabular_nums())
         .text_color(cx.theme().muted_foreground)
         .child(format!("{visible} / {total}"))
 }

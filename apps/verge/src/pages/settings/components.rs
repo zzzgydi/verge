@@ -1,3 +1,4 @@
+use crate::appearance::{self, metrics};
 use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::*;
 
@@ -97,21 +98,32 @@ impl ParentElement for SettingsSection {
     }
 }
 impl RenderOnce for SettingsSection {
-    fn render(self, _: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         v_flex()
             .w_full()
             .id(self.id.unwrap_or("settings-section".into()))
-            .gap_1()
+            .gap_2()
             .px_0()
-            .py_2()
+            .py_1()
             .child(
                 div()
-                    .py_2()
-                    .text_base()
-                    .line_height(px(24.))
-                    .font_medium()
+                    .px_1()
+                    .text_xs()
+                    .line_height(px(18.))
+                    .font_semibold()
+                    .text_color(cx.theme().muted_foreground)
                     .child(self.title),
             )
-            .children(self.children)
+            .child(
+                v_flex()
+                    .w_full()
+                    .overflow_hidden()
+                    .bg(cx.theme().group_box)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(px(metrics::PANEL_RADIUS))
+                    .shadow(appearance::panel_shadows(cx))
+                    .child(v_flex().w_full().px_4().mb(px(-1.)).children(self.children)),
+            )
     }
 }

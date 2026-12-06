@@ -7,9 +7,10 @@ one, follow this document. Technical integration details live in
 
 ## Product And Platform
 
-Verge is a native macOS network utility, not a web dashboard. Aim for the clarity
-of Finder, Notes, Reminders and System Settings: precise controls, readable data,
-quiet surfaces and predictable keyboard interaction.
+Verge is a native macOS network utility with a precision desktop craft inspired
+by Linear, Raycast and Apple's native utilities: deep tonal surface hierarchy,
+crisp hairline borders, subtle micro-elevation, tabular telemetry typography and
+predictable keyboard interaction.
 
 The application uses Rust and GPUI Kit. Preserve this architecture, existing
 functionality, retained state and typed daemon actions. SwiftUI is a reference
@@ -19,17 +20,21 @@ the baseline; do not require a newer appearance API to use the app.
 
 ## Visual Direction
 
-- Make typography, alignment and grouping do most of the work. Prefer a separator
-  to another enclosing card. One rounded content pane is the window's main surface;
-  do not add another decorative wrapper around each page.
-- Use opaque, neutral content surfaces. The sidebar and title bar form a continuous
-  neutral frame, without a divider between them. Keep brand purple for selected
-  controls, links and a few identifying icons, not the entire background.
-- No decorative gradients, large shadows, oversized radii or glass content cards.
-  Liquid Glass is optional for system-owned navigation and controls on supported
-  macOS versions. Do not imitate it with stacked blur or transparent GPUI panels.
+- Build depth through deliberate tonal steps: a deep obsidian (dark) or cool
+  alabaster (light) outer window frame, an elevated main workspace canvas, crisp
+  cards with hairline borders and micro-shadows (including subtle 1px top inner
+  specular highlights in dark mode), and recessed inset wells inside cards to
+  avoid heavy double-boxed borders.
+- Use restrained ambient violet gradients only for focal hero surfaces, brand
+  emblems and translucent chart area fills; keep data surfaces quiet, opaque and
+  legible. Keep brand violet for selected controls, active rail indicators, links
+  and primary accents, not saturated backgrounds.
+- Keep radii disciplined (6–12px), shadows micro and grounded, and surfaces free
+  of loud neon glows or faux glass blur panels.
 - Use the system UI typeface supplied by GPUI on macOS. No bundled display font.
-  Use monospaced text for source, addresses and logs when useful.
+  Enable OpenType tabular numerals (`tnum`) on live rates, latencies, ports and
+  counters so numbers never jitter. Use monospaced text for ports, versions,
+  source, addresses and logs when useful.
 - Keep useful data visible, not ornamental placeholders. A missing value is
   unknown, not zero. Never draw fabricated traffic or invent successful checks.
 
@@ -44,7 +49,7 @@ All dimensions are logical pixels. `appearance::metrics` owns shared values.
 | Page title / section title | 20 semibold / 14-16 medium |
 | Primary metric | 24 medium |
 | Page inset / section gap | 20 / 16 |
-| Group inset / radius | 16 / 8 |
+| Group inset / radius | 16 / 10 |
 | Main content pane radius / right and bottom inset | 12 / 8 |
 | Control radius | 6 |
 | Header / control / compact action height | 32 / 32 / 28 |
@@ -82,18 +87,20 @@ The reference image informs information order, not its decorative treatment.
    metadata may occupy a separate row; controls must never overlap.
 2. Traffic is the main column. Put the chart before rate details, with a clear
    sample-window label, numbered scale and download/upload legend. Use thin,
-   shape-preserving smooth curves and subtle area fills over a light grid. Curves
-   must pass through the original samples without inventing peaks or negative
-   values; never average away real spikes. Download and upload each use one compact
-   summary group with a direction icon, rate, total and recent peak. Memory and
-   connections remain compact supporting metrics. Sampling stays bounded and only
-   invalidates the retained telemetry entity.
+   shape-preserving smooth curves with vertical gradient area fills and live
+   endpoint markers over minimal horizontal hairline guides. Curves must pass
+   through the original samples without inventing peaks or negative values; never
+   average away real spikes. Download and upload each use one compact recessed
+   summary well with a direction icon, tabular rate, total and recent peak.
+   Memory and connections remain compact supporting metrics. Sampling stays
+   bounded and only invalidates the retained telemetry entity.
 3. A narrower supporting column shows observed node latency and current routes.
    Deduplicate nodes, exclude groups, hidden entries and built-in outbounds, and
-   explicitly count untested nodes. A previous successful delay is not proof of
-   current network health. State the thresholds and that these are latest samples.
-   Route names truncate with full-text tooltips, including protocol capabilities;
-   show at most two routes and provide View All to open the proxy page.
+   explicitly count untested nodes, paired with a proportional distribution bar.
+   A previous successful delay is not proof of current network health. State the
+   thresholds and that these are latest samples. Route names truncate with
+   full-text tooltips, including protocol capabilities; show at most two routes in
+   compact inset rows and provide View All to open the proxy page.
 4. Keep Check Network and Optimize as real, distinct actions. Reports preserve
    incomplete evidence, probe consent, cancel/retry, history and separate write
    confirmation. Do not silently start tests just to populate the overview.
@@ -109,7 +116,7 @@ Axis labels stay on one line, with enough measured width for the largest tick.
 
 | Page | Pattern |
 | --- | --- |
-| Proxies | Disclosure groups and compact selectable node rows. Use an explicit checkmark and focus ring; no shadows or thick borders on every idle row. Keep search, sort and delay actions reachable. |
+| Proxies | Route workbench with global search, batch test/stop, expand/collapse pair, quick group-jump pills with fleet health summary, and a Global exit banner. Disclosure groups show resolved leaf chains, live active latency, mini health bars, and inline test/locate controls above a recessed 40px group command bar (test/stop with progress, one-click pick fastest, filter with match count, sort, UDP-only, hide unavailable) and tree-guided 64px selectable node cards with signal-strength latency pills and context actions. |
 | Profiles | A compact document list with restrained selected treatment, source/update metadata and existing actions. No large decorative icon tiles. |
 | Rules | A virtualized data list with thin row separators and compact provider sections. Preserve full-value tooltips and copy actions. |
 | Connections | A native-style table with column alignment, useful counts, filtering and reachable close/detail actions. Preserve user column widths. |

@@ -2,7 +2,8 @@ mod nodes;
 pub mod optimization;
 pub mod telemetry;
 
-use super::components::{PageHeader, panel};
+use super::components::{PageHeader, hero_panel, inset_well, panel, status_pill, tag_pill};
+use crate::appearance;
 use crate::domain::{ProfileSource, RunMode};
 use crate::ui::{CoreStatus, Page, UiAction};
 use crate::{
@@ -49,8 +50,9 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
     );
     let proxy_available =
         view.state.runtime_settings.is_some() || view.state.system_proxy_enabled();
+    let dark = cx.theme().is_dark();
 
-    let connection = panel(cx)
+    let connection = hero_panel(cx)
         .debug_selector(|| "home-configuration".into())
         .gap_4()
         .child(
@@ -58,14 +60,22 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
                 .gap_3()
                 .child(
                     div()
-                        .size(px(48.))
-                        .rounded(px(8.))
-                        .bg(cx.theme().accent)
+                        .size(px(44.))
+                        .flex_shrink_0()
+                        .rounded(px(10.))
+                        .bg(appearance::emblem_surface(cx))
+                        .border_1()
+                        .border_color(cx.theme().list_active_border.opacity(if dark {
+                            0.5
+                        } else {
+                            0.65
+                        }))
+                        .shadow(appearance::elevated_pill_shadows(cx))
                         .text_color(cx.theme().primary)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(Icon::new(IconName::Globe).size_6()),
+                        .child(Icon::new(IconName::Globe).size_5()),
                 )
                 .child(
                     v_flex()
@@ -74,7 +84,8 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
                         .gap_1()
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(11.))
+                                .font_medium()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(tr(
                                     lang,
@@ -91,7 +102,7 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
                                 .debug_selector(|| "home-profile-name".into())
                                 .line_height(px(24.))
                                 .text_xl()
-                                .font_medium()
+                                .font_semibold()
                                 .truncate()
                                 .child(profile_name.clone())
                                 .tooltip(move |window, cx| {
@@ -101,41 +112,47 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
                         )
                         .when_some(profile, |this, profile| {
                             this.child(
-                                div()
-                                    .text_xs()
-                                    .line_height(px(16.))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!(
-                                        "{} · {} {}",
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(tag_pill(
                                         tr(
                                             lang,
                                             match profile.source {
                                                 ProfileSource::Local => "profiles.source.local",
-                                                ProfileSource::Remote { .. } =>
-                                                    "profiles.source.remote",
-                                            }
+                                                ProfileSource::Remote { .. } => {
+                                                    "profiles.source.remote"
+                                                }
+                                            },
                                         ),
-                                        tr(lang, "profiles.updated_at"),
-                                        crate::format::updated_at(lang, profile.updated_at),
-                                    )),
+                                        false,
+                                        cx,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .line_height(px(16.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!(
+                                                "{} {}",
+                                                tr(lang, "profiles.updated_at"),
+                                                crate::format::updated_at(lang, profile.updated_at),
+                                            )),
+                                    ),
                             )
                         }),
                 )
                 .child(
                     v_flex()
                         .items_end()
-                        .gap_1()
+                        .gap_1p5()
                         .text_xs()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .text_color(status_color)
-                                .child(div().size(px(6.)).rounded_full().bg(status_color))
-                                .child(core_status),
-                        )
+                        .child(status_pill(status_color, core_status, cx))
                         .when_some(view.state.mihomo_version.as_ref(), |this, version| {
                             this.child(
                                 div()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .font_features(appearance::tabular_nums())
                                     .text_color(cx.theme().muted_foreground)
                                     .child(format!("Mihomo {version}")),
                             )
@@ -144,6 +161,7 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
                 .child(
                     Button::new("manage-profiles")
                         .small()
+                        .outline()
                         .label(tr(lang, "home.manage_profiles"))
                         .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Profiles, cx))),
                 ),
@@ -152,15 +170,23 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
             h_flex()
                 .debug_selector(|| "home-controls".into())
                 .justify_between()
+                .items_center()
                 .gap_4()
                 .pt_4()
                 .border_t_1()
-                .border_color(cx.theme().border)
+                .border_color(cx.theme().border.opacity(0.8))
                 .child(
                     h_flex()
                         .flex_shrink_0()
                         .gap_3()
+                        .px_3()
+                        .h(px(crate::appearance::metrics::CONTROL))
+                        .rounded(px(8.))
+                        .bg(appearance::well_background(cx))
+                        .border_1()
+                        .border_color(cx.theme().border.opacity(0.75))
                         .text_sm()
+                        .font_medium()
                         .child(tr(lang, "home.system_proxy"))
                         .child(
                             Switch::new("system-proxy")
@@ -297,18 +323,46 @@ fn network_status(view: &MainView, cx: &App) -> impl IntoElement {
         Some(false) => tr(lang, "home.disabled"),
         None => unknown,
     };
-    let stat = |label: &str, value: String| {
-        v_flex()
+    let chip = |label: &str, value: String, active: Option<bool>, mono: bool| {
+        let dot_color = match active {
+            Some(true) => Some(cx.theme().success),
+            Some(false) => Some(cx.theme().muted_foreground.opacity(0.45)),
+            None => None,
+        };
+        inset_well(cx)
             .min_w_0()
-            .gap_1()
+            .px_2p5()
+            .py(px(4.))
+            .gap(px(2.))
             .text_xs()
-            .line_height(px(16.))
+            .line_height(px(15.))
             .child(
                 div()
+                    .text_size(px(11.))
                     .text_color(cx.theme().muted_foreground)
                     .child(label.to_owned()),
             )
-            .child(div().font_medium().child(value))
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .min_w_0()
+                    .when_some(dot_color, |row, color| {
+                        row.child(div().size(px(5.)).flex_shrink_0().rounded_full().bg(color))
+                    })
+                    .child(
+                        div()
+                            .truncate()
+                            .font_medium()
+                            .font_features(appearance::tabular_nums())
+                            .when(mono, |el| {
+                                el.font_family(cx.theme().mono_font_family.clone())
+                            })
+                            .when(active == Some(false), |el| {
+                                el.text_color(cx.theme().muted_foreground)
+                            })
+                            .child(value),
+                    ),
+            )
     };
     let network = view.state.network_settings.as_ref();
     let port = view
@@ -321,19 +375,31 @@ fn network_status(view: &MainView, cx: &App) -> impl IntoElement {
         .debug_selector(|| "home-network-status".into())
         .grid()
         .grid_cols(4)
-        .gap_3()
-        .child(stat(tr(lang, "home.port"), port))
-        .child(stat("TUN", enabled(network.map(|s| s.tun_enabled)).into()))
-        .child(stat("DNS", enabled(network.map(|s| s.dns_enabled)).into()))
-        .child(stat(
+        .gap_2()
+        .child(chip(tr(lang, "home.port"), port, None, true))
+        .child(chip(
+            "TUN",
+            enabled(network.map(|s| s.tun_enabled)).into(),
+            network.map(|s| s.tun_enabled),
+            false,
+        ))
+        .child(chip(
+            "DNS",
+            enabled(network.map(|s| s.dns_enabled)).into(),
+            network.map(|s| s.dns_enabled),
+            false,
+        ))
+        .child(chip(
             "IPv6",
             enabled(network.map(|s| s.ipv6_enabled)).into(),
+            network.map(|s| s.ipv6_enabled),
+            false,
         ))
 }
 
 fn overview_details(view: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
     let lang = view.lang();
-    let mut routes = v_flex().gap_3();
+    let mut routes = v_flex().gap_2();
     let panel = panel(cx)
         .debug_selector(|| "home-routes-panel".into())
         .min_w_0()
@@ -343,7 +409,12 @@ fn overview_details(view: &MainView, cx: &mut Context<MainView>) -> impl IntoEle
             h_flex()
                 .h(px(24.))
                 .justify_between()
-                .child(div().font_medium().child(tr(lang, "home.routes")))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .child(tr(lang, "home.routes")),
+                )
                 .child(
                     Button::new("home-view-routes")
                         .debug_selector(|| "home-view-routes".into())
@@ -411,14 +482,16 @@ fn overview_details(view: &MainView, cx: &mut Context<MainView>) -> impl IntoEle
             None => selected.to_owned(),
         };
         routes = routes.child(
-            v_flex()
+            inset_well(cx)
                 .debug_selector(move || format!("home-route-{index}"))
-                .gap_1()
+                .px_3()
+                .py_2()
+                .gap_1p5()
                 .child(
                     h_flex()
                         .gap_2()
                         .justify_between()
-                        .text_xs()
+                        .text_size(px(11.))
                         .line_height(px(16.))
                         .text_color(cx.theme().muted_foreground)
                         .child(
@@ -426,17 +499,23 @@ fn overview_details(view: &MainView, cx: &mut Context<MainView>) -> impl IntoEle
                                 .id(("home-route-group", index))
                                 .min_w_0()
                                 .truncate()
+                                .font_medium()
                                 .child(group.name.clone())
                                 .tooltip(move |window, cx| {
                                     gpui_kit::component::tooltip::Tooltip::new(group_name.clone())
                                         .build(window, cx)
                                 }),
                         )
-                        .child(div().flex_shrink_0().child(format!(
-                            "{} {}",
-                            group.members.len(),
-                            tr(lang, "home.nodes")
-                        ))),
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_features(appearance::tabular_nums())
+                                .child(format!(
+                                    "{} {}",
+                                    group.members.len(),
+                                    tr(lang, "home.nodes")
+                                )),
+                        ),
                 )
                 .child(
                     h_flex()
@@ -459,10 +538,22 @@ fn overview_details(view: &MainView, cx: &mut Context<MainView>) -> impl IntoEle
                                 }),
                         )
                         .when_some(delay, |row, delay| {
+                            let color = crate::appearance::delay_color(delay, cx);
                             row.child(
                                 div()
-                                    .text_xs()
-                                    .text_color(crate::appearance::delay_color(delay, cx))
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded(px(5.))
+                                    .bg(color.opacity(if cx.theme().is_dark() {
+                                        0.13
+                                    } else {
+                                        0.08
+                                    }))
+                                    .text_size(px(11.))
+                                    .font_semibold()
+                                    .font_features(appearance::tabular_nums())
+                                    .text_color(color)
                                     .child(if delay == 0 {
                                         tr(lang, "proxies.timeout").into()
                                     } else {
@@ -479,23 +570,30 @@ fn overview_details(view: &MainView, cx: &mut Context<MainView>) -> impl IntoEle
             .gap_2()
             .pt_3()
             .border_t_1()
-            .border_color(cx.theme().border)
+            .border_color(cx.theme().border.opacity(0.8))
             .child(
                 h_flex()
                     .flex_wrap()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!("{} {}", tr(lang, "home.groups"), group_count))
-                    .child(format!(
-                        "{} {}",
-                        tr(lang, "rules.title"),
-                        view.state.rules.len()
+                    .gap_1p5()
+                    .font_features(appearance::tabular_nums())
+                    .child(tag_pill(
+                        format!("{} {group_count}", tr(lang, "home.groups")),
+                        false,
+                        cx,
                     ))
-                    .child(format!(
-                        "{} {}",
-                        tr(lang, "rules.providers"),
-                        view.state.providers.len()
+                    .child(tag_pill(
+                        format!("{} {}", tr(lang, "rules.title"), view.state.rules.len()),
+                        false,
+                        cx,
+                    ))
+                    .child(tag_pill(
+                        format!(
+                            "{} {}",
+                            tr(lang, "rules.providers"),
+                            view.state.providers.len()
+                        ),
+                        false,
+                        cx,
                     )),
             )
             .child(
@@ -504,12 +602,29 @@ fn overview_details(view: &MainView, cx: &mut Context<MainView>) -> impl IntoEle
                     .small()
                     .ghost()
                     .w_full()
+                    .rounded(px(6.))
+                    .bg(appearance::well_background(cx))
+                    .border_1()
+                    .border_color(cx.theme().border.opacity(0.75))
                     .accessibility_label(tr(lang, "optimization.details"))
-                    .child(div().flex_1().min_w_0().truncate().text_xs().child(format!(
-                        "{} · {}",
-                        tr(lang, "optimization.title"),
-                        tr(lang, optimization::status(&view.state.optimization))
-                    )))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().truncate().text_xs().child(format!(
+                                "{} · {}",
+                                tr(lang, "optimization.title"),
+                                tr(lang, optimization::status(&view.state.optimization))
+                            )))
+                            .child(
+                                Icon::new(IconName::ChevronRight)
+                                    .size_3p5()
+                                    .flex_shrink_0()
+                                    .text_color(cx.theme().muted_foreground),
+                            ),
+                    )
                     .tooltip(tr(lang, "optimization.details"))
                     .on_click(
                         cx.listener(|this, _, window, cx| {
