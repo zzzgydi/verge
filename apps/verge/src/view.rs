@@ -90,6 +90,7 @@ pub struct MainView {
     /// 合并结果抽屉的只读编辑器。
     pub merged_editor: Entity<EditorState>,
     pub connections_table: Entity<TableState<ConnectionsDelegate>>,
+    pub connections_scroll: VirtualListScrollHandle,
     /// 日志页虚拟列表滚动位置。
     pub log_scroll: VirtualListScrollHandle,
     pub log_layout: pages::logs::LogLayout,
@@ -262,6 +263,7 @@ impl MainView {
             merge_editor: cx.new(|cx| EditorState::new(window, cx).language("yaml")),
             merged_editor: cx.new(|cx| EditorState::new(window, cx).language("yaml")),
             connections_table,
+            connections_scroll: VirtualListScrollHandle::new(),
             log_scroll: VirtualListScrollHandle::new(),
             log_layout: pages::logs::LogLayout::default(),
             proxy_page,
@@ -770,6 +772,8 @@ impl MainView {
             }
             if filter_changed {
                 table.scroll_to_row(0, cx);
+                self.connections_scroll
+                    .scroll_to_item(0, ScrollStrategy::Top);
             }
         });
     }

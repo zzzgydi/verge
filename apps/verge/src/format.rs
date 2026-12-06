@@ -65,6 +65,35 @@ pub fn provider_updated_at(lang: Lang, value: &str) -> String {
         .unwrap_or_else(|| crate::i18n::tr(lang, "profiles.never_updated").into())
 }
 
+/// Compact duration string (`<1s`, `18s`, `4m 12s`, `2h 5m`, `1d 3h`).
+pub fn duration_compact(seconds: i64) -> String {
+    if seconds <= 0 {
+        return "<1s".into();
+    }
+    let days = seconds / 86_400;
+    let hours = (seconds % 86_400) / 3_600;
+    let minutes = (seconds % 3_600) / 60;
+    let secs = seconds % 60;
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else if minutes > 0 {
+        format!("{minutes}m {secs}s")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+pub fn elapsed_between(start_rfc3339: &str, end_unix_secs: i64) -> Option<String> {
+    let start = chrono::DateTime::parse_from_rfc3339(start_rfc3339).ok()?;
+    Some(duration_compact(end_unix_secs.saturating_sub(start.timestamp())))
+}
+
+pub fn elapsed_since(start_rfc3339: &str) -> Option<String> {
+    elapsed_between(start_rfc3339, chrono::Utc::now().timestamp())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,5 +118,18 @@ mod tests {
         assert_eq!(interval(Lang::En, 60), "every minute");
         assert_eq!(interval(Lang::En, 45), "every 45 seconds");
         assert_eq!(interval(Lang::En, 1), "every second");
+    }
+
+    #[test]
+    fn formats_compact_durations() {
+        assert_eq!(duration_compact(0), "<1s");
+        assert_eq!(duration_compact(42), "42s");
+        assert_eq!(duration_compact(135), "2m 15s");
+        assert_eq!(duration_compact(3_665), "1h 1m");
+        assert_eq!(duration_compact(93_600), "1d 2h");
+        assert_eq!(
+            elapsed_between("2026-08-29T12:00:00Z", 1_788_004_935),
+            Some("2m 15s".into())
+        );
     }
 }

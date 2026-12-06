@@ -93,13 +93,14 @@ fn connection_rates_sort_and_widths_survive_live_updates(cx: &mut TestAppContext
         let snapshot = table.read(cx).delegate().snapshot.clone();
         view.update(cx, |view, cx| {
             view.state.connections = snapshot;
+            view.set_connections_layout(ConnectionLayout::Table, cx);
             cx.notify();
         });
     });
     cx.run_until_parked();
     let head = cx.debug_bounds("connection-header-1").unwrap();
     // Drag the actual header divider, then pass another realtime snapshot through MainView.
-    let edge = point(head.left() + px(160. - 6.), head.center().y);
+    let edge = point(head.left() + px(260. - 6.), head.center().y);
     cx.simulate_mouse_down(edge, MouseButton::Left, Modifiers::default());
     cx.simulate_mouse_move(
         edge + point(px(70.), px(0.)),
@@ -121,7 +122,7 @@ fn connection_rates_sort_and_widths_survive_live_updates(cx: &mut TestAppContext
     cx.run_until_parked();
     let width = cx.update(|_, cx| table.read(cx).delegate().columns[1].width);
     assert!(
-        width > px(200.),
+        width > px(300.),
         "drag must resize the target column: {width:?}"
     );
     cx.update(|_, cx| {
@@ -139,5 +140,224 @@ fn connection_rates_sort_and_widths_survive_live_updates(cx: &mut TestAppContext
             table.refresh(cx);
             assert_eq!(table.delegate().columns[1].width, width);
         })
+    });
+}
+
+#[gpui_kit::test]
+fn pause_closed_history_and_grouped_cards_work_end_to_end(cx: &mut TestAppContext) {
+    use std::{cell::RefCell, rc::Rc};
+    use crate::domain::RuntimeCommand;
+    use crate::ui::UiRequest;
+    use gpui_kit::component::Root;
+
+    cx.update(gpui_kit::init);
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder: Rc<RefCell<Option<Entity<MainView>>>> = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1080.), px(720.)));
+    let first = Arc::new(ConnectionSnapshot {
+        connections: vec![
+            Connection {
+                id: "c1".into(),
+                host: "chatgpt.com".into(),
+                network: "tcp".into(),
+                chains: vec!["KR-01".into(), "Proxy".into()],
+                rule: "DomainSuffix".into(),
+                rule_payload: "chatgpt.com".into(),
+                upload: 100,
+                download: 500,
+                start: "2026-12-06T00:00:00Z".into(),
+                ..Default::default()
+            },
+            Connection {
+                id: "c2".into(),
+                host: "chatgpt.com".into(),
+                network: "tcp".into(),
+                chains: vec!["KR-01".into(), "Proxy".into()],
+                rule: "DomainSuffix".into(),
+                rule_payload: "chatgpt.com".into(),
+                upload: 200,
+                download: 800,
+                start: "2026-12-06T00:00:05Z".into(),
+                ..Default::default()
+            },
+            Connection {
+                id: "c3".into(),
+                host: "example.org".into(),
+                network: "udp".into(),
+                chains: vec!["DIRECT".into()],
+                rule: "Match".into(),
+                upload: 50,
+                download: 150,
+                start: "2026-12-06T00:00:10Z".into(),
+                ..Default::default()
+            },
+        ],
+        connection_count: 3,
+        upload_total: 350,
+        download_total: 1450,
+    });
+    let second = Arc::new(ConnectionSnapshot {
+        connections: vec![first.connections[0].clone()],
+        connection_count: 1,
+        upload_total: 350,
+        download_total: 1450,
+    });
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.state.page = Page::Connections;
+            view.state.connections = Some(first.clone());
+            view.sync_connections(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // Group by host collapses 2 chatgpt.com rows into one group with aggregated totals.
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.set_connections_group_by(ConnectionGroupBy::Host, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let table = view.read(cx).connections_table.read(cx);
+        let d = table.delegate();
+        assert_eq!(d.layout, ConnectionLayout::Cards);
+        assert_eq!(d.card_groups.len(), 2);
+        let chatgpt = d
+            .card_groups
+            .iter()
+            .find(|g| g.title == "chatgpt.com")
+            .unwrap();
+        assert_eq!(chatgpt.items.len(), 2);
+        assert_eq!(chatgpt.upload, 300);
+        assert_eq!(chatgpt.download, 1300);
+        assert_eq!(d.card_items.len(), 2);
+    });
+
+    // Expanding all reveals child rows under each group header.
+    let expand = cx.debug_bounds("connections-expand-all").unwrap();
+    cx.simulate_click(expand.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let table = view.read(cx).connections_table.read(cx);
+        assert_eq!(table.delegate().card_items.len(), 5);
+    });
+
+    // Closing a group dispatches close commands for every active connection in that group.
+    let close_group = cx.debug_bounds("close-connection-group-0").unwrap();
+    cx.simulate_click(close_group.center(), Modifiers::default());
+    cx.run_until_parked();
+    let closed_ids: Vec<String> = rx
+        .try_iter()
+        .filter_map(|env| match env.request {
+            UiRequest::Runtime(RuntimeCommand::CloseConnection { id }) => Some(id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(closed_ids.len(), 2);
+    cx.update(|window, cx| {
+        let table = view.read(cx).connections_table.read(cx);
+        assert!(
+            table.delegate().all_groups_expanded(),
+            "clicking close-group button must not collapse the group"
+        );
+        assert!(
+            !window.has_active_sheet(cx),
+            "clicking close-group button must not open details sheet"
+        );
+    });
+
+    // In flat card view, clicking close button must not open the connection details sheet.
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.set_connections_group_by(ConnectionGroupBy::None, cx);
+        });
+    });
+    cx.run_until_parked();
+    let close_first = cx.debug_bounds("close-connection-0").unwrap();
+    cx.simulate_click(close_first.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(rx.try_iter().any(|env| matches!(
+        env.request,
+        UiRequest::Runtime(RuntimeCommand::CloseConnection { .. })
+    )));
+    cx.update(|window, cx| {
+        assert!(
+            !window.has_active_sheet(cx),
+            "clicking card close button must not open details sheet"
+        );
+    });
+
+    // Pausing freezes the active view even when a new snapshot arrives, and resuming catches up
+    // while recording disappeared connections into the Closed tab.
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.toggle_connections_pause(cx);
+            view.state.connections = Some(second.clone());
+            view.sync_connections(cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let table = view.read(cx).connections_table.read(cx);
+        assert!(table.delegate().paused);
+        assert_eq!(table.delegate().rows.len(), 3);
+        assert!(table.delegate().closed.is_empty());
+    });
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.toggle_connections_pause(cx);
+            view.set_connections_tab(ConnectionTab::Closed, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let table = view.read(cx).connections_table.read(cx);
+        let d = table.delegate();
+        assert!(!d.paused);
+        assert_eq!(d.closed.len(), 2);
+        assert_eq!(d.rows.len(), 2);
+    });
+
+    let clear_closed = cx.debug_bounds("clear-closed-connections").unwrap();
+    cx.simulate_click(clear_closed.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let table = view.read(cx).connections_table.read(cx);
+        assert!(table.delegate().closed.is_empty());
+        assert!(table.delegate().rows.is_empty());
+    });
+
+    // Receiving disconnect (None) while paused must clear the active view upon resume.
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.set_connections_tab(ConnectionTab::Active, cx);
+            view.toggle_connections_pause(cx);
+            view.state.connections = None;
+            view.sync_connections(cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(view.read(cx).connections_table.read(cx).delegate().snapshot.is_some());
+    });
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.toggle_connections_pause(cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(view.read(cx).connections_table.read(cx).delegate().snapshot.is_none());
     });
 }
