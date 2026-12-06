@@ -1,11 +1,13 @@
 use super::{ProxyPage, model::Row};
 use crate::{
-    i18n::tr,
+    appearance::{self, metrics},
+    i18n::{fmt, tr},
     pages::filters::{cmp_ignore_case, contains_ignore_case},
     ui::UiAction,
 };
 use gpui_kit::component::{
-    Disableable as _, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -18,6 +20,7 @@ pub(super) struct GroupFilter {
     pub(super) query: String,
     sort: u8,
     available_only: bool,
+    udp_only: bool,
 }
 
 impl ProxyPage {
@@ -83,6 +86,7 @@ impl ProxyPage {
                     matches
                         && (!filter.available_only
                             || (!self.delay_errors.contains_key(name) && delay != Some(0)))
+                        && (!filter.udp_only || detail.is_some_and(|p| p.udp == Some(true)))
                 });
                 if filter.sort != 0 {
                     let delay_key = |name: &String| {
@@ -114,12 +118,14 @@ impl ProxyPage {
     }
 
     pub(super) fn test_all(&mut self, group: usize, cx: &mut Context<Self>) {
+        self.prune_finished_batch();
         for name in &self.snapshot.groups[group].members {
             if self.snapshot.proxies.contains_key(name)
                 && !self.pending.contains(name)
                 && self.test_queued.insert(name.clone())
             {
                 self.test_queue.push_back(name.clone());
+                self.batch_targets.insert(name.clone());
             }
         }
         self.pump_tests(cx);
@@ -166,102 +172,269 @@ impl ProxyPage {
 
 pub(super) fn render(group: usize, page: &ProxyPage, cx: &mut Context<ProxyPage>) -> AnyElement {
     let global = page.mode == Some(crate::domain::RunMode::Global);
-    let name = page.snapshot.groups[group].name.clone();
+    let entry = &page.snapshot.groups[group];
+    let name = entry.name.clone();
     let lang = page.lang;
-    let busy = page.snapshot.groups[group]
-        .members
-        .iter()
-        .any(|n| page.pending.contains(n) || page.test_queued.contains(n));
+    let stats = page.group_stats(group);
+    let can_cancel = stats.queued > 0;
     let filter = page.group_filters.get(&name);
     let sort = filter.map_or(0, |f| f.sort);
     let available = filter.is_some_and(|f| f.available_only);
+    let udp_only = filter.is_some_and(|f| f.udp_only);
+    let is_selector = entry.kind == "Selector";
+    let fastest_target = stats.fastest.as_ref();
+    let fastest_actionable = is_selector
+        && fastest_target.is_some_and(|(node, _)| entry.selected.as_deref() != Some(node.as_str()));
+    let fastest_tooltip = match fastest_target {
+        Some((node, ms)) if entry.selected.as_deref() != Some(node.as_str()) => fmt(
+            lang,
+            "proxies.pick_fastest_tooltip",
+            &[("name", node), ("ms", &ms.to_string())],
+        ),
+        Some(_) => tr(lang, "proxies.pick_fastest_already").to_owned(),
+        None => tr(lang, "proxies.pick_fastest_empty").to_owned(),
+    };
+    let shown_count: usize = page
+        .rows
+        .iter()
+        .filter_map(|row| match row {
+            Row::Nodes {
+                group: row_group,
+                members,
+            } if *row_group == group => Some(members.len()),
+            _ => None,
+        })
+        .sum();
+    let total_count = entry.members.len();
     let entity = cx.entity().downgrade();
     let sort_name = name.clone();
+    let udp_name = name.clone();
+    let avail_name = name.clone();
+    let dark = cx.theme().is_dark();
     h_flex()
-        .h(px(crate::appearance::metrics::PROXY_TOOLBAR))
-        .pb_2()
+        .relative()
+        .h(px(if global {
+            metrics::PROXY_TOOLBAR - metrics::ITEM_GAP
+        } else {
+            metrics::PROXY_TOOLBAR
+        }))
         .when(!global, |row| {
-            row.pl(px(crate::appearance::metrics::PROXY_GROUP_INSET))
+            row.pb_2()
+                .pl(px(metrics::PROXY_GROUP_INSET))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(14.))
+                        .top(px(0.))
+                        .bottom(px(0.))
+                        .w(px(1.))
+                        .bg(cx.theme().border.opacity(0.5)),
+                )
         })
-        .gap_2()
         .debug_selector(move || format!("proxy-tools-{group}"))
         .child(
-            Button::new(("test-all", group))
-                .small()
-                .ghost()
-                .label(tr(lang, "proxies.test_all"))
-                .disabled(busy)
-                .on_click(cx.listener(move |this, _, _, cx| this.test_all(group, cx))),
-        )
-        .child(
-            Button::new(("locate-selected", group))
-                .small()
-                .ghost()
-                .label(tr(lang, "proxies.locate"))
-                .disabled(page.snapshot.groups[group].selected.is_none())
-                .on_click(cx.listener(move |this, _, window, cx| this.locate(group, window, cx))),
-        )
-        .child(
-            // A new snapshot can render before the input preparation task runs.
-            // Keep the slot's width; preparation will notify when the input exists.
-            div().flex_1().min_w(px(90.)).when_some(
-                if global {
-                    Some(&page.search)
+            h_flex()
+                .size_full()
+                .px_2()
+                .gap_1p5()
+                .items_center()
+                .rounded(px(8.))
+                .bg(appearance::well_background(cx))
+                .border_1()
+                .border_color(cx.theme().border.opacity(0.8))
+                .child(if can_cancel {
+                    Button::new(("test-all", group))
+                        .small()
+                        .h(px(metrics::COMPACT_CONTROL))
+                        .rounded(px(6.))
+                        .icon(gpui_kit::assets::IconName::CircleStop)
+                        .label(tr(lang, "proxies.stop_testing"))
+                        .danger()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.cancel_group_tests(group, cx);
+                        }))
                 } else {
-                    page.group_searches.get(&name)
-                },
-                |slot, search| slot.child(Input::new(search).small().cleanable(true)),
-            ),
-        )
-        .child(
-            Button::new(("node-sort", group))
-                .small()
-                .outline()
-                .label(tr(
-                    lang,
-                    [
-                        "proxies.sort_default",
-                        "proxies.sort_name",
-                        "proxies.sort_delay",
-                    ][sort as usize],
-                ))
-                .dropdown_menu(move |mut menu, _, _| {
-                    for (value, key) in [
-                        "proxies.sort_default",
-                        "proxies.sort_name",
-                        "proxies.sort_delay",
-                    ]
-                    .iter()
-                    .enumerate()
-                    {
-                        let entity = entity.clone();
-                        let name = sort_name.clone();
-                        menu = menu.item(PopupMenuItem::new(tr(lang, key)).on_click(
-                            move |_, _, cx| {
-                                let _ = entity.update(cx, |this, cx| {
-                                    this.group_filters.entry(name.clone()).or_default().sort =
-                                        value as u8;
-                                    this.rebuild();
-                                    cx.notify();
-                                });
-                            },
-                        ));
-                    }
-                    menu
-                }),
-        )
-        .child(
-            Button::new(("hide-unavailable", group))
-                .small()
-                .ghost()
-                .selected(available)
-                .label(tr(lang, "proxies.hide_unavailable"))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let filter = this.group_filters.entry(name.clone()).or_default();
-                    filter.available_only = !filter.available_only;
-                    this.rebuild();
-                    cx.notify();
-                })),
+                    Button::new(("test-all", group))
+                        .small()
+                        .h(px(metrics::COMPACT_CONTROL))
+                        .rounded(px(6.))
+                        .ghost()
+                        .icon(gpui_kit::assets::IconName::Gauge)
+                        .label(tr(lang, "proxies.test_all"))
+                        .on_click(cx.listener(move |this, _, _, cx| this.test_all(group, cx)))
+                })
+                .when(is_selector, |bar| {
+                    bar.child(
+                        Button::new(("pick-fastest", group))
+                            .debug_selector(move || format!("pick-fastest-{group}"))
+                            .small()
+                            .h(px(metrics::COMPACT_CONTROL))
+                            .rounded(px(6.))
+                            .ghost()
+                            .icon(gpui_kit::assets::IconName::Zap)
+                            .label(tr(lang, "proxies.pick_fastest"))
+                            .tooltip(fastest_tooltip)
+                            .disabled(!fastest_actionable)
+                            .when(fastest_actionable, |button| {
+                                button
+                                    .bg(cx.theme().accent)
+                                    .text_color(cx.theme().accent_foreground)
+                                    .border_1()
+                                    .border_color(cx.theme().list_active_border.opacity(if dark {
+                                        0.65
+                                    } else {
+                                        0.8
+                                    }))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.pick_fastest(group, cx);
+                            })),
+                    )
+                })
+                .when(global, |bar| {
+                    bar.child(
+                        Button::new(("locate-selected", group))
+                            .small()
+                            .h(px(metrics::COMPACT_CONTROL))
+                            .rounded(px(6.))
+                            .ghost()
+                            .icon(gpui_kit::assets::IconName::LocateFixed)
+                            .accessibility_label(tr(lang, "proxies.locate"))
+                            .tooltip(tr(lang, "proxies.locate"))
+                            .disabled(entry.selected.is_none())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.locate(group, window, cx);
+                            })),
+                    )
+                })
+                .child(div().w(px(1.)).h(px(16.)).bg(cx.theme().border.opacity(0.75)))
+                .child(
+                    // A new snapshot can render before the input preparation task runs.
+                    // Keep the slot's width; preparation will notify when the input exists.
+                    div().flex_1().min_w(px(90.)).when_some(
+                        if global {
+                            Some(&page.search)
+                        } else {
+                            page.group_searches.get(&name)
+                        },
+                        |slot, search| {
+                            slot.child(
+                                Input::new(search)
+                                    .small()
+                                    .cleanable(true)
+                                    .prefix(Icon::new(IconName::Search).size(px(13.))),
+                            )
+                        },
+                    ),
+                )
+                .when(shown_count != total_count, |bar| {
+                    bar.child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py(px(2.))
+                            .rounded(px(5.))
+                            .bg(cx.theme().accent)
+                            .border_1()
+                            .border_color(cx.theme().list_active_border.opacity(0.6))
+                            .text_size(px(11.))
+                            .font_semibold()
+                            .font_features(appearance::tabular_nums())
+                            .text_color(cx.theme().accent_foreground)
+                            .child(format!("{shown_count}/{total_count}")),
+                    )
+                })
+                .child(
+                    Button::new(("node-sort", group))
+                        .small()
+                        .h(px(metrics::COMPACT_CONTROL))
+                        .rounded(px(6.))
+                        .outline()
+                        .icon(gpui_kit::assets::IconName::ArrowUpDown)
+                        .label(tr(
+                            lang,
+                            [
+                                "proxies.sort_default",
+                                "proxies.sort_name",
+                                "proxies.sort_delay",
+                            ][sort as usize],
+                        ))
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for (value, key) in [
+                                "proxies.sort_default",
+                                "proxies.sort_name",
+                                "proxies.sort_delay",
+                            ]
+                            .iter()
+                            .enumerate()
+                            {
+                                let entity = entity.clone();
+                                let name = sort_name.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(tr(lang, key))
+                                        .checked(sort as usize == value)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = entity.update(cx, |this, cx| {
+                                                this.group_filters
+                                                    .entry(name.clone())
+                                                    .or_default()
+                                                    .sort = value as u8;
+                                                this.rebuild();
+                                                cx.notify();
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        }),
+                )
+                .child(
+                    Button::new(("udp-only", group))
+                        .debug_selector(move || format!("udp-only-{group}"))
+                        .small()
+                        .h(px(metrics::COMPACT_CONTROL))
+                        .rounded(px(6.))
+                        .ghost()
+                        .selected(udp_only)
+                        .label(tr(lang, "proxies.udp_only"))
+                        .tooltip(tr(lang, "proxies.udp_only_tooltip"))
+                        .when(udp_only, |button| {
+                            button
+                                .bg(cx.theme().accent)
+                                .text_color(cx.theme().accent_foreground)
+                                .border_1()
+                                .border_color(cx.theme().list_active_border.opacity(0.75))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let filter = this.group_filters.entry(udp_name.clone()).or_default();
+                            filter.udp_only = !filter.udp_only;
+                            this.rebuild();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new(("hide-unavailable", group))
+                        .small()
+                        .h(px(metrics::COMPACT_CONTROL))
+                        .rounded(px(6.))
+                        .ghost()
+                        .selected(available)
+                        .icon(gpui_kit::assets::IconName::EyeOff)
+                        .label(tr(lang, "proxies.hide_unavailable"))
+                        .when(available, |button| {
+                            button
+                                .bg(cx.theme().accent)
+                                .text_color(cx.theme().accent_foreground)
+                                .border_1()
+                                .border_color(cx.theme().list_active_border.opacity(0.75))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let filter = this.group_filters.entry(avail_name.clone()).or_default();
+                            filter.available_only = !filter.available_only;
+                            this.rebuild();
+                            cx.notify();
+                        })),
+                ),
         )
         .into_any_element()
 }

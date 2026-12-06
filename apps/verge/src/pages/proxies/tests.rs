@@ -497,3 +497,294 @@ fn keyboard_selects_virtualized_nodes_and_copy_does_not_switch(cx: &mut TestAppC
     cx.run_until_parked();
     assert!(rx.try_iter().any(|r| matches!(r.request, UiRequest::Runtime(RuntimeCommand::SelectProxy {proxy,..}) if proxy=="Node 015")));
 }
+
+#[gpui_kit::test]
+fn workbench_chain_resolution_pick_fastest_udp_filter_and_cancel(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, rx) = mpsc::sync_channel(64);
+    let holder = Rc::new(RefCell::new(None));
+    let copy = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *copy.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1200.), px(800.)));
+    let chained_snapshot = ProxySnapshot {
+        groups: vec![
+            ProxyGroup {
+                name: "Proxy".into(),
+                kind: "Selector".into(),
+                selected: Some("Auto".into()),
+                members: vec!["Auto".into(), "HK-01".into(), "SG-01".into(), "US-01".into()],
+            },
+            ProxyGroup {
+                name: "Auto".into(),
+                kind: "URLTest".into(),
+                selected: Some("HK-01".into()),
+                members: vec!["HK-01".into(), "SG-01".into(), "US-01".into()],
+            },
+        ],
+        proxies: [
+            (
+                "Auto".into(),
+                ProxyDetails {
+                    kind: "URLTest".into(),
+                    selected: Some("HK-01".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "HK-01".into(),
+                ProxyDetails {
+                    kind: "VLESS".into(),
+                    udp: Some(true),
+                    delay: Some(120),
+                    ..Default::default()
+                },
+            ),
+            (
+                "SG-01".into(),
+                ProxyDetails {
+                    kind: "Trojan".into(),
+                    udp: Some(false),
+                    delay: Some(38),
+                    ..Default::default()
+                },
+            ),
+            (
+                "US-01".into(),
+                ProxyDetails {
+                    kind: "Shadowsocks".into(),
+                    udp: Some(true),
+                    delay: Some(0),
+                    ..Default::default()
+                },
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.state.page = Page::Proxies;
+            view.state.mode = Some(RunMode::Rule);
+            view.state.proxies = Arc::new(chained_snapshot);
+            view.sync_proxies(cx);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let page = cx.update(|_, cx| view.read(cx).proxy_page.clone());
+    // Chain resolves Proxy -> Auto -> HK-01 with HK-01's 120ms latency.
+    cx.update(|_, cx| {
+        let page = page.read(cx);
+        let route = page.resolve_route("Auto");
+        assert_eq!(route.leaf, "HK-01");
+        assert!(route.chained);
+        assert_eq!(route.delay, Some(120));
+        let stats = page.group_stats(0);
+        assert_eq!(stats.fastest, Some(("SG-01".into(), 38)));
+        assert_eq!(stats.fast, 2);
+        assert_eq!(stats.failed, 1);
+    });
+    // Clicking group-header quick test queues probes without expanding the group.
+    let test_btn = cx.debug_bounds("test-group-0").unwrap();
+    cx.simulate_click(test_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(*page.read(cx).rows, [Row::Group(0), Row::Group(1)]);
+    });
+    let dispatched: Vec<_> = rx.try_iter().collect();
+    assert!(dispatched.iter().any(|r| matches!(
+        r.request,
+        UiRequest::Runtime(RuntimeCommand::TestProxyDelay { .. })
+    )));
+    // Expand all opens both groups.
+    let expand = cx.debug_bounds("expand-proxies").unwrap();
+    cx.simulate_click(expand.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let rows = &page.read(cx).rows;
+        assert!(rows.contains(&Row::Toolbar(0)));
+        assert!(rows.contains(&Row::Toolbar(1)));
+    });
+    // Pick fastest selects SG-01 (38ms) in Selector group 0.
+    let fastest = cx.debug_bounds("pick-fastest-0").unwrap();
+    cx.simulate_click(fastest.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(rx.try_iter().any(|r| matches!(
+        r.request,
+        UiRequest::Runtime(RuntimeCommand::SelectProxy { group, proxy })
+            if group == "Proxy" && proxy == "SG-01"
+    )));
+    // UDP-only filter retains only UDP-capable nodes (HK-01, US-01) in group 0.
+    let udp_btn = cx.debug_bounds("udp-only-0").unwrap();
+    cx.simulate_click(udp_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let group0_members: Vec<usize> = page
+            .read(cx)
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Nodes { group: 0, members } => Some(members.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(group0_members, vec![1, 3]);
+    });
+    // Cancel batch testing clears pending queue immediately.
+    cx.update(|_, cx| {
+        page.update(cx, |page, cx| {
+            page.test_queue.push_back("HK-01".into());
+            page.test_queued.insert("HK-01".into());
+            page.cancel_group_tests(0, cx);
+            assert!(page.test_queue.is_empty());
+            assert!(page.test_queued.is_empty());
+            assert!(page.batch_targets.is_empty());
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn delay_testing_does_not_shift_group_header_layout_and_tracks_batch_progress(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let (tx, _rx) = mpsc::sync_channel(64);
+    let holder = Rc::new(RefCell::new(None));
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    let page = cx.update(|_, cx| view.read(cx).proxy_page.clone());
+    let snap = snapshot();
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.mode = Some(RunMode::Rule);
+            v.state.proxies = Arc::new(snap);
+            v.state.page = Page::Proxies;
+            v.sync_proxies(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let idle_delay = cx.debug_bounds("group-delay-0").unwrap();
+    let idle_test = cx.debug_bounds("test-group-0").unwrap();
+
+    // Single-node delay test must not trigger batch progress or shift any column.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.delay_pending.insert("Node 140".into());
+            v.sync_proxies(cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(page.read(cx).batch_progress(), None);
+    });
+    let single_delay = cx.debug_bounds("group-delay-0").unwrap();
+    let single_test = cx.debug_bounds("test-group-0").unwrap();
+    assert_eq!(single_delay.origin.x, idle_delay.origin.x);
+    assert_eq!(single_delay.size.width, idle_delay.size.width);
+    assert_eq!(single_test.origin.x, idle_test.origin.x);
+    assert_eq!(single_test.size.width, idle_test.size.width);
+
+    // Starting a group batch test tracks exact batch progress and keeps header buttons fixed width.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.delay_pending.clear();
+            v.sync_proxies(cx);
+        });
+        page.update(cx, |p, cx| p.test_all(0, cx));
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(page.read(cx).batch_progress(), Some((0, 160)));
+    });
+    let batch_delay = cx.debug_bounds("group-delay-0").unwrap();
+    let batch_test = cx.debug_bounds("test-group-0").unwrap();
+    assert_eq!(batch_delay.origin.x, idle_delay.origin.x);
+    assert_eq!(batch_delay.size.width, idle_delay.size.width);
+    assert_eq!(batch_test.origin.x, idle_test.origin.x);
+    assert_eq!(batch_test.size.width, idle_test.size.width);
+}
+
+#[gpui_kit::test]
+fn trailing_odd_proxy_card_matches_full_row_column_width(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (tx, _rx) = mpsc::sync_channel(64);
+    let holder = Rc::new(RefCell::new(None));
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    let page = cx.update(|_, cx| view.read(cx).proxy_page.clone());
+    cx.simulate_resize(size(px(1200.), px(800.)));
+    let members: Vec<String> = (1..=5).map(|i| format!("Node {i:02}")).collect();
+    let proxies = members
+        .iter()
+        .map(|name| {
+            (
+                name.clone(),
+                ProxyDetails {
+                    kind: "AnyTLS".into(),
+                    delay: Some(0),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    let snap = ProxySnapshot {
+        groups: vec![ProxyGroup {
+            name: "Proxy".into(),
+            kind: "Selector".into(),
+            selected: Some("Node 01".into()),
+            members,
+        }],
+        proxies,
+    };
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.mode = Some(RunMode::Rule);
+            v.state.proxies = Arc::new(snap);
+            v.state.page = Page::Proxies;
+            v.sync_proxies(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let header = cx.debug_bounds("proxy-group-0").unwrap();
+    cx.simulate_click(header.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    let columns = cx.update(|_, cx| page.read(cx).columns);
+    assert!(columns >= 2, "expected multi-column grid, got {columns}");
+    let first_row_left = cx.debug_bounds("proxy-card-0-0").unwrap();
+    let trailing_selector = match columns {
+        2 => "proxy-card-0-4",
+        3 => "proxy-card-0-3",
+        4 => "proxy-card-0-4",
+        other => panic!("unexpected column count: {other}"),
+    };
+    let trailing_card = cx.debug_bounds(trailing_selector).unwrap();
+    assert_eq!(trailing_card.origin.x, first_row_left.origin.x);
+    assert_eq!(trailing_card.size.width, first_row_left.size.width);
+    assert_eq!(trailing_card.right(), first_row_left.right());
+}
+
