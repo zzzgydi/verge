@@ -10,6 +10,22 @@ pub(super) struct ProxySession {
     pub last_guard: Option<Instant>,
 }
 impl Backend {
+    pub(super) fn refresh_managed_services(&mut self) {
+        if self.explicit_services {
+            return;
+        }
+        let mut probe = MacSystemProxy::system_with_helper(
+            self.config.recovery_path.clone(),
+            self.config.helper_socket.clone(),
+        );
+        if let Ok(services) = probe.active_network_services()
+            && !services.is_empty()
+        {
+            self.config.services = services.clone();
+            self.system_proxy.set_managed_services(services);
+        }
+    }
+
     /// Called only after the selected core has passed startup and health checks.
     pub(super) fn resume_system_proxy(&mut self) {
         if !should_resume_proxy(
@@ -88,6 +104,7 @@ impl Backend {
         let state = match command {
             SystemProxyCommand::SetEnabled { enabled: true } => {
                 // All clients use the daemon's current saved host, mixed port and mode.
+                self.refresh_managed_services();
                 let settings = self.settings.get().system_proxy.clone();
                 let target = self.proxy_target(&settings)?;
                 let state = match enable_and_remember(
@@ -184,6 +201,7 @@ impl Backend {
             return None;
         }
         self.proxy_session.last_guard = Some(Instant::now());
+        self.refresh_managed_services();
         let target = self.proxy_session.target.as_ref()?.clone();
         let state = match self.system_proxy.state() {
             Ok(state) => state,

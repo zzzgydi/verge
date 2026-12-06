@@ -8,12 +8,110 @@ use core_foundation::{
     string::CFString,
 };
 use system_configuration::{
+    dynamic_store::SCDynamicStoreBuilder,
     network_configuration::SCNetworkService,
     preferences::SCPreferences,
     sys::network_configuration::{
-        SCNetworkProtocolGetConfiguration, SCNetworkServiceCopyProtocol, SCNetworkServiceGetName,
+        SCNetworkProtocolGetConfiguration, SCNetworkServiceCopyProtocol,
+        SCNetworkServiceGetEnabled, SCNetworkServiceGetName, SCNetworkServiceGetServiceID,
     },
 };
+
+pub(super) fn active_services() -> Result<Vec<String>, AppError> {
+    let name = CFString::new("Verge active network services");
+    let raw = unsafe {
+        system_configuration::sys::preferences::SCPreferencesCreate(
+            std::ptr::null(),
+            name.as_concrete_TypeRef(),
+            std::ptr::null(),
+        )
+    };
+    if raw.is_null() {
+        return Err(platform_error("could not open network preferences"));
+    }
+    let prefs = unsafe { SCPreferences::wrap_under_create_rule(raw) };
+    let all = SCNetworkService::get_services(&prefs);
+    let mut enabled_services: Vec<(String, String)> = Vec::new();
+    for service in all.iter() {
+        if unsafe { SCNetworkServiceGetEnabled(service.as_concrete_TypeRef()) } == 0 {
+            continue;
+        }
+        let raw_name = unsafe { SCNetworkServiceGetName(service.as_concrete_TypeRef()) };
+        if raw_name.is_null() {
+            continue;
+        }
+        let service_name = unsafe { CFString::wrap_under_get_rule(raw_name) }.to_string();
+        if service_name.trim().is_empty() {
+            continue;
+        }
+        let raw_id = unsafe { SCNetworkServiceGetServiceID(service.as_concrete_TypeRef()) };
+        let service_id = if raw_id.is_null() {
+            String::new()
+        } else {
+            unsafe { CFString::wrap_under_get_rule(raw_id) }.to_string()
+        };
+        enabled_services.push((service_id, service_name));
+    }
+    if enabled_services.is_empty() {
+        return Err(platform_error("no enabled network services found"));
+    }
+    let Some(store) = SCDynamicStoreBuilder::new("Verge active network services").build() else {
+        return Ok(enabled_services.into_iter().map(|(_, name)| name).collect());
+    };
+    let mut primary_ids: Vec<String> = Vec::new();
+    for global_key in ["State:/Network/Global/IPv4", "State:/Network/Global/IPv6"] {
+        if let Some(raw_dict) = store
+            .get(global_key)
+            .and_then(|v| v.downcast_into::<CFDictionary>())
+        {
+            let dict = unsafe {
+                CFDictionary::<CFString, CFType>::wrap_under_get_rule(raw_dict.as_concrete_TypeRef())
+            };
+            if let Some(id) = dict
+                .find(CFString::new("PrimaryService"))
+                .and_then(|v| v.downcast::<CFString>())
+                .map(|s| s.to_string())
+                && !primary_ids.contains(&id)
+            {
+                primary_ids.push(id);
+            }
+        }
+    }
+    let mut active = Vec::new();
+    for id in &primary_ids {
+        if let Some((_, service_name)) = enabled_services.iter().find(|(sid, _)| sid == id)
+            && !active.contains(service_name)
+        {
+            active.push(service_name.clone());
+        }
+    }
+    for (sid, service_name) in &enabled_services {
+        if sid.is_empty() || active.contains(service_name) {
+            continue;
+        }
+        let has_addr = ["IPv4", "IPv6"].iter().any(|family| {
+            store
+                .get(format!("State:/Network/Service/{sid}/{family}").as_str())
+                .and_then(|v| v.downcast_into::<CFDictionary>())
+                .map(|raw_dict| unsafe {
+                    CFDictionary::<CFString, CFType>::wrap_under_get_rule(
+                        raw_dict.as_concrete_TypeRef(),
+                    )
+                })
+                .and_then(|dict| dict.find(CFString::new("Addresses")).map(|v| v.clone()))
+                .and_then(|v| v.downcast::<CFArray>())
+                .is_some_and(|arr| !arr.is_empty())
+        });
+        if has_addr {
+            active.push(service_name.clone());
+        }
+    }
+    if !active.is_empty() {
+        Ok(active)
+    } else {
+        Ok(enabled_services.into_iter().map(|(_, name)| name).collect())
+    }
+}
 
 pub(super) fn read(services: &[String]) -> Result<Vec<SystemProxyServiceState>, AppError> {
     // A new session for every read sees committed changes, including external writers.
@@ -191,6 +289,21 @@ mod tests {
             );
         }
     }
+    #[test]
+    #[ignore = "reads local network preferences without writing them"]
+    fn active_services_returns_active_subset_fast() {
+        for round in 0..3 {
+            let started = std::time::Instant::now();
+            let active = active_services().unwrap();
+            let elapsed = started.elapsed();
+            assert!(!active.is_empty());
+            println!(
+                "round={round} active_services={active:?} elapsed_us={}",
+                elapsed.as_micros()
+            );
+        }
+    }
+
     #[test]
     fn empty_disabled_fields_and_configured_endpoints_match_cli_semantics() {
         let dict = CFDictionary::from_CFType_pairs(&[]);

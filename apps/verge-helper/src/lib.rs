@@ -1,6 +1,8 @@
 #[cfg(target_os = "macos")]
 mod dns;
 mod lease;
+#[cfg(target_os = "macos")]
+mod proxy;
 
 use std::{
     collections::HashMap,
@@ -13,7 +15,8 @@ use std::{
 };
 
 pub use verge_helper_protocol::{
-    HelperRequest, HelperResponse, MAX_REQUEST_BYTES, PROTOCOL_VERSION, TunConfig,
+    HelperRequest, HelperResponse, MAX_REQUEST_BYTES, PROTOCOL_VERSION, SystemProxyProtocolPatch,
+    SystemProxyServicePatch, TunConfig,
 };
 
 /// helper 内部的结构化错误，按 code 映射为协议 Error 响应。
@@ -40,6 +43,9 @@ pub trait TunBackend: Send {
     fn tun_fd_lease_supported(&self) -> bool {
         false
     }
+    fn system_proxy_supported(&self) -> bool {
+        false
+    }
     fn descriptor(&self, _device: &str) -> Result<std::os::fd::OwnedFd, HelperFailure> {
         Err(HelperFailure::new(
             "tun_unsupported",
@@ -60,6 +66,16 @@ pub trait TunBackend: Send {
     fn enable_tun(&mut self, config: &ValidatedTun) -> Result<String, HelperFailure>;
     /// 拆除指定设备；None 表示拆除本进程管理的全部设备。
     fn disable_tun(&mut self, device: Option<&str>) -> Result<(), HelperFailure>;
+    /// 在单次原子事务中应用多个网络服务的系统代理配置。
+    fn apply_system_proxy(
+        &mut self,
+        _services: &[SystemProxyServicePatch],
+    ) -> Result<(), HelperFailure> {
+        Err(HelperFailure::new(
+            "system_proxy_unsupported",
+            "System proxy atomic apply unavailable",
+        ))
+    }
 }
 
 pub type SharedTunBackend = Arc<Mutex<dyn TunBackend>>;
@@ -123,6 +139,7 @@ fn handle_request(request: HelperRequest, tun: &SharedTunBackend) -> HelperRespo
                 protocol_version: PROTOCOL_VERSION,
                 tun_lifecycle: backend.tun_lifecycle_supported(),
                 tun_fd_lease: backend.tun_fd_lease_supported(),
+                system_proxy: backend.system_proxy_supported(),
             }
         }
         HelperRequest::LeaseTun { .. } => unreachable!("handled by lease connection"),
@@ -144,6 +161,15 @@ fn handle_request(request: HelperRequest, tun: &SharedTunBackend) -> HelperRespo
             };
             match result {
                 Ok(()) => HelperResponse::TunDisabled,
+                Err(failure) => failure_response(failure),
+            }
+        }
+        HelperRequest::ApplySystemProxy { services } => {
+            match validate_proxy_patches(&services)
+                .map_err(|message| HelperFailure::new("invalid_proxy_config", message))
+                .and_then(|()| lock_tun(tun).apply_system_proxy(&services))
+            {
+                Ok(()) => HelperResponse::SystemProxyApplied,
                 Err(failure) => failure_response(failure),
             }
         }
@@ -251,6 +277,58 @@ fn parse_ipv4(field: &str, value: &str) -> Result<Ipv4Addr, String> {
         .map_err(|_| format!("{field} '{value}' is not a valid IPv4 address"))
 }
 
+fn validate_proxy_patches(services: &[SystemProxyServicePatch]) -> Result<(), String> {
+    if services.is_empty() || services.len() > 64 {
+        return Err("system proxy patch must contain between 1 and 64 services".into());
+    }
+    for patch in services {
+        if patch.service.trim().is_empty() || patch.service.chars().any(char::is_control) {
+            return Err("invalid network service name".into());
+        }
+        for (name, protocol) in [
+            ("web", &patch.web),
+            ("secure_web", &patch.secure_web),
+            ("socks", &patch.socks),
+        ] {
+            if protocol
+                .host
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+                || protocol.host.starts_with('-')
+            {
+                return Err(format!("invalid {name} proxy host"));
+            }
+            if protocol.enabled && (protocol.host.is_empty() || protocol.port == 0) {
+                return Err(format!("enabled {name} proxy requires non-empty host and port"));
+            }
+            if !protocol.enabled && (!protocol.host.is_empty() != (protocol.port != 0)) {
+                return Err(format!("partial disabled {name} proxy endpoint"));
+            }
+        }
+        if let Some(url) = &patch.auto_proxy_url {
+            if url.is_empty()
+                || url.chars().any(|c| c.is_control() || c.is_whitespace())
+                || url.starts_with('-')
+            {
+                return Err("invalid auto proxy URL".into());
+            }
+        } else if patch.auto_proxy_enabled {
+            return Err("enabled auto proxy requires a URL".into());
+        }
+        for domain in &patch.bypass {
+            if domain.is_empty()
+                || domain.chars().any(|c| c.is_control() || c.is_whitespace())
+                || domain.contains(',')
+                || domain.starts_with('-')
+                || domain.eq_ignore_ascii_case("Empty")
+            {
+                return Err("invalid proxy bypass domain".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// macOS 真实后端：以 PF_SYSTEM/SYSPROTO_CONTROL 创建 utun（需要 root），
 /// 再用参数校验过的固定 ifconfig/route 命令集完成配置。
 /// 只管理本进程创建的设备；进程持有的 fd 关闭即销毁设备。
@@ -273,6 +351,9 @@ impl Drop for TunDevice {
 
 impl TunBackend for MacTun {
     fn tun_fd_lease_supported(&self) -> bool {
+        self.tun_lifecycle_supported()
+    }
+    fn system_proxy_supported(&self) -> bool {
         self.tun_lifecycle_supported()
     }
     fn tun_lifecycle_supported(&self) -> bool {
@@ -359,6 +440,23 @@ impl TunBackend for MacTun {
                 }
                 failure.map_or(Ok(()), Err)
             }
+        }
+    }
+    fn apply_system_proxy(
+        &mut self,
+        services: &[SystemProxyServicePatch],
+    ) -> Result<(), HelperFailure> {
+        #[cfg(target_os = "macos")]
+        {
+            proxy::apply(services)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = services;
+            Err(HelperFailure::new(
+                "system_proxy_unsupported",
+                "macOS only",
+            ))
         }
     }
 }
@@ -695,6 +793,24 @@ mod tests {
                 None => Ok(()),
             }
         }
+
+        fn system_proxy_supported(&self) -> bool {
+            self.supported
+        }
+
+        fn apply_system_proxy(
+            &mut self,
+            services: &[SystemProxyServicePatch],
+        ) -> Result<(), HelperFailure> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("proxy:{}", services.len()));
+            match self.failure.lock().unwrap().take() {
+                Some(failure) => Err(failure),
+                None => Ok(()),
+            }
+        }
     }
 
     struct FakeFixture {
@@ -774,6 +890,7 @@ mod tests {
                 protocol_version: PROTOCOL_VERSION,
                 tun_lifecycle: false,
                 tun_fd_lease: false,
+                system_proxy: false,
             }
         );
         assert_eq!(
@@ -782,8 +899,54 @@ mod tests {
                 protocol_version: PROTOCOL_VERSION,
                 tun_lifecycle: true,
                 tun_fd_lease: false,
+                system_proxy: true,
             }
         );
+    }
+
+    #[test]
+    fn system_proxy_patch_is_validated_and_dispatched() {
+        let fixture = fake_backend(true);
+        let uid = current_uid();
+        assert!(matches!(
+            exchange(
+                &HelperRequest::ApplySystemProxy { services: vec![] },
+                uid,
+                &fixture.tun,
+            ),
+            HelperResponse::Error { code, .. } if code == "invalid_proxy_config"
+        ));
+        assert_eq!(
+            exchange(
+                &HelperRequest::ApplySystemProxy {
+                    services: vec![SystemProxyServicePatch {
+                        service: "Wi-Fi".into(),
+                        web: SystemProxyProtocolPatch {
+                            enabled: true,
+                            host: "127.0.0.1".into(),
+                            port: 7897,
+                        },
+                        secure_web: SystemProxyProtocolPatch {
+                            enabled: true,
+                            host: "127.0.0.1".into(),
+                            port: 7897,
+                        },
+                        socks: SystemProxyProtocolPatch {
+                            enabled: false,
+                            host: String::new(),
+                            port: 0,
+                        },
+                        auto_proxy_enabled: false,
+                        auto_proxy_url: None,
+                        bypass: vec!["localhost".into()],
+                    }],
+                },
+                uid,
+                &fixture.tun,
+            ),
+            HelperResponse::SystemProxyApplied
+        );
+        assert_eq!(fixture.calls.lock().unwrap().as_slice(), ["proxy:1"]);
     }
 
     #[test]

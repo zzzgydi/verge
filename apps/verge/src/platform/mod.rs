@@ -22,7 +22,10 @@ use crate::domain::{
     SystemProxyServiceState, SystemProxyState, SystemProxyTarget,
 };
 pub use verge_helper_protocol::TunConfig;
-use verge_helper_protocol::{HelperRequest, HelperResponse, MAX_REQUEST_BYTES, PROTOCOL_VERSION};
+use verge_helper_protocol::{
+    HelperRequest, HelperResponse, MAX_REQUEST_BYTES, PROTOCOL_VERSION, SystemProxyProtocolPatch,
+    SystemProxyServicePatch,
+};
 
 mod app_bundle;
 pub use app_bundle::{bundle_short_version, current_app_bundle, directory_writable};
@@ -140,11 +143,27 @@ impl MacHelperClient {
                 protocol_version,
                 tun_lifecycle,
                 tun_fd_lease,
+                system_proxy,
             }) => Ok(HelperCapabilities {
                 protocol_version,
                 tun_lifecycle,
                 tun_fd_lease,
+                system_proxy,
             }),
+            Ok(HelperResponse::Error { code, message }) => Err(helper_call_error(&code, &message)),
+            Ok(response) => Err(platform_error(format!(
+                "unexpected helper response: {response:?}"
+            ))),
+            Err(error) => Err(platform_io_error(error)),
+        }
+    }
+
+    /// 请 root helper 在单次 SCPreferences 事务中原子写入系统代理配置。
+    pub fn apply_system_proxy(&self, services: &[SystemProxyServicePatch]) -> Result<(), AppError> {
+        match self.exchange(&HelperRequest::ApplySystemProxy {
+            services: services.to_vec(),
+        }) {
+            Ok(HelperResponse::SystemProxyApplied) => Ok(()),
             Ok(HelperResponse::Error { code, message }) => Err(helper_call_error(&code, &message)),
             Ok(response) => Err(platform_error(format!(
                 "unexpected helper response: {response:?}"
@@ -200,6 +219,7 @@ pub struct HelperCapabilities {
     pub protocol_version: u32,
     pub tun_lifecycle: bool,
     pub tun_fd_lease: bool,
+    pub system_proxy: bool,
 }
 
 /// 应用层面对的 helper 抽象：状态、能力、TUN 生命周期。
@@ -423,12 +443,24 @@ pub struct MacSystemProxy<R> {
     read_only: bool,
     recovery_path: PathBuf,
     native_snapshot: bool,
+    helper_socket: Option<PathBuf>,
 }
 
 impl MacSystemProxy<SystemProxyRunner> {
     pub fn system(recovery_path: impl Into<PathBuf>) -> Self {
         Self {
             native_snapshot: true,
+            ..Self::new(SystemProxyRunner, recovery_path)
+        }
+    }
+
+    pub fn system_with_helper(
+        recovery_path: impl Into<PathBuf>,
+        helper_socket: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            native_snapshot: true,
+            helper_socket: Some(helper_socket.into()),
             ..Self::new(SystemProxyRunner, recovery_path)
         }
     }
@@ -441,7 +473,23 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
             recovery_path: recovery_path.into(),
             read_only: false,
             native_snapshot: false,
+            helper_socket: None,
         }
+    }
+
+    pub fn with_helper(mut self, helper_socket: impl Into<PathBuf>) -> Self {
+        self.helper_socket = Some(helper_socket.into());
+        self
+    }
+
+    pub fn active_network_services(&mut self) -> Result<Vec<String>, AppError> {
+        if self.native_snapshot
+            && let Ok(services) = proxy_snapshot::active_services()
+            && !services.is_empty()
+        {
+            return Ok(services);
+        }
+        self.list_network_services()
     }
 
     pub fn set_read_only(&mut self) {
@@ -543,8 +591,30 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
         }
         // A proxy may have been enabled outside Verge. Turning it off must also work
         // without a Verge recovery file. The master switch includes SOCKS and PAC.
+        let helper_socket = self.helper_socket.clone();
         let (_, mut state) = self.apply_change_checked(
             services,
+            |previous| {
+                let patches: Vec<_> = previous
+                    .services
+                    .iter()
+                    .filter(|s| {
+                        s.web.enabled
+                            || s.secure_web.enabled
+                            || s.socks.enabled
+                            || s.auto_proxy.enabled
+                    })
+                    .map(|s| {
+                        let mut next = s.clone();
+                        next.web.enabled = false;
+                        next.secure_web.enabled = false;
+                        next.socks.enabled = false;
+                        next.auto_proxy.enabled = false;
+                        service_patch(&next)
+                    })
+                    .collect();
+                try_helper_apply(helper_socket.as_deref(), &patches)
+            },
             |proxy, current| {
                 for (protocol, old) in [
                     (ProxyType::Http, &current.web),
@@ -585,7 +655,21 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
             return Err(crate::identity::dev_restriction());
         }
         let previous = read_recovery(&self.recovery_path)?;
-        let mut restored = self.restore_services(&previous.services)?;
+        let current = if self.native_snapshot {
+            let names: Vec<String> = previous.services.iter().map(|s| s.service.clone()).collect();
+            let started = std::time::Instant::now();
+            let snapshot = proxy_snapshot::read(&names)
+                .ok()
+                .map(|services| SystemProxyState {
+                    services,
+                    recovery_pending: true,
+                });
+            self.log_proxy_phase("restore_snapshot", started);
+            snapshot
+        } else {
+            None
+        };
+        let mut restored = self.restore_services_from(&previous.services, current.as_ref())?;
         remove_recovery(&self.recovery_path)?;
         restored.recovery_pending = false;
         Ok(restored)
@@ -614,8 +698,17 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
         if let SystemProxyTarget::Pac { url } = target {
             validate_argument("PAC URL", url)?;
         }
+        let helper_socket = self.helper_socket.clone();
         self.apply_change_checked(
             services,
+            |previous| {
+                let patches: Vec<_> = previous
+                    .services
+                    .iter()
+                    .filter_map(|current| target_service_patch(current, target))
+                    .collect();
+                try_helper_apply(helper_socket.as_deref(), &patches)
+            },
             |proxy, current| match target {
                 SystemProxyTarget::Manual { endpoint, bypass } => {
                     let service = &current.service;
@@ -689,6 +782,7 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
     ) -> Result<SystemProxyState, AppError> {
         self.apply_change_checked(
             services,
+            |_| false,
             |proxy, current| apply(proxy, &current.service),
             |_| Ok(()),
         )
@@ -698,6 +792,7 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
     fn apply_change_checked(
         &mut self,
         services: &[String],
+        mut try_batch: impl FnMut(&SystemProxyState) -> bool,
         mut apply: impl FnMut(&mut Self, &SystemProxyServiceState) -> Result<(), AppError>,
         verify: impl FnOnce(&SystemProxyState) -> Result<(), AppError>,
     ) -> Result<(SystemProxyState, SystemProxyState), AppError> {
@@ -709,13 +804,33 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
         let previous = self.state(services)?;
         self.log_proxy_phase("snapshot", started);
         let created_record = !self.recovery_path.exists();
+        let mut replaced_record: Option<SystemProxyState> = None;
         if created_record {
             write_recovery(&self.recovery_path, &previous)?;
+        } else if let Ok(mut existing) = read_recovery(&self.recovery_path) {
+            let before = existing.clone();
+            let mut added = false;
+            for service in &previous.services {
+                if !existing
+                    .services
+                    .iter()
+                    .any(|saved| saved.service == service.service)
+                {
+                    existing.services.push(service.clone());
+                    added = true;
+                }
+            }
+            if added {
+                write_recovery(&self.recovery_path, &existing)?;
+                replaced_record = Some(before);
+            }
         }
         let result = (|| {
             let started = std::time::Instant::now();
-            for current in &previous.services {
-                apply(self, current)?;
+            if !try_batch(&previous) {
+                for current in &previous.services {
+                    apply(self, current)?;
+                }
             }
             self.log_proxy_phase("write", started);
             let started = std::time::Instant::now();
@@ -730,6 +845,8 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
                 Ok(_) => {
                     if created_record {
                         remove_recovery(&self.recovery_path)?;
+                    } else if let Some(original) = replaced_record {
+                        write_recovery(&self.recovery_path, &original)?;
                     }
                     Err(cause)
                 }
@@ -854,6 +971,22 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
         )?;
         let mut errors = Vec::new();
         let started = std::time::Instant::now();
+        let patches: Vec<_> = states
+            .iter()
+            .filter(|state| {
+                let old =
+                    current.and_then(|s| s.services.iter().find(|s| s.service == state.service));
+                old.is_none_or(|before| {
+                    !restored_protocol_matches(&state.web, &before.web)
+                        || !restored_protocol_matches(&state.secure_web, &before.secure_web)
+                        || !restored_protocol_matches(&state.socks, &before.socks)
+                        || before.auto_proxy != state.auto_proxy
+                        || before.bypass != state.bypass
+                })
+            })
+            .map(service_patch)
+            .collect();
+        if !try_helper_apply(self.helper_socket.as_deref(), &patches) {
         for state in states {
             let old = current.and_then(|s| s.services.iter().find(|s| s.service == state.service));
             for (protocol, name, value, before) in [
@@ -895,6 +1028,7 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
             {
                 errors.push(format!("{} bypass domains: {error}", state.service));
             }
+        }
         }
         self.log_proxy_phase("restore_write", started);
         if !errors.is_empty() {
@@ -1045,6 +1179,79 @@ fn restored_protocol_matches(expected: &ProxyProtocolState, actual: &ProxyProtoc
     expected.enabled == actual.enabled
         && ((!expected.enabled && expected.endpoint.host.is_empty() && expected.endpoint.port == 0)
             || expected.endpoint == actual.endpoint)
+}
+
+fn service_patch(state: &SystemProxyServiceState) -> SystemProxyServicePatch {
+    SystemProxyServicePatch {
+        service: state.service.clone(),
+        web: SystemProxyProtocolPatch {
+            enabled: state.web.enabled,
+            host: state.web.endpoint.host.clone(),
+            port: state.web.endpoint.port,
+        },
+        secure_web: SystemProxyProtocolPatch {
+            enabled: state.secure_web.enabled,
+            host: state.secure_web.endpoint.host.clone(),
+            port: state.secure_web.endpoint.port,
+        },
+        socks: SystemProxyProtocolPatch {
+            enabled: state.socks.enabled,
+            host: state.socks.endpoint.host.clone(),
+            port: state.socks.endpoint.port,
+        },
+        auto_proxy_enabled: state.auto_proxy.enabled,
+        auto_proxy_url: state.auto_proxy.url.clone(),
+        bypass: state.bypass.clone(),
+    }
+}
+
+fn target_service_patch(
+    current: &SystemProxyServiceState,
+    target: &SystemProxyTarget,
+) -> Option<SystemProxyServicePatch> {
+    let mut next = current.clone();
+    match target {
+        SystemProxyTarget::Manual { endpoint, bypass } => {
+            let desired = ProxyProtocolState {
+                enabled: true,
+                endpoint: endpoint.clone(),
+            };
+            next.auto_proxy.enabled = false;
+            next.web = desired.clone();
+            next.secure_web = desired.clone();
+            next.socks = desired;
+            next.bypass = bypass.clone();
+        }
+        SystemProxyTarget::Pac { url } => {
+            next.web.enabled = false;
+            next.secure_web.enabled = false;
+            next.socks.enabled = false;
+            next.auto_proxy = AutoProxyState {
+                enabled: true,
+                url: Some(url.clone()),
+            };
+        }
+    }
+    if next == *current {
+        None
+    } else {
+        Some(service_patch(&next))
+    }
+}
+
+fn try_helper_apply(
+    helper_socket: Option<&Path>,
+    patches: &[SystemProxyServicePatch],
+) -> bool {
+    if patches.is_empty() {
+        return true;
+    }
+    let Some(socket) = helper_socket else {
+        return false;
+    };
+    MacHelperClient::new(socket)
+        .apply_system_proxy(patches)
+        .is_ok()
 }
 
 fn remove_recovery(path: &Path) -> Result<(), AppError> {

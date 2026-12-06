@@ -36,6 +36,7 @@ pub(super) fn start(
             return Err(crate::optimization::error("optimization.verifying"));
         }
         let target = if matches!(command, SystemProxyCommand::SetEnabled { enabled: true }) {
+            backend.refresh_managed_services();
             let settings = backend.settings.get().system_proxy.clone();
             Some(backend.proxy_target(&settings)?)
         } else {
@@ -45,7 +46,10 @@ pub(super) fn start(
     })();
     let target = prepare?;
     let mut proxy = PlatformSystemProxy::new(
-        MacSystemProxy::system(&backend.config.recovery_path),
+        MacSystemProxy::system_with_helper(
+            &backend.config.recovery_path,
+            &backend.config.helper_socket,
+        ),
         backend.system_proxy.managed_services().to_vec(),
     )
     .expect("validated services");

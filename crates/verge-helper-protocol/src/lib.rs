@@ -5,6 +5,30 @@ use serde::{Deserialize, Serialize};
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_REQUEST_BYTES: u64 = 16 * 1024;
 
+/// 单个协议（HTTP / HTTPS / SOCKS）的系统代理期望状态。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SystemProxyProtocolPatch {
+    pub enabled: bool,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub port: u16,
+}
+
+/// 单个网络服务的完整系统代理期望状态，供 helper 在单次 SCPreferences 事务中原子写入。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SystemProxyServicePatch {
+    pub service: String,
+    pub web: SystemProxyProtocolPatch,
+    pub secure_web: SystemProxyProtocolPatch,
+    pub socks: SystemProxyProtocolPatch,
+    pub auto_proxy_enabled: bool,
+    #[serde(default)]
+    pub auto_proxy_url: Option<String>,
+    #[serde(default)]
+    pub bypass: Vec<String>,
+}
+
 /// TUN 生命周期请求参数。helper 侧负责逐字段校验；这里只做传输。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TunConfig {
@@ -52,6 +76,10 @@ pub enum HelperRequest {
     DisableTun {
         device: Option<String>,
     },
+    /// 在单次 SCPreferences 事务中原子写入多个网络服务的系统代理配置。
+    ApplySystemProxy {
+        services: Vec<SystemProxyServicePatch>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -65,12 +93,15 @@ pub enum HelperResponse {
         tun_lifecycle: bool,
         #[serde(default)]
         tun_fd_lease: bool,
+        #[serde(default)]
+        system_proxy: bool,
     },
     /// TUN 已就绪，返回实际设备名（如 `utun4`）。
     TunEnabled {
         device: String,
     },
     TunDisabled,
+    SystemProxyApplied,
     Error {
         code: String,
         message: String,
@@ -97,6 +128,29 @@ mod tests {
                 device: Some("utun7".into()),
             },
             HelperRequest::DisableTun { device: None },
+            HelperRequest::ApplySystemProxy {
+                services: vec![SystemProxyServicePatch {
+                    service: "Wi-Fi".into(),
+                    web: SystemProxyProtocolPatch {
+                        enabled: true,
+                        host: "127.0.0.1".into(),
+                        port: 7897,
+                    },
+                    secure_web: SystemProxyProtocolPatch {
+                        enabled: true,
+                        host: "127.0.0.1".into(),
+                        port: 7897,
+                    },
+                    socks: SystemProxyProtocolPatch {
+                        enabled: false,
+                        host: String::new(),
+                        port: 0,
+                    },
+                    auto_proxy_enabled: false,
+                    auto_proxy_url: None,
+                    bypass: vec!["localhost".into(), "127.0.0.1".into()],
+                }],
+            },
         ];
         for request in requests {
             let bytes = serde_json::to_vec(&request).unwrap();
@@ -110,6 +164,7 @@ mod tests {
                 device: "utun4".into(),
             },
             HelperResponse::TunDisabled,
+            HelperResponse::SystemProxyApplied,
             HelperResponse::Error {
                 code: "invalid_tun_config".into(),
                 message: "bad device".into(),

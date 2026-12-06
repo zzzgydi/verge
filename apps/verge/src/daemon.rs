@@ -196,6 +196,7 @@ struct Backend {
     ai_connections_sample: Option<crate::domain::ConnectionSnapshot>,
     ai_recent_errors: std::collections::VecDeque<LogEvent>,
     config: BackendConfig,
+    explicit_services: bool,
     profiles: FileProfileStore,
     settings: FileSettingsStore,
     engine: Option<Engine>,
@@ -240,14 +241,18 @@ impl Backend {
         }
         profiles.set_internal_socket(config.internal_socket());
         let settings = FileSettingsStore::open(&config.data_dir)?;
-        let mut platform = MacSystemProxy::system(config.recovery_path.clone());
+        let mut platform = MacSystemProxy::system_with_helper(
+            config.recovery_path.clone(),
+            config.helper_socket.clone(),
+        );
         if config.channel.is_dev() {
             platform.set_read_only();
         }
-        let services = if config.services.is_empty() {
-            platform.list_network_services()?
-        } else {
+        let explicit_services = !config.services.is_empty();
+        let services = if explicit_services {
             config.services.clone()
+        } else {
+            platform.active_network_services()?
         };
         config.services = services.clone();
         let mut system_proxy = PlatformSystemProxy::new(platform, services)?;
@@ -264,6 +269,7 @@ impl Backend {
             ai_connections_sample: None,
             ai_recent_errors: Default::default(),
             config,
+            explicit_services,
             profiles,
             settings,
             engine: None,
@@ -1062,7 +1068,10 @@ impl Backend {
             old_socks = Some(endpoint.clone());
         }
         let services = self.system_proxy.managed_services().to_vec();
-        let mut proxy = MacSystemProxy::system(self.config.recovery_path.clone());
+        let mut proxy = MacSystemProxy::system_with_helper(
+            self.config.recovery_path.clone(),
+            self.config.helper_socket.clone(),
+        );
         if self.config.channel.is_dev() {
             proxy.set_read_only();
         }

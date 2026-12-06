@@ -79,6 +79,10 @@ fn capture(command: &mut Command, timeout: Duration) -> io::Result<Output> {
                     "networksetup timed out",
                 ));
             }
+            if stdout_closed && stderr_closed {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
             // poll wakes as soon as either pipe has output, without a fixed per-call sleep.
             let mut fds = [
                 libc::pollfd {

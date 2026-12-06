@@ -210,6 +210,12 @@ impl<P: SystemProxyPlatform> PlatformSystemProxy<P> {
     pub fn managed_services(&self) -> &[String] {
         &self.services
     }
+
+    pub fn set_managed_services(&mut self, services: Vec<String>) {
+        if !services.is_empty() {
+            self.services = services;
+        }
+    }
 }
 
 impl<P: SystemProxyPlatform> SystemProxyControl for PlatformSystemProxy<P> {

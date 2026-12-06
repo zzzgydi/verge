@@ -386,3 +386,134 @@ fn external_disable_verifies_switches_without_a_second_post_read() {
     );
     assert!(proxy.runner.services.iter().all(|s| s.web.enabled));
 }
+
+#[test]
+fn helper_fast_path_replaces_all_networksetup_writes_with_single_ipc_batch() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::net::UnixListener,
+        sync::{Arc, Mutex},
+    };
+    let (dir, mut proxy, services, target) = fixture(7897, false);
+    let original = proxy.runner.services.clone();
+    let socket_path = std::env::temp_dir().join(format!(
+        "verge-helper-fast-{}.sock",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&socket_path);
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    let applied: Arc<Mutex<Vec<Vec<SystemProxyServicePatch>>>> = Arc::new(Mutex::new(Vec::new()));
+    let shared_services: Arc<Mutex<Vec<SystemProxyServiceState>>> =
+        Arc::new(Mutex::new(proxy.runner.services.clone()));
+    let server_applied = applied.clone();
+    let server_services = shared_services.clone();
+    let server = std::thread::spawn(move || {
+        for mut stream in listener.incoming().take(2).flatten() {
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let request: HelperRequest = serde_json::from_str(&line).unwrap();
+            let HelperRequest::ApplySystemProxy { services: patches } = request else {
+                panic!("unexpected helper request: {request:?}");
+            };
+            server_applied.lock().unwrap().push(patches.clone());
+            let mut current = server_services.lock().unwrap();
+            for patch in patches {
+                let state = current
+                    .iter_mut()
+                    .find(|s| s.service == patch.service)
+                    .unwrap();
+                state.web = ProxyProtocolState {
+                    enabled: patch.web.enabled,
+                    endpoint: ProxyEndpoint {
+                        host: patch.web.host,
+                        port: patch.web.port,
+                    },
+                };
+                state.secure_web = ProxyProtocolState {
+                    enabled: patch.secure_web.enabled,
+                    endpoint: ProxyEndpoint {
+                        host: patch.secure_web.host,
+                        port: patch.secure_web.port,
+                    },
+                };
+                state.socks = ProxyProtocolState {
+                    enabled: patch.socks.enabled,
+                    endpoint: ProxyEndpoint {
+                        host: patch.socks.host,
+                        port: patch.socks.port,
+                    },
+                };
+                state.auto_proxy = AutoProxyState {
+                    enabled: patch.auto_proxy_enabled,
+                    url: patch.auto_proxy_url,
+                };
+                state.bypass = patch.bypass;
+            }
+            serde_json::to_writer(&mut stream, &HelperResponse::SystemProxyApplied).unwrap();
+            stream.write_all(b"\n").unwrap();
+        }
+    });
+
+    struct SharedNetwork {
+        services: Arc<Mutex<Vec<SystemProxyServiceState>>>,
+        writes: usize,
+    }
+    impl sysproxy::macos::CommandRunner for SharedNetwork {
+        fn run(&mut self, args: &[&str]) -> io::Result<std::process::Output> {
+            if args[0].starts_with("-set") {
+                self.writes += 1;
+            }
+            let mut sim = SimulatedNetwork {
+                services: self.services.lock().unwrap().clone(),
+                calls: Vec::new(),
+                ignore_writes: false,
+                fail_write: None,
+                writes: 0,
+            };
+            let out = sim.run(args)?;
+            *self.services.lock().unwrap() = sim.services;
+            Ok(out)
+        }
+    }
+
+    let mut fast_proxy = MacSystemProxy::new(
+        SharedNetwork {
+            services: shared_services.clone(),
+            writes: 0,
+        },
+        dir.0.join("fast-recovery.json"),
+    )
+    .with_helper(&socket_path);
+
+    let enabled = fast_proxy.configure(&services, &target).unwrap();
+    assert!(target.matches(&enabled));
+    assert_eq!(
+        fast_proxy.runner.writes, 0,
+        "helper fast path should bypass all networksetup writes"
+    );
+    let disabled = fast_proxy.disable(&services).unwrap();
+    assert_eq!(disabled.services, original);
+    assert_eq!(fast_proxy.runner.writes, 0);
+    server.join().unwrap();
+    let batches = applied.lock().unwrap();
+    assert_eq!(batches.len(), 2);
+    assert_eq!(batches[0].len(), 4);
+    assert_eq!(batches[1].len(), 4);
+    let _ = fs::remove_file(&socket_path);
+    let _ = &mut proxy;
+}
+
+#[test]
+fn expanding_managed_services_merges_new_service_into_existing_recovery_record() {
+    let (_dir, mut proxy, services, target) = fixture(7897, false);
+    let original = proxy.runner.services.clone();
+    proxy.configure(&services[..1], &target).unwrap();
+    assert_eq!(read_recovery(&proxy.recovery_path).unwrap().services.len(), 1);
+    proxy.configure(&services[..2], &target).unwrap();
+    assert_eq!(read_recovery(&proxy.recovery_path).unwrap().services.len(), 2);
+    let restored = proxy.disable(&services[..2]).unwrap();
+    assert_eq!(restored.services, original[..2]);
+    assert!(!proxy.recovery_path.exists());
+}
