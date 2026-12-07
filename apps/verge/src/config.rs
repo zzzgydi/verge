@@ -150,6 +150,58 @@ pub fn apply_merge(
     Ok(serde_yaml::Value::Mapping(mapping))
 }
 
+/// 在全局 MergeConfig 的 `rules` 序列前部置顶一条分流规则：
+/// 自动去重并替换同 `(rule_type, pattern)` 的已有置顶项，使其始终位于最终规则列表最前部。
+pub fn upsert_pinned_rule(merge_yaml: &str, rule: &str) -> Result<String, AppError> {
+    let identity = crate::domain::rule_identity_key(rule).ok_or_else(|| {
+        AppError::new(
+            ErrorCode::InvalidInput,
+            "pinned rule must follow TYPE,PATTERN,TARGET format",
+        )
+    })?;
+    let mut merge = if merge_yaml.trim().is_empty() {
+        MergeConfig::default()
+    } else {
+        serde_yaml::from_str::<MergeConfig>(merge_yaml).map_err(|error| {
+            AppError::new(
+                ErrorCode::ValidationFailed,
+                format!("invalid merge config YAML: {error}"),
+            )
+        })?
+    };
+    merge.validate()?;
+
+    // 清理已有 `rules` prepend 块中同键规则，避免重复堆叠或旧目标残留在前部。
+    for entry in &mut merge.rules {
+        if entry.key == "rules"
+            && let MergeOp::Prepend { items } = &mut entry.op
+        {
+            items.retain(|item| {
+                item.as_str()
+                    .and_then(crate::domain::rule_identity_key)
+                    .is_none_or(|existing| existing != identity)
+            });
+        }
+    }
+    let new_item = serde_yaml::Value::String(rule.to_owned());
+    // Merge rules execute sequentially: only the very last `rules` operation guarantees
+    // top precedence over earlier Prepend/Override/Remove operations.
+    let last_rules_index = merge.rules.iter().rposition(|entry| entry.key == "rules");
+    if let Some(index) = last_rules_index
+        && let MergeOp::Prepend { items } = &mut merge.rules[index].op
+    {
+        items.insert(0, new_item);
+    } else {
+        merge.rules.push(MergeRule {
+            key: "rules".into(),
+            op: MergeOp::Prepend {
+                items: vec![new_item],
+            },
+        });
+    }
+    merge.validate()?;
+    serde_yaml::to_string(&merge).map_err(storage_error)
+}
 fn take_sequence(
     mapping: &mut serde_yaml::Mapping,
     key: &serde_yaml::Value,
@@ -2098,5 +2150,76 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn upsert_pinned_rule_prepends_deduplicates_and_survives_rules_override() {
+        let first = upsert_pinned_rule("", "DOMAIN-SUFFIX,github.com,PROXY").unwrap();
+        let second = upsert_pinned_rule(&first, "DOMAIN,api.github.com,DIRECT").unwrap();
+        // Re-pinning github.com to DIRECT replaces the older PROXY entry and moves it to index 0.
+        let replaced = upsert_pinned_rule(&second, "DOMAIN-SUFFIX,github.com,DIRECT").unwrap();
+        let merge: MergeConfig = serde_yaml::from_str(&replaced).unwrap();
+        let source: serde_yaml::Value = serde_yaml::from_str(
+            "rules:\n  - DOMAIN-SUFFIX,example.com,PROXY\n  - MATCH,PROXY\n",
+        )
+        .unwrap();
+        let applied = apply_merge(&source, &merge).unwrap();
+        let rules: Vec<&str> = applied["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(serde_yaml::Value::as_str)
+            .collect();
+        assert_eq!(
+            rules,
+            vec![
+                "DOMAIN-SUFFIX,github.com,DIRECT",
+                "DOMAIN,api.github.com,DIRECT",
+                "DOMAIN-SUFFIX,example.com,PROXY",
+                "MATCH,PROXY",
+            ]
+        );
+
+        // Existing rules Override must not wipe a newly pinned rule.
+        let with_override = "rules:\n  - key: rules\n    op: override\n    value:\n      - MATCH,PROXY\n";
+        let after_override =
+            upsert_pinned_rule(with_override, "IP-CIDR,1.1.1.1/32,DIRECT,no-resolve").unwrap();
+        let override_merge: MergeConfig = serde_yaml::from_str(&after_override).unwrap();
+        let override_applied = apply_merge(&source, &override_merge).unwrap();
+        let override_rules: Vec<&str> = override_applied["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(serde_yaml::Value::as_str)
+            .collect();
+        assert_eq!(
+            override_rules,
+            vec!["IP-CIDR,1.1.1.1/32,DIRECT,no-resolve", "MATCH,PROXY"]
+        );
+
+        // Multiple Prepend blocks or a trailing Remove must not shadow or wipe the pin.
+        let complex = "\
+rules:
+  - key: rules
+    op: prepend
+    items:
+      - DOMAIN,first.example,PROXY
+  - key: rules
+    op: prepend
+    items:
+      - DOMAIN,second.example,PROXY
+  - key: rules
+    op: remove
+";
+        let after_complex = upsert_pinned_rule(complex, "DOMAIN,first.example,DIRECT").unwrap();
+        let complex_merge: MergeConfig = serde_yaml::from_str(&after_complex).unwrap();
+        let complex_applied = apply_merge(&source, &complex_merge).unwrap();
+        let complex_rules: Vec<&str> = complex_applied["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(serde_yaml::Value::as_str)
+            .collect();
+        assert_eq!(complex_rules, vec!["DOMAIN,first.example,DIRECT"]);
     }
 }

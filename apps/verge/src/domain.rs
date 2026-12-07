@@ -2,6 +2,11 @@ mod system_proxy;
 pub use system_proxy::{DEFAULT_PROXY_BYPASS, SystemProxySettings, SystemProxyTarget};
 mod network;
 pub use network::{CoreNetworkSettings, ExternalControllerSettings};
+mod routing;
+pub use routing::{
+    BUILTIN_RULE_TARGETS, ConnectionPinCandidates, PinMatchKind, PinRuleRequest,
+    is_builtin_rule_target, rule_identity_key, suggest_domain_suffix, validate_rule_target,
+};
 
 use std::{error::Error, fmt, time::Duration};
 
@@ -186,6 +191,10 @@ pub enum AppCommand {
     UpdateMergeConfig {
         yaml: String,
     },
+    PinConnectionRule {
+        request: PinRuleRequest,
+    },
+    UndoLastPinnedRule,
     PreviewMergeConfig {
         id: ProfileId,
         yaml: String,
@@ -326,6 +335,9 @@ pub enum AppCommandOutput {
     MergedProfileYaml {
         id: ProfileId,
         yaml: String,
+    },
+    PinnedRule {
+        rule: String,
     },
     None,
 }
@@ -966,6 +978,8 @@ impl AppCommand {
             | Self::SetProfileScript { .. }
             | Self::UpdateProfileYaml { .. }
             | Self::UpdateMergeConfig { .. }
+            | Self::PinConnectionRule { .. }
+            | Self::UndoLastPinnedRule
             | Self::UpdateRemoteProfile { .. }
             | Self::SetProfileUpdatePolicy { .. }
             | Self::UpdateApplicationSettings { .. }
