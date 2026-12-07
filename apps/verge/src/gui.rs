@@ -265,7 +265,8 @@ pub fn run() {
                                     };
                                     let toast = toast_for(lang, &envelope.response);
                                     let optimization_finished = matches!(&envelope.response, UiResponse::Optimization { result: Ok(snapshot), .. }
-                                        if view.state.optimization.phase == crate::optimization::Phase::Verifying && snapshot.phase == crate::optimization::Phase::Idle);
+                                        if (view.state.optimization.phase == crate::optimization::Phase::Verifying && snapshot.phase == crate::optimization::Phase::Idle)
+                                            || matches!(&envelope.response, UiResponse::Optimization { command: crate::optimization::Command::RevertFailover { .. }, result: Ok(_) }));
                                     let refresh_settings = matches!(&envelope.response, UiResponse::Profile { request: AppCommand::ImportApplicationSettings { .. } | AppCommand::ResetApplicationSettingsScope { .. }, result: Ok(_) });
                                     view.finish_profile_import(&envelope, window, cx);
                                     view.script_response(&envelope, window, cx);
@@ -605,6 +606,7 @@ fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
                             request,
                             AppCommand::UpdateApplicationSettings { .. }
                                 | AppCommand::UpdateSystemProxySettings { .. }
+                                | AppCommand::UpdateNetworkScenes { .. }
                                 | AppCommand::PreviewApplicationSettingsImport { .. }
                                 | AppCommand::CheckAppUpdate
                         ) =>

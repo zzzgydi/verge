@@ -674,8 +674,9 @@ impl Panel {
         ))
     }
 }
-fn message(lang: Lang, code: &str) -> String {
+pub(crate) fn message(lang: Lang, code: &str) -> String {
     let key = match code {
+        "optimization.already_reverted" => "settings.automation.failover.reverted",
         "optimization.probes_required" => "optimization.probes_required",
         "optimization.no_change" => "optimization.no_change",
         "optimization.no_candidate" => "optimization.no_candidate",

@@ -448,6 +448,26 @@ impl MainView {
             cx.notify();
             return false;
         }
+        if matches!(
+            action,
+            UiAction::Optimization(
+                crate::optimization::Command::ConfigureFailover { .. }
+                    | crate::optimization::Command::RevertFailover { .. }
+            )
+                | UiAction::UpdateNetworkScenes(_)
+        ) && !self
+            .state
+            .daemon_capabilities
+            .iter()
+            .any(|c| c == crate::ipc::protocol::AUTOMATION_V1)
+        {
+            self.state.set_error(crate::domain::AppError::new(
+                crate::domain::ErrorCode::Conflict,
+                tr(self.lang(), "connection.incompatible"),
+            ));
+            cx.notify();
+            return false;
+        }
         if self.state.connection_notice.is_some() {
             self.state.set_error(crate::domain::AppError::new(
                 crate::domain::ErrorCode::CoreUnavailable,

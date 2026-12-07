@@ -44,6 +44,7 @@ fn system_proxy_switch_shows_pending_without_claiming_success(cx: &mut TestAppCo
                 settings: ApplicationSettings::default(),
                 data_directory: "/tmp/test".into(),
                 app_version: None,
+                network_scene_status: Default::default(),
             });
             v.state.runtime_settings = Some(RuntimeSettings {
                 system_proxy_services: vec!["Wi-Fi".into()],
@@ -549,6 +550,7 @@ fn language_switch_updates_view_language(cx: &mut TestAppContext) {
                 },
                 data_directory: "/tmp/verge-i18n-test".into(),
                 app_version: None,
+                network_scene_status: Default::default(),
             });
             view.sync_form_inputs(window, cx);
             assert_eq!(view.lang(), Lang::ZhCn);
@@ -659,6 +661,7 @@ fn overview_prioritizes_traffic_and_keeps_controls_inside_configuration(cx: &mut
                         },
                         data_directory: "/tmp/verge-layout-test".into(),
                         app_version: None,
+                        network_scene_status: Default::default(),
                     });
                     v.state.mode = Some(RunMode::Rule);
                     v.sync_theme(window, cx);
@@ -794,6 +797,7 @@ fn overview_report_stays_named_and_reachable_with_large_counts(cx: &mut TestAppC
                         },
                         data_directory: "/tmp/verge-layout-test".into(),
                         app_version: None,
+                        network_scene_status: Default::default(),
                     });
                     v.state.mode = Some(RunMode::Rule);
                     v.state.proxies = std::sync::Arc::new(ProxySnapshot {
@@ -1368,6 +1372,7 @@ fn system_proxy_dialog_keeps_draft_until_success_and_fits_small_window(cx: &mut 
                 settings: ApplicationSettings::default(),
                 data_directory: "/tmp/test".into(),
                 app_version: None,
+                network_scene_status: Default::default(),
             });
             view.open_system_proxy_dialog(window, cx);
         })
@@ -1737,6 +1742,7 @@ fn page_headers_stay_visible_and_scroll_offsets_are_isolated(cx: &mut TestAppCon
                 settings: ApplicationSettings::default(),
                 data_directory: "/tmp/verge-test".into(),
                 app_version: None,
+                network_scene_status: Default::default(),
             });
             view.state.profiles = (0..12)
                 .map(|i| {
@@ -1819,6 +1825,7 @@ fn log_limit_draft_does_not_write_until_committed(cx: &mut TestAppContext) {
                 settings: ApplicationSettings::default(),
                 data_directory: String::new(),
                 app_version: None,
+                network_scene_status: Default::default(),
             });
             view.log_limit.update(cx, |input, cx| {
                 input.set_value("1", window, cx);
@@ -2009,6 +2016,7 @@ fn home_and_settings_switches_have_localized_names(cx: &mut TestAppContext) {
                     },
                     data_directory: "/tmp/hig-tests".into(),
                     app_version: None,
+                    network_scene_status: Default::default(),
                 });
                 v.state.runtime_settings = Some(RuntimeSettings {
                     system_proxy_services: vec!["Wi-Fi".into()],
@@ -2112,4 +2120,69 @@ fn cancelling_network_save_clears_its_request_marker(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert!(cx.update(|_, cx| view.read(cx).network_form.pending_dialog.is_none()));
+}
+
+#[gpui_kit::test]
+fn settings_automation_tab_toggles_failover_and_opens_scene_dialog(cx: &mut TestAppContext) {
+    use crate::domain::{ApplicationSettings, ApplicationSettingsSnapshot};
+    use crate::ui::UiRequest;
+    use gpui_kit::{px, size};
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder: ViewHolder = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        view.update(cx, |v, _| {
+            v.state.page = crate::ui::Page::Settings;
+            v.settings_category = crate::pages::settings::SettingsCategory::Automation;
+            v.state.daemon_capabilities = vec![
+                crate::optimization::CAPABILITY.into(),
+                crate::ipc::protocol::AUTOMATION_V1.into(),
+            ];
+            v.state.application_settings = Some(ApplicationSettingsSnapshot {
+                settings: ApplicationSettings::default(),
+                data_directory: "/tmp/verge-auto-test".into(),
+                app_version: None,
+                network_scene_status: crate::domain::NetworkSceneStatus {
+                    context: crate::domain::NetworkContext {
+                        primary_service: Some("Wi-Fi".into()),
+                        primary_interface: Some("en0".into()),
+                        wifi_ssid: Some("Office-5G".into()),
+                    },
+                    ..Default::default()
+                },
+            });
+        });
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let _view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1080.), px(760.)));
+    cx.run_until_parked();
+
+    let toggle = cx
+        .debug_bounds("smart-failover-toggle")
+        .expect("Smart Failover toggle must render on Automation tab");
+    cx.simulate_click(toggle.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let req = rx.try_recv().expect("ConfigureFailover dispatched").request;
+    assert!(matches!(
+        req,
+        UiRequest::Optimization(crate::optimization::Command::ConfigureFailover { policy })
+            if policy.enabled
+    ));
+
+    let add_scene = cx
+        .debug_bounds("settings-add-scene")
+        .expect("Add Scene button must render on Automation tab");
+    cx.simulate_click(add_scene.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("scene-dialog-save").is_some(),
+        "Add Network Scene dialog must open"
+    );
 }

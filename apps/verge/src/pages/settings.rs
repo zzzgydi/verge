@@ -1,4 +1,5 @@
 mod actions;
+mod automation;
 mod components;
 pub(crate) mod network;
 mod system_proxy;
@@ -41,6 +42,7 @@ fn helper_label(lang: Lang, view: &MainView) -> String {
 pub enum SettingsCategory {
     General,
     Network,
+    Automation,
     Updates,
     System,
 }
@@ -58,6 +60,7 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     let settings = snapshot.settings;
     let data_directory = snapshot.data_directory;
     let app_version = snapshot.app_version;
+    let network_scene_status = snapshot.network_scene_status;
     let diagnostic_path = format!("{data_directory}/diagnostics.json");
     let settings_export_path = format!("{data_directory}/settings-export.json");
     let helper = helper_label(lang, view);
@@ -495,6 +498,11 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
             IconName::Network,
         ),
         (
+            SettingsCategory::Automation,
+            "settings.group.automation",
+            IconName::Settings2,
+        ),
+        (
             SettingsCategory::Updates,
             "settings.group.app_update",
             IconName::Redo,
@@ -543,6 +551,13 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     let content = match view.settings_category {
         SettingsCategory::General => v_flex().gap_4().child(general_group),
         SettingsCategory::Network => v_flex().gap_4().child(proxy_group).child(network_group),
+        SettingsCategory::Automation => v_flex().gap_4().child(automation::render(
+            view,
+            &settings,
+            &network_scene_status,
+            lang,
+            cx,
+        )),
         SettingsCategory::Updates => v_flex().gap_4().child(core_group).child(app_update_group),
         SettingsCategory::System => v_flex()
             .gap_4()
