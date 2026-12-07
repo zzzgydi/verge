@@ -245,6 +245,8 @@ fn render_connection_card(
     let (up_rate, down_rate) = rate;
     let has_rate = tab == ConnectionTab::Active && (up_rate > 0 || down_rate > 0);
     let detail_conn = connection.clone();
+    let pin_conn = connection.clone();
+    let can_pin = !crate::domain::ConnectionPinCandidates::from_connection(connection).is_empty();
     let close_id = connection.id.clone();
     let row_id = SharedString::from(format!(
         "conn-card-{}-{}",
@@ -337,6 +339,32 @@ fn render_connection_card(
                                     .font_features(appearance::tabular_nums())
                                     .text_color(cx.theme().muted_foreground)
                                     .child(text),
+                            )
+                        })
+                        .when(can_pin, |el| {
+                            let mut wrap = div().on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            });
+                            if let Some(ix) = close_selector_ix {
+                                wrap = wrap.debug_selector(move || format!("pin-connection-{ix}"));
+                            }
+                            el.child(
+                                wrap.child(
+                                    Button::new(SharedString::from(format!(
+                                        "pin-card-conn-{}",
+                                        connection.id
+                                    )))
+                                    .icon(IconName::Plus)
+                                    .tooltip(tr(lang, "connections.pin_route"))
+                                    .accessibility_label(tr(lang, "connections.pin_route"))
+                                    .xsmall()
+                                    .ghost()
+                                    .w(px(24.))
+                                    .h(px(24.))
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.open_pin_route_dialog(pin_conn.clone(), window, cx);
+                                    })),
+                                ),
                             )
                         })
                         .when(tab == ConnectionTab::Active, |el| {

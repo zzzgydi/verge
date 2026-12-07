@@ -666,5 +666,19 @@
   "health.summary_probes_mixed": "{passed} latest probes succeeded ({min}–{max} ms), {failed} failed.",
   "health.summary_probes_failed": "All {failed} latest probes failed.",
   "health.summary_local_passed": "Checked local configuration and core state passed.",
-  "health.summary_local_incomplete": "Some local checks could not be confirmed."
+  "health.summary_local_incomplete": "Some local checks could not be confirmed.",
+  "connections.pin_route": "Pin route",
+  "connections.pin_route.title": "Pin routing rule",
+  "connections.pin_route.desc": "Prepend a rule to the global Merge config so matching future connections always use the selected policy.",
+  "connections.pin_route.match_type": "Match type",
+  "connections.pin_route.target": "Target policy",
+  "connections.pin_route.preview": "Rule preview",
+  "connections.pin_route.apply": "Apply rule",
+  "connections.pin_route.kind.domain": "Exact domain",
+  "connections.pin_route.kind.domain_suffix": "Domain suffix",
+  "connections.pin_route.kind.ip_cidr": "IP / CIDR",
+  "connections.pin_route.banner": "Pinned rule: {rule}",
+  "connections.pin_route.undo": "Undo",
+  "toast.rule_pinned": "Routing rule pinned",
+  "toast.rule_pin_undone": "Last pinned rule undone"
 }

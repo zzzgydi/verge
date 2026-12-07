@@ -528,6 +528,22 @@ impl MainView {
             cx.notify();
             return false;
         }
+        if matches!(
+            action,
+            UiAction::PinConnectionRule(_) | UiAction::UndoLastPinnedRule
+        ) && !self
+            .state
+            .daemon_capabilities
+            .iter()
+            .any(|c| c == crate::ipc::protocol::PIN_ROUTE)
+        {
+            self.state.set_error(crate::domain::AppError::new(
+                crate::domain::ErrorCode::Conflict,
+                tr(self.lang(), "connection.incompatible"),
+            ));
+            cx.notify();
+            return false;
+        }
         let empty_refresh = self.state.selected_profile.is_none()
             && matches!(
                 action,

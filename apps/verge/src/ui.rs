@@ -365,6 +365,8 @@ pub enum UiAction {
     SaveMergeConfig {
         yaml: String,
     },
+    PinConnectionRule(crate::domain::PinRuleRequest),
+    UndoLastPinnedRule,
     LoadMergedYaml(ProfileId),
     PreviewMergeConfig {
         id: ProfileId,
@@ -587,6 +589,16 @@ impl UiAction {
                 UiRequest::Profile(AppCommand::UpdateMergeConfig { yaml }),
                 UiRequest::Profile(AppCommand::GetMergeConfig),
             ],
+            Self::PinConnectionRule(request) => vec![
+                UiRequest::Profile(AppCommand::PinConnectionRule { request }),
+                UiRequest::Runtime(RuntimeCommand::ListRules),
+                UiRequest::Profile(AppCommand::GetMergeConfig),
+            ],
+            Self::UndoLastPinnedRule => vec![
+                UiRequest::Profile(AppCommand::UndoLastPinnedRule),
+                UiRequest::Runtime(RuntimeCommand::ListRules),
+                UiRequest::Profile(AppCommand::GetMergeConfig),
+            ],
             Self::PreviewMergeConfig { id, yaml } => {
                 vec![UiRequest::Profile(AppCommand::PreviewMergeConfig {
                     id,
@@ -668,6 +680,8 @@ pub struct UiState {
     pub profile_yaml: Option<(ProfileId, String)>,
     /// 全局 Merge 配置的 YAML 文本(供编辑)。
     pub merge_yaml: Option<String>,
+    /// 最近一次从连接页置顶的分流规则文本，用于展示撤销提示条。
+    pub last_pinned_rule: Option<String>,
     /// merge 增强后的合并结果预览(不含私有 controller 注入)。
     pub merged_yaml: Option<(ProfileId, String)>,
     pub runtime_settings: Option<RuntimeSettings>,
@@ -955,11 +969,20 @@ impl UiState {
             AppCommandOutput::MergedProfileYaml { id, yaml } => {
                 self.merged_yaml = Some((id, yaml));
             }
+            AppCommandOutput::PinnedRule { rule } => {
+                self.last_pinned_rule = Some(rule);
+            }
             AppCommandOutput::None => {
                 // SelectProfile 本身已经是事务提交点；不要依赖后续 ListProfiles
                 // 才更新选中态，否则跟随读取失败时会出现“成功但界面未启用”。
                 if let AppCommand::SelectProfile { id } = request {
                     self.selected_profile = Some(id.clone());
+                }
+                if matches!(
+                    request,
+                    AppCommand::UndoLastPinnedRule | AppCommand::UpdateMergeConfig { .. }
+                ) {
+                    self.last_pinned_rule = None;
                 }
             }
         }
@@ -1164,6 +1187,8 @@ fn request_key(request: &UiRequest) -> &'static str {
             | AppCommand::SelectProfile { .. }
             | AppCommand::UpdateProfileYaml { .. }
             | AppCommand::UpdateMergeConfig { .. }
+            | AppCommand::PinConnectionRule { .. }
+            | AppCommand::UndoLastPinnedRule
             | AppCommand::UpdateRemoteProfile { .. }
             | AppCommand::SetProfileUpdatePolicy { .. }
             | AppCommand::DeleteProfile { .. },

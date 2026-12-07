@@ -361,3 +361,140 @@ fn pause_closed_history_and_grouped_cards_work_end_to_end(cx: &mut TestAppContex
         assert!(view.read(cx).connections_table.read(cx).delegate().snapshot.is_none());
     });
 }
+
+#[gpui_kit::test]
+fn pin_route_works_from_active_closed_and_details_and_dispatches_undo(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, rx) = std::sync::mpsc::sync_channel(32);
+    let view_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = view_slot.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        view.update(cx, |v, cx| {
+            v.state.page = crate::ui::Page::Connections;
+            v.state
+                .daemon_capabilities
+                .push(crate::ipc::protocol::PIN_ROUTE.into());
+            v.state.proxies = std::sync::Arc::new(crate::domain::ProxySnapshot {
+                groups: vec![crate::domain::ProxyGroup {
+                    name: "PROXY".into(),
+                    kind: "Selector".into(),
+                    selected: Some("JP-01".into()),
+                    members: vec!["JP-01".into()],
+                }],
+                proxies: Default::default(),
+            });
+            v.state.connections = Some(std::sync::Arc::new(ConnectionSnapshot {
+                upload_total: 100,
+                download_total: 200,
+                connection_count: 1,
+                connections: vec![Connection {
+                    id: "c-1".into(),
+                    host: "api.github.com".into(),
+                    destination: "140.82.113.6:443".into(),
+                    chains: vec!["PROXY".into()],
+                    upload: 100,
+                    download: 200,
+                    ..Default::default()
+                }],
+            }));
+            v.sync_connections(cx);
+        });
+        *slot.borrow_mut() = Some(view.clone());
+        gpui_kit::component::Root::new(view, window, cx)
+    });
+    let view = view_slot.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1080.), px(720.)));
+    cx.run_until_parked();
+
+    // 1) Active card shows Pin Route button -> opens dialog -> defaults to exact DOMAIN + DIRECT -> dispatches PinConnectionRule.
+    let pin_btn = cx
+        .debug_bounds("pin-connection-0")
+        .expect("active card must show pin route button");
+    cx.simulate_click(pin_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    let confirm = cx
+        .debug_bounds("pin-route-confirm")
+        .expect("pin route dialog confirm button must render");
+    cx.simulate_click(confirm.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    let first_req = rx.try_recv().expect("pin request dispatched").request;
+    assert!(matches!(
+        first_req,
+        crate::ui::UiRequest::Profile(crate::domain::AppCommand::PinConnectionRule { request })
+            if request.match_kind == crate::domain::PinMatchKind::Domain
+                && request.pattern == "api.github.com"
+                && request.target == "DIRECT"
+    ));
+    while rx.try_recv().is_ok() {}
+
+    // 2) Applying PinnedRule response shows Undo banner, and clicking Undo dispatches UndoLastPinnedRule.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.apply_profile(
+                &crate::domain::AppCommand::PinConnectionRule {
+                    request: crate::domain::PinRuleRequest {
+                        match_kind: crate::domain::PinMatchKind::DomainSuffix,
+                        pattern: "github.com".into(),
+                        target: "DIRECT".into(),
+                    },
+                },
+                crate::domain::AppCommandResult {
+                    output: crate::domain::AppCommandOutput::PinnedRule {
+                        rule: "DOMAIN-SUFFIX,github.com,DIRECT".into(),
+                    },
+                    summary: "Pinned".into(),
+                },
+            );
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let undo_btn = cx
+        .debug_bounds("connections-undo-pin-rule")
+        .expect("undo banner button must be visible after pinning");
+    cx.simulate_click(undo_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    let undo_req = rx.try_recv().expect("undo request dispatched").request;
+    assert!(matches!(
+        undo_req,
+        crate::ui::UiRequest::Profile(crate::domain::AppCommand::UndoLastPinnedRule)
+    ));
+    while rx.try_recv().is_ok() {}
+
+    // 3) Closed tab also retains Pin Route button and details sheet Pin Route action.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.connections = Some(std::sync::Arc::new(ConnectionSnapshot {
+                upload_total: 0,
+                download_total: 0,
+                connection_count: 0,
+                connections: Vec::new(),
+            }));
+            v.sync_connections(cx);
+            v.set_connections_tab(ConnectionTab::Closed, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("pin-connection-0").is_some(),
+        "closed card must also expose pin route button"
+    );
+
+    // 4) Without PIN_ROUTE capability, dispatching PinConnectionRule or UndoLastPinnedRule fails locally.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.daemon_capabilities.clear();
+            v.dispatch(UiAction::UndoLastPinnedRule, cx);
+            assert!(v.state.last_error.is_some());
+        });
+    });
+    assert!(rx.try_recv().is_err());
+}

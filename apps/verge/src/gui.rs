@@ -224,6 +224,7 @@ pub fn run() {
                                     window.push_notification(Notification::info(tr(view.lang(), "connection.recovered")).autohide(false), cx);
                                 }
                                 view.state.daemon_capabilities = initial.capabilities;
+                                view.state.last_pinned_rule = None;
                                 view.script_reconnected(cx);
                                 view.state.profiles = initial.profiles;
                                 view.state.selected_profile = initial.selected_profile;
@@ -570,6 +571,8 @@ fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
                     Some(tr(lang, "toast.yaml_saved"))
                 }
                 AppCommand::UpdateMergeConfig { .. } => Some(tr(lang, "toast.merge_saved")),
+                AppCommand::PinConnectionRule { .. } => Some(tr(lang, "toast.rule_pinned")),
+                AppCommand::UndoLastPinnedRule => Some(tr(lang, "toast.rule_pin_undone")),
                 AppCommand::UpdateCoreNetworkSettings { .. } => Some(tr(lang, "network.saved")),
                 AppCommand::UpdateRemoteProfile { .. } => Some(tr(lang, "toast.remote_updated")),
                 AppCommand::SetProfileUpdatePolicy { .. } => Some(tr(lang, "toast.policy_saved")),

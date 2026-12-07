@@ -666,5 +666,19 @@
   "health.summary_probes_mixed": "最近节点探测 {passed} 项通过（{min}–{max} ms），{failed} 项失败。",
   "health.summary_probes_failed": "最近 {failed} 项节点探测全部失败。",
   "health.summary_local_passed": "已检查的本地配置与内核状态均通过。",
-  "health.summary_local_incomplete": "部分本地状态无法确认。"
+  "health.summary_local_incomplete": "部分本地状态无法确认。",
+  "connections.pin_route": "固定分流",
+  "connections.pin_route.title": "固定分流规则",
+  "connections.pin_route.desc": "将规则置顶写入全局 Merge 配置，使匹配的新连接固定走所选策略。",
+  "connections.pin_route.match_type": "匹配类型",
+  "connections.pin_route.target": "目标策略",
+  "connections.pin_route.preview": "规则预览",
+  "connections.pin_route.apply": "写入规则",
+  "connections.pin_route.kind.domain": "精确域名",
+  "connections.pin_route.kind.domain_suffix": "域名后缀",
+  "connections.pin_route.kind.ip_cidr": "IP / 网段",
+  "connections.pin_route.banner": "已置顶规则：{rule}",
+  "connections.pin_route.undo": "撤销",
+  "toast.rule_pinned": "已写入固定分流规则",
+  "toast.rule_pin_undone": "已撤销最近一次固定分流"
 }

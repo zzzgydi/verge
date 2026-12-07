@@ -35,6 +35,7 @@ use super::muted;
 use crate::ui::Page;
 
 mod cards;
+mod pin;
 use cards::{CardListItem, card_sizes, chain_pill, connection_chain_label, connection_rule, connection_target, is_direct_chain, live_rate_group, render_cards};
 
 const MAX_CLOSED_CONNECTIONS: usize = 200;
@@ -955,6 +956,9 @@ impl TableDelegate for ConnectionsDelegate {
         let details = connection.clone();
         let details_actions = self.actions.clone();
         let target = connection_target(connection);
+        let pin_conn = connection.clone();
+        let pin_actions = self.actions.clone();
+        let can_pin = !crate::domain::ConnectionPinCandidates::from_connection(connection).is_empty();
         let menu = menu
             .item(
             PopupMenuItem::new(tr(self.language, "connections.details")).on_click(
@@ -978,6 +982,19 @@ impl TableDelegate for ConnectionsDelegate {
                     },
                 ),
             );
+        let menu = if can_pin {
+            menu.item(
+                PopupMenuItem::new(tr(self.language, "connections.pin_route")).on_click(
+                    move |_, window, cx| {
+                        let _ = pin_actions.update(cx, |view, cx| {
+                            view.open_pin_route_dialog(pin_conn.clone(), window, cx)
+                        });
+                    },
+                ),
+            )
+        } else {
+            menu
+        };
         if is_active {
             menu.item(
                 PopupMenuItem::new(tr(self.language, "connections.close_menu")).on_click(
@@ -1144,6 +1161,9 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                 ),
         )
         .child(toolbar(view, cx))
+        .when_some(pin::render_pinned_rule_banner(view, lang, cx), |el, banner| {
+            el.child(banner)
+        })
         .child(if tab == ConnectionTab::Active && waiting_active {
             super::skeleton_rows(6).into_any_element()
         } else if filtered_count == 0 && view.filters.active(Page::Connections) {
@@ -1649,6 +1669,8 @@ impl MainView {
         let target_copy = connection_target(&connection);
         let rule_copy = connection_rule(&connection);
         let close_id = connection.id.clone();
+        let pin_connection = connection.clone();
+        let can_pin = !crate::domain::ConnectionPinCandidates::from_connection(&connection).is_empty();
         let view_entity = cx.entity();
         let duration = match closed_at {
             Some(end) => format::elapsed_between(&connection.start, end),
@@ -1709,6 +1731,8 @@ impl MainView {
             let target_for_btn = target_copy.clone();
             let rule_for_btn = rule_copy.clone();
             let close_id = close_id.clone();
+            let pin_connection = pin_connection.clone();
+            let view_for_pin = view_entity.clone();
             let view_entity = view_entity.clone();
             sheet
                 .title(tr(lang, "connections.details"))
@@ -1748,6 +1772,23 @@ impl MainView {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                                     rule_for_btn.clone(),
                                                 ));
+                                            }),
+                                    )
+                                })
+                                .when(can_pin, |el| {
+                                    el.child(
+                                        Button::new("detail-pin-route")
+                                            .debug_selector(|| "detail-pin-route".into())
+                                            .small()
+                                            .outline()
+                                            .icon(IconName::Plus)
+                                            .label(tr(lang, "connections.pin_route"))
+                                            .on_click(move |_, window, cx| {
+                                                let conn = pin_connection.clone();
+                                                window.close_sheet(cx);
+                                                view_for_pin.update(cx, |view, cx| {
+                                                    view.open_pin_route_dialog(conn, window, cx);
+                                                });
                                             }),
                                     )
                                 })
