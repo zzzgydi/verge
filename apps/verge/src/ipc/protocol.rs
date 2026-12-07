@@ -23,6 +23,7 @@ pub const PROFILE_ORDER: &str = "profile_order";
 pub const GEO_DATA_UPDATE: &str = "geo_data_update";
 pub const CLOSE_ALL_CONNECTIONS: &str = "close_all_connections";
 pub const PIN_ROUTE: &str = "pin_route";
+pub const AUTOMATION_V1: &str = "automation_v1";
 
 #[cfg(test)]
 mod compatibility_tests;
@@ -89,6 +90,7 @@ impl Default for InitialSnapshot {
                 settings: Default::default(),
                 data_directory: String::new(),
                 app_version: None,
+                network_scene_status: Default::default(),
             },
             runtime_settings: None,
         }

@@ -1608,6 +1608,7 @@ impl<'a, C: CoreControl> ProfileCommandHandler<'a, C> {
             | AppCommand::UninstallHelper
             | AppCommand::UpdateApplicationSettings { .. }
             | AppCommand::UpdateSystemProxySettings { .. }
+            | AppCommand::UpdateNetworkScenes { .. }
             | AppCommand::ExportApplicationSettings { .. }
             | AppCommand::PreviewApplicationSettingsImport { .. }
             | AppCommand::ImportApplicationSettings { .. }

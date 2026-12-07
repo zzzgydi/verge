@@ -7,6 +7,11 @@ pub use routing::{
     BUILTIN_RULE_TARGETS, ConnectionPinCandidates, PinMatchKind, PinRuleRequest,
     is_builtin_rule_target, rule_identity_key, suggest_domain_suffix, validate_rule_target,
 };
+mod automation;
+pub use automation::{
+    MAX_NETWORK_SCENES, NetworkContext, NetworkSceneAction, NetworkSceneMatch, NetworkSceneRule,
+    NetworkSceneStatus, match_network_scene, validate_network_scenes,
+};
 
 use std::{error::Error, fmt, time::Duration};
 
@@ -111,6 +116,9 @@ pub enum AppCommand {
     },
     UpdateSystemProxySettings {
         settings: Box<SystemProxySettings>,
+    },
+    UpdateNetworkScenes {
+        scenes: Vec<NetworkSceneRule>,
     },
     ExportApplicationSettings {
         destination: String,
@@ -367,6 +375,9 @@ pub struct ApplicationSettings {
     /// “显示/隐藏主窗口”的全局快捷键（如 `CmdOrCtrl+Shift+V`），`None` 表示禁用。
     #[serde(default)]
     pub global_hotkey: Option<String>,
+    /// 网络场景自动触发规则（按 SSID / 活动网络服务名自动切换模式、节点或系统代理）。
+    #[serde(default)]
+    pub network_scenes: Vec<NetworkSceneRule>,
 }
 
 impl Default for ApplicationSettings {
@@ -378,6 +389,7 @@ impl Default for ApplicationSettings {
             log_limit: default_log_limit(),
             launch_at_login: false,
             global_hotkey: None,
+            network_scenes: Vec::new(),
         }
     }
 }
@@ -400,6 +412,7 @@ impl ApplicationSettings {
         if let Some(hotkey) = &self.global_hotkey {
             GlobalHotkeySpec::parse(hotkey)?;
         }
+        validate_network_scenes(&self.network_scenes)?;
         Ok(())
     }
 
@@ -417,6 +430,7 @@ impl ApplicationSettings {
                 self.log_limit = defaults.log_limit;
                 self.launch_at_login = defaults.launch_at_login;
                 self.global_hotkey = defaults.global_hotkey.clone();
+                self.network_scenes = defaults.network_scenes;
             }
         }
     }
@@ -602,6 +616,9 @@ pub struct ApplicationSettingsSnapshot {
     /// 运行实例的版本（打包 .app 读 Info.plist；非打包运行为 None）。
     #[serde(default)]
     pub app_version: Option<String>,
+    /// 最近一次网络上下文探测与场景命中状态。
+    #[serde(default)]
+    pub network_scene_status: NetworkSceneStatus,
 }
 
 /// 应用自身更新检查的结果快照。
@@ -987,6 +1004,13 @@ impl AppCommand {
             | Self::ImportApplicationSettings { .. }
             | Self::ResetApplicationSettingsScope { .. }
             | Self::ExportDiagnostics { .. } => CommandRisk::LowRiskWrite,
+            Self::UpdateNetworkScenes { scenes } => {
+                if scenes.iter().any(|rule| rule.action.system_proxy.is_some()) {
+                    CommandRisk::PrivilegedWrite
+                } else {
+                    CommandRisk::LowRiskWrite
+                }
+            }
             Self::UpdateCoreNetworkSettings { .. }
             | Self::UpdateSystemProxySettings { .. }
             | Self::UpdateGeoData { .. }

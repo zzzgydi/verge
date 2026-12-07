@@ -302,6 +302,7 @@ pub enum UiAction {
     RefreshSettings,
     UpdateSettings(ApplicationSettings),
     UpdateSystemProxySettings(Box<crate::domain::SystemProxySettings>),
+    UpdateNetworkScenes(Vec<crate::domain::NetworkSceneRule>),
     UpdateNetworkSettings(NetworkSettings),
     UpdateCoreNetworkSettings(crate::domain::CoreNetworkSettings),
     ExportApplicationSettings {
@@ -457,6 +458,10 @@ impl UiAction {
             ],
             Self::UpdateSettings(settings) => vec![
                 UiRequest::Profile(AppCommand::UpdateApplicationSettings { settings }),
+                UiRequest::Profile(AppCommand::GetApplicationSettings),
+            ],
+            Self::UpdateNetworkScenes(scenes) => vec![
+                UiRequest::Profile(AppCommand::UpdateNetworkScenes { scenes }),
                 UiRequest::Profile(AppCommand::GetApplicationSettings),
             ],
             Self::UpdateNetworkSettings(settings) => {
@@ -1157,6 +1162,7 @@ fn request_key(request: &UiRequest) -> &'static str {
         UiRequest::Profile(
             AppCommand::UpdateApplicationSettings { .. }
             | AppCommand::UpdateSystemProxySettings { .. }
+            | AppCommand::UpdateNetworkScenes { .. }
             | AppCommand::ExportApplicationSettings { .. }
             | AppCommand::ImportApplicationSettings { .. }
             | AppCommand::ResetApplicationSettingsScope { .. }
@@ -1408,6 +1414,7 @@ mod tests {
             },
             data_directory: String::new(),
             app_version: None,
+            network_scene_status: Default::default(),
         });
         state.apply_realtime(RealtimeEvent::Log(LogEvent {
             level: "info".into(),

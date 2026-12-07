@@ -18,6 +18,8 @@ struct Saved {
     runs: u16,
     active_probes: bool,
     sample_cursor: u64,
+    failover_policy: FailoverPolicy,
+    failover_history: Vec<FailoverEvent>,
 }
 
 struct State {
@@ -34,6 +36,10 @@ struct State {
     connections: Option<(u64, usize)>,
     sample_cursor: u64,
     manual_cursor: u64,
+    next_failover_check: Instant,
+    failover_running: bool,
+    failover_tracker: failover::FailoverTracker,
+    failover_cancel: Arc<AtomicBool>,
 }
 
 pub struct Service {
@@ -58,6 +64,16 @@ impl Service {
             report.plan = None;
             report.explanation = None;
         }
+        let failover_policy = if saved.failover_policy.validate().is_ok() {
+            saved.failover_policy
+        } else {
+            FailoverPolicy::default()
+        };
+        let mut failover_history = saved.failover_history;
+        failover_history.retain(|event| now().saturating_sub(event.timestamp) < 7 * 86400);
+        failover_history.truncate(failover::MAX_FAILOVER_HISTORY);
+        let mut tracker = failover::FailoverTracker::default();
+        tracker.seed_from_history(&failover_history);
         Self {
             state: Arc::new(Mutex::new(State {
                 snapshot: Snapshot {
@@ -65,6 +81,8 @@ impl Service {
                     observe: saved.observe,
                     active_probes: saved.active_probes,
                     history,
+                    failover_policy,
+                    failover_history,
                     error: directory
                         .join("optimization-intent.json")
                         .exists()
@@ -87,6 +105,10 @@ impl Service {
                 connections: None,
                 sample_cursor: saved.sample_cursor,
                 manual_cursor: 0,
+                next_failover_check: Instant::now() + Duration::from_secs(30),
+                failover_running: false,
+                failover_tracker: tracker,
+                failover_cancel: Arc::new(AtomicBool::new(false)),
             })),
             cancel: Arc::new(AtomicBool::new(false)),
             epoch: Arc::new(AtomicU64::new(0)),
@@ -109,6 +131,11 @@ impl Service {
     }
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+        self.state
+            .lock()
+            .unwrap()
+            .failover_cancel
+            .store(true, Ordering::Relaxed);
     }
 
     pub fn shutdown(&self) {
@@ -139,6 +166,8 @@ impl Service {
 
     pub fn invalidate(&self) {
         let mut state = self.state.lock().unwrap();
+        state.failover_cancel.store(true, Ordering::Relaxed);
+        state.failover_tracker.reset_failures();
         self.epoch.fetch_add(1, Ordering::Relaxed);
         state.invalidated = true;
         state.pending = None;
@@ -250,6 +279,8 @@ impl Service {
             state.network = network;
             if changed {
                 self.epoch.fetch_add(1, Ordering::Relaxed);
+                state.failover_cancel.store(true, Ordering::Relaxed);
+                state.failover_tracker.reset_failures();
                 state.pending = None;
                 state.invalidated = true;
                 if let Some(report) = &mut state.snapshot.report {
@@ -302,6 +333,136 @@ impl Service {
 
     pub(crate) fn start_scheduled_check(&mut self, context: checks::Context) {
         let _ = self.start_check(context, None, true);
+    }
+
+    /// Check whether a background Smart Failover probe cycle is due. Non-blocking.
+    pub(crate) fn poll_failover_due(&mut self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.snapshot.busy()
+            || state.failover_running
+            || !state.snapshot.failover_policy.enabled
+            || !state.snapshot.active_probes
+            || state.network.is_none()
+            || Instant::now() < state.next_failover_check
+            || self.directory.join("optimization-intent.json").exists()
+        {
+            return false;
+        }
+        state.failover_running = true;
+        state.next_failover_check = Instant::now() + Duration::from_secs(30);
+        true
+    }
+
+    pub(crate) fn start_failover_cycle(&mut self, context: checks::Context) {
+        let (policy, mut tracker_copy, cycle_cancel, start_epoch) = {
+            let mut state = self.state.lock().unwrap();
+            let cycle_cancel = Arc::new(AtomicBool::new(false));
+            state.failover_cancel = cycle_cancel.clone();
+            (
+                state.snapshot.failover_policy.clone(),
+                state.failover_tracker.clone(),
+                cycle_cancel,
+                self.epoch.load(Ordering::Relaxed),
+            )
+        };
+        let profile_id = context.profiles.selected().map(|id| id.as_str().to_owned());
+        let preferred_groups = context.profiles.primary_route_groups();
+        let shared = self.state.clone();
+        let epoch = self.epoch.clone();
+        let directory = self.directory.clone();
+        std::thread::spawn(move || {
+            let mut entered_verifying = false;
+            let mut wrote_intent = false;
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut client = context.client()?;
+                failover::evaluate_failover_cycle(
+                    &mut client,
+                    &policy,
+                    &mut tracker_copy,
+                    now(),
+                    profile_id,
+                    &preferred_groups,
+                    |snapshot, mode| context.baseline(snapshot, mode),
+                    || {
+                        {
+                            let mut state = shared.lock().unwrap();
+                            if state.snapshot.busy() {
+                                return Err(error("optimization.busy"));
+                            }
+                            if !state.snapshot.active_probes
+                                || !state.snapshot.failover_policy.enabled
+                                || cycle_cancel.load(Ordering::Relaxed)
+                                || epoch.load(Ordering::Relaxed) != start_epoch
+                            {
+                                return Err(error("optimization.stale"));
+                            }
+                            state.snapshot.phase = Phase::Verifying;
+                            state.snapshot.revision += 1;
+                            entered_verifying = true;
+                        }
+                        crate::config::restore_runtime_artifact(
+                            &directory.join("optimization-intent.json"),
+                            &serde_json::to_vec(&serde_json::json!({
+                                "kind": "smart_failover",
+                                "started_at": now()
+                            }))
+                            .unwrap(),
+                        )
+                        .map_err(|_| error("optimization.storage_failed"))?;
+                        wrote_intent = true;
+                        Ok(())
+                    },
+                    &cycle_cancel,
+                    Instant::now() + Duration::from_secs(25),
+                )
+            }))
+            .unwrap_or_else(|_| Err(error("optimization.failed")));
+
+            let mut state = shared.lock().unwrap();
+            state.failover_running = false;
+            if entered_verifying && state.snapshot.phase == Phase::Verifying {
+                state.snapshot.phase = Phase::Idle;
+                state.snapshot.revision += 1;
+            }
+            if epoch.load(Ordering::Relaxed) == start_epoch
+                && state.snapshot.failover_policy == policy
+            {
+                state.failover_tracker.merge_from(&tracker_copy);
+            }
+            match outcome {
+                Ok(Some(event)) => {
+                    state.snapshot.failover_history.insert(0, event);
+                    state
+                        .snapshot
+                        .failover_history
+                        .retain(|e| now().saturating_sub(e.timestamp) < 7 * 86400);
+                    state
+                        .snapshot
+                        .failover_history
+                        .truncate(failover::MAX_FAILOVER_HISTORY);
+                    state.snapshot.error = None;
+                    state.snapshot.revision += 1;
+                    let saved = saved_state(&state);
+                    if persist(&directory, &saved).is_err()
+                        || (wrote_intent && clear_intent(&directory).is_err())
+                    {
+                        state.snapshot.error = Some("optimization.storage_failed".into());
+                    }
+                }
+                Ok(None) => {
+                    if wrote_intent && clear_intent(&directory).is_err() {
+                        state.snapshot.error = Some("optimization.storage_failed".into());
+                        state.snapshot.revision += 1;
+                    }
+                }
+                Err(failure) => {
+                    if entered_verifying || wrote_intent {
+                        state.snapshot.error = Some(failure.message);
+                        state.snapshot.revision += 1;
+                    }
+                }
+            }
+        });
     }
 
     pub(crate) fn handle(
@@ -373,12 +534,64 @@ impl Service {
                 };
                 persist(&self.directory, &saved)?;
                 state.snapshot.active_probes = enabled;
+                if !enabled {
+                    state.failover_cancel.store(true, Ordering::Relaxed);
+                    state.failover_tracker.reset_failures();
+                }
                 state.pending = None;
                 if let Some(report) = &mut state.snapshot.report {
                     report.plan = None;
                 }
                 state.next_check = Instant::now() + Duration::from_secs(60);
                 state.snapshot.revision += 1;
+            }
+            Command::ConfigureFailover { policy } => {
+                policy.validate()?;
+                let mut state = self.state.lock().unwrap();
+                if state.snapshot.busy() {
+                    return Err(error("optimization.busy"));
+                }
+                let saved = Saved {
+                    failover_policy: policy.clone(),
+                    ..saved_state(&state)
+                };
+                persist(&self.directory, &saved)?;
+                state.snapshot.failover_policy = policy;
+                state.failover_cancel.store(true, Ordering::Relaxed);
+                state.failover_tracker.reset_failures();
+                state.next_failover_check = Instant::now() + Duration::from_secs(15);
+                state.snapshot.revision += 1;
+            }
+            Command::RevertFailover { event_id } => {
+                let event = {
+                    let state = self.state.lock().unwrap();
+                    if state.snapshot.busy() {
+                        return Err(error("optimization.busy"));
+                    }
+                    state
+                        .snapshot
+                        .failover_history
+                        .iter()
+                        .find(|e| e.id == event_id)
+                        .cloned()
+                        .ok_or_else(|| error("optimization.stale"))?
+                };
+                let current_profile = context.profiles.selected().map(|id| id.as_str());
+                let mut client = context.client()?;
+                failover::revert_failover_event(&mut client, &event, current_profile)?;
+                let mut state = self.state.lock().unwrap();
+                if let Some(entry) = state
+                    .snapshot
+                    .failover_history
+                    .iter_mut()
+                    .find(|e| e.id == event_id)
+                {
+                    entry.reverted = true;
+                }
+                state.failover_tracker.mark_switched(&event.group, now());
+                state.snapshot.revision += 1;
+                let saved = saved_state(&state);
+                persist(&self.directory, &saved)?;
             }
             Command::Check => self.start_check(context, None, false)?,
             Command::Optimize { group } => {
@@ -591,6 +804,8 @@ fn saved_state(state: &State) -> Saved {
         runs: state.runs,
         active_probes: state.snapshot.active_probes,
         sample_cursor: state.sample_cursor,
+        failover_policy: state.snapshot.failover_policy.clone(),
+        failover_history: state.snapshot.failover_history.clone(),
     }
 }
 

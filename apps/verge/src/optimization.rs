@@ -1,11 +1,16 @@
 //! Local, deterministic Network Doctor checks and safe selector failover plans.
 mod checks;
+mod failover;
 mod service;
 #[cfg(test)]
 mod tests;
 pub(crate) use checks::Context;
 #[cfg(test)]
 pub(crate) use checks::proxy_severity;
+pub use failover::{
+    DEFAULT_COOLDOWN_SECS, DEFAULT_FAILURE_THRESHOLD, FailoverEvent, FailoverPolicy,
+    MAX_COOLDOWN_SECS, MAX_FAILURE_THRESHOLD, MIN_COOLDOWN_SECS, MIN_FAILURE_THRESHOLD,
+};
 pub use service::Service;
 
 use crate::domain::{AppError, ErrorCode};
@@ -30,6 +35,8 @@ pub enum Command {
     Configure { observe: bool },
     SetActiveProbes { enabled: bool },
     AllowProbesAndCheck,
+    ConfigureFailover { policy: FailoverPolicy },
+    RevertFailover { event_id: String },
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -100,6 +107,10 @@ pub struct Snapshot {
     #[serde(default)]
     pub active_probes: bool,
     pub error: Option<String>,
+    #[serde(default)]
+    pub failover_policy: FailoverPolicy,
+    #[serde(default)]
+    pub failover_history: Vec<FailoverEvent>,
 }
 
 impl Snapshot {

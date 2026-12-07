@@ -642,6 +642,48 @@ impl FileProfileStore {
             .collect())
     }
 
+    /// Preferred proxy group ordering for Auto Smart Failover in Rule mode:
+    /// prioritizes the active profile's `MATCH,<target>` default route group (if any),
+    /// followed by the declared `proxy-groups` order.
+    pub fn primary_route_groups(&self) -> Vec<String> {
+        let Some(id) = self.selected() else {
+            return Vec::new();
+        };
+        let Ok(value) = self.effective_value(id) else {
+            return Vec::new();
+        };
+        let mut order = Vec::new();
+        if let Some(rules) = value.get("rules").and_then(serde_yaml::Value::as_sequence) {
+            for item in rules {
+                if let Some(line) = item.as_str() {
+                    let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+                    if parts.len() >= 2
+                        && parts[0].eq_ignore_ascii_case("MATCH")
+                        && !parts[1].is_empty()
+                    {
+                        let target = parts[1].to_owned();
+                        if !order.contains(&target) {
+                            order.push(target);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        for name in value
+            .get("proxy-groups")
+            .and_then(serde_yaml::Value::as_sequence)
+            .into_iter()
+            .flatten()
+            .filter_map(|group| group.get("name").and_then(serde_yaml::Value::as_str))
+        {
+            if !order.iter().any(|existing| existing == name) {
+                order.push(name.to_owned());
+            }
+        }
+        order
+    }
+
     /// 合并后的配置写入独立候选文件,供无运行凭据时的内核校验使用。
     pub fn prepare_merge_candidate(&self, id: &ProfileId) -> Result<CandidateConfig, AppError> {
         self.require_profile(id)?;
@@ -1454,6 +1496,44 @@ pub(crate) mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&migrated).unwrap();
         assert!(parsed.get("ai").is_none());
         assert_eq!(parsed["system_proxy_enabled"], true);
+    }
+
+    #[test]
+    fn network_scenes_persist_and_remain_compatible_with_old_settings_json() {
+        use crate::domain::{NetworkSceneAction, NetworkSceneMatch, NetworkSceneRule, RunMode};
+        let directory = TestDir::new("network-scenes-compat");
+        // Legacy settings.json without `network_scenes` field must load cleanly.
+        let legacy = serde_json::json!({
+            "version": SETTINGS_VERSION,
+            "settings": {
+                "theme": "dark",
+                "language": "en",
+                "log_limit": 500
+            },
+            "system_proxy_enabled": false
+        });
+        fs::write(directory.0.join("settings.json"), legacy.to_string()).unwrap();
+        let mut store = FileSettingsStore::open(&directory.0).unwrap();
+        assert!(store.get().network_scenes.is_empty());
+
+        let mut updated = store.get().clone();
+        updated.network_scenes.push(NetworkSceneRule {
+            id: "office_wifi".into(),
+            name: "Office Wi-Fi".into(),
+            enabled: true,
+            matcher: NetworkSceneMatch::SsidExact {
+                value: "Office-5G".into(),
+            },
+            action: NetworkSceneAction {
+                mode: Some(RunMode::Direct),
+                select_group: None,
+                select_node: None,
+                system_proxy: Some(false),
+            },
+        });
+        store.update(updated.clone()).unwrap();
+        let reloaded = FileSettingsStore::open(&directory.0).unwrap();
+        assert_eq!(reloaded.get().network_scenes, updated.network_scenes);
     }
 
     #[test]

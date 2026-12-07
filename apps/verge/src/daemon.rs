@@ -174,6 +174,7 @@ fn current_app_version() -> Option<String> {
 mod dev;
 mod optimization;
 mod proxy_job;
+mod scenes;
 mod scripts;
 mod system_proxy;
 pub use dev::stop_dev_daemon;
@@ -198,6 +199,9 @@ struct Backend {
     geo_job_running: bool,
     tun_lease: Option<crate::platform::TunLease>,
     last_pinned_rule: Option<PinnedRuleUndo>,
+    network_context: Box<dyn crate::platform::NetworkContextProvider>,
+    scene_engine: scenes::SceneEngine,
+    last_scene_poll: Instant,
     config: BackendConfig,
     explicit_services: bool,
     profiles: FileProfileStore,
@@ -262,12 +266,21 @@ impl Backend {
         if system_proxy.recovery_pending() {
             system_proxy.recover_pending()?;
         }
+        let network_context: Box<dyn crate::platform::NetworkContextProvider> =
+            Box::new(crate::platform::MacNetworkContextProvider);
+        let initial_network_context = network_context.current();
         let mut backend = Self {
             optimization: crate::optimization::Service::new(config.data_dir.clone()),
             optimization_connections: Default::default(),
             geo_job_running: false,
             tun_lease: None,
             last_pinned_rule: None,
+            network_context,
+            scene_engine: scenes::SceneEngine::new(
+                initial_network_context,
+                scenes::DEFAULT_SCENE_DEBOUNCE,
+            ),
+            last_scene_poll: Instant::now() - Duration::from_secs(5),
             config,
             explicit_services,
             profiles,
@@ -491,6 +504,43 @@ impl Backend {
         Ok(())
     }
 
+    fn poll_network_scenes(&mut self) -> ScenePollOutcome {
+        if self.optimization.verifying() || self.proxy_job_running {
+            return ScenePollOutcome::default();
+        }
+        if self.last_scene_poll.elapsed() < Duration::from_secs(2) {
+            return ScenePollOutcome::default();
+        }
+        self.last_scene_poll = Instant::now();
+        let before = self.scene_engine.status();
+        let context = self.network_context.current();
+        let rules = self.settings.get().network_scenes.clone();
+        let Some(matched) = self.scene_engine.poll(Instant::now(), context, &rules) else {
+            return ScenePollOutcome {
+                status_changed: self.scene_engine.status() != before,
+                applied: false,
+                system_proxy_changed: false,
+            };
+        };
+        let error = scenes::apply_scene_action(self, &matched.action);
+        let applied_at = unix_timestamp().unwrap_or(0).max(0) as u64;
+        self.scene_engine
+            .record_applied(&matched, applied_at, error.clone());
+        if let Some(err) = error {
+            self.log_app(
+                "warning",
+                format!("网络场景 '{}' 触发部分失败: {err}", matched.name),
+            );
+        } else {
+            self.log_app("info", format!("网络场景 '{}' 已自动应用", matched.name));
+        }
+        ScenePollOutcome {
+            status_changed: true,
+            applied: true,
+            system_proxy_changed: matched.action.system_proxy.is_some(),
+        }
+    }
+
     fn update_due_profiles(&mut self) -> Result<(), AppError> {
         let previous = self.profiles.preview_digest().ok();
         let Some(engine) = &mut self.engine else {
@@ -527,6 +577,20 @@ impl Backend {
     }
 
     fn execute(&mut self, request: UiRequest) -> UiResponse {
+        self.execute_with_context(
+            request,
+            crate::domain::CommandContext {
+                actor: crate::domain::CommandActor::UserInterface,
+                approval: None,
+            },
+        )
+    }
+
+    fn execute_with_context(
+        &mut self,
+        request: UiRequest,
+        command_context: crate::domain::CommandContext,
+    ) -> UiResponse {
         if let Err(error) = self.check_dev_request(&request) {
             return failed_response(request, error);
         }
@@ -562,7 +626,7 @@ impl Backend {
                 UiResponse::Optimization { command, result }
             }
             UiRequest::Profile(request) => {
-                let result = self.execute_profile(request.clone());
+                let result = self.execute_profile_with_context(request.clone(), command_context);
                 UiResponse::Profile { request, result }
             }
             UiRequest::Runtime(request) => {
@@ -594,7 +658,22 @@ impl Backend {
         }
     }
 
+    #[cfg(test)]
     fn execute_profile(&mut self, command: AppCommand) -> Result<AppCommandResult, AppError> {
+        self.execute_profile_with_context(
+            command,
+            crate::domain::CommandContext {
+                actor: crate::domain::CommandActor::UserInterface,
+                approval: None,
+            },
+        )
+    }
+
+    fn execute_profile_with_context(
+        &mut self,
+        command: AppCommand,
+        command_context: crate::domain::CommandContext,
+    ) -> Result<AppCommandResult, AppError> {
         self.check_dev_request(&UiRequest::Profile(command.clone()))?;
         let now = unix_timestamp()?;
         let changes_runtime = matches!(
@@ -685,13 +764,19 @@ impl Backend {
                 });
             }
             AppCommand::UpdateApplicationSettings { settings } => {
-                // Proxy preferences have their own command; general settings saves must not overwrite them.
+                // Proxy preferences and network scenes have their own commands; general settings saves must not overwrite them.
                 let mut settings = settings.clone();
                 settings.system_proxy = self.settings.get().system_proxy.clone();
+                settings.network_scenes = self.settings.get().network_scenes.clone();
                 self.persist_settings(&settings)?;
             }
             AppCommand::UpdateSystemProxySettings { settings } => {
                 self.update_system_proxy_settings(settings)?;
+            }
+            AppCommand::UpdateNetworkScenes { scenes } => {
+                let mut settings = self.settings.get().clone();
+                settings.network_scenes = scenes.clone();
+                self.persist_settings(&settings)?;
             }
             AppCommand::ExportApplicationSettings { destination } => {
                 let path = self.export_application_settings(destination)?;
@@ -708,7 +793,7 @@ impl Backend {
                 });
             }
             AppCommand::ImportApplicationSettings { source } => {
-                self.import_application_settings(source)?;
+                self.import_application_settings(source, command_context)?;
                 return Ok(AppCommandResult {
                     output: AppCommandOutput::ApplicationSettings(self.settings_snapshot()),
                     summary: "Application settings imported".into(),
@@ -1291,9 +1376,21 @@ impl Backend {
     fn import_application_settings(
         &mut self,
         source: &str,
+        command_context: crate::domain::CommandContext,
     ) -> Result<crate::domain::ApplicationSettings, AppError> {
         let bytes = self.read_settings_import(source)?;
         let (settings, portable) = crate::config::parse_portable_settings(&bytes)?;
+        if settings.network_scenes != self.settings.get().network_scenes
+            && settings
+                .network_scenes
+                .iter()
+                .any(|rule| rule.action.system_proxy.is_some())
+        {
+            crate::application::CommandPolicy.authorize(
+                command_context,
+                crate::domain::CommandRisk::PrivilegedWrite,
+            )?;
+        }
         let current = self.profiles.network_settings()?;
         self.persist_imported_settings(&settings, Some(portable.apply_to(&current)))?;
         Ok(settings)
@@ -1553,6 +1650,7 @@ impl Backend {
             settings,
             data_directory: self.config.data_dir.display().to_string(),
             app_version: current_app_version(),
+            network_scene_status: self.scene_engine.status(),
         }
     }
 
@@ -1728,6 +1826,7 @@ impl Backend {
                 crate::ipc::protocol::PROFILE_ORDER.into(),
                 crate::ipc::protocol::MERGE_PREVIEW.into(),
                 crate::ipc::protocol::PIN_ROUTE.into(),
+                crate::ipc::protocol::AUTOMATION_V1.into(),
                 crate::script::CAPABILITY.into(),
                 crate::optimization::CAPABILITY.into(),
             ],
@@ -1737,6 +1836,7 @@ impl Backend {
                 settings: self.settings.get().clone(),
                 data_directory: self.config.data_dir.display().to_string(),
                 app_version: current_app_version(),
+                network_scene_status: self.scene_engine.status(),
             },
             runtime_settings: self.runtime_settings_snapshot(),
         };
@@ -2174,6 +2274,48 @@ fn run_daemon_backend(
                     context.connections = connections;
                     backend.optimization.start_scheduled_check(context);
                 }
+                if backend.optimization.poll_failover_due() {
+                    let context = backend.optimization_context();
+                    backend.optimization.start_failover_cycle(context);
+                }
+                let scene_outcome = backend.poll_network_scenes();
+                if scene_outcome.status_changed || scene_outcome.applied {
+                    let response = UiResponse::Profile {
+                        request: AppCommand::GetApplicationSettings,
+                        result: Ok(AppCommandResult {
+                            output: AppCommandOutput::ApplicationSettings(
+                                backend.settings_snapshot(),
+                            ),
+                            summary: "Network scene applied".into(),
+                        }),
+                    };
+                    tray::send_response(&server, response);
+                }
+                if scene_outcome.applied {
+                    tray_state.invalidate();
+                    if backend.engine.is_some() {
+                        let mode_response =
+                            backend.execute(UiRequest::Runtime(RuntimeCommand::GetMode));
+                        if response_succeeded(&mode_response) {
+                            tray::send_response(&server, mode_response);
+                        }
+                        let mut proxies_response =
+                            backend.execute(UiRequest::Runtime(RuntimeCommand::ListProxyGroups));
+                        backend.order_proxy_groups(&mut proxies_response);
+                        if response_succeeded(&proxies_response) {
+                            tray::send_response(&server, proxies_response);
+                        }
+                    }
+                    if scene_outcome.system_proxy_changed {
+                        tray_state.invalidate_system_proxy();
+                        let proxy_response =
+                            backend.execute(UiRequest::SystemProxy(SystemProxyCommand::GetState));
+                        if let Some(state) = tray::response_system_proxy(&proxy_response) {
+                            tray_state.accept_system_proxy(state);
+                        }
+                        tray::send_response(&server, proxy_response);
+                    }
+                }
                 if let Some(error) = backend.poll().err() {
                     backend.log_app("error", format!("内核轮询失败: {}", error.message));
                     backend.fail_runtime(error);
@@ -2481,7 +2623,7 @@ fn handle_daemon_request(
     }
     let response = match command_bus.authorize(envelope.operation_id, envelope.context, risk) {
         Ok(()) => {
-            let response = backend.execute(request);
+            let response = backend.execute_with_context(request, envelope.context);
             // 实时订阅由 StartRealtime/StopRealtime 命令驱动，同步维护订阅表。
             if let UiResponse::Runtime {
                 request: RuntimeCommand::StartRealtime { topics },
@@ -2508,10 +2650,25 @@ fn handle_daemon_request(
         last_in_operation,
     );
     let proxy_state = tray::response_system_proxy(&response);
+    let reverted_failover = matches!(
+        &response,
+        UiResponse::Optimization {
+            command: crate::optimization::Command::RevertFailover { .. },
+            result: Ok(_),
+        }
+    );
     let _ = server.send(
         conn_id,
         ClientMessage::Response(UiResponseEnvelope::for_request(&envelope, response)),
     );
+    if reverted_failover && backend.engine.is_some() {
+        let mut proxies_response =
+            backend.execute(UiRequest::Runtime(RuntimeCommand::ListProxyGroups));
+        backend.order_proxy_groups(&mut proxies_response);
+        if response_succeeded(&proxies_response) {
+            tray::send_response(server, proxies_response);
+        }
+    }
     proxy_state
 }
 
@@ -2635,6 +2792,50 @@ enum DaemonEvent {
     HotkeyPressed,
     RealtimeTick,
     PollTick,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ScenePollOutcome {
+    status_changed: bool,
+    applied: bool,
+    system_proxy_changed: bool,
+}
+
+impl scenes::SceneActionTarget for Backend {
+    fn set_mode(&mut self, mode: crate::domain::RunMode) -> Result<(), AppError> {
+        use crate::application::RuntimeControl as _;
+        let unavailable = self.runtime_unavailable();
+        let engine = self
+            .engine
+            .as_mut()
+            .ok_or(unavailable)?;
+        engine.runtime.set_mode(mode)
+    }
+
+    fn select_proxy(&mut self, group: &str, node: &str) -> Result<(), AppError> {
+        use crate::application::RuntimeControl as _;
+        let unavailable = self.runtime_unavailable();
+        let engine = self
+            .engine
+            .as_mut()
+            .ok_or(unavailable)?;
+        engine.runtime.select_proxy(group, node)
+    }
+
+    fn set_system_proxy(&mut self, enabled: bool) -> Result<(), AppError> {
+        if !enabled
+            && self.proxy_session.target.is_none()
+            && !self.system_proxy.recovery_pending()
+        {
+            return Ok(());
+        }
+        self.execute_system_proxy(SystemProxyCommand::SetEnabled { enabled })
+            .map(|_| ())
+    }
+
+    fn is_dev_channel(&self) -> bool {
+        self.config.channel.is_dev()
+    }
 }
 
 fn is_isolated_runtime_request(request: &UiRequest) -> bool {
@@ -3272,7 +3473,13 @@ mod tests {
             crate::domain::CoreNetworkSettings::default()
         );
         backend
-            .import_application_settings(export_path.to_str().unwrap())
+            .import_application_settings(
+                export_path.to_str().unwrap(),
+                crate::domain::CommandContext {
+                    actor: crate::domain::CommandActor::UserInterface,
+                    approval: None,
+                },
+            )
             .unwrap();
         assert_eq!(backend.profiles.network_settings().unwrap(), custom_network);
         // A settings validation failure cannot leave half-applied network changes.
@@ -3755,6 +3962,112 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(script_err.code, ErrorCode::Conflict);
+
+        let _ = fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn update_network_scenes_authorizes_system_proxy_and_preserves_across_general_saves() {
+        let (mut backend, data_dir) = test_backend("network-scenes-auth");
+        let proxy_scene = crate::domain::NetworkSceneRule {
+            id: "office".into(),
+            name: "Office".into(),
+            enabled: true,
+            matcher: crate::domain::NetworkSceneMatch::SsidExact {
+                value: "Office-5G".into(),
+            },
+            action: crate::domain::NetworkSceneAction {
+                mode: Some(crate::domain::RunMode::Direct),
+                select_group: None,
+                select_node: None,
+                system_proxy: Some(false),
+            },
+        };
+        let mode_only_scene = crate::domain::NetworkSceneRule {
+            id: "cafe".into(),
+            name: "Cafe".into(),
+            enabled: true,
+            matcher: crate::domain::NetworkSceneMatch::ServiceName {
+                value: "Wi-Fi".into(),
+            },
+            action: crate::domain::NetworkSceneAction {
+                mode: Some(crate::domain::RunMode::Rule),
+                select_group: None,
+                select_node: None,
+                system_proxy: None,
+            },
+        };
+
+        assert_eq!(
+            AppCommand::UpdateNetworkScenes {
+                scenes: vec![proxy_scene.clone()],
+            }
+            .risk(),
+            crate::domain::CommandRisk::PrivilegedWrite
+        );
+        assert_eq!(
+            AppCommand::UpdateNetworkScenes {
+                scenes: vec![mode_only_scene],
+            }
+            .risk(),
+            crate::domain::CommandRisk::LowRiskWrite
+        );
+
+        // UserInterface can save system-proxy scenes via UpdateNetworkScenes.
+        backend
+            .execute_profile(AppCommand::UpdateNetworkScenes {
+                scenes: vec![proxy_scene.clone()],
+            })
+            .unwrap();
+        assert_eq!(
+            backend.settings.get().network_scenes,
+            vec![proxy_scene.clone()]
+        );
+
+        // General UpdateApplicationSettings from an older client omitting network_scenes must preserve existing scenes.
+        let general = ApplicationSettings {
+            log_limit: 900,
+            ..Default::default()
+        };
+        backend
+            .execute_profile(AppCommand::UpdateApplicationSettings { settings: general })
+            .unwrap();
+        assert_eq!(backend.settings.get().log_limit, 900);
+        assert_eq!(
+            backend.settings.get().network_scenes,
+            vec![proxy_scene.clone()]
+        );
+
+        // Exporting and importing a file containing a system-proxy scene requires PrivilegedWrite for Agent actors.
+        let mut changed_scene = proxy_scene;
+        changed_scene.id = "office-2".into();
+        let imported_settings = ApplicationSettings {
+            network_scenes: vec![changed_scene],
+            ..Default::default()
+        };
+        let export_path = data_dir.join("scene-import.json");
+        let bytes = crate::config::export_portable_settings(
+            &imported_settings,
+            &backend.profiles.network_settings().unwrap(),
+        )
+        .unwrap();
+        fs::write(&export_path, bytes).unwrap();
+
+        let agent_low_risk = crate::domain::CommandContext {
+            actor: crate::domain::CommandActor::Agent,
+            approval: Some(crate::domain::CommandApproval {
+                max_risk: crate::domain::CommandRisk::LowRiskWrite,
+            }),
+        };
+        let err = backend
+            .execute_profile_with_context(
+                AppCommand::ImportApplicationSettings {
+                    source: export_path.to_string_lossy().into_owned(),
+                },
+                agent_low_risk,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
 
         let _ = fs::remove_dir_all(data_dir);
     }

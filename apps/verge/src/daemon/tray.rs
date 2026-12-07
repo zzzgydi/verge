@@ -359,6 +359,7 @@ pub(super) fn response_system_proxy(response: &UiResponse) -> Option<SystemProxy
 pub(super) fn changes_menu(request: &UiRequest) -> bool {
     match request {
         UiRequest::Optimization(crate::optimization::Command::Apply { .. }) => true,
+        UiRequest::Optimization(crate::optimization::Command::RevertFailover { .. }) => true,
         UiRequest::Optimization(_) => false,
         UiRequest::SystemProxy(command) => !matches!(command, SystemProxyCommand::GetState),
         UiRequest::Runtime(command) => matches!(

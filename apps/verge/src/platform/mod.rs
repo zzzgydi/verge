@@ -2,6 +2,8 @@ mod tun;
 pub(crate) use tun::TunLease;
 mod pac;
 mod proxy_snapshot;
+mod network_context;
+pub use network_context::{MacNetworkContextProvider, NetworkContextProvider};
 #[cfg(unix)]
 mod rotating_log;
 pub use pac::PacServer;
