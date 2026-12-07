@@ -312,6 +312,7 @@ fn daemon_queries_use_internal_socket_with_external_controller_disabled() {
             app_version: "test".into(),
             maintenance: false,
             channel: "stable".into(),
+            agent: false,
         },
     )
     .unwrap();

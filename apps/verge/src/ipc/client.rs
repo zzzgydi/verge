@@ -100,6 +100,7 @@ impl IpcClient {
                 app_version: app_version.to_string(),
                 maintenance: false,
                 channel: crate::identity::AppChannel::current().id().into(),
+                agent: false,
             },
         )
         .map_err(ConnectError::Io)?;

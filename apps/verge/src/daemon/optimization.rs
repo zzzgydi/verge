@@ -45,6 +45,7 @@ mod tests {
                 app_version: "test".into(),
                 maintenance: false,
                 channel: "stable".into(),
+                agent: false,
             },
         )
         .unwrap();

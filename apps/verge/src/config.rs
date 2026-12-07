@@ -38,10 +38,56 @@ const RESERVED_MERGE_KEYS: [&str; 5] = [
     "secret",
 ];
 
+/// Top-level Mihomo keys that CLI/MCP agent merge writes may add, modify, or remove.
+/// Network listeners, DNS, TUN, IPv6, LAN binding, and auth/controller settings are excluded.
+const AGENT_ALLOWED_MERGE_KEYS: [&str; 13] = [
+    "rules",
+    "rule-providers",
+    "proxy-groups",
+    "proxies",
+    "proxy-providers",
+    "mode",
+    "log-level",
+    "tcp-concurrent",
+    "unified-delay",
+    "find-process-mode",
+    "keep-alive-interval",
+    "keep-alive-idle",
+    "global-client-fingerprint",
+];
+
+/// Effective compiled keys that must never change as a result of an agent merge write.
+const PROTECTED_AGENT_NETWORK_KEYS: [&str; 24] = [
+    "mixed-port",
+    "port",
+    "socks-port",
+    "redir-port",
+    "tproxy-port",
+    "listeners",
+    "bind-address",
+    "allow-lan",
+    "lan-allowed-ips",
+    "lan-disallowed-ips",
+    "authentication",
+    "skip-auth-prefixes",
+    "ipv6",
+    "dns",
+    "tun",
+    "interface-name",
+    "routing-mark",
+    "external-ui",
+    "external-ui-url",
+    "external-ui-name",
+    "external-doh-server",
+    "tls",
+    "ebpf",
+    "sniffer",
+];
+
 /// 应用级 Merge 配置(全局一份):对源配置顶层键做受控的结构化深合并,
 /// 在物化私有运行配置之前应用。首版不做任意脚本增强。
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct MergeConfig {
     pub rules: Vec<MergeRule>,
 }
@@ -81,6 +127,21 @@ impl MergeConfig {
         }
         Ok(())
     }
+}
+
+pub fn parse_merge_yaml(yaml: &str) -> Result<MergeConfig, AppError> {
+    let merge = if yaml.trim().is_empty() {
+        MergeConfig::default()
+    } else {
+        serde_yaml::from_str::<MergeConfig>(yaml).map_err(|error| {
+            AppError::new(
+                ErrorCode::ValidationFailed,
+                format!("invalid merge config YAML: {error}"),
+            )
+        })?
+    };
+    merge.validate()?;
+    Ok(merge)
 }
 
 fn validate_merge_key(key: &str) -> Result<(), AppError> {
@@ -159,17 +220,7 @@ pub fn upsert_pinned_rule(merge_yaml: &str, rule: &str) -> Result<String, AppErr
             "pinned rule must follow TYPE,PATTERN,TARGET format",
         )
     })?;
-    let mut merge = if merge_yaml.trim().is_empty() {
-        MergeConfig::default()
-    } else {
-        serde_yaml::from_str::<MergeConfig>(merge_yaml).map_err(|error| {
-            AppError::new(
-                ErrorCode::ValidationFailed,
-                format!("invalid merge config YAML: {error}"),
-            )
-        })?
-    };
-    merge.validate()?;
+    let mut merge = parse_merge_yaml(merge_yaml)?;
 
     // 清理已有 `rules` prepend 块中同键规则，避免重复堆叠或旧目标残留在前部。
     for entry in &mut merge.rules {
@@ -202,6 +253,89 @@ pub fn upsert_pinned_rule(merge_yaml: &str, rule: &str) -> Result<String, AppErr
     merge.validate()?;
     serde_yaml::to_string(&merge).map_err(storage_error)
 }
+
+const MAX_PREVIEW_CHANGE_BYTES: usize = 4096;
+
+fn is_sensitive_preview_key(key: &str) -> bool {
+    let compact: String = key
+        .bytes()
+        .filter(|byte| !matches!(byte, b'-' | b'_' | b' '))
+        .map(|byte| byte.to_ascii_lowercase() as char)
+        .collect();
+    matches!(
+        compact.as_str(),
+        "password"
+            | "uuid"
+            | "token"
+            | "secret"
+            | "privatekey"
+            | "presharedkey"
+            | "psk"
+            | "username"
+            | "auth"
+            | "authstr"
+            | "authorization"
+            | "proxyauthorization"
+            | "cookie"
+            | "headers"
+            | "header"
+            | "accesskey"
+            | "secretkey"
+            | "apikey"
+            | "clientsecret"
+            | "shortid"
+            | "obfspassword"
+            | "url"
+            | "urls"
+    )
+}
+
+fn redact_yaml_value(value: &serde_yaml::Value) -> serde_yaml::Value {
+    match value {
+        serde_yaml::Value::Mapping(map) => {
+            let mut redacted = serde_yaml::Mapping::with_capacity(map.len());
+            for (key, val) in map {
+                let next_val = if key.as_str().is_some_and(is_sensitive_preview_key) {
+                    serde_yaml::Value::String("[REDACTED]".into())
+                } else {
+                    redact_yaml_value(val)
+                };
+                redacted.insert(key.clone(), next_val);
+            }
+            serde_yaml::Value::Mapping(redacted)
+        }
+        serde_yaml::Value::Sequence(items) => {
+            serde_yaml::Value::Sequence(items.iter().map(redact_yaml_value).collect())
+        }
+        serde_yaml::Value::String(text)
+            if text.contains("://") && (text.contains('@') || text.contains('?')) =>
+        {
+            serde_yaml::Value::String("[REDACTED_URL]".into())
+        }
+        other => other.clone(),
+    }
+}
+
+fn render_redacted_preview_value(
+    value: &serde_yaml::Value,
+    secret: &str,
+    extra_sensitive: &[&str],
+) -> String {
+    let redacted_value = redact_yaml_value(value);
+    let rendered = serde_yaml::to_string(&redacted_value).unwrap_or_default();
+    let scrubbed =
+        crate::application::redact_sensitive_text(rendered.trim_end(), secret, extra_sensitive)
+            .into_owned();
+    if scrubbed.len() <= MAX_PREVIEW_CHANGE_BYTES {
+        return scrubbed;
+    }
+    let mut end = MAX_PREVIEW_CHANGE_BYTES;
+    while end > 0 && !scrubbed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n... (truncated)", &scrubbed[..end])
+}
+
 fn take_sequence(
     mapping: &mut serde_yaml::Mapping,
     key: &serde_yaml::Value,
@@ -583,17 +717,7 @@ impl FileProfileStore {
 
     /// 解析并校验 merge 配置 YAML,原子写入后替换内存副本;失败时保持原配置。
     pub fn set_merge_yaml(&mut self, yaml: &str) -> Result<(), AppError> {
-        let merge = if yaml.trim().is_empty() {
-            MergeConfig::default()
-        } else {
-            serde_yaml::from_str(yaml).map_err(|error| {
-                AppError::new(
-                    ErrorCode::ValidationFailed,
-                    format!("invalid merge config YAML: {error}"),
-                )
-            })?
-        };
-        merge.validate()?;
+        let merge = parse_merge_yaml(yaml)?;
         let bytes = serde_yaml::to_string(&merge).map_err(storage_error)?;
         for profile in self.list() {
             self.protect_compilation(&profile.id)?;
@@ -613,17 +737,128 @@ impl FileProfileStore {
     }
 
     pub fn preview_merge(&self, id: &ProfileId, yaml: &str) -> Result<String, AppError> {
-        let merge: MergeConfig = if yaml.trim().is_empty() {
-            MergeConfig::default()
-        } else {
-            serde_yaml::from_str(yaml)
-                .map_err(|_| AppError::new(ErrorCode::ValidationFailed, "invalid Merge YAML"))?
-        };
+        let merge = parse_merge_yaml(yaml)?;
         let value = self.apply_network(
             self.compile(id, &self.yaml(id)?, &merge, CompileMode::MergePreview)?
                 .0,
         )?;
         serde_yaml::to_string(&value).map_err(storage_error)
+    }
+
+    /// Enforce agent-connection restrictions on `UpdateMergeConfig`:
+    /// rejects unknown top-level fields, blocks adding/modifying/removing non-allowlisted
+    /// network/core merge rules, and verifies effective network/listener/DNS/TUN fields
+    /// do not change for any profile.
+    pub fn validate_agent_merge_update(&self, yaml: &str) -> Result<(), AppError> {
+        let next_merge = parse_merge_yaml(yaml)?;
+        let current_restricted: Vec<&MergeRule> = self
+            .merge
+            .rules
+            .iter()
+            .filter(|rule| !AGENT_ALLOWED_MERGE_KEYS.contains(&rule.key.as_str()))
+            .collect();
+        let next_restricted: Vec<&MergeRule> = next_merge
+            .rules
+            .iter()
+            .filter(|rule| !AGENT_ALLOWED_MERGE_KEYS.contains(&rule.key.as_str()))
+            .collect();
+        if current_restricted != next_restricted {
+            return Err(AppError::new(
+                ErrorCode::PermissionDenied,
+                "agent merge writes may only add, modify, or remove safe routing/runtime keys; network, listener, DNS, TUN, and core settings are restricted",
+            ));
+        }
+        for profile in self.list() {
+            let current_value = self.effective_value(&profile.id)?;
+            let next_value = self.apply_network(
+                self.compile(
+                    &profile.id,
+                    &self.yaml(&profile.id)?,
+                    &next_merge,
+                    CompileMode::MergePreview,
+                )?
+                .0,
+            )?;
+            for key in PROTECTED_AGENT_NETWORK_KEYS {
+                let yaml_key = serde_yaml::Value::String(key.into());
+                let before = current_value.as_mapping().and_then(|m| m.get(&yaml_key));
+                let after = next_value.as_mapping().and_then(|m| m.get(&yaml_key));
+                if before != after {
+                    return Err(AppError::new(
+                        ErrorCode::PermissionDenied,
+                        format!(
+                            "agent merge write would alter protected network setting '{key}' on profile '{}'",
+                            profile.name
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Compute a redacted diff of only the top-level keys changed by a candidate merge YAML.
+    /// Unchanged sections (such as `proxies` and `proxy-providers`) are never included, and any
+    /// credential fields or provider URLs inside changed sections are recursively scrubbed.
+    pub fn preview_merge_diff(
+        &self,
+        id: &ProfileId,
+        yaml: &str,
+        secret: &str,
+        extra_sensitive: &[&str],
+    ) -> Result<crate::domain::MergePreviewDiff, AppError> {
+        let next_merge = parse_merge_yaml(yaml)?;
+        let current_value = self.effective_value(id)?;
+        let next_value = self.apply_network(
+            self.compile(id, &self.yaml(id)?, &next_merge, CompileMode::MergePreview)?
+                .0,
+        )?;
+        let current_map = current_value.as_mapping();
+        let next_map = next_value.as_mapping();
+        let mut keys: Vec<String> = Vec::new();
+        for map in [current_map, next_map].into_iter().flatten() {
+            for key in map.keys() {
+                if let Some(name) = key.as_str()
+                    && !keys.iter().any(|existing| existing == name)
+                {
+                    keys.push(name.to_owned());
+                }
+            }
+        }
+        keys.sort();
+
+        let mut changed_keys = Vec::new();
+        let mut changes = Vec::new();
+        for key in keys {
+            let yaml_key = serde_yaml::Value::String(key.clone());
+            let before = current_map.and_then(|m| m.get(&yaml_key));
+            let after = next_map.and_then(|m| m.get(&yaml_key));
+            if before == after {
+                continue;
+            }
+            let change_kind = match (before, after) {
+                (None, Some(_)) => "added",
+                (Some(_), None) => "removed",
+                (Some(_), Some(_)) => "modified",
+                (None, None) => continue,
+            };
+            changed_keys.push(key.clone());
+            changes.push(crate::domain::MergeKeyChange {
+                key,
+                change_kind: change_kind.into(),
+                before: before
+                    .map(|value| render_redacted_preview_value(value, secret, extra_sensitive)),
+                after: after
+                    .map(|value| render_redacted_preview_value(value, secret, extra_sensitive)),
+            });
+        }
+        Ok(crate::domain::MergePreviewDiff {
+            profile_id: id.clone(),
+            changed_keys,
+            changes,
+            note: "Only modified top-level keys are shown; credential fields and provider URLs are redacted."
+                .into(),
+        })
     }
 
     /// Preserve the proxy-group order declared by the selected source and Merge config.

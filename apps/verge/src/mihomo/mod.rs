@@ -208,17 +208,26 @@ pub enum LogStream {
     Stderr,
 }
 
+#[derive(Debug)]
+struct LogBufferState {
+    next_seq: u64,
+    entries: VecDeque<(u64, CoreLogLine)>,
+}
+
 #[derive(Clone, Debug)]
 struct LogBuffer {
     capacity: usize,
-    lines: Arc<Mutex<VecDeque<CoreLogLine>>>,
+    lines: Arc<Mutex<LogBufferState>>,
 }
 
 impl LogBuffer {
     fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            lines: Arc::new(Mutex::new(VecDeque::with_capacity(capacity))),
+            lines: Arc::new(Mutex::new(LogBufferState {
+                next_seq: 0,
+                entries: VecDeque::with_capacity(capacity),
+            })),
         }
     }
 
@@ -230,11 +239,15 @@ impl LogBuffer {
         let capacity = self.capacity;
         thread::spawn(move || {
             for message in BufReader::new(reader).lines().map_while(Result::ok) {
-                let mut buffer = lines.lock().expect("core log buffer mutex poisoned");
-                if buffer.len() == capacity {
-                    buffer.pop_front();
+                let mut state = lines.lock().expect("core log buffer mutex poisoned");
+                state.next_seq = state.next_seq.saturating_add(1);
+                let seq = state.next_seq;
+                if state.entries.len() == capacity {
+                    state.entries.pop_front();
                 }
-                buffer.push_back(CoreLogLine { stream, message });
+                state
+                    .entries
+                    .push_back((seq, CoreLogLine { stream, message }));
             }
         })
     }
@@ -243,9 +256,21 @@ impl LogBuffer {
         self.lines
             .lock()
             .expect("core log buffer mutex poisoned")
+            .entries
             .iter()
-            .cloned()
+            .map(|(_, line)| line.clone())
             .collect()
+    }
+
+    fn since(&self, cursor: u64) -> (Vec<CoreLogLine>, u64) {
+        let state = self.lines.lock().expect("core log buffer mutex poisoned");
+        let items = state
+            .entries
+            .iter()
+            .filter(|(seq, _)| *seq > cursor)
+            .map(|(_, line)| line.clone())
+            .collect();
+        (items, state.next_seq)
     }
 }
 
@@ -259,6 +284,7 @@ pub struct CoreSupervisor {
     leased_child: bool,
     state: SupervisorState,
     restart_attempts: u32,
+    generation: u64,
     events: VecDeque<SupervisorEvent>,
     logs: LogBuffer,
     log_readers: Vec<thread::JoinHandle<()>>,
@@ -284,6 +310,7 @@ impl CoreSupervisor {
             leased_child: false,
             state: SupervisorState::Stopped,
             restart_attempts: 0,
+            generation: 0,
             events: VecDeque::new(),
             logs,
             log_readers: Vec::new(),
@@ -304,6 +331,14 @@ impl CoreSupervisor {
 
     pub fn logs(&self) -> Vec<CoreLogLine> {
         self.logs.snapshot()
+    }
+
+    pub fn logs_since(&self, cursor: u64) -> (Vec<CoreLogLine>, u64) {
+        self.logs.since(cursor)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn validate_candidate(&self, candidate: &Path) -> Result<(), AppError> {
@@ -415,6 +450,7 @@ impl CoreSupervisor {
         let pid = child.id();
         self.leased_child = self.tun_fd.is_some();
         self.child = Some(child);
+        self.generation = self.generation.saturating_add(1);
         self.state = SupervisorState::Running { pid };
         self.events.push_back(SupervisorEvent::Started { pid });
         Ok(())

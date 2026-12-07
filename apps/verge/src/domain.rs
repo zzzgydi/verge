@@ -12,6 +12,10 @@ pub use automation::{
     MAX_NETWORK_SCENES, NetworkContext, NetworkSceneAction, NetworkSceneMatch, NetworkSceneRule,
     NetworkSceneStatus, match_network_scene, validate_network_scenes,
 };
+mod rule_explain;
+pub use rule_explain::{
+    ExplainTargetKind, RuleExplanation, explain_rule, parse_explain_target, parse_pin_rule_spec,
+};
 
 use std::{error::Error, fmt, time::Duration};
 
@@ -203,12 +207,24 @@ pub enum AppCommand {
         request: PinRuleRequest,
     },
     UndoLastPinnedRule,
+    PreviewPinConnectionRule {
+        request: PinRuleRequest,
+    },
     PreviewMergeConfig {
+        id: ProfileId,
+        yaml: String,
+    },
+    PreviewMergeDiff {
         id: ProfileId,
         yaml: String,
     },
     GetMergedProfileYaml {
         id: ProfileId,
+    },
+    AuditRuntimeConfig,
+    GetRecentLogs {
+        level: Option<String>,
+        limit: usize,
     },
     UpdateRemoteProfile {
         id: ProfileId,
@@ -347,7 +363,39 @@ pub enum AppCommandOutput {
     PinnedRule {
         rule: String,
     },
+    PinRulePreview {
+        rule: String,
+        next_merge_yaml: String,
+        profile_id: Option<ProfileId>,
+    },
+    MergePreviewDiff(MergePreviewDiff),
+    RuntimeConfigAudit(Option<RuntimeConfigAudit>),
+    RecentLogs(Vec<LogEvent>),
     None,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MergeKeyChange {
+    pub key: String,
+    pub change_kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MergePreviewDiff {
+    pub profile_id: ProfileId,
+    pub changed_keys: Vec<String>,
+    pub changes: Vec<MergeKeyChange>,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeConfigAudit {
+    pub severity: String,
+    pub detail: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -794,6 +842,7 @@ pub enum RealtimeEvent {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RuntimeCommand {
+    GetVersion,
     GetMode,
     SetMode {
         mode: RunMode,
@@ -801,6 +850,7 @@ pub enum RuntimeCommand {
     ListProxyGroups,
     ListRules,
     ListProviders,
+    ListConnections,
     GetNetworkSettings,
     SetNetworkSettings {
         settings: NetworkSettings,
@@ -832,10 +882,12 @@ pub enum RuntimeCommand {
 impl RuntimeCommand {
     pub fn risk(&self) -> CommandRisk {
         match self {
-            Self::GetMode
+            Self::GetVersion
+            | Self::GetMode
             | Self::ListProxyGroups
             | Self::ListRules
             | Self::ListProviders
+            | Self::ListConnections
             | Self::GetNetworkSettings
             | Self::StartRealtime { .. }
             | Self::StopRealtime
@@ -854,10 +906,12 @@ impl RuntimeCommand {
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum RuntimeCommandOutput {
     None,
+    Version(String),
     Mode(RunMode),
     ProxyGroups(ProxySnapshot),
     Rules(Vec<RuleEntry>),
     Providers(Vec<ProviderSummary>),
+    Connections(ConnectionSnapshot),
     NetworkSettings(NetworkSettings),
     Delay(u32),
     Realtime(Vec<RealtimeEvent>),
@@ -984,7 +1038,11 @@ impl AppCommand {
             | Self::PreviewProfileScript { .. }
             | Self::GetMergeConfig
             | Self::PreviewMergeConfig { .. }
+            | Self::PreviewMergeDiff { .. }
+            | Self::PreviewPinConnectionRule { .. }
             | Self::GetMergedProfileYaml { .. }
+            | Self::AuditRuntimeConfig
+            | Self::GetRecentLogs { .. }
             | Self::CheckAppUpdate => CommandRisk::ReadOnly,
             Self::MoveProfile { .. }
             | Self::ImportProfile { .. }

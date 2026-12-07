@@ -24,6 +24,7 @@ pub const GEO_DATA_UPDATE: &str = "geo_data_update";
 pub const CLOSE_ALL_CONNECTIONS: &str = "close_all_connections";
 pub const PIN_ROUTE: &str = "pin_route";
 pub const AUTOMATION_V1: &str = "automation_v1";
+pub const CLI_MCP_V1: &str = "cli_mcp_v1";
 
 #[cfg(test)]
 mod compatibility_tests;
@@ -37,6 +38,8 @@ pub enum DaemonMessage {
         app_version: String,
         maintenance: bool,
         channel: String,
+        #[serde(default)]
+        agent: bool,
     },
     /// 常规请求，语义与单进程时代 `UiRequestEnvelope` 完全一致。
     /// 实时订阅复用 `RuntimeCommand::StartRealtime` / `StopRealtime`，

@@ -236,7 +236,7 @@ pub(super) fn sampled_nodes(nodes: &[String], cursor: u64, limit: usize) -> Vec<
 
 /// Pure deterministic static audit of the compiled Mihomo runtime YAML.
 /// Emits bounded diagnostic tags only (never user domains, secrets, or raw rules).
-pub(super) fn audit_runtime_yaml(
+pub(crate) fn audit_runtime_yaml(
     yaml: &serde_yaml::Value,
     mixed_port_required: bool,
 ) -> (Severity, String) {

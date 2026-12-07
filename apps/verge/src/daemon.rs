@@ -196,6 +196,7 @@ struct PinnedRuleUndo {
 struct Backend {
     optimization: crate::optimization::Service,
     optimization_connections: std::collections::HashMap<u64, u64>,
+    agent_connections: std::collections::HashSet<u64>,
     geo_job_running: bool,
     tun_lease: Option<crate::platform::TunLease>,
     last_pinned_rule: Option<PinnedRuleUndo>,
@@ -231,6 +232,11 @@ struct Backend {
     /// 应用自身运行事件的有界缓冲（引擎状态、IPC、错误等），
     /// 经实时流发给 GUI 日志页显示（与 Mihomo 内核日志并列）。
     app_log_buffer: std::collections::VecDeque<LogEvent>,
+    /// 供 CLI / MCP 只读查询的脱敏近期日志环形缓冲（最多 500 条）。
+    recent_logs: std::collections::VecDeque<LogEvent>,
+    supervisor_log_cursor: u64,
+    last_supervisor_generation: u64,
+    realtime_logs_for_generation: bool,
 }
 
 impl Backend {
@@ -272,6 +278,7 @@ impl Backend {
         let mut backend = Self {
             optimization: crate::optimization::Service::new(config.data_dir.clone()),
             optimization_connections: Default::default(),
+            agent_connections: Default::default(),
             geo_job_running: false,
             tun_lease: None,
             last_pinned_rule: None,
@@ -320,6 +327,10 @@ impl Backend {
             last_traffic: None,
             hotkey_sync: None,
             app_log_buffer: std::collections::VecDeque::new(),
+            recent_logs: std::collections::VecDeque::new(),
+            supervisor_log_cursor: 0,
+            last_supervisor_generation: 0,
+            realtime_logs_for_generation: false,
         };
         if backend.profiles.selected().is_some()
             && let Err(error) = backend.start_selected()
@@ -387,6 +398,9 @@ impl Backend {
             .start()
             .map_err(|error| error.cause)?;
         self.engine = Some(engine);
+        self.supervisor_log_cursor = 0;
+        self.last_supervisor_generation = 0;
+        self.realtime_logs_for_generation = false;
         self.refresh_sensitive_values();
         self.runtime_error = None;
         self.startup_updates_pending = true;
@@ -891,6 +905,48 @@ impl Backend {
                     summary: "Merge draft preview generated without saving".into(),
                 });
             }
+            AppCommand::PreviewMergeDiff { id, yaml } => {
+                let sensitive = self.sensitive_values();
+                let refs: Vec<&str> = sensitive
+                    .iter()
+                    .filter(|v| !v.is_empty())
+                    .map(String::as_str)
+                    .collect();
+                let diff =
+                    self.profiles
+                        .preview_merge_diff(id, yaml, &self.config.secret, &refs)?;
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::MergePreviewDiff(diff),
+                    summary: "Redacted merge draft diff generated without saving".into(),
+                });
+            }
+            AppCommand::PreviewPinConnectionRule { request } => {
+                let rule = request.build_rule()?;
+                crate::application::validate_pin_target_for_profiles(
+                    &self.profiles,
+                    &request.target,
+                )?;
+                let previous_merge_yaml = self.profiles.merge_yaml()?;
+                let next_merge_yaml =
+                    crate::config::upsert_pinned_rule(&previous_merge_yaml, &rule)?;
+                crate::application::verify_pinned_rule_precedence(
+                    &self.profiles,
+                    &next_merge_yaml,
+                    &rule,
+                )?;
+                for profile in self.profiles.list() {
+                    self.profiles
+                        .preview_merge(&profile.id, &next_merge_yaml)?;
+                }
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::PinRulePreview {
+                        rule,
+                        next_merge_yaml,
+                        profile_id: self.profiles.selected().cloned(),
+                    },
+                    summary: "Dry-run succeeded; merge configuration was not modified".into(),
+                });
+            }
             AppCommand::GetMergedProfileYaml { id } => {
                 return Ok(AppCommandResult {
                     output: AppCommandOutput::MergedProfileYaml {
@@ -898,6 +954,34 @@ impl Backend {
                         yaml: self.profiles.merged_yaml(id)?,
                     },
                     summary: "Merged profile YAML loaded".into(),
+                });
+            }
+            AppCommand::AuditRuntimeConfig => {
+                let audit = self
+                    .profiles
+                    .runtime_bytes()
+                    .ok()
+                    .and_then(|bytes| serde_yaml::from_slice::<serde_yaml::Value>(&bytes).ok())
+                    .map(|yaml| {
+                        let (severity, detail) = crate::optimization::audit_runtime_yaml(
+                            &yaml,
+                            self.proxy_session.target.is_some(),
+                        );
+                        crate::domain::RuntimeConfigAudit {
+                            severity: format!("{severity:?}").to_ascii_lowercase(),
+                            detail,
+                        }
+                    });
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::RuntimeConfigAudit(audit),
+                    summary: "Runtime configuration audit completed".into(),
+                });
+            }
+            AppCommand::GetRecentLogs { level, limit } => {
+                let logs = self.recent_logs(level.as_deref(), *limit)?;
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::RecentLogs(logs),
+                    summary: "Recent logs loaded".into(),
                 });
             }
             AppCommand::ImportProfile {
@@ -1776,14 +1860,116 @@ impl Backend {
     fn log_app(&mut self, level: &'static str, message: impl std::fmt::Display) {
         let line = format!("[{level}] {message}");
         eprintln!("[verge] {line}");
-        self.app_log_buffer.push_back(LogEvent {
+        let event = LogEvent {
             level: level.to_owned(),
             payload: line,
-        });
+        };
+        self.app_log_buffer.push_back(event.clone());
         const APP_LOG_CAP: usize = 500;
         while self.app_log_buffer.len() > APP_LOG_CAP {
             self.app_log_buffer.pop_front();
         }
+        let redacted = LogEvent {
+            level: event.level,
+            payload: self.redact_log_text(&event.payload),
+        };
+        self.push_recent_log(redacted);
+    }
+
+    fn push_recent_log(&mut self, event: LogEvent) {
+        const RECENT_LOG_CAP: usize = 500;
+        self.recent_logs.push_back(event);
+        while self.recent_logs.len() > RECENT_LOG_CAP {
+            self.recent_logs.pop_front();
+        }
+    }
+
+    fn sensitive_values(&self) -> Vec<String> {
+        let mut sensitive: Vec<String> = env::var("HOME").into_iter().collect();
+        for profile in self.profiles.list() {
+            if let crate::domain::ProfileSource::Remote { url } = &profile.source {
+                sensitive.push(url.clone());
+            }
+        }
+        if let Some(settings) = self.profiles.network_override()
+            && !settings.external_controller.secret.is_empty()
+        {
+            sensitive.push(settings.external_controller.secret);
+        }
+        sensitive
+    }
+
+    fn redact_log_text(&self, text: &str) -> String {
+        let sensitive = self.sensitive_values();
+        let refs: Vec<&str> = sensitive
+            .iter()
+            .filter(|v| !v.is_empty())
+            .map(String::as_str)
+            .collect();
+        crate::application::redact_sensitive_text(text, &self.config.secret, &refs).into_owned()
+    }
+
+    fn sync_supervisor_logs(&mut self) {
+        let Some(engine) = &self.engine else {
+            return;
+        };
+        let generation = engine.supervisor.generation();
+        if generation != self.last_supervisor_generation {
+            self.last_supervisor_generation = generation;
+            self.realtime_logs_for_generation = false;
+        }
+        let (lines, next_cursor) = engine.supervisor.logs_since(self.supervisor_log_cursor);
+        self.supervisor_log_cursor = next_cursor;
+        let realtime_active = self.realtime_logs_for_generation;
+        for line in lines {
+            let inferred = infer_core_log_level(&line);
+            if !realtime_active
+                || matches!(line.stream, crate::mihomo::LogStream::Stderr)
+                || inferred == "error"
+            {
+                let payload = self.redact_log_text(&line.message);
+                self.push_recent_log(LogEvent {
+                    level: inferred.to_owned(),
+                    payload,
+                });
+            }
+        }
+    }
+
+    fn recent_logs(&mut self, level: Option<&str>, limit: usize) -> Result<Vec<LogEvent>, AppError> {
+        const MAX_LOG_LIMIT: usize = 500;
+        if limit == 0 || limit > MAX_LOG_LIMIT {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!("log limit must be between 1 and {MAX_LOG_LIMIT}"),
+            ));
+        }
+        let min_level = match level {
+            None => None,
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "debug" => Some("debug"),
+                "info" => Some("info"),
+                "warn" | "warning" => Some("warning"),
+                "error" => Some("error"),
+                other => {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        format!(
+                            "unsupported log level '{other}'; expected debug, info, warning, or error"
+                        ),
+                    ));
+                }
+            },
+        };
+        self.sync_supervisor_logs();
+        let mut combined: Vec<LogEvent> = self.recent_logs.iter().cloned().collect();
+        if let Some(min_level) = min_level {
+            combined.retain(|entry| daemon_log_meets_level(&entry.level, min_level));
+        }
+        if combined.len() > limit {
+            combined.drain(..combined.len() - limit);
+        }
+        Ok(combined)
     }
 
     fn drain_realtime_events(&mut self) -> Vec<RealtimeEvent> {
@@ -1793,6 +1979,7 @@ impl Backend {
             .drain(..)
             .map(RealtimeEvent::Log)
             .collect();
+        self.sync_supervisor_logs();
         let Some(engine) = self.engine.as_mut() else {
             return app_logs;
         };
@@ -1802,9 +1989,18 @@ impl Backend {
         match result {
             Some(result) => match result.output {
                 RuntimeCommandOutput::Realtime(events) => {
+                    let mut realtime_logs = Vec::new();
                     for event in &events {
                         if let RealtimeEvent::Traffic(traffic) = event {
                             self.last_traffic = Some(traffic.clone());
+                        } else if let RealtimeEvent::Log(log) = event {
+                            realtime_logs.push(log.clone());
+                        }
+                    }
+                    if !realtime_logs.is_empty() {
+                        self.realtime_logs_for_generation = true;
+                        for log in realtime_logs {
+                            self.push_recent_log(log);
                         }
                     }
                     let mut merged = app_logs;
@@ -1827,6 +2023,7 @@ impl Backend {
                 crate::ipc::protocol::MERGE_PREVIEW.into(),
                 crate::ipc::protocol::PIN_ROUTE.into(),
                 crate::ipc::protocol::AUTOMATION_V1.into(),
+                crate::ipc::protocol::CLI_MCP_V1.into(),
                 crate::script::CAPABILITY.into(),
                 crate::optimization::CAPABILITY.into(),
             ],
@@ -2099,19 +2296,22 @@ fn run_daemon_backend(
                 protocol_version,
                 maintenance,
                 channel,
+                agent,
                 ..
             }) => {
+                let client_kind = if agent { "CLI/MCP" } else { "GUI" };
                 backend.log_app(
                     "info",
-                    format!("GUI 连接 (conn={conn_id}, protocol={protocol_version})"),
+                    format!("{client_kind} 连接 (conn={conn_id}, protocol={protocol_version})"),
                 );
                 handle_daemon_connected(
                     &server,
-                    &backend,
+                    &mut backend,
                     conn_id,
                     protocol_version,
                     maintenance,
                     &channel,
+                    agent,
                 );
             }
             DaemonEvent::Ipc(IpcServerEvent::Request { conn_id, envelope }) => {
@@ -2138,6 +2338,7 @@ fn run_daemon_backend(
                 server.close(conn_id);
                 command_buses.remove(&conn_id);
                 backend.optimization_connections.remove(&conn_id);
+                backend.agent_connections.remove(&conn_id);
             }
             DaemonEvent::GeoDownloaded {
                 conn_id,
@@ -2387,11 +2588,12 @@ fn show_main_window(server: &Arc<IpcServer>) {
 /// 新连接完成握手后的处理：版本校验、主实例裁定、初始快照。
 fn handle_daemon_connected(
     server: &Arc<IpcServer>,
-    backend: &Backend,
+    backend: &mut Backend,
     conn_id: u64,
     protocol_version: u32,
     maintenance: bool,
     channel: &str,
+    agent: bool,
 ) {
     if protocol_version != PROTOCOL_VERSION {
         let _ = server.send(
@@ -2405,7 +2607,10 @@ fn handle_daemon_connected(
         server.close(conn_id);
         return;
     }
-    if channel != backend.config.channel.id() || (maintenance && !backend.config.channel.is_dev()) {
+    if channel != backend.config.channel.id()
+        || (maintenance && !backend.config.channel.is_dev())
+        || (maintenance && agent)
+    {
         let _ = server.send(
             conn_id,
             ClientMessage::Closed {
@@ -2417,7 +2622,9 @@ fn handle_daemon_connected(
         server.close(conn_id);
         return;
     }
-    if !maintenance && !server.try_claim_primary(conn_id) {
+    if agent {
+        backend.agent_connections.insert(conn_id);
+    } else if !maintenance && !server.try_claim_primary(conn_id) {
         if let Some(primary) = server.primary() {
             let _ = server.send(primary, ClientMessage::ActivateWindow);
         }
@@ -2435,6 +2642,68 @@ fn handle_daemon_connected(
     );
 }
 
+/// Server-side allowlist of commands permitted over `agent: true` (CLI / MCP) IPC connections.
+/// High-risk host/app operations (helper install/uninstall, system proxy toggle, TUN/core network
+/// mutation, profile deletion, app update/quit, script execution, optimization writes) are
+/// explicitly excluded and rejected regardless of any client-supplied approval grant.
+fn is_agent_allowed(request: &UiRequest) -> bool {
+    matches!(
+        request,
+        UiRequest::Profile(
+            AppCommand::GetApplicationSettings
+                | AppCommand::GetRuntimeSettings
+                | AppCommand::GetCoreNetworkSettings
+                | AppCommand::GetHelperStatus
+                | AppCommand::ListProfiles
+                | AppCommand::GetMergeConfig
+                | AppCommand::PreviewMergeDiff { .. }
+                | AppCommand::PreviewPinConnectionRule { .. }
+                | AppCommand::AuditRuntimeConfig
+                | AppCommand::GetRecentLogs { .. }
+                | AppCommand::PinConnectionRule { .. }
+                | AppCommand::UpdateMergeConfig { .. }
+        ) | UiRequest::Runtime(
+            RuntimeCommand::GetVersion
+                | RuntimeCommand::GetMode
+                | RuntimeCommand::ListProxyGroups
+                | RuntimeCommand::ListRules
+                | RuntimeCommand::ListProviders
+                | RuntimeCommand::ListConnections
+                | RuntimeCommand::GetNetworkSettings
+                | RuntimeCommand::TestProxyDelay { .. }
+                | RuntimeCommand::SelectProxy { .. }
+                | RuntimeCommand::SetMode { .. }
+        ) | UiRequest::SystemProxy(SystemProxyCommand::GetState)
+            | UiRequest::Optimization(crate::optimization::Command::GetState)
+    )
+}
+
+fn infer_core_log_level(line: &crate::mihomo::CoreLogLine) -> &'static str {
+    let lower = line.message.to_ascii_lowercase();
+    if lower.contains("level=error") || lower.contains("level=fatal") || lower.contains("[error]") {
+        "error"
+    } else if lower.contains("level=warning") || lower.contains("level=warn") || lower.contains("[warn") {
+        "warning"
+    } else if lower.contains("level=debug") || lower.contains("[debug]") {
+        "debug"
+    } else if matches!(line.stream, crate::mihomo::LogStream::Stderr) {
+        "warning"
+    } else {
+        "info"
+    }
+}
+
+fn daemon_log_meets_level(level: &str, minimum: &str) -> bool {
+    let rank = |value: &str| match value.trim().to_ascii_lowercase().as_str() {
+        "debug" => 0,
+        "info" => 1,
+        "warn" | "warning" => 2,
+        "error" => 3,
+        _ => 1,
+    };
+    rank(level) >= rank(minimum)
+}
+
 /// 处理一条 IPC 请求：隔离执行或同步执行，响应回给发起连接。
 fn handle_daemon_request(
     backend: &mut Backend,
@@ -2442,16 +2711,49 @@ fn handle_daemon_request(
     command_bus: &mut CommandBus,
     event_tx: &Sender<DaemonEvent>,
     conn_id: u64,
-    envelope: UiRequestEnvelope,
+    mut envelope: UiRequestEnvelope,
     isolated_jobs: &mut usize,
 ) -> Option<crate::domain::SystemProxyState> {
     // A rejected Hello may already have pipelined requests in the event queue.
     if !server.is_connected(conn_id) {
         return None;
     }
+    let is_agent_conn = backend.agent_connections.contains(&conn_id);
+    if is_agent_conn {
+        envelope.context.actor = crate::domain::CommandActor::Agent;
+        if !is_agent_allowed(&envelope.request) {
+            let response = failed_response(
+                envelope.request.clone(),
+                AppError::new(
+                    ErrorCode::PermissionDenied,
+                    "this command is not permitted on CLI/MCP agent connections",
+                ),
+            );
+            let _ = server.send(
+                conn_id,
+                ClientMessage::Response(UiResponseEnvelope::for_request(&envelope, response)),
+            );
+            return None;
+        }
+        if let UiRequest::Profile(AppCommand::UpdateMergeConfig { yaml }) = &envelope.request
+            && let Err(error) = backend.profiles.validate_agent_merge_update(yaml)
+        {
+            let response = failed_response(envelope.request.clone(), error);
+            let _ = server.send(
+                conn_id,
+                ClientMessage::Response(UiResponseEnvelope::for_request(&envelope, response)),
+            );
+            return None;
+        }
+    }
     let request = envelope.request.clone();
     if matches!(request, UiRequest::Optimization(_)) {
-        if envelope.context.actor != crate::domain::CommandActor::UserInterface {
+        let agent_read_only = matches!(
+            request,
+            UiRequest::Optimization(crate::optimization::Command::GetState)
+        ) && envelope.context.actor == crate::domain::CommandActor::Agent;
+        if !agent_read_only && envelope.context.actor != crate::domain::CommandActor::UserInterface
+        {
             let response = failed_response(
                 request,
                 crate::optimization::error("optimization.user_only"),
@@ -2462,10 +2764,12 @@ fn handle_daemon_request(
             );
             return None;
         }
-        backend
-            .optimization_connections
-            .entry(conn_id)
-            .or_insert(u64::MAX);
+        if !agent_read_only {
+            backend
+                .optimization_connections
+                .entry(conn_id)
+                .or_insert(u64::MAX);
+        }
     }
     let risk = request.risk();
     let last_in_operation = envelope.operation_index + 1 == envelope.operation_len;
@@ -2630,6 +2934,9 @@ fn handle_daemon_request(
                 result: Ok(_),
             } = &response
             {
+                if !topics.contains(&crate::mihomo::RealtimeTopic::Logs) {
+                    backend.realtime_logs_for_generation = false;
+                }
                 server.set_subscriptions(conn_id, topics.clone());
             }
             if let UiResponse::Runtime {
@@ -2637,6 +2944,7 @@ fn handle_daemon_request(
                 result: Ok(_),
             } = &response
             {
+                backend.realtime_logs_for_generation = false;
                 server.clear_subscriptions(conn_id);
             }
             response
@@ -2657,6 +2965,26 @@ fn handle_daemon_request(
             result: Ok(_),
         }
     );
+    let agent_sync_kind = if is_agent_conn && response_succeeded(&response) {
+        match &response {
+            UiResponse::Runtime {
+                request: RuntimeCommand::SetMode { .. },
+                ..
+            } => Some("mode"),
+            UiResponse::Runtime {
+                request: RuntimeCommand::SelectProxy { .. },
+                ..
+            } => Some("proxies"),
+            UiResponse::Profile {
+                request:
+                    AppCommand::PinConnectionRule { .. } | AppCommand::UpdateMergeConfig { .. },
+                ..
+            } => Some("merge"),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let _ = server.send(
         conn_id,
         ClientMessage::Response(UiResponseEnvelope::for_request(&envelope, response)),
@@ -2667,6 +2995,40 @@ fn handle_daemon_request(
         backend.order_proxy_groups(&mut proxies_response);
         if response_succeeded(&proxies_response) {
             tray::send_response(server, proxies_response);
+        }
+    }
+    if let Some(kind) = agent_sync_kind
+        && server.primary().is_some()
+    {
+        match kind {
+            "mode" if backend.engine.is_some() => {
+                let mode_resp = backend.execute(UiRequest::Runtime(RuntimeCommand::GetMode));
+                if response_succeeded(&mode_resp) {
+                    tray::send_response(server, mode_resp);
+                }
+            }
+            "proxies" if backend.engine.is_some() => {
+                let mut proxies_resp =
+                    backend.execute(UiRequest::Runtime(RuntimeCommand::ListProxyGroups));
+                backend.order_proxy_groups(&mut proxies_resp);
+                if response_succeeded(&proxies_resp) {
+                    tray::send_response(server, proxies_resp);
+                }
+            }
+            "merge" => {
+                let merge_resp = backend.execute(UiRequest::Profile(AppCommand::GetMergeConfig));
+                if response_succeeded(&merge_resp) {
+                    tray::send_response(server, merge_resp);
+                }
+                if backend.engine.is_some() {
+                    let rules_resp =
+                        backend.execute(UiRequest::Runtime(RuntimeCommand::ListRules));
+                    if response_succeeded(&rules_resp) {
+                        tray::send_response(server, rules_resp);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     proxy_state
@@ -2842,10 +3204,12 @@ fn is_isolated_runtime_request(request: &UiRequest) -> bool {
     matches!(
         request,
         UiRequest::Runtime(
-            RuntimeCommand::GetMode
+            RuntimeCommand::GetVersion
+                | RuntimeCommand::GetMode
                 | RuntimeCommand::ListProxyGroups
                 | RuntimeCommand::ListRules
                 | RuntimeCommand::ListProviders
+                | RuntimeCommand::ListConnections
                 | RuntimeCommand::GetNetworkSettings
                 | RuntimeCommand::TestProxyDelay { .. }
         )
@@ -2935,6 +3299,8 @@ fn failed_response(request: UiRequest, error: AppError) -> UiResponse {
 
 #[cfg(test)]
 mod runtime_tests;
+#[cfg(test)]
+mod cli_mcp_tests;
 
 #[cfg(test)]
 mod tests {

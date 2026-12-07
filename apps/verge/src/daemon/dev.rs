@@ -73,6 +73,7 @@ pub fn stop_dev_daemon() -> Result<(), AppError> {
             app_version: env!("CARGO_PKG_VERSION").into(),
             maintenance: true,
             channel: "dev".into(),
+            agent: false,
         },
     )
     .map_err(stop_error)?;
@@ -149,6 +150,7 @@ mod tests {
                 app_version: "test".into(),
                 maintenance: true,
                 channel: "dev".into(),
+                agent: false,
             },
         )
         .unwrap();
@@ -162,7 +164,15 @@ mod tests {
         else {
             panic!("expected hello")
         };
-        handle_daemon_connected(&server, &backend, conn_id, PROTOCOL_VERSION, true, "dev");
+        handle_daemon_connected(
+            &server,
+            &mut backend,
+            conn_id,
+            PROTOCOL_VERSION,
+            true,
+            "dev",
+            false,
+        );
         assert!(!server.is_connected(conn_id));
         let (tx, _) = mpsc::channel();
         handle_daemon_request(
@@ -192,7 +202,7 @@ mod tests {
         ));
         let (server, incoming) = IpcServer::bind(&socket).unwrap();
         server.spawn_accept();
-        let handshake = |channel: &str, maintenance| {
+        let mut handshake = |channel: &str, maintenance| {
             let mut stream = UnixStream::connect(&socket).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))
@@ -204,6 +214,7 @@ mod tests {
                     app_version: "test".into(),
                     maintenance,
                     channel: channel.into(),
+                    agent: false,
                 },
             )
             .unwrap();
@@ -216,11 +227,12 @@ mod tests {
             };
             handle_daemon_connected(
                 &server,
-                &backend,
+                &mut backend,
                 conn_id,
                 PROTOCOL_VERSION,
                 maintenance,
                 channel,
+                false,
             );
             let message: ClientMessage = frame::read_message(&mut stream).unwrap();
             (stream, conn_id, message)

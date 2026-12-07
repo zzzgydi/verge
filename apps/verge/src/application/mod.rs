@@ -13,9 +13,9 @@ use std::{
 use crate::config::{FileProfileStore, ProfileUpdateJob, UpdateScheduler, UpdateTrigger};
 use crate::domain::{
     AppCommand, AppCommandOutput, AppCommandResult, AppError, CommandActor, CommandContext,
-    CommandRisk, ErrorCode, HelperStatus, NetworkSettings, Profile, ProfileId, ProviderKind,
-    ProviderSummary, ProxySnapshot, RealtimeEvent, RealtimeTopic, RuleEntry, RunMode,
-    RuntimeCommand, RuntimeCommandOutput, RuntimeCommandResult, SystemProxyCommand,
+    CommandRisk, ConnectionSnapshot, ErrorCode, HelperStatus, NetworkSettings, Profile, ProfileId,
+    ProviderKind, ProviderSummary, ProxySnapshot, RealtimeEvent, RealtimeTopic, RuleEntry,
+    RunMode, RuntimeCommand, RuntimeCommandOutput, RuntimeCommandResult, SystemProxyCommand,
     SystemProxyCommandResult, SystemProxyState,
 };
 use crate::mihomo::{
@@ -270,12 +270,14 @@ impl<'a, C: SystemProxyControl> SystemProxyCommandHandler<'a, C> {
 }
 
 pub trait RuntimeControl {
+    fn version(&mut self) -> Result<String, AppError>;
     fn mode(&mut self) -> Result<RunMode, AppError>;
     fn set_mode(&mut self, mode: RunMode) -> Result<(), AppError>;
     fn proxy_groups(&mut self) -> Result<ProxySnapshot, AppError>;
     fn rules(&mut self) -> Result<Vec<RuleEntry>, AppError>;
     fn providers(&mut self) -> Result<Vec<ProviderSummary>, AppError>;
     fn update_provider(&mut self, kind: ProviderKind, name: &str) -> Result<(), AppError>;
+    fn connections(&mut self) -> Result<ConnectionSnapshot, AppError>;
     fn network_settings(&mut self) -> Result<NetworkSettings, AppError>;
     fn set_network_settings(&mut self, settings: &NetworkSettings) -> Result<(), AppError>;
     fn select_proxy(&mut self, group: &str, proxy: &str) -> Result<(), AppError>;
@@ -360,6 +362,10 @@ impl<T: ControllerTransport> MihomoRuntime<T> {
 }
 
 impl<T: ControllerTransport> RuntimeControl for MihomoRuntime<T> {
+    fn version(&mut self) -> Result<String, AppError> {
+        self.client.version()
+    }
+
     fn mode(&mut self) -> Result<RunMode, AppError> {
         self.client.mode()
     }
@@ -382,6 +388,10 @@ impl<T: ControllerTransport> RuntimeControl for MihomoRuntime<T> {
 
     fn update_provider(&mut self, kind: ProviderKind, name: &str) -> Result<(), AppError> {
         self.client.update_provider(kind, name)
+    }
+
+    fn connections(&mut self) -> Result<ConnectionSnapshot, AppError> {
+        self.client.connections()
     }
 
     fn network_settings(&mut self) -> Result<NetworkSettings, AppError> {
@@ -532,6 +542,10 @@ impl<'a, C: RuntimeControl> RuntimeCommandHandler<'a, C> {
 
     pub fn execute(&mut self, command: RuntimeCommand) -> Result<RuntimeCommandResult, AppError> {
         let (output, summary) = match command {
+            RuntimeCommand::GetVersion => (
+                RuntimeCommandOutput::Version(self.runtime.version()?),
+                "Core version loaded",
+            ),
             RuntimeCommand::GetMode => (
                 RuntimeCommandOutput::Mode(self.runtime.mode()?),
                 "Current mode loaded",
@@ -556,6 +570,10 @@ impl<'a, C: RuntimeControl> RuntimeCommandHandler<'a, C> {
                 self.runtime.update_provider(kind, &name)?;
                 (RuntimeCommandOutput::None, "Provider updated")
             }
+            RuntimeCommand::ListConnections => (
+                RuntimeCommandOutput::Connections(self.runtime.connections()?),
+                "Connections loaded",
+            ),
             RuntimeCommand::GetNetworkSettings => (
                 RuntimeCommandOutput::NetworkSettings(self.runtime.network_settings()?),
                 "Network settings loaded",
@@ -1682,10 +1700,37 @@ impl<'a, C: CoreControl> ProfileCommandHandler<'a, C> {
                     .map_err(no_recovery)?,
                 id,
             },
+            AppCommand::PreviewMergeDiff { id, yaml } => AppCommandOutput::MergePreviewDiff(
+                self.profiles
+                    .preview_merge_diff(&id, &yaml, "", &[])
+                    .map_err(no_recovery)?,
+            ),
+            AppCommand::PreviewPinConnectionRule { request } => {
+                let rule = request.build_rule().map_err(no_recovery)?;
+                validate_pin_target_for_profiles(self.profiles, &request.target)
+                    .map_err(no_recovery)?;
+                let current_merge = self.profiles.merge_yaml().map_err(no_recovery)?;
+                let next_merge_yaml =
+                    crate::config::upsert_pinned_rule(&current_merge, &rule).map_err(no_recovery)?;
+                verify_pinned_rule_precedence(self.profiles, &next_merge_yaml, &rule)
+                    .map_err(no_recovery)?;
+                for profile in self.profiles.list() {
+                    self.profiles
+                        .preview_merge(&profile.id, &next_merge_yaml)
+                        .map_err(no_recovery)?;
+                }
+                AppCommandOutput::PinRulePreview {
+                    rule,
+                    next_merge_yaml,
+                    profile_id: self.profiles.selected().cloned(),
+                }
+            }
             AppCommand::GetMergedProfileYaml { id } => AppCommandOutput::MergedProfileYaml {
                 yaml: self.profiles.merged_yaml(&id).map_err(no_recovery)?,
                 id,
             },
+            AppCommand::AuditRuntimeConfig => AppCommandOutput::RuntimeConfigAudit(None),
+            AppCommand::GetRecentLogs { .. } => AppCommandOutput::RecentLogs(Vec::new()),
             AppCommand::UpdateMergeConfig { yaml } => {
                 self.config().update_merge_config(&yaml, now)?;
                 AppCommandOutput::None
@@ -2821,6 +2866,11 @@ mod tests {
     }
 
     impl RuntimeControl for FakeRuntime {
+        fn version(&mut self) -> Result<String, AppError> {
+            self.calls.push("version".into());
+            self.failure.take().map_or(Ok("1.19.0-fake".into()), Err)
+        }
+
         fn mode(&mut self) -> Result<RunMode, AppError> {
             self.calls.push("mode".into());
             self.failure.take().map_or(Ok(self.mode.unwrap()), Err)
@@ -2861,6 +2911,19 @@ mod tests {
         fn update_provider(&mut self, kind: ProviderKind, name: &str) -> Result<(), AppError> {
             self.calls.push(format!("update_provider:{kind:?}:{name}"));
             self.failure.take().map_or(Ok(()), Err)
+        }
+
+        fn connections(&mut self) -> Result<ConnectionSnapshot, AppError> {
+            self.calls.push("connections".into());
+            self.failure.take().map_or(
+                Ok(ConnectionSnapshot {
+                    upload_total: 0,
+                    download_total: 0,
+                    connection_count: 0,
+                    connections: Vec::new(),
+                }),
+                Err,
+            )
         }
 
         fn network_settings(&mut self) -> Result<NetworkSettings, AppError> {
@@ -3254,6 +3317,9 @@ mod tun_coordination_tests {
     }
 
     impl RuntimeControl for TunRuntime {
+        fn version(&mut self) -> Result<String, AppError> {
+            unimplemented!()
+        }
         fn mode(&mut self) -> Result<RunMode, AppError> {
             unimplemented!()
         }
@@ -3270,6 +3336,9 @@ mod tun_coordination_tests {
             unimplemented!()
         }
         fn update_provider(&mut self, _kind: ProviderKind, _name: &str) -> Result<(), AppError> {
+            unimplemented!()
+        }
+        fn connections(&mut self) -> Result<crate::domain::ConnectionSnapshot, AppError> {
             unimplemented!()
         }
         fn network_settings(&mut self) -> Result<NetworkSettings, AppError> {

@@ -5,6 +5,7 @@ mod service;
 #[cfg(test)]
 mod tests;
 pub(crate) use checks::Context;
+pub(crate) use checks::audit_runtime_yaml;
 #[cfg(test)]
 pub(crate) use checks::proxy_severity;
 pub use failover::{

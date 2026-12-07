@@ -272,16 +272,19 @@ pub(super) fn deferred(event: &DaemonEvent, operation: Option<(u64, u64)>) -> bo
             envelope.request,
             UiRequest::Profile(AppCommand::QuitApplication)
                 | UiRequest::Runtime(
-                    RuntimeCommand::GetMode
+                    RuntimeCommand::GetVersion
+                        | RuntimeCommand::GetMode
                         | RuntimeCommand::ListProxyGroups
                         | RuntimeCommand::ListRules
                         | RuntimeCommand::ListProviders
+                        | RuntimeCommand::ListConnections
                         | RuntimeCommand::GetNetworkSettings
                         | RuntimeCommand::StartRealtime { .. }
                         | RuntimeCommand::StopRealtime
                         | RuntimeCommand::DrainRealtime
                 )
                 | UiRequest::Optimization(crate::optimization::Command::GetState)
+                | UiRequest::Profile(AppCommand::GetRecentLogs { .. })
         ),
         _ => true,
     }

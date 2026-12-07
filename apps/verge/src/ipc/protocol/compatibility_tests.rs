@@ -18,8 +18,22 @@ fn hello_requires_channel_and_maintenance_fields() {
         DaemonMessage::Hello {
             maintenance: false,
             channel,
+            agent: false,
             ..
         } if channel == "stable"
+    ));
+    let agent_hello: DaemonMessage = serde_json::from_value(json!({"Hello": {
+        "protocol_version": 10, "app_version": "0.1.0", "maintenance": false,
+        "channel": "stable", "agent": true
+    }}))
+    .unwrap();
+    assert!(matches!(
+        agent_hello,
+        DaemonMessage::Hello {
+            maintenance: false,
+            agent: true,
+            ..
+        }
     ));
     for missing in ["channel", "maintenance"] {
         let mut hello = json!({"Hello": {

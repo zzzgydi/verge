@@ -39,6 +39,7 @@ pub enum IpcServerEvent {
         app_version: String,
         maintenance: bool,
         channel: String,
+        agent: bool,
     },
     Request {
         conn_id: u64,
@@ -199,14 +200,15 @@ impl IpcServer {
         std::thread::spawn(move || {
             let mut reader = BufReader::new(reader_stream);
             // 第一帧必须是 Hello。
-            let (protocol_version, app_version, maintenance, channel) =
+            let (protocol_version, app_version, maintenance, channel, agent) =
                 match frame::read_message::<DaemonMessage>(&mut reader) {
                     Ok(DaemonMessage::Hello {
                         protocol_version,
                         app_version,
                         maintenance,
                         channel,
-                    }) => (protocol_version, app_version, maintenance, channel),
+                        agent,
+                    }) => (protocol_version, app_version, maintenance, channel, agent),
                     _ => {
                         let _ = events_tx.send(IpcServerEvent::Disconnected { conn_id });
                         return;
@@ -219,6 +221,7 @@ impl IpcServer {
                     app_version,
                     maintenance,
                     channel,
+                    agent,
                 })
                 .is_err()
             {
@@ -438,6 +441,7 @@ mod tests {
                 app_version: "test".into(),
                 maintenance: false,
                 channel: "stable".into(),
+                agent: false,
             },
         )
         .unwrap();

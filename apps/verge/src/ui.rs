@@ -870,6 +870,9 @@ impl UiState {
                     }
                 }
             }
+            RuntimeCommandOutput::Version(version) => {
+                self.mihomo_version = Some(version);
+            }
             RuntimeCommandOutput::Mode(mode) => self.mode = Some(mode),
             RuntimeCommandOutput::ProxyGroups(snapshot) => {
                 self.delays
@@ -890,6 +893,9 @@ impl UiState {
             RuntimeCommandOutput::Providers(providers) => {
                 self.providers = providers;
                 self.rules_revision = self.rules_revision.wrapping_add(1);
+            }
+            RuntimeCommandOutput::Connections(snapshot) => {
+                self.apply_realtime(RealtimeEvent::Connections(snapshot));
             }
             RuntimeCommandOutput::NetworkSettings(settings) => {
                 self.network_settings = Some(settings);
@@ -977,6 +983,10 @@ impl UiState {
             AppCommandOutput::PinnedRule { rule } => {
                 self.last_pinned_rule = Some(rule);
             }
+            AppCommandOutput::RecentLogs(_)
+            | AppCommandOutput::PinRulePreview { .. }
+            | AppCommandOutput::MergePreviewDiff(_)
+            | AppCommandOutput::RuntimeConfigAudit(_) => {}
             AppCommandOutput::None => {
                 // SelectProfile 本身已经是事务提交点；不要依赖后续 ListProfiles
                 // 才更新选中态，否则跟随读取失败时会出现“成功但界面未启用”。
@@ -1184,8 +1194,13 @@ fn request_key(request: &UiRequest) -> &'static str {
         UiRequest::Profile(AppCommand::UpdateProfileDetails { .. }) => "profile_write",
         UiRequest::Profile(AppCommand::GetMergeConfig) => "merge_config",
         UiRequest::Profile(
-            AppCommand::GetMergedProfileYaml { .. } | AppCommand::PreviewMergeConfig { .. },
+            AppCommand::GetMergedProfileYaml { .. }
+            | AppCommand::PreviewMergeConfig { .. }
+            | AppCommand::PreviewMergeDiff { .. },
         ) => "merged_yaml",
+        UiRequest::Profile(AppCommand::PreviewPinConnectionRule { .. }) => "pin_rule_preview",
+        UiRequest::Profile(AppCommand::AuditRuntimeConfig) => "runtime_config_audit",
+        UiRequest::Profile(AppCommand::GetRecentLogs { .. }) => "recent_logs",
         UiRequest::Profile(
             AppCommand::MoveProfile { .. }
             | AppCommand::ImportProfile { .. }
@@ -1200,9 +1215,11 @@ fn request_key(request: &UiRequest) -> &'static str {
             | AppCommand::DeleteProfile { .. },
         ) => "profile_write",
         UiRequest::Runtime(RuntimeCommand::GetMode | RuntimeCommand::SetMode { .. }) => "mode",
+        UiRequest::Runtime(RuntimeCommand::GetVersion) => "version",
         UiRequest::Runtime(RuntimeCommand::ListProxyGroups) => "proxy_groups",
         UiRequest::Runtime(RuntimeCommand::ListRules) => "rules",
         UiRequest::Runtime(RuntimeCommand::ListProviders) => "providers",
+        UiRequest::Runtime(RuntimeCommand::ListConnections) => "connections",
         UiRequest::Runtime(RuntimeCommand::UpdateProvider { .. }) => "provider_write",
         UiRequest::Runtime(RuntimeCommand::GetNetworkSettings) => "network_settings",
         UiRequest::Runtime(RuntimeCommand::SetNetworkSettings { .. }) => "network_settings_write",
