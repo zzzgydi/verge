@@ -111,6 +111,13 @@ pub struct MacHelperClient {
     socket: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HelperTunReadiness {
+    Ready,
+    NotInstalled,
+    Incompatible,
+}
+
 impl MacHelperClient {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
@@ -155,6 +162,28 @@ impl MacHelperClient {
                 "unexpected helper response: {response:?}"
             ))),
             Err(error) => Err(platform_io_error(error)),
+        }
+    }
+
+    /// 单次探测 helper 是否在线且支持当前协议版本的 TUN fd 租约。
+    pub fn tun_lease_readiness(&self) -> HelperTunReadiness {
+        if matches!(
+            fs::symlink_metadata(&self.socket),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        ) {
+            return HelperTunReadiness::NotInstalled;
+        }
+        match self.exchange(&HelperRequest::GetCapabilities) {
+            Ok(HelperResponse::Capabilities {
+                protocol_version,
+                tun_fd_lease: true,
+                ..
+            }) if protocol_version == PROTOCOL_VERSION => HelperTunReadiness::Ready,
+            Ok(_) => HelperTunReadiness::Incompatible,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                HelperTunReadiness::NotInstalled
+            }
+            Err(_) => HelperTunReadiness::Incompatible,
         }
     }
 
@@ -656,7 +685,11 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
         }
         let previous = read_recovery(&self.recovery_path)?;
         let current = if self.native_snapshot {
-            let names: Vec<String> = previous.services.iter().map(|s| s.service.clone()).collect();
+            let names: Vec<String> = previous
+                .services
+                .iter()
+                .map(|s| s.service.clone())
+                .collect();
             let started = std::time::Instant::now();
             let snapshot = proxy_snapshot::read(&names)
                 .ok()
@@ -987,48 +1020,51 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
             .map(service_patch)
             .collect();
         if !try_helper_apply(self.helper_socket.as_deref(), &patches) {
-        for state in states {
-            let old = current.and_then(|s| s.services.iter().find(|s| s.service == state.service));
-            for (protocol, name, value, before) in [
-                (ProxyType::Http, "web", &state.web, old.map(|s| &s.web)),
-                (
-                    ProxyType::Https,
-                    "secure web",
-                    &state.secure_web,
-                    old.map(|s| &s.secure_web),
-                ),
-                (
-                    ProxyType::Socks,
-                    "socks",
-                    &state.socks,
-                    old.map(|s| &s.socks),
-                ),
-            ] {
-                let result = match before {
-                    Some(before) if restored_protocol_matches(value, before) => Ok(()),
-                    Some(before) => self.change_protocol(protocol, &state.service, before, value),
-                    None => self.set_protocol(protocol, &state.service, value),
+            for state in states {
+                let old =
+                    current.and_then(|s| s.services.iter().find(|s| s.service == state.service));
+                for (protocol, name, value, before) in [
+                    (ProxyType::Http, "web", &state.web, old.map(|s| &s.web)),
+                    (
+                        ProxyType::Https,
+                        "secure web",
+                        &state.secure_web,
+                        old.map(|s| &s.secure_web),
+                    ),
+                    (
+                        ProxyType::Socks,
+                        "socks",
+                        &state.socks,
+                        old.map(|s| &s.socks),
+                    ),
+                ] {
+                    let result = match before {
+                        Some(before) if restored_protocol_matches(value, before) => Ok(()),
+                        Some(before) => {
+                            self.change_protocol(protocol, &state.service, before, value)
+                        }
+                        None => self.set_protocol(protocol, &state.service, value),
+                    };
+                    if let Err(error) = result {
+                        errors.push(format!("{} {name}: {error}", state.service));
+                    }
+                }
+                let pac = match old.map(|s| &s.auto_proxy) {
+                    Some(before) if before == &state.auto_proxy => Ok(()),
+                    Some(before) if before.url == state.auto_proxy.url => {
+                        self.set_auto_proxy_enabled(&state.service, state.auto_proxy.enabled)
+                    }
+                    _ => self.apply_auto_proxy(&state.service, &state.auto_proxy),
                 };
-                if let Err(error) = result {
-                    errors.push(format!("{} {name}: {error}", state.service));
+                if let Err(error) = pac {
+                    errors.push(format!("{} automatic proxy: {error}", state.service));
+                }
+                if old.is_none_or(|s| s.bypass != state.bypass)
+                    && let Err(error) = self.apply_bypass(&state.service, &state.bypass)
+                {
+                    errors.push(format!("{} bypass domains: {error}", state.service));
                 }
             }
-            let pac = match old.map(|s| &s.auto_proxy) {
-                Some(before) if before == &state.auto_proxy => Ok(()),
-                Some(before) if before.url == state.auto_proxy.url => {
-                    self.set_auto_proxy_enabled(&state.service, state.auto_proxy.enabled)
-                }
-                _ => self.apply_auto_proxy(&state.service, &state.auto_proxy),
-            };
-            if let Err(error) = pac {
-                errors.push(format!("{} automatic proxy: {error}", state.service));
-            }
-            if old.is_none_or(|s| s.bypass != state.bypass)
-                && let Err(error) = self.apply_bypass(&state.service, &state.bypass)
-            {
-                errors.push(format!("{} bypass domains: {error}", state.service));
-            }
-        }
         }
         self.log_proxy_phase("restore_write", started);
         if !errors.is_empty() {
@@ -1239,10 +1275,7 @@ fn target_service_patch(
     }
 }
 
-fn try_helper_apply(
-    helper_socket: Option<&Path>,
-    patches: &[SystemProxyServicePatch],
-) -> bool {
+fn try_helper_apply(helper_socket: Option<&Path>, patches: &[SystemProxyServicePatch]) -> bool {
     if patches.is_empty() {
         return true;
     }
@@ -1469,6 +1502,22 @@ mod tests {
         assert_eq!(error.code, ErrorCode::PlatformFailed);
         assert!(error.message.contains("not managed"));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn helper_tun_readiness_distinguishes_missing_and_stale_sockets() {
+        let directory = TestDir::new();
+        let missing = directory.0.join("m.sock");
+        assert_eq!(
+            MacHelperClient::new(&missing).tun_lease_readiness(),
+            HelperTunReadiness::NotInstalled
+        );
+        let stale = directory.0.join("s.sock");
+        fs::write(&stale, b"stale").unwrap();
+        assert_eq!(
+            MacHelperClient::new(&stale).tun_lease_readiness(),
+            HelperTunReadiness::Incompatible
+        );
     }
 
     #[test]
