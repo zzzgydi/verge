@@ -171,7 +171,6 @@ fn current_app_version() -> Option<String> {
     current_app_bundle().and_then(|bundle| bundle_short_version(&bundle).ok())
 }
 
-mod ai;
 mod dev;
 mod optimization;
 mod proxy_job;
@@ -191,10 +190,6 @@ struct Backend {
     optimization_connections: std::collections::HashMap<u64, u64>,
     geo_job_running: bool,
     tun_lease: Option<crate::platform::TunLease>,
-    ai: crate::ai::AiService,
-    ai_connections: std::collections::HashMap<u64, u64>,
-    ai_connections_sample: Option<crate::domain::ConnectionSnapshot>,
-    ai_recent_errors: std::collections::VecDeque<LogEvent>,
     config: BackendConfig,
     explicit_services: bool,
     profiles: FileProfileStore,
@@ -264,10 +259,6 @@ impl Backend {
             optimization_connections: Default::default(),
             geo_job_running: false,
             tun_lease: None,
-            ai: crate::ai::AiService::new(config.data_dir.clone()),
-            ai_connections: Default::default(),
-            ai_connections_sample: None,
-            ai_recent_errors: Default::default(),
             config,
             explicit_services,
             profiles,
@@ -385,7 +376,6 @@ impl Backend {
         let started = Instant::now();
         let phase = Instant::now();
         self.optimization.shutdown();
-        self.ai.cancel();
         self.log_app(
             "info",
             format!(
@@ -544,24 +534,12 @@ impl Backend {
             );
         }
         if request.risk() != crate::domain::CommandRisk::ReadOnly
-            && !matches!(request, UiRequest::Optimization(_) | UiRequest::Ai(_))
+            && !matches!(request, UiRequest::Optimization(_))
         {
             self.optimization.invalidate();
         }
         match request {
             UiRequest::Optimization(command) => {
-                if self.ai.snapshot().busy
-                    && matches!(
-                        command,
-                        crate::optimization::Command::Analyze { .. }
-                            | crate::optimization::Command::Apply { .. }
-                    )
-                {
-                    return failed_response(
-                        UiRequest::Optimization(command),
-                        crate::optimization::error("optimization.busy"),
-                    );
-                }
                 if self.geo_job_running
                     && matches!(command, crate::optimization::Command::Apply { .. })
                 {
@@ -573,83 +551,6 @@ impl Backend {
                 let context = self.optimization_context();
                 let result = self.optimization.handle(command.clone(), context);
                 UiResponse::Optimization { command, result }
-            }
-            UiRequest::Ai(command) => {
-                if self.optimization.snapshot().busy()
-                    && !matches!(
-                        command,
-                        crate::ai::AiCommand::GetState
-                            | crate::ai::AiCommand::Cancel
-                            | crate::ai::AiCommand::Dismiss { .. }
-                    )
-                {
-                    return failed_response(
-                        UiRequest::Ai(command),
-                        crate::optimization::error("optimization.busy"),
-                    );
-                }
-                if let crate::ai::AiCommand::Approve { id, digest } = command {
-                    self.optimization.invalidate();
-                    return self.approve_ai(id, digest);
-                }
-                let operation = command.operation();
-                let context = matches!(
-                    command,
-                    crate::ai::AiCommand::Start { .. } | crate::ai::AiCommand::Retry
-                )
-                .then(|| crate::ai::tools::ToolContext {
-                    socket: self.config.internal_socket(),
-                    services: self.config.services.clone(),
-                    recovery_path: self.config.recovery_path.clone(),
-                    config_selected: self.profiles.selected().is_some(),
-                    config: Some(crate::ai::diagnostics::ConfigContext {
-                        profiles: self.profiles.clone(),
-                        binary: self.config.binary.clone(),
-                        working_dir: self.config.data_dir.join("mihomo"),
-                        controller: self.config.controller,
-                        secret: self.config.secret.clone(),
-                    }),
-                    network: crate::ai::tools::NetworkContext {
-                        helper_socket: self.config.helper_socket.clone(),
-                        tun_device: self.tun_lease.as_ref().map(|lease| lease.device.clone()),
-                        lease_connected: self
-                            .tun_lease
-                            .as_ref()
-                            .is_some_and(|lease| lease.connected()),
-                        proxy_owned: self.proxy_session.target.is_some(),
-                        proxy_settings: Some((*self.settings.get().system_proxy).clone()),
-                        proxy_settings_digest: crate::ai::proposals::digest(
-                            serde_json::to_vec(&self.settings.get().system_proxy).unwrap(),
-                        ),
-                        proxy_description: {
-                            let settings = &self.settings.get().system_proxy;
-                            let port = self
-                                .profiles
-                                .selected()
-                                .and_then(|id| self.profiles.system_proxy_mixed_endpoint(id).ok())
-                                .map(|endpoint| endpoint.port);
-                            format!(
-                                "{} / {}:{} / {} bypass entries",
-                                if settings.pac_mode {
-                                    "PAC"
-                                } else {
-                                    "HTTP + HTTPS + SOCKS"
-                                },
-                                crate::ai::tools::label(&settings.host),
-                                port.map(|p| p.to_string())
-                                    .unwrap_or_else(|| "unavailable".into()),
-                                settings.effective_bypass().len()
-                            )
-                        },
-                        proxy_saved_enabled: self.settings.system_proxy_enabled(),
-                        dev_mode: self.config.channel.is_dev(),
-                        captured_at: crate::ai::proposals::now(),
-                    },
-                    connections: self.ai_connections_sample.clone(),
-                    errors: self.ai_recent_errors.clone(),
-                });
-                let result = self.ai.handle(command, context);
-                UiResponse::Ai { operation, result }
             }
             UiRequest::Profile(request) => {
                 let result = self.execute_profile(request.clone());
@@ -1682,10 +1583,6 @@ impl Backend {
                 crate::ipc::protocol::MERGE_PREVIEW.into(),
                 crate::script::CAPABILITY.into(),
                 crate::optimization::CAPABILITY.into(),
-                crate::ai::CAPABILITY.into(),
-                crate::ai::UX_CAPABILITY.into(),
-                crate::ai::ACTIONS_CAPABILITY.into(),
-                crate::ai::PROMPT_CAPABILITY.into(),
             ],
             profiles: self.profiles.list().to_vec(),
             selected_profile: self.profiles.selected().cloned(),
@@ -1994,9 +1891,6 @@ fn run_daemon_backend(
                 server.close(conn_id);
                 command_buses.remove(&conn_id);
                 backend.optimization_connections.remove(&conn_id);
-                if backend.ai_connections.remove(&conn_id).is_some() {
-                    backend.ai.cancel();
-                }
             }
             DaemonEvent::GeoDownloaded {
                 conn_id,
@@ -2118,63 +2012,16 @@ fn run_daemon_backend(
                         }
                     }
                 }
-                let ai_revision = backend.ai.revision();
-                for (&conn, revision) in &mut backend.ai_connections {
-                    if *revision != ai_revision {
-                        let snapshot = backend.ai.snapshot();
-                        if server
-                            .send(
-                                conn,
-                                ClientMessage::Response(UiResponseEnvelope::realtime(
-                                    UiResponse::Ai {
-                                        operation: crate::ai::AiOperation::State,
-                                        result: Ok(snapshot.clone()),
-                                    },
-                                )),
-                            )
-                            .is_ok()
-                        {
-                            *revision = snapshot.revision;
-                        }
-                    }
-                }
                 let events = backend.drain_realtime_events();
                 for event in &events {
                     backend.optimization.observe(event);
-                    match event {
-                        RealtimeEvent::Connections(sample) => {
-                            backend.ai_connections_sample = Some(crate::domain::ConnectionSnapshot {
-                                upload_total: sample.upload_total,
-                                download_total: sample.download_total,
-                                connection_count: sample.connection_count,
-                                connections: Vec::new(),
-                            });
-                        }
-                        RealtimeEvent::Log(log)
-                            if ["error", "warn", "warning", "info"]
-                                .contains(&log.level.as_str()) =>
-                        {
-                            backend.ai_recent_errors.push_back(LogEvent {
-                                level: log.level.clone(),
-                                payload: crate::ai::tools::log_text(
-                                    &backend.redact_text(&log.payload),
-                                ),
-                            });
-                            while backend.ai_recent_errors.len() > 100 {
-                                backend.ai_recent_errors.pop_front();
-                            }
-                        }
-                        _ => {}
-                    }
                 }
                 if !events.is_empty() {
                     server.broadcast_realtime(&events);
                 }
             }
             DaemonEvent::PollTick => {
-                if !backend.ai.is_busy()
-                    && let Some((errors, connections)) = backend.optimization.poll_scheduled()
-                {
+                if let Some((errors, connections)) = backend.optimization.poll_scheduled() {
                     let mut context = backend.optimization_context();
                     context.errors = errors;
                     context.connections = connections;
@@ -2314,21 +2161,6 @@ fn handle_daemon_request(
         return None;
     }
     let request = envelope.request.clone();
-    if matches!(
-        request,
-        UiRequest::Ai(crate::ai::AiCommand::Approve { .. } | crate::ai::AiCommand::Dismiss { .. })
-    ) && envelope.context.actor != crate::domain::CommandActor::UserInterface
-    {
-        let response = failed_response(
-            request,
-            crate::ai::error("Only the user interface can confirm a proposal"),
-        );
-        let _ = server.send(
-            conn_id,
-            ClientMessage::Response(UiResponseEnvelope::for_request(&envelope, response)),
-        );
-        return None;
-    }
     if matches!(request, UiRequest::Optimization(_)) {
         if envelope.context.actor != crate::domain::CommandActor::UserInterface {
             let response = failed_response(
@@ -2345,9 +2177,6 @@ fn handle_daemon_request(
             .optimization_connections
             .entry(conn_id)
             .or_insert(u64::MAX);
-    }
-    if matches!(request, UiRequest::Ai(_)) {
-        backend.ai_connections.entry(conn_id).or_insert(u64::MAX);
     }
     let risk = request.risk();
     let last_in_operation = envelope.operation_index + 1 == envelope.operation_len;
@@ -2696,7 +2525,6 @@ fn response_succeeded(response: &UiResponse) -> bool {
         UiResponse::SystemProxy { result, .. } => result.is_ok(),
         UiResponse::Realtime(_) => true,
         UiResponse::Optimization { result, .. } => result.is_ok(),
-        UiResponse::Ai { result, .. } => result.is_ok(),
     }
 }
 
@@ -2740,10 +2568,6 @@ fn failed_response(request: UiRequest, error: AppError) -> UiResponse {
     match request {
         UiRequest::Optimization(command) => UiResponse::Optimization {
             command,
-            result: Err(error),
-        },
-        UiRequest::Ai(command) => UiResponse::Ai {
-            operation: command.operation(),
             result: Err(error),
         },
         UiRequest::Profile(request) => UiResponse::Profile {

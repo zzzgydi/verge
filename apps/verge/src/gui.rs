@@ -225,8 +225,6 @@ pub fn run() {
                                 }
                                 view.state.daemon_capabilities = initial.capabilities;
                                 view.script_reconnected(cx);
-                                view.state.ai.revision = 0;
-                                view.ai_form.reset_sync();
                                 view.state.profiles = initial.profiles;
                                 view.state.selected_profile = initial.selected_profile;
                                 view.state.application_settings =
@@ -269,14 +267,12 @@ pub fn run() {
                                         if view.state.optimization.phase == crate::optimization::Phase::Verifying && snapshot.phase == crate::optimization::Phase::Idle);
                                     let refresh_settings = matches!(&envelope.response, UiResponse::Profile { request: AppCommand::ImportApplicationSettings { .. } | AppCommand::ResetApplicationSettingsScope { .. }, result: Ok(_) });
                                     view.finish_profile_import(&envelope, window, cx);
-                                    view.ai_response(&envelope.response, window, cx);
                                     view.script_response(&envelope, window, cx);
                                     view.details_response(&envelope, window, cx);
                                     view.settings_dialog_response(&envelope, window, cx);
                                     view.profile_sheet_response(&envelope, window, cx);
                                     view.state.apply_response_envelope(envelope);
                                     if optimization_finished { view.dispatch(UiAction::RefreshHome, cx); }
-                                    view.finish_ai_save(window, cx);
                                     if refresh_settings { view.dispatch(UiAction::RefreshSettings, cx); }
                                     if view.lang() != lang { set_app_menus(view.lang(), cx); }
                                     if import_preview_failed {
@@ -652,6 +648,6 @@ fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
             Err(_) => None,
         },
         UiResponse::Realtime(_) => None,
-        UiResponse::Ai { .. } | UiResponse::Optimization { .. } => None,
+        UiResponse::Optimization { .. } => None,
     }
 }

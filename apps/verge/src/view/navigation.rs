@@ -1,13 +1,12 @@
 use super::*;
 
-pub(crate) const ENTRIES: [(Page, &str, IconName); 8] = [
+pub(crate) const ENTRIES: [(Page, &str, IconName); 7] = [
     (Page::Home, "home.title", IconName::LayoutDashboard),
     (Page::Proxies, "proxies.title", IconName::Globe),
     (Page::Profiles, "profiles.title", IconName::File),
     (Page::Rules, "rules.title", IconName::BookOpen),
     (Page::Connections, "connections.title", IconName::Network),
     (Page::Logs, "logs.title", IconName::SquareTerminal),
-    (Page::Ai, "ai.title", IconName::Bot),
     (Page::Settings, "settings.title", IconName::Settings),
 ];
 
@@ -21,7 +20,6 @@ pub(crate) fn key_bindings(modifier: &str) -> Vec<KeyBinding> {
             Page::Rules => KeyBinding::new(&key, GoToRules, Some("Verge")),
             Page::Connections => KeyBinding::new(&key, GoToConnections, Some("Verge")),
             Page::Logs => KeyBinding::new(&key, GoToLogs, Some("Verge")),
-            Page::Ai => KeyBinding::new(&key, GoToAi, Some("Verge")),
             Page::Settings => KeyBinding::new(&key, GoToSettings, Some("Verge")),
         }
     });

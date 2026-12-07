@@ -152,7 +152,9 @@ impl Panel {
                 "core" => "optimization.core",
                 "system_proxy" => "optimization.system_proxy",
                 "tun" => "optimization.tun",
+                "helper" => "optimization.helper",
                 "dns" => "optimization.dns",
+                "config_audit" => "optimization.config_audit",
                 "logs" => "optimization.logs",
                 "connections" => "optimization.connections",
                 "probes_disabled" => "health.untested",
@@ -199,55 +201,116 @@ impl Panel {
         body
     }
 
-    pub(super) fn ai(&self, report: &Report, cx: &mut Context<Self>) -> Div {
-        let mut body = v_flex()
-            .gap_2()
-            .pt_2()
-            .border_t_1()
-            .border_color(cx.theme().border);
-        if let Some(text) = &report.explanation {
-            body = body
+    pub(super) fn local_summary(&self, report: &Report, cx: &App) -> Option<Div> {
+        let summary = crate::optimization::summarize_local(report)?;
+        let lang = self.lang;
+        let mut lines = Vec::new();
+        for issue in &summary.issues {
+            match issue {
+                crate::optimization::LocalIssue::NoProfile => {
+                    lines.push(tr(lang, "health.summary_no_profile").to_owned());
+                }
+                crate::optimization::LocalIssue::CoreUnreachable => {
+                    lines.push(tr(lang, "health.summary_core_down").to_owned());
+                }
+                crate::optimization::LocalIssue::SystemProxyMismatch => {
+                    lines.push(tr(lang, "health.summary_proxy_mismatch").to_owned());
+                }
+                crate::optimization::LocalIssue::TunDisconnected => {
+                    lines.push(tr(lang, "health.summary_tun_disconnected").to_owned());
+                }
+                crate::optimization::LocalIssue::HelperUnavailable { detail } => {
+                    lines.push(i18n::fmt(
+                        lang,
+                        "health.summary_helper_unavailable",
+                        &[("detail", detail.as_str())],
+                    ));
+                }
+                crate::optimization::LocalIssue::ConfigAudit { detail } => {
+                    lines.push(i18n::fmt(
+                        lang,
+                        "health.summary_config_audit",
+                        &[("detail", detail.as_str())],
+                    ));
+                }
+                crate::optimization::LocalIssue::RecentErrors { count } => {
+                    lines.push(i18n::fmt(
+                        lang,
+                        "health.summary_recent_errors",
+                        &[("count", count.as_str())],
+                    ));
+                }
+            }
+        }
+        if let Some(probes) = summary.probes {
+            if probes.passed > 0 && probes.failed == 0 {
+                let passed = probes.passed.to_string();
+                let min = probes.min_ms.unwrap_or(0).to_string();
+                let max = probes.max_ms.unwrap_or(0).to_string();
+                lines.push(i18n::fmt(
+                    lang,
+                    "health.summary_probes_passed",
+                    &[
+                        ("passed", passed.as_str()),
+                        ("min", min.as_str()),
+                        ("max", max.as_str()),
+                    ],
+                ));
+            } else if probes.passed > 0 {
+                let passed = probes.passed.to_string();
+                let failed = probes.failed.to_string();
+                let min = probes.min_ms.unwrap_or(0).to_string();
+                let max = probes.max_ms.unwrap_or(0).to_string();
+                lines.push(i18n::fmt(
+                    lang,
+                    "health.summary_probes_mixed",
+                    &[
+                        ("passed", passed.as_str()),
+                        ("failed", failed.as_str()),
+                        ("min", min.as_str()),
+                        ("max", max.as_str()),
+                    ],
+                ));
+            } else if probes.failed > 0 {
+                let failed = probes.failed.to_string();
+                lines.push(i18n::fmt(
+                    lang,
+                    "health.summary_probes_failed",
+                    &[("failed", failed.as_str())],
+                ));
+            }
+        }
+        if lines.is_empty() {
+            if summary.all_local_passed {
+                lines.push(tr(lang, "health.summary_local_passed").to_owned());
+            } else if summary.has_unknown_local {
+                lines.push(tr(lang, "health.summary_local_incomplete").to_owned());
+            }
+        }
+        if lines.is_empty() {
+            return None;
+        }
+        let text = lines.join(" ");
+        Some(
+            v_flex()
+                .gap_2()
+                .pt_2()
+                .border_t_1()
+                .border_color(cx.theme().border)
                 .child(
                     div()
                         .text_sm()
                         .font_semibold()
-                        .child(tr(self.lang, "health.ai_explanation")),
+                        .child(tr(lang, "health.local_summary")),
                 )
                 .child(
                     div()
                         .text_sm()
                         .line_height(px(22.))
                         .whitespace_normal()
-                        .child(text.clone()),
-                );
-        }
-        body = body.child(
-            Button::new("health-ai-consent")
-                .label(tr(self.lang, "health.ask_ai"))
-                .small()
-                .ghost()
-                .disabled(self.disabled())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.consent = !this.consent;
-                    cx.notify();
-                })),
-        );
-        if self.consent {
-            let id = report.id;
-            body = body
-                .child(note(tr(self.lang, "health.ai_consent"), cx))
-                .child(
-                    Button::new("health-ai-run")
-                        .label(tr(self.lang, "optimization.send"))
-                        .small()
-                        .disabled(self.disabled())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.consent = false;
-                            this.send(Command::Analyze { report_id: id }, cx);
-                        })),
-                );
-        }
-        body
+                        .child(text),
+                ),
+        )
     }
 
     pub(super) fn settings(&self, cx: &mut Context<Self>) -> Div {
@@ -315,58 +378,12 @@ impl Panel {
                                 .small()
                                 .disabled(self.disabled())
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.send(
-                                        Command::Configure {
-                                            observe: !observe,
-                                            model_analysis: false,
-                                        },
-                                        cx,
-                                    )
+                                    this.send(Command::Configure { observe: !observe }, cx)
                                 })),
                         ),
                 )
                 .child(note(tr(lang, "health.observation_detail"), cx)),
         );
-        if observe {
-            let model = self.snapshot.model_analysis;
-            body = body.child(
-                v_flex()
-                    .gap_2()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .justify_between()
-                            .child(div().text_sm().child(tr(lang, "health.auto_ai")))
-                            .child(
-                                Button::new("health-background-model")
-                                    .label(tr(
-                                        lang,
-                                        if model {
-                                            "health.turn_off"
-                                        } else {
-                                            "health.turn_on"
-                                        },
-                                    ))
-                                    .small()
-                                    .disabled(self.disabled())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.send(
-                                            Command::Configure {
-                                                observe: true,
-                                                model_analysis: !model,
-                                            },
-                                            cx,
-                                        )
-                                    })),
-                            ),
-                    )
-                    .child(note(tr(lang, "health.auto_ai_detail"), cx))
-                    .child(note(tr(lang, "health.ai_consent"), cx)),
-            );
-        }
         body.child(note(tr(lang, "health.retention"), cx))
     }
 

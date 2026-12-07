@@ -361,7 +361,8 @@ fn save_proxy_preferences<P: crate::platform::SystemProxyPlatform>(
     let saved_enabled = store.system_proxy_enabled();
     let persisted = FileSettingsStore::open(directory).map_err(PreferenceFailure::Rejected)?;
     if persisted.get() != &previous || persisted.system_proxy_enabled() != saved_enabled {
-        return Err(PreferenceFailure::Rejected(crate::ai::error(
+        return Err(PreferenceFailure::Rejected(AppError::new(
+            ErrorCode::Conflict,
             "Saved proxy preferences changed",
         )));
     }
@@ -375,13 +376,17 @@ fn save_proxy_preferences<P: crate::platform::SystemProxyPlatform>(
         if let Some(target) = target {
             proxy.configure(target)?;
             if !target.matches(&proxy.state()?) {
-                return Err(crate::ai::error("Proxy settings verification failed"));
+                return Err(AppError::new(
+                    ErrorCode::Conflict,
+                    "Proxy settings verification failed",
+                ));
             }
         }
         store.update(next.clone())?;
         let saved = FileSettingsStore::open(directory)?;
         if saved.get() != &next || saved.system_proxy_enabled() != saved_enabled {
-            return Err(crate::ai::error(
+            return Err(AppError::new(
+                ErrorCode::Conflict,
                 "Saved proxy preferences verification failed",
             ));
         }

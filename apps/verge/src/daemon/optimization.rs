@@ -9,6 +9,7 @@ impl Backend {
             services: self.config.services.clone(),
             recovery: self.config.recovery_path.clone(),
             target: self.proxy_session.target.clone(),
+            helper_socket: self.config.helper_socket.clone(),
             tun_connected: self
                 .tun_lease
                 .as_ref()
@@ -66,7 +67,6 @@ mod tests {
             },
             request: UiRequest::Optimization(crate::optimization::Command::Configure {
                 observe: true,
-                model_analysis: true,
             }),
         };
         handle_daemon_request(

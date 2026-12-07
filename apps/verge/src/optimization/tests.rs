@@ -142,6 +142,7 @@ impl Scratch {
             services: Vec::new(),
             recovery: self.0.join("recovery.json"),
             target: None,
+            helper_socket: self.0.join("helper.sock"),
             tun_connected: false,
             errors: None,
             connections: None,
@@ -158,28 +159,140 @@ impl Drop for Scratch {
 }
 
 #[test]
-fn model_evidence_never_contains_names_or_log_details() {
+fn audit_runtime_yaml_detects_conflicts_and_optimization_hints() {
+    let clean: serde_yaml::Value = serde_yaml::from_str(
+        "mixed-port: 7890\ntcp-concurrent: true\ndns:\n  enable: true\n  enhanced-mode: fake-ip\nrules:\n  - DOMAIN-SUFFIX,example.com,DIRECT\n",
+    )
+    .unwrap();
+    assert_eq!(
+        checks::audit_runtime_yaml(&clean, true),
+        (Severity::Pass, "clean".into())
+    );
+
+    let tun_only_no_mixed: serde_yaml::Value =
+        serde_yaml::from_str("mixed-port: 0\ntcp-concurrent: true\ntun:\n  enable: true\n")
+            .unwrap();
+    assert_eq!(
+        checks::audit_runtime_yaml(&tun_only_no_mixed, false),
+        (Severity::Pass, "clean".into())
+    );
+    let (sev, detail) = checks::audit_runtime_yaml(&tun_only_no_mixed, true);
+    assert_eq!(sev, Severity::Warning);
+    assert!(detail.contains("mixed-port=0"));
+
+    let separate_port_no_mixed: serde_yaml::Value =
+        serde_yaml::from_str("mixed-port: 0\nport: 7891\ntcp-concurrent: true\n").unwrap();
+    assert_eq!(
+        checks::audit_runtime_yaml(&separate_port_no_mixed, false),
+        (Severity::Pass, "clean".into())
+    );
+
+    let hints: serde_yaml::Value = serde_yaml::from_str(
+        "mixed-port: 7890\nrules:\n  - PROCESS-NAME,curl,DIRECT\n  - PROCESS-PATH,/usr/bin/ssh,DIRECT\n",
+    )
+    .unwrap();
+    let (sev, detail) = checks::audit_runtime_yaml(&hints, false);
+    assert_eq!(sev, Severity::Notice);
+    assert!(detail.contains("tcp-concurrent=off"));
+    assert!(detail.contains("process-rules=2"));
+
+    let conflict: serde_yaml::Value = serde_yaml::from_str(
+        "mixed-port: 0\ntcp-concurrent: true\ndns:\n  enable: false\n  enhanced-mode: fake-ip\n",
+    )
+    .unwrap();
+    let (sev, detail) = checks::audit_runtime_yaml(&conflict, false);
+    assert_eq!(sev, Severity::Warning);
+    assert!(detail.contains("fake-ip-without-dns"));
+    assert!(detail.contains("mixed-port=0"));
+}
+
+#[test]
+fn local_summary_uses_latest_probes_and_requires_positive_local_evidence() {
+    let unknown_report = Report {
+        id: 6,
+        findings: vec![
+            Finding {
+                code: "profile".into(),
+                severity: Severity::Pass,
+                detail: String::new(),
+            },
+            Finding {
+                code: "core".into(),
+                severity: Severity::Pass,
+                detail: String::new(),
+            },
+            Finding {
+                code: "system_proxy".into(),
+                severity: Severity::Unknown,
+                detail: String::new(),
+            },
+        ],
+        ..Default::default()
+    };
+    let unknown_summary = summarize_local(&unknown_report).unwrap();
+    assert!(!unknown_summary.all_local_passed);
+    assert!(unknown_summary.has_unknown_local);
+
     let report = Report {
         id: 7,
-        findings: vec![Finding {
-            code: "logs".into(),
-            severity: Severity::Warning,
-            detail: "private-host.example".into(),
-        }],
-        measurements: vec![Measurement {
-            node: "secret-node".into(),
-            target: 0,
-            delay_ms: None,
-            captured_at: 1,
-        }],
+        findings: vec![
+            Finding {
+                code: "config_audit".into(),
+                severity: Severity::Notice,
+                detail: "tcp-concurrent=off".into(),
+            },
+            Finding {
+                code: "logs".into(),
+                severity: Severity::Warning,
+                detail: "3".into(),
+            },
+        ],
+        measurements: vec![
+            Measurement {
+                node: "secret-node".into(),
+                target: 0,
+                delay_ms: Some(42),
+                captured_at: 1,
+            },
+            Measurement {
+                node: "secret-node".into(),
+                target: 1,
+                delay_ms: Some(55),
+                captured_at: 1,
+            },
+            // Post-apply verification supersedes earlier passing measurement on target 1.
+            Measurement {
+                node: "secret-node".into(),
+                target: 1,
+                delay_ms: None,
+                captured_at: 2,
+            },
+        ],
         groups: vec!["private-group".into()],
         ..Default::default()
     };
-    let evidence = serde_json::to_string(&model_evidence(&report)).unwrap();
-    for private in ["private-host", "secret-node", "private-group"] {
-        assert!(!evidence.contains(private));
+    let summary = summarize_local(&report).unwrap();
+    let json = serde_json::to_string(&summary).unwrap();
+    for private in ["secret-node", "private-group"] {
+        assert!(!json.contains(private));
     }
-    assert!(evidence.contains("logs"));
+    assert!(summary.issues.contains(&LocalIssue::ConfigAudit {
+        detail: "tcp-concurrent=off".into()
+    }));
+    assert!(
+        summary
+            .issues
+            .contains(&LocalIssue::RecentErrors { count: "3".into() })
+    );
+    assert_eq!(
+        summary.probes,
+        Some(ProbeSummary {
+            passed: 1,
+            failed: 1,
+            min_ms: Some(42),
+            max_ms: Some(42),
+        })
+    );
 }
 
 #[test]
@@ -417,7 +530,7 @@ fn daily_budget_survives_restart_and_clear() {
     let directory = Scratch::new();
     std::fs::write(
         directory.0.join("optimization.json"),
-        serde_json::json!({"observe":true,"day":now()/86400,"runs":144,"analyses":10}).to_string(),
+        serde_json::json!({"observe":true,"model_analysis":true,"day":now()/86400,"runs":144,"analyses":10}).to_string(),
     )
     .unwrap();
     let mut service = Service::new(directory.0.clone());
@@ -428,7 +541,6 @@ fn daily_budget_survives_restart_and_clear() {
         serde_json::from_slice(&std::fs::read(directory.0.join("optimization.json")).unwrap())
             .unwrap();
     assert_eq!(saved["runs"], 144);
-    assert_eq!(saved["analyses"], 10);
     assert!(service.snapshot().observe);
     assert!(
         !service.snapshot().active_probes,
@@ -617,13 +729,7 @@ fn warning_dial_failures_reach_observer_without_retaining_payloads() {
     let directory = Scratch::new();
     let mut service = Service::new(directory.0.clone());
     service
-        .handle(
-            Command::Configure {
-                observe: true,
-                model_analysis: false,
-            },
-            directory.context(),
-        )
+        .handle(Command::Configure { observe: true }, directory.context())
         .unwrap();
     for (level, payload) in [
         (
@@ -649,13 +755,7 @@ fn warning_dial_failures_reach_observer_without_retaining_payloads() {
     let saved = std::fs::read_to_string(directory.0.join("optimization.json")).unwrap();
     assert!(!saved.contains("private.test"));
     service
-        .handle(
-            Command::Configure {
-                observe: false,
-                model_analysis: false,
-            },
-            directory.context(),
-        )
+        .handle(Command::Configure { observe: false }, directory.context())
         .unwrap();
     assert_eq!(service.observations().0, None);
 }

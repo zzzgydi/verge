@@ -21,6 +21,7 @@ pub(crate) struct Context {
     pub services: Vec<String>,
     pub recovery: PathBuf,
     pub target: Option<SystemProxyTarget>,
+    pub helper_socket: PathBuf,
     pub tun_connected: bool,
     pub errors: Option<usize>,
     pub connections: Option<usize>,
@@ -40,7 +41,7 @@ impl Context {
         use std::os::unix::fs::MetadataExt as _;
         let socket = std::fs::metadata(&self.socket).map_err(|_| error("optimization.stale"))?;
         let network = self.client()?.network_settings()?;
-        Ok(crate::ai::proposals::digest(format!(
+        Ok(super::digest(format!(
             "{}:{:?}:{mode:?}:{}:{}:{network:?}:{}:{}",
             self.profiles.preview_digest()?,
             snapshot.groups,
@@ -101,7 +102,7 @@ pub(crate) fn fingerprint() -> Result<String, AppError> {
             return Err(error("optimization.network_unknown"));
         }
         entries.sort();
-        Ok(crate::ai::proposals::digest(entries.join("\n")))
+        Ok(super::digest(entries.join("\n")))
     }
 }
 
@@ -128,7 +129,7 @@ pub(super) fn eligible(snapshot: &ProxySnapshot, name: &str) -> bool {
                 .any(|s| p.kind.eq_ignore_ascii_case(s))
         })
         && !["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"].contains(&name)
-        && crate::ai::tools::label(name) == name
+        && super::sanitize_label(name) == name
         && !name.is_empty()
 }
 
@@ -139,7 +140,7 @@ pub(super) fn selected_group<'a>(
     snapshot.groups.iter().find(|g| {
         g.name == name
             && g.kind.eq_ignore_ascii_case("selector")
-            && crate::ai::tools::label(&g.name) == g.name
+            && super::sanitize_label(&g.name) == g.name
             && g.selected
                 .as_deref()
                 .is_some_and(|n| g.members.iter().any(|m| m == n) && eligible(snapshot, n))
@@ -233,6 +234,55 @@ pub(super) fn sampled_nodes(nodes: &[String], cursor: u64, limit: usize) -> Vec<
         .collect()
 }
 
+/// Pure deterministic static audit of the compiled Mihomo runtime YAML.
+/// Emits bounded diagnostic tags only (never user domains, secrets, or raw rules).
+pub(super) fn audit_runtime_yaml(
+    yaml: &serde_yaml::Value,
+    mixed_port_required: bool,
+) -> (Severity, String) {
+    let mut warnings = Vec::new();
+    let mut notices = Vec::new();
+
+    let dns_enabled = yaml["dns"]["enable"].as_bool().unwrap_or(false);
+    let enhanced_mode = yaml["dns"]["enhanced-mode"].as_str().unwrap_or("");
+    if enhanced_mode.eq_ignore_ascii_case("fake-ip") && !dns_enabled {
+        warnings.push("fake-ip-without-dns".to_string());
+    }
+    let has_separate_listener = yaml["port"].as_u64().is_some_and(|port| port > 0)
+        || yaml["socks-port"].as_u64().is_some_and(|port| port > 0);
+    let tun_enabled_in_yaml = yaml["tun"]["enable"].as_bool().unwrap_or(false);
+    if yaml["mixed-port"].as_u64() == Some(0)
+        && (mixed_port_required || (!tun_enabled_in_yaml && !has_separate_listener))
+    {
+        warnings.push("mixed-port=0".to_string());
+    }
+    if yaml["tcp-concurrent"].as_bool() != Some(true) {
+        notices.push("tcp-concurrent=off".to_string());
+    }
+    if let Some(rules) = yaml["rules"].as_sequence() {
+        let process_rules = rules
+            .iter()
+            .filter_map(|entry| entry.as_str())
+            .filter(|rule| {
+                let upper = rule.trim_start().to_ascii_uppercase();
+                upper.starts_with("PROCESS-NAME,") || upper.starts_with("PROCESS-PATH,")
+            })
+            .count();
+        if process_rules > 0 {
+            notices.push(format!("process-rules={process_rules}"));
+        }
+    }
+    let mut all = warnings.clone();
+    all.extend(notices.clone());
+    if !warnings.is_empty() {
+        (Severity::Warning, all.join("; "))
+    } else if !notices.is_empty() {
+        (Severity::Notice, all.join("; "))
+    } else {
+        (Severity::Pass, "clean".into())
+    }
+}
+
 pub(super) fn check(
     context: &Context,
     id: u64,
@@ -286,24 +336,65 @@ pub(super) fn check(
         let platform = MacSystemProxy::system(context.recovery.clone()).state(&context.services);
         let proxy_severity = proxy_severity(&platform, context.target.as_ref());
         finding(&mut report, "system_proxy", proxy_severity, "");
+        let helper_readiness =
+            crate::platform::MacHelperClient::new(&context.helper_socket).tun_lease_readiness();
         match client.network_settings() {
-            Ok(network) => finding(
-                &mut report,
-                "tun",
-                if network.tun_enabled && !context.tun_connected {
-                    Severity::Warning
-                } else {
-                    Severity::Notice
-                },
-                "",
-            ),
-            Err(_) => finding(&mut report, "tun", Severity::Unknown, ""),
+            Ok(network) => {
+                finding(
+                    &mut report,
+                    "tun",
+                    if network.tun_enabled && !context.tun_connected {
+                        Severity::Warning
+                    } else {
+                        Severity::Notice
+                    },
+                    "",
+                );
+                let (helper_sev, helper_detail) = match (network.tun_enabled, helper_readiness) {
+                    (true, crate::platform::HelperTunReadiness::Ready) => (Severity::Pass, "ready"),
+                    (true, crate::platform::HelperTunReadiness::NotInstalled) => {
+                        (Severity::Warning, "missing")
+                    }
+                    (true, crate::platform::HelperTunReadiness::Incompatible) => {
+                        (Severity::Warning, "incompatible")
+                    }
+                    (false, crate::platform::HelperTunReadiness::Ready) => {
+                        (Severity::Pass, "ready")
+                    }
+                    (false, crate::platform::HelperTunReadiness::NotInstalled) => {
+                        (Severity::Notice, "optional")
+                    }
+                    (false, crate::platform::HelperTunReadiness::Incompatible) => {
+                        (Severity::Notice, "incompatible")
+                    }
+                };
+                finding(&mut report, "helper", helper_sev, helper_detail);
+            }
+            Err(_) => {
+                finding(&mut report, "tun", Severity::Unknown, "");
+                finding(
+                    &mut report,
+                    "helper",
+                    match helper_readiness {
+                        crate::platform::HelperTunReadiness::Ready => Severity::Pass,
+                        crate::platform::HelperTunReadiness::NotInstalled
+                        | crate::platform::HelperTunReadiness::Incompatible => Severity::Notice,
+                    },
+                    match helper_readiness {
+                        crate::platform::HelperTunReadiness::Ready => "ready",
+                        crate::platform::HelperTunReadiness::NotInstalled => "optional",
+                        crate::platform::HelperTunReadiness::Incompatible => "incompatible",
+                    },
+                );
+            }
         }
-        let dns = context
+        let runtime_yaml = context
             .profiles
             .runtime_bytes()
             .ok()
-            .and_then(|bytes| serde_yaml::from_slice::<serde_yaml::Value>(&bytes).ok())
+            .and_then(|bytes| serde_yaml::from_slice::<serde_yaml::Value>(&bytes).ok());
+        let dns = runtime_yaml
+            .as_ref()
             .and_then(|yaml| yaml["dns"]["enable"].as_bool());
         finding(
             &mut report,
@@ -315,6 +406,10 @@ pub(super) fn check(
             },
             "",
         );
+        if let Some(yaml) = &runtime_yaml {
+            let (audit_sev, audit_detail) = audit_runtime_yaml(yaml, context.target.is_some());
+            finding(&mut report, "config_audit", audit_sev, audit_detail);
+        }
         finding(
             &mut report,
             "logs",

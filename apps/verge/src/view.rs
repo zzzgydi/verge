@@ -32,7 +32,6 @@ actions!(
         GoToConnections,
         GoToRules,
         GoToLogs,
-        GoToAi,
         GoToSettings,
         RefreshPage
     ]
@@ -57,7 +56,6 @@ pub struct SheetState {
 
 pub struct MainView {
     pub state: UiState,
-    pub ai_form: pages::ai::AiForm,
     pub optimization_panel: Entity<pages::home::optimization::Panel>,
     pub telemetry: Entity<pages::home::telemetry::Telemetry>,
     pub requests: mpsc::SyncSender<UiRequestEnvelope>,
@@ -135,27 +133,6 @@ impl MainView {
             view.sync_theme(window, cx);
         })
         .detach();
-        cx.on_release(|view, _| {
-            if view
-                .state
-                .daemon_capabilities
-                .iter()
-                .any(|c| c == crate::ai::CAPABILITY)
-            {
-                let _ = view.requests.try_send(UiRequestEnvelope {
-                    request_id: view.next_request_id,
-                    operation_id: view.next_operation_id,
-                    operation_index: 0,
-                    operation_len: 1,
-                    context: CommandContext {
-                        actor: CommandActor::UserInterface,
-                        approval: None,
-                    },
-                    request: crate::ui::UiRequest::Ai(crate::ai::AiCommand::Cancel),
-                });
-            }
-        })
-        .detach();
         let actions = cx.entity().downgrade();
         let proxy_page = cx.new(|cx| pages::proxies::ProxyPage::new(actions.clone(), window, cx));
         let connections_table = cx.new(|cx| {
@@ -223,7 +200,6 @@ impl MainView {
         let lang = Lang::En;
         Self {
             state: UiState::default(),
-            ai_form: pages::ai::AiForm::new(window, cx),
             optimization_panel: cx.new(|_| pages::home::optimization::Panel::default()),
             telemetry: cx.new(|_| pages::home::telemetry::Telemetry::new()),
             requests,
@@ -299,12 +275,6 @@ impl MainView {
         search.update(cx, |input, cx| {
             input.set_placeholder(tr(lang, "proxies.search"), window, cx)
         });
-        self.ai_form.prompt.update(cx, |input, cx| {
-            input.set_placeholder(tr(lang, "ai.prompt"), window, cx)
-        });
-        self.ai_form.system_prompt.update(cx, |input, cx| {
-            input.set_placeholder(tr(lang, "ai.system_prompt_placeholder"), window, cx)
-        });
         let fields: [(Entity<InputState>, &'static str); 10] = [
             (self.profile_id.clone(), "placeholder.profile_id"),
             (self.profile_name.clone(), "placeholder.profile_name"),
@@ -367,7 +337,6 @@ impl MainView {
         self.telemetry
             .update(cx, |telemetry, cx| telemetry.set_language(lang, cx));
         self.sync_placeholders(window, cx);
-        self.ai_form.sync(&self.state.ai, window, cx);
         let optimization_pending = self.is_pending(&["optimization_write"]);
         self.optimization_panel.update(cx, |panel, cx| {
             panel.sync(
@@ -441,21 +410,6 @@ impl MainView {
         .then_some(request_id)
     }
 
-    pub(crate) fn try_dispatch_ai(
-        &mut self,
-        command: crate::ai::AiCommand,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        self.dispatch_with_context(
-            UiAction::Ai(command),
-            CommandContext {
-                actor: CommandActor::UserInterface,
-                approval: None,
-            },
-            cx,
-        )
-    }
-
     pub fn dispatch_confirmed(&mut self, action: UiAction, cx: &mut Context<Self>) {
         self.dispatch_with_context(
             action,
@@ -510,64 +464,6 @@ impl MainView {
             .daemon_capabilities
             .iter()
             .any(|c| c == crate::script::CAPABILITY)
-        {
-            self.state.set_error(crate::domain::AppError::new(
-                crate::domain::ErrorCode::Conflict,
-                tr(self.lang(), "connection.incompatible"),
-            ));
-            cx.notify();
-            return false;
-        }
-        if matches!(action, UiAction::Ai(_))
-            && !self
-                .state
-                .daemon_capabilities
-                .iter()
-                .any(|capability| capability == crate::ai::CAPABILITY)
-        {
-            self.state.set_error(crate::domain::AppError::new(
-                crate::domain::ErrorCode::Conflict,
-                tr(self.lang(), "connection.incompatible"),
-            ));
-            cx.notify();
-            return false;
-        }
-        if matches!(
-            action,
-            UiAction::Ai(
-                crate::ai::AiCommand::Approve { .. } | crate::ai::AiCommand::Dismiss { .. }
-            )
-        ) && !self
-            .state
-            .daemon_capabilities
-            .iter()
-            .any(|c| c == crate::ai::ACTIONS_CAPABILITY)
-        {
-            self.state.set_error(crate::domain::AppError::new(
-                crate::domain::ErrorCode::Conflict,
-                tr(self.lang(), "connection.incompatible"),
-            ));
-            cx.notify();
-            return false;
-        }
-        if matches!(&action, UiAction::Ai(crate::ai::AiCommand::SaveConfig { config, .. }) if !config.system_prompt.is_empty())
-            && !self
-                .state
-                .daemon_capabilities
-                .iter()
-                .any(|c| c == crate::ai::PROMPT_CAPABILITY)
-        {
-            self.ai_form.settings_error =
-                Some(tr(self.lang(), "ai.prompt_requires_restart").into());
-            cx.notify();
-            return false;
-        }
-        if matches!(action, UiAction::Ai(crate::ai::AiCommand::Retry))
-            && !self
-                .state
-                .daemon_capabilities
-                .iter()
-                .any(|c| c == crate::ai::UX_CAPABILITY)
         {
             self.state.set_error(crate::domain::AppError::new(
                 crate::domain::ErrorCode::Conflict,
@@ -720,7 +616,6 @@ impl MainView {
     }
 
     pub(crate) fn daemon_disconnected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.ai_form.disconnected();
         let message = tr(self.lang(), "connection.reconnecting");
         self.profile_import.update(cx, |state, cx| {
             if state.pending.take().is_some() {
@@ -810,15 +705,6 @@ impl MainView {
         ) {
             self.refresh_current_page(cx);
         }
-        if self.state.page != Page::Ai
-            && self
-                .state
-                .daemon_capabilities
-                .iter()
-                .any(|c| c == crate::ai::CAPABILITY)
-        {
-            self.dispatch(UiAction::Ai(crate::ai::AiCommand::GetState), cx);
-        }
     }
 
     /// 切换页面，并触发该页需要的首批数据加载。
@@ -839,11 +725,7 @@ impl MainView {
             Page::Rules => self.dispatch(UiAction::RefreshRules, cx),
             Page::Settings => {
                 self.dispatch(UiAction::RefreshSettings, cx);
-                if self.settings_category == pages::settings::SettingsCategory::Ai {
-                    self.dispatch(UiAction::Ai(crate::ai::AiCommand::GetState), cx);
-                }
             }
-            Page::Ai => self.dispatch(UiAction::Ai(crate::ai::AiCommand::GetState), cx),
             Page::Logs => self.dispatch(UiAction::RefreshLogSettings, cx),
             Page::Connections => {}
         }
@@ -923,7 +805,6 @@ impl Render for MainView {
             Page::Rules => pages::rules::render(self, cx),
             Page::Logs => pages::logs::render(self, window, cx),
             Page::Settings => pages::settings::render(self, cx),
-            Page::Ai => pages::ai::render(self, cx),
         };
 
         // Each page owns its scrollable body; shared chrome never retains page offsets.
@@ -957,7 +838,6 @@ impl Render for MainView {
             )
             .on_action(cx.listener(|this, _: &GoToRules, _, cx| this.navigate(Page::Rules, cx)))
             .on_action(cx.listener(|this, _: &GoToLogs, _, cx| this.navigate(Page::Logs, cx)))
-            .on_action(cx.listener(|this, _: &GoToAi, _, cx| this.navigate(Page::Ai, cx)))
             .on_action(
                 cx.listener(|this, _: &GoToSettings, _, cx| this.navigate(Page::Settings, cx)),
             )

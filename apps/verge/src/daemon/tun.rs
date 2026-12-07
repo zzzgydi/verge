@@ -1,9 +1,54 @@
 use super::*;
 use crate::{
-    ai::proposals::RuntimeBaseline,
     application::{CoreControl as _, RuntimeControl as _},
-    domain::{NetworkSettings, RuntimeCommandResult},
+    domain::{NetworkSettings, ProxyGroup, ProxySnapshot, RunMode, RuntimeCommandResult},
 };
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RuntimeBaseline {
+    mode: RunMode,
+    network: NetworkSettings,
+    groups: Vec<ProxyGroup>,
+}
+
+impl RuntimeBaseline {
+    fn new(mode: RunMode, network: NetworkSettings, snapshot: ProxySnapshot) -> Self {
+        let mut groups: Vec<_> = snapshot
+            .groups
+            .into_iter()
+            .filter(|group| group.kind.eq_ignore_ascii_case("selector"))
+            .collect();
+        groups.sort_by(|left, right| left.name.cmp(&right.name));
+        Self {
+            mode,
+            network,
+            groups,
+        }
+    }
+}
+
+fn runtime_matches(engine: &mut Engine, baseline: &RuntimeBaseline) -> Result<(), AppError> {
+    let current = RuntimeBaseline::new(
+        engine.runtime.mode()?,
+        engine.runtime.network_settings()?,
+        engine.runtime.proxy_groups()?,
+    );
+    if current == *baseline {
+        Ok(())
+    } else {
+        Err(AppError::new(ErrorCode::Conflict, "Runtime changed"))
+    }
+}
+
+fn restore_selections(engine: &mut Engine, baseline: &RuntimeBaseline) -> Result<(), AppError> {
+    engine.runtime.set_mode(baseline.mode)?;
+    for group in &baseline.groups {
+        if let Some(node) = &group.selected {
+            engine.runtime.select_proxy(&group.name, node)?;
+        }
+    }
+    runtime_matches(engine, baseline)
+}
 
 impl Backend {
     pub(super) fn set_tun_network(
@@ -128,7 +173,7 @@ impl Backend {
             core.validate_candidate(&candidate)?;
             core.apply_config(&candidate)?;
             core.health()?;
-            super::ai::restore_selections(engine, &baseline)?;
+            restore_selections(engine, &baseline)?;
             // A controller can be healthy even when the TUN listener failed.
             engine.runtime.verify_tun(&lease.device)?;
             lease.activate()
@@ -146,7 +191,7 @@ impl Backend {
                     SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
                 core.apply_config(&path)?;
                 core.health()?;
-                super::ai::restore_selections(engine, &baseline)
+                restore_selections(engine, &baseline)
             })();
             return Err(AppError::new(
                 cause.code,
@@ -198,7 +243,7 @@ impl Backend {
                     core.health()?;
                     if let Some(mut baseline) = baseline {
                         baseline.network.tun_enabled = false;
-                        super::ai::restore_selections(engine, &baseline)?;
+                        restore_selections(engine, &baseline)?;
                     }
                 }
             }

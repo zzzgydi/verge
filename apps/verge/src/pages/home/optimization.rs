@@ -38,7 +38,6 @@ pub struct Panel {
     selected_group: Option<String>,
     tab: Tab,
     details: bool,
-    consent: bool,
     probe_consent: bool,
     selected_history: Option<u64>,
     result_scroll: ScrollHandle,
@@ -58,7 +57,6 @@ impl Default for Panel {
             selected_group: None,
             tab: Tab::Result,
             details: false,
-            consent: false,
             probe_consent: false,
             selected_history: None,
             result_scroll: ScrollHandle::new(),
@@ -85,7 +83,6 @@ impl Panel {
             return;
         }
         if self.snapshot.report.as_ref().map(|r| r.id) != snapshot.report.as_ref().map(|r| r.id) {
-            self.consent = false;
             self.details = false;
             self.selected_group = None;
         }
@@ -515,7 +512,10 @@ impl Panel {
         if self.details {
             body = body.child(self.evidence(report, cx));
         }
-        body.child(self.ai(report, cx))
+        if let Some(summary) = self.local_summary(report, cx) {
+            body = body.child(summary);
+        }
+        body
     }
 
     fn probe_prompt(&self, cx: &mut Context<Self>) -> Div {
@@ -689,7 +689,6 @@ fn message(lang: Lang, code: &str) -> String {
         "optimization.busy" => "optimization.busy",
         "optimization.group_unavailable" => "optimization.group_unavailable",
         "optimization.storage_failed" => "optimization.storage_failed",
-        "optimization.model_failed" => "optimization.model_failed",
         "optimization.network_unknown" => "optimization.network_unknown",
         "optimization.apply_unknown" => "optimization.apply_unknown",
         "optimization.recovery_failed" => "optimization.recovery_failed",

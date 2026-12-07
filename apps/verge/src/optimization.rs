@@ -1,4 +1,4 @@
-//! Local, bounded network checks. Models explain reports; they never authorize changes.
+//! Local, deterministic Network Doctor checks and safe selector failover plans.
 mod checks;
 mod service;
 #[cfg(test)]
@@ -10,6 +10,8 @@ pub use service::Service;
 
 use crate::domain::{AppError, ErrorCode};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const CAPABILITY: &str = "optimization_v3";
 pub const PROBES: [&str; 2] = [
@@ -25,8 +27,7 @@ pub enum Command {
     Optimize { group: String },
     Cancel,
     Apply { id: String },
-    Analyze { report_id: u64 },
-    Configure { observe: bool, model_analysis: bool },
+    Configure { observe: bool },
     SetActiveProbes { enabled: bool },
     AllowProbesAndCheck,
 }
@@ -37,7 +38,6 @@ pub enum Phase {
     Idle,
     Checking,
     Optimizing,
-    Analyzing,
     Verifying,
 }
 
@@ -97,7 +97,6 @@ pub struct Snapshot {
     pub report: Option<Report>,
     pub history: Vec<Report>,
     pub observe: bool,
-    pub model_analysis: bool,
     #[serde(default)]
     pub active_probes: bool,
     pub error: Option<String>,
@@ -114,31 +113,152 @@ pub(crate) fn error(message: &str) -> AppError {
 }
 
 pub(crate) fn now() -> u64 {
-    crate::ai::proposals::now()
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
-/// Deliberately excludes node/group names, domains, logs and stable identifiers.
-pub(crate) fn model_evidence(report: &Report) -> Vec<crate::ai::tools::Evidence> {
-    let mut nodes = std::collections::BTreeMap::new();
-    let probes: Vec<_> = report
-        .measurements
-        .iter()
-        .map(|m| {
-            let next = nodes.len() + 1;
-            let node = *nodes.entry(m.node.as_str()).or_insert(next);
-            serde_json::json!({"node_index": node, "target": m.target, "delay_ms": m.delay_ms})
+pub(crate) fn digest(bytes: impl AsRef<[u8]>) -> String {
+    hex::encode(Sha256::digest(bytes.as_ref()))
+}
+
+/// Redact names that appear to carry URLs or credentials and bound length for display.
+pub(crate) fn sanitize_label(value: &str) -> String {
+    let lower = value.to_ascii_lowercase();
+    if [
+        "://",
+        "token",
+        "secret",
+        "password",
+        "authorization",
+        "api_key",
+        "sk-",
+    ]
+    .iter()
+    .any(|key| lower.contains(key))
+    {
+        "[redacted]".into()
+    } else {
+        let cleaned: String = value.chars().filter(|ch| !ch.is_control()).collect();
+        if cleaned.chars().count() <= 96 {
+            cleaned
+        } else {
+            cleaned.chars().take(96).collect()
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub enum LocalIssue {
+    NoProfile,
+    CoreUnreachable,
+    SystemProxyMismatch,
+    TunDisconnected,
+    HelperUnavailable { detail: String },
+    ConfigAudit { detail: String },
+    RecentErrors { count: String },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct ProbeSummary {
+    pub passed: usize,
+    pub failed: usize,
+    pub min_ms: Option<u32>,
+    pub max_ms: Option<u32>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct LocalSummary {
+    pub issues: Vec<LocalIssue>,
+    pub probes: Option<ProbeSummary>,
+    pub all_local_passed: bool,
+    pub has_unknown_local: bool,
+}
+
+/// Derive a fresh, deterministic, localization-ready summary from the latest evidence in `report`.
+pub fn summarize_local(report: &Report) -> Option<LocalSummary> {
+    if report.findings.is_empty() && report.measurements.is_empty() {
+        return None;
+    }
+    let mut issues = Vec::new();
+    let mut profile_passed = false;
+    let mut core_passed = false;
+    let mut has_unknown_local = false;
+    for finding in &report.findings {
+        match (finding.code.as_str(), finding.severity) {
+            ("profile", Severity::Pass) => profile_passed = true,
+            ("profile", Severity::Unknown) => issues.push(LocalIssue::NoProfile),
+            ("core", Severity::Pass) => core_passed = true,
+            ("core", Severity::Warning) => issues.push(LocalIssue::CoreUnreachable),
+            ("system_proxy", Severity::Warning) => issues.push(LocalIssue::SystemProxyMismatch),
+            ("tun", Severity::Warning) => issues.push(LocalIssue::TunDisconnected),
+            ("helper", Severity::Warning) => issues.push(LocalIssue::HelperUnavailable {
+                detail: finding.detail.clone(),
+            }),
+            ("config_audit", Severity::Warning | Severity::Notice)
+                if !finding.detail.is_empty() =>
+            {
+                issues.push(LocalIssue::ConfigAudit {
+                    detail: finding.detail.clone(),
+                });
+            }
+            ("logs", Severity::Warning) if !finding.detail.is_empty() => {
+                issues.push(LocalIssue::RecentErrors {
+                    count: finding.detail.clone(),
+                });
+            }
+            (code, Severity::Unknown)
+                if !matches!(
+                    code,
+                    "probes_disabled" | "logs" | "connections" | "direct_mode" | "routes"
+                ) =>
+            {
+                has_unknown_local = true;
+            }
+            _ => {}
+        }
+    }
+    // Use the latest measurement per (node, target) so post-apply verification supersedes earlier rounds.
+    let mut latest: Vec<(&str, usize, Option<u32>)> = Vec::new();
+    for measurement in &report.measurements {
+        if let Some(slot) = latest
+            .iter_mut()
+            .find(|(node, target, _)| *node == measurement.node && *target == measurement.target)
+        {
+            slot.2 = measurement.delay_ms;
+        } else {
+            latest.push((&measurement.node, measurement.target, measurement.delay_ms));
+        }
+    }
+    let probes = if latest.is_empty() {
+        None
+    } else {
+        let mut passed = 0usize;
+        let mut failed = 0usize;
+        let mut min_ms: Option<u32> = None;
+        let mut max_ms: Option<u32> = None;
+        for (_, _, delay_ms) in latest {
+            if let Some(delay) = delay_ms.filter(|delay| *delay > 0) {
+                passed += 1;
+                min_ms = Some(min_ms.map_or(delay, |prev| prev.min(delay)));
+                max_ms = Some(max_ms.map_or(delay, |prev| prev.max(delay)));
+            } else {
+                failed += 1;
+            }
+        }
+        Some(ProbeSummary {
+            passed,
+            failed,
+            min_ms,
+            max_ms,
         })
-        .collect();
-    vec![crate::ai::tools::Evidence {
-        id: format!("H{}", report.id),
-        source: "local_health_report".into(),
-        captured_at: report.captured_at,
-        data: serde_json::json!({
-            "findings": report.findings.iter().map(|f| serde_json::json!({"check":f.code,"result":f.severity})).collect::<Vec<_>>(),
-            "probes": probes,
-            "partial":report.partial,"cancelled":report.cancelled,
-            "outcome": report.outcome,
-            "scope":"Fixed HTTPS probes and local checks only. No OS DNS or user website verification. No actions are available."
-        }),
-    }]
+    };
+    let all_local_passed = issues.is_empty() && !has_unknown_local && profile_passed && core_passed;
+    Some(LocalSummary {
+        issues,
+        probes,
+        all_local_passed,
+        has_unknown_local,
+    })
 }

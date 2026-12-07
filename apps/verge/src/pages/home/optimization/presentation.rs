@@ -65,9 +65,6 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
         Phase::Verifying => {
             return verdict("health.verifying", "health.verifying_detail", None, Notice);
         }
-        Phase::Analyzing => {
-            return verdict("health.analyzing", "health.analyzing_detail", None, Notice);
-        }
         Phase::Idle => {}
     }
     if snapshot.error.as_deref().is_some_and(|e| {
@@ -137,12 +134,23 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
             Warning,
         );
     }
-    if finding(r, "check_failed").is_some()
-        || snapshot
-            .error
-            .as_deref()
-            .is_some_and(|e| e != "optimization.model_failed")
-    {
+    if finding(r, "helper").is_some_and(|f| f.severity == Warning) {
+        return verdict(
+            "health.tun_problem",
+            "health.tun_problem_detail",
+            Network,
+            Warning,
+        );
+    }
+    if finding(r, "config_audit").is_some_and(|f| f.severity == Warning) {
+        return verdict(
+            "health.config_problem",
+            "health.config_problem_detail",
+            Profiles,
+            Warning,
+        );
+    }
+    if finding(r, "check_failed").is_some() || snapshot.error.is_some() {
         return verdict(
             "health.incomplete",
             "health.incomplete_detail",
@@ -341,7 +349,7 @@ mod tests {
     }
 
     #[test]
-    fn historical_failure_is_not_promoted_to_success_and_model_errors_are_separate() {
+    fn historical_failure_is_not_promoted_to_success() {
         let mut report = Report {
             measurements: (0..2)
                 .map(|target| Measurement {
@@ -356,7 +364,6 @@ mod tests {
         assert_eq!(
             summarize(&Snapshot {
                 report: Some(report.clone()),
-                error: Some("optimization.model_failed".into()),
                 ..Default::default()
             })
             .title,

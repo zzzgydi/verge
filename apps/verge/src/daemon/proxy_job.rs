@@ -281,7 +281,6 @@ pub(super) fn deferred(event: &DaemonEvent, operation: Option<(u64, u64)>) -> bo
                         | RuntimeCommand::StopRealtime
                         | RuntimeCommand::DrainRealtime
                 )
-                | UiRequest::Ai(crate::ai::AiCommand::GetState)
                 | UiRequest::Optimization(crate::optimization::Command::GetState)
         ),
         _ => true,

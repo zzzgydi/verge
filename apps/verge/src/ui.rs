@@ -24,7 +24,6 @@ pub enum Page {
     Rules,
     Logs,
     Settings,
-    Ai,
 }
 
 #[cfg(test)]
@@ -218,7 +217,6 @@ pub enum CoreStatus {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum UiRequest {
     Optimization(crate::optimization::Command),
-    Ai(crate::ai::AiCommand),
     Profile(AppCommand),
     Runtime(RuntimeCommand),
     SystemProxy(SystemProxyCommand),
@@ -229,8 +227,6 @@ impl UiRequest {
         match self {
             Self::Optimization(crate::optimization::Command::GetState) => CommandRisk::ReadOnly,
             Self::Optimization(_) => CommandRisk::LowRiskWrite,
-            Self::Ai(crate::ai::AiCommand::GetState) => CommandRisk::ReadOnly,
-            Self::Ai(_) => CommandRisk::LowRiskWrite,
             Self::Profile(command) => command.risk(),
             Self::Runtime(command) => command.risk(),
             Self::SystemProxy(command) => command.risk(),
@@ -253,10 +249,6 @@ pub enum UiResponse {
     Optimization {
         command: crate::optimization::Command,
         result: Result<crate::optimization::Snapshot, AppError>,
-    },
-    Ai {
-        operation: crate::ai::AiOperation,
-        result: Result<crate::ai::AiSnapshot, AppError>,
     },
     Profile {
         request: AppCommand,
@@ -301,7 +293,6 @@ impl UiResponseEnvelope {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UiAction {
     Optimization(crate::optimization::Command),
-    Ai(crate::ai::AiCommand),
     Navigate(Page),
     RefreshHome,
     RefreshLogSettings,
@@ -410,7 +401,6 @@ impl UiAction {
     pub fn requests(self) -> Vec<UiRequest> {
         match self {
             Self::Optimization(command) => vec![UiRequest::Optimization(command)],
-            Self::Ai(command) => vec![UiRequest::Ai(command)],
             Self::Navigate(_) => Vec::new(),
             Self::RefreshLogSettings => {
                 vec![UiRequest::Profile(AppCommand::GetCoreNetworkSettings)]
@@ -658,7 +648,6 @@ impl UiAction {
 #[derive(Clone, Debug, Default)]
 pub struct UiState {
     pub optimization: crate::optimization::Snapshot,
-    pub ai: crate::ai::AiSnapshot,
     pub daemon_capabilities: Vec<String>,
     /// Present while the daemon connection is unavailable; independent of command errors.
     pub connection_notice: Option<String>,
@@ -1041,15 +1030,6 @@ impl UiState {
                 Err(error) => self.optimization.error = Some(error.message),
                 _ => {}
             },
-            UiResponse::Ai { result, .. } => {
-                // AI errors belong to the conversation or provider form, where
-                // MainView::ai_response supplies the appropriate recovery action.
-                if let Ok(snapshot) = result
-                    && snapshot.revision >= self.ai.revision
-                {
-                    self.ai = snapshot;
-                }
-            }
             UiResponse::Profile { request, result } => match result {
                 Ok(result) => self.apply_profile(&request, result),
                 Err(error) => self.fail(&UiRequest::Profile(request), error),
@@ -1117,26 +1097,6 @@ impl UiState {
 fn response_request(response: &UiResponse) -> Option<UiRequest> {
     match response {
         UiResponse::Optimization { command, .. } => Some(UiRequest::Optimization(command.clone())),
-        UiResponse::Ai { operation, .. } => Some(UiRequest::Ai(match operation {
-            crate::ai::AiOperation::State => crate::ai::AiCommand::GetState,
-            crate::ai::AiOperation::Save => crate::ai::AiCommand::SaveConfig {
-                config: Default::default(),
-                api_key: Default::default(),
-                clear_key: false,
-            },
-            crate::ai::AiOperation::Retry => crate::ai::AiCommand::Retry,
-            crate::ai::AiOperation::Test => crate::ai::AiCommand::TestProvider,
-            crate::ai::AiOperation::Start => crate::ai::AiCommand::Start {
-                prompt: String::new(),
-            },
-            crate::ai::AiOperation::Cancel => crate::ai::AiCommand::Cancel,
-            crate::ai::AiOperation::Clear => crate::ai::AiCommand::Clear,
-            crate::ai::AiOperation::Approve => crate::ai::AiCommand::Approve {
-                id: String::new(),
-                digest: String::new(),
-            },
-            crate::ai::AiOperation::Dismiss => crate::ai::AiCommand::Dismiss { id: String::new() },
-        })),
         UiResponse::Profile { request, .. } => Some(UiRequest::Profile(request.clone())),
         UiResponse::Runtime { request, .. } => Some(UiRequest::Runtime(request.clone())),
         UiResponse::SystemProxy { request, .. } => Some(UiRequest::SystemProxy(request.clone())),
@@ -1158,8 +1118,6 @@ fn request_key(request: &UiRequest) -> &'static str {
     match request {
         UiRequest::Optimization(crate::optimization::Command::GetState) => "optimization_state",
         UiRequest::Optimization(_) => "optimization_write",
-        UiRequest::Ai(crate::ai::AiCommand::GetState) => "ai_state",
-        UiRequest::Ai(_) => "ai_write",
         UiRequest::Profile(AppCommand::GetRuntimeSettings) => "runtime_settings",
         UiRequest::Profile(AppCommand::GetCoreNetworkSettings) => "core_network",
         UiRequest::Profile(AppCommand::UpdateCoreNetworkSettings { .. }) => "core_network_write",

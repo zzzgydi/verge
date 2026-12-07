@@ -13,11 +13,9 @@ use std::{
 #[serde(default)]
 struct Saved {
     observe: bool,
-    model_analysis: bool,
     history: Vec<Report>,
     day: u64,
     runs: u16,
-    analyses: u16,
     active_probes: bool,
     sample_cursor: u64,
 }
@@ -29,7 +27,6 @@ struct State {
     next_check: Instant,
     day: u64,
     runs: u16,
-    analyses: u16,
     network: Option<String>,
     last_tick: Instant,
     last_network_check: Instant,
@@ -66,7 +63,6 @@ impl Service {
                 snapshot: Snapshot {
                     revision: 1,
                     observe: saved.observe,
-                    model_analysis: saved.observe && saved.model_analysis,
                     active_probes: saved.active_probes,
                     history,
                     error: directory
@@ -81,11 +77,6 @@ impl Service {
                 day: now() / 86400,
                 runs: if saved.day == now() / 86400 {
                     saved.runs
-                } else {
-                    0
-                },
-                analyses: if saved.day == now() / 86400 {
-                    saved.analyses
                 } else {
                     0
                 },
@@ -201,114 +192,113 @@ impl Service {
     /// avoiding expensive context cloning on idle ticks.
     pub(crate) fn poll_scheduled(&mut self) -> Option<(Option<usize>, Option<usize>)> {
         let mut state = self.state.lock().unwrap();
-            let woke = state.last_tick.elapsed() > Duration::from_secs(30);
-            state.last_tick = Instant::now();
-            if state
-                .pending
-                .as_ref()
-                .is_some_and(|p| p.created.elapsed() > Duration::from_secs(120))
-            {
-                state.pending = None;
-                if let Some(report) = &mut state.snapshot.report {
-                    report.plan = None;
-                }
-                state.snapshot.revision += 1;
-            }
-            let old_len = state.snapshot.history.len();
-            state
-                .snapshot
-                .history
-                .retain(|r| now().saturating_sub(r.captured_at) < 7 * 86400);
-            let expired_report = !state.snapshot.busy()
-                && state
-                    .snapshot
-                    .report
-                    .as_ref()
-                    .is_some_and(|r| now().saturating_sub(r.captured_at) >= 7 * 86400);
-            if expired_report {
-                state.snapshot.report = None;
-                state.pending = None;
-            }
-            if old_len != state.snapshot.history.len() || expired_report {
-                state.snapshot.revision += 1;
-                if persist(&self.directory, &saved_state(&state)).is_err() {
-                    state.snapshot.error = Some("optimization.storage_failed".into());
-                }
-            }
-            if !state.snapshot.busy()
-                && let Some(report) = &mut state.snapshot.report
-                && now().saturating_sub(report.captured_at) > 600
-                && !report.findings.iter().any(|f| f.code == "stale")
-            {
+        let woke = state.last_tick.elapsed() > Duration::from_secs(30);
+        state.last_tick = Instant::now();
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.created.elapsed() > Duration::from_secs(120))
+        {
+            state.pending = None;
+            if let Some(report) = &mut state.snapshot.report {
                 report.plan = None;
-                report.findings.push(Finding {
-                    code: "stale".into(),
-                    severity: Severity::Unknown,
-                    detail: String::new(),
-                });
-                state.pending = None;
-                state.snapshot.revision += 1;
             }
-            if woke || state.last_network_check.elapsed() >= Duration::from_secs(5) {
-                state.last_network_check = Instant::now();
-                let network = checks::fingerprint().ok();
-                let changed = woke || (state.network.is_some() && state.network != network);
-                if state.network.is_none() || changed {
-                    state.next_check = Instant::now() + Duration::from_secs(60);
-                }
-                state.network = network;
-                if changed {
-                    self.epoch.fetch_add(1, Ordering::Relaxed);
-                    state.pending = None;
-                    state.invalidated = true;
-                    if let Some(report) = &mut state.snapshot.report {
-                        report.plan = None;
-                        if !report.findings.iter().any(|f| f.code == "stale") {
-                            report.findings.push(Finding {
-                                code: "stale".into(),
-                                severity: Severity::Unknown,
-                                detail: String::new(),
-                            });
-                        }
-                    }
-                    state.snapshot.revision += 1;
-                }
-            }
-            while state
-                .observed_errors
-                .front()
-                .is_some_and(|t| now().saturating_sub(*t) > 300)
-            {
-                state.observed_errors.pop_front();
-            }
-            if state.day != now() / 86400 {
-                state.day = now() / 86400;
-                state.runs = 0;
-                state.analyses = 0;
-            }
-            if state.snapshot.busy()
-                || !state.snapshot.observe
-                || Instant::now() < state.next_check
-                || state.runs >= 144
-                || state.network.is_none()
-                || state.pending.is_some()
-            {
-            return None;
-            }
-        let errors = Some(state.observed_errors.len());
-        let connections = state
-                .connections
-                .filter(|(t, _)| now().saturating_sub(*t) <= 10)
-                .map(|(_, n)| n);
-            state.runs += 1;
-            state.next_check = Instant::now() + Duration::from_secs(600 + now() % 601);
+            state.snapshot.revision += 1;
+        }
+        let old_len = state.snapshot.history.len();
+        state
+            .snapshot
+            .history
+            .retain(|r| now().saturating_sub(r.captured_at) < 7 * 86400);
+        let expired_report = !state.snapshot.busy()
+            && state
+                .snapshot
+                .report
+                .as_ref()
+                .is_some_and(|r| now().saturating_sub(r.captured_at) >= 7 * 86400);
+        if expired_report {
+            state.snapshot.report = None;
+            state.pending = None;
+        }
+        if old_len != state.snapshot.history.len() || expired_report {
+            state.snapshot.revision += 1;
             if persist(&self.directory, &saved_state(&state)).is_err() {
                 state.snapshot.error = Some("optimization.storage_failed".into());
-                state.snapshot.revision += 1;
-            return None;
             }
-        Some((errors, connections))
         }
+        if !state.snapshot.busy()
+            && let Some(report) = &mut state.snapshot.report
+            && now().saturating_sub(report.captured_at) > 600
+            && !report.findings.iter().any(|f| f.code == "stale")
+        {
+            report.plan = None;
+            report.findings.push(Finding {
+                code: "stale".into(),
+                severity: Severity::Unknown,
+                detail: String::new(),
+            });
+            state.pending = None;
+            state.snapshot.revision += 1;
+        }
+        if woke || state.last_network_check.elapsed() >= Duration::from_secs(5) {
+            state.last_network_check = Instant::now();
+            let network = checks::fingerprint().ok();
+            let changed = woke || (state.network.is_some() && state.network != network);
+            if state.network.is_none() || changed {
+                state.next_check = Instant::now() + Duration::from_secs(60);
+            }
+            state.network = network;
+            if changed {
+                self.epoch.fetch_add(1, Ordering::Relaxed);
+                state.pending = None;
+                state.invalidated = true;
+                if let Some(report) = &mut state.snapshot.report {
+                    report.plan = None;
+                    if !report.findings.iter().any(|f| f.code == "stale") {
+                        report.findings.push(Finding {
+                            code: "stale".into(),
+                            severity: Severity::Unknown,
+                            detail: String::new(),
+                        });
+                    }
+                }
+                state.snapshot.revision += 1;
+            }
+        }
+        while state
+            .observed_errors
+            .front()
+            .is_some_and(|t| now().saturating_sub(*t) > 300)
+        {
+            state.observed_errors.pop_front();
+        }
+        if state.day != now() / 86400 {
+            state.day = now() / 86400;
+            state.runs = 0;
+        }
+        if state.snapshot.busy()
+            || !state.snapshot.observe
+            || Instant::now() < state.next_check
+            || state.runs >= 144
+            || state.network.is_none()
+            || state.pending.is_some()
+        {
+            return None;
+        }
+        let errors = Some(state.observed_errors.len());
+        let connections = state
+            .connections
+            .filter(|(t, _)| now().saturating_sub(*t) <= 10)
+            .map(|(_, n)| n);
+        state.runs += 1;
+        state.next_check = Instant::now() + Duration::from_secs(600 + now() % 601);
+        if persist(&self.directory, &saved_state(&state)).is_err() {
+            state.snapshot.error = Some("optimization.storage_failed".into());
+            state.snapshot.revision += 1;
+            return None;
+        }
+        Some((errors, connections))
+    }
 
     pub(crate) fn start_scheduled_check(&mut self, context: checks::Context) {
         let _ = self.start_check(context, None, true);
@@ -350,22 +340,17 @@ impl Service {
                 self.cancel();
                 return Ok(self.snapshot());
             }
-            Command::Configure {
-                observe,
-                model_analysis,
-            } => {
+            Command::Configure { observe } => {
                 if self.snapshot().busy() {
                     return Err(error("optimization.busy"));
                 }
                 let mut state = self.state.lock().unwrap();
                 let saved = Saved {
                     observe,
-                    model_analysis: observe && model_analysis,
                     ..saved_state(&state)
                 };
                 persist(&self.directory, &saved)?;
                 state.snapshot.observe = saved.observe;
-                state.snapshot.model_analysis = saved.model_analysis;
                 state.snapshot.revision += 1;
                 state.next_check = Instant::now() + Duration::from_secs(60);
                 state.pending = None;
@@ -456,39 +441,8 @@ impl Service {
                     }
                     let confirmed = result.is_ok();
                     report.completed_at = now();
-                    finish(
-                        &shared,
-                        &directory,
-                        report,
-                        None,
-                        result.err(),
-                        confirmed,
-                        false,
-                    );
+                    finish(&shared, &directory, report, None, result.err(), confirmed);
                 });
-            }
-            Command::Analyze { report_id } => {
-                let report = {
-                    let mut state = self.state.lock().unwrap();
-                    if state.snapshot.busy() {
-                        return Err(error("optimization.busy"));
-                    }
-                    let report = state
-                        .snapshot
-                        .report
-                        .clone()
-                        .filter(|r| r.id == report_id)
-                        .ok_or_else(|| error("optimization.expired"))?;
-                    state.snapshot.phase = Phase::Analyzing;
-                    state.snapshot.error = None;
-                    state.snapshot.revision += 1;
-                    report
-                };
-                self.cancel = Arc::new(AtomicBool::new(false));
-                let shared = self.state.clone();
-                let directory = self.directory.clone();
-                let cancel = self.cancel.clone();
-                std::thread::spawn(move || explain(&shared, &directory, report, &cancel));
             }
         }
         Ok(self.snapshot())
@@ -569,18 +523,14 @@ impl Service {
             .unwrap_or_else(|_| Err(error("optimization.failed")));
             match result {
                 Ok(result) => {
-                    let report = result.report.clone();
-                    if finish(
+                    finish(
                         &shared,
                         &directory,
                         result.report,
                         result.pending,
                         None,
                         false,
-                        background && !cancel.load(Ordering::Relaxed),
-                    ) {
-                        explain(&shared, &directory, report, &cancel);
-                    }
+                    );
                 }
                 Err(failure) => {
                     let mut report = shared
@@ -593,15 +543,7 @@ impl Service {
                     report.partial = true;
                     report.completed_at = now();
                     report.cancelled = cancel.load(Ordering::Relaxed);
-                    finish(
-                        &shared,
-                        &directory,
-                        report,
-                        None,
-                        Some(failure),
-                        false,
-                        false,
-                    );
+                    finish(&shared, &directory, report, None, Some(failure), false);
                 }
             }
         });
@@ -644,11 +586,9 @@ fn persist(directory: &std::path::Path, saved: &Saved) -> Result<(), AppError> {
 fn saved_state(state: &State) -> Saved {
     Saved {
         observe: state.snapshot.observe,
-        model_analysis: state.snapshot.model_analysis,
         history: persisted_history(&state.snapshot),
         day: state.day,
         runs: state.runs,
-        analyses: state.analyses,
         active_probes: state.snapshot.active_probes,
         sample_cursor: state.sample_cursor,
     }
@@ -680,8 +620,7 @@ fn finish(
     mut pending: Option<checks::Pending>,
     failure: Option<AppError>,
     confirmed: bool,
-    allow_analysis: bool,
-) -> bool {
+) {
     let mut state = shared.lock().unwrap();
     // Retain terminal failure in history without persisting raw controller errors.
     if failure.is_some() && !report.findings.iter().any(|f| f.code == "check_failed") {
@@ -702,67 +641,16 @@ fn finish(
             });
         }
     }
-    let analyze = allow_analysis
-        && state.snapshot.observe
-        && state.snapshot.model_analysis
-        && state.analyses < 10
-        && !report.cancelled
-        && !report.findings.iter().any(|f| f.code == "stale")
-        && (report
-            .findings
-            .iter()
-            .any(|f| f.severity == Severity::Warning)
-            || report.measurements.iter().any(|m| m.delay_ms.is_none()));
-    if analyze {
-        state.analyses += 1;
-    }
     state.snapshot.report = Some(report);
     state.pending = pending;
-    state.snapshot.phase = if analyze {
-        Phase::Analyzing
-    } else {
-        Phase::Idle
-    };
+    state.snapshot.phase = Phase::Idle;
     state.snapshot.error = failure.map(|e| e.message);
     state.snapshot.revision += 1;
     let saved = saved_state(&state);
     if persist(directory, &saved).is_err() || (confirmed && clear_intent(directory).is_err()) {
         state.snapshot.error = Some("optimization.storage_failed".into());
         state.snapshot.phase = Phase::Idle;
-        return false;
     }
-    analyze
-}
-
-fn explain(
-    shared: &Mutex<State>,
-    directory: &std::path::Path,
-    mut report: Report,
-    cancel: &Arc<AtomicBool>,
-) {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::ai::explain_health(directory, model_evidence(&report), cancel.clone())
-    }))
-    .unwrap_or_else(|_| Err(error("optimization.model_failed")));
-    match result {
-        Ok(text) => report.explanation = Some(text),
-        Err(_) => {
-            let mut state = shared.lock().unwrap();
-            state.snapshot.phase = Phase::Idle;
-            state.snapshot.error = Some("optimization.model_failed".into());
-            state.snapshot.revision += 1;
-            return;
-        }
-    }
-    let mut state = shared.lock().unwrap();
-    // Preserve a separately confirmed plan; analysis has no write capability.
-    if let Some(current) = &mut state.snapshot.report
-        && current.id == report.id
-    {
-        current.explanation = report.explanation;
-    }
-    state.snapshot.phase = Phase::Idle;
-    state.snapshot.revision += 1;
 }
 
 #[cfg(test)]
@@ -781,6 +669,7 @@ mod tests {
             services: Vec::new(),
             recovery: directory.join("recovery.json"),
             target: None,
+            helper_socket: directory.join("helper.sock"),
             tun_connected: false,
             errors: None,
             connections: None,
@@ -809,7 +698,6 @@ mod tests {
             report,
             None,
             Some(error("private controller read error")),
-            false,
             false,
         );
         let failed = |r: &Report| r.findings.iter().any(|f| f.code == "check_failed");
@@ -851,6 +739,7 @@ mod tests {
             services: Vec::new(),
             recovery: directory.join("recovery.json"),
             target: None,
+            helper_socket: directory.join("helper.sock"),
             tun_connected: false,
             errors: None,
             connections: None,

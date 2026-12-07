@@ -244,9 +244,6 @@ pub(crate) struct SettingsFile {
     /// Local restart intent, omitted from portable settings exports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     system_proxy_enabled: Option<bool>,
-    // Decode AI only in the AI worker: malformed AI must not prevent core startup.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) ai: Option<serde_json::Value>,
 }
 
 impl Default for SettingsFile {
@@ -255,19 +252,23 @@ impl Default for SettingsFile {
             version: SETTINGS_VERSION,
             settings: ApplicationSettings::default(),
             system_proxy_enabled: None,
-            ai: None,
         }
     }
 }
 
 impl SettingsFile {
-    fn load(path: &Path) -> Result<Self, AppError> {
+    fn load_checked(path: &Path) -> Result<(Self, bool), AppError> {
         let bytes = match read_bounded(path, SETTINGS_FILE_LIMIT) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok((Self::default(), false));
+            }
             Err(_) => return Err(storage_error("Cannot read application settings")),
         };
-        let file: Self = serde_json::from_slice(&bytes)
+        let raw: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| storage_error("Invalid application settings file"))?;
+        let has_legacy_ai = raw.as_object().is_some_and(|obj| obj.contains_key("ai"));
+        let file: Self = serde_json::from_value(raw)
             .map_err(|_| storage_error("Invalid application settings file"))?;
         if file.version != SETTINGS_VERSION {
             return Err(AppError::new(
@@ -276,7 +277,11 @@ impl SettingsFile {
             ));
         }
         file.settings.validate()?;
-        Ok(file)
+        Ok((file, has_legacy_ai))
+    }
+
+    fn load(path: &Path) -> Result<Self, AppError> {
+        Self::load_checked(path).map(|(file, _)| file)
     }
 
     pub(crate) fn persist(&self, path: &Path) -> Result<(), AppError> {
@@ -288,7 +293,7 @@ impl SettingsFile {
     }
 }
 
-/// Serialize read-modify-write operations from the daemon and AI worker.
+/// Serialize read-modify-write operations on `settings.json`.
 /// The stable lock file must not be renamed with settings.json.
 pub(crate) fn with_settings_file<T>(
     directory: &Path,
@@ -353,8 +358,18 @@ pub struct FileSettingsStore {
 
 impl FileSettingsStore {
     pub fn open(data_directory: impl AsRef<Path>) -> Result<Self, AppError> {
-        let path = data_directory.as_ref().join("settings.json");
-        let file = SettingsFile::load(&path)?;
+        let directory = data_directory.as_ref();
+        let path = directory.join("settings.json");
+        let (mut file, has_legacy_ai) = SettingsFile::load_checked(&path)?;
+        if has_legacy_ai {
+            let (settings, system_proxy_enabled) =
+                with_settings_file(directory, |latest, latest_path| {
+                    latest.persist(latest_path)?;
+                    Ok((latest.settings.clone(), latest.system_proxy_enabled))
+                })?;
+            file.settings = settings;
+            file.system_proxy_enabled = system_proxy_enabled;
+        }
         Ok(Self {
             path,
             settings: file.settings,
@@ -1364,6 +1379,29 @@ pub(crate) mod tests {
         fs::create_dir(directory.0.join("settings.json")).unwrap();
         assert!(reopened.set_system_proxy_enabled(true).is_err());
         assert!(!reopened.system_proxy_enabled());
+    }
+
+    #[test]
+    fn legacy_ai_settings_field_is_ignored_without_error() {
+        let directory = TestDir::new("legacy-ai-settings");
+        let legacy = serde_json::json!({
+            "version": SETTINGS_VERSION,
+            "settings": ApplicationSettings::default(),
+            "system_proxy_enabled": true,
+            "ai": {
+                "provider": {"base_url": "https://example.invalid/v1", "api_key": "sk-legacy-secret", "model": "legacy"},
+                "unexpected": [1, 2, 3]
+            }
+        });
+        fs::write(directory.0.join("settings.json"), legacy.to_string()).unwrap();
+        let store = FileSettingsStore::open(&directory.0).unwrap();
+        assert_eq!(store.get(), &ApplicationSettings::default());
+        assert!(store.system_proxy_enabled());
+        let migrated = fs::read_to_string(directory.0.join("settings.json")).unwrap();
+        assert!(!migrated.contains("sk-legacy-secret"));
+        let parsed: serde_json::Value = serde_json::from_str(&migrated).unwrap();
+        assert!(parsed.get("ai").is_none());
+        assert_eq!(parsed["system_proxy_enabled"], true);
     }
 
     #[test]

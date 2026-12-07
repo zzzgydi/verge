@@ -142,10 +142,7 @@ fn failed_preferences_show_errors_and_a_sole_report_can_be_cleared(cx: &mut Test
                 .apply_response_envelope(UiResponseEnvelope::for_request(
                     &request,
                     UiResponse::Optimization {
-                        command: Command::Configure {
-                            observe: true,
-                            model_analysis: false,
-                        },
+                        command: Command::Configure { observe: true },
                         result: Err(crate::optimization::error("optimization.storage_failed")),
                     },
                 ));
