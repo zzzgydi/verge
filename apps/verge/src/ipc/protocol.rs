@@ -14,9 +14,10 @@ use serde::{Deserialize, Serialize};
 /// Keep this unchanged for internal/UI changes, optional fields with safe defaults, and
 /// new error codes (readers fall back to ErrorCode::Unknown and retain the message).
 /// Increment only for incompatible required fields, message shapes, or command semantics.
+/// Generation 11 adds Tailscale to strict CoreNetworkSettings readers and GUI probes.
 /// Generation 10 removes built-in AI IPC variants and optimization model_analysis fields.
 /// See README.md in this module for the evolution rules and compatibility tests.
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 
 pub const MERGE_PREVIEW: &str = "merge_preview";
 pub const PROFILE_ORDER: &str = "profile_order";

@@ -17,8 +17,19 @@ pub(super) fn load(
     if !path.exists() {
         return Ok(None);
     }
-    let mut file: NetworkFile = serde_yaml::from_slice(&fs::read(path).map_err(storage_error)?)
-        .map_err(|_| AppError::new(ErrorCode::StorageFailed, "invalid network settings file"))?;
+    let invalid = |_| AppError::new(ErrorCode::StorageFailed, "invalid network settings file");
+    let mut value: Value = serde_yaml::from_slice(&fs::read(path).map_err(storage_error)?)
+        .map_err(invalid)?;
+    // The single-device preview never opted into tailnet-wide routing.
+    if let Some(ts) = value.get_mut("settings").and_then(|s| s.get_mut("tailscale"))
+        .and_then(Value::as_mapping_mut)
+        && ts.remove("target").is_some()
+    {
+        ts.remove("ipv4");
+        ts.remove("port");
+        ts.insert(Value::String("enabled".into()), Value::Bool(false));
+    }
+    let mut file: NetworkFile = serde_yaml::from_value(value).map_err(invalid)?;
     if let Some(account) = file.secret_account {
         let service = keychain_service.ok_or_else(|| {
             AppError::new(
@@ -180,6 +191,9 @@ impl FileProfileStore {
                     Value::String("dns".into()),
                     serde_yaml::from_str(&settings.dns_yaml).map_err(storage_error)?,
                 );
+            }
+            if settings.tailscale.enabled {
+                super::tailscale::inject(mapping, &settings.tailscale)?;
             }
         }
         Ok(value)
@@ -360,6 +374,112 @@ mod tests {
             store.set_script(None, &script).unwrap();
             assert!(store.materialize_runtime(&id, controller, "test").is_err());
         }
+    }
+
+    #[test]
+    fn tailscale_preview_does_not_silently_expand_routing() {
+        let directory = TestDir::new("tailscale-migrate");
+        fs::write(directory.0.join("network-settings.yaml"),
+            "settings:\n  tailscale: {enabled: true, hostname: work, target: mac.home.ts.net, port: 7443, ipv4: null}\n"
+        ).unwrap();
+        let settings = super::load(&directory.0, None).unwrap().unwrap();
+        assert_eq!(settings.tailscale.hostname, "work");
+        assert!(!settings.tailscale.enabled);
+    }
+
+    #[test]
+    fn tailscale_respects_dns_override_and_optional_routing() {
+        let directory = TestDir::new("tailscale-policy");
+        let mut store = FileProfileStore::open(&directory.0).unwrap();
+        let mut settings = CoreNetworkSettings {
+            dns_override: true,
+            dns_yaml: "enable: true\nnameserver: [1.1.1.1]\nnameserver-policy: {corp.example: 10.0.0.1}\n".into(),
+            ..Default::default()
+        };
+        *settings.tailscale = crate::domain::TailscaleSettings::from_inputs(
+            "office", "10.2.0.0/16,fd99::/64", "100.75.0.1"
+        ).unwrap();
+        settings.tailscale.route_ips = false;
+        store.set_network_override(Some(settings.clone())).unwrap();
+        let source: Value = serde_yaml::from_str("dns: {enable: false}\nrules: ['MATCH,DIRECT']").unwrap();
+        let result = store.apply_network(source.clone()).unwrap();
+        let dns = &result["dns"]["nameserver-policy"];
+        assert_eq!(dns["+.ts.net"], "tailscale://Verge-Tailscale");
+        assert_eq!(dns["corp.example"], "10.0.0.1");
+        assert_eq!(result["proxies"][0]["accept-routes"], true);
+        assert_eq!(result["proxies"][0]["exit-node"], "100.75.0.1");
+        assert_eq!(result["rules"][1], "IP-CIDR,10.2.0.0/16,Verge-Tailscale,no-resolve");
+        assert_eq!(result["rules"][2], "IP-CIDR6,fd99::/64,Verge-Tailscale,no-resolve");
+        assert_eq!(result["rules"][3], "MATCH,DIRECT");
+        settings.tailscale.magic_dns = false;
+        settings.tailscale.subnets.clear();
+        settings.tailscale.exit_node = None;
+        store.set_network_override(Some(settings)).unwrap();
+        let result = store.apply_network(source.clone()).unwrap();
+        assert!(result["dns"]["nameserver-policy"].get("+.ts.net").is_none());
+        assert_eq!(result["rules"], source["rules"]);
+        assert!(result["proxies"][0].get("exit-node").is_none());
+    }
+
+    #[test]
+    fn tailscale_routes_tailnet_after_merge_and_disables_cleanly() {
+        let directory = TestDir::new("tailscale");
+        let mut store = FileProfileStore::open(&directory.0).unwrap();
+        let id = ProfileId::parse("daily").unwrap();
+        let source = "proxies: [{name: other, type: direct}]\nproxy-groups: [{name: Test, type: select, include-all: true, exclude-filter: old}]\nrules: ['MATCH,DIRECT']\n";
+        store
+            .import(profile("daily", UpdatePolicy::Manual), source)
+            .unwrap();
+        store.select(&id).unwrap();
+        store.set_merge_yaml("rules:\n  - key: rules\n    op: prepend\n    items: ['DOMAIN,example.com,REJECT']\n").unwrap();
+        let mut settings = CoreNetworkSettings::default();
+        store.set_network_override(Some(settings.clone())).unwrap();
+        let before = store.merged_yaml(&id).unwrap();
+        *settings.tailscale = crate::domain::TailscaleSettings::from_inputs(
+            "office",
+            "",
+            "",
+        )
+        .unwrap();
+        store.set_network_override(Some(settings.clone())).unwrap();
+        let mut store = FileProfileStore::open(&directory.0).unwrap();
+        let yaml = store.merged_yaml(&id).unwrap();
+        let root: Value = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(
+            root["rules"],
+            serde_yaml::to_value([
+                "DOMAIN-SUFFIX,ts.net,Verge-Tailscale",
+                "IP-CIDR,100.64.0.0/10,Verge-Tailscale,no-resolve",
+                "IP-CIDR6,fd7a:115c:a1e0::/48,Verge-Tailscale,no-resolve",
+                "DOMAIN,example.com,REJECT",
+                "MATCH,DIRECT",
+            ])
+            .unwrap()
+        );
+        assert_eq!(root["proxies"][1]["type"], "tailscale");
+        assert_eq!(root["proxies"][1]["udp"], true);
+        assert_eq!(root["proxies"][1]["accept-routes"], false);
+        assert!(
+            root["proxy-groups"][0]["exclude-filter"]
+                .as_str()
+                .unwrap()
+                .starts_with("old")
+        );
+        assert!(!yaml.contains("auth-key"));
+        assert_eq!(store.yaml(&id).unwrap(), source);
+        let mut collision = root.clone();
+        assert_eq!(
+            super::super::tailscale::inject(
+                collision.as_mapping_mut().unwrap(),
+                &settings.tailscale
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::Conflict
+        );
+        settings.tailscale.enabled = false;
+        store.set_network_override(Some(settings)).unwrap();
+        assert_eq!(store.merged_yaml(&id).unwrap(), before);
     }
 
     #[test]

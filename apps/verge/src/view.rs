@@ -65,6 +65,7 @@ pub struct MainView {
     pub profile_import: Entity<pages::profiles::ImportDialogState>,
     /// 当前设置分类。
     pub settings_category: pages::settings::SettingsCategory,
+    pub tailscale_form: pages::settings::tailscale::Form,
     pub network_form: pages::settings::network::NetworkForm,
     pub profile_id: Entity<InputState>,
     pub profile_name: Entity<InputState>,
@@ -131,6 +132,12 @@ impl MainView {
     ) -> Self {
         cx.observe_window_appearance(window, |view, window, cx| {
             view.sync_theme(window, cx);
+        })
+        .detach();
+        cx.observe_window_activation(window, |view, window, cx| {
+            if window.is_window_active() {
+                view.resume_tailscale_login(cx);
+            }
         })
         .detach();
         let actions = cx.entity().downgrade();
@@ -203,6 +210,7 @@ impl MainView {
             optimization_panel: cx.new(|_| pages::home::optimization::Panel::default()),
             telemetry: cx.new(|_| pages::home::telemetry::Telemetry::new()),
             requests,
+            tailscale_form: pages::settings::tailscale::Form::new(window, cx),
             network_form: pages::settings::network::NetworkForm::new(window, cx),
             profile_id: cx.new(|cx| {
                 InputState::new(window, cx).placeholder(tr(lang, "placeholder.profile_id"))
@@ -314,6 +322,7 @@ impl MainView {
         let UiResponse::Profile { request, result } = &envelope.response else {
             return;
         };
+        self.tailscale_response(envelope, cx);
         let pending = match request {
             AppCommand::UpdateCoreNetworkSettings { .. } => &mut self.network_form.pending_dialog,
             AppCommand::UpdateSystemProxySettings { .. } => &mut self.pending_proxy_settings,
@@ -347,6 +356,9 @@ impl MainView {
                 cx,
             );
         });
+        if let Some(settings) = &self.state.core_network_settings {
+            self.tailscale_form.sync(&settings.tailscale, window, cx);
+        }
         self.network_form.sync(
             self.state.core_network_settings.as_ref(),
             self.state.core_network_revision,
@@ -676,6 +688,7 @@ impl MainView {
         });
         self.pending_settings_import = None;
         self.pending_proxy_settings = None;
+        self.tailscale_form.pending = None;
         self.network_form.cancel_pending();
         self.sync_proxies(cx);
         let lang = self.lang();

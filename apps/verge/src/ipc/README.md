@@ -1,8 +1,11 @@
 # IPC compatibility
 
 `PROTOCOL_VERSION` identifies an incompatible wire generation, not an application
-release or feature revision. The current generation is **9**; it adds AI custom
-instructions, which older strict ProviderConfig readers reject. Generation 8 removed
+release or feature revision. Generation **11** adds Tailscale settings and the GUI-only
+connection probe. Older clients reject unknown fields in `CoreNetworkSettings`.
+Restart both the daemon and GUI after updating. Existing network settings load
+with Tailscale disabled. Generation 10 removed the built-in AI commands.
+Generation 9 added AI custom instructions. Generation 8 removed
 the required AI `timeout_seconds` and `max_tool_steps` configuration fields. Old GUI
 and daemon binaries must not mix: fully restart Verge after upgrading. Existing
 on-disk AI settings accept and ignore the retired fields; the next AI save omits

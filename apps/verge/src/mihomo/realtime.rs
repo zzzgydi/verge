@@ -360,19 +360,24 @@ fn connect_stream(
     } else {
         String::new()
     };
+    open_stream(controller, secret, topic_path(topic, &log_level), options)
+}
+
+pub(super) fn open_stream(
+    controller: &ControllerEndpoint,
+    secret: &str,
+    path: &str,
+    options: &RealtimeOptions,
+) -> Result<tungstenite::WebSocket<ControllerStream>, AppError> {
     let stream = controller
         .connect(options.connect_timeout)
         .map_err(realtime_error)?;
     stream
         .set_timeout(options.read_timeout)
         .map_err(realtime_error)?;
-    let mut request = format!(
-        "ws://{}{}",
-        controller.host(),
-        topic_path(topic, &log_level)
-    )
-    .into_client_request()
-    .map_err(realtime_error)?;
+    let mut request = format!("ws://{}{path}", controller.host())
+        .into_client_request()
+        .map_err(realtime_error)?;
     request.headers_mut().insert(
         AUTHORIZATION,
         HeaderValue::from_str(&format!("Bearer {secret}")).map_err(realtime_error)?,

@@ -305,6 +305,18 @@ Installing or removing the privileged helper, enabling TUN, and replacing the ap
 
 Application data is stored in `~/Library/Application Support/Verge` by default. Logs are written to `logs/verge.log` under that directory, with three rotated archives and a 2 MiB limit per file. GUI and daemon coordinate rotation through a shared file lock. Diagnostic exports redact controller secrets, subscription URLs, authentication headers, and the user home path.
 
+### Connect to Tailscale
+
+1. Activate a profile and choose **Rule** on Overview. Open **Settings → Tailscale**, confirm the local device name and select **Connect**. No destination is required.
+2. Sign in through the browser when prompted. Verge checks again when you return. If your network requires device approval, check again after approval. Verge shows the local virtual IP when the core reports it.
+3. Enable System Proxy or TUN Mode to reach permitted devices by Tailscale IP or full `.ts.net` name. Apps that ignore system proxies and UDP traffic may need TUN.
+
+**Advanced** has separate controls for IP routing and MagicDNS. Turn off IP routing if `100.64.0.0/10` or `fd7a:115c:a1e0::/48` overlaps with your network. Verge adds a `+.ts.net` DNS policy when Mihomo DNS is enabled. Enter approved subnet CIDRs separated by commas to route them through Tailscale. An optional exit node IPv4 applies only to traffic directed to `Verge-Tailscale`. Other internet rules remain unchanged. Apply changes with the connection button above.
+
+Verge uses [Mihomo’s Tailscale outbound](https://wiki.metacubex.one/en/config/proxies/tailscale/). Use it on approved devices and restrict access with [Tailscale grants](https://tailscale.com/docs/features/access-control/grants/grants-explained). Disabling routing retains the local identity. Remove the node in [Machines](https://login.tailscale.com/admin/machines) to revoke access. Reconnect to sign in again. Keep sign-in links and the core state directory private.
+
+**TailRemote (optional)** has a separate shortcut below these settings. Paste a full device name or HTTPS URL to open the desktop. The default port is `7443`. If the page loads without video, check TUN, IP routing and WebRTC UDP access.
+
 ## AI assistant
 
 Open **Settings → AI Assistant**, enter a Base URL including its API prefix (for

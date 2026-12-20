@@ -3,6 +3,7 @@ mod automation;
 mod components;
 pub(crate) mod network;
 mod system_proxy;
+pub(crate) mod tailscale;
 use crate::domain::{HelperStatus, SettingsScope, ThemePreference};
 use crate::ui::UiAction;
 use components::{SettingsSection, field, v_form};
@@ -42,6 +43,7 @@ fn helper_label(lang: Lang, view: &MainView) -> String {
 pub enum SettingsCategory {
     General,
     Network,
+    Tailscale,
     Automation,
     Updates,
     System,
@@ -497,6 +499,7 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
             "settings.group.network",
             IconName::Network,
         ),
+        (SettingsCategory::Tailscale, "ts.title", IconName::Globe),
         (
             SettingsCategory::Automation,
             "settings.group.automation",
@@ -551,6 +554,7 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     let content = match view.settings_category {
         SettingsCategory::General => v_flex().gap_4().child(general_group),
         SettingsCategory::Network => v_flex().gap_4().child(proxy_group).child(network_group),
+        SettingsCategory::Tailscale => v_flex().child(tailscale::render(view, cx)),
         SettingsCategory::Automation => v_flex().gap_4().child(automation::render(
             view,
             &settings,

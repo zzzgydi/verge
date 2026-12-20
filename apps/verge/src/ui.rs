@@ -304,6 +304,7 @@ pub enum UiAction {
     UpdateSystemProxySettings(Box<crate::domain::SystemProxySettings>),
     UpdateNetworkScenes(Vec<crate::domain::NetworkSceneRule>),
     UpdateNetworkSettings(NetworkSettings),
+    CheckTailscale,
     UpdateCoreNetworkSettings(crate::domain::CoreNetworkSettings),
     ExportApplicationSettings {
         destination: String,
@@ -444,6 +445,7 @@ impl UiAction {
                 UiRequest::Runtime(RuntimeCommand::GetNetworkSettings),
                 UiRequest::SystemProxy(SystemProxyCommand::GetState),
             ],
+            Self::CheckTailscale => vec![UiRequest::Profile(AppCommand::CheckTailscale)],
             Self::UpdateCoreNetworkSettings(settings) => vec![
                 UiRequest::Profile(AppCommand::UpdateCoreNetworkSettings { settings }),
                 UiRequest::Profile(AppCommand::GetRuntimeSettings),
@@ -692,6 +694,7 @@ pub struct UiState {
     pub runtime_settings: Option<RuntimeSettings>,
     pub application_settings: Option<ApplicationSettingsSnapshot>,
     pub network_settings: Option<NetworkSettings>,
+    pub tailscale_status: crate::domain::TailscaleStatus,
     pub core_network_settings: Option<crate::domain::CoreNetworkSettings>,
     pub core_network_revision: u64,
     pub helper_status: Option<HelperStatus>,
@@ -741,6 +744,7 @@ impl UiState {
     }
 
     pub fn disconnect(&mut self, message: String) {
+        self.tailscale_status = Default::default();
         self.connection_notice = Some(message);
         self.discarded_request_id = self
             .discarded_request_id
@@ -822,6 +826,9 @@ impl UiState {
 
     pub fn fail(&mut self, request: &UiRequest, error: AppError) {
         self.pending.remove(request_key(request));
+        if matches!(request, UiRequest::Profile(AppCommand::CheckTailscale)) {
+            self.tailscale_status = crate::domain::TailscaleStatus::Unconfirmed;
+        }
         if let UiRequest::Runtime(RuntimeCommand::TestProxyDelay { proxy, .. }) = request {
             self.delay_pending.remove(proxy);
             self.delays.remove(proxy);
@@ -919,7 +926,11 @@ impl UiState {
         self.pending
             .remove(request_key(&UiRequest::Profile(request.clone())));
         match result.output {
+            AppCommandOutput::Tailscale(status) => self.tailscale_status = status,
             AppCommandOutput::CoreNetworkSettings(settings) => {
+                if matches!(request, AppCommand::UpdateCoreNetworkSettings { .. }) {
+                    self.tailscale_status = Default::default();
+                }
                 let before = self.logs.len();
                 self.logs
                     .retain(|log| log_meets_level(&log.level, &settings.log_level));
@@ -1157,6 +1168,7 @@ fn request_key(request: &UiRequest) -> &'static str {
         UiRequest::Optimization(crate::optimization::Command::GetState) => "optimization_state",
         UiRequest::Optimization(_) => "optimization_write",
         UiRequest::Profile(AppCommand::GetRuntimeSettings) => "runtime_settings",
+        UiRequest::Profile(AppCommand::CheckTailscale) => "tailscale_check",
         UiRequest::Profile(AppCommand::GetCoreNetworkSettings) => "core_network",
         UiRequest::Profile(AppCommand::UpdateCoreNetworkSettings { .. }) => "core_network_write",
         UiRequest::Profile(AppCommand::GetApplicationSettings) => "application_settings",

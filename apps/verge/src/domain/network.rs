@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CoreNetworkSettings {
+    pub tailscale: Box<super::TailscaleSettings>,
     pub allow_lan: bool,
     pub ipv6: bool,
     pub unified_delay: bool,
@@ -43,7 +44,7 @@ impl Default for ExternalControllerSettings {
 impl Default for CoreNetworkSettings {
     fn default() -> Self {
         Self {
-            allow_lan: false, ipv6: false, unified_delay: true,
+            tailscale: Default::default(), allow_lan: false, ipv6: false, unified_delay: true,
             log_level: "info".into(), mixed_port: 7897, dns_override: false,
             dns_yaml: "enable: true\nenhanced-mode: fake-ip\nfake-ip-range: 198.18.0.1/16\nnameserver:\n  - https://1.1.1.1/dns-query\n  - https://dns.alidns.com/dns-query\n".into(),
             external_controller: ExternalControllerSettings::default(),
@@ -52,6 +53,7 @@ impl Default for CoreNetworkSettings {
 }
 impl CoreNetworkSettings {
     pub fn validate(&self) -> Result<(), AppError> {
+        self.tailscale.validate()?;
         let invalid = |message| AppError::new(ErrorCode::ValidationFailed, message);
         if self.mixed_port == 0 {
             return Err(invalid("代理端口必须在 1–65535 之间"));

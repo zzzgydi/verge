@@ -36,6 +36,7 @@ impl PortableNetwork {
             dns_override: self.dns_override,
             dns_yaml: self.dns_yaml.clone(),
             external_controller: current.external_controller.clone(),
+            tailscale: current.tailscale.clone(),
         }
     }
 }
@@ -116,15 +117,20 @@ mod tests {
         };
         network.external_controller.secret = "private-controller-token".into();
         network.external_controller.enabled = true;
+        *network.tailscale =
+            crate::domain::TailscaleSettings::from_inputs("office", "10.20.0.0/16", "")
+                .unwrap();
         let bytes = export_portable_settings(&settings, &network).unwrap();
         let text = String::from_utf8(bytes.clone()).unwrap();
         assert!(!text.contains("private-controller-token"));
         assert!(!text.contains("external_controller"));
         assert!(!text.contains("secret"));
+        assert!(!text.contains("10.20.0.0/16"));
         let (decoded, portable) = parse_portable_settings(&bytes).unwrap();
         assert_eq!(decoded, settings);
         let current = CoreNetworkSettings::default();
         let applied = portable.apply_to(&current);
+        assert_eq!(portable.apply_to(&network).tailscale, network.tailscale);
         assert_eq!(applied.mixed_port, 18789);
         assert!(applied.dns_override);
         assert_eq!(applied.external_controller, current.external_controller);

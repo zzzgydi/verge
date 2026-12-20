@@ -1,5 +1,8 @@
 mod system_proxy;
 pub use system_proxy::{DEFAULT_PROXY_BYPASS, SystemProxySettings, SystemProxyTarget};
+mod tailscale;
+pub(crate) use tailscale::{is_tailnet_ip, tailremote_url};
+pub use tailscale::{LoginUrl, TAILSCALE_PROXY, TailscaleSettings, TailscaleStatus};
 mod network;
 pub use network::{CoreNetworkSettings, ExternalControllerSettings};
 mod routing;
@@ -104,6 +107,7 @@ pub enum AppCommand {
     UpdateGeoData {
         kind: GeoDataKind,
     },
+    CheckTailscale,
     GetCoreNetworkSettings,
     UpdateCoreNetworkSettings {
         settings: CoreNetworkSettings,
@@ -324,6 +328,7 @@ impl Profile {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum AppCommandOutput {
+    Tailscale(TailscaleStatus),
     CoreNetworkSettings(CoreNetworkSettings),
     RuntimeSettings(RuntimeSettings),
     ApplicationSettings(ApplicationSettingsSnapshot),
@@ -1027,7 +1032,8 @@ pub struct SystemProxyCommandResult {
 impl AppCommand {
     pub fn risk(&self) -> CommandRisk {
         match self {
-            Self::GetCoreNetworkSettings
+            Self::CheckTailscale
+            | Self::GetCoreNetworkSettings
             | Self::GetRuntimeSettings
             | Self::GetApplicationSettings
             | Self::GetHelperStatus

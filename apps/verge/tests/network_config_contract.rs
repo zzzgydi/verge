@@ -148,7 +148,28 @@ fn runtime_network_overrides_and_independent_internal_controller() {
         ConfigCommandHandler::with_runtime_credentials(profiles, &mut core, credentials.clone())
             .update_network_settings(settings, |_| Ok(()))
     };
+    // Only inspect the controller, never dial a real tailnet.
+    let mut private = settings.clone();
+    private.dns_override = true;
+    private.dns_yaml = "enable: true\nnameserver: [1.1.1.1]\n".into();
+    *private.tailscale =
+        verge::domain::TailscaleSettings::from_inputs("verge", "192.168.5.0/24", "100.70.2.3")
+            .unwrap();
+    apply(&mut profiles, &mut supervisor, private).unwrap();
+    let rules = client.rules().unwrap();
+    assert_eq!(rules[0].proxy, verge::domain::TAILSCALE_PROXY);
+    assert_eq!(rules[0].payload, "ts.net");
+    assert_eq!(rules[1].payload, "100.64.0.0/10");
+    assert_eq!(rules[2].payload, "fd7a:115c:a1e0::/48");
+    assert_eq!(rules[3].payload, "192.168.5.0/24");
+    assert_eq!(rules[4].proxy, "DIRECT");
+    assert_eq!(
+        client.proxy_groups().unwrap().proxies[verge::domain::TAILSCALE_PROXY].udp,
+        Some(true)
+    );
     apply(&mut profiles, &mut supervisor, settings.clone()).unwrap();
+    assert_eq!(client.rules().unwrap().len(), 1);
+    assert_eq!(profiles.yaml(&id).unwrap(), source);
     assert!(
         MihomoClient::new(
             TcpControllerTransport::new(external, "wrong", Duration::from_secs(1)).unwrap()

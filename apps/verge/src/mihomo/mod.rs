@@ -18,6 +18,8 @@ mod endpoint;
 pub use endpoint::ControllerEndpoint;
 mod realtime;
 mod sidecar;
+mod tailscale;
+pub(crate) use tailscale::AuthMonitor;
 
 pub use crate::domain::{
     ConnectionSnapshot, LogEvent, MemoryEvent, ProxyGroup, RealtimeEvent, RealtimeTopic, RunMode,
@@ -210,6 +212,7 @@ pub enum LogStream {
 
 #[derive(Debug)]
 struct LogBufferState {
+    auth: AuthMonitor,
     next_seq: u64,
     entries: VecDeque<(u64, CoreLogLine)>,
 }
@@ -225,6 +228,7 @@ impl LogBuffer {
         Self {
             capacity,
             lines: Arc::new(Mutex::new(LogBufferState {
+                auth: Default::default(),
                 next_seq: 0,
                 entries: VecDeque::with_capacity(capacity),
             })),
@@ -240,6 +244,11 @@ impl LogBuffer {
         thread::spawn(move || {
             for message in BufReader::new(reader).lines().map_while(Result::ok) {
                 let mut state = lines.lock().expect("core log buffer mutex poisoned");
+                state.auth.observe(&message);
+                let message = match crate::application::redact_sensitive_text(&message, "", &[]) {
+                    std::borrow::Cow::Owned(masked) => masked,
+                    std::borrow::Cow::Borrowed(_) => message,
+                };
                 state.next_seq = state.next_seq.saturating_add(1);
                 let seq = state.next_seq;
                 if state.entries.len() == capacity {
@@ -327,6 +336,15 @@ impl CoreSupervisor {
 
     pub fn state(&self) -> &SupervisorState {
         &self.state
+    }
+
+    pub(crate) fn tailscale_monitor(&self) -> AuthMonitor {
+        self.logs
+            .lines
+            .lock()
+            .expect("core log buffer mutex poisoned")
+            .auth
+            .clone()
     }
 
     pub fn logs(&self) -> Vec<CoreLogLine> {
@@ -421,6 +439,11 @@ impl CoreSupervisor {
                 "Mihomo is already running",
             ));
         }
+        self.logs
+            .lines
+            .lock()
+            .expect("core log buffer mutex poisoned")
+            .auth = Default::default();
         let mut command = if let Some(fd) = &self.tun_fd {
             let (command, lifeline) =
                 watchdog::command(&self.config.binary, fd).map_err(core_io_error)?;

@@ -464,6 +464,9 @@ pub fn redact_sensitive_text<'a>(
     secret: &str,
     sensitive_values: &[&str],
 ) -> std::borrow::Cow<'a, str> {
+    if text.contains("login.tailscale.com/a/") || text.contains("tskey-") {
+        return std::borrow::Cow::Owned("[REDACTED TAILSCALE CREDENTIAL]".into());
+    }
     let mut out: std::borrow::Cow<'a, str> = std::borrow::Cow::Borrowed(text);
     if !secret.is_empty() && out.contains(secret) {
         out = std::borrow::Cow::Owned(out.replace(secret, "[REDACTED_SECRET]"));
@@ -1617,6 +1620,7 @@ impl<'a, C: CoreControl> ProfileCommandHandler<'a, C> {
             | AppCommand::PreviewProfileScript { .. }
             | AppCommand::SetProfileScript { .. }
             | AppCommand::UpdateProfileDetails { .. }
+            | AppCommand::CheckTailscale
             | AppCommand::GetCoreNetworkSettings
             | AppCommand::UpdateCoreNetworkSettings { .. }
             | AppCommand::GetRuntimeSettings

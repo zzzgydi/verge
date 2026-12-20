@@ -3,6 +3,7 @@ pub use transfer::{export_portable_settings, parse_portable_settings, portable_s
 mod network;
 mod preview;
 mod scripts;
+mod tailscale;
 pub use preview::ConfigPreview;
 pub(crate) use preview::read_bounded;
 use scripts::CompileMode;
@@ -273,6 +274,7 @@ fn is_sensitive_preview_key(key: &str) -> bool {
             | "psk"
             | "username"
             | "auth"
+            | "authkey"
             | "authstr"
             | "authorization"
             | "proxyauthorization"

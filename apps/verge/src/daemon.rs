@@ -724,6 +724,7 @@ impl Backend {
                     summary: "Geo data updated".into(),
                 });
             }
+            AppCommand::CheckTailscale => unreachable!("handled by the isolated query worker"),
             AppCommand::GetCoreNetworkSettings => {
                 return Ok(AppCommandResult {
                     output: AppCommandOutput::CoreNetworkSettings(
@@ -2854,7 +2855,8 @@ fn handle_daemon_request(
         }
         return None;
     }
-    if is_isolated_runtime_request(&request) {
+    let check_tailscale = matches!(request, UiRequest::Profile(AppCommand::CheckTailscale));
+    if check_tailscale || is_isolated_runtime_request(&request) {
         if *isolated_jobs >= 8 {
             let response = failed_response(
                 request,
@@ -2887,8 +2889,18 @@ fn handle_daemon_request(
         };
         *isolated_jobs += 1;
         let worker_tx = event_tx.clone();
+        let tailscale = backend.engine.as_ref()
+            .filter(|_| check_tailscale && backend.profiles.network_override_ref().is_some_and(|s| s.tailscale.enabled))
+            .map(|engine| (backend.config.internal_socket(), engine.supervisor.tailscale_monitor()));
         std::thread::spawn(move || {
-            let response = execute_isolated_runtime(request, runtime);
+            let response = if check_tailscale {
+                UiResponse::Profile {
+                    request: AppCommand::CheckTailscale,
+                    result: probe_tailscale(runtime, tailscale),
+                }
+            } else {
+                execute_isolated_runtime(request, runtime)
+            };
             let _ = worker_tx.send(DaemonEvent::WorkerDone {
                 conn_id,
                 envelope,
@@ -3214,6 +3226,27 @@ fn is_isolated_runtime_request(request: &UiRequest) -> bool {
                 | RuntimeCommand::TestProxyDelay { .. }
         )
     )
+}
+
+fn probe_tailscale(
+    mut runtime: impl crate::application::RuntimeControl,
+    tailscale: Option<(PathBuf, crate::mihomo::AuthMonitor)>,
+) -> Result<AppCommandResult, AppError> {
+    let (socket, monitor) =
+        tailscale.ok_or_else(|| AppError::new(ErrorCode::Conflict, "Tailscale is disabled"))?;
+    monitor.watch(socket)?;
+    // A direct probe of tsnet's local Quad100 service starts the lazy outbound.
+    // Some nodes have no HTTP service. In that case rely on tsnet's state events.
+    let responded = match runtime.delay(crate::domain::TAILSCALE_PROXY, "http://100.100.100.100/", 5000) {
+        Ok(_) => true,
+        Err(err) if matches!(err.code, ErrorCode::RequestTimeout | ErrorCode::ProxyDelayFailed) => false,
+        Err(err) => return Err(err),
+    };
+    let status = monitor.status(responded)?;
+    Ok(AppCommandResult {
+        output: AppCommandOutput::Tailscale(status),
+        summary: "Tailscale probe finished".into(),
+    })
 }
 
 fn execute_isolated_runtime(

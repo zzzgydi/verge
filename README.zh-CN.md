@@ -264,6 +264,18 @@ Verge 会记住这台 Mac 上的系统代理开关。退出时恢复原来的系
 
 应用数据默认保存在 `~/Library/Application Support/Verge`。日志位于该目录下的 `logs/verge.log`，另保留 3 份轮转文件，每份最多 2 MiB。GUI 与 daemon 通过文件锁协调轮转。诊断导出会遮盖 controller secret、订阅 URL、认证头和用户主目录。
 
+### 接入 Tailscale
+
+1. 启用配置，在「概览」选择规则模式。打开「设置 → Tailscale」，确认本机名称，点击「连接 Tailscale」。无需填写目标设备。
+2. 首次连接时在浏览器授权，返回 Verge 后自动复查。若网络要求管理员批准，请等待批准后再检查。登录状态来自内核，只有内核上报本机虚拟 IP 时才会显示地址。
+3. 开启系统代理或 TUN 模式后，即可通过 Tailscale IP 或完整的 `.ts.net` 域名访问获准的设备。仅使用系统代理时，未使用该代理的应用和 UDP 流量可能无法接入。
+
+「高级设置」可分别开关 IP 分流和 MagicDNS。默认 IP 范围为 `100.64.0.0/10` 和 `fd7a:115c:a1e0::/48`。与现有网络冲突时可关闭 IP 分流。Mihomo DNS 已启用时，Verge 加入 `+.ts.net` 解析策略。需要访问获批子网时，填写用逗号分隔的 CIDR。出口节点可填 Tailscale IPv4，仅作用于交给 `Verge-Tailscale` 的流量。访问公网仍沿用原规则。点击上方连接按钮保存更改。
+
+此功能使用 [Mihomo 的 Tailscale 出站](https://wiki.metacubex.one/config/proxies/tailscale/)。只在获准设备上使用，并通过 [Tailscale Grants](https://tailscale.com/docs/features/access-control/grants/grants-explained) 限制访问。关闭分流会保留本机身份。撤权时请在 [设备列表](https://login.tailscale.com/admin/machines) 移除本机，重新授权时再连接。请勿分享登录链接或内核状态目录。
+
+**TailRemote（可选）** 在页面下方单独提供快捷入口。粘贴完整设备域名或 HTTPS 地址即可打开远程桌面，默认端口为 `7443`。若能打开网页但无画面，请检查 [TUN 条件](#tun-状态)、IP 分流和 WebRTC 的 UDP 权限。
+
 ## AI 助手
 
 在 **设置 → AI 助手** 填写 Base URL（包含接口前缀，例如 `/v1`）、模型和 API Key。点击“保存”只保存设置；点击“测试连接”会先保存修改，再向模型发起测试请求。模型配置和密钥统一保存在应用数据目录的 `settings.json` 的 `ai` 字段中，文件仅允许当前用户读写。更换服务地址需要重新填写密钥或清除旧密钥。本地 loopback 服务可以使用 HTTP。设置导出不包含 AI 密钥。
