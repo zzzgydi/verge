@@ -19,7 +19,6 @@ mod native {
             sync::mpsc,
             time::{Duration, Instant},
         };
-        use tray_icon::menu::ContextMenu;
 
         let marker = MainThreadMarker::new().unwrap();
         NSApplication::sharedApplication(marker)
@@ -38,12 +37,13 @@ mod native {
             ..Default::default()
         };
         tray.update(&snapshot).unwrap();
-        let menu = unsafe {
-            objc2::rc::Retained::retain(tray.menu.borrow().ns_menu().cast::<NSMenu>()).unwrap()
-        };
+        let menu = tray
+            .status
+            .menu(marker)
+            .expect("native status menu must be attached");
         let index = menu.numberOfItems() - 1;
         let quit = menu.itemAtIndex(index).unwrap();
-        let status = tray.tray.ns_status_item().unwrap();
+        let status = &tray.status;
         let button = status.button(marker).unwrap();
         let expected_title = if crate::identity::AppChannel::current().is_dev() {
             "Dev"
@@ -84,11 +84,10 @@ mod native {
         unsafe {
             NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSEventTrackingRunLoopMode);
         }
-        status.setMenu(Some(&menu));
         unsafe {
             button.performClick(None);
         }
-        status.setMenu(None);
+        assert!(std::ptr::eq(&*status.menu(marker).unwrap(), &*menu));
         let feedback_us = observed.lock().unwrap().unwrap();
         assert_eq!(rx.try_recv().unwrap(), TrayCommand::Quit);
         assert!(tray.shutting_down.get());
@@ -172,18 +171,7 @@ mod native {
             }
         }
         assert!(other.get(marker).shutting_down.get());
-        assert_eq!(
-            other
-                .get(marker)
-                .tray
-                .ns_status_item()
-                .unwrap()
-                .button(marker)
-                .unwrap()
-                .title()
-                .to_string(),
-            expected_title
-        );
+        assert_eq!(other.get(marker).button.title().to_string(), expected_title);
         println!(
             "PASS: no shutdown text beside tray icon, static Dev badge preserved, unchanged image and width, menu-only quit progress, disabled commands, stale update protection and stable tracking menu; feedback_us={feedback_us}"
         );
@@ -199,7 +187,6 @@ mod native {
             sync::mpsc,
             time::{Duration, Instant},
         };
-        use tray_icon::menu::ContextMenu;
 
         let marker = MainThreadMarker::new().unwrap();
         let app = NSApplication::sharedApplication(marker);
@@ -229,13 +216,11 @@ mod native {
             ..Default::default()
         };
         tray.update(&snapshot).unwrap();
-        let status = tray.tray.ns_status_item().unwrap();
-        let menu = unsafe {
-            objc2::rc::Retained::retain(
-                tray.menu.borrow().ns_menu().cast::<objc2_app_kit::NSMenu>(),
-            )
-            .unwrap()
-        };
+        let status = &tray.status;
+        let menu = tray
+            .status
+            .menu(marker)
+            .expect("native status menu must be attached");
         let proxy = menu.itemAtIndex(7).unwrap();
         let nodes = menu.itemAtIndex(5).unwrap();
         let original_image = status
@@ -521,12 +506,10 @@ mod native {
         };
         Arc::make_mut(&mut localized.menu).language = "zh-CN".into();
         tray.update(&localized).unwrap();
-        let localized_menu = unsafe {
-            objc2::rc::Retained::retain(
-                tray.menu.borrow().ns_menu().cast::<objc2_app_kit::NSMenu>(),
-            )
-            .unwrap()
-        };
+        let localized_menu = tray
+            .status
+            .menu(marker)
+            .expect("native status menu must be attached");
         let localized_proxy = localized_menu.itemAtIndex(7).unwrap();
         assert_eq!(localized_proxy.title().to_string(), "系统代理");
         assert!(!localized_proxy.isEnabled());
@@ -560,7 +543,6 @@ mod native {
             sync::mpsc,
             time::{Duration, Instant},
         };
-        use tray_icon::menu::ContextMenu;
 
         let marker = MainThreadMarker::new().unwrap();
         let app = objc2_app_kit::NSApplication::sharedApplication(marker);
@@ -586,10 +568,11 @@ mod native {
             ..Default::default()
         };
         tray.update(&snapshot).unwrap();
-        let menu = unsafe {
-            objc2::rc::Retained::retain(tray.menu.borrow().ns_menu().cast::<NSMenu>()).unwrap()
-        };
-        let status = tray.tray.ns_status_item().unwrap();
+        let menu = tray
+            .status
+            .menu(marker)
+            .expect("native status menu must be attached");
+        let status = &tray.status;
         let old_id = tray.proxy_item.borrow().as_ref().unwrap().id().clone();
         let observations = Arc::new(Mutex::new(Vec::new()));
         let observed = observations.clone();
@@ -640,11 +623,10 @@ mod native {
         unsafe {
             NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSEventTrackingRunLoopMode);
         }
-        status.setMenu(Some(&menu));
         unsafe {
             status.button(marker).unwrap().performClick(None);
         }
-        status.setMenu(None);
+        assert!(std::ptr::eq(&*status.menu(marker).unwrap(), &*menu));
         let proxy_request = rx.try_recv();
         menu.itemAtIndex(2)
             .unwrap()
@@ -687,6 +669,14 @@ mod native {
         );
         assert!(tray.proxy_item.borrow().as_ref().unwrap().is_checked());
 
+        // AppKit must pick up the replacement menu for the next click.
+        let replacement = status.menu(marker).unwrap();
+        assert!(!std::ptr::eq(&*replacement, &*menu));
+        assert!(std::ptr::eq(
+            tray.menu.borrow().ns_menu().cast::<NSMenu>(),
+            &*replacement
+        ));
+
         // Unrelated menus cannot put the tray into tracking state.
         let unrelated = NSMenu::new(marker);
         unsafe {
@@ -722,7 +712,6 @@ mod native {
         };
         use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSRunLoop, NSTimer};
         use std::time::{Duration, Instant};
-        use tray_icon::menu::ContextMenu;
 
         let marker = MainThreadMarker::new().unwrap();
         let app = NSApplication::sharedApplication(marker);
@@ -731,7 +720,7 @@ mod native {
         let bound = TrayService::new().unwrap().bind(|_| {});
         let precache_ms = started.elapsed().as_millis();
         let tray = bound.get(marker);
-        let status = tray.tray.ns_status_item().unwrap();
+        let status = &tray.status;
         let button = status.button(marker).unwrap();
         let initial_button_size = button.frame().size;
         let current_image = || {
@@ -824,38 +813,30 @@ mod native {
         assert_eq!(current_image(), system);
 
         // Exercise the real performClick nested menu loop, not only a synthetic mode pump.
-        let menu = unsafe {
-            objc2::rc::Retained::retain(
-                tray.menu.borrow().ns_menu().cast::<objc2_app_kit::NSMenu>(),
-            )
-            .unwrap()
-        };
+        let menu = tray
+            .status
+            .menu(marker)
+            .expect("native status menu must be attached");
         let tracking_samples = Arc::new(Mutex::new(Vec::new()));
         let samples = tracking_samples.clone();
         let active = Arc::new(dispatch2::MainThreadBound::new(
             (bound.clone(), menu.clone()),
             marker,
         ));
-        let started = Instant::now();
+        // Tracking starts after AppKit has presented the menu, which can take
+        // longer when opening the menu over a full-screen Space.
+        let first_sample = std::cell::OnceCell::new();
         let block = block2::RcBlock::new(move |timer: std::ptr::NonNull<NSTimer>| {
             let marker = MainThreadMarker::new().unwrap();
             let (bound, menu) = active.get(marker);
-            let image = bound
-                .get(marker)
-                .tray
-                .ns_status_item()
-                .unwrap()
-                .button(marker)
-                .unwrap()
-                .image()
-                .unwrap();
+            let image = bound.get(marker).button.image().unwrap();
             assert!(image.isTemplate());
             assert_eq!(image.size().width, 18.0);
             samples
                 .lock()
                 .unwrap()
                 .push(image.TIFFRepresentation().unwrap().to_vec());
-            if started.elapsed() >= Duration::from_millis(900) {
+            if first_sample.get_or_init(Instant::now).elapsed() >= Duration::from_millis(900) {
                 unsafe { timer.as_ref() }.invalidate();
                 menu.cancelTrackingWithoutAnimation();
             }
@@ -864,12 +845,12 @@ mod native {
         unsafe {
             NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSEventTrackingRunLoopMode);
         }
-        TrayService::animate_click(&bound);
-        status.setMenu(Some(&menu));
+        let generation = tray.animation_generation.get();
         unsafe {
             button.performClick(None);
         }
-        status.setMenu(None);
+        assert!(std::ptr::eq(&*status.menu(marker).unwrap(), &*menu));
+        assert_ne!(tray.animation_generation.get(), generation);
         let samples = tracking_samples.lock().unwrap();
         assert!(samples.len() >= 3);
         assert_eq!(samples.iter().any(|sample| sample != &system), !reduced);

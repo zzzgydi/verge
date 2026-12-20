@@ -6,14 +6,17 @@ use std::{
 
 use crate::domain::{AppError, ErrorCode, ProfileId, ProxyGroup, RunMode};
 use crate::i18n::{self, Lang, tr};
-use tray_icon::{
-    Icon, TrayIcon, TrayIconBuilder,
-    menu::{
-        CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, MenuItemKind, PredefinedMenuItem,
-        Submenu,
-        accelerator::{Accelerator, Code, Modifiers},
-    },
+use muda::{
+    CheckMenuItem, ContextMenu, IsMenuItem, Menu, MenuEvent, MenuItem, MenuItemKind,
+    PredefinedMenuItem, Submenu,
+    accelerator::{Accelerator, Code, Modifiers},
 };
+use objc2::{AnyThread, MainThreadMarker, rc::Retained};
+use objc2_app_kit::{
+    NSCellImagePosition, NSImage, NSMenu, NSStatusBar, NSStatusBarButton, NSStatusItem,
+    NSVariableStatusItemLength,
+};
+use objc2_foundation::{NSData, NSSize, NSString};
 
 #[path = "tray_animation.rs"]
 mod animation;
@@ -496,9 +499,10 @@ fn native_item(
 }
 
 pub struct TrayService {
-    tray: TrayIcon,
+    status: Retained<NSStatusItem>,
+    button: Retained<NSStatusBarButton>,
     menu: RefCell<Menu>,
-    icons: HashMap<(TrayIndicator, Frame), Icon>,
+    icons: HashMap<(TrayIndicator, Frame), Retained<NSImage>>,
     indicator: Cell<TrayIndicator>,
     animation_generation: Cell<u64>,
     commands: RefCell<HashMap<String, TrayCommand>>,
@@ -513,11 +517,13 @@ pub struct TrayService {
     tracking_observers: RefCell<Vec<TrackingObserver>>,
 }
 
-impl TrayService {
-    pub fn tray_id(&self) -> &tray_icon::TrayIconId {
-        self.tray.id()
+impl Drop for TrayService {
+    fn drop(&mut self) {
+        NSStatusBar::systemStatusBar().removeStatusItem(&self.status);
     }
+}
 
+impl TrayService {
     pub fn bind(
         self,
         on_command: impl Fn(TrayCommand) + Send + Sync + 'static,
@@ -543,7 +549,6 @@ impl TrayService {
     ) {
         use objc2_app_kit::{NSMenuDidBeginTrackingNotification, NSMenuDidEndTrackingNotification};
         use objc2_foundation::{NSNotification, NSNotificationCenter};
-        use tray_icon::menu::ContextMenu;
 
         for (name, begin) in unsafe {
             [
@@ -572,6 +577,7 @@ impl TrayService {
                     }
                     if begin {
                         tray.tracking.borrow_mut().begin();
+                        Self::animate_click(&bound);
                     } else {
                         let generation = tray.tracking.borrow().generation;
                         let weak = weak.clone();
@@ -648,11 +654,7 @@ impl TrayService {
     }
 
     pub fn new() -> Result<Self, AppError> {
-        let tray = TrayIconBuilder::new()
-            .with_tooltip(crate::identity::AppChannel::current().name())
-            .with_icon_templated(load_icon()?)
-            .build()
-            .map_err(tray_error)?;
+        let marker = MainThreadMarker::new().expect("tray requires the main thread");
         let mut icons = HashMap::new();
         for indicator in [
             TrayIndicator::None,
@@ -663,8 +665,18 @@ impl TrayService {
                 icons.insert((indicator, frame), render_icon(indicator, frame)?);
             }
         }
+        let status =
+            NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+        let button = status
+            .button(marker)
+            .ok_or_else(|| tray_error("tray status button unavailable"))?;
+        button.setImagePosition(NSCellImagePosition::ImageLeft);
+        if crate::identity::AppChannel::current().is_dev() {
+            button.setTitle(&NSString::from_str("Dev"));
+        }
         let service = Self {
-            tray,
+            status,
+            button,
             menu: RefCell::new(Menu::new()),
             icons,
             indicator: Cell::new(TrayIndicator::None),
@@ -681,9 +693,6 @@ impl TrayService {
             tracking_observers: RefCell::new(Vec::new()),
         };
         service.set_icon(TrayIndicator::None, Frame::REST)?;
-        if crate::identity::AppChannel::current().is_dev() {
-            service.tray.set_title(Some("Dev"));
-        }
         service.update(&TraySnapshot::default())?;
         Ok(service)
     }
@@ -714,14 +723,13 @@ impl TrayService {
                 item.set_checked(*checked);
             }
         }
-        self.tray
-            .set_tooltip(Some(format!(
-                "{} · ↑ {}/s   ↓ {}/s",
-                crate::identity::AppChannel::current().name(),
-                format_bytes(snapshot.upload_bytes_per_second),
-                format_bytes(snapshot.download_bytes_per_second)
-            )))
-            .map_err(tray_error)
+        self.button.setToolTip(Some(&NSString::from_str(&format!(
+            "{} · ↑ {}/s   ↓ {}/s",
+            crate::identity::AppChannel::current().name(),
+            format_bytes(snapshot.upload_bytes_per_second),
+            format_bytes(snapshot.download_bytes_per_second)
+        ))));
+        Ok(())
     }
 
     fn update_menu(&self, desired: &Arc<TrayMenuState>) -> Result<(), AppError> {
@@ -759,7 +767,11 @@ impl TrayService {
             }
             *self.checks.borrow_mut() = checks;
             *self.proxy_item.borrow_mut() = proxy_item;
-            self.tray.set_menu(Some(Box::new(menu.clone())));
+            // Keep the menu attached between clicks. AppKit can then open it on the
+            // active full-screen Space without a hit-testing overlay or a second click.
+            // SAFETY: muda owns this NSMenu for the lifetime of menu. setMenu retains it.
+            let native = unsafe { &*menu.ns_menu().cast::<NSMenu>() };
+            self.status.setMenu(Some(native));
             *self.menu.borrow_mut() = menu;
             *self.commands.borrow_mut() = commands;
         }
@@ -777,6 +789,10 @@ impl TrayService {
         self.deferred_menu.borrow_mut().take();
         self.animation_generation
             .set(self.animation_generation.get().wrapping_add(1));
+        // Quit can be selected while the menu-opening animation is still playing.
+        if let Err(error) = self.set_icon(self.indicator.get(), Frame::REST) {
+            eprintln!("[verge] tray shutdown icon: {}", error.message);
+        }
         let lang = self
             .state
             .borrow()
@@ -802,9 +818,7 @@ impl TrayService {
             }
         }
         // Preserve the static Dev badge; shutdown progress belongs in the menu and tooltip.
-        if let Err(error) = self.tray.set_tooltip(Some(label)) {
-            eprintln!("[verge] tray shutdown feedback: {error}");
-        }
+        self.button.setToolTip(Some(&NSString::from_str(label)));
     }
 
     fn update_proxy_item(&self, state: &TrayMenuState) {
@@ -832,24 +846,7 @@ impl TrayService {
         let icon = self.icons.get(&(indicator, frame)).ok_or_else(|| {
             AppError::new(ErrorCode::InvalidInput, "missing tray icon animation frame")
         })?;
-        self.tray
-            .set_icon_templated(Some(icon.clone()))
-            .map_err(tray_error)?;
-        // tray-icon 0.26 recreates NSImage at 22pt each time; retain all 32 source pixels.
-        let marker = objc2::MainThreadMarker::new().expect("tray requires the main thread");
-        let button = self
-            .tray
-            .ns_status_item()
-            .and_then(|item| item.button(marker))
-            .ok_or_else(|| tray_error("tray status button unavailable"))?;
-        let image = button
-            .image()
-            .ok_or_else(|| tray_error("tray icon image unavailable"))?;
-        image.setSize(objc2_foundation::NSSize::new(
-            TRAY_ICON_SIZE,
-            TRAY_ICON_SIZE,
-        ));
-        button.setImage(Some(&image));
+        self.button.setImage(Some(icon));
         Ok(())
     }
 
@@ -868,7 +865,7 @@ impl TrayService {
         }
     }
 
-    pub fn animate_click(bound: &Arc<dispatch2::MainThreadBound<Self>>) {
+    fn animate_click(bound: &Arc<dispatch2::MainThreadBound<Self>>) {
         use objc2_app_kit::{NSEventTrackingRunLoopMode, NSWorkspace};
         use objc2_foundation::{NSDefaultRunLoopMode, NSRunLoop, NSTimer};
 
@@ -943,14 +940,18 @@ fn icon_image(indicator: TrayIndicator, frame: Frame) -> Result<image::RgbaImage
     Ok(animation::render(&image, frame))
 }
 
-fn render_icon(indicator: TrayIndicator, frame: Frame) -> Result<Icon, AppError> {
+fn render_icon(indicator: TrayIndicator, frame: Frame) -> Result<Retained<NSImage>, AppError> {
     let image = icon_image(indicator, frame)?;
-    let (width, height) = image.dimensions();
-    Icon::from_rgba(image.into_raw(), width, height).map_err(tray_error)
-}
-
-fn load_icon() -> Result<Icon, AppError> {
-    render_icon(TrayIndicator::None, Frame::REST)
+    let mut png = std::io::Cursor::new(Vec::new());
+    image
+        .write_to(&mut png, image::ImageFormat::Png)
+        .map_err(tray_error)?;
+    let data = NSData::from_vec(png.into_inner());
+    let image = NSImage::initWithData(NSImage::alloc(), &data)
+        .ok_or_else(|| tray_error("tray icon image unavailable"))?;
+    image.setSize(NSSize::new(TRAY_ICON_SIZE, TRAY_ICON_SIZE));
+    image.setTemplate(true);
+    Ok(image)
 }
 
 fn format_bytes(bytes: u64) -> String {

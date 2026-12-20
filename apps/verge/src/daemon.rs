@@ -2171,7 +2171,7 @@ pub fn run_daemon() {
 
 /// Initialize AppKit before constructing any tray/menu objects.
 ///
-/// `tray-icon` reaches into CoreGraphics while building the status item. A daemon
+/// AppKit uses CoreGraphics when creating the status item. A daemon
 /// spawned directly from the executable has not gone through LaunchServices, so
 /// creating the tray before `NSApplication` aborts in `CGSConnectionByID`.
 #[cfg(target_os = "macos")]
@@ -3056,7 +3056,7 @@ fn handle_daemon_request(
 /// 用 OS 通知（osascript）告知用户。
 #[cfg(target_os = "macos")]
 fn run_daemon_appkit(
-    bound: Arc<dispatch2::MainThreadBound<TrayService>>,
+    _tray: Arc<dispatch2::MainThreadBound<TrayService>>,
     hotkey_sync: Receiver<Option<String>>,
     shutdown: Receiver<()>,
 ) {
@@ -3069,21 +3069,6 @@ fn run_daemon_appkit(
     let app = NSApplication::sharedApplication(marker);
     // spawn 出来的守护进程不走 LaunchServices，激活策略必须在代码里设置。
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    let tray_id = bound.get(marker).tray_id().clone();
-    let animated_tray = Arc::downgrade(&bound);
-    tray_icon::TrayIconEvent::set_event_handler(Some(move |event| {
-        if let tray_icon::TrayIconEvent::Click {
-            id,
-            button: tray_icon::MouseButton::Left,
-            button_state: tray_icon::MouseButtonState::Down,
-            ..
-        } = event
-            && id == tray_id
-            && let Some(animated_tray) = animated_tray.upgrade()
-        {
-            TrayService::animate_click(&animated_tray);
-        }
-    }));
     match GlobalHotKeyBackend::new() {
         Ok(backend) => {
             // MainThreadBound 只提供 &T 访问；注册变更多路复用互斥锁保护。
