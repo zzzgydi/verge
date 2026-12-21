@@ -1,8 +1,11 @@
 mod system_proxy;
 pub use system_proxy::{DEFAULT_PROXY_BYPASS, SystemProxySettings, SystemProxyTarget};
 mod tailscale;
-pub(crate) use tailscale::{is_tailnet_ip, tailremote_url};
-pub use tailscale::{LoginUrl, TAILSCALE_PROXY, TailscaleSettings, TailscaleStatus};
+pub(crate) use tailscale::{is_tailnet_ip, tailremote_display, tailremote_url};
+pub use tailscale::{
+    LoginUrl, TAILSCALE_PROXY, TailRemoteTarget, TailscaleSettings, TailscaleStatus,
+    validate_tailremote_targets,
+};
 mod network;
 pub use network::{CoreNetworkSettings, ExternalControllerSettings};
 mod routing;
@@ -127,6 +130,9 @@ pub enum AppCommand {
     },
     UpdateNetworkScenes {
         scenes: Vec<NetworkSceneRule>,
+    },
+    UpdateTailRemoteTargets {
+        targets: Vec<TailRemoteTarget>,
     },
     ExportApplicationSettings {
         destination: String,
@@ -448,6 +454,9 @@ pub struct ApplicationSettings {
     /// 网络场景自动触发规则（按 SSID / 活动网络服务名自动切换模式、节点或系统代理）。
     #[serde(default)]
     pub network_scenes: Vec<NetworkSceneRule>,
+    /// 常用 TailRemote 远程桌面设备列表（仅用于快捷打开，不影响 Mihomo 运行配置）。
+    #[serde(default)]
+    pub tailremote_targets: Vec<TailRemoteTarget>,
 }
 
 impl Default for ApplicationSettings {
@@ -460,6 +469,7 @@ impl Default for ApplicationSettings {
             launch_at_login: false,
             global_hotkey: None,
             network_scenes: Vec::new(),
+            tailremote_targets: Vec::new(),
         }
     }
 }
@@ -483,6 +493,7 @@ impl ApplicationSettings {
             GlobalHotkeySpec::parse(hotkey)?;
         }
         validate_network_scenes(&self.network_scenes)?;
+        validate_tailremote_targets(&self.tailremote_targets)?;
         Ok(())
     }
 
@@ -1083,6 +1094,7 @@ impl AppCommand {
             | Self::UpdateRemoteProfile { .. }
             | Self::SetProfileUpdatePolicy { .. }
             | Self::UpdateApplicationSettings { .. }
+            | Self::UpdateTailRemoteTargets { .. }
             | Self::ExportApplicationSettings { .. }
             | Self::ImportApplicationSettings { .. }
             | Self::ResetApplicationSettingsScope { .. }

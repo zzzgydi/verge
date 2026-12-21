@@ -607,6 +607,7 @@ fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
                             AppCommand::UpdateApplicationSettings { .. }
                                 | AppCommand::UpdateSystemProxySettings { .. }
                                 | AppCommand::UpdateNetworkScenes { .. }
+                                | AppCommand::UpdateTailRemoteTargets { .. }
                                 | AppCommand::RevealRuntimeConfig
                                 | AppCommand::PreviewApplicationSettingsImport { .. }
                                 | AppCommand::CheckAppUpdate

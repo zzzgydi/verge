@@ -1,13 +1,17 @@
 use super::components::{SettingsSection, field, v_form};
 use crate::{
-    domain::{AppCommand, AppCommandOutput, RunMode, TailscaleSettings, TailscaleStatus},
+    domain::{
+        AppCommand, AppCommandOutput, RunMode, TailRemoteTarget, TailscaleSettings, TailscaleStatus,
+    },
     i18n::tr,
     ui::{UiAction, UiResponse, UiResponseEnvelope},
     view::MainView,
 };
 use gpui_kit::component::{
-    Disableable as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
+    dialog::DialogButtonProps,
+    form::{field as form_field, v_form as dialog_v_form},
     h_flex,
     input::{Input, InputState},
     notification::Notification,
@@ -348,50 +352,301 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
     } else {
         "ts.udp"
     };
-    let remote = SettingsSection::new()
-        .id("settings-tailremote")
-        .title(tr(lang, "ts.remote"))
+    let can_open_remote = !busy && ts.enabled && ts.magic_dns && rule_mode && proxied;
+    let remote_busy = view.is_pending(&["application_settings_write"]);
+    let targets = view
+        .state
+        .application_settings
+        .as_ref()
+        .map(|snap| snap.settings.tailremote_targets.clone())
+        .unwrap_or_default();
+
+    let mut remote_rows = v_form()
         .child(
-            v_form()
+            field()
+                .label(tr(lang, "ts.remote.devices"))
+                .description(tr(lang, hint))
                 .child(
-                    field()
-                        .label(tr(lang, "ts.target"))
-                        .description(tr(lang, "ts.target_hint"))
-                        .child(Input::new(&form.target)),
-                )
+                    Button::new("ts-remote-add")
+                        .debug_selector(|| "ts-remote-add".to_string())
+                        .small()
+                        .outline()
+                        .disabled(remote_busy)
+                        .label(tr(lang, "ts.remote.add"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_tailremote_dialog(None, window, cx);
+                        })),
+                ),
+        )
+        .when(targets.is_empty(), |rows| {
+            rows.child(
+                div()
+                    .py_2()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr(lang, "ts.remote.empty")),
+            )
+        });
+
+    for (ix, target) in targets.iter().enumerate() {
+        let open_url = target.address.clone();
+        let edit_target = target.clone();
+        let mut removed = targets.clone();
+        removed.remove(ix);
+        let display_addr = crate::domain::tailremote_display(&target.address).to_owned();
+        remote_rows = remote_rows.child(
+            field()
+                .label(target.name.clone())
+                .description(display_addr)
                 .child(
-                    field()
-                        .label(tr(lang, "ts.video"))
-                        .description(tr(lang, hint))
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
                         .child(
-                            Button::new("ts-open")
-                                .debug_selector(|| "ts-open".to_string())
-                                .small()
-                                .outline()
-                                .label(tr(lang, "ts.open"))
-                                .disabled(
-                                    busy || !ts.enabled || !ts.magic_dns || !rule_mode || !proxied,
-                                )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    match crate::domain::tailremote_url(
-                                        &this.tailscale_form.target.read(cx).value(),
-                                    ) {
-                                        Ok(url) => cx.open_url(&url),
-                                        Err(key) => window.push_notification(
-                                            Notification::error(tr(this.lang(), key)),
-                                            cx,
-                                        ),
-                                    }
-                                })),
+                            Button::new(SharedString::from(format!(
+                                "ts-remote-open-{}",
+                                target.id
+                            )))
+                            .small()
+                            .outline()
+                            .disabled(!can_open_remote)
+                            .label(tr(lang, "ts.remote.open_short"))
+                            .on_click(move |_, window, cx| {
+                                match crate::domain::tailremote_url(&open_url) {
+                                    Ok(url) => cx.open_url(&url),
+                                    Err(key) => window.push_notification(
+                                        Notification::error(tr(lang, key)),
+                                        cx,
+                                    ),
+                                }
+                            }),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "ts-remote-edit-{}",
+                                target.id
+                            )))
+                            .small()
+                            .ghost()
+                            .disabled(remote_busy)
+                            .label(tr(lang, "ts.remote.edit"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_tailremote_dialog(Some(edit_target.clone()), window, cx);
+                            })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "ts-remote-delete-{}",
+                                target.id
+                            )))
+                            .icon(IconName::Close)
+                            .accessibility_label(tr(lang, "ts.remote.delete"))
+                            .tooltip(tr(lang, "ts.remote.delete"))
+                            .xsmall()
+                            .ghost()
+                            .disabled(remote_busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.dispatch(
+                                    UiAction::UpdateTailRemoteTargets(removed.clone()),
+                                    cx,
+                                );
+                            })),
                         ),
                 ),
         );
+    }
+
+    remote_rows = remote_rows.child(
+        field()
+            .label(tr(lang, "ts.remote.quick_open"))
+            .description(tr(lang, "ts.target_hint"))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().min_w(px(180.)).child(Input::new(&form.target)))
+                    .child(
+                        Button::new("ts-open")
+                            .debug_selector(|| "ts-open".to_string())
+                            .small()
+                            .outline()
+                            .label(tr(lang, "ts.remote.open_short"))
+                            .disabled(!can_open_remote)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                match crate::domain::tailremote_url(
+                                    &this.tailscale_form.target.read(cx).value(),
+                                ) {
+                                    Ok(url) => cx.open_url(&url),
+                                    Err(key) => window.push_notification(
+                                        Notification::error(tr(this.lang(), key)),
+                                        cx,
+                                    ),
+                                }
+                            })),
+                    ),
+            ),
+    );
+
+    let remote = SettingsSection::new()
+        .id("settings-tailremote")
+        .title(tr(lang, "ts.remote"))
+        .child(remote_rows);
     v_flex()
         .w_full()
         .gap_4()
         .child(section.child(rows))
         .child(remote)
         .into_any_element()
+}
+
+impl MainView {
+    pub(crate) fn open_tailremote_dialog(
+        &mut self,
+        editing: Option<TailRemoteTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.lang();
+        let initial_name = editing
+            .as_ref()
+            .map(|item| item.name.clone())
+            .unwrap_or_default();
+        let initial_addr = editing
+            .as_ref()
+            .map(|item| crate::domain::tailremote_display(&item.address).to_owned())
+            .unwrap_or_default();
+        let editing_id = editing.map(|item| item.id);
+        let title = tr(
+            lang,
+            if editing_id.is_some() {
+                "ts.remote.dialog.edit_title"
+            } else {
+                "ts.remote.dialog.add_title"
+            },
+        );
+        let name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(lang, "ts.remote.dialog.name_placeholder"))
+                .default_value(initial_name)
+        });
+        let addr_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://mac.example.ts.net:7443")
+                .default_value(initial_addr)
+        });
+        let view = cx.entity();
+        window.open_dialog(cx, move |dialog, window, _| {
+            let name_input = name_input.clone();
+            let addr_input = addr_input.clone();
+            let view = view.clone();
+            let editing_id = editing_id.clone();
+            let save = {
+                let name_input = name_input.clone();
+                let addr_input = addr_input.clone();
+                let view = view.clone();
+                let editing_id = editing_id.clone();
+                std::rc::Rc::new(move |window: &mut Window, cx: &mut App| -> bool {
+                    let name = name_input.read(cx).value().trim().to_owned();
+                    if name.is_empty() || name.chars().count() > 80 {
+                        window.push_notification(
+                            Notification::error(tr(lang, "ts.remote.invalid_name")),
+                            cx,
+                        );
+                        return false;
+                    }
+                    let address =
+                        match crate::domain::tailremote_url(&addr_input.read(cx).value()) {
+                            Ok(url) => url,
+                            Err(key) => {
+                                window.push_notification(Notification::error(tr(lang, key)), cx);
+                                return false;
+                            }
+                        };
+                    view.update(cx, |this, cx| {
+                        let mut next = this
+                            .state
+                            .application_settings
+                            .as_ref()
+                            .map(|snap| snap.settings.tailremote_targets.clone())
+                            .unwrap_or_default();
+                        if let Some(id) = editing_id.as_ref() {
+                            if let Some(item) = next.iter_mut().find(|item| &item.id == id) {
+                                item.name = name;
+                                item.address = address;
+                            }
+                        } else {
+                            let id = next_tailremote_id(&next);
+                            next.push(TailRemoteTarget { id, name, address });
+                        }
+                        this.dispatch(UiAction::UpdateTailRemoteTargets(next), cx);
+                    });
+                    true
+                })
+            };
+            let save_click = save.clone();
+            dialog
+                .title(title)
+                .width(rems(30.).to_pixels(window.rem_size()))
+                .child(
+                    dialog_v_form()
+                        .child(
+                            form_field()
+                                .label(tr(lang, "ts.remote.dialog.name"))
+                                .required(true)
+                                .child(Input::new(&name_input)),
+                        )
+                        .child(
+                            form_field()
+                                .label(tr(lang, "ts.target"))
+                                .required(true)
+                                .description(tr(lang, "ts.target_hint"))
+                                .child(Input::new(&addr_input)),
+                        ),
+                )
+                .footer(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("ts-remote-cancel")
+                                .label(tr(lang, "common.cancel"))
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("ts-remote-save")
+                                .debug_selector(|| "ts-remote-save".to_string())
+                                .label(tr(lang, "common.save"))
+                                .primary()
+                                .on_click(move |_, window, cx| {
+                                    if save_click(window, cx) {
+                                        window.close_dialog(cx);
+                                    }
+                                }),
+                        ),
+                )
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text(tr(lang, "common.save"))
+                        .cancel_text(tr(lang, "common.cancel"))
+                        .show_cancel(true),
+                )
+                .on_ok(move |_, window, cx| save(window, cx))
+        });
+    }
+}
+
+fn next_tailremote_id(existing: &[TailRemoteTarget]) -> String {
+    let base = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut candidate = format!("tr-{base}");
+    let mut suffix = 1u32;
+    while existing.iter().any(|item| item.id == candidate) {
+        candidate = format!("tr-{base}-{suffix}");
+        suffix += 1;
+    }
+    candidate
 }
 
 #[cfg(test)]

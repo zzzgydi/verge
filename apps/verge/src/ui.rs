@@ -303,6 +303,7 @@ pub enum UiAction {
     UpdateSettings(ApplicationSettings),
     UpdateSystemProxySettings(Box<crate::domain::SystemProxySettings>),
     UpdateNetworkScenes(Vec<crate::domain::NetworkSceneRule>),
+    UpdateTailRemoteTargets(Vec<crate::domain::TailRemoteTarget>),
     UpdateNetworkSettings(NetworkSettings),
     CheckTailscale,
     UpdateCoreNetworkSettings(crate::domain::CoreNetworkSettings),
@@ -466,6 +467,10 @@ impl UiAction {
             ],
             Self::UpdateNetworkScenes(scenes) => vec![
                 UiRequest::Profile(AppCommand::UpdateNetworkScenes { scenes }),
+                UiRequest::Profile(AppCommand::GetApplicationSettings),
+            ],
+            Self::UpdateTailRemoteTargets(targets) => vec![
+                UiRequest::Profile(AppCommand::UpdateTailRemoteTargets { targets }),
                 UiRequest::Profile(AppCommand::GetApplicationSettings),
             ],
             Self::UpdateNetworkSettings(settings) => {
@@ -1194,6 +1199,7 @@ fn request_key(request: &UiRequest) -> &'static str {
             AppCommand::UpdateApplicationSettings { .. }
             | AppCommand::UpdateSystemProxySettings { .. }
             | AppCommand::UpdateNetworkScenes { .. }
+            | AppCommand::UpdateTailRemoteTargets { .. }
             | AppCommand::ExportApplicationSettings { .. }
             | AppCommand::ImportApplicationSettings { .. }
             | AppCommand::ResetApplicationSettingsScope { .. }

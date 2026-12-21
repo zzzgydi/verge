@@ -1774,6 +1774,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn tailremote_targets_persist_and_remain_compatible_with_old_settings_json() {
+        use crate::domain::TailRemoteTarget;
+        let directory = TestDir::new("tailremote-targets-compat");
+        let legacy = serde_json::json!({
+            "version": SETTINGS_VERSION,
+            "settings": {
+                "theme": "dark",
+                "language": "zh-CN",
+                "log_limit": 500
+            },
+            "system_proxy_enabled": false
+        });
+        fs::write(directory.0.join("settings.json"), legacy.to_string()).unwrap();
+        let mut store = FileSettingsStore::open(&directory.0).unwrap();
+        assert!(store.get().tailremote_targets.is_empty());
+
+        let mut updated = store.get().clone();
+        updated.tailremote_targets.push(TailRemoteTarget {
+            id: "home-mac".into(),
+            name: "家里 Mac".into(),
+            address: "https://mac.home.ts.net:7443/".into(),
+        });
+        store.update(updated.clone()).unwrap();
+        let reloaded = FileSettingsStore::open(&directory.0).unwrap();
+        assert_eq!(
+            reloaded.get().tailremote_targets,
+            updated.tailremote_targets
+        );
+    }
+
+    #[test]
     fn settings_are_versioned_validated_and_persisted() {
         let directory = TestDir::new("settings");
         let mut store = FileSettingsStore::open(&directory.0).unwrap();

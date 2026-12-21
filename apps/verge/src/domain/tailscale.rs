@@ -84,6 +84,51 @@ impl TailscaleSettings {
     }
 }
 
+/// Saved TailRemote desktop bookmark. Only used by the GUI shortcut; never touches Mihomo config.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TailRemoteTarget {
+    pub id: String,
+    pub name: String,
+    pub address: String,
+}
+
+pub(crate) fn tailremote_display(address: &str) -> &str {
+    address
+        .trim()
+        .strip_prefix("https://")
+        .unwrap_or(address.trim())
+        .trim_end_matches('/')
+}
+
+pub fn validate_tailremote_targets(targets: &[TailRemoteTarget]) -> Result<(), AppError> {
+    if targets.len() > 64 {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "at most 64 TailRemote targets are supported",
+        ));
+    }
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for target in targets {
+        let id = target.id.trim();
+        if id.is_empty() || id.len() > 64 || !seen_ids.insert(id) {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                "TailRemote target id must be non-empty and unique",
+            ));
+        }
+        let name = target.name.trim();
+        if name.is_empty() || name.chars().count() > 80 {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                "TailRemote target name must be 1 to 80 characters",
+            ));
+        }
+        tailremote_url(&target.address)
+            .map_err(|key| AppError::new(ErrorCode::ValidationFailed, key))?;
+    }
+    Ok(())
+}
+
 /// Only the optional desktop shortcut uses the TailRemote port.
 pub(crate) fn tailremote_url(input: &str) -> Result<String, &'static str> {
     let target = input.trim().trim_end_matches('/');
@@ -190,5 +235,55 @@ mod tests {
         ] {
             assert!(tailremote_url(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn tailremote_targets_validate_names_ids_and_addresses() {
+        let valid = vec![
+            TailRemoteTarget {
+                id: "home-mac".into(),
+                name: "家里 Mac".into(),
+                address: tailremote_url("mac.home.ts.net").unwrap(),
+            },
+            TailRemoteTarget {
+                id: "office-pc".into(),
+                name: "公司电脑".into(),
+                address: tailremote_url("https://pc.office.ts.net:8443/").unwrap(),
+            },
+        ];
+        validate_tailremote_targets(&valid).unwrap();
+        assert_eq!(tailremote_display(&valid[0].address), "mac.home.ts.net:7443");
+        assert_eq!(tailremote_display(&valid[1].address), "pc.office.ts.net:8443");
+
+        // Duplicate id
+        let dup = vec![
+            valid[0].clone(),
+            TailRemoteTarget {
+                id: "home-mac".into(),
+                name: "另一个".into(),
+                address: "https://other.home.ts.net:7443/".into(),
+            },
+        ];
+        assert!(validate_tailremote_targets(&dup).is_err());
+
+        // Empty name
+        assert!(
+            validate_tailremote_targets(&[TailRemoteTarget {
+                id: "a".into(),
+                name: "   ".into(),
+                address: "https://mac.home.ts.net:7443/".into(),
+            }])
+            .is_err()
+        );
+
+        // Invalid address
+        assert!(
+            validate_tailremote_targets(&[TailRemoteTarget {
+                id: "a".into(),
+                name: "Mac".into(),
+                address: "http://127.0.0.1:7443".into(),
+            }])
+            .is_err()
+        );
     }
 }

@@ -783,6 +783,7 @@ impl Backend {
                 let mut settings = settings.clone();
                 settings.system_proxy = self.settings.get().system_proxy.clone();
                 settings.network_scenes = self.settings.get().network_scenes.clone();
+                settings.tailremote_targets = self.settings.get().tailremote_targets.clone();
                 self.persist_settings(&settings)?;
             }
             AppCommand::UpdateSystemProxySettings { settings } => {
@@ -791,6 +792,11 @@ impl Backend {
             AppCommand::UpdateNetworkScenes { scenes } => {
                 let mut settings = self.settings.get().clone();
                 settings.network_scenes = scenes.clone();
+                self.persist_settings(&settings)?;
+            }
+            AppCommand::UpdateTailRemoteTargets { targets } => {
+                let mut settings = self.settings.get().clone();
+                settings.tailremote_targets = targets.clone();
                 self.persist_settings(&settings)?;
             }
             AppCommand::ExportApplicationSettings { destination } => {
@@ -4558,6 +4564,44 @@ mod tests {
         assert!(!snapshot.yaml.contains("my-top-secret"));
         let parsed: serde_yaml::Value = serde_yaml::from_str(&snapshot.yaml).unwrap();
         assert_eq!(parsed["secret"].as_str(), Some("[REDACTED]"));
+
+        let _ = fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn update_tailremote_targets_persists_without_reloading_mihomo_and_survives_general_save() {
+        let (mut backend, data_dir) = test_backend("tailremote-targets");
+        let targets = vec![
+            crate::domain::TailRemoteTarget {
+                id: "tr-1".into(),
+                name: "家里 Mac".into(),
+                address: "https://mac.home.ts.net:7443/".into(),
+            },
+            crate::domain::TailRemoteTarget {
+                id: "tr-2".into(),
+                name: "公司电脑".into(),
+                address: "https://pc.office.ts.net:8443/".into(),
+            },
+        ];
+        backend
+            .execute_profile(AppCommand::UpdateTailRemoteTargets {
+                targets: targets.clone(),
+            })
+            .unwrap();
+        assert_eq!(backend.settings.get().tailremote_targets, targets);
+        assert!(backend.engine.is_none());
+
+        // General UpdateApplicationSettings omitting tailremote_targets must preserve them.
+        backend
+            .execute_profile(AppCommand::UpdateApplicationSettings {
+                settings: ApplicationSettings {
+                    log_limit: 800,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        assert_eq!(backend.settings.get().log_limit, 800);
+        assert_eq!(backend.settings.get().tailremote_targets, targets);
 
         let _ = fs::remove_dir_all(data_dir);
     }
