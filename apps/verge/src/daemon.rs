@@ -957,6 +957,60 @@ impl Backend {
                     summary: "Merged profile YAML loaded".into(),
                 });
             }
+            AppCommand::GetRuntimeConfigYaml => {
+                let (yaml, modified_at, secret_redacted) =
+                    self.profiles.read_runtime_yaml_redacted()?;
+                let path = self.profiles.runtime_config_path().display().to_string();
+                let profile_id = self.profiles.selected().cloned();
+                let profile_name = profile_id
+                    .as_ref()
+                    .and_then(|id| self.profiles.list().iter().find(|p| &p.id == id))
+                    .map(|p| p.name.clone());
+                let core_running = self.engine.as_ref().is_some_and(|engine| {
+                    matches!(
+                        engine.supervisor.state(),
+                        crate::mihomo::SupervisorState::Running { .. }
+                    )
+                });
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::RuntimeConfigYaml(
+                        crate::domain::RuntimeConfigSnapshot {
+                            yaml,
+                            path,
+                            modified_at,
+                            profile_id,
+                            profile_name,
+                            core_running,
+                            secret_redacted,
+                        },
+                    ),
+                    summary: "Runtime configuration YAML loaded".into(),
+                });
+            }
+            AppCommand::RevealRuntimeConfig => {
+                let path = self.profiles.runtime_config_path();
+                if !path.is_file() {
+                    return Err(AppError::new(
+                        ErrorCode::NotFound,
+                        "runtime-config.yaml has not been generated yet",
+                    ));
+                }
+                let status = std::process::Command::new("/usr/bin/open")
+                    .arg("-R")
+                    .arg(&path)
+                    .status()
+                    .map_err(|error| AppError::new(ErrorCode::PlatformFailed, error.to_string()))?;
+                if !status.success() {
+                    return Err(AppError::new(
+                        ErrorCode::PlatformFailed,
+                        "could not reveal runtime configuration in Finder",
+                    ));
+                }
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::None,
+                    summary: "Runtime configuration revealed in Finder".into(),
+                });
+            }
             AppCommand::AuditRuntimeConfig => {
                 let audit = self
                     .profiles
@@ -4452,6 +4506,58 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::PermissionDenied);
+
+        let _ = fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn get_runtime_config_yaml_returns_redacted_snapshot_and_handles_missing() {
+        let (mut backend, data_dir) = test_backend("runtime-config-yaml");
+        let missing = backend
+            .execute_profile(AppCommand::GetRuntimeConfigYaml)
+            .unwrap_err();
+        assert_eq!(missing.code, ErrorCode::NotFound);
+
+        let id = ProfileId::parse("daily").unwrap();
+        let profile = Profile::new(
+            id.clone(),
+            "主力订阅",
+            ProfileSource::Local,
+            UpdatePolicy::Manual,
+            0,
+            None,
+        )
+        .unwrap();
+        backend
+            .profiles
+            .import(profile, "mixed-port: 7897\nrules:\n  - MATCH,DIRECT\n")
+            .unwrap();
+        backend.profiles.select(&id).unwrap();
+        let mut net = backend.profiles.network_settings().unwrap();
+        net.external_controller.enabled = true;
+        net.external_controller.address = "127.0.0.1:19090".into();
+        net.external_controller.secret = "my-top-secret".into();
+        backend.profiles.set_network_override(Some(net)).unwrap();
+        backend
+            .profiles
+            .materialize_runtime(&id, backend.config.controller, &backend.config.secret)
+            .unwrap();
+
+        let result = backend
+            .execute_profile(AppCommand::GetRuntimeConfigYaml)
+            .unwrap();
+        let AppCommandOutput::RuntimeConfigYaml(snapshot) = result.output else {
+            panic!("expected RuntimeConfigYaml output");
+        };
+        assert_eq!(snapshot.profile_id, Some(id));
+        assert_eq!(snapshot.profile_name.as_deref(), Some("主力订阅"));
+        assert!(!snapshot.core_running);
+        assert!(snapshot.secret_redacted);
+        assert!(snapshot.modified_at.is_some());
+        assert!(snapshot.path.ends_with("runtime-config.yaml"));
+        assert!(!snapshot.yaml.contains("my-top-secret"));
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&snapshot.yaml).unwrap();
+        assert_eq!(parsed["secret"].as_str(), Some("[REDACTED]"));
 
         let _ = fs::remove_dir_all(data_dir);
     }

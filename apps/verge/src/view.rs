@@ -37,6 +37,15 @@ actions!(
     ]
 );
 
+#[derive(Clone, Debug, Default)]
+pub struct RuntimeSheetMeta {
+    pub path: String,
+    pub modified_at: Option<i64>,
+    pub profile_name: Option<String>,
+    pub core_running: bool,
+    pub secret_redacted: bool,
+}
+
 /// Sheet 加载状态：独立于 MainView 的实体。
 ///
 /// GPUI Kit 的 sheet builder 在 Root 渲染浮层时执行；builder 直接 `view.read()` 读
@@ -51,6 +60,12 @@ pub struct SheetState {
     pub pending_merge: bool,
     /// 正在等待合并结果生成的配置 id。
     pub pending_merged: Option<ProfileId>,
+    /// 正在等待运行配置（runtime-config.yaml）加载。
+    pub pending_runtime: bool,
+    /// 当前运行配置抽屉的元信息；尚未生成或加载失败时为 `None`。
+    pub runtime_meta: Option<RuntimeSheetMeta>,
+    /// 运行配置文件尚未生成时的友好空态标记。
+    pub runtime_missing: bool,
     pub merge_preview_dialog: bool,
 }
 
@@ -88,6 +103,8 @@ pub struct MainView {
     pub merge_editor: Entity<EditorState>,
     /// 合并结果抽屉的只读编辑器。
     pub merged_editor: Entity<EditorState>,
+    /// 实际运行配置（runtime-config.yaml）抽屉的只读编辑器。
+    pub runtime_editor: Entity<EditorState>,
     pub connections_table: Entity<TableState<ConnectionsDelegate>>,
     pub connections_scroll: VirtualListScrollHandle,
     /// 日志页虚拟列表滚动位置。
@@ -246,6 +263,7 @@ impl MainView {
             yaml_editor: cx.new(|cx| EditorState::new(window, cx).language("yaml")),
             merge_editor: cx.new(|cx| EditorState::new(window, cx).language("yaml")),
             merged_editor: cx.new(|cx| EditorState::new(window, cx).language("yaml")),
+            runtime_editor: cx.new(|cx| EditorState::new(window, cx).language("yaml")),
             connections_table,
             connections_scroll: VirtualListScrollHandle::new(),
             log_scroll: VirtualListScrollHandle::new(),

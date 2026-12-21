@@ -1631,6 +1631,8 @@ impl<'a, C: CoreControl> ProfileCommandHandler<'a, C> {
             | AppCommand::UpdateApplicationSettings { .. }
             | AppCommand::UpdateSystemProxySettings { .. }
             | AppCommand::UpdateNetworkScenes { .. }
+            | AppCommand::GetRuntimeConfigYaml
+            | AppCommand::RevealRuntimeConfig
             | AppCommand::ExportApplicationSettings { .. }
             | AppCommand::PreviewApplicationSettingsImport { .. }
             | AppCommand::ImportApplicationSettings { .. }

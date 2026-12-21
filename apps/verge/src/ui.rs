@@ -370,6 +370,8 @@ pub enum UiAction {
     PinConnectionRule(crate::domain::PinRuleRequest),
     UndoLastPinnedRule,
     LoadMergedYaml(ProfileId),
+    LoadRuntimeConfigYaml,
+    RevealRuntimeConfig,
     PreviewMergeConfig {
         id: ProfileId,
         yaml: String,
@@ -614,6 +616,12 @@ impl UiAction {
             }
             Self::LoadMergedYaml(id) => {
                 vec![UiRequest::Profile(AppCommand::GetMergedProfileYaml { id })]
+            }
+            Self::LoadRuntimeConfigYaml => {
+                vec![UiRequest::Profile(AppCommand::GetRuntimeConfigYaml)]
+            }
+            Self::RevealRuntimeConfig => {
+                vec![UiRequest::Profile(AppCommand::RevealRuntimeConfig)]
             }
             Self::DeleteProfile(id) => vec![
                 UiRequest::Profile(AppCommand::DeleteProfile { id }),
@@ -991,6 +999,7 @@ impl UiState {
             AppCommandOutput::MergedProfileYaml { id, yaml } => {
                 self.merged_yaml = Some((id, yaml));
             }
+            AppCommandOutput::RuntimeConfigYaml(_) => {}
             AppCommandOutput::PinnedRule { rule } => {
                 self.last_pinned_rule = Some(rule);
             }
@@ -1210,6 +1219,8 @@ fn request_key(request: &UiRequest) -> &'static str {
             | AppCommand::PreviewMergeConfig { .. }
             | AppCommand::PreviewMergeDiff { .. },
         ) => "merged_yaml",
+        UiRequest::Profile(AppCommand::GetRuntimeConfigYaml) => "runtime_config_yaml",
+        UiRequest::Profile(AppCommand::RevealRuntimeConfig) => "reveal_runtime_config",
         UiRequest::Profile(AppCommand::PreviewPinConnectionRule { .. }) => "pin_rule_preview",
         UiRequest::Profile(AppCommand::AuditRuntimeConfig) => "runtime_config_audit",
         UiRequest::Profile(AppCommand::GetRecentLogs { .. }) => "recent_logs",

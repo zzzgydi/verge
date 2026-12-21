@@ -119,9 +119,36 @@ impl FileProfileStore {
         Ok(preview)
     }
 
+    pub(crate) fn runtime_config_path(&self) -> PathBuf {
+        self.root.join("runtime-config.yaml")
+    }
+
     pub(crate) fn runtime_bytes(&self) -> Result<Vec<u8>, AppError> {
-        read_bounded(&self.root.join("runtime-config.yaml"), 16 * 1024 * 1024)
-            .map_err(storage_error)
+        read_bounded(&self.runtime_config_path(), 16 * 1024 * 1024).map_err(storage_error)
+    }
+
+    /// 读取磁盘上实际用于触发 Mihomo 的 `runtime-config.yaml`；
+    /// 若顶层 `secret` 非空则脱敏为 `[REDACTED]` 并保持合法 YAML。
+    pub(crate) fn read_runtime_yaml_redacted(&self) -> Result<(String, Option<i64>, bool), AppError> {
+        let path = self.runtime_config_path();
+        let bytes = match read_bounded(&path, 16 * 1024 * 1024) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(AppError::new(
+                    ErrorCode::NotFound,
+                    "runtime-config.yaml has not been generated yet",
+                ));
+            }
+            Err(error) => return Err(storage_error(error)),
+        };
+        let modified_at = fs::metadata(&path)
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|ts| ts.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|dur| i64::try_from(dur.as_secs()).ok());
+        let raw = String::from_utf8(bytes).map_err(storage_error)?;
+        let (yaml, redacted) = redact_runtime_secret(&raw)?;
+        Ok((yaml, modified_at, redacted))
     }
 
     /// Only compiler artifacts are copied back; source, scripts, settings and runtime stay untouched.
@@ -160,6 +187,28 @@ impl FileProfileStore {
         }
         Ok(())
     }
+}
+
+fn redact_runtime_secret(raw: &str) -> Result<(String, bool), AppError> {
+    let mut value: serde_yaml::Value = serde_yaml::from_str(raw).map_err(storage_error)?;
+    let Some(mapping) = value.as_mapping_mut() else {
+        return Ok((raw.to_owned(), false));
+    };
+    let secret_key = serde_yaml::Value::String("secret".into());
+    let needs_redaction = mapping
+        .get(&secret_key)
+        .and_then(|v| match v {
+            serde_yaml::Value::Null => None,
+            serde_yaml::Value::String(s) if s.is_empty() => None,
+            _ => Some(()),
+        })
+        .is_some();
+    if !needs_redaction {
+        return Ok((raw.to_owned(), false));
+    }
+    mapping.insert(secret_key, serde_yaml::Value::String("[REDACTED]".into()));
+    let yaml = serde_yaml::to_string(&value).map_err(storage_error)?;
+    Ok((yaml, true))
 }
 
 #[cfg(test)]
@@ -211,5 +260,43 @@ mod tests {
         assert_ne!(store.preview_digest().unwrap(), preview.baseline);
         drop(preview);
         assert!(!preview_path.exists());
+    }
+
+    #[test]
+    fn read_runtime_yaml_redacts_non_empty_secret_and_keeps_valid_yaml() {
+        let dir = TestDir::new("runtime-redact");
+        let mut store = FileProfileStore::open(&dir.0).unwrap();
+        let id = ProfileId::parse("daily").unwrap();
+        store
+            .import(
+                profile("daily", UpdatePolicy::Manual),
+                "mixed-port: 7897\nrules:\n  - MATCH,DIRECT\n",
+            )
+            .unwrap();
+        assert_eq!(
+            store.read_runtime_yaml_redacted().unwrap_err().code,
+            ErrorCode::NotFound
+        );
+
+        store
+            .materialize_runtime(&id, "127.0.0.1:9090".parse().unwrap(), "super-secret-token")
+            .unwrap();
+        let (yaml, modified_at, redacted) = store.read_runtime_yaml_redacted().unwrap();
+        assert!(redacted);
+        assert!(modified_at.is_some());
+        assert!(!yaml.contains("super-secret-token"));
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(parsed["secret"].as_str(), Some("[REDACTED]"));
+        assert_eq!(parsed["mixed-port"].as_u64(), Some(7897));
+
+        // When internal socket is set and external controller is disabled, secret is empty -> not redacted.
+        store.set_internal_socket(dir.0.join("mihomo.sock"));
+        store
+            .materialize_runtime(&id, "127.0.0.1:9090".parse().unwrap(), "unused-loopback")
+            .unwrap();
+        let (yaml_empty, _, redacted_empty) = store.read_runtime_yaml_redacted().unwrap();
+        assert!(!redacted_empty);
+        let parsed_empty: serde_yaml::Value = serde_yaml::from_str(&yaml_empty).unwrap();
+        assert_eq!(parsed_empty["secret"].as_str(), Some(""));
     }
 }

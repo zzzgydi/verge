@@ -225,6 +225,8 @@ pub enum AppCommand {
     GetMergedProfileYaml {
         id: ProfileId,
     },
+    GetRuntimeConfigYaml,
+    RevealRuntimeConfig,
     AuditRuntimeConfig,
     GetRecentLogs {
         level: Option<String>,
@@ -365,6 +367,7 @@ pub enum AppCommandOutput {
         id: ProfileId,
         yaml: String,
     },
+    RuntimeConfigYaml(RuntimeConfigSnapshot),
     PinnedRule {
         rule: String,
     },
@@ -395,6 +398,20 @@ pub struct MergePreviewDiff {
     pub changed_keys: Vec<String>,
     pub changes: Vec<MergeKeyChange>,
     pub note: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeConfigSnapshot {
+    pub yaml: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<ProfileId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_name: Option<String>,
+    pub core_running: bool,
+    pub secret_redacted: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1047,6 +1064,8 @@ impl AppCommand {
             | Self::PreviewMergeDiff { .. }
             | Self::PreviewPinConnectionRule { .. }
             | Self::GetMergedProfileYaml { .. }
+            | Self::GetRuntimeConfigYaml
+            | Self::RevealRuntimeConfig
             | Self::AuditRuntimeConfig
             | Self::GetRecentLogs { .. }
             | Self::CheckAppUpdate => CommandRisk::ReadOnly,

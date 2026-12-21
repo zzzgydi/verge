@@ -407,6 +407,18 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                             ),
                     )
                     .child(
+                        Button::new("open-runtime-sheet")
+                            .debug_selector(|| "open-runtime-sheet".into())
+                            .label(tr(lang, "profiles.runtime_config"))
+                            .small()
+                            .h(px(crate::appearance::metrics::COMPACT_CONTROL))
+                            .outline()
+                            .loading(view.is_pending(&["runtime_config_yaml"]))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_runtime_sheet(window, cx)
+                            })),
+                    )
+                    .child(
                         Button::new("open-import-dialog")
                             .label(tr(lang, "profiles.import"))
                             .icon(IconName::Plus)

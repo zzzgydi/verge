@@ -1,11 +1,14 @@
 use crate::{
+    appearance,
     domain::{AppCommand, AppCommandOutput, AppError, ErrorCode, ProfileId},
+    format,
     i18n::{self, tr},
+    pages::components::status_pill,
     ui::{UiAction, UiResponse, UiResponseEnvelope},
-    view::{MainView, SheetState},
+    view::{MainView, RuntimeSheetMeta, SheetState},
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::DialogButtonProps,
     h_flex,
@@ -13,7 +16,7 @@ use gpui_kit::component::{
     notification::Notification,
     v_flex,
 };
-use gpui_kit::*;
+use gpui_kit::{prelude::FluentBuilder as _, *};
 
 impl MainView {
     pub fn open_yaml_sheet(&mut self, id: ProfileId, window: &mut Window, cx: &mut Context<Self>) {
@@ -148,6 +151,8 @@ impl MainView {
                 self.fail_yaml_sheet(&error, window, cx);
             } else if self.sheet_state.read(cx).pending_merge {
                 self.fail_merge_sheet(&error, window, cx);
+            } else if self.sheet_state.read(cx).pending_runtime {
+                self.fail_runtime_sheet(&error, window, cx);
             } else {
                 self.fail_merged_sheet(&error, window, cx);
             }
@@ -209,6 +214,34 @@ impl MainView {
                         }
                     }
                     Err(error) => self.fail_merged_sheet(error, window, cx),
+                }
+            }
+            AppCommand::GetRuntimeConfigYaml if self.sheet_state.read(cx).pending_runtime => {
+                match result {
+                    Ok(result) => {
+                        if let AppCommandOutput::RuntimeConfigYaml(snapshot) = &result.output {
+                            let profile_name = snapshot
+                                .profile_name
+                                .clone()
+                                .or_else(|| snapshot.profile_id.as_ref().map(|id| id.as_str().to_owned()));
+                            self.sheet_state.update(cx, |state, cx| {
+                                state.pending_runtime = false;
+                                state.runtime_missing = false;
+                                state.runtime_meta = Some(RuntimeSheetMeta {
+                                    path: snapshot.path.clone(),
+                                    modified_at: snapshot.modified_at,
+                                    profile_name,
+                                    core_running: snapshot.core_running,
+                                    secret_redacted: snapshot.secret_redacted,
+                                });
+                                cx.notify();
+                            });
+                            self.runtime_editor.update(cx, |editor, cx| {
+                                editor.set_value(snapshot.yaml.clone(), window, cx)
+                            });
+                        }
+                    }
+                    Err(error) => self.fail_runtime_sheet(error, window, cx),
                 }
             }
             _ => {}
@@ -498,5 +531,235 @@ impl MainView {
                 cx,
             )
         });
+    }
+
+    /// 打开实际传给 Mihomo 的运行配置（runtime-config.yaml）只读抽屉。
+    pub fn open_runtime_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.script_editor = None;
+        let lang = self.lang();
+        self.sheet_state.update(cx, |state, cx| {
+            *state = SheetState {
+                pending_runtime: true,
+                ..Default::default()
+            };
+            cx.notify();
+        });
+        self.runtime_editor.update(cx, |editor, cx| {
+            editor.set_value(tr(lang, "sheet.runtime.loading"), window, cx)
+        });
+        let sheet_state = self.sheet_state.clone();
+        let editor = self.runtime_editor.clone();
+        let view = cx.entity();
+        let mono = cx.theme().mono_font_family.clone();
+        window.open_sheet(cx, move |sheet, _, cx| {
+            let state = sheet_state.read(cx);
+            let loading = state.pending_runtime;
+            let missing = state.runtime_missing;
+            let meta = state.runtime_meta.clone();
+            let has_file = meta.is_some() && !missing;
+            let editor = editor.clone();
+            let view = view.clone();
+            let mono = mono.clone();
+            sheet
+                .title(tr(lang, "sheet.runtime.title"))
+                .size(rems(36.))
+                .on_close({
+                    let sheet_state = sheet_state.clone();
+                    move |_, _, cx| {
+                        sheet_state.update(cx, |state, _| *state = SheetState::default())
+                    }
+                })
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .gap_3()
+                        .when_some(meta, |body, meta| {
+                            let status_color = if meta.core_running {
+                                cx.theme().success
+                            } else {
+                                cx.theme().muted_foreground
+                            };
+                            let status_label = tr(
+                                lang,
+                                if meta.core_running {
+                                    "sheet.runtime.running"
+                                } else {
+                                    "sheet.runtime.stopped"
+                                },
+                            );
+                            let profile_text = meta
+                                .profile_name
+                                .as_deref()
+                                .unwrap_or_else(|| tr(lang, "sheet.runtime.no_profile"));
+                            let updated_text = meta
+                                .modified_at
+                                .map(|ts| format::updated_at(lang, ts))
+                                .unwrap_or_else(|| tr(lang, "profiles.never_updated").to_owned());
+                            body.child(
+                                v_flex()
+                                    .p_3()
+                                    .gap_1p5()
+                                    .rounded(px(8.))
+                                    .bg(appearance::well_background(cx))
+                                    .border_1()
+                                    .border_color(cx.theme().border.opacity(0.8))
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .justify_between()
+                                            .flex_wrap()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_medium()
+                                                    .child(format!(
+                                                        "{}: {profile_text}",
+                                                        tr(lang, "sheet.runtime.active_profile")
+                                                    )),
+                                            )
+                                            .child(status_pill(status_color, status_label, cx)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .font_features(appearance::tabular_nums())
+                                            .child(format!(
+                                                "{}: {updated_text}",
+                                                tr(lang, "sheet.runtime.generated_at")
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_family(mono.clone())
+                                            .text_color(cx.theme().muted_foreground)
+                                            .truncate()
+                                            .child(meta.path),
+                                    )
+                                    .when(meta.secret_redacted, |box_el| {
+                                        box_el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(tr(lang, "sheet.runtime.redacted_note")),
+                                        )
+                                    }),
+                            )
+                        })
+                        .when(missing && !loading, |body| {
+                            body.child(
+                                div()
+                                    .p_4()
+                                    .rounded(px(8.))
+                                    .bg(appearance::well_background(cx))
+                                    .border_1()
+                                    .border_color(cx.theme().border.opacity(0.8))
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(tr(lang, "sheet.runtime.not_generated")),
+                            )
+                        })
+                        .when(!missing || loading, |body| {
+                            body.child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .font_family(mono)
+                                    .text_xs()
+                                    .child(Editor::new(&editor).readonly(true).h_full()),
+                            )
+                        }),
+                )
+                .footer(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("reveal-runtime-config")
+                                .label(tr(lang, "sheet.runtime.reveal"))
+                                .ghost()
+                                .disabled(loading || !has_file)
+                                .on_click({
+                                    let view = view.clone();
+                                    move |_, _, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.dispatch(UiAction::RevealRuntimeConfig, cx);
+                                        });
+                                    }
+                                }),
+                        )
+                        .child(
+                            Button::new("refresh-runtime-config")
+                                .label(tr(lang, "common.refresh"))
+                                .ghost()
+                                .disabled(loading)
+                                .on_click({
+                                    let view = view.clone();
+                                    move |_, window, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.refresh_runtime_sheet(window, cx);
+                                        });
+                                    }
+                                }),
+                        )
+                        .child(
+                            Button::new("copy-runtime-config")
+                                .label(tr(lang, "common.copy"))
+                                .primary()
+                                .disabled(loading || !has_file)
+                                .on_click({
+                                    let editor = editor.clone();
+                                    move |_, window, cx| {
+                                        let yaml = editor.read(cx).value().to_string();
+                                        cx.write_to_clipboard(ClipboardItem::new_string(yaml));
+                                        window.push_notification(
+                                            Notification::success(tr(lang, "common.copied")),
+                                            cx,
+                                        );
+                                    }
+                                }),
+                        ),
+                )
+        });
+        self.load_profile_sheet(UiAction::LoadRuntimeConfigYaml, window, cx);
+    }
+
+    fn refresh_runtime_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sheet_state.update(cx, |state, cx| {
+            state.pending_runtime = true;
+            cx.notify();
+        });
+        self.load_profile_sheet(UiAction::LoadRuntimeConfigYaml, window, cx);
+    }
+
+    pub fn fail_runtime_sheet(
+        &mut self,
+        error: &AppError,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let not_found = error.code == ErrorCode::NotFound;
+        self.sheet_state.update(cx, |state, cx| {
+            state.pending_runtime = false;
+            state.runtime_meta = None;
+            state.runtime_missing = not_found;
+            cx.notify();
+        });
+        if !not_found {
+            self.runtime_editor.update(cx, |editor, cx| {
+                editor.set_value(
+                    i18n::fmt_load_failed(
+                        self.lang(),
+                        "sheet.runtime.load_failed",
+                        &error.message,
+                    ),
+                    window,
+                    cx,
+                )
+            });
+        }
     }
 }
