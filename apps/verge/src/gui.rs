@@ -144,6 +144,7 @@ pub fn run() {
     });
     application.run(|cx| {
         gpui_kit::init(cx);
+        sync_system_reduce_motion(cx);
         set_app_menus(Lang::En, cx);
         cx.bind_keys([
             KeyBinding::new("cmd-q", QuitVerge, None),
@@ -658,3 +659,60 @@ fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
         UiResponse::Optimization { .. } => None,
     }
 }
+
+#[cfg(target_os = "macos")]
+struct ReduceMotionObserver(
+    objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>,
+);
+
+#[cfg(target_os = "macos")]
+impl Drop for ReduceMotionObserver {
+    fn drop(&mut self) {
+        unsafe {
+            objc2_app_kit::NSWorkspace::sharedWorkspace()
+                .notificationCenter()
+                .removeObserver((*self.0).as_ref());
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sync_system_reduce_motion(cx: &mut App) {
+    use objc2_app_kit::{NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification};
+    use objc2_foundation::{NSNotification, NSOperationQueue};
+
+    let workspace = NSWorkspace::sharedWorkspace();
+    cx.set_reduce_motion(workspace.accessibilityDisplayShouldReduceMotion());
+
+    let (sender, mut receiver) = futures::channel::mpsc::unbounded::<bool>();
+    let block = block2::RcBlock::new(move |_notification: std::ptr::NonNull<NSNotification>| {
+        let reduce_motion = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+        let _ = sender.unbounded_send(reduce_motion);
+    });
+    let main_queue = NSOperationQueue::mainQueue();
+    let observer = unsafe {
+        workspace
+            .notificationCenter()
+            .addObserverForName_object_queue_usingBlock(
+                Some(NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification),
+                None,
+                Some(&main_queue),
+                &block,
+            )
+    };
+    let mut guard = Some(ReduceMotionObserver(observer));
+    cx.on_app_quit(move |_| {
+        guard.take();
+        async {}
+    })
+    .detach();
+    cx.spawn(async move |cx| {
+        while let Some(reduce_motion) = receiver.next().await {
+            cx.update(|cx| cx.set_reduce_motion(reduce_motion));
+        }
+    })
+    .detach();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sync_system_reduce_motion(_cx: &mut App) {}
