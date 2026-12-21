@@ -101,12 +101,12 @@ TUN starts off after an application restart.
 - macOS 15 or newer for development and for the application bundle, following GPUI Kit's current requirements.
 - Apple Silicon for the current `.app` packaging flow.
 - Xcode Command Line Tools.
-- Rust `1.97.1` with `rustfmt` and `clippy`.
+- Rust `1.98.0` with `rustfmt` and `clippy`.
 - The pinned Mihomo arm64 binary (prepared by `make mihomo`) for real contract tests.
 
 ```bash
 xcode-select --install
-rustup toolchain install 1.97.1 --component rustfmt --component clippy
+rustup toolchain install 1.98.0 --component rustfmt --component clippy
 ```
 
 ## Development
@@ -204,7 +204,7 @@ Build a local Release app, drag-to-install DMG, and updater ZIP with one command
 make release
 ```
 
-This prepares and verifies the pinned Mihomo binary, uses Rust `1.97.1` with
+This prepares and verifies the pinned Mihomo binary, uses Rust `1.98.0` with
 `--release --locked` for the application and helper, strips local symbols from
 the bundled Rust binaries, and signs the app for local use. Cargo's original
 binaries remain available for profiling. Mihomo keeps its upstream signature
@@ -280,10 +280,10 @@ Real Mihomo contract tests are ignored by default:
 
 ```bash
 MIHOMO_BIN=/absolute/path/to/mihomo \
-  cargo +1.97.1 test -p verge --test mihomo_contract -- --ignored
+  cargo +1.98.0 test -p verge --test mihomo_contract -- --ignored
 
 MIHOMO_BIN=/absolute/path/to/mihomo \
-  cargo +1.97.1 test -p verge --test mihomo_runtime_contract -- --ignored
+  cargo +1.98.0 test -p verge --test mihomo_runtime_contract -- --ignored
 ```
 
 The binary must match the pinned executable checksum in `assets/mihomo/manifest.json`.

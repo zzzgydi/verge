@@ -15,7 +15,7 @@ The GUI provides Home, Proxies, Rules, Profiles, Connections, Logs, and Settings
 owns the native tray, Mihomo lifecycle, persistence, and long-lived system state.
 
 ```bash
-cargo +1.97.1 check -p verge --all-targets
+cargo +1.98.0 check -p verge --all-targets
 make dev
 ```
 

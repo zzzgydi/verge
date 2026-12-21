@@ -76,12 +76,12 @@ IPv6 路由前需先关闭 TUN。关闭 IPv6 时，IPv6 流量不由 TUN 接管�
 - 开发环境和应用包均要求 macOS 15 或更高版本，与当前 GPUI Kit 的要求一致。
 - 当前 `.app` 打包流程要求 Apple Silicon。
 - Xcode Command Line Tools。
-- Rust `1.97.1`，并安装 `rustfmt` 和 `clippy`。
+- Rust `1.98.0`，并安装 `rustfmt` 和 `clippy`。
 - 真实契约测试需要与 manifest 匹配的 Mihomo arm64 二进制，可用 `make mihomo` 准备。
 
 ```bash
 xcode-select --install
-rustup toolchain install 1.97.1 --component rustfmt --component clippy
+rustup toolchain install 1.98.0 --component rustfmt --component clippy
 ```
 
 ## 开发
@@ -171,7 +171,7 @@ make dev
 make release
 ```
 
-命令会自动准备并校验固定版本的 Mihomo，使用 Rust `1.97.1` 和
+命令会自动准备并校验固定版本的 Mihomo，使用 Rust `1.98.0` 和
 `--release --locked` 构建主程序及 helper，移除包内 Rust 二进制的局部符号，
 再签名应用。Cargo 原始产物保留，方便性能分析。Mihomo 保留上游签名和固定
 SHA-256；helper 的摘要在签名完成后生成。
@@ -241,10 +241,10 @@ make release
 
 ```bash
 MIHOMO_BIN=/absolute/path/to/mihomo \
-  cargo +1.97.1 test -p verge --test mihomo_contract -- --ignored
+  cargo +1.98.0 test -p verge --test mihomo_contract -- --ignored
 
 MIHOMO_BIN=/absolute/path/to/mihomo \
-  cargo +1.97.1 test -p verge --test mihomo_runtime_contract -- --ignored
+  cargo +1.98.0 test -p verge --test mihomo_runtime_contract -- --ignored
 ```
 
 传入的二进制必须符合 `assets/mihomo/manifest.json` 中记录的摘要。
