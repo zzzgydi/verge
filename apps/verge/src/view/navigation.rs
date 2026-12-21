@@ -1,14 +1,31 @@
 use super::*;
+use crate::kubai_icons::{KubaiLineIcon, SidebarIconSlot, kubai_line_icon};
 
-pub(crate) const ENTRIES: [(Page, &str, IconName); 7] = [
-    (Page::Home, "home.title", IconName::LayoutDashboard),
-    (Page::Proxies, "proxies.title", IconName::Globe),
-    (Page::Profiles, "profiles.title", IconName::File),
-    (Page::Rules, "rules.title", IconName::BookOpen),
-    (Page::Connections, "connections.title", IconName::Network),
-    (Page::Logs, "logs.title", IconName::SquareTerminal),
-    (Page::Settings, "settings.title", IconName::Settings),
+pub(crate) const ENTRIES: [(Page, &str, KubaiLineIcon); 7] = [
+    (Page::Home, "home.title", KubaiLineIcon::LayoutDashboard),
+    (Page::Proxies, "proxies.title", KubaiLineIcon::Globe),
+    (Page::Profiles, "profiles.title", KubaiLineIcon::FileText),
+    (Page::Rules, "rules.title", KubaiLineIcon::BookOpen),
+    (
+        Page::Connections,
+        "connections.title",
+        KubaiLineIcon::Network,
+    ),
+    (Page::Logs, "logs.title", KubaiLineIcon::SquareTerminal),
+    (Page::Settings, "settings.title", KubaiLineIcon::Settings),
 ];
+
+pub(crate) const fn icon_for_page(page: Page) -> KubaiLineIcon {
+    match page {
+        Page::Home => KubaiLineIcon::LayoutDashboard,
+        Page::Proxies => KubaiLineIcon::Globe,
+        Page::Profiles => KubaiLineIcon::FileText,
+        Page::Rules => KubaiLineIcon::BookOpen,
+        Page::Connections => KubaiLineIcon::Network,
+        Page::Logs => KubaiLineIcon::SquareTerminal,
+        Page::Settings => KubaiLineIcon::Settings,
+    }
+}
 
 pub(crate) fn key_bindings(modifier: &str) -> Vec<KeyBinding> {
     let page_bindings = ENTRIES.iter().enumerate().map(|(index, (page, _, _))| {
@@ -48,10 +65,22 @@ fn reveal(element: Div, id: impl Into<ElementId>, expanded: f32) -> impl IntoEle
 impl MainView {
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_collapsed = !self.sidebar_collapsed;
+        let toggle_icon = if self.sidebar_collapsed {
+            KubaiLineIcon::PanelLeftOpen
+        } else {
+            KubaiLineIcon::PanelLeftClose
+        };
+        self.sidebar_icons.update(cx, |icons, cx| {
+            icons.trigger_play(SidebarIconSlot::SidebarToggle, toggle_icon, cx);
+        });
         cx.notify();
     }
 
-    pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sidebar_icons.update(cx, |icons, cx| {
+            icons.begin_frame(window, cx);
+        });
+
         let collapsed = self.sidebar_collapsed;
         let expanded = if collapsed { 0. } else { 1. };
         let lang = self.lang();
@@ -68,6 +97,16 @@ impl MainView {
                 );
             }
             let active = self.state.page == page;
+            let slot = SidebarIconSlot::Nav(page);
+            let hovered = self.sidebar_icons.read(cx).is_hovered(slot);
+            let icon_color = if active {
+                cx.theme().sidebar_accent_foreground
+            } else if hovered {
+                cx.theme().foreground
+            } else {
+                cx.theme().sidebar_foreground
+            };
+            let icons_for_hover = self.sidebar_icons.clone();
             let button = Button::new(format!("nav-{page:?}"))
                 .debug_selector(move || format!("nav-{page:?}"))
                 .ghost()
@@ -90,12 +129,12 @@ impl MainView {
                         .w_full()
                         .min_w_0()
                         .overflow_hidden()
-                        .child(Icon::new(icon).size(px(17.)).flex_shrink_0().text_color(
-                            if active {
-                                cx.theme().primary
-                            } else {
-                                cx.theme().sidebar_foreground
-                            },
+                        .child(kubai_line_icon(
+                            self.sidebar_icons.clone(),
+                            slot,
+                            icon,
+                            px(17.),
+                            icon_color,
                         ))
                         .child(reveal(
                             div()
@@ -127,20 +166,47 @@ impl MainView {
                 })
                 .tooltip(tr(lang, label))
                 .on_click(cx.listener(move |this, _, _, cx| this.navigate(page, cx)));
-            navigation =
-                navigation.child(div().relative().w_full().child(button).when(active, |row| {
-                    row.child(
-                        div()
-                            .absolute()
-                            .left(px(2.))
-                            .top(px(9.))
-                            .bottom(px(9.))
-                            .w(px(3.))
-                            .rounded_full()
-                            .bg(cx.theme().primary),
-                    )
-                }));
+            navigation = navigation.child(
+                div()
+                    .id(SharedString::from(format!("nav-row-{page:?}")))
+                    .relative()
+                    .w_full()
+                    .on_hover(move |is_hovered, window, cx| {
+                        let window_active = window.is_window_active();
+                        icons_for_hover.update(cx, |icons, cx| {
+                            icons.set_hovered(slot, icon, *is_hovered, window_active, cx);
+                        });
+                    })
+                    .child(button)
+                    .when(active, |row| {
+                        row.child(
+                            div()
+                                .absolute()
+                                .left(px(2.))
+                                .top(px(9.))
+                                .bottom(px(9.))
+                                .w(px(3.))
+                                .rounded_full()
+                                .bg(cx.theme().primary),
+                        )
+                    }),
+            );
         }
+
+        let toggle_slot = SidebarIconSlot::SidebarToggle;
+        let toggle_icon = if collapsed {
+            KubaiLineIcon::PanelLeftOpen
+        } else {
+            KubaiLineIcon::PanelLeftClose
+        };
+        let toggle_hovered = self.sidebar_icons.read(cx).is_hovered(toggle_slot);
+        let toggle_color = if toggle_hovered {
+            cx.theme().foreground
+        } else {
+            cx.theme().sidebar_foreground
+        };
+        let icons_for_toggle = self.sidebar_icons.clone();
+
         v_flex()
             .id("verge-sidebar")
             .debug_selector(|| "verge-sidebar".into())
@@ -198,21 +264,40 @@ impl MainView {
                         expanded,
                     ))
                     .child(
-                        Button::new("sidebar-toggle")
-                            .debug_selector(|| "sidebar-toggle".into())
-                            .ghost()
-                            .small()
-                            .size(px(32.))
-                            .accessibility_label(tr(lang, "sidebar.toggle"))
-                            .tooltip(tr(lang, "sidebar.toggle"))
-                            .icon(if collapsed {
-                                IconName::PanelLeftOpen
-                            } else {
-                                IconName::PanelLeftClose
+                        div()
+                            .id("sidebar-toggle-hover")
+                            .on_hover(move |is_hovered, window, cx| {
+                                let window_active = window.is_window_active();
+                                icons_for_toggle.update(cx, |icons, cx| {
+                                    icons.set_hovered(
+                                        toggle_slot,
+                                        toggle_icon,
+                                        *is_hovered,
+                                        window_active,
+                                        cx,
+                                    );
+                                });
                             })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_sidebar(cx);
-                            })),
+                            .child(
+                                Button::new("sidebar-toggle")
+                                    .debug_selector(|| "sidebar-toggle".into())
+                                    .ghost()
+                                    .small()
+                                    .p_0()
+                                    .size(px(32.))
+                                    .accessibility_label(tr(lang, "sidebar.toggle"))
+                                    .tooltip(tr(lang, "sidebar.toggle"))
+                                    .child(kubai_line_icon(
+                                        self.sidebar_icons.clone(),
+                                        toggle_slot,
+                                        toggle_icon,
+                                        px(16.),
+                                        toggle_color,
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_sidebar(cx);
+                                    })),
+                            ),
                     ),
             )
             .child(navigation)

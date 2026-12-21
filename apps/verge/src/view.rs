@@ -118,6 +118,7 @@ pub struct MainView {
     /// 点击“预览导入”后等待预览结果再打开确认弹窗的设置文件路径。
     pub pending_settings_import: Option<String>,
     focus_handle: FocusHandle,
+    pub(crate) sidebar_icons: Entity<crate::kubai_icons::KubaiSidebarIcons>,
     sidebar_collapsed: bool,
     applied_theme: Option<ThemeMode>,
     /// 已同步进日志缓冲输入框的值；外部变更（如导入设置）与输入框不一致时回填。
@@ -152,9 +153,13 @@ impl MainView {
         })
         .detach();
         cx.observe_window_activation(window, |view, window, cx| {
-            if window.is_window_active() {
+            let active = window.is_window_active();
+            if active {
                 view.resume_tailscale_login(cx);
             }
+            view.sidebar_icons.update(cx, |icons, cx| {
+                icons.set_window_active(active, cx);
+            });
         })
         .detach();
         let actions = cx.entity().downgrade();
@@ -173,6 +178,10 @@ impl MainView {
             },
         );
         let focus_handle = cx.focus_handle();
+        let initial_window_active = window.is_window_active();
+        let sidebar_icons =
+            cx.new(|cx| crate::kubai_icons::KubaiSidebarIcons::new(initial_window_active, cx));
+        let sidebar_icons_subscription = cx.observe(&sidebar_icons, |_, _, cx| cx.notify());
         // 窗口级键盘路径（页面切换、刷新）挂在这个焦点上。
         focus_handle.focus(window, cx);
         let log_limit = cx.new(|cx| {
@@ -279,12 +288,17 @@ impl MainView {
             profile_import: cx.new(|_| pages::profiles::ImportDialogState::default()),
             settings_category: pages::settings::SettingsCategory::General,
             focus_handle,
+            sidebar_icons,
             sidebar_collapsed: false,
             applied_theme: None,
             log_limit_applied: None,
             global_hotkey_applied: None,
             placeholders_lang: Some(lang),
-            _subscriptions: vec![log_limit_subscription, column_subscription],
+            _subscriptions: vec![
+                log_limit_subscription,
+                column_subscription,
+                sidebar_icons_subscription,
+            ],
             next_request_id: 1,
             next_operation_id: 1,
         }
@@ -483,8 +497,7 @@ impl MainView {
             UiAction::Optimization(
                 crate::optimization::Command::ConfigureFailover { .. }
                     | crate::optimization::Command::RevertFailover { .. }
-            )
-                | UiAction::UpdateNetworkScenes(_)
+            ) | UiAction::UpdateNetworkScenes(_)
         ) && !self
             .state
             .daemon_capabilities
@@ -776,6 +789,13 @@ impl MainView {
 
     /// 切换页面，并触发该页需要的首批数据加载。
     pub fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.sidebar_icons.update(cx, |icons, cx| {
+            icons.trigger_play(
+                crate::kubai_icons::SidebarIconSlot::Nav(page),
+                navigation::icon_for_page(page),
+                cx,
+            );
+        });
         self.dispatch(UiAction::Navigate(page), cx);
         if page == Page::Connections {
             self.sync_connections(cx);
@@ -814,6 +834,8 @@ impl MainView {
             self.applied_theme = Some(mode);
             Theme::change(mode, Some(window), cx);
             crate::appearance::apply(mode, cx);
+            self.sidebar_icons
+                .update(cx, |icons, _| icons.clear_cache());
         }
     }
 
@@ -920,7 +942,7 @@ impl Render for MainView {
                     .min_h_0()
                     .pr(px(crate::appearance::metrics::WINDOW_INSET))
                     .pb(px(crate::appearance::metrics::WINDOW_INSET))
-                    .child(self.sidebar(cx))
+                    .child(self.sidebar(window, cx))
                     .child(
                         v_flex()
                             .flex_1()
