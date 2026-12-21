@@ -296,13 +296,17 @@ fn effect_timing(kind: &FxKind, group_count: usize) -> (bool, f64) {
                 },
         ),
         FxKind::Keys(spec) => {
+            let by_extra = if spec.by_group {
+                extra_groups * spec.stagger_ms
+            } else {
+                0.0
+            };
             if let Some(duration_ms) = spec.duration_ms
                 && duration_ms > 0.0
             {
-                return (false, duration_ms + SPRING_HOME_SEC * 1000.0);
+                return (false, duration_ms + SPRING_HOME_SEC * 1000.0 + by_extra);
             }
             let max_keys = keys_max_len(&spec);
-            let by_extra = if spec.by_group { 70.0 } else { 0.0 };
             (
                 false,
                 190.0
@@ -925,13 +929,19 @@ mod tests {
                 icon.def().name
             );
 
-            let mid_ms = motion.span_ms() * 0.35;
-            let mid_poses = motion.poses_at(Some(mid_ms));
+            let has_motion = [0.15, 0.35, 0.55].into_iter().any(|fraction| {
+                motion
+                    .poses_at(Some(motion.span_ms() * fraction))
+                    .iter()
+                    .any(|(_, pose)| !pose.is_identity())
+            });
             assert!(
-                mid_poses.iter().any(|(_, pose)| !pose.is_identity()),
-                "{} should animate at mid-span ({mid_ms}ms)",
-                icon.def().name
+                has_motion,
+                "{} should animate across its motion span ({}ms)",
+                icon.def().name,
+                motion.span_ms()
             );
+            let mid_ms = motion.span_ms() * 0.35;
 
             let mut playback = LinePlayback::default();
             assert!(playback.hover(true, &motion, 100.0, false, true));

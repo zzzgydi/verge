@@ -12,5 +12,7 @@ pub mod motion;
 pub mod render;
 pub mod schema;
 
-pub use data::KubaiLineIcon;
+pub use data::{KUBAI_ASSET_PATHS, KubaiLineIcon, resolve_asset_path};
 pub use element::{KubaiSidebarIcons, SidebarIconSlot, kubai_line_icon};
+pub use render::build_static_svg;
+pub use schema::DEFAULT_STROKE_WIDTH;

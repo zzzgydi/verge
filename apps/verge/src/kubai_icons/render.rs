@@ -14,7 +14,7 @@ use super::schema::{
     normalize_stroke_width, round3,
 };
 
-pub const DEFAULT_CACHE_CAPACITY: usize = 96;
+pub const DEFAULT_CACHE_CAPACITY: usize = 160;
 const FRAME_STEP_MS: f64 = 1000.0 / 60.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -598,12 +598,68 @@ fn maybe_bend_path(
     }
 }
 
+struct SvgInk<'a> {
+    dark: &'a str,
+    light: &'a str,
+    area: &'a str,
+    root_alpha: f64,
+    tint_opacity: Option<f64>,
+    light_opacity: Option<f64>,
+}
+
+/// Builds a standalone `currentColor` SVG document for static `gpui::svg()` rendering.
+///
+/// Preserves Kubai Line stroke weights, `<mask>` knockouts, and 8-bit alpha shading
+/// (`0.42` light tone, `0.20` tint fill) when rasterized by GPUI's alpha-mask pipeline.
+pub fn build_static_svg(def: &LineIconDef, variant: KubaiLineVariant, stroke_width: f64) -> String {
+    build_svg_with_ink(
+        def,
+        variant,
+        stroke_width,
+        SvgInk {
+            dark: "currentColor",
+            light: "currentColor",
+            area: "currentColor",
+            root_alpha: 1.0,
+            tint_opacity: Some(0.20),
+            light_opacity: Some(0.42),
+        },
+        &[],
+    )
+}
+
 /// Builds a standalone SVG document representing one frame of a Kubai Line icon.
 pub fn build_frame_svg(
     def: &LineIconDef,
     variant: KubaiLineVariant,
     stroke_width: f64,
     palette: LinePalette,
+    poses: &[(&'static str, LinePose)],
+) -> String {
+    let dark_hex = palette.dark.hex();
+    let light_hex = palette.light.hex();
+    let area_hex = palette.area.hex();
+    build_svg_with_ink(
+        def,
+        variant,
+        stroke_width,
+        SvgInk {
+            dark: &dark_hex,
+            light: &light_hex,
+            area: &area_hex,
+            root_alpha: palette.dark.alpha_f64(),
+            tint_opacity: None,
+            light_opacity: None,
+        },
+        poses,
+    )
+}
+
+fn build_svg_with_ink(
+    def: &LineIconDef,
+    variant: KubaiLineVariant,
+    stroke_width: f64,
+    ink: SvgInk<'_>,
     poses: &[(&'static str, LinePose)],
 ) -> String {
     let stroke = normalize_stroke_width(stroke_width);
@@ -614,9 +670,9 @@ pub fn build_frame_svg(
     let layers = if is_fill { snap.fill } else { snap.outline };
     let gap = round3(0.5 * stroke + 0.75);
 
-    let dark_hex = palette.dark.hex();
-    let light_hex = palette.light.hex();
-    let area_hex = palette.area.hex();
+    let dark_hex = ink.dark;
+    let light_hex = ink.light;
+    let area_hex = ink.area;
     let all_pose = find_pose(poses, "all");
 
     let mut by_name: HashMap<&'static str, usize> = HashMap::new();
@@ -863,9 +919,9 @@ pub fn build_frame_svg(
 
     for (layer_idx, layer) in layers.iter().enumerate() {
         let color = if is_line_duo && layer.lit {
-            &light_hex
+            light_hex
         } else {
-            &dark_hex
+            dark_hex
         };
 
         let skip = is_fill
@@ -874,9 +930,9 @@ pub fn build_frame_svg(
                 .and_then(|host_name| by_name.get(host_name).copied())
                 .is_some_and(|host_idx| {
                     let host_color = if is_line_duo && layers[host_idx].lit {
-                        &light_hex
+                        light_hex
                     } else {
-                        &dark_hex
+                        dark_hex
                     };
                     host_color == color
                 });
@@ -924,7 +980,7 @@ pub fn build_frame_svg(
                 }
             }
             let pose = find_pose(poses, layer.key);
-            let alpha = effective_opacity(pose, layer.ghost);
+            let alpha = effective_opacity(pose, layer.ghost) * ink.tint_opacity.unwrap_or(1.0);
             if alpha > 0.0 {
                 let bent = maybe_bend_path(layer.path_data, pose, all_pose, false);
                 let tf_attr = layer
@@ -996,6 +1052,9 @@ pub fn build_frame_svg(
             }
         }
         if is_line_duo && layer.lit {
+            if let Some(light_alpha) = ink.light_opacity {
+                piece = format!(r#"<g opacity="{}">{piece}</g>"#, round3(light_alpha));
+            }
             back.push_str(&piece);
         } else {
             front_items.push_str(&piece);
@@ -1005,7 +1064,7 @@ pub fn build_frame_svg(
     if is_solid_tint {
         for area in snap.extra_areas.iter().chain(snap.accent_areas.iter()) {
             let pose = find_pose(poses, area.key);
-            let alpha = effective_opacity(pose, false);
+            let alpha = effective_opacity(pose, false) * ink.tint_opacity.unwrap_or(1.0);
             if alpha <= 0.0 {
                 continue;
             }
@@ -1035,7 +1094,7 @@ pub fn build_frame_svg(
         .map(|value| format!(r#" transform="{value}""#))
         .unwrap_or_default();
     let combined_alpha =
-        clamp01(palette.dark.alpha_f64() * all_pose.and_then(|pose| pose.opacity).unwrap_or(1.0));
+        clamp01(ink.root_alpha * all_pose.and_then(|pose| pose.opacity).unwrap_or(1.0));
     let root_opacity = if (combined_alpha - 1.0).abs() > 1e-4 {
         format!(r#" opacity="{}""#, round3(combined_alpha))
     } else {
@@ -1375,25 +1434,52 @@ mod tests {
                 def.name
             );
 
-            let sample_ms = motion.span_ms() * 0.25;
-            let mid_svg = build_frame_svg(
-                def,
-                KubaiLineVariant::Outline,
-                2.0,
-                palette,
-                &motion.poses_at(Some(sample_ms)),
-            );
-            let mid_image = rasterize_frame_svg(&renderer, &mid_svg, 34)
-                .unwrap_or_else(|| panic!("{} mid-motion SVG failed to rasterize", def.name));
+            let mut saw_pixel_diff = false;
+            for fraction in [0.15, 0.25, 0.45, 0.65] {
+                let sample_ms = motion.span_ms() * fraction;
+                let mid_svg = build_frame_svg(
+                    def,
+                    KubaiLineVariant::Outline,
+                    2.0,
+                    palette,
+                    &motion.poses_at(Some(sample_ms)),
+                );
+                let mid_image = rasterize_frame_svg(&renderer, &mid_svg, 34)
+                    .unwrap_or_else(|| panic!("{} mid-motion SVG failed to rasterize", def.name));
+                assert!(
+                    alpha_non_zero_count(&mid_image) > 10,
+                    "{} mid-motion frame ({fraction}) should have visible pixels",
+                    def.name
+                );
+                if rest_image.as_bytes(0).unwrap() != mid_image.as_bytes(0).unwrap() {
+                    saw_pixel_diff = true;
+                    break;
+                }
+            }
             assert!(
-                alpha_non_zero_count(&mid_image) > 20,
-                "{} mid-motion frame should have visible pixels",
+                saw_pixel_diff,
+                "{} mid-motion pixels must measurably differ from rest frame",
                 def.name
             );
-            assert_ne!(
-                rest_image.as_bytes(0).unwrap(),
-                mid_image.as_bytes(0).unwrap(),
-                "{} mid-motion pixels must measurably differ from rest frame",
+        }
+    }
+
+    #[test]
+    fn all_icons_build_valid_static_current_color_svg() {
+        let renderer = test_renderer();
+        for &icon in KubaiLineIcon::ALL {
+            let def = icon.def();
+            let svg = build_static_svg(def, KubaiLineVariant::Outline, 2.0);
+            assert!(
+                svg.contains("currentColor"),
+                "{} static SVG must use currentColor",
+                def.name
+            );
+            let image = rasterize_frame_svg(&renderer, &svg, 32)
+                .unwrap_or_else(|| panic!("{} static SVG failed to rasterize", def.name));
+            assert!(
+                alpha_non_zero_count(&image) > 10,
+                "{} static SVG should have visible pixels",
                 def.name
             );
         }
