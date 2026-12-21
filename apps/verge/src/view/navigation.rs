@@ -1,5 +1,5 @@
 use super::*;
-use crate::kubai_icons::{KubaiLineIcon, SidebarIconSlot, kubai_line_icon};
+use crate::kubai_icons::{KubaiIconSlot, KubaiLineIcon, kubai_line_icon};
 
 pub(crate) const ENTRIES: [(Page, &str, KubaiLineIcon); 7] = [
     (Page::Home, "home.title", KubaiLineIcon::LayoutDashboard),
@@ -70,17 +70,13 @@ impl MainView {
         } else {
             KubaiLineIcon::PanelLeftClose
         };
-        self.sidebar_icons.update(cx, |icons, cx| {
-            icons.trigger_play(SidebarIconSlot::SidebarToggle, toggle_icon, cx);
+        self.kubai_icons.update(cx, |icons, cx| {
+            icons.trigger_play(KubaiIconSlot::SidebarToggle, toggle_icon, cx);
         });
         cx.notify();
     }
 
-    pub(super) fn sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sidebar_icons.update(cx, |icons, cx| {
-            icons.begin_frame(window, cx);
-        });
-
+    pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let collapsed = self.sidebar_collapsed;
         let expanded = if collapsed { 0. } else { 1. };
         let lang = self.lang();
@@ -97,8 +93,8 @@ impl MainView {
                 );
             }
             let active = self.state.page == page;
-            let slot = SidebarIconSlot::Nav(page);
-            let hovered = self.sidebar_icons.read(cx).is_hovered(slot);
+            let slot = KubaiIconSlot::SidebarNav(page);
+            let hovered = self.kubai_icons.read(cx).is_hovered(slot);
             let icon_color = if active {
                 cx.theme().sidebar_accent_foreground
             } else if hovered {
@@ -106,7 +102,7 @@ impl MainView {
             } else {
                 cx.theme().sidebar_foreground
             };
-            let icons_for_hover = self.sidebar_icons.clone();
+            let icons_for_hover = self.kubai_icons.clone();
             let button = Button::new(format!("nav-{page:?}"))
                 .debug_selector(move || format!("nav-{page:?}"))
                 .ghost()
@@ -130,7 +126,7 @@ impl MainView {
                         .min_w_0()
                         .overflow_hidden()
                         .child(kubai_line_icon(
-                            self.sidebar_icons.clone(),
+                            self.kubai_icons.clone(),
                             slot,
                             icon,
                             px(17.),
@@ -193,19 +189,19 @@ impl MainView {
             );
         }
 
-        let toggle_slot = SidebarIconSlot::SidebarToggle;
+        let toggle_slot = KubaiIconSlot::SidebarToggle;
         let toggle_icon = if collapsed {
             KubaiLineIcon::PanelLeftOpen
         } else {
             KubaiLineIcon::PanelLeftClose
         };
-        let toggle_hovered = self.sidebar_icons.read(cx).is_hovered(toggle_slot);
+        let toggle_hovered = self.kubai_icons.read(cx).is_hovered(toggle_slot);
         let toggle_color = if toggle_hovered {
             cx.theme().foreground
         } else {
             cx.theme().sidebar_foreground
         };
-        let icons_for_toggle = self.sidebar_icons.clone();
+        let icons_for_toggle = self.kubai_icons.clone();
 
         v_flex()
             .id("verge-sidebar")
@@ -288,7 +284,7 @@ impl MainView {
                                     .accessibility_label(tr(lang, "sidebar.toggle"))
                                     .tooltip(tr(lang, "sidebar.toggle"))
                                     .child(kubai_line_icon(
-                                        self.sidebar_icons.clone(),
+                                        self.kubai_icons.clone(),
                                         toggle_slot,
                                         toggle_icon,
                                         px(16.),

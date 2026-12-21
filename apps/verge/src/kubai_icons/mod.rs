@@ -13,6 +13,9 @@ pub mod render;
 pub mod schema;
 
 pub use data::{KUBAI_ASSET_PATHS, KubaiLineIcon, resolve_asset_path};
-pub use element::{KubaiSidebarIcons, SidebarIconSlot, kubai_line_icon};
+pub use element::{
+    KubaiIconSlot, KubaiIcons, ProxyGroupActionSlot, ToolbarIconSlot, attach_kubai_button_icon,
+    kubai_button_content, kubai_hover_wrap, kubai_line_icon,
+};
 pub use render::build_static_svg;
 pub use schema::DEFAULT_STROKE_WIDTH;

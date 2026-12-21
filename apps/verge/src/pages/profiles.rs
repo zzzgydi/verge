@@ -370,19 +370,27 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
             PageHeader::new(tr(lang, "profiles.title")).child(
                 h_flex()
                     .gap_2()
-                    .child(
+                    .child(crate::kubai_icons::attach_kubai_button_icon(
                         Button::new("refresh-profiles")
-                            .icon(gpui_kit::assets::IconName::RefreshCw)
                             .accessibility_label(tr(lang, "common.refresh"))
                             .tooltip(tr(lang, "common.refresh"))
                             .small()
+                            .w(px(crate::appearance::metrics::COMPACT_CONTROL))
                             .h(px(crate::appearance::metrics::COMPACT_CONTROL))
                             .ghost()
-                            .loading(refreshing)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dispatch(UiAction::RefreshProfiles, cx)
                             })),
-                    )
+                        view.kubai_icons.clone(),
+                        crate::kubai_icons::KubaiIconSlot::Toolbar(
+                            crate::kubai_icons::ToolbarIconSlot::ProfilesRefresh,
+                        ),
+                        crate::kubai_icons::KubaiLineIcon::RotateCw,
+                        px(14.),
+                        None,
+                        false,
+                        refreshing,
+                    ))
                     .child(
                         Button::new("open-global-script")
                             .debug_selector(|| "open-global-script".into())
@@ -418,17 +426,24 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                                 this.open_runtime_sheet(window, cx)
                             })),
                     )
-                    .child(
+                    .child(crate::kubai_icons::attach_kubai_button_icon(
                         Button::new("open-import-dialog")
-                            .label(tr(lang, "profiles.import"))
-                            .icon(IconName::Plus)
                             .small()
                             .h(px(crate::appearance::metrics::COMPACT_CONTROL))
                             .primary()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_import_dialog(window, cx)
                             })),
-                    ),
+                        view.kubai_icons.clone(),
+                        crate::kubai_icons::KubaiIconSlot::Toolbar(
+                            crate::kubai_icons::ToolbarIconSlot::ProfilesImport,
+                        ),
+                        crate::kubai_icons::KubaiLineIcon::Plus,
+                        px(14.),
+                        Some(tr(lang, "profiles.import").into()),
+                        false,
+                        false,
+                    )),
             ),
         )
         .child(

@@ -267,19 +267,27 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
                             }
                         })),
                 )
-                .child(
+                .child(crate::kubai_icons::attach_kubai_button_icon(
                     Button::new("refresh-home")
                         .ghost()
                         .small()
+                        .w(px(crate::appearance::metrics::COMPACT_CONTROL))
                         .h(px(crate::appearance::metrics::COMPACT_CONTROL))
-                        .icon(gpui_kit::assets::IconName::RefreshCw)
                         .accessibility_label(tr(lang, "common.refresh"))
                         .tooltip(tr(lang, "common.refresh"))
-                        .loading(view.is_pending(&["runtime_settings", "mode", "system_proxy"]))
                         .on_click(
                             cx.listener(|this, _, _, cx| this.dispatch(UiAction::RefreshHome, cx)),
                         ),
-                ),
+                    view.kubai_icons.clone(),
+                    crate::kubai_icons::KubaiIconSlot::Toolbar(
+                        crate::kubai_icons::ToolbarIconSlot::HomeRefresh,
+                    ),
+                    crate::kubai_icons::KubaiLineIcon::RotateCw,
+                    px(14.),
+                    None,
+                    false,
+                    view.is_pending(&["runtime_settings", "mode", "system_proxy"]),
+                )),
         )
         .child(
             v_flex()

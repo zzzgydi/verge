@@ -8,8 +8,7 @@ use crate::domain::{HelperStatus, SettingsScope, ThemePreference};
 use crate::ui::UiAction;
 use components::{SettingsSection, field, v_form};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-    StyledExt as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, NumberInput},
@@ -39,7 +38,7 @@ fn helper_label(lang: Lang, view: &MainView) -> String {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SettingsCategory {
     General,
     Network,
@@ -492,28 +491,32 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
         (
             SettingsCategory::General,
             "settings.group.general",
-            IconName::Palette,
+            crate::kubai_icons::KubaiLineIcon::Palette,
         ),
         (
             SettingsCategory::Network,
             "settings.group.network",
-            IconName::Network,
+            crate::kubai_icons::KubaiLineIcon::Network,
         ),
-        (SettingsCategory::Tailscale, "ts.title", IconName::Globe),
+        (
+            SettingsCategory::Tailscale,
+            "ts.title",
+            crate::kubai_icons::KubaiLineIcon::Globe,
+        ),
         (
             SettingsCategory::Automation,
             "settings.group.automation",
-            IconName::Settings2,
+            crate::kubai_icons::KubaiLineIcon::Sliders,
         ),
         (
             SettingsCategory::Updates,
             "settings.group.app_update",
-            IconName::Redo,
+            crate::kubai_icons::KubaiLineIcon::Redo,
         ),
         (
             SettingsCategory::System,
             "settings.group.system",
-            IconName::Settings,
+            crate::kubai_icons::KubaiLineIcon::Settings,
         ),
     ];
     let tabs = h_flex().flex_shrink_0().child(
@@ -526,29 +529,40 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
             .border_color(cx.theme().border)
             .children(categories.map(|(category, label, icon)| {
                 let active = view.settings_category == category;
-                Button::new(format!("settings-category-{label}"))
-                    .debug_selector(move || format!("settings-category-{label}"))
-                    .label(tr(lang, label))
-                    .icon(Icon::new(icon).size_4())
-                    .small()
-                    .h(px(crate::appearance::metrics::COMPACT_CONTROL))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(gpui_kit::transparent_black())
-                    .ghost()
-                    .selected(active)
-                    .when(active, |button| {
-                        button
-                            .bg(cx.theme().group_box)
-                            .border_color(cx.theme().list_active_border.opacity(0.75))
-                            .shadow(crate::appearance::elevated_pill_shadows(cx))
-                            .text_color(cx.theme().accent_foreground)
-                            .font_medium()
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.settings_category = category;
-                        cx.notify();
-                    }))
+                let slot = crate::kubai_icons::KubaiIconSlot::SettingsTab(category);
+                crate::kubai_icons::attach_kubai_button_icon(
+                    Button::new(format!("settings-category-{label}"))
+                        .debug_selector(move || format!("settings-category-{label}"))
+                        .small()
+                        .h(px(crate::appearance::metrics::COMPACT_CONTROL))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(gpui_kit::transparent_black())
+                        .ghost()
+                        .selected(active)
+                        .when(active, |button| {
+                            button
+                                .bg(cx.theme().group_box)
+                                .border_color(cx.theme().list_active_border.opacity(0.75))
+                                .shadow(crate::appearance::elevated_pill_shadows(cx))
+                                .text_color(cx.theme().accent_foreground)
+                                .font_medium()
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings_category = category;
+                            this.kubai_icons.update(cx, |icons, cx| {
+                                icons.trigger_play(slot, icon, cx);
+                            });
+                            cx.notify();
+                        })),
+                    view.kubai_icons.clone(),
+                    slot,
+                    icon,
+                    px(16.),
+                    Some(tr(lang, label).into()),
+                    false,
+                    false,
+                )
             })),
     );
     let content = match view.settings_category {

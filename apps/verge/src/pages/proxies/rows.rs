@@ -63,7 +63,10 @@ fn health_column(stats: &super::GroupStats, cx: &App) -> AnyElement {
     let gap = 2.0_f32;
     let min_seg = 6.0_f32;
     let fill_opacity = if dark { 0.9 } else { 0.92 };
-    let track_color = cx.theme().muted_foreground.opacity(if dark { 0.2 } else { 0.22 });
+    let track_color = cx
+        .theme()
+        .muted_foreground
+        .opacity(if dark { 0.2 } else { 0.22 });
 
     let mut segments: Vec<(usize, Hsla)> = Vec::with_capacity(4);
     if tested > 0 {
@@ -82,13 +85,11 @@ fn health_column(stats: &super::GroupStats, cx: &App) -> AnyElement {
     }
 
     let bar = if segments.is_empty() {
-        h_flex().w(px(total_w)).h(px(5.)).items_center().child(
-            div()
-                .w_full()
-                .h(px(5.))
-                .rounded_full()
-                .bg(track_color),
-        )
+        h_flex()
+            .w(px(total_w))
+            .h(px(5.))
+            .items_center()
+            .child(div().w_full().h(px(5.)).rounded_full().bg(track_color))
     } else {
         let count_sum = segments.iter().map(|(count, _)| *count).sum::<usize>() as f32;
         let gaps_w = gap * segments.len().saturating_sub(1) as f32;
@@ -376,52 +377,87 @@ pub fn render(row: &Row, page: &ProxyPage, cx: &mut Context<ProxyPage>) -> AnyEl
                                 .items_center()
                                 .flex_shrink_0()
                                 .child(if stats.queued > 0 {
-                                    Button::new(SharedString::from(format!("test-group-{ix}")))
-                                        .debug_selector(move || format!("test-group-{ix}"))
-                                        .small()
-                                        .w(px(metrics::COMPACT_CONTROL))
-                                        .h(px(metrics::COMPACT_CONTROL))
-                                        .rounded(px(6.))
-                                        .icon(gpui_kit::assets::IconName::CircleStop)
-                                        .accessibility_label(tr(page.lang, "proxies.stop_testing"))
-                                        .tooltip(tr(page.lang, "proxies.stop_testing"))
-                                        .danger()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.cancel_group_tests(ix, cx);
-                                        }))
+                                    crate::kubai_icons::attach_kubai_button_icon(
+                                        Button::new(SharedString::from(format!("test-group-{ix}")))
+                                            .debug_selector(move || format!("test-group-{ix}"))
+                                            .small()
+                                            .w(px(metrics::COMPACT_CONTROL))
+                                            .h(px(metrics::COMPACT_CONTROL))
+                                            .rounded(px(6.))
+                                            .accessibility_label(tr(
+                                                page.lang,
+                                                "proxies.stop_testing",
+                                            ))
+                                            .tooltip(tr(page.lang, "proxies.stop_testing"))
+                                            .danger()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.cancel_group_tests(ix, cx);
+                                            })),
+                                        page.kubai_icons.clone(),
+                                        crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
+                                            ix,
+                                            crate::kubai_icons::ProxyGroupActionSlot::HeaderTestOrStop,
+                                        ),
+                                        crate::kubai_icons::KubaiLineIcon::CircleStop,
+                                        px(14.),
+                                        None,
+                                        false,
+                                        false,
+                                    )
                                 } else {
-                                    Button::new(SharedString::from(format!("test-group-{ix}")))
-                                        .debug_selector(move || format!("test-group-{ix}"))
-                                        .small()
-                                        .w(px(metrics::COMPACT_CONTROL))
-                                        .h(px(metrics::COMPACT_CONTROL))
-                                        .rounded(px(6.))
-                                        .icon(gpui_kit::assets::IconName::Gauge)
-                                        .accessibility_label(tr(page.lang, "proxies.test_all"))
-                                        .tooltip(tr(page.lang, "proxies.test_all"))
-                                        .ghost()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.test_all(ix, cx);
-                                        }))
+                                    crate::kubai_icons::attach_kubai_button_icon(
+                                        Button::new(SharedString::from(format!("test-group-{ix}")))
+                                            .debug_selector(move || format!("test-group-{ix}"))
+                                            .small()
+                                            .w(px(metrics::COMPACT_CONTROL))
+                                            .h(px(metrics::COMPACT_CONTROL))
+                                            .rounded(px(6.))
+                                            .accessibility_label(tr(page.lang, "proxies.test_all"))
+                                            .tooltip(tr(page.lang, "proxies.test_all"))
+                                            .ghost()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.test_all(ix, cx);
+                                            })),
+                                        page.kubai_icons.clone(),
+                                        crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
+                                            ix,
+                                            crate::kubai_icons::ProxyGroupActionSlot::HeaderTestOrStop,
+                                        ),
+                                        crate::kubai_icons::KubaiLineIcon::Gauge,
+                                        px(14.),
+                                        None,
+                                        false,
+                                        false,
+                                    )
                                 })
                                 .child(
-                                    Button::new(SharedString::from(format!("locate-{ix}")))
-                                        .small()
-                                        .debug_selector(move || format!("locate-{ix}"))
-                                        .icon(gpui_kit::assets::IconName::LocateFixed)
-                                        .accessibility_label(tr(page.lang, "proxies.locate"))
-                                        .tooltip(tr(page.lang, "proxies.locate"))
-                                        .w(px(metrics::COMPACT_CONTROL))
-                                        .h(px(metrics::COMPACT_CONTROL))
-                                        .rounded(px(6.))
-                                        .ghost()
-                                        .disabled(group.selected.is_none())
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.locate(ix, window, cx);
-                                        })),
+                                    crate::kubai_icons::attach_kubai_button_icon(
+                                        Button::new(SharedString::from(format!("locate-{ix}")))
+                                            .small()
+                                            .debug_selector(move || format!("locate-{ix}"))
+                                            .accessibility_label(tr(page.lang, "proxies.locate"))
+                                            .tooltip(tr(page.lang, "proxies.locate"))
+                                            .w(px(metrics::COMPACT_CONTROL))
+                                            .h(px(metrics::COMPACT_CONTROL))
+                                            .rounded(px(6.))
+                                            .ghost()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.locate(ix, window, cx);
+                                            })),
+                                        page.kubai_icons.clone(),
+                                        crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
+                                            ix,
+                                            crate::kubai_icons::ProxyGroupActionSlot::HeaderLocate,
+                                        ),
+                                        crate::kubai_icons::KubaiLineIcon::LocateFixed,
+                                        px(14.),
+                                        None,
+                                        group.selected.is_none(),
+                                        false,
+                                    ),
                                 ),
                         ),
                 )
@@ -471,7 +507,8 @@ fn card(group: usize, member: usize, page: &ProxyPage, cx: &mut Context<ProxyPag
     let detail = page.snapshot.proxies.get(proxy);
     let has_detail = detail.is_some();
     let selected = entry.selected.as_ref() == Some(proxy);
-    let selectable = has_detail && matches!(entry.kind.as_str(), "Selector" | "URLTest" | "Fallback");
+    let selectable =
+        has_detail && matches!(entry.kind.as_str(), "Selector" | "URLTest" | "Fallback");
     let delay = page
         .delays
         .get(proxy)

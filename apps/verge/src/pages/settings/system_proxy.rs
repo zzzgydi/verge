@@ -4,7 +4,7 @@ use super::{
 };
 use crate::domain::SystemProxySettings;
 use gpui_kit::component::{
-    WindowExt as _,
+    IconName, WindowExt as _,
     input::{InputState, Textarea, TextareaState},
     notification::Notification,
     scroll::ScrollableElement as _,

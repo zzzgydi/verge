@@ -6,8 +6,7 @@ use crate::domain::{
 };
 use crate::ui::{Page, UiAction, UiRequestEnvelope, UiState};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, TitleBar,
-    VirtualListScrollHandle,
+    ActiveTheme as _, Sizable as _, StyledExt as _, TitleBar, VirtualListScrollHandle,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -118,9 +117,10 @@ pub struct MainView {
     /// 点击“预览导入”后等待预览结果再打开确认弹窗的设置文件路径。
     pub pending_settings_import: Option<String>,
     focus_handle: FocusHandle,
-    pub(crate) sidebar_icons: Entity<crate::kubai_icons::KubaiSidebarIcons>,
+    pub(crate) kubai_icons: Entity<crate::kubai_icons::KubaiIcons>,
     sidebar_collapsed: bool,
     applied_theme: Option<ThemeMode>,
+    applied_theme_preference: Option<ThemePreference>,
     /// 已同步进日志缓冲输入框的值；外部变更（如导入设置）与输入框不一致时回填。
     log_limit_applied: Option<u16>,
     /// 已同步进全局快捷键输入框的值，语义同 `log_limit_applied`。
@@ -157,13 +157,19 @@ impl MainView {
             if active {
                 view.resume_tailscale_login(cx);
             }
-            view.sidebar_icons.update(cx, |icons, cx| {
+            view.kubai_icons.update(cx, |icons, cx| {
                 icons.set_window_active(active, cx);
             });
         })
         .detach();
         let actions = cx.entity().downgrade();
-        let proxy_page = cx.new(|cx| pages::proxies::ProxyPage::new(actions.clone(), window, cx));
+        let initial_window_active = window.is_window_active();
+        let kubai_icons =
+            cx.new(|cx| crate::kubai_icons::KubaiIcons::new(initial_window_active, cx));
+        let kubai_icons_subscription = cx.observe(&kubai_icons, |_, _, cx| cx.notify());
+        let proxy_page = cx.new(|cx| {
+            pages::proxies::ProxyPage::new(actions.clone(), kubai_icons.clone(), window, cx)
+        });
         let connections_table = cx.new(|cx| {
             TableState::new(ConnectionsDelegate::new(actions), window, cx)
                 .col_selectable(false)
@@ -178,10 +184,6 @@ impl MainView {
             },
         );
         let focus_handle = cx.focus_handle();
-        let initial_window_active = window.is_window_active();
-        let sidebar_icons =
-            cx.new(|cx| crate::kubai_icons::KubaiSidebarIcons::new(initial_window_active, cx));
-        let sidebar_icons_subscription = cx.observe(&sidebar_icons, |_, _, cx| cx.notify());
         // 窗口级键盘路径（页面切换、刷新）挂在这个焦点上。
         focus_handle.focus(window, cx);
         let log_limit = cx.new(|cx| {
@@ -288,16 +290,17 @@ impl MainView {
             profile_import: cx.new(|_| pages::profiles::ImportDialogState::default()),
             settings_category: pages::settings::SettingsCategory::General,
             focus_handle,
-            sidebar_icons,
+            kubai_icons,
             sidebar_collapsed: false,
             applied_theme: None,
+            applied_theme_preference: None,
             log_limit_applied: None,
             global_hotkey_applied: None,
             placeholders_lang: Some(lang),
             _subscriptions: vec![
                 log_limit_subscription,
                 column_subscription,
-                sidebar_icons_subscription,
+                kubai_icons_subscription,
             ],
             next_request_id: 1,
             next_operation_id: 1,
@@ -789,9 +792,13 @@ impl MainView {
 
     /// 切换页面，并触发该页需要的首批数据加载。
     pub fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
-        self.sidebar_icons.update(cx, |icons, cx| {
+        let changing_page = self.state.page != page;
+        self.kubai_icons.update(cx, |icons, cx| {
+            if changing_page {
+                icons.clear_page_hovers();
+            }
             icons.trigger_play(
-                crate::kubai_icons::SidebarIconSlot::Nav(page),
+                crate::kubai_icons::KubaiIconSlot::SidebarNav(page),
                 navigation::icon_for_page(page),
                 cx,
             );
@@ -825,6 +832,25 @@ impl MainView {
             .application_settings
             .as_ref()
             .map_or(ThemePreference::System, |snapshot| snapshot.settings.theme);
+        if let Some(previous) = self.applied_theme_preference
+            && previous != preference
+        {
+            let next_icon = match preference {
+                ThemePreference::System => crate::kubai_icons::KubaiLineIcon::Palette,
+                ThemePreference::Light => crate::kubai_icons::KubaiLineIcon::Sun,
+                ThemePreference::Dark => crate::kubai_icons::KubaiLineIcon::Moon,
+            };
+            self.kubai_icons.update(cx, |icons, cx| {
+                icons.trigger_play(
+                    crate::kubai_icons::KubaiIconSlot::TitlebarTheme,
+                    next_icon,
+                    cx,
+                );
+            });
+        }
+        if self.state.application_settings.is_some() {
+            self.applied_theme_preference = Some(preference);
+        }
         let mode = match preference {
             ThemePreference::Light => ThemeMode::Light,
             ThemePreference::Dark => ThemeMode::Dark,
@@ -834,8 +860,7 @@ impl MainView {
             self.applied_theme = Some(mode);
             Theme::change(mode, Some(window), cx);
             crate::appearance::apply(mode, cx);
-            self.sidebar_icons
-                .update(cx, |icons, _| icons.clear_cache());
+            self.kubai_icons.update(cx, |icons, _| icons.clear_cache());
         }
     }
 
@@ -861,30 +886,52 @@ impl MainView {
             .as_ref()
             .map_or(ThemePreference::System, |snapshot| snapshot.settings.theme);
         let (icon, tooltip) = match preference {
-            ThemePreference::System => (IconName::Palette, tr(lang, "titlebar.theme.system")),
-            ThemePreference::Light => (IconName::Sun, tr(lang, "titlebar.theme.light")),
-            ThemePreference::Dark => (IconName::Moon, tr(lang, "titlebar.theme.dark")),
+            ThemePreference::System => (
+                crate::kubai_icons::KubaiLineIcon::Palette,
+                tr(lang, "titlebar.theme.system"),
+            ),
+            ThemePreference::Light => (
+                crate::kubai_icons::KubaiLineIcon::Sun,
+                tr(lang, "titlebar.theme.light"),
+            ),
+            ThemePreference::Dark => (
+                crate::kubai_icons::KubaiLineIcon::Moon,
+                tr(lang, "titlebar.theme.dark"),
+            ),
         };
         TitleBar::new()
             .when(window.is_fullscreen(), |bar| bar.pl_0())
             .child(div().flex_1())
             .child(
-                div().pr_3().child(
-                    Button::new("theme-toggle")
-                        .ghost()
-                        .small()
-                        .rounded(px(6.))
-                        .icon(Icon::new(icon).size_4())
-                        .accessibility_label(tooltip)
-                        .tooltip(tooltip)
-                        .on_click(cx.listener(|this, _, _, cx| this.cycle_theme(cx))),
-                ),
+                div()
+                    .pr_3()
+                    .child(crate::kubai_icons::attach_kubai_button_icon(
+                        Button::new("theme-toggle")
+                            .ghost()
+                            .small()
+                            .w_6()
+                            .h_6()
+                            .rounded(px(6.))
+                            .accessibility_label(tooltip)
+                            .tooltip(tooltip)
+                            .on_click(cx.listener(|this, _, _, cx| this.cycle_theme(cx))),
+                        self.kubai_icons.clone(),
+                        crate::kubai_icons::KubaiIconSlot::TitlebarTheme,
+                        icon,
+                        px(16.),
+                        None,
+                        false,
+                        false,
+                    )),
             )
     }
 }
 
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.kubai_icons.update(cx, |icons, cx| {
+            icons.begin_frame(window, cx);
+        });
         let page = self.state.page;
         let content = match page {
             Page::Home => pages::home::render(self, window, cx),
@@ -942,7 +989,7 @@ impl Render for MainView {
                     .min_h_0()
                     .pr(px(crate::appearance::metrics::WINDOW_INSET))
                     .pb(px(crate::appearance::metrics::WINDOW_INSET))
-                    .child(self.sidebar(window, cx))
+                    .child(self.sidebar(cx))
                     .child(
                         v_flex()
                             .flex_1()

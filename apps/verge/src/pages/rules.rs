@@ -323,20 +323,28 @@ pub fn render(view: &mut MainView, cx: &mut Context<MainView>) -> AnyElement {
         .child(
             PageHeader::new(tr(lang, "rules.title"))
                 .child(filters::count(rule_count, view.state.rules.len(), cx))
-                .child(
+                .child(crate::kubai_icons::attach_kubai_button_icon(
                     Button::new("refresh-rules")
                         .debug_selector(|| "refresh-rules".into())
                         .accessibility_label(tr(lang, "common.refresh"))
                         .tooltip(tr(lang, "common.refresh"))
-                        .icon(gpui_kit::assets::IconName::RefreshCw)
                         .small()
+                        .w(px(crate::appearance::metrics::COMPACT_CONTROL))
                         .h(px(crate::appearance::metrics::COMPACT_CONTROL))
                         .ghost()
-                        .loading(refreshing)
                         .on_click(
                             cx.listener(|this, _, _, cx| this.dispatch(UiAction::RefreshRules, cx)),
                         ),
-                ),
+                    view.kubai_icons.clone(),
+                    crate::kubai_icons::KubaiIconSlot::Toolbar(
+                        crate::kubai_icons::ToolbarIconSlot::RulesRefresh,
+                    ),
+                    crate::kubai_icons::KubaiLineIcon::RotateCw,
+                    px(14.),
+                    None,
+                    false,
+                    refreshing,
+                )),
         )
         .child(toolbar(view, cx))
         .child(if empty {

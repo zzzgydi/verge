@@ -36,7 +36,10 @@ use crate::ui::Page;
 
 mod cards;
 mod pin;
-use cards::{CardListItem, card_sizes, chain_pill, connection_chain_label, connection_rule, connection_target, is_direct_chain, live_rate_group, render_cards};
+use cards::{
+    CardListItem, card_sizes, chain_pill, connection_chain_label, connection_rule,
+    connection_target, is_direct_chain, live_rate_group, render_cards,
+};
 
 const MAX_CLOSED_CONNECTIONS: usize = 200;
 
@@ -958,23 +961,24 @@ impl TableDelegate for ConnectionsDelegate {
         let target = connection_target(connection);
         let pin_conn = connection.clone();
         let pin_actions = self.actions.clone();
-        let can_pin = !crate::domain::ConnectionPinCandidates::from_connection(connection).is_empty();
+        let can_pin =
+            !crate::domain::ConnectionPinCandidates::from_connection(connection).is_empty();
         let menu = menu
             .item(
-            PopupMenuItem::new(tr(self.language, "connections.details")).on_click(
-                move |_, window, cx| {
-                    let _ = details_actions.update(cx, |view, cx| {
-                        view.open_connection_details_with_status(
-                            details.clone(),
-                            is_active,
-                            closed_at,
-                            window,
-                            cx,
-                        )
-                    });
-                },
-            ),
-        )
+                PopupMenuItem::new(tr(self.language, "connections.details")).on_click(
+                    move |_, window, cx| {
+                        let _ = details_actions.update(cx, |view, cx| {
+                            view.open_connection_details_with_status(
+                                details.clone(),
+                                is_active,
+                                closed_at,
+                                window,
+                                cx,
+                            )
+                        });
+                    },
+                ),
+            )
             .item(
                 PopupMenuItem::new(tr(self.language, "connections.copy_target")).on_click(
                     move |_, _, cx| {
@@ -998,12 +1002,12 @@ impl TableDelegate for ConnectionsDelegate {
         if is_active {
             menu.item(
                 PopupMenuItem::new(tr(self.language, "connections.close_menu")).on_click(
-                move |_, _, cx| {
-                    let _ = actions.update(cx, |view, cx| {
-                        view.dispatch(UiAction::CloseConnection(id.clone()), cx)
-                    });
-                },
-            ),
+                    move |_, _, cx| {
+                        let _ = actions.update(cx, |view, cx| {
+                            view.dispatch(UiAction::CloseConnection(id.clone()), cx)
+                        });
+                    },
+                ),
             )
         } else {
             menu
@@ -1089,20 +1093,28 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                     || view.is_pending(&["connections_write"])
                     || active_count == 0,
             )
-            .on_click(cx.listener(|view, _, window, cx| {
-                view.confirm_close_all_connections(window, cx)
-            }))
+            .on_click(
+                cx.listener(|view, _, window, cx| view.confirm_close_all_connections(window, cx)),
+            )
             .into_any_element()
     } else {
-        Button::new("clear-closed-connections")
-            .debug_selector(|| "clear-closed-connections".into())
-            .icon(gpui_kit::assets::IconName::Trash)
-            .label(tr(lang, "connections.clear_closed"))
-            .small()
-            .outline()
-            .disabled(closed_count == 0)
-            .on_click(cx.listener(|view, _, _, cx| view.clear_closed_connections(cx)))
-            .into_any_element()
+        crate::kubai_icons::attach_kubai_button_icon(
+            Button::new("clear-closed-connections")
+                .debug_selector(|| "clear-closed-connections".into())
+                .small()
+                .outline()
+                .on_click(cx.listener(|view, _, _, cx| view.clear_closed_connections(cx))),
+            view.kubai_icons.clone(),
+            crate::kubai_icons::KubaiIconSlot::Toolbar(
+                crate::kubai_icons::ToolbarIconSlot::ConnectionsClearClosed,
+            ),
+            crate::kubai_icons::KubaiLineIcon::Trash,
+            px(14.),
+            Some(tr(lang, "connections.clear_closed").into()),
+            closed_count == 0,
+            false,
+        )
+        .into_any_element()
     };
 
     v_flex()
@@ -1112,8 +1124,8 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
         .child(
             PageHeader::new(tr(lang, "connections.title"))
                 .child(tab_switcher(tab, active_count, closed_count, lang, cx))
-                .child(pause_button(paused, lang, cx))
-                .child(layout_switcher(layout, lang, cx))
+                .child(pause_button(view.kubai_icons.clone(), paused, lang, cx))
+                .child(layout_switcher(view.kubai_icons.clone(), layout, lang, cx))
                 .child(header_action),
         )
         .child(
@@ -1153,17 +1165,31 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                         .when(layout == ConnectionLayout::Cards, |el| {
                             el.child(group_switcher(group_by, lang, cx)).when(
                                 group_by != ConnectionGroupBy::None && has_groups,
-                                |el| el.child(expand_all_button(all_expanded, lang, cx)),
+                                |el| {
+                                    el.child(expand_all_button(
+                                        view.kubai_icons.clone(),
+                                        all_expanded,
+                                        lang,
+                                        cx,
+                                    ))
+                                },
                             )
                         })
-                        .child(sort_controls(sort_key, sort_desc, lang, cx))
+                        .child(sort_controls(
+                            view.kubai_icons.clone(),
+                            sort_key,
+                            sort_desc,
+                            lang,
+                            cx,
+                        ))
                         .child(filters::count(filtered_count, total_for_tab, cx)),
                 ),
         )
         .child(toolbar(view, cx))
-        .when_some(pin::render_pinned_rule_banner(view, lang, cx), |el, banner| {
-            el.child(banner)
-        })
+        .when_some(
+            pin::render_pinned_rule_banner(view, lang, cx),
+            |el, banner| el.child(banner),
+        )
         .child(if tab == ConnectionTab::Active && waiting_active {
             super::skeleton_rows(6).into_any_element()
         } else if filtered_count == 0 && view.filters.active(Page::Connections) {
@@ -1271,7 +1297,12 @@ fn tab_switcher(
         }))
 }
 
-fn pause_button(paused: bool, lang: Lang, cx: &mut Context<MainView>) -> impl IntoElement {
+fn pause_button(
+    icons: Entity<crate::kubai_icons::KubaiIcons>,
+    paused: bool,
+    lang: Lang,
+    cx: &mut Context<MainView>,
+) -> impl IntoElement {
     let label = tr(
         lang,
         if paused {
@@ -1280,21 +1311,44 @@ fn pause_button(paused: bool, lang: Lang, cx: &mut Context<MainView>) -> impl In
             "connections.pause"
         },
     );
-    Button::new("connections-pause-toggle")
-        .debug_selector(|| "connections-pause-toggle".into())
-        .small()
-        .h(px(metrics::COMPACT_CONTROL))
-        .when(paused, |btn| {
-            btn.outline()
-                .icon(gpui_kit::assets::IconName::Play)
-                .text_color(cx.theme().warning)
-        })
-        .when(!paused, |btn| btn.outline().icon(IconName::Pause))
-        .label(label)
-        .on_click(cx.listener(|view, _, _, cx| view.toggle_connections_pause(cx)))
+    let slot = crate::kubai_icons::KubaiIconSlot::Toolbar(
+        crate::kubai_icons::ToolbarIconSlot::ConnectionsPauseToggle,
+    );
+    let icon = if paused {
+        crate::kubai_icons::KubaiLineIcon::Play
+    } else {
+        crate::kubai_icons::KubaiLineIcon::Pause
+    };
+    let next_icon = if paused {
+        crate::kubai_icons::KubaiLineIcon::Pause
+    } else {
+        crate::kubai_icons::KubaiLineIcon::Play
+    };
+    crate::kubai_icons::attach_kubai_button_icon(
+        Button::new("connections-pause-toggle")
+            .debug_selector(|| "connections-pause-toggle".into())
+            .small()
+            .h(px(metrics::COMPACT_CONTROL))
+            .outline()
+            .when(paused, |btn| btn.text_color(cx.theme().warning))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.kubai_icons.update(cx, |state, cx| {
+                    state.trigger_play(slot, next_icon, cx);
+                });
+                view.toggle_connections_pause(cx);
+            })),
+        icons,
+        slot,
+        icon,
+        px(14.),
+        Some(label.into()),
+        false,
+        false,
+    )
 }
 
 fn layout_switcher(
+    icons: Entity<crate::kubai_icons::KubaiIcons>,
     current: ConnectionLayout,
     lang: Lang,
     cx: &mut Context<MainView>,
@@ -1311,41 +1365,56 @@ fn layout_switcher(
         .border_color(cx.theme().border)
         .children(LAYOUTS.map(|layout| {
             let active = current == layout;
-            let (id, icon, tip) = match layout {
+            let (id, slot, icon, tip) = match layout {
                 ConnectionLayout::Cards => (
                     "connections-view-cards",
-                    gpui_kit::assets::IconName::LayoutList,
+                    crate::kubai_icons::KubaiIconSlot::Toolbar(
+                        crate::kubai_icons::ToolbarIconSlot::ConnectionsViewCards,
+                    ),
+                    crate::kubai_icons::KubaiLineIcon::LayoutList,
                     tr(lang, "connections.view.cards"),
                 ),
                 ConnectionLayout::Table => (
                     "connections-view-table",
-                    gpui_kit::assets::IconName::Table2,
+                    crate::kubai_icons::KubaiIconSlot::Toolbar(
+                        crate::kubai_icons::ToolbarIconSlot::ConnectionsViewTable,
+                    ),
+                    crate::kubai_icons::KubaiLineIcon::Table,
                     tr(lang, "connections.view.table"),
                 ),
             };
-            Button::new(id)
-                .debug_selector(move || id.into())
-                .ghost()
-                .xsmall()
-                .icon(icon)
-                .tooltip(tip)
-                .accessibility_label(tip)
-                .h_full()
-                .w(px(28.))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(gpui_kit::transparent_black())
-                .selected(active)
-                .when(active, |button| {
-                    button
-                        .bg(cx.theme().group_box)
-                        .text_color(cx.theme().accent_foreground)
-                        .border_color(cx.theme().list_active_border.opacity(0.75))
-                        .shadow(appearance::elevated_pill_shadows(cx))
-                })
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.set_connections_layout(layout, cx);
-                }))
+            crate::kubai_icons::attach_kubai_button_icon(
+                Button::new(id)
+                    .debug_selector(move || id.into())
+                    .ghost()
+                    .xsmall()
+                    .tooltip(tip)
+                    .accessibility_label(tip)
+                    .h_full()
+                    .w(px(28.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(gpui_kit::transparent_black())
+                    .selected(active)
+                    .when(active, |button| {
+                        button
+                            .bg(cx.theme().group_box)
+                            .text_color(cx.theme().accent_foreground)
+                            .border_color(cx.theme().list_active_border.opacity(0.75))
+                            .shadow(appearance::elevated_pill_shadows(cx))
+                    })
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.set_connections_layout(layout, cx);
+                    })),
+                icons.clone(),
+                slot,
+                icon,
+                px(12.),
+                None,
+                false,
+                false,
+            )
+            .h_full()
         }))
 }
 
@@ -1401,6 +1470,7 @@ fn group_switcher(
 }
 
 fn expand_all_button(
+    icons: Entity<crate::kubai_icons::KubaiIcons>,
     all_expanded: bool,
     lang: Lang,
     cx: &mut Context<MainView>,
@@ -1413,25 +1483,46 @@ fn expand_all_button(
             "connections.expand_all"
         },
     );
-    Button::new("connections-expand-all")
-        .debug_selector(|| "connections-expand-all".into())
-        .xsmall()
-        .outline()
-        .h(px(26.))
-        .w(px(26.))
-        .icon(if all_expanded {
-            gpui_kit::assets::IconName::ChevronsDownUp
-        } else {
-            gpui_kit::assets::IconName::ChevronsUpDown
-        })
-        .tooltip(tip)
-        .accessibility_label(tip)
-        .on_click(cx.listener(move |view, _, _, cx| {
-            view.set_all_connection_groups_expanded(!all_expanded, cx);
-        }))
+    let slot = crate::kubai_icons::KubaiIconSlot::Toolbar(
+        crate::kubai_icons::ToolbarIconSlot::ConnectionsExpandAll,
+    );
+    let icon = if all_expanded {
+        crate::kubai_icons::KubaiLineIcon::ChevronsDownUp
+    } else {
+        crate::kubai_icons::KubaiLineIcon::ChevronsUpDown
+    };
+    let next_icon = if all_expanded {
+        crate::kubai_icons::KubaiLineIcon::ChevronsUpDown
+    } else {
+        crate::kubai_icons::KubaiLineIcon::ChevronsDownUp
+    };
+    crate::kubai_icons::attach_kubai_button_icon(
+        Button::new("connections-expand-all")
+            .debug_selector(|| "connections-expand-all".into())
+            .xsmall()
+            .outline()
+            .h(px(26.))
+            .w(px(26.))
+            .tooltip(tip)
+            .accessibility_label(tip)
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.kubai_icons.update(cx, |state, cx| {
+                    state.trigger_play(slot, next_icon, cx);
+                });
+                view.set_all_connection_groups_expanded(!all_expanded, cx);
+            })),
+        icons,
+        slot,
+        icon,
+        px(12.),
+        None,
+        false,
+        false,
+    )
 }
 
 fn sort_controls(
+    icons: Entity<crate::kubai_icons::KubaiIcons>,
     current: ConnectionSortKey,
     descending: bool,
     lang: Lang,
@@ -1441,31 +1532,46 @@ fn sort_controls(
     h_flex()
         .gap_1()
         .items_center()
-        .child(
-            Button::new("connections-sort")
-                .debug_selector(|| "connections-sort".into())
-                .xsmall()
-                .outline()
-                .h(px(26.))
-                .icon(gpui_kit::assets::IconName::ArrowUpDown)
-                .label(tr(lang, current.label_key()))
-                .tooltip(tr(lang, "connections.sort.label"))
-                .dropdown_menu(move |mut menu, _, _| {
-                    for option in ConnectionSortKey::ALL {
-                        let handle = view_handle.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(tr(lang, option.label_key()))
-                                .checked(current == option)
-                                .on_click(move |_, _, cx| {
-                                    let _ = handle.update(cx, |view, cx| {
-                                        view.set_connections_sort(option, cx);
-                                    });
-                                }),
-                        );
-                    }
-                    menu
-                }),
-        )
+        .child(crate::kubai_icons::kubai_hover_wrap(
+            crate::kubai_icons::kubai_button_content(
+                Button::new("connections-sort")
+                    .debug_selector(|| "connections-sort".into())
+                    .xsmall()
+                    .outline()
+                    .h(px(26.))
+                    .tooltip(tr(lang, "connections.sort.label")),
+                icons.clone(),
+                crate::kubai_icons::KubaiIconSlot::Toolbar(
+                    crate::kubai_icons::ToolbarIconSlot::ConnectionsSort,
+                ),
+                crate::kubai_icons::KubaiLineIcon::ArrowUpDown,
+                px(12.),
+                Some(tr(lang, current.label_key()).into()),
+                false,
+                false,
+            )
+            .dropdown_menu(move |mut menu, _, _| {
+                for option in ConnectionSortKey::ALL {
+                    let handle = view_handle.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(tr(lang, option.label_key()))
+                            .checked(current == option)
+                            .on_click(move |_, _, cx| {
+                                let _ = handle.update(cx, |view, cx| {
+                                    view.set_connections_sort(option, cx);
+                                });
+                            }),
+                    );
+                }
+                menu
+            }),
+            icons,
+            crate::kubai_icons::KubaiIconSlot::Toolbar(
+                crate::kubai_icons::ToolbarIconSlot::ConnectionsSort,
+            ),
+            crate::kubai_icons::KubaiLineIcon::ArrowUpDown,
+            true,
+        ))
         .when(current != ConnectionSortKey::Default, |el| {
             el.child(
                 Button::new("connections-sort-dir")
@@ -1546,16 +1652,14 @@ fn toolbar(view: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
 
 impl MainView {
     pub fn set_connections_tab(&mut self, tab: ConnectionTab, cx: &mut Context<Self>) {
-        let changed = self
-            .connections_table
-            .update(cx, |table, cx| {
-                let changed = table.delegate_mut().set_tab(tab);
-                if changed {
-                    table.scroll_to_row(0, cx);
-                    cx.notify();
-                }
-                changed
-            });
+        let changed = self.connections_table.update(cx, |table, cx| {
+            let changed = table.delegate_mut().set_tab(tab);
+            if changed {
+                table.scroll_to_row(0, cx);
+                cx.notify();
+            }
+            changed
+        });
         if changed {
             self.connections_scroll
                 .scroll_to_item(0, ScrollStrategy::Top);
@@ -1564,15 +1668,13 @@ impl MainView {
     }
 
     pub fn set_connections_layout(&mut self, layout: ConnectionLayout, cx: &mut Context<Self>) {
-        let changed = self
-            .connections_table
-            .update(cx, |table, cx| {
-                let changed = table.delegate_mut().set_layout(layout);
-                if changed {
-                    cx.notify();
-                }
-                changed
-            });
+        let changed = self.connections_table.update(cx, |table, cx| {
+            let changed = table.delegate_mut().set_layout(layout);
+            if changed {
+                cx.notify();
+            }
+            changed
+        });
         if changed {
             cx.notify();
         }
@@ -1583,15 +1685,13 @@ impl MainView {
         group_by: ConnectionGroupBy,
         cx: &mut Context<Self>,
     ) {
-        let changed = self
-            .connections_table
-            .update(cx, |table, cx| {
-                let changed = table.delegate_mut().set_group_by(group_by);
-                if changed {
-                    cx.notify();
-                }
-                changed
-            });
+        let changed = self.connections_table.update(cx, |table, cx| {
+            let changed = table.delegate_mut().set_group_by(group_by);
+            if changed {
+                cx.notify();
+            }
+            changed
+        });
         if changed {
             self.connections_scroll
                 .scroll_to_item(0, ScrollStrategy::Top);
@@ -1670,7 +1770,8 @@ impl MainView {
         let rule_copy = connection_rule(&connection);
         let close_id = connection.id.clone();
         let pin_connection = connection.clone();
-        let can_pin = !crate::domain::ConnectionPinCandidates::from_connection(&connection).is_empty();
+        let can_pin =
+            !crate::domain::ConnectionPinCandidates::from_connection(&connection).is_empty();
         let view_entity = cx.entity();
         let duration = match closed_at {
             Some(end) => format::elapsed_between(&connection.start, end),
@@ -1733,6 +1834,7 @@ impl MainView {
             let close_id = close_id.clone();
             let pin_connection = pin_connection.clone();
             let view_for_pin = view_entity.clone();
+            let sheet_icons = view_entity.read(cx).kubai_icons.clone();
             let view_entity = view_entity.clone();
             sheet
                 .title(tr(lang, "connections.details"))
@@ -1749,66 +1851,110 @@ impl MainView {
                                 .flex_wrap()
                                 .when(!target_for_btn.is_empty(), |el| {
                                     el.child(
-                                        Button::new("detail-copy-target")
-                                            .small()
-                                            .outline()
-                                            .icon(IconName::Copy)
-                                            .label(tr(lang, "connections.copy_target"))
-                                            .on_click(move |_, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    target_for_btn.clone(),
-                                                ));
-                                            }),
+                                        crate::kubai_icons::attach_kubai_button_icon(
+                                            Button::new("detail-copy-target")
+                                                .small()
+                                                .outline()
+                                                .on_click(move |_, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(
+                                                            target_for_btn.clone(),
+                                                        ),
+                                                    );
+                                                }),
+                                            sheet_icons.clone(),
+                                            crate::kubai_icons::KubaiIconSlot::Toolbar(
+                                                crate::kubai_icons::ToolbarIconSlot::ConnectionsDetailCopyTarget,
+                                            ),
+                                            crate::kubai_icons::KubaiLineIcon::Copy,
+                                            px(14.),
+                                            Some(tr(lang, "connections.copy_target").into()),
+                                            false,
+                                            false,
+                                        ),
                                     )
                                 })
                                 .when(!rule_for_btn.is_empty(), |el| {
                                     el.child(
-                                        Button::new("detail-copy-rule")
-                                            .small()
-                                            .outline()
-                                            .icon(IconName::Copy)
-                                            .label(tr(lang, "connections.copy_rule"))
-                                            .on_click(move |_, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    rule_for_btn.clone(),
-                                                ));
-                                            }),
+                                        crate::kubai_icons::attach_kubai_button_icon(
+                                            Button::new("detail-copy-rule")
+                                                .small()
+                                                .outline()
+                                                .on_click(move |_, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(
+                                                            rule_for_btn.clone(),
+                                                        ),
+                                                    );
+                                                }),
+                                            sheet_icons.clone(),
+                                            crate::kubai_icons::KubaiIconSlot::Toolbar(
+                                                crate::kubai_icons::ToolbarIconSlot::ConnectionsDetailCopyRule,
+                                            ),
+                                            crate::kubai_icons::KubaiLineIcon::Copy,
+                                            px(14.),
+                                            Some(tr(lang, "connections.copy_rule").into()),
+                                            false,
+                                            false,
+                                        ),
                                     )
                                 })
                                 .when(can_pin, |el| {
                                     el.child(
-                                        Button::new("detail-pin-route")
-                                            .debug_selector(|| "detail-pin-route".into())
-                                            .small()
-                                            .outline()
-                                            .icon(IconName::Plus)
-                                            .label(tr(lang, "connections.pin_route"))
-                                            .on_click(move |_, window, cx| {
-                                                let conn = pin_connection.clone();
-                                                window.close_sheet(cx);
-                                                view_for_pin.update(cx, |view, cx| {
-                                                    view.open_pin_route_dialog(conn, window, cx);
-                                                });
-                                            }),
+                                        crate::kubai_icons::attach_kubai_button_icon(
+                                            Button::new("detail-pin-route")
+                                                .debug_selector(|| "detail-pin-route".into())
+                                                .small()
+                                                .outline()
+                                                .on_click(move |_, window, cx| {
+                                                    let conn = pin_connection.clone();
+                                                    window.close_sheet(cx);
+                                                    view_for_pin.update(cx, |view, cx| {
+                                                        view.open_pin_route_dialog(
+                                                            conn, window, cx,
+                                                        );
+                                                    });
+                                                }),
+                                            sheet_icons.clone(),
+                                            crate::kubai_icons::KubaiIconSlot::Toolbar(
+                                                crate::kubai_icons::ToolbarIconSlot::ConnectionsDetailPinRoute,
+                                            ),
+                                            crate::kubai_icons::KubaiLineIcon::Plus,
+                                            px(14.),
+                                            Some(tr(lang, "connections.pin_route").into()),
+                                            false,
+                                            false,
+                                        ),
                                     )
                                 })
                                 .when(is_active && !close_id.is_empty(), |el| {
                                     el.child(
-                                        Button::new("detail-close-connection")
-                                            .small()
-                                            .outline()
-                                            .text_color(cx.theme().danger)
-                                            .icon(IconName::Close)
-                                            .label(tr(lang, "connections.close_menu"))
-                                            .on_click(move |_, window, cx| {
-                                                view_entity.update(cx, |view, cx| {
-                                                    view.dispatch(
-                                                        UiAction::CloseConnection(close_id.clone()),
-                                                        cx,
-                                                    );
-                                                });
-                                                window.close_sheet(cx);
-                                            }),
+                                        crate::kubai_icons::attach_kubai_button_icon(
+                                            Button::new("detail-close-connection")
+                                                .small()
+                                                .outline()
+                                                .text_color(cx.theme().danger)
+                                                .on_click(move |_, window, cx| {
+                                                    view_entity.update(cx, |view, cx| {
+                                                        view.dispatch(
+                                                            UiAction::CloseConnection(
+                                                                close_id.clone(),
+                                                            ),
+                                                            cx,
+                                                        );
+                                                    });
+                                                    window.close_sheet(cx);
+                                                }),
+                                            sheet_icons.clone(),
+                                            crate::kubai_icons::KubaiIconSlot::Toolbar(
+                                                crate::kubai_icons::ToolbarIconSlot::ConnectionsDetailClose,
+                                            ),
+                                            crate::kubai_icons::KubaiLineIcon::X,
+                                            px(14.),
+                                            Some(tr(lang, "connections.close_menu").into()),
+                                            false,
+                                            false,
+                                        ),
                                     )
                                 }),
                         )

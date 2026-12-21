@@ -13,8 +13,7 @@ use crate::{
     view::MainView,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
-    VirtualListScrollHandle,
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, VirtualListScrollHandle,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -57,6 +56,7 @@ impl GroupStats {
 /// Retained page state. Only visible cards are constructed by the virtual list.
 pub struct ProxyPage {
     actions: WeakEntity<MainView>,
+    pub(super) kubai_icons: Entity<crate::kubai_icons::KubaiIcons>,
     snapshot: Arc<ProxySnapshot>,
     mode: Option<RunMode>,
     profile: Option<ProfileId>,
@@ -92,7 +92,12 @@ pub struct ProxyPage {
 }
 
 impl ProxyPage {
-    pub fn new(actions: WeakEntity<MainView>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        actions: WeakEntity<MainView>,
+        kubai_icons: Entity<crate::kubai_icons::KubaiIcons>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder(tr(Lang::En, "proxies.search")));
         let subscription = cx.subscribe(&search, |this, input, event: &InputEvent, cx| {
@@ -114,6 +119,7 @@ impl ProxyPage {
         });
         Self {
             actions,
+            kubai_icons,
             snapshot: Arc::default(),
             mode: None,
             profile: None,
@@ -542,12 +548,7 @@ impl ProxyPage {
                 } else {
                     stats.slow += 1;
                 }
-                if has_detail
-                    && stats
-                        .fastest
-                        .as_ref()
-                        .is_none_or(|(_, best)| ms < *best)
-                {
+                if has_detail && stats.fastest.as_ref().is_none_or(|(_, best)| ms < *best) {
                     stats.fastest = Some((member.clone(), ms));
                 }
             }
@@ -593,7 +594,8 @@ impl ProxyPage {
         self.animation_task = None;
         self.filter_collapsed.clear();
         for index in self.visible_rule_groups() {
-            self.expanded.insert(self.snapshot.groups[index].name.clone());
+            self.expanded
+                .insert(self.snapshot.groups[index].name.clone());
         }
         self.rebuild();
         cx.notify();
@@ -782,38 +784,65 @@ impl Render for ProxyPage {
             )
             .when(!global && !direct && !visible_groups.is_empty(), |this| {
                 let lang = self.lang;
+                let icons = self.kubai_icons.clone();
+                let test_all_slot = crate::kubai_icons::KubaiIconSlot::Toolbar(
+                    crate::kubai_icons::ToolbarIconSlot::ProxiesTestAll,
+                );
                 this.child(if let Some((done, total)) = batch_progress {
                     if queued_total > 0 {
-                        Button::new("stop-all-tests")
-                            .small()
-                            .h(px(metrics::CONTROL))
-                            .icon(gpui_kit::assets::IconName::CircleStop)
-                            .label(fmt(
-                                lang,
-                                "proxies.testing_progress",
-                                &[("done", &done.to_string()), ("total", &total.to_string())],
-                            ))
-                            .danger()
-                            .on_click(cx.listener(|this, _, _, cx| this.cancel_all_tests(cx)))
+                        crate::kubai_icons::attach_kubai_button_icon(
+                            Button::new("stop-all-tests")
+                                .small()
+                                .h(px(metrics::CONTROL))
+                                .danger()
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel_all_tests(cx))),
+                            icons.clone(),
+                            test_all_slot,
+                            crate::kubai_icons::KubaiLineIcon::CircleStop,
+                            px(14.),
+                            Some(
+                                fmt(
+                                    lang,
+                                    "proxies.testing_progress",
+                                    &[("done", &done.to_string()), ("total", &total.to_string())],
+                                )
+                                .into(),
+                            ),
+                            false,
+                            false,
+                        )
                     } else {
-                        Button::new("batch-finishing")
-                            .small()
-                            .h(px(metrics::CONTROL))
-                            .icon(gpui_kit::assets::IconName::Gauge)
-                            .label(format!("{done}/{total}"))
-                            .outline()
-                            .disabled(true)
+                        crate::kubai_icons::attach_kubai_button_icon(
+                            Button::new("batch-finishing")
+                                .small()
+                                .h(px(metrics::CONTROL))
+                                .outline(),
+                            icons.clone(),
+                            test_all_slot,
+                            crate::kubai_icons::KubaiLineIcon::Gauge,
+                            px(14.),
+                            Some(format!("{done}/{total}").into()),
+                            true,
+                            false,
+                        )
                     }
                 } else {
-                    Button::new("test-all-groups")
-                        .small()
-                        .h(px(metrics::CONTROL))
-                        .icon(gpui_kit::assets::IconName::Gauge)
-                        .label(tr(lang, "proxies.test_all_groups"))
-                        .outline()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.test_all_visible_groups(cx);
-                        }))
+                    crate::kubai_icons::attach_kubai_button_icon(
+                        Button::new("test-all-groups")
+                            .small()
+                            .h(px(metrics::CONTROL))
+                            .outline()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.test_all_visible_groups(cx);
+                            })),
+                        icons.clone(),
+                        test_all_slot,
+                        crate::kubai_icons::KubaiLineIcon::Gauge,
+                        px(14.),
+                        Some(tr(lang, "proxies.test_all_groups").into()),
+                        false,
+                        false,
+                    )
                 })
                 .child(
                     h_flex()
@@ -825,29 +854,55 @@ impl Render for ProxyPage {
                         .border_1()
                         .border_color(cx.theme().border)
                         .child(
-                            Button::new("expand-proxies")
-                                .small()
-                                .debug_selector(|| "expand-proxies".into())
-                                .icon(gpui_kit::assets::IconName::ChevronsUpDown)
-                                .accessibility_label(tr(lang, "proxies.expand_all"))
-                                .tooltip(tr(lang, "proxies.expand_all"))
-                                .h_full()
-                                .rounded(px(6.))
-                                .ghost()
-                                .disabled(!any_collapsed)
-                                .on_click(cx.listener(|this, _, _, cx| this.expand_all(cx))),
+                            crate::kubai_icons::attach_kubai_button_icon(
+                                Button::new("expand-proxies")
+                                    .small()
+                                    .debug_selector(|| "expand-proxies".into())
+                                    .accessibility_label(tr(lang, "proxies.expand_all"))
+                                    .tooltip(tr(lang, "proxies.expand_all"))
+                                    .w(px(28.))
+                                    .h_full()
+                                    .rounded(px(6.))
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| this.expand_all(cx))),
+                                icons.clone(),
+                                crate::kubai_icons::KubaiIconSlot::Toolbar(
+                                    crate::kubai_icons::ToolbarIconSlot::ProxiesExpandAll,
+                                ),
+                                crate::kubai_icons::KubaiLineIcon::ChevronsUpDown,
+                                px(14.),
+                                None,
+                                !any_collapsed,
+                                false,
+                            )
+                            .h_full(),
                         )
-                        .child(div().w(px(1.)).h(px(14.)).bg(cx.theme().border.opacity(0.75)))
                         .child(
-                            Button::new("collapse-proxies")
-                                .small()
-                                .debug_selector(|| "collapse-proxies".into())
-                                .icon(gpui_kit::assets::IconName::ChevronsDownUp)
-                                .label(tr(lang, "proxies.collapse_all"))
-                                .h_full()
-                                .rounded(px(6.))
-                                .ghost()
-                                .on_click(cx.listener(|this, _, _, cx| this.collapse_all(cx))),
+                            div()
+                                .w(px(1.))
+                                .h(px(14.))
+                                .bg(cx.theme().border.opacity(0.75)),
+                        )
+                        .child(
+                            crate::kubai_icons::attach_kubai_button_icon(
+                                Button::new("collapse-proxies")
+                                    .small()
+                                    .debug_selector(|| "collapse-proxies".into())
+                                    .h_full()
+                                    .rounded(px(6.))
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| this.collapse_all(cx))),
+                                icons,
+                                crate::kubai_icons::KubaiIconSlot::Toolbar(
+                                    crate::kubai_icons::ToolbarIconSlot::ProxiesCollapseAll,
+                                ),
+                                crate::kubai_icons::KubaiLineIcon::ChevronsDownUp,
+                                px(14.),
+                                Some(tr(lang, "proxies.collapse_all").into()),
+                                false,
+                                false,
+                            )
+                            .h_full(),
                         ),
                 )
             });
@@ -876,13 +931,22 @@ impl Render for ProxyPage {
                     .contains_key(&route.leaf)
                     .then(|| route.leaf.clone());
                 let (label, color) = if route.pending {
-                    (tr(self.lang, "proxies.testing").to_owned(), appearance::delay_neutral(cx))
+                    (
+                        tr(self.lang, "proxies.testing").to_owned(),
+                        appearance::delay_neutral(cx),
+                    )
                 } else if route.error.is_some() || route.delay == Some(0) {
-                    (tr(self.lang, "proxies.timeout").to_owned(), cx.theme().danger)
+                    (
+                        tr(self.lang, "proxies.timeout").to_owned(),
+                        cx.theme().danger,
+                    )
                 } else if let Some(ms) = route.delay {
                     (format!("{ms} ms"), appearance::delay_color(ms, cx))
                 } else {
-                    (tr(self.lang, "proxies.test_delay").to_owned(), appearance::delay_neutral(cx))
+                    (
+                        tr(self.lang, "proxies.test_delay").to_owned(),
+                        appearance::delay_neutral(cx),
+                    )
                 };
                 let icon = if route.pending {
                     None
@@ -964,7 +1028,13 @@ impl Render for ProxyPage {
                         .rounded_r_full()
                         .bg(cx.theme().primary),
                 )
-                .child(div().size(px(7.)).rounded_full().flex_shrink_0().bg(dot_color))
+                .child(
+                    div()
+                        .size(px(7.))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(dot_color),
+                )
                 .child(
                     div()
                         .flex_shrink_0()
@@ -1041,10 +1111,7 @@ impl Render for ProxyPage {
                                         .items_center()
                                         .text_color(cx.theme().danger)
                                         .child(
-                                            div()
-                                                .size(px(5.))
-                                                .rounded_full()
-                                                .bg(cx.theme().danger),
+                                            div().size(px(5.)).rounded_full().bg(cx.theme().danger),
                                         )
                                         .child(fmt(
                                             self.lang,
@@ -1134,12 +1201,17 @@ impl Render for ProxyPage {
                                 .border_color(cx.theme().border.opacity(0.75))
                                 .text_color(cx.theme().foreground.opacity(0.85))
                                 .hover(|s| {
-                                    s.bg(cx.theme().list_hover)
-                                        .border_color(cx.theme().border)
+                                    s.bg(cx.theme().list_hover).border_color(cx.theme().border)
                                 })
                         })
                         .on_click(cx.listener(move |this, _, _, cx| this.jump_to_group(ix, cx)))
-                        .child(div().size(px(6.)).rounded_full().flex_shrink_0().bg(dot_color))
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(dot_color),
+                        )
                         .child(
                             div()
                                 .text_xs()
@@ -1224,7 +1296,7 @@ impl Render for ProxyPage {
                             this.dispatch(UiAction::SetMode(RunMode::Rule), cx)
                         })),
                 )
-            .into_any_element()
+                .into_any_element()
         } else if self.snapshot.groups.is_empty() {
             let (title, description) = if self.profile.is_none() {
                 ("proxies.empty.title", "proxies.empty.desc")
@@ -1312,17 +1384,27 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
         .child(
             PageHeader::new(tr(lang, "proxies.title")).child(
                 h_flex().gap_3().child(mode_selector(view, cx)).child(
-                    Button::new("refresh-proxies")
-                        .small()
-                        .h(px(crate::appearance::metrics::COMPACT_CONTROL))
-                        .icon(gpui_kit::assets::IconName::RefreshCw)
-                        .accessibility_label(tr(lang, "common.refresh"))
-                        .tooltip(tr(lang, "common.refresh"))
-                        .ghost()
-                        .loading(view.is_pending(&["proxy_groups"]))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.dispatch(UiAction::RefreshProxies, cx)
-                        })),
+                    crate::kubai_icons::attach_kubai_button_icon(
+                        Button::new("refresh-proxies")
+                            .small()
+                            .w(px(crate::appearance::metrics::COMPACT_CONTROL))
+                            .h(px(crate::appearance::metrics::COMPACT_CONTROL))
+                            .accessibility_label(tr(lang, "common.refresh"))
+                            .tooltip(tr(lang, "common.refresh"))
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch(UiAction::RefreshProxies, cx)
+                            })),
+                        view.kubai_icons.clone(),
+                        crate::kubai_icons::KubaiIconSlot::Toolbar(
+                            crate::kubai_icons::ToolbarIconSlot::ProxiesRefresh,
+                        ),
+                        crate::kubai_icons::KubaiLineIcon::RotateCw,
+                        px(14.),
+                        None,
+                        false,
+                        view.is_pending(&["proxy_groups"]),
+                    ),
                 ),
             ),
         )
