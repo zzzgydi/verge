@@ -520,7 +520,12 @@ fn workbench_chain_resolution_pick_fastest_udp_filter_and_cancel(cx: &mut TestAp
                 name: "Proxy".into(),
                 kind: "Selector".into(),
                 selected: Some("Auto".into()),
-                members: vec!["Auto".into(), "HK-01".into(), "SG-01".into(), "US-01".into()],
+                members: vec![
+                    "Auto".into(),
+                    "HK-01".into(),
+                    "SG-01".into(),
+                    "US-01".into(),
+                ],
             },
             ProxyGroup {
                 name: "Auto".into(),
@@ -787,4 +792,3 @@ fn trailing_odd_proxy_card_matches_full_row_column_width(cx: &mut TestAppContext
     assert_eq!(trailing_card.size.width, first_row_left.size.width);
     assert_eq!(trailing_card.right(), first_row_left.right());
 }
-

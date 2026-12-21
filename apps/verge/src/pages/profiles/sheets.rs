@@ -220,10 +220,12 @@ impl MainView {
                 match result {
                     Ok(result) => {
                         if let AppCommandOutput::RuntimeConfigYaml(snapshot) = &result.output {
-                            let profile_name = snapshot
-                                .profile_name
-                                .clone()
-                                .or_else(|| snapshot.profile_id.as_ref().map(|id| id.as_str().to_owned()));
+                            let profile_name = snapshot.profile_name.clone().or_else(|| {
+                                snapshot
+                                    .profile_id
+                                    .as_ref()
+                                    .map(|id| id.as_str().to_owned())
+                            });
                             self.sheet_state.update(cx, |state, cx| {
                                 state.pending_runtime = false;
                                 state.runtime_missing = false;
@@ -610,15 +612,10 @@ impl MainView {
                                             .items_center()
                                             .justify_between()
                                             .flex_wrap()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_medium()
-                                                    .child(format!(
-                                                        "{}: {profile_text}",
-                                                        tr(lang, "sheet.runtime.active_profile")
-                                                    )),
-                                            )
+                                            .child(div().text_xs().font_medium().child(format!(
+                                                "{}: {profile_text}",
+                                                tr(lang, "sheet.runtime.active_profile")
+                                            )))
                                             .child(status_pill(status_color, status_label, cx)),
                                     )
                                     .child(
@@ -751,11 +748,7 @@ impl MainView {
         if !not_found {
             self.runtime_editor.update(cx, |editor, cx| {
                 editor.set_value(
-                    i18n::fmt_load_failed(
-                        self.lang(),
-                        "sheet.runtime.load_failed",
-                        &error.message,
-                    ),
+                    i18n::fmt_load_failed(self.lang(), "sheet.runtime.load_failed", &error.message),
                     window,
                     cx,
                 )

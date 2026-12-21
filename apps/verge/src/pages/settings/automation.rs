@@ -81,13 +81,22 @@ impl SceneDialogDraft {
 fn matcher_summary(lang: Lang, matcher: &NetworkSceneMatch) -> String {
     match matcher {
         NetworkSceneMatch::SsidExact { value } => {
-            format!("{} = {value}", tr(lang, "settings.automation.match_ssid_exact"))
+            format!(
+                "{} = {value}",
+                tr(lang, "settings.automation.match_ssid_exact")
+            )
         }
         NetworkSceneMatch::SsidPrefix { value } => {
-            format!("{} {value}*", tr(lang, "settings.automation.match_ssid_prefix"))
+            format!(
+                "{} {value}*",
+                tr(lang, "settings.automation.match_ssid_prefix")
+            )
         }
         NetworkSceneMatch::ServiceName { value } => {
-            format!("{} = {value}", tr(lang, "settings.automation.match_service"))
+            format!(
+                "{} = {value}",
+                tr(lang, "settings.automation.match_service")
+            )
         }
     }
 }
@@ -267,54 +276,61 @@ pub(super) fn render(
                                         .gap_1p5()
                                         .flex_wrap()
                                         .justify_end()
-                                .child({
-                                    let mut next = policy.clone();
-                                    next.target_groups.clear();
-                                    Button::new("failover-group-auto")
-                                        .label(tr(lang, "settings.automation.failover.auto_group"))
-                                        .small()
-                                        .h(px(metrics::COMPACT_CONTROL))
-                                        .outline()
-                                        .disabled(busy)
-                                        .selected(policy.target_groups.is_empty())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.dispatch(
-                                                UiAction::Optimization(
-                                                    OptCommand::ConfigureFailover {
-                                                        policy: next.clone(),
-                                                    },
-                                                ),
-                                                cx,
-                                            );
-                                        }))
-                                })
-                                .children(selector_groups.into_iter().map(|group_name| {
-                                    let selected =
-                                        policy.target_groups.iter().any(|g| g == &group_name);
-                                    let mut next = policy.clone();
-                                    if selected {
-                                        next.target_groups.retain(|g| g != &group_name);
-                                    } else {
-                                        next.target_groups.push(group_name.clone());
-                                    }
-                                    Button::new(SharedString::from(format!(
-                                        "failover-group-{group_name}"
-                                    )))
-                                    .label(group_name)
-                                    .small()
-                                    .h(px(metrics::COMPACT_CONTROL))
-                                    .outline()
-                                    .disabled(busy)
-                                    .selected(selected)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.dispatch(
-                                            UiAction::Optimization(OptCommand::ConfigureFailover {
-                                                policy: next.clone(),
-                                            }),
-                                            cx,
-                                        );
-                                    }))
-                                })),
+                                        .child({
+                                            let mut next = policy.clone();
+                                            next.target_groups.clear();
+                                            Button::new("failover-group-auto")
+                                                .label(tr(
+                                                    lang,
+                                                    "settings.automation.failover.auto_group",
+                                                ))
+                                                .small()
+                                                .h(px(metrics::COMPACT_CONTROL))
+                                                .outline()
+                                                .disabled(busy)
+                                                .selected(policy.target_groups.is_empty())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.dispatch(
+                                                        UiAction::Optimization(
+                                                            OptCommand::ConfigureFailover {
+                                                                policy: next.clone(),
+                                                            },
+                                                        ),
+                                                        cx,
+                                                    );
+                                                }))
+                                        })
+                                        .children(selector_groups.into_iter().map(|group_name| {
+                                            let selected = policy
+                                                .target_groups
+                                                .iter()
+                                                .any(|g| g == &group_name);
+                                            let mut next = policy.clone();
+                                            if selected {
+                                                next.target_groups.retain(|g| g != &group_name);
+                                            } else {
+                                                next.target_groups.push(group_name.clone());
+                                            }
+                                            Button::new(SharedString::from(format!(
+                                                "failover-group-{group_name}"
+                                            )))
+                                            .label(group_name)
+                                            .small()
+                                            .h(px(metrics::COMPACT_CONTROL))
+                                            .outline()
+                                            .disabled(busy)
+                                            .selected(selected)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.dispatch(
+                                                    UiAction::Optimization(
+                                                        OptCommand::ConfigureFailover {
+                                                            policy: next.clone(),
+                                                        },
+                                                    ),
+                                                    cx,
+                                                );
+                                            }))
+                                        })),
                                 ),
                         ),
                 )
@@ -331,10 +347,8 @@ pub(super) fn render(
                 .when(!opt.failover_history.is_empty(), |form| {
                     form.children(opt.failover_history.iter().take(5).map(|event| {
                         let event_id = event.id.clone();
-                        let label = format!(
-                            "{}: {} → {}",
-                            event.group, event.previous, event.selected
-                        );
+                        let label =
+                            format!("{}: {} → {}", event.group, event.previous, event.selected);
                         field()
                             .label(label)
                             .description(event.reason.clone())
@@ -355,14 +369,16 @@ pub(super) fn render(
                                 .h(px(metrics::COMPACT_CONTROL))
                                 .outline()
                                 .disabled(busy || event.reverted)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.dispatch(
-                                        UiAction::Optimization(OptCommand::RevertFailover {
-                                            event_id: event_id.clone(),
-                                        }),
-                                        cx,
-                                    );
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.dispatch(
+                                            UiAction::Optimization(OptCommand::RevertFailover {
+                                                event_id: event_id.clone(),
+                                            }),
+                                            cx,
+                                        );
+                                    },
+                                )),
                             )
                     }))
                 }),
@@ -385,110 +401,114 @@ pub(super) fn render(
         None => tr(lang, "settings.automation.scenes.no_match").to_owned(),
     };
 
-    let scenes_section = SettingsSection::new()
-        .id("settings-automation-scenes")
-        .title(tr(lang, "settings.automation.scenes.title"))
-        .child(
-            v_form()
-                .child(
-                    field()
-                        .label(tr(lang, "settings.automation.scenes.current"))
-                        .description(matched_desc)
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_family(cx.theme().mono_font_family.clone())
-                                        .text_color(cx.theme().foreground)
-                                        .child(context_label),
-                                )
-                                .child(
-                                    Button::new("settings-add-scene")
-                                        .debug_selector(|| "settings-add-scene".into())
-                                        .icon(IconName::Plus)
-                                        .label(tr(lang, "settings.automation.scenes.add"))
-                                        .small()
-                                        .h(px(metrics::COMPACT_CONTROL))
-                                        .outline()
-                                        .disabled(scenes_busy)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_add_scene_dialog(window, cx);
-                                        })),
-                                ),
-                        ),
-                )
-                .when_some(scene_status.last_error.as_ref(), |form, err_text| {
-                    form.child(
-                        div()
-                            .py_2()
-                            .text_xs()
-                            .text_color(cx.theme().danger)
-                            .whitespace_normal()
-                            .child(err_text.clone()),
+    let scenes_section =
+        SettingsSection::new()
+            .id("settings-automation-scenes")
+            .title(tr(lang, "settings.automation.scenes.title"))
+            .child(
+                v_form()
+                    .child(
+                        field()
+                            .label(tr(lang, "settings.automation.scenes.current"))
+                            .description(matched_desc)
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_color(cx.theme().foreground)
+                                            .child(context_label),
+                                    )
+                                    .child(
+                                        Button::new("settings-add-scene")
+                                            .debug_selector(|| "settings-add-scene".into())
+                                            .icon(IconName::Plus)
+                                            .label(tr(lang, "settings.automation.scenes.add"))
+                                            .small()
+                                            .h(px(metrics::COMPACT_CONTROL))
+                                            .outline()
+                                            .disabled(scenes_busy)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_add_scene_dialog(window, cx);
+                                            })),
+                                    ),
+                            ),
                     )
-                })
-                .when(settings.network_scenes.is_empty(), |form| {
-                    form.child(
-                        div()
-                            .py_3()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(tr(lang, "settings.automation.scenes.empty")),
-                    )
-                })
-                .children(settings.network_scenes.iter().enumerate().map(|(ix, rule)| {
-                    let mut toggled = settings.network_scenes.clone();
-                    toggled[ix].enabled = !rule.enabled;
-                    let mut removed = settings.network_scenes.clone();
-                    removed.remove(ix);
-                    let desc = format!(
-                        "{} · {}",
-                        matcher_summary(lang, &rule.matcher),
-                        action_summary(lang, &rule.action)
-                    );
-                    field()
-                        .label(rule.name.clone())
-                        .description(desc)
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    Switch::new(SharedString::from(format!(
-                                        "scene-toggle-{}",
-                                        rule.id
-                                    )))
-                                    .checked(rule.enabled)
-                                    .disabled(scenes_busy)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.dispatch(
-                                            UiAction::UpdateNetworkScenes(toggled.clone()),
-                                            cx,
-                                        );
-                                    })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "scene-delete-{}",
-                                        rule.id
-                                    )))
-                                    .icon(IconName::Close)
-                                    .xsmall()
-                                    .ghost()
-                                    .disabled(scenes_busy)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.dispatch(
-                                            UiAction::UpdateNetworkScenes(removed.clone()),
-                                            cx,
-                                        );
-                                    })),
-                                ),
+                    .when_some(scene_status.last_error.as_ref(), |form, err_text| {
+                        form.child(
+                            div()
+                                .py_2()
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                                .whitespace_normal()
+                                .child(err_text.clone()),
                         )
-                })),
-        );
+                    })
+                    .when(settings.network_scenes.is_empty(), |form| {
+                        form.child(
+                            div()
+                                .py_3()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(tr(lang, "settings.automation.scenes.empty")),
+                        )
+                    })
+                    .children(
+                        settings
+                            .network_scenes
+                            .iter()
+                            .enumerate()
+                            .map(|(ix, rule)| {
+                                let mut toggled = settings.network_scenes.clone();
+                                toggled[ix].enabled = !rule.enabled;
+                                let mut removed = settings.network_scenes.clone();
+                                removed.remove(ix);
+                                let desc = format!(
+                                    "{} · {}",
+                                    matcher_summary(lang, &rule.matcher),
+                                    action_summary(lang, &rule.action)
+                                );
+                                field().label(rule.name.clone()).description(desc).child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            Switch::new(SharedString::from(format!(
+                                                "scene-toggle-{}",
+                                                rule.id
+                                            )))
+                                            .checked(rule.enabled)
+                                            .disabled(scenes_busy)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.dispatch(
+                                                    UiAction::UpdateNetworkScenes(toggled.clone()),
+                                                    cx,
+                                                );
+                                            })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "scene-delete-{}",
+                                                rule.id
+                                            )))
+                                            .icon(IconName::Close)
+                                            .xsmall()
+                                            .ghost()
+                                            .disabled(scenes_busy)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.dispatch(
+                                                    UiAction::UpdateNetworkScenes(removed.clone()),
+                                                    cx,
+                                                );
+                                            })),
+                                        ),
+                                )
+                            }),
+                    ),
+            );
 
     v_flex()
         .gap_4()
@@ -598,36 +618,40 @@ impl MainView {
                                         .font_medium()
                                         .child(tr(lang, "settings.automation.scenes.matcher")),
                                 )
-                                .child(h_flex().gap_1p5().flex_wrap().children(
-                                    [
-                                        (
-                                            SceneMatcherKind::SsidExact,
-                                            "settings.automation.match_ssid_exact",
+                                .child(
+                                    h_flex().gap_1p5().flex_wrap().children(
+                                        [
+                                            (
+                                                SceneMatcherKind::SsidExact,
+                                                "settings.automation.match_ssid_exact",
+                                            ),
+                                            (
+                                                SceneMatcherKind::SsidPrefix,
+                                                "settings.automation.match_ssid_prefix",
+                                            ),
+                                            (
+                                                SceneMatcherKind::ServiceName,
+                                                "settings.automation.match_service",
+                                            ),
+                                        ]
+                                        .map(
+                                            |(item_kind, key)| {
+                                                let draft_ref = draft_kind.clone();
+                                                Button::new(format!("scene-kind-{key}"))
+                                                    .label(tr(lang, key))
+                                                    .xsmall()
+                                                    .outline()
+                                                    .selected(kind == item_kind)
+                                                    .on_click(move |_, _, cx| {
+                                                        draft_ref.update(cx, |s, cx| {
+                                                            s.matcher_kind = item_kind;
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                            },
                                         ),
-                                        (
-                                            SceneMatcherKind::SsidPrefix,
-                                            "settings.automation.match_ssid_prefix",
-                                        ),
-                                        (
-                                            SceneMatcherKind::ServiceName,
-                                            "settings.automation.match_service",
-                                        ),
-                                    ]
-                                    .map(|(item_kind, key)| {
-                                        let draft_ref = draft_kind.clone();
-                                        Button::new(format!("scene-kind-{key}"))
-                                            .label(tr(lang, key))
-                                            .xsmall()
-                                            .outline()
-                                            .selected(kind == item_kind)
-                                            .on_click(move |_, _, cx| {
-                                                draft_ref.update(cx, |s, cx| {
-                                                    s.matcher_kind = item_kind;
-                                                    cx.notify();
-                                                });
-                                            })
-                                    }),
-                                ))
+                                    ),
+                                )
                                 .child(Input::new(&match_input).small()),
                         )
                         .child(
@@ -639,28 +663,32 @@ impl MainView {
                                         .font_medium()
                                         .child(tr(lang, "settings.automation.scenes.mode_action")),
                                 )
-                                .child(h_flex().gap_1p5().flex_wrap().children(
-                                    [
-                                        (None, "settings.automation.unchanged"),
-                                        (Some(RunMode::Rule), "home.mode.rule"),
-                                        (Some(RunMode::Global), "home.mode.global"),
-                                        (Some(RunMode::Direct), "home.mode.direct"),
-                                    ]
-                                    .map(|(item_mode, key)| {
-                                        let draft_ref = draft_mode.clone();
-                                        Button::new(format!("scene-mode-{key}"))
-                                            .label(tr(lang, key))
-                                            .xsmall()
-                                            .outline()
-                                            .selected(mode == item_mode)
-                                            .on_click(move |_, _, cx| {
-                                                draft_ref.update(cx, |s, cx| {
-                                                    s.mode = item_mode;
-                                                    cx.notify();
-                                                });
-                                            })
-                                    }),
-                                )),
+                                .child(
+                                    h_flex().gap_1p5().flex_wrap().children(
+                                        [
+                                            (None, "settings.automation.unchanged"),
+                                            (Some(RunMode::Rule), "home.mode.rule"),
+                                            (Some(RunMode::Global), "home.mode.global"),
+                                            (Some(RunMode::Direct), "home.mode.direct"),
+                                        ]
+                                        .map(
+                                            |(item_mode, key)| {
+                                                let draft_ref = draft_mode.clone();
+                                                Button::new(format!("scene-mode-{key}"))
+                                                    .label(tr(lang, key))
+                                                    .xsmall()
+                                                    .outline()
+                                                    .selected(mode == item_mode)
+                                                    .on_click(move |_, _, cx| {
+                                                        draft_ref.update(cx, |s, cx| {
+                                                            s.mode = item_mode;
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                            },
+                                        ),
+                                    ),
+                                ),
                         )
                         .child(
                             v_flex()
@@ -671,36 +699,42 @@ impl MainView {
                                         .font_medium()
                                         .child(tr(lang, "settings.automation.scenes.proxy_action")),
                                 )
-                                .child(h_flex().gap_1p5().flex_wrap().children(
-                                    [
-                                        (None, "settings.automation.unchanged"),
-                                        (Some(true), "settings.automation.proxy_on"),
-                                        (Some(false), "settings.automation.proxy_off"),
-                                    ]
-                                    .map(|(item_proxy, key)| {
-                                        let draft_ref = draft_proxy.clone();
-                                        Button::new(format!("scene-proxy-{key}"))
-                                            .label(tr(lang, key))
-                                            .xsmall()
-                                            .outline()
-                                            .selected(sys_proxy == item_proxy)
-                                            .on_click(move |_, _, cx| {
-                                                draft_ref.update(cx, |s, cx| {
-                                                    s.system_proxy = item_proxy;
-                                                    cx.notify();
-                                                });
-                                            })
-                                    }),
-                                )),
+                                .child(
+                                    h_flex().gap_1p5().flex_wrap().children(
+                                        [
+                                            (None, "settings.automation.unchanged"),
+                                            (Some(true), "settings.automation.proxy_on"),
+                                            (Some(false), "settings.automation.proxy_off"),
+                                        ]
+                                        .map(
+                                            |(item_proxy, key)| {
+                                                let draft_ref = draft_proxy.clone();
+                                                Button::new(format!("scene-proxy-{key}"))
+                                                    .label(tr(lang, key))
+                                                    .xsmall()
+                                                    .outline()
+                                                    .selected(sys_proxy == item_proxy)
+                                                    .on_click(move |_, _, cx| {
+                                                        draft_ref.update(cx, |s, cx| {
+                                                            s.system_proxy = item_proxy;
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                            },
+                                        ),
+                                    ),
+                                ),
                         )
                         .when(!groups.is_empty(), |col| {
                             col.child(
                                 v_flex()
                                     .gap_1()
-                                    .child(div().text_xs().font_medium().child(tr(
-                                        lang,
-                                        "settings.automation.scenes.node_action",
-                                    )))
+                                    .child(
+                                        div().text_xs().font_medium().child(tr(
+                                            lang,
+                                            "settings.automation.scenes.node_action",
+                                        )),
+                                    )
                                     .child(
                                         div()
                                             .id("scene-dialog-groups-scroll")
@@ -710,40 +744,48 @@ impl MainView {
                                                 h_flex()
                                                     .gap_1p5()
                                                     .flex_wrap()
-                                            .child({
-                                                let draft_ref = draft_group.clone();
-                                                Button::new("scene-group-none")
-                                                    .label(tr(lang, "settings.automation.unchanged"))
-                                                    .xsmall()
-                                                    .outline()
-                                                    .selected(sel_group.is_none())
-                                                    .on_click(move |_, _, cx| {
-                                                        draft_ref.update(cx, |s, cx| {
-                                                            s.select_group = None;
-                                                            s.select_node = None;
-                                                            cx.notify();
-                                                        });
+                                                    .child({
+                                                        let draft_ref = draft_group.clone();
+                                                        Button::new("scene-group-none")
+                                                            .label(tr(
+                                                                lang,
+                                                                "settings.automation.unchanged",
+                                                            ))
+                                                            .xsmall()
+                                                            .outline()
+                                                            .selected(sel_group.is_none())
+                                                            .on_click(move |_, _, cx| {
+                                                                draft_ref.update(cx, |s, cx| {
+                                                                    s.select_group = None;
+                                                                    s.select_node = None;
+                                                                    cx.notify();
+                                                                });
+                                                            })
                                                     })
-                                            })
-                                            .children(groups.iter().map(|(g, members)| {
-                                                let draft_ref = draft_group.clone();
-                                                let g_name = g.clone();
-                                                let first_member = members.first().cloned();
-                                                Button::new(SharedString::from(format!(
-                                                    "scene-group-{g}"
-                                                )))
-                                                .label(g.clone())
-                                                .xsmall()
-                                                .outline()
-                                                .selected(sel_group.as_deref() == Some(g.as_str()))
-                                                .on_click(move |_, _, cx| {
-                                                    draft_ref.update(cx, |s, cx| {
-                                                        s.select_group = Some(g_name.clone());
-                                                        s.select_node = first_member.clone();
-                                                        cx.notify();
-                                                    });
-                                                })
-                                            })),
+                                                    .children(groups.iter().map(|(g, members)| {
+                                                        let draft_ref = draft_group.clone();
+                                                        let g_name = g.clone();
+                                                        let first_member = members.first().cloned();
+                                                        Button::new(SharedString::from(format!(
+                                                            "scene-group-{g}"
+                                                        )))
+                                                        .label(g.clone())
+                                                        .xsmall()
+                                                        .outline()
+                                                        .selected(
+                                                            sel_group.as_deref()
+                                                                == Some(g.as_str()),
+                                                        )
+                                                        .on_click(move |_, _, cx| {
+                                                            draft_ref.update(cx, |s, cx| {
+                                                                s.select_group =
+                                                                    Some(g_name.clone());
+                                                                s.select_node =
+                                                                    first_member.clone();
+                                                                cx.notify();
+                                                            });
+                                                        })
+                                                    })),
                                             ),
                                     )
                                     .when(!active_members.is_empty(), |box_el| {
@@ -754,21 +796,23 @@ impl MainView {
                                                 .overflow_y_scrollbar()
                                                 .child(h_flex().gap_1p5().flex_wrap().children(
                                                     active_members.into_iter().map(|node| {
-                                                let draft_ref = draft_node.clone();
-                                                let n = node.clone();
-                                                Button::new(SharedString::from(format!(
-                                                    "scene-node-{node}"
-                                                )))
-                                                .label(node)
-                                                .xsmall()
-                                                .outline()
-                                                .selected(sel_node.as_deref() == Some(n.as_str()))
-                                                .on_click(move |_, _, cx| {
-                                                    draft_ref.update(cx, |s, cx| {
-                                                        s.select_node = Some(n.clone());
-                                                        cx.notify();
-                                                    });
-                                                })
+                                                        let draft_ref = draft_node.clone();
+                                                        let n = node.clone();
+                                                        Button::new(SharedString::from(format!(
+                                                            "scene-node-{node}"
+                                                        )))
+                                                        .label(node)
+                                                        .xsmall()
+                                                        .outline()
+                                                        .selected(
+                                                            sel_node.as_deref() == Some(n.as_str()),
+                                                        )
+                                                        .on_click(move |_, _, cx| {
+                                                            draft_ref.update(cx, |s, cx| {
+                                                                s.select_node = Some(n.clone());
+                                                                cx.notify();
+                                                            });
+                                                        })
                                                     }),
                                                 )),
                                         )

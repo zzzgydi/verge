@@ -331,7 +331,9 @@ fn render_connection_card(
                         .flex_shrink_0()
                         .gap_2()
                         .items_center()
-                        .when(has_rate, |el| el.child(live_rate_group(up_rate, down_rate, cx)))
+                        .when(has_rate, |el| {
+                            el.child(live_rate_group(up_rate, down_rate, cx))
+                        })
                         .when_some(duration, |el, text| {
                             el.child(
                                 div()
@@ -372,7 +374,8 @@ fn render_connection_card(
                                 cx.stop_propagation();
                             });
                             if let Some(ix) = close_selector_ix {
-                                wrap = wrap.debug_selector(move || format!("close-connection-{ix}"));
+                                wrap =
+                                    wrap.debug_selector(move || format!("close-connection-{ix}"));
                             }
                             el.child(
                                 wrap.child(
@@ -480,7 +483,8 @@ fn render_group_header(
     let subtitle = group.subtitle.clone();
     let count = group.items.len();
     let active_ids = group.active_ids.clone();
-    let has_rate = tab == ConnectionTab::Active && (group.upload_rate > 0 || group.download_rate > 0);
+    let has_rate =
+        tab == ConnectionTab::Active && (group.upload_rate > 0 || group.download_rate > 0);
 
     h_flex()
         .id(SharedString::from(format!("conn-group-{group_ix}")))
@@ -554,35 +558,40 @@ fn render_group_header(
                             format::bytes(group.download)
                         )),
                 )
-                .when(tab == ConnectionTab::Active && !active_ids.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "close-group-{group_ix}"
-                                )))
-                                .debug_selector(move || format!("close-connection-group-{group_ix}"))
-                                .icon(IconName::Close)
-                                .tooltip(tr(lang, "connections.close_group"))
-                                .accessibility_label(tr(lang, "connections.close_group"))
-                                .xsmall()
-                                .ghost()
-                                .w(px(24.))
-                                .h(px(24.))
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    for id in &active_ids {
-                                        view.dispatch(
-                                            UiAction::CloseConnection(id.clone()),
-                                            cx,
-                                        );
-                                    }
-                                })),
-                            ),
-                    )
-                }),
+                .when(
+                    tab == ConnectionTab::Active && !active_ids.is_empty(),
+                    |el| {
+                        el.child(
+                            div()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "close-group-{group_ix}"
+                                    )))
+                                    .debug_selector(move || {
+                                        format!("close-connection-group-{group_ix}")
+                                    })
+                                    .icon(IconName::Close)
+                                    .tooltip(tr(lang, "connections.close_group"))
+                                    .accessibility_label(tr(lang, "connections.close_group"))
+                                    .xsmall()
+                                    .ghost()
+                                    .w(px(24.))
+                                    .h(px(24.))
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        for id in &active_ids {
+                                            view.dispatch(
+                                                UiAction::CloseConnection(id.clone()),
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                                ),
+                        )
+                    },
+                ),
         )
         .into_any_element()
 }

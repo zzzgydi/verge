@@ -69,26 +69,21 @@ pub(super) fn render_pinned_rule_banner(
             .border_1()
             .border_color(cx.theme().primary.opacity(0.35))
             .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .font_medium()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_color(cx.theme().foreground)
-                            .child(i18n::fmt(
-                                lang,
-                                "connections.pin_route.banner",
-                                &[("rule", rule.as_str())],
-                            )),
-                    ),
+                h_flex().flex_1().min_w_0().gap_2().items_center().child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .font_medium()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_color(cx.theme().foreground)
+                        .child(i18n::fmt(
+                            lang,
+                            "connections.pin_route.banner",
+                            &[("rule", rule.as_str())],
+                        )),
+                ),
             )
             .child(
                 h_flex()
@@ -215,8 +210,8 @@ impl MainView {
                                         .text_color(cx.theme().foreground)
                                         .child(tr(lang, "connections.pin_route.match_type")),
                                 )
-                                .child(h_flex().gap_1p5().flex_wrap().children(kinds.into_iter().map(
-                                    |(kind, id, label_key, pattern)| {
+                                .child(h_flex().gap_1p5().flex_wrap().children(
+                                    kinds.into_iter().map(|(kind, id, label_key, pattern)| {
                                         let active = selected_kind == kind;
                                         let state_handle = dialog_state.clone();
                                         Button::new(id)
@@ -236,8 +231,8 @@ impl MainView {
                                                     cx.notify();
                                                 });
                                             })
-                                    },
-                                ))),
+                                    }),
+                                )),
                         )
                         .child(
                             v_flex()
@@ -267,12 +262,14 @@ impl MainView {
                                                 .text_color(cx.theme().primary)
                                         })
                                         .label(target)
-                                        .on_click(move |_, _, cx| {
-                                            state_handle.update(cx, |state, cx| {
-                                                state.selected_target = target_click.clone();
-                                                cx.notify();
-                                            });
-                                        })
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                state_handle.update(cx, |state, cx| {
+                                                    state.selected_target = target_click.clone();
+                                                    cx.notify();
+                                                });
+                                            },
+                                        )
                                     }),
                                 )),
                         )

@@ -414,10 +414,8 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                             .on_click(move |_, window, cx| {
                                 match crate::domain::tailremote_url(&open_url) {
                                     Ok(url) => cx.open_url(&url),
-                                    Err(key) => window.push_notification(
-                                        Notification::error(tr(lang, key)),
-                                        cx,
-                                    ),
+                                    Err(key) => window
+                                        .push_notification(Notification::error(tr(lang, key)), cx),
                                 }
                             }),
                         )
@@ -430,9 +428,15 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                             .ghost()
                             .disabled(remote_busy)
                             .label(tr(lang, "ts.remote.edit"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_tailremote_dialog(Some(edit_target.clone()), window, cx);
-                            })),
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.open_tailremote_dialog(
+                                        Some(edit_target.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
                         )
                         .child(
                             Button::new(SharedString::from(format!(
@@ -445,12 +449,14 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                             .xsmall()
                             .ghost()
                             .disabled(remote_busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.dispatch(
-                                    UiAction::UpdateTailRemoteTargets(removed.clone()),
-                                    cx,
-                                );
-                            })),
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.dispatch(
+                                        UiAction::UpdateTailRemoteTargets(removed.clone()),
+                                        cx,
+                                    );
+                                },
+                            )),
                         ),
                 ),
         );
@@ -464,7 +470,12 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(div().flex_1().min_w(px(180.)).child(Input::new(&form.target)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(180.))
+                            .child(Input::new(&form.target)),
+                    )
                     .child(
                         Button::new("ts-open")
                             .debug_selector(|| "ts-open".to_string())
@@ -554,14 +565,14 @@ impl MainView {
                         );
                         return false;
                     }
-                    let address =
-                        match crate::domain::tailremote_url(&addr_input.read(cx).value()) {
-                            Ok(url) => url,
-                            Err(key) => {
-                                window.push_notification(Notification::error(tr(lang, key)), cx);
-                                return false;
-                            }
-                        };
+                    let address = match crate::domain::tailremote_url(&addr_input.read(cx).value())
+                    {
+                        Ok(url) => url,
+                        Err(key) => {
+                            window.push_notification(Notification::error(tr(lang, key)), cx);
+                            return false;
+                        }
+                    };
                     view.update(cx, |this, cx| {
                         let mut next = this
                             .state

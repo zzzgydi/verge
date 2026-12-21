@@ -145,10 +145,10 @@ fn connection_rates_sort_and_widths_survive_live_updates(cx: &mut TestAppContext
 
 #[gpui_kit::test]
 fn pause_closed_history_and_grouped_cards_work_end_to_end(cx: &mut TestAppContext) {
-    use std::{cell::RefCell, rc::Rc};
     use crate::domain::RuntimeCommand;
     use crate::ui::UiRequest;
     use gpui_kit::component::Root;
+    use std::{cell::RefCell, rc::Rc};
 
     cx.update(gpui_kit::init);
     let (tx, rx) = mpsc::sync_channel(32);
@@ -349,7 +349,14 @@ fn pause_closed_history_and_grouped_cards_work_end_to_end(cx: &mut TestAppContex
     });
     cx.run_until_parked();
     cx.update(|_, cx| {
-        assert!(view.read(cx).connections_table.read(cx).delegate().snapshot.is_some());
+        assert!(
+            view.read(cx)
+                .connections_table
+                .read(cx)
+                .delegate()
+                .snapshot
+                .is_some()
+        );
     });
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
@@ -358,7 +365,14 @@ fn pause_closed_history_and_grouped_cards_work_end_to_end(cx: &mut TestAppContex
     });
     cx.run_until_parked();
     cx.update(|_, cx| {
-        assert!(view.read(cx).connections_table.read(cx).delegate().snapshot.is_none());
+        assert!(
+            view.read(cx)
+                .connections_table
+                .read(cx)
+                .delegate()
+                .snapshot
+                .is_none()
+        );
     });
 }
 
