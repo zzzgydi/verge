@@ -10,6 +10,7 @@ mod gui;
 mod i18n;
 pub mod identity;
 pub mod ipc;
+mod kubai_icons;
 pub mod mcp;
 pub mod mihomo;
 pub mod optimization;
