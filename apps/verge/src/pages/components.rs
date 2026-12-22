@@ -1,7 +1,60 @@
 //! Value-like visual components; retained behavior belongs to feature entities.
 use crate::appearance::{self, metrics};
-use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, InteractiveElementExt as _, StyledExt as _, h_flex, v_flex,
+};
 use gpui_kit::{prelude::FluentBuilder as _, *};
+
+struct WindowDragState {
+    should_move: bool,
+}
+
+impl Render for WindowDragState {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+pub fn window_drag_region(
+    id: impl Into<ElementId>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Stateful<Div> {
+    let id = id.into();
+    let state = window.use_keyed_state(id.clone(), cx, |_, _| WindowDragState {
+        should_move: false,
+    });
+    div()
+        .id(id)
+        .window_control_area(WindowControlArea::Drag)
+        .when(cfg!(target_os = "macos"), |this| {
+            this.on_double_click(|_, window, _| window.titlebar_double_click())
+        })
+        .when(cfg!(target_os = "linux"), |this| {
+            this.on_double_click(|_, window, _| window.zoom_window())
+        })
+        .on_mouse_down_out(window.listener_for(&state, |state, _, _, _| {
+            state.should_move = false;
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            window.listener_for(&state, |state, _, _, _| {
+                state.should_move = true;
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            window.listener_for(&state, |state, _, _, _| {
+                state.should_move = false;
+            }),
+        )
+        .on_mouse_move(window.listener_for(&state, |state, _, window, _| {
+            if state.should_move {
+                state.should_move = false;
+                window.start_window_move();
+            }
+        }))
+}
 
 pub fn panel(cx: &App) -> Div {
     v_flex()
@@ -115,24 +168,39 @@ impl ParentElement for PageHeader {
 }
 
 impl RenderOnce for PageHeader {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let has_actions = !self.actions.is_empty();
         h_flex()
             .debug_selector(|| "page-header".into())
             .w_full()
             .h(px(metrics::CONTROL))
             .flex_shrink_0()
-            .gap_4()
-            .justify_between()
+            .gap_2()
+            .items_center()
             .child(
-                div()
+                h_flex()
                     .min_w_0()
-                    .truncate()
-                    .text_size(px(metrics::PAGE_TITLE))
-                    .line_height(px(metrics::CONTROL))
-                    .font_semibold()
-                    .child(self.title),
+                    .items_center()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(metrics::PAGE_TITLE))
+                            .line_height(px(metrics::CONTROL))
+                            .font_semibold()
+                            .child(self.title),
+                    ),
             )
-            .child(h_flex().flex_shrink_0().gap_2().children(self.actions))
+            .child(
+                window_drag_region("page-header-drag", window, cx)
+                    .debug_selector(|| "page-header-drag".into())
+                    .flex_1()
+                    .h_full()
+                    .min_w(px(8.)),
+            )
+            .when(has_actions, |row| {
+                row.child(h_flex().flex_shrink_0().gap_2().children(self.actions))
+            })
     }
 }
 

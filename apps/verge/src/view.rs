@@ -6,7 +6,7 @@ use crate::domain::{
 };
 use crate::ui::{Page, UiAction, UiRequestEnvelope, UiState};
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, StyledExt as _, TitleBar, VirtualListScrollHandle,
+    ActiveTheme as _, Sizable as _, StyledExt as _, VirtualListScrollHandle,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -864,8 +864,8 @@ impl MainView {
         }
     }
 
-    /// TitleBar 右侧的主题切换按钮：System → Light → Dark 循环。
-    fn cycle_theme(&mut self, cx: &mut Context<Self>) {
+    /// 侧边栏底部的主题切换按钮：System → Light → Dark 循环。
+    pub(crate) fn cycle_theme(&mut self, cx: &mut Context<Self>) {
         let Some(snapshot) = self.state.application_settings.clone() else {
             return;
         };
@@ -876,54 +876,6 @@ impl MainView {
             ThemePreference::Dark => ThemePreference::System,
         };
         self.dispatch(UiAction::UpdateSettings(settings), cx);
-    }
-
-    fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let lang = self.lang();
-        let preference = self
-            .state
-            .application_settings
-            .as_ref()
-            .map_or(ThemePreference::System, |snapshot| snapshot.settings.theme);
-        let (icon, tooltip) = match preference {
-            ThemePreference::System => (
-                crate::kubai_icons::KubaiLineIcon::Palette,
-                tr(lang, "titlebar.theme.system"),
-            ),
-            ThemePreference::Light => (
-                crate::kubai_icons::KubaiLineIcon::Sun,
-                tr(lang, "titlebar.theme.light"),
-            ),
-            ThemePreference::Dark => (
-                crate::kubai_icons::KubaiLineIcon::Moon,
-                tr(lang, "titlebar.theme.dark"),
-            ),
-        };
-        TitleBar::new()
-            .when(window.is_fullscreen(), |bar| bar.pl_0())
-            .child(div().flex_1())
-            .child(
-                div()
-                    .pr_3()
-                    .child(crate::kubai_icons::attach_kubai_button_icon(
-                        Button::new("theme-toggle")
-                            .ghost()
-                            .small()
-                            .w_6()
-                            .h_6()
-                            .rounded(px(6.))
-                            .accessibility_label(tooltip)
-                            .tooltip(tooltip)
-                            .on_click(cx.listener(|this, _, _, cx| this.cycle_theme(cx))),
-                        self.kubai_icons.clone(),
-                        crate::kubai_icons::KubaiIconSlot::TitlebarTheme,
-                        icon,
-                        px(16.),
-                        None,
-                        false,
-                        false,
-                    )),
-            )
     }
 }
 
@@ -956,8 +908,15 @@ impl Render for MainView {
             })
             .child(content);
         let error = self.state.last_error.clone();
+        let window_inset = crate::appearance::metrics::WINDOW_INSET;
+        let sidebar = self.sidebar(window, cx);
+        let top_drag = pages::components::window_drag_region("window-top-drag", window, cx)
+            .debug_selector(|| "window-top-drag".into())
+            .w_full()
+            .h(px(window_inset))
+            .flex_shrink_0();
 
-        v_flex()
+        h_flex()
             .id("verge-root")
             .key_context("Verge")
             .track_focus(&self.focus_handle)
@@ -982,19 +941,20 @@ impl Render for MainView {
             .bg(cx.theme().sidebar)
             .text_size(px(crate::appearance::metrics::BODY))
             .text_color(cx.theme().foreground)
-            .child(self.title_bar(window, cx))
+            .child(sidebar)
             .child(
-                h_flex()
+                v_flex()
                     .flex_1()
-                    .min_h_0()
-                    .pr(px(crate::appearance::metrics::WINDOW_INSET))
-                    .pb(px(crate::appearance::metrics::WINDOW_INSET))
-                    .child(self.sidebar(cx))
+                    .min_w_0()
+                    .h_full()
+                    .pr(px(window_inset))
+                    .pb(px(window_inset))
+                    .child(top_drag)
                     .child(
                         v_flex()
                             .flex_1()
-                            .min_w_0()
-                            .h_full()
+                            .min_h_0()
+                            .w_full()
                             .debug_selector(|| "content-pane".into())
                             .bg(cx.theme().background)
                             .border_1()

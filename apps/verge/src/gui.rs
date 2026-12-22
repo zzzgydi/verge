@@ -2,7 +2,7 @@ use std::{path::Path, time::Duration};
 
 use futures::StreamExt;
 use gpui_kit::component::{
-    TitleBar, WindowExt as _,
+    WindowExt as _,
     input::{Copy, Cut, Paste, Redo, SelectAll, Undo},
     notification::Notification,
 };
@@ -199,7 +199,16 @@ pub fn run() {
         let window_options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(size(px(1100.), px(720.)), cx)),
             window_min_size: Some(size(px(960.), px(640.))),
-            ..TitleBar::window_options()
+            titlebar: Some(TitlebarOptions {
+                title: None,
+                appears_transparent: true,
+                traffic_light_position: Some(point(
+                    px(crate::appearance::metrics::MACOS_TRAFFIC_LIGHT_OFFSET),
+                    px(crate::appearance::metrics::MACOS_TRAFFIC_LIGHT_OFFSET),
+                )),
+            }),
+            app_owns_titlebar_drag: true,
+            ..Default::default()
         };
         gpui_kit::open_window(window_options, cx, |window, cx| {
             window.set_window_title(crate::identity::AppChannel::current().name());
