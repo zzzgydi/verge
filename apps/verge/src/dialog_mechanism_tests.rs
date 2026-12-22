@@ -109,9 +109,14 @@ fn system_proxy_switch_shows_pending_without_claiming_success(cx: &mut TestAppCo
         );
         if page == Page::Home {
             let pending = cx.debug_bounds("home-proxy-switching").unwrap();
+            let controls = cx.debug_bounds("home-controls").unwrap();
             assert!(
-                pending.left() >= toggle.right(),
-                "pending text belongs to the right of the switch"
+                pending.right() <= toggle.left(),
+                "pending text sits cleanly to the left of the right-aligned switch: pending={pending:?}, toggle={toggle:?}"
+            );
+            assert!(
+                pending.left() >= controls.left(),
+                "pending text stays within home-controls: pending={pending:?}, controls={controls:?}"
             );
         }
         cx.simulate_click(toggle.center(), Modifiers::default());
@@ -624,6 +629,11 @@ fn all_pages_render_at_minimum_window_size(cx: &mut TestAppContext) {
         assert!(header.right() <= gpui_kit::px(960.), "{page:?}");
         let pane = cx.debug_bounds("content-pane").unwrap();
         assert_eq!(
+            pane.top(),
+            gpui_kit::px(8.),
+            "no redundant global TitleBar above content-pane on {page:?}"
+        );
+        assert_eq!(
             pane.bottom(),
             gpui_kit::px(632.),
             "only an 8px inset, no footer on {page:?}"
@@ -633,6 +643,16 @@ fn all_pages_render_at_minimum_window_size(cx: &mut TestAppContext) {
             gpui_kit::px(952.),
             "shared rounded content pane on {page:?}"
         );
+        if page != crate::ui::Page::Home {
+            assert!(
+                header.left() >= pane.left() + gpui_kit::px(crate::appearance::metrics::PAGE_INSET),
+                "non-home pages retain PAGE_INSET on {page:?}"
+            );
+            assert!(
+                header.top() >= pane.top() + gpui_kit::px(crate::appearance::metrics::PAGE_INSET),
+                "non-home pages retain top PAGE_INSET on {page:?}"
+            );
+        }
     }
 }
 
@@ -673,38 +693,57 @@ fn overview_prioritizes_traffic_and_keeps_controls_inside_configuration(cx: &mut
             let network = cx.debug_bounds("home-network-status").unwrap();
             let controls = cx.debug_bounds("home-controls").unwrap();
             let mode = cx.debug_bounds("mode-Direct").unwrap();
+            let kpi_dl = cx.debug_bounds("home-kpi-download").unwrap();
+            let kpi_ul = cx.debug_bounds("home-kpi-upload").unwrap();
+            let kpi_lat = cx.debug_bounds("home-kpi-latency").unwrap();
+            let kpi_conn = cx.debug_bounds("home-kpi-connections").unwrap();
             let traffic = cx.debug_bounds("home-telemetry-panel").unwrap();
-            let nodes = cx.debug_bounds("home-nodes-panel").unwrap();
-            let routes = cx.debug_bounds("home-routes-panel").unwrap();
+            let rail = cx.debug_bounds("home-health-rail").unwrap();
+            let pillar = cx.debug_bounds("home-latency-pillar").unwrap();
             let chart = cx.debug_bounds("home-traffic-chart").unwrap();
-            let footer = cx.debug_bounds("home-traffic-footer").unwrap();
-            assert!(mode.right() < config.right());
-            assert!(network.bottom() < config.bottom());
-            assert!(traffic.right() < nodes.left());
-            assert!(traffic.size.width > nodes.size.width);
-            assert_eq!(traffic.top(), nodes.top());
-            assert_eq!(traffic.bottom(), routes.bottom());
-            assert!(footer.bottom() < traffic.bottom());
-            assert!(chart.size.height >= px(168.));
-            if width < 1180. {
-                assert!(network.top() >= controls.bottom());
+            assert!(mode.right() <= config.right());
+            assert!(mode.bottom() <= config.bottom());
+            assert!(network.bottom() <= config.bottom());
+            assert!(traffic.right() <= rail.left());
+            assert_eq!(
+                rail.size.width,
+                px(crate::appearance::metrics::OVERVIEW_HEALTH_RAIL_WIDTH)
+            );
+            assert!(traffic.size.width > rail.size.width * 10.);
+            assert_eq!(traffic.top(), rail.top());
+            assert_eq!(traffic.bottom(), rail.bottom());
+            assert!(pillar.top() >= rail.top());
+            assert!(pillar.bottom() <= rail.bottom());
+            assert!(kpi_dl.bottom() <= traffic.top());
+            assert!(traffic.bottom() <= config.top());
+            assert!(chart.size.height >= px(crate::appearance::metrics::OVERVIEW_CHART_MIN_HEIGHT));
+            if width < 1100. {
+                assert!(mode.top() >= controls.bottom());
+                assert_eq!(kpi_dl.top(), kpi_ul.top());
+                assert!(kpi_lat.top() >= kpi_dl.bottom());
+                assert_eq!(kpi_lat.top(), kpi_conn.top());
                 let header = cx.debug_bounds("page-header").unwrap();
                 cx.simulate_event(gpui_kit::ScrollWheelEvent {
-                    position: gpui_kit::point(chart.left() + px(30.), chart.top() + px(30.)),
+                    position: gpui_kit::point(config.center().x, header.bottom() + px(40.)),
                     delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-600.))),
                     modifiers: Default::default(),
                     touch_phase: gpui_kit::TouchPhase::Moved,
                 });
                 cx.run_until_parked();
                 assert_eq!(cx.debug_bounds("page-header").unwrap(), header);
-                let rates = cx.debug_bounds("home-traffic-metrics").unwrap();
-                assert!(rates.top() > header.bottom());
+                let report = cx.debug_bounds("home-health-report").unwrap();
+                let scrolled_mode = cx.debug_bounds("mode-Direct").unwrap();
+                assert!(report.top() > header.bottom());
                 assert!(
-                    rates.bottom() < px(height),
-                    "traffic rates remain reachable by scrolling"
+                    report.bottom() < px(height),
+                    "health report remains reachable by scrolling"
+                );
+                assert!(
+                    scrolled_mode.bottom() <= px(height),
+                    "bottom pipeline band remains reachable by scrolling"
                 );
                 cx.simulate_event(gpui_kit::ScrollWheelEvent {
-                    position: rates.center(),
+                    position: gpui_kit::point(config.center().x, header.bottom() + px(40.)),
                     delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(600.))),
                     modifiers: Default::default(),
                     touch_phase: gpui_kit::TouchPhase::Moved,
@@ -712,6 +751,12 @@ fn overview_prioritizes_traffic_and_keeps_controls_inside_configuration(cx: &mut
                 cx.run_until_parked();
             } else {
                 assert!(network.right() < mode.left());
+                assert_eq!(kpi_dl.top(), kpi_ul.top());
+                assert_eq!(kpi_ul.top(), kpi_lat.top());
+                assert_eq!(kpi_lat.top(), kpi_conn.top());
+                assert!(kpi_dl.right() <= kpi_ul.left());
+                assert!(kpi_ul.right() <= kpi_lat.left());
+                assert!(kpi_lat.right() <= kpi_conn.left());
             }
         }
     }
@@ -753,14 +798,10 @@ fn overview_limits_routes_and_view_all_opens_proxies(cx: &mut TestAppContext) {
             }
             assert!(cx.debug_bounds("home-route-2").is_none());
             let traffic = cx.debug_bounds("home-telemetry-panel").unwrap();
-            let routes = cx.debug_bounds("home-routes-panel").unwrap();
-            assert_eq!(
-                traffic.bottom(),
-                routes.bottom(),
-                "{count} routes at {width}"
-            );
+            let rail = cx.debug_bounds("home-health-rail").unwrap();
+            assert_eq!(traffic.bottom(), rail.bottom(), "{count} routes at {width}");
             let report = cx.debug_bounds("home-health-report").unwrap();
-            assert!(report.bottom() < routes.bottom());
+            assert!(report.bottom() <= rail.bottom());
             let more = cx.debug_bounds("home-view-routes").unwrap();
             if more.bottom() > px(height - 24.) {
                 cx.simulate_event(gpui_kit::ScrollWheelEvent {
@@ -835,18 +876,37 @@ fn overview_report_stays_named_and_reachable_with_large_counts(cx: &mut TestAppC
                 })
             });
             cx.run_until_parked();
-            let panel = cx.debug_bounds("home-routes-panel").unwrap();
+            let rail = cx.debug_bounds("home-health-rail").unwrap();
             let report = cx.debug_bounds("home-health-report").unwrap();
+            let config = cx.debug_bounds("home-configuration").unwrap();
+            let groups_btn = cx.debug_bounds("home-view-groups").unwrap();
+            let rules_btn = cx.debug_bounds("home-view-rules").unwrap();
+            let providers_btn = cx.debug_bounds("home-view-providers").unwrap();
+            let mode = cx.debug_bounds("mode-Rule").unwrap();
             assert!(
-                report.bottom() < panel.bottom(),
-                "{language} at {width}: report {report:?} outside {panel:?}"
+                report.bottom() <= rail.bottom(),
+                "{language} at {width}: report {report:?} outside {rail:?}"
             );
             assert_eq!(
-                panel.bottom(),
+                rail.bottom(),
                 cx.debug_bounds("home-telemetry-panel").unwrap().bottom()
             );
+            for (name, btn) in [
+                ("groups", groups_btn),
+                ("rules", rules_btn),
+                ("providers", providers_btn),
+            ] {
+                assert!(
+                    btn.left() >= config.left() && btn.right() <= config.right(),
+                    "{language} at {width}: {name} {btn:?} overflows {config:?}"
+                );
+                assert!(
+                    btn.bottom() <= mode.top(),
+                    "{language} at {width}: {name} {btn:?} overlaps mode selector {mode:?}"
+                );
+            }
             cx.simulate_event(gpui_kit::ScrollWheelEvent {
-                position: gpui_kit::point(panel.center().x, px(height - 80.)),
+                position: gpui_kit::point(rail.center().x, px(height - 80.)),
                 delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-1000.))),
                 modifiers: Default::default(),
                 touch_phase: gpui_kit::TouchPhase::Moved,
@@ -881,6 +941,2433 @@ fn overview_report_stays_named_and_reachable_with_large_counts(cx: &mut TestAppC
             cx.run_until_parked();
         }
     }
+}
+
+#[gpui_kit::test]
+fn overview_fits_single_screen_without_scroll_at_standard_desktop_size(cx: &mut TestAppContext) {
+    use crate::domain::*;
+    use crate::pages::settings::SettingsCategory;
+    use crate::ui::{CoreStatus, Page};
+    use gpui_kit::{Modifiers, px, size};
+    let (_, holder, cx) = setup(cx);
+    let view = holder.borrow().clone().unwrap();
+
+    for (width, height) in [(1100., 720.), (1160., 700.), (1280., 800.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        for language in ["zh-CN", "en"] {
+            cx.update(|window, cx| {
+                view.update(cx, |v, cx| {
+                    v.state.page = Page::Home;
+                    v.state.core_status = CoreStatus::Running;
+                    v.state.mihomo_version = Some("v1.19.2".into());
+                    v.state.mode = Some(RunMode::Rule);
+                    v.state.application_settings = Some(ApplicationSettingsSnapshot {
+                        settings: ApplicationSettings {
+                            language: language.into(),
+                            theme: ThemePreference::Dark,
+                            ..Default::default()
+                        },
+                        data_directory: "/tmp/verge-e2-test".into(),
+                        app_version: None,
+                        network_scene_status: Default::default(),
+                    });
+                    v.state.runtime_settings = Some(RuntimeSettings {
+                        system_proxy_services: vec!["Wi-Fi".into()],
+                        system_proxy_endpoint: ProxyEndpoint::new("127.0.0.1", 7897).unwrap(),
+                        system_proxy_socks_endpoint: None,
+                    });
+                    v.state.network_settings = Some(NetworkSettings {
+                        tun_enabled: true,
+                        dns_enabled: true,
+                        ipv6_enabled: false,
+                    });
+                    let profile_id = ProfileId::parse("prod").unwrap();
+                    v.state.profiles = vec![Profile {
+                        id: profile_id.clone(),
+                        name: "Studio Global Subscription".into(),
+                        source: ProfileSource::Remote {
+                            url: "https://example.com/sub.yaml".into(),
+                        },
+                        update_policy: UpdatePolicy::Interval { seconds: 3600 },
+                        updated_at: 1_700_000_000,
+                        next_update_at: None,
+                        consecutive_failures: 0,
+                        last_error: None,
+                        user_agent: None,
+                    }];
+                    v.state.selected_profile = Some(profile_id);
+                    v.state.rules = vec![
+                        RuleEntry {
+                            kind: "DOMAIN".into(),
+                            payload: "example.com".into(),
+                            proxy: "Proxy".into(),
+                            size: 0,
+                        };
+                        698
+                    ];
+                    v.state.proxies = std::sync::Arc::new(ProxySnapshot {
+                        groups: vec![
+                            ProxyGroup {
+                                name: "Proxy".into(),
+                                kind: "Selector".into(),
+                                selected: Some("HK-01".into()),
+                                members: vec!["HK-01".into(), "JP-01".into()],
+                            },
+                            ProxyGroup {
+                                name: "Media".into(),
+                                kind: "Selector".into(),
+                                selected: Some("JP-01".into()),
+                                members: vec!["JP-01".into()],
+                            },
+                        ],
+                        proxies: std::collections::BTreeMap::from([
+                            (
+                                "HK-01".into(),
+                                ProxyDetails {
+                                    kind: "Shadowsocks".into(),
+                                    delay: Some(46),
+                                    udp: Some(true),
+                                    ..Default::default()
+                                },
+                            ),
+                            (
+                                "JP-01".into(),
+                                ProxyDetails {
+                                    kind: "Vless".into(),
+                                    delay: Some(88),
+                                    udp: Some(true),
+                                    ..Default::default()
+                                },
+                            ),
+                        ]),
+                    });
+                    v.telemetry.update(cx, |t, cx| {
+                        t.apply(
+                            &[
+                                RealtimeEvent::Traffic(TrafficEvent {
+                                    down: 1_536_000,
+                                    up: 256_000,
+                                }),
+                                RealtimeEvent::Memory(MemoryEvent {
+                                    inuse: 64 * 1024 * 1024,
+                                    oslimit: 0,
+                                }),
+                                RealtimeEvent::Connections(ConnectionSnapshot {
+                                    connection_count: 19,
+                                    connections: Vec::new(),
+                                    download_total: 420 * 1024 * 1024,
+                                    upload_total: 48 * 1024 * 1024,
+                                }),
+                            ],
+                            cx,
+                        );
+                    });
+                    v.sync_theme(window, cx);
+                    v.sync_form_inputs(window, cx);
+                    cx.notify();
+                });
+            });
+            cx.run_until_parked();
+
+            let pane = cx.debug_bounds("content-pane").unwrap();
+            let topbar = cx.debug_bounds("home-topbar").unwrap();
+            let header = cx.debug_bounds("page-header").unwrap();
+            let body = cx.debug_bounds("home-body").unwrap();
+            let e2 = cx.debug_bounds("home-e2-panel").unwrap();
+            let kpi_strip = cx.debug_bounds("home-kpi-strip").unwrap();
+            let middle_band = cx.debug_bounds("home-dashboard").unwrap();
+            let pipeline_band = cx.debug_bounds("home-configuration").unwrap();
+            let report = cx.debug_bounds("home-health-report").unwrap();
+            let chart = cx.debug_bounds("home-traffic-chart").unwrap();
+
+            assert_eq!(pane.top(), px(8.));
+            assert_eq!(
+                topbar.top(),
+                pane.top() + px(1.),
+                "{language} at {width}x{height}: topbar must be flush to content-pane top border"
+            );
+            assert_eq!(
+                topbar.left(),
+                pane.left() + px(1.),
+                "{language} at {width}x{height}: topbar must be flush to content-pane left border"
+            );
+            assert_eq!(
+                topbar.right(),
+                pane.right() - px(1.),
+                "{language} at {width}x{height}: topbar must be flush to content-pane right border"
+            );
+            assert_eq!(
+                e2.left(),
+                body.left(),
+                "no nested horizontal gutter on Home"
+            );
+            assert_eq!(
+                e2.right(),
+                body.right(),
+                "no nested horizontal gutter on Home"
+            );
+            assert_eq!(
+                body.bottom(),
+                pane.bottom() - px(1.),
+                "home-body must reach content-pane bottom border"
+            );
+            assert!(header.top() >= pane.top());
+            assert!(body.top() >= header.bottom());
+            assert!(kpi_strip.top() >= header.bottom());
+            assert!(kpi_strip.bottom() <= middle_band.top());
+            assert!(middle_band.bottom() <= pipeline_band.top());
+            assert!(
+                e2.bottom() <= body.bottom(),
+                "{language} at {width}x{height}: E2 panel {e2:?} overflows home-body viewport {body:?}"
+            );
+            assert_eq!(
+                e2.bottom(),
+                body.bottom(),
+                "{language} at {width}x{height}: E2 panel must fill content-pane without bottom gutter"
+            );
+            assert_eq!(
+                pipeline_band.bottom(),
+                body.bottom(),
+                "{language} at {width}x{height}: bottom pipeline band must sit flush to content-pane bottom"
+            );
+            assert!(
+                pipeline_band.size.height >= px(164.) && pipeline_band.size.height <= px(176.),
+                "{language} at {width}x{height}: bottom pipeline height {:?} must sit in 164..=176px",
+                pipeline_band.size.height
+            );
+            assert!(
+                report.bottom() <= body.bottom(),
+                "{language} at {width}x{height}: report {report:?} overflows home-body viewport {body:?}"
+            );
+            assert!(chart.size.height >= px(crate::appearance::metrics::OVERVIEW_CHART_MIN_HEIGHT));
+        }
+    }
+
+    // Verify height elasticity priority: when window shrinks vertically (1160x760 -> 1160x640),
+    // top KPI strip and bottom pipeline keep stable heights while the middle traffic band compresses first.
+    cx.simulate_resize(size(px(1160.), px(760.)));
+    cx.run_until_parked();
+    let body_760 = cx.debug_bounds("home-body").unwrap();
+    let e2_760 = cx.debug_bounds("home-e2-panel").unwrap();
+    let kpi_760 = cx.debug_bounds("home-kpi-strip").unwrap();
+    let mid_760 = cx.debug_bounds("home-dashboard").unwrap();
+    let pipe_760 = cx.debug_bounds("home-configuration").unwrap();
+    let chart_760 = cx.debug_bounds("home-traffic-chart").unwrap();
+    assert_eq!(e2_760.bottom(), body_760.bottom());
+
+    cx.simulate_resize(size(px(1160.), px(640.)));
+    cx.run_until_parked();
+    let body_640 = cx.debug_bounds("home-body").unwrap();
+    let e2_640 = cx.debug_bounds("home-e2-panel").unwrap();
+    let kpi_640 = cx.debug_bounds("home-kpi-strip").unwrap();
+    let mid_640 = cx.debug_bounds("home-dashboard").unwrap();
+    let pipe_640 = cx.debug_bounds("home-configuration").unwrap();
+    let chart_640 = cx.debug_bounds("home-traffic-chart").unwrap();
+    assert_eq!(e2_640.bottom(), body_640.bottom());
+    assert_eq!(kpi_760.size.height, kpi_640.size.height);
+    assert_eq!(pipe_760.size.height, pipe_640.size.height);
+    assert!(
+        pipe_640.size.height >= px(164.) && pipe_640.size.height <= px(176.),
+        "pipeline height {:?} must stay comfortably expanded in 164..=176px",
+        pipe_640.size.height
+    );
+    assert_eq!(
+        mid_760.size.height - mid_640.size.height,
+        px(120.),
+        "middle traffic band must absorb the full 120px height drop"
+    );
+    assert!(chart_640.size.height < chart_760.size.height);
+    assert!(chart_640.size.height >= px(crate::appearance::metrics::OVERVIEW_CHART_MIN_HEIGHT));
+
+    // Below the safe floor (1160x540), middle band clamps at OVERVIEW_MIN_HEIGHT and scrolling activates.
+    cx.simulate_resize(size(px(1160.), px(540.)));
+    cx.run_until_parked();
+    let pane_540 = cx.debug_bounds("content-pane").unwrap();
+    let header_540 = cx.debug_bounds("page-header").unwrap();
+    let e2_540 = cx.debug_bounds("home-e2-panel").unwrap();
+    let kpi_540 = cx.debug_bounds("home-kpi-strip").unwrap();
+    let mid_540 = cx.debug_bounds("home-dashboard").unwrap();
+    let pipe_540 = cx.debug_bounds("home-configuration").unwrap();
+    let chart_540 = cx.debug_bounds("home-traffic-chart").unwrap();
+    assert_eq!(kpi_540.size.height, kpi_760.size.height);
+    assert_eq!(pipe_540.size.height, pipe_760.size.height);
+    assert!(mid_540.size.height >= px(crate::appearance::metrics::OVERVIEW_MIN_HEIGHT));
+    assert!(mid_540.size.height <= px(crate::appearance::metrics::OVERVIEW_MIN_HEIGHT + 8.));
+    assert!(chart_540.size.height >= px(crate::appearance::metrics::OVERVIEW_CHART_MIN_HEIGHT));
+    assert!(
+        e2_540.bottom() > pane_540.bottom() - px(1.),
+        "scrolling activates once middle band hits its safe floor"
+    );
+    cx.simulate_event(gpui_kit::ScrollWheelEvent {
+        position: gpui_kit::point(pipe_540.center().x, header_540.bottom() + px(40.)),
+        delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-200.))),
+        modifiers: Default::default(),
+        touch_phase: gpui_kit::TouchPhase::Moved,
+    });
+    cx.run_until_parked();
+    let scrolled_pipe_540 = cx.debug_bounds("home-configuration").unwrap();
+    assert!(
+        scrolled_pipe_540.bottom() <= pane_540.bottom() - px(1.),
+        "scrolling brings bottom pipeline cleanly into view when window is shorter than safe floor: {scrolled_pipe_540:?} vs {pane_540:?}"
+    );
+    cx.simulate_event(gpui_kit::ScrollWheelEvent {
+        position: gpui_kit::point(pipe_540.center().x, header_540.bottom() + px(40.)),
+        delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(200.))),
+        modifiers: Default::default(),
+        touch_phase: gpui_kit::TouchPhase::Moved,
+    });
+    cx.run_until_parked();
+
+    // Verify coexistence with a top global Alert banner without overlapping the fixed PageHeader.
+    cx.simulate_resize(size(px(1160.), px(700.)));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.connection_notice = Some("Reconnecting to daemon…".into());
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let pane = cx.debug_bounds("content-pane").unwrap();
+    let header = cx.debug_bounds("page-header").unwrap();
+    let body = cx.debug_bounds("home-body").unwrap();
+    assert!(header.top() > pane.top() + px(40.));
+    assert!(body.top() >= header.bottom());
+    assert!(body.bottom() <= pane.bottom());
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.connection_notice = None;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // Verify E2 quick links: TUN/DNS/IPv6 capsules -> Settings::Network, Rules link -> Rules, Connections KPI -> Connections.
+    for pill in ["home-net-tun", "home-net-dns", "home-net-ipv6"] {
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.state.page = Page::Home;
+                v.settings_category = SettingsCategory::General;
+                v.state.connection_notice = None;
+                v.state.last_error = None;
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        let target = cx.debug_bounds(pill).unwrap();
+        cx.simulate_click(target.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert_eq!(v.state.page, Page::Settings, "{pill} opens Settings");
+            assert_eq!(
+                v.settings_category,
+                SettingsCategory::Network,
+                "{pill} selects Network settings"
+            );
+        });
+    }
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Home;
+            v.state.connection_notice = None;
+            v.state.last_error = None;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let rules_link = cx.debug_bounds("home-view-rules").unwrap();
+    cx.simulate_click(rules_link.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| assert_eq!(view.read(cx).state.page, Page::Rules));
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Home;
+            v.state.connection_notice = None;
+            v.state.last_error = None;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let conn_kpi = cx.debug_bounds("home-kpi-connections").unwrap();
+    cx.simulate_click(conn_kpi.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| assert_eq!(view.read(cx).state.page, Page::Connections));
+}
+
+#[gpui_kit::test]
+fn overview_latency_pillar_hover_pin_popover_and_lifecycle_cleanup(cx: &mut TestAppContext) {
+    use crate::domain::*;
+    use crate::ui::{CoreStatus, Page};
+    use gpui_kit::{Modifiers, point, px, size};
+    use std::time::Duration;
+
+    let (_, holder, cx) = setup(cx);
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1200.), px(760.)));
+    cx.update(|window, cx| {
+        cx.set_reduce_motion(true);
+        window.activate_window();
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Home;
+            v.state.core_status = CoreStatus::Running;
+            v.state.mode = Some(RunMode::Rule);
+            v.state.proxies = std::sync::Arc::new(ProxySnapshot {
+                groups: vec![ProxyGroup {
+                    name: "Proxy".into(),
+                    kind: "Selector".into(),
+                    selected: Some("Fast".into()),
+                    members: vec![
+                        "Fast".into(),
+                        "Slow".into(),
+                        "Failed".into(),
+                        "Untested".into(),
+                    ],
+                }],
+                proxies: std::collections::BTreeMap::from([
+                    (
+                        "Fast".into(),
+                        ProxyDetails {
+                            kind: "Shadowsocks".into(),
+                            delay: Some(42),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "Slow".into(),
+                        ProxyDetails {
+                            kind: "Vless".into(),
+                            delay: Some(320),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "Failed".into(),
+                        ProxyDetails {
+                            kind: "Trojan".into(),
+                            delay: Some(0),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "Untested".into(),
+                        ProxyDetails {
+                            kind: "WireGuard".into(),
+                            delay: None,
+                            ..Default::default()
+                        },
+                    ),
+                ]),
+            });
+            v.sync_proxies(cx);
+            v.sync_form_inputs(window, cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let traffic_before = cx.debug_bounds("home-telemetry-panel").unwrap();
+    let rail = cx.debug_bounds("home-health-rail").unwrap();
+    let pillar = cx.debug_bounds("home-latency-pillar").unwrap();
+    assert!(cx.debug_bounds("home-latency-popover").is_none());
+
+    // Hover pillar -> leftward gradient popover appears without squeezing waveform width.
+    cx.simulate_mouse_move(pillar.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    let popover = cx
+        .debug_bounds("home-latency-popover")
+        .expect("hovering latency pillar opens gradient popover");
+    assert!(cx.debug_bounds("home-latency-gradient-bar").is_some());
+    assert!(
+        popover.right() <= rail.left(),
+        "popover {popover:?} must float to the left of rail {rail:?}"
+    );
+    assert!(popover.left() >= px(0.) && popover.bottom() <= px(760.));
+    assert_eq!(
+        cx.debug_bounds("home-telemetry-panel").unwrap().size.width,
+        traffic_before.size.width,
+        "floating popover must not squeeze waveform width"
+    );
+
+    // Move pointer into popover -> stays open and cancels close timer.
+    cx.simulate_mouse_move(popover.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("home-latency-popover").is_some());
+    assert!(!cx.read_entity(&view, |v, _| v.home_overlay.has_pending_timer()));
+
+    // Move pointer away -> debounced close dismisses popover and clears timer.
+    cx.simulate_mouse_move(point(px(40.), px(40.)), None, Modifiers::default());
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("home-latency-popover").is_none());
+    assert!(!cx.read_entity(&view, |v, _| v.home_overlay.has_pending_timer()));
+
+    // Click pillar to pin -> remains open after mouse leaves, closes on Close button.
+    cx.simulate_click(pillar.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_mouse_move(point(px(40.), px(40.)), None, Modifiers::default());
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("home-latency-popover").is_some());
+    let close_btn = cx
+        .debug_bounds("home-latency-close")
+        .expect("pinned popover exposes Close button");
+    cx.simulate_click(close_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("home-latency-popover").is_none());
+
+    // Pin again -> click outside dismisses cleanly.
+    cx.simulate_click(pillar.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("home-latency-popover").is_some());
+    // Second click on pillar toggles pin off cleanly without reopening.
+    cx.simulate_click(pillar.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("home-latency-popover").is_none());
+    cx.simulate_click(pillar.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("home-latency-popover").is_some());
+    cx.simulate_click(traffic_before.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("home-latency-popover").is_none());
+
+    // Pin again -> navigating away from Home dismisses popover and timers.
+    cx.simulate_click(pillar.center(), Modifiers::default());
+    cx.run_until_parked();
+    let view_nodes = cx.debug_bounds("home-view-nodes").unwrap();
+    cx.simulate_click(view_nodes.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let v = view.read(app);
+        assert_eq!(v.state.page, Page::Proxies);
+        assert_eq!(v.home_overlay.active(), None);
+        assert!(!v.home_overlay.has_pending_timer());
+    });
+
+    // Return to Home, pin again -> window deactivation clears popover and timers.
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.page = Page::Home;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let pillar = cx.debug_bounds("home-latency-pillar").unwrap();
+    cx.simulate_click(pillar.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("home-latency-popover").is_some());
+    cx.deactivate_window();
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("home-latency-popover").is_none());
+    assert!(!cx.read_entity(&view, |v, _| v.home_overlay.has_pending_timer()));
+}
+
+#[gpui_kit::test]
+fn overview_test_all_nodes_dispatches_real_delay_tests_and_handles_offline_and_cancel(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::*;
+    use crate::ui::{CoreStatus, Page, UiRequest};
+    use gpui_kit::{Modifiers, px, size};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, requests) = mpsc::sync_channel(32);
+    let holder: ViewHolder = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1200.), px(760.)));
+    cx.update(|window, _| window.activate_window());
+
+    let drain_delay_tests = || -> Vec<String> {
+        let mut tested = Vec::new();
+        while let Ok(env) = requests.try_recv() {
+            if let UiRequest::Runtime(RuntimeCommand::TestProxyDelay { proxy, .. }) = env.request {
+                tested.push(proxy);
+            }
+        }
+        tested
+    };
+
+    // Offline or empty -> disabled, dispatches zero requests.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Home;
+            v.state.core_status = CoreStatus::Offline;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let _ = drain_delay_tests();
+    let btn = cx.debug_bounds("home-test-all-nodes").unwrap();
+    cx.simulate_click(btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(drain_delay_tests().is_empty());
+
+    // Populate 6 real testable nodes plus DIRECT, hidden node, and Selector group.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.core_status = CoreStatus::Running;
+            v.state.mode = Some(RunMode::Rule);
+            let mut proxies = std::collections::BTreeMap::new();
+            let mut members = Vec::new();
+            for idx in 1..=6 {
+                let name = format!("Node-{idx:02}");
+                members.push(name.clone());
+                proxies.insert(
+                    name,
+                    ProxyDetails {
+                        kind: "Vless".into(),
+                        ..Default::default()
+                    },
+                );
+            }
+            proxies.insert(
+                "DIRECT".into(),
+                ProxyDetails {
+                    kind: "Direct".into(),
+                    ..Default::default()
+                },
+            );
+            proxies.insert(
+                "Hidden-Node".into(),
+                ProxyDetails {
+                    kind: "Trojan".into(),
+                    hidden: true,
+                    ..Default::default()
+                },
+            );
+            proxies.insert(
+                "Proxy".into(),
+                ProxyDetails {
+                    kind: "Selector".into(),
+                    selected: Some("Node-01".into()),
+                    ..Default::default()
+                },
+            );
+            v.state.proxies = std::sync::Arc::new(ProxySnapshot {
+                groups: vec![ProxyGroup {
+                    name: "Proxy".into(),
+                    kind: "Selector".into(),
+                    selected: Some("Node-01".into()),
+                    members,
+                }],
+                proxies,
+            });
+            v.sync_proxies(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let _ = drain_delay_tests();
+
+    // Click top rail button -> enqueues all 6 real nodes, dispatches first 4 in-flight slots.
+    let btn = cx.debug_bounds("home-test-all-nodes").unwrap();
+    cx.simulate_click(btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    let dispatched = drain_delay_tests();
+    assert_eq!(dispatched.len(), 4, "4 concurrent delay test slots");
+    assert!(dispatched.iter().all(|name| name.starts_with("Node-")));
+    cx.update(|_, app| {
+        let proxy_page = view.read(app).proxy_page.read(app);
+        assert_eq!(proxy_page.batch_progress(), Some((0, 6)));
+        assert_eq!(proxy_page.queued_test_count(), 2);
+    });
+
+    // Clicking again while cancellable stops remaining queued tests.
+    let btn = cx.debug_bounds("home-test-all-nodes").unwrap();
+    cx.simulate_click(btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let proxy_page = view.read(app).proxy_page.read(app);
+        assert_eq!(proxy_page.queued_test_count(), 0);
+        assert_eq!(proxy_page.batch_progress(), None);
+    });
+
+    // Clear in-flight state and verify popover primary button triggers the same real pipeline.
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.delay_pending.clear();
+            v.sync_proxies(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let pillar = cx.debug_bounds("home-latency-pillar").unwrap();
+    cx.simulate_click(pillar.center(), Modifiers::default());
+    cx.run_until_parked();
+    let popover_btn = cx.debug_bounds("home-popover-test-all").unwrap();
+    cx.simulate_click(popover_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(drain_delay_tests().len(), 4);
+}
+
+#[gpui_kit::test]
+fn overview_ai_button_hover_summary_and_click_opens_sheet(cx: &mut TestAppContext) {
+    use crate::optimization::{Finding, Phase, Report, Severity, Snapshot};
+    use crate::ui::Page;
+    use gpui_kit::{Modifiers, px, size};
+
+    let (_, holder, cx) = setup(cx);
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1200.), px(760.)));
+    cx.update(|window, cx| {
+        cx.set_reduce_motion(true);
+        window.activate_window();
+    });
+
+    let scenarios = [
+        (Snapshot::default(), None),
+        (
+            Snapshot {
+                phase: Phase::Checking,
+                ..Default::default()
+            },
+            None,
+        ),
+        (
+            Snapshot {
+                report: Some(Report {
+                    findings: vec![Finding {
+                        code: "stale".into(),
+                        severity: Severity::Unknown,
+                        detail: String::new(),
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            None,
+        ),
+        (
+            Snapshot {
+                report: Some(Report {
+                    findings: vec![Finding {
+                        code: "core".into(),
+                        severity: Severity::Warning,
+                        detail: String::new(),
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            None,
+        ),
+        (
+            Snapshot::default(),
+            Some("Background service disconnected".to_owned()),
+        ),
+    ];
+
+    let traffic_width = cx.debug_bounds("home-telemetry-panel").unwrap().size.width;
+    let rail = cx.debug_bounds("home-health-rail").unwrap();
+    let ai_btn = cx.debug_bounds("home-health-report").unwrap();
+
+    for (snapshot, disconnected) in scenarios {
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.state.page = Page::Home;
+                v.state.optimization = snapshot;
+                v.state.connection_notice = disconnected;
+                v.sync_form_inputs(window, cx);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_mouse_move(ai_btn.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        let popover = cx
+            .debug_bounds("home-optimization-popover")
+            .expect("hovering AI button opens optimization summary popover");
+        assert!(popover.right() <= rail.left());
+        assert!(cx.debug_bounds("home-optimization-status-title").is_some());
+        assert!(cx.debug_bounds("home-optimization-status-detail").is_some());
+        assert_eq!(
+            cx.debug_bounds("home-telemetry-panel").unwrap().size.width,
+            traffic_width
+        );
+    }
+
+    // Clicking "View diagnostic report" inside the hover card opens the Sheet and dismisses popover.
+    let open_report = cx.debug_bounds("home-optimization-open-report").unwrap();
+    cx.simulate_click(open_report.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(window.has_active_sheet(cx));
+        assert_eq!(view.read(cx).home_overlay.active(), None);
+        window.close_sheet(cx);
+    });
+    cx.run_until_parked();
+
+    // Clicking AI button directly opens the Sheet and preserves accessibility_label.
+    let ai_btn = cx.debug_bounds("home-health-report").unwrap();
+    cx.simulate_click(ai_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(window.has_active_sheet(cx));
+        window.close_sheet(cx);
+    });
+    cx.run_until_parked();
+
+    // Clicking AI button while Checking or Optimizing still opens the diagnostic Sheet.
+    for busy_phase in [Phase::Checking, Phase::Optimizing] {
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.state.page = Page::Home;
+                v.state.connection_notice = None;
+                v.state.optimization = Snapshot {
+                    phase: busy_phase,
+                    ..Default::default()
+                };
+                v.sync_form_inputs(window, cx);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        let ai_btn = cx.debug_bounds("home-health-report").unwrap();
+        cx.simulate_click(ai_btn.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(
+                window.has_active_sheet(cx),
+                "AI button must remain clickable during {busy_phase:?}"
+            );
+            window.close_sheet(cx);
+        });
+        cx.run_until_parked();
+    }
+}
+
+#[gpui_kit::test]
+fn overview_popovers_anchor_flush_to_rail_and_survive_stepped_hover_move(cx: &mut TestAppContext) {
+    use crate::domain::*;
+    use crate::ui::{CoreStatus, Page};
+    use gpui_kit::{Modifiers, point, px, size};
+    use std::time::Duration;
+
+    let (_, holder, cx) = setup(cx);
+    let view = holder.borrow().clone().unwrap();
+    let settle_overlay = |cx: &mut VisualTestContext, view: &gpui_kit::Entity<MainView>| {
+        for _ in 0..4 {
+            cx.update(|window, app| {
+                view.update(app, |v, _| v.home_overlay.advance_test_clock_ms(80.0));
+                let _ = window.simulate_next_frame(app);
+            });
+            cx.run_until_parked();
+        }
+    };
+
+    for (width, height) in [(960., 640.), (1200., 760.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        cx.update(|window, cx| {
+            window.activate_window();
+            view.update(cx, |v, cx| {
+                v.state.page = Page::Home;
+                v.state.core_status = CoreStatus::Running;
+                v.state.mode = Some(RunMode::Rule);
+                v.state.proxies = std::sync::Arc::new(ProxySnapshot {
+                    groups: vec![ProxyGroup {
+                        name: "Proxy".into(),
+                        kind: "Selector".into(),
+                        selected: Some("Fast".into()),
+                        members: vec!["Fast".into(), "Slow".into()],
+                    }],
+                    proxies: std::collections::BTreeMap::from([
+                        (
+                            "Fast".into(),
+                            ProxyDetails {
+                                kind: "Shadowsocks".into(),
+                                delay: Some(45),
+                                ..Default::default()
+                            },
+                        ),
+                        (
+                            "Slow".into(),
+                            ProxyDetails {
+                                kind: "Vless".into(),
+                                delay: Some(260),
+                                ..Default::default()
+                            },
+                        ),
+                    ]),
+                });
+                v.sync_proxies(cx);
+                v.sync_form_inputs(window, cx);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+
+        let traffic_width = cx.debug_bounds("home-telemetry-panel").unwrap().size.width;
+        let rail = cx.debug_bounds("home-health-rail").unwrap();
+
+        for (trigger_sel, popover_sel) in [
+            ("home-latency-pillar", "home-latency-popover"),
+            ("home-health-report", "home-optimization-popover"),
+        ] {
+            let trigger = cx.debug_bounds(trigger_sel).unwrap();
+            cx.simulate_mouse_move(trigger.center(), None, Modifiers::default());
+            cx.run_until_parked();
+            settle_overlay(cx, &view);
+            let popover = cx.debug_bounds(popover_sel).unwrap_or_else(|| {
+                panic!("{width}x{height}: hovering {trigger_sel} must open {popover_sel}")
+            });
+            let gap = rail.left() - popover.right();
+            assert!(
+                gap >= px(4.) && gap <= px(16.),
+                "{width}x{height} {popover_sel}: expected tight gap 4..=16px from rail left {:?}, got gap={gap:?} (popover={popover:?})",
+                rail.left()
+            );
+            assert!(
+                popover.left() >= px(0.)
+                    && popover.top() >= px(0.)
+                    && popover.bottom() <= px(height),
+                "{width}x{height} {popover_sel} must stay within viewport: {popover:?}"
+            );
+            assert_eq!(
+                cx.debug_bounds("home-telemetry-panel").unwrap().size.width,
+                traffic_width
+            );
+
+            // Step pointer horizontally leftward at 25ms intervals from trigger center into popover.
+            let start_x = f32::from(trigger.center().x);
+            let end_x = f32::from(popover.center().x);
+            let y = trigger.center().y;
+            let steps = 14;
+            for step in 1..=steps {
+                let x = start_x + (end_x - start_x) * (step as f32 / steps as f32);
+                cx.simulate_mouse_move(point(px(x), y), None, Modifiers::default());
+                cx.executor().advance_clock(Duration::from_millis(25));
+                cx.update(|window, app| {
+                    view.update(app, |v, _| v.home_overlay.advance_test_clock_ms(25.0));
+                    let _ = window.simulate_next_frame(app);
+                });
+                cx.run_until_parked();
+                assert!(
+                    cx.debug_bounds(popover_sel).is_some(),
+                    "{width}x{height} {popover_sel}: closed prematurely at step {step}/{steps} (x={x}, rail.left={:?}, popover.right={:?})",
+                    rail.left(),
+                    popover.right()
+                );
+            }
+
+            // Leaving both trigger and popover closes cleanly after debounce + exit fade-out.
+            cx.simulate_mouse_move(point(px(20.), px(20.)), None, Modifiers::default());
+            cx.executor().advance_clock(Duration::from_millis(250));
+            cx.run_until_parked();
+            settle_overlay(cx, &view);
+            assert!(cx.debug_bounds(popover_sel).is_none());
+            assert!(!cx.read_entity(&view, |v, _| v.home_overlay.is_animating()));
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn overview_switching_popovers_in_short_window_prevents_exiting_card_from_stealing_hover(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::*;
+    use crate::pages::home::HomePopoverKind;
+    use crate::ui::{CoreStatus, Page};
+    use gpui_kit::{Modifiers, point, px, size};
+    use std::time::Duration;
+
+    let (_, holder, cx) = setup(cx);
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(960.), px(640.)));
+    cx.update(|window, cx| {
+        cx.set_reduce_motion(false);
+        window.activate_window();
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Home;
+            v.state.core_status = CoreStatus::Running;
+            v.state.mode = Some(RunMode::Rule);
+            v.state.proxies = std::sync::Arc::new(ProxySnapshot {
+                groups: vec![ProxyGroup {
+                    name: "Proxy".into(),
+                    kind: "Selector".into(),
+                    selected: Some("Fast".into()),
+                    members: vec!["Fast".into(), "Slow".into(), "Failed".into()],
+                }],
+                proxies: std::collections::BTreeMap::from([
+                    (
+                        "Fast".into(),
+                        ProxyDetails {
+                            kind: "Shadowsocks".into(),
+                            delay: Some(45),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "Slow".into(),
+                        ProxyDetails {
+                            kind: "Vless".into(),
+                            delay: Some(260),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "Failed".into(),
+                        ProxyDetails {
+                            kind: "Trojan".into(),
+                            delay: Some(0),
+                            ..Default::default()
+                        },
+                    ),
+                ]),
+            });
+            v.sync_proxies(cx);
+            v.sync_form_inputs(window, cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let advance_overlay =
+        |cx: &mut VisualTestContext, view: &gpui_kit::Entity<MainView>, delta_ms: f64| {
+            cx.update(|window, app| {
+                view.update(app, |v, _| v.home_overlay.advance_test_clock_ms(delta_ms));
+                let _ = window.simulate_next_frame(app);
+            });
+            cx.run_until_parked();
+        };
+
+    let pillar = cx.debug_bounds("home-latency-pillar").unwrap();
+    let ai_btn = cx.debug_bounds("home-health-report").unwrap();
+
+    // 1. Open and settle the latency popover.
+    cx.simulate_mouse_move(pillar.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    for _ in 0..3 {
+        advance_overlay(cx, &view, 80.0);
+    }
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.home_overlay.active()),
+        Some(HomePopoverKind::Latency)
+    );
+    let latency_bounds = cx.debug_bounds("home-latency-popover").unwrap();
+
+    // 2. Move directly to AI button so Latency enters its 130ms exit while Optimization enters.
+    cx.simulate_mouse_move(ai_btn.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    advance_overlay(cx, &view, 30.0);
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.home_overlay.active()),
+        Some(HomePopoverKind::Optimization)
+    );
+    let (lat_exit_opacity, _) = cx.read_entity(&view, |v, _| {
+        v.home_overlay.popover_progress(HomePopoverKind::Latency)
+    });
+    assert!(
+        lat_exit_opacity > 0.0 && lat_exit_opacity < 1.0,
+        "latency popover must still be mid-exit at 30ms, got opacity={lat_exit_opacity}"
+    );
+    let opt_bounds = cx.debug_bounds("home-optimization-popover").unwrap();
+    let overlap_top = latency_bounds.top().max(opt_bounds.top());
+    let overlap_bottom = latency_bounds.bottom().min(opt_bounds.bottom());
+    assert!(
+        overlap_top < overlap_bottom,
+        "960x640 popovers must overlap vertically to exercise the bug (latency={latency_bounds:?}, opt={opt_bounds:?})"
+    );
+    let overlap_y = px((f32::from(overlap_top) + f32::from(overlap_bottom)) / 2.0);
+
+    // 3. Slide pointer leftward from AI button into the overlap region while Latency is still exiting.
+    let start_x = f32::from(ai_btn.center().x);
+    let end_x = f32::from(opt_bounds.center().x);
+    let steps = 8;
+    for step in 1..=steps {
+        let x = start_x + (end_x - start_x) * (step as f32 / steps as f32);
+        cx.simulate_mouse_move(point(px(x), overlap_y), None, Modifiers::default());
+        cx.executor().advance_clock(Duration::from_millis(15));
+        advance_overlay(cx, &view, 15.0);
+        assert_eq!(
+            cx.read_entity(&view, |v, _| v.home_overlay.active()),
+            Some(HomePopoverKind::Optimization),
+            "exiting latency popover stole active state at step {step}/{steps} (x={x})"
+        );
+        assert!(
+            cx.debug_bounds("home-optimization-popover").is_some(),
+            "AI popover disappeared while sliding into overlap region at step {step}/{steps}"
+        );
+    }
+
+    // 4. After both transitions and any debounce window elapse, Optimization stays settled and Latency unmounts.
+    cx.executor().advance_clock(Duration::from_millis(250));
+    for _ in 0..3 {
+        advance_overlay(cx, &view, 80.0);
+    }
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.home_overlay.active()),
+        Some(HomePopoverKind::Optimization)
+    );
+    assert!(cx.debug_bounds("home-latency-popover").is_none());
+    let (opt_opacity, opt_slide) = cx.read_entity(&view, |v, _| {
+        v.home_overlay
+            .popover_progress(HomePopoverKind::Optimization)
+    });
+    assert!((opt_opacity - 1.0).abs() < 1e-4);
+    assert!(opt_slide.abs() < 1e-4);
+
+    // 5. Reverse direction (Optimization -> Latency) while Optimization is still exiting.
+    cx.simulate_mouse_move(pillar.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    advance_overlay(cx, &view, 30.0);
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.home_overlay.active()),
+        Some(HomePopoverKind::Latency)
+    );
+    cx.simulate_mouse_move(
+        point(latency_bounds.center().x, overlap_y),
+        None,
+        Modifiers::default(),
+    );
+    cx.executor().advance_clock(Duration::from_millis(250));
+    for _ in 0..3 {
+        advance_overlay(cx, &view, 80.0);
+    }
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.home_overlay.active()),
+        Some(HomePopoverKind::Latency)
+    );
+    assert!(cx.debug_bounds("home-optimization-popover").is_none());
+    assert!(cx.debug_bounds("home-latency-popover").is_some());
+}
+
+#[gpui_kit::test]
+fn overview_popovers_and_pillar_animate_enter_exit_reversal_and_respect_reduce_motion(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::*;
+    use crate::pages::home::HomePopoverKind;
+    use crate::ui::{CoreStatus, Page};
+    use gpui_kit::{Modifiers, point, px, size};
+    use std::time::Duration;
+
+    let (_, holder, cx) = setup(cx);
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1200.), px(760.)));
+    cx.update(|window, cx| {
+        cx.set_reduce_motion(false);
+        window.activate_window();
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Home;
+            v.state.core_status = CoreStatus::Running;
+            v.state.mode = Some(RunMode::Rule);
+            v.state.proxies = std::sync::Arc::new(ProxySnapshot {
+                groups: vec![ProxyGroup {
+                    name: "Proxy".into(),
+                    kind: "Selector".into(),
+                    selected: Some("Fast".into()),
+                    members: vec!["Fast".into(), "Slow".into(), "Failed".into()],
+                }],
+                proxies: std::collections::BTreeMap::from([
+                    (
+                        "Fast".into(),
+                        ProxyDetails {
+                            kind: "Shadowsocks".into(),
+                            delay: Some(42),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "Slow".into(),
+                        ProxyDetails {
+                            kind: "Vless".into(),
+                            delay: Some(280),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "Failed".into(),
+                        ProxyDetails {
+                            kind: "Trojan".into(),
+                            delay: Some(0),
+                            ..Default::default()
+                        },
+                    ),
+                ]),
+            });
+            v.sync_proxies(cx);
+            v.sync_form_inputs(window, cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    // Flush initial one-shot focus IME callback so frame count starts at 0.
+    cx.update(|window, app| {
+        let _ = window.simulate_next_frame(app);
+    });
+    cx.run_until_parked();
+
+    let icons = cx.read_entity(&view, |v, _| v.kubai_icons.clone());
+    let advance_frame = |cx: &mut VisualTestContext,
+                         view: &gpui_kit::Entity<MainView>,
+                         icons: &gpui_kit::Entity<crate::kubai_icons::KubaiIcons>,
+                         delta_ms: f64|
+     -> usize {
+        let frames = cx.update(|window, app| {
+            view.update(app, |v, _| v.home_overlay.advance_test_clock_ms(delta_ms));
+            icons.update(app, |ic, _| ic.advance_test_clock_ms(delta_ms));
+            window.simulate_next_frame(app)
+        });
+        cx.run_until_parked();
+        frames
+    };
+
+    // Idle vertical latency pillar geometry: 12px outer capsule, endcaps strictly inset & >= 8px tall.
+    let idle_capsule = cx.debug_bounds("home-latency-capsule").unwrap();
+    assert!((f32::from(idle_capsule.size.width) - 12.0).abs() < 0.5);
+    let first_seg = cx.debug_bounds("home-latency-segment-first").unwrap();
+    let last_seg = cx.debug_bounds("home-latency-segment-last").unwrap();
+    assert!(first_seg.left() >= idle_capsule.left() + px(1.5));
+    assert!(first_seg.right() <= idle_capsule.right() - px(1.5));
+    assert!(first_seg.top() >= idle_capsule.top() + px(1.5));
+    assert!(last_seg.bottom() <= idle_capsule.bottom() - px(1.5));
+    assert!(first_seg.size.height >= px(8.0));
+    assert!(last_seg.size.height >= px(8.0));
+    assert_eq!(
+        cx.update(|window, app| window.simulate_next_frame(app)),
+        0,
+        "idle Home view must schedule 0 animation frames"
+    );
+
+    let rail = cx.debug_bounds("home-health-rail").unwrap();
+    for (kind, trigger_sel, popover_sel) in [
+        (
+            HomePopoverKind::Latency,
+            "home-latency-pillar",
+            "home-latency-popover",
+        ),
+        (
+            HomePopoverKind::Optimization,
+            "home-health-report",
+            "home-optimization-popover",
+        ),
+    ] {
+        let trigger = cx.debug_bounds(trigger_sel).unwrap();
+        let frames_before = cx.read_entity(&view, |v, _| v.home_overlay.frames_requested());
+
+        // Enter: hovering trigger starts smooth slide-left + fade-in.
+        cx.simulate_mouse_move(trigger.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        let start_bounds = cx
+            .debug_bounds(popover_sel)
+            .expect("popover mounts on hover enter");
+        assert!(cx.read_entity(&view, |v, _| v.home_overlay.is_animating()));
+        assert!(cx.read_entity(&view, |v, _| v.home_overlay.frames_requested()) > frames_before);
+
+        let mid_frames = advance_frame(cx, &view, &icons, 30.0);
+        assert!(mid_frames > 0, "{popover_sel} must schedule enter frames");
+        let (mid_opacity, mid_slide) =
+            cx.read_entity(&view, |v, _| v.home_overlay.popover_progress(kind));
+        assert!(
+            mid_opacity > 0.0 && mid_opacity < 1.0,
+            "{popover_sel}: expected intermediate opacity in (0, 1), got {mid_opacity}"
+        );
+        assert!(
+            mid_slide > 0.0 && mid_slide < 12.0,
+            "{popover_sel}: expected intermediate slide_x in (0, 12), got {mid_slide}"
+        );
+        let mid_bounds = cx.debug_bounds(popover_sel).unwrap();
+        assert!(
+            mid_bounds.left() < start_bounds.left(),
+            "{popover_sel} must slide leftward during enter"
+        );
+        if kind == HomePopoverKind::Latency {
+            let mid_highlight =
+                cx.read_entity(&view, |v, _| v.home_overlay.pillar_highlight_progress());
+            assert!(
+                mid_highlight > 0.0 && mid_highlight < 1.0,
+                "pillar highlight progress should be in (0, 1), got {mid_highlight}"
+            );
+            let mid_capsule = cx.debug_bounds("home-latency-capsule").unwrap();
+            let w = f32::from(mid_capsule.size.width);
+            assert!(
+                w > 12.0 && w < 14.0,
+                "pillar width should interpolate smoothly between 12 and 14, got {w}"
+            );
+        }
+
+        // Converge enter -> settles at ~8px left of rail and stops scheduling frames.
+        let _ = advance_frame(cx, &view, &icons, 180.0);
+        // Drain any icon hover animation frames so global simulate_next_frame reaches 0.
+        for _ in 0..3 {
+            let _ = advance_frame(cx, &view, &icons, 400.0);
+        }
+        let (settled_opacity, settled_slide) =
+            cx.read_entity(&view, |v, _| v.home_overlay.popover_progress(kind));
+        assert!((settled_opacity - 1.0).abs() < 1e-4);
+        assert!(settled_slide.abs() < 1e-4);
+        assert!(!cx.read_entity(&view, |v, _| v.home_overlay.is_animating()));
+        let settled_bounds = cx.debug_bounds(popover_sel).unwrap();
+        let gap = rail.left() - settled_bounds.right();
+        assert!(
+            gap >= px(6.) && gap <= px(10.),
+            "{popover_sel}: expected settled ~8px anchor gap from rail, got {gap:?}"
+        );
+        if kind == HomePopoverKind::Latency {
+            let active_capsule = cx.debug_bounds("home-latency-capsule").unwrap();
+            assert!((f32::from(active_capsule.size.width) - 14.0).abs() < 0.5);
+            assert!(
+                (cx.read_entity(&view, |v, _| v.home_overlay.pillar_highlight_progress()) - 1.0)
+                    .abs()
+                    < 1e-4
+            );
+        }
+        assert_eq!(
+            cx.update(|window, app| window.simulate_next_frame(app)),
+            0,
+            "{popover_sel}: settled popover must schedule 0 frames"
+        );
+
+        // Exit + interruptible reversal: leave -> wait debounce -> mid-exit -> re-enter smoothly.
+        cx.simulate_mouse_move(point(px(24.), px(24.)), None, Modifiers::default());
+        cx.executor().advance_clock(Duration::from_millis(220));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds(popover_sel).is_some(),
+            "{popover_sel} must stay mounted during exit fade-out"
+        );
+        assert!(cx.read_entity(&view, |v, _| v.home_overlay.is_animating()));
+
+        let exit_frames = advance_frame(cx, &view, &icons, 55.0);
+        assert!(exit_frames > 0, "{popover_sel} must schedule exit frames");
+        let (exit_opacity, exit_slide) =
+            cx.read_entity(&view, |v, _| v.home_overlay.popover_progress(kind));
+        assert!(
+            exit_opacity > 0.0 && exit_opacity < 1.0,
+            "{popover_sel}: expected mid-exit opacity in (0, 1), got {exit_opacity}"
+        );
+        assert!(
+            exit_slide > 0.0 && exit_slide < 10.0,
+            "{popover_sel}: expected mid-exit rightward slide in (0, 10), got {exit_slide}"
+        );
+        let exit_bounds = cx.debug_bounds(popover_sel).unwrap();
+        assert!(
+            exit_bounds.left() > settled_bounds.left(),
+            "{popover_sel} must slide rightward during exit"
+        );
+
+        // Re-enter trigger mid-exit -> reverses continuously without unmounting or jumping to 0.
+        cx.simulate_mouse_move(trigger.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        let (rev_start_opacity, rev_start_slide) =
+            cx.read_entity(&view, |v, _| v.home_overlay.popover_progress(kind));
+        assert!(
+            (rev_start_opacity - exit_opacity).abs() < 0.05
+                && (rev_start_slide - exit_slide).abs() < 0.5,
+            "{popover_sel}: interruptible reversal must continue from mid-exit state without jumping"
+        );
+        let _ = advance_frame(cx, &view, &icons, 50.0);
+        let (rev_mid_opacity, rev_mid_slide) =
+            cx.read_entity(&view, |v, _| v.home_overlay.popover_progress(kind));
+        assert!(rev_mid_opacity > rev_start_opacity);
+        assert!(rev_mid_slide < rev_start_slide);
+
+        for _ in 0..3 {
+            let _ = advance_frame(cx, &view, &icons, 400.0);
+        }
+        let (re_settled_opacity, re_settled_slide) =
+            cx.read_entity(&view, |v, _| v.home_overlay.popover_progress(kind));
+        assert!((re_settled_opacity - 1.0).abs() < 1e-4);
+        assert!(re_settled_slide.abs() < 1e-4);
+        assert_eq!(cx.update(|window, app| window.simulate_next_frame(app)), 0);
+
+        // Full exit -> unmounts cleanly and stops all frame scheduling.
+        cx.simulate_mouse_move(point(px(24.), px(24.)), None, Modifiers::default());
+        cx.executor().advance_clock(Duration::from_millis(220));
+        cx.run_until_parked();
+        for _ in 0..3 {
+            let _ = advance_frame(cx, &view, &icons, 200.0);
+        }
+        assert!(cx.debug_bounds(popover_sel).is_none());
+        assert!(!cx.read_entity(&view, |v, _| v.home_overlay.is_animating()));
+        assert_eq!(
+            cx.update(|window, app| window.simulate_next_frame(app)),
+            0,
+            "{popover_sel}: after full exit, 0 frames must be scheduled"
+        );
+    }
+
+    // Window blur immediately collapses an in-flight transition with 0 lingering frames.
+    let pillar = cx.debug_bounds("home-latency-pillar").unwrap();
+    cx.simulate_mouse_move(pillar.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    let _ = advance_frame(cx, &view, &icons, 50.0);
+    assert!(cx.read_entity(&view, |v, _| v.home_overlay.is_animating()));
+    cx.deactivate_window();
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("home-latency-popover").is_none());
+    assert!(!cx.read_entity(&view, |v, _| v.home_overlay.is_animating()));
+    // Flush any queued frame callback scheduled prior to blur, then verify 0 new frames.
+    cx.update(|window, app| {
+        let _ = window.simulate_next_frame(app);
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.update(|window, app| window.simulate_next_frame(app)), 0);
+
+    // Navigating away from Home mid-transition immediately collapses popover and stops frames.
+    cx.update(|window, app| {
+        window.activate_window();
+        view.update(app, |_, cx| cx.notify());
+    });
+    cx.run_until_parked();
+    cx.simulate_mouse_move(point(px(24.), px(24.)), None, Modifiers::default());
+    cx.run_until_parked();
+    let pillar = cx.debug_bounds("home-latency-pillar").unwrap();
+    cx.simulate_mouse_move(pillar.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    let _ = advance_frame(cx, &view, &icons, 30.0);
+    assert!(cx.read_entity(&view, |v, _| v.home_overlay.is_animating()));
+    cx.update(|_, app| {
+        view.update(app, |v, cx| v.navigate(Page::Proxies, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("home-latency-popover").is_none());
+    assert!(!cx.read_entity(&view, |v, _| v.home_overlay.is_animating()));
+    let frames_after_nav = cx.read_entity(&view, |v, _| v.home_overlay.frames_requested());
+    for _ in 0..3 {
+        let _ = advance_frame(cx, &view, &icons, 400.0);
+    }
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.home_overlay.frames_requested()),
+        frames_after_nav,
+        "navigating away from Home must not schedule any further home_overlay frames"
+    );
+    assert_eq!(cx.update(|window, app| window.simulate_next_frame(app)), 0);
+
+    // Opening Optimization Sheet mid-transition immediately collapses popover and stops frames.
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.page = Page::Home;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.simulate_mouse_move(point(px(24.), px(24.)), None, Modifiers::default());
+    cx.run_until_parked();
+    let pillar = cx.debug_bounds("home-latency-pillar").unwrap();
+    cx.simulate_mouse_move(pillar.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    let _ = advance_frame(cx, &view, &icons, 30.0);
+    assert!(cx.read_entity(&view, |v, _| v.home_overlay.is_animating()));
+    cx.update(|window, app| {
+        view.update(app, |v, cx| v.open_optimization(false, window, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("home-latency-popover").is_none());
+    assert!(!cx.read_entity(&view, |v, _| v.home_overlay.is_animating()));
+    let frames_after_sheet = cx.read_entity(&view, |v, _| v.home_overlay.frames_requested());
+    for _ in 0..3 {
+        let _ = advance_frame(cx, &view, &icons, 400.0);
+    }
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.home_overlay.frames_requested()),
+        frames_after_sheet,
+        "opening optimization sheet must stop home_overlay frames immediately"
+    );
+    cx.simulate_mouse_move(point(px(24.), px(24.)), None, Modifiers::default());
+    cx.update(|window, app| {
+        window.close_sheet(app);
+    });
+    cx.run_until_parked();
+    for _ in 0..3 {
+        let _ = advance_frame(cx, &view, &icons, 400.0);
+    }
+    assert_eq!(cx.update(|window, app| window.simulate_next_frame(app)), 0);
+
+    // reduce_motion snaps instantaneously with zero animation frames scheduled.
+    cx.update(|window, app| {
+        app.set_reduce_motion(true);
+        window.activate_window();
+        view.update(app, |_, cx| cx.notify());
+    });
+    cx.run_until_parked();
+    cx.simulate_mouse_move(point(px(24.), px(24.)), None, Modifiers::default());
+    cx.run_until_parked();
+    let frames_before_rm = cx.read_entity(&view, |v, _| v.home_overlay.frames_requested());
+    cx.simulate_mouse_move(pillar.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    let (rm_opacity, rm_slide) = cx.read_entity(&view, |v, _| {
+        v.home_overlay.popover_progress(HomePopoverKind::Latency)
+    });
+    assert!((rm_opacity - 1.0).abs() < 1e-4);
+    assert!(rm_slide.abs() < 1e-4);
+    assert!(!cx.read_entity(&view, |v, _| v.home_overlay.is_animating()));
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.home_overlay.frames_requested()),
+        frames_before_rm
+    );
+    assert_eq!(
+        cx.update(|window, app| window.simulate_next_frame(app)),
+        0,
+        "reduce_motion hover enter must schedule 0 frames"
+    );
+    cx.simulate_mouse_move(point(px(24.), px(24.)), None, Modifiers::default());
+    cx.executor().advance_clock(Duration::from_millis(220));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("home-latency-popover").is_none());
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.home_overlay.frames_requested()),
+        frames_before_rm
+    );
+    assert_eq!(
+        cx.update(|window, app| window.simulate_next_frame(app)),
+        0,
+        "reduce_motion hover exit must schedule 0 frames"
+    );
+}
+
+#[gpui_kit::test]
+fn overview_batch_test_cancels_queue_and_blocks_dispatch_when_core_goes_offline(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::*;
+    use crate::ui::{CoreStatus, Page, UiRequest};
+    use gpui_kit::{Modifiers, px, size};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, requests) = mpsc::sync_channel(64);
+    let holder: ViewHolder = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1200.), px(760.)));
+    cx.update(|window, _| window.activate_window());
+
+    let drain_delay_tests = || -> Vec<String> {
+        let mut tested = Vec::new();
+        while let Ok(env) = requests.try_recv() {
+            if let UiRequest::Runtime(RuntimeCommand::TestProxyDelay { proxy, .. }) = env.request {
+                tested.push(proxy);
+            }
+        }
+        tested
+    };
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Home;
+            v.state.core_status = CoreStatus::Running;
+            v.state.mode = Some(RunMode::Rule);
+            let mut proxies = std::collections::BTreeMap::new();
+            let mut members = Vec::new();
+            for idx in 1..=8 {
+                let name = format!("Node-{idx:02}");
+                members.push(name.clone());
+                proxies.insert(
+                    name,
+                    ProxyDetails {
+                        kind: "Vless".into(),
+                        ..Default::default()
+                    },
+                );
+            }
+            v.state.proxies = std::sync::Arc::new(ProxySnapshot {
+                groups: vec![ProxyGroup {
+                    name: "Proxy".into(),
+                    kind: "Selector".into(),
+                    selected: Some("Node-01".into()),
+                    members,
+                }],
+                proxies,
+            });
+            v.sync_proxies(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let _ = drain_delay_tests();
+
+    // Start batch test -> 4 in-flight, 4 queued.
+    let btn = cx.debug_bounds("home-test-all-nodes").unwrap();
+    cx.simulate_click(btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    let initial = drain_delay_tests();
+    assert_eq!(initial.len(), 4);
+    cx.update(|_, app| {
+        let page = view.read(app).proxy_page.read(app);
+        assert_eq!(page.batch_progress(), Some((0, 8)));
+        assert_eq!(page.queued_test_count(), 4);
+    });
+
+    // Core goes offline at the same moment an in-flight node finishes and frees a slot.
+    let completed_node = initial[0].clone();
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.core_status = CoreStatus::Offline;
+            v.state.delay_pending.remove(&completed_node);
+            v.sync_proxies(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        drain_delay_tests().is_empty(),
+        "offline core must never dispatch queued batch nodes when an in-flight slot completes"
+    );
+    cx.update(|_, app| {
+        let page = view.read(app).proxy_page.read(app);
+        assert_eq!(page.queued_test_count(), 0);
+        assert_eq!(page.batch_progress(), None);
+    });
+}
+
+#[gpui_kit::test]
+fn overview_global_mode_batch_test_shows_progress_and_stop_on_proxies_page(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::*;
+    use crate::ui::{CoreStatus, Page, UiRequest};
+    use gpui_kit::{Modifiers, px, size};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, requests) = mpsc::sync_channel(64);
+    let holder: ViewHolder = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1200.), px(760.)));
+    cx.update(|window, _| window.activate_window());
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Home;
+            v.state.core_status = CoreStatus::Running;
+            v.state.mode = Some(RunMode::Global);
+            let mut proxies = std::collections::BTreeMap::new();
+            let mut members = Vec::new();
+            for idx in 1..=8 {
+                let name = format!("Global-{idx:02}");
+                members.push(name.clone());
+                proxies.insert(
+                    name,
+                    ProxyDetails {
+                        kind: "Shadowsocks".into(),
+                        ..Default::default()
+                    },
+                );
+            }
+            v.state.proxies = std::sync::Arc::new(ProxySnapshot {
+                groups: vec![ProxyGroup {
+                    name: "GLOBAL".into(),
+                    kind: "Selector".into(),
+                    selected: Some("Global-01".into()),
+                    members,
+                }],
+                proxies,
+            });
+            v.sync_proxies(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    while requests.try_recv().is_ok() {}
+
+    // Start batch test from Home in Global mode.
+    let btn = cx.debug_bounds("home-test-all-nodes").unwrap();
+    cx.simulate_click(btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    let mut dispatched = 0usize;
+    while let Ok(env) = requests.try_recv() {
+        if matches!(
+            env.request,
+            UiRequest::Runtime(RuntimeCommand::TestProxyDelay { .. })
+        ) {
+            dispatched += 1;
+        }
+    }
+    assert_eq!(dispatched, 4);
+
+    // Switch to Proxies page -> Global mode must show stop-all-tests button with live progress.
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.page = Page::Proxies;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let stop_btn = cx
+        .debug_bounds("stop-all-tests")
+        .expect("Proxies toolbar must show stop-all-tests during Global-mode batch test");
+    cx.simulate_click(stop_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let page = view.read(app).proxy_page.read(app);
+        assert_eq!(page.queued_test_count(), 0);
+        assert_eq!(page.batch_progress(), None);
+    });
+    assert!(cx.debug_bounds("stop-all-tests").is_none());
+}
+
+#[gpui_kit::test]
+fn overview_profile_resource_counts_navigate_to_proxies_rules_and_profiles(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::*;
+    use crate::ui::Page;
+    use gpui_kit::{Modifiers, px, size};
+
+    let (_, holder, cx) = setup(cx);
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1200.), px(760.)));
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Home;
+            v.state.mode = Some(RunMode::Rule);
+            let profile_id = ProfileId::parse("main").unwrap();
+            v.state.profiles = vec![Profile {
+                id: profile_id.clone(),
+                name: "1111".into(),
+                source: ProfileSource::Local,
+                update_policy: UpdatePolicy::Manual,
+                updated_at: 1_700_000_000,
+                next_update_at: None,
+                consecutive_failures: 0,
+                last_error: None,
+                user_agent: None,
+            }];
+            v.state.selected_profile = Some(profile_id);
+            v.state.proxies = std::sync::Arc::new(ProxySnapshot {
+                groups: vec![ProxyGroup {
+                    name: "Proxy".into(),
+                    kind: "Selector".into(),
+                    selected: Some("HK-01".into()),
+                    members: vec!["HK-01".into()],
+                }],
+                ..Default::default()
+            });
+            v.state.rules = vec![
+                RuleEntry {
+                    kind: "DOMAIN".into(),
+                    payload: "example.com".into(),
+                    proxy: "Proxy".into(),
+                    size: 0,
+                };
+                12
+            ];
+            v.state.providers = vec![ProviderSummary {
+                name: "sub".into(),
+                kind: ProviderKind::Proxy,
+                vehicle: "HTTP".into(),
+                updated_at: String::new(),
+                item_count: 10,
+            }];
+            v.sync_form_inputs(window, cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    for (selector, expected_page) in [
+        ("home-view-groups", Page::Proxies),
+        ("home-view-rules", Page::Rules),
+        ("home-view-providers", Page::Profiles),
+    ] {
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.state.page = Page::Home;
+                v.state.connection_notice = None;
+                v.state.last_error = None;
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        let btn = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"));
+        cx.simulate_click(btn.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(
+                view.read(cx).state.page,
+                expected_page,
+                "{selector} should navigate to {expected_page:?}"
+            );
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn pipeline_beam_respects_reduce_motion_inactive_window_page_switch_and_proxy_off(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::{
+        AutoProxyState, ProxyEndpoint, ProxyProtocolState, RunMode, SystemProxyServiceState,
+        SystemProxyState,
+    };
+    use crate::ui::{CoreStatus, Page};
+    use gpui_kit::{px, size};
+
+    let make_proxy_state = |enabled: bool| {
+        let endpoint = ProxyEndpoint::new("127.0.0.1", 7897).unwrap();
+        let proto = ProxyProtocolState {
+            enabled,
+            endpoint: endpoint.clone(),
+        };
+        SystemProxyState {
+            services: vec![SystemProxyServiceState {
+                service: "Wi-Fi".into(),
+                web: proto.clone(),
+                secure_web: proto.clone(),
+                socks: proto,
+                auto_proxy: AutoProxyState {
+                    enabled: false,
+                    url: None,
+                },
+                bypass: Vec::new(),
+            }],
+            recovery_pending: false,
+        }
+    };
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(false);
+    });
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder: ViewHolder = Default::default();
+    let slot = holder.clone();
+    let window = cx.open_window(size(px(1280.), px(800.)), |window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        view.update(cx, |v, _| {
+            v.state.page = Page::Home;
+            v.state.core_status = CoreStatus::Running;
+            v.state.mode = Some(RunMode::Rule);
+            v.state.system_proxy = Some(make_proxy_state(true));
+        });
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let mut visual_cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+    let cx = &mut visual_cx;
+    let view = holder.borrow().clone().unwrap();
+    cx.update(|window, cx| {
+        window.activate_window();
+        view.update(cx, |_, cx| cx.notify());
+    });
+    cx.run_until_parked();
+    // Flush MainView::new's one-shot focus IME coordinate callback.
+    cx.update(|window, app| {
+        let _ = window.simulate_next_frame(app);
+    });
+    cx.run_until_parked();
+
+    let beam = cx.read_entity(&view, |v, _| v.pipeline_beam.clone());
+    let icons = cx.read_entity(&view, |v, _| v.kubai_icons.clone());
+
+    // Waiting phase: enabled with cancellable timer, 0 animation frames scheduled.
+    cx.update(|window, app| {
+        let state = beam.read(app);
+        assert!(state.is_enabled(app));
+        assert!(state.has_pending_timer());
+        assert!(!state.is_sweeping());
+        assert_eq!(state.frames_requested(), 0);
+        assert_eq!(
+            window.simulate_next_frame(app),
+            0,
+            "idle wait interval must schedule 0 frames"
+        );
+    });
+
+    // Active sweep phase: schedules frames while advancing, then converges cleanly to wait phase.
+    cx.update(|_, app| {
+        beam.update(app, |b, cx| b.trigger_test_sweep(cx));
+    });
+    cx.run_until_parked();
+    let mut frames = 0usize;
+    for _ in 0..4 {
+        cx.update(|window, app| {
+            beam.update(app, |b, _| b.advance_test_clock_ms(120.0));
+            frames += window.simulate_next_frame(app);
+        });
+        cx.run_until_parked();
+    }
+    assert!(frames > 0, "active sweep must schedule frames");
+    assert!(cx.read_entity(&beam, |b, _| b.frames_requested()) > 0);
+    assert!(cx.read_entity(&beam, |b, _| b.is_sweeping()));
+
+    cx.update(|window, app| {
+        beam.update(app, |b, _| b.advance_test_clock_ms(1500.0));
+        let _ = window.simulate_next_frame(app);
+    });
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        assert!(!beam.read(app).is_sweeping());
+        assert!(beam.read(app).has_pending_timer());
+        assert_eq!(window.simulate_next_frame(app), 0);
+    });
+
+    // Helper to assert an active sweep stops immediately with 0 frames and 0 leaked timers.
+    let assert_stopped =
+        |cx: &mut gpui_kit::VisualTestContext, reason: &str, check_window_idle: bool| {
+            cx.run_until_parked();
+            let before = cx.read_entity(&beam, |b, _| b.frames_requested());
+            for _ in 0..3 {
+                cx.update(|window, app| {
+                    icons.update(app, |i, _| i.advance_test_clock_ms(2000.0));
+                    let _ = window.simulate_next_frame(app);
+                });
+                cx.run_until_parked();
+            }
+            cx.update(|window, app| {
+                let state = beam.read(app);
+                assert!(!state.is_sweeping(), "{reason}: sweep must stop");
+                assert!(
+                    !state.has_pending_timer(),
+                    "{reason}: pending timer must cancel"
+                );
+                assert_eq!(
+                    state.frames_requested(),
+                    before,
+                    "{reason}: beam must request 0 animation frames"
+                );
+                if check_window_idle {
+                    assert_eq!(
+                        window.simulate_next_frame(app),
+                        0,
+                        "{reason}: window must schedule 0 frames"
+                    );
+                }
+            });
+        };
+
+    // 1. Reduce motion
+    cx.update(|_, app| {
+        beam.update(app, |b, cx| b.trigger_test_sweep(cx));
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        app.set_reduce_motion(true);
+        view.update(app, |_, cx| cx.notify());
+    });
+    assert_stopped(cx, "reduce_motion", true);
+    cx.update(|_, app| {
+        app.set_reduce_motion(false);
+        view.update(app, |_, cx| cx.notify());
+    });
+    cx.run_until_parked();
+
+    // 2. System proxy off
+    cx.update(|_, app| {
+        beam.update(app, |b, cx| b.trigger_test_sweep(cx));
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.system_proxy = Some(make_proxy_state(false));
+            cx.notify();
+        });
+    });
+    // Switch widget runs its own brief thumb transition when checked changes; assert beam schedules 0 frames.
+    assert_stopped(cx, "system_proxy_off", false);
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.system_proxy = Some(make_proxy_state(true));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // 3. Core offline
+    cx.update(|_, app| {
+        beam.update(app, |b, cx| b.trigger_test_sweep(cx));
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.core_status = CoreStatus::Offline;
+            cx.notify();
+        });
+    });
+    assert_stopped(cx, "core_offline", false);
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.core_status = CoreStatus::Running;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // 4. Page switch away from Home
+    cx.update(|_, app| {
+        beam.update(app, |b, cx| b.trigger_test_sweep(cx));
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.navigate(Page::Profiles, cx);
+            v.state.pending.clear();
+            cx.notify();
+        });
+    });
+    assert_stopped(cx, "page_switch", true);
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.page = Page::Home;
+            v.pipeline_beam.update(cx, |b, cx| b.set_on_home(true, cx));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // 5. Window inactive
+    cx.update(|_, app| {
+        beam.update(app, |b, cx| b.trigger_test_sweep(cx));
+    });
+    cx.run_until_parked();
+    cx.deactivate_window();
+    assert_stopped(cx, "window_inactive", true);
+    cx.update(|window, app| {
+        window.activate_window();
+        view.update(app, |_, cx| cx.notify());
+    });
+    cx.run_until_parked();
+
+    // 6. Narrow compact layout (< 820px content width)
+    cx.update(|_, app| {
+        beam.update(app, |b, cx| b.trigger_test_sweep(cx));
+    });
+    cx.run_until_parked();
+    cx.simulate_resize(size(px(960.), px(640.)));
+    assert_stopped(cx, "compact_layout", false);
+}
+
+#[gpui_kit::test]
+fn overview_primary_latency_kpi_handles_direct_untested_timeout_and_offline(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::*;
+    use crate::pages::home::telemetry::{
+        PrimaryLatencyState, format_primary_latency, resolve_leaf, resolve_primary_latency,
+    };
+    use crate::ui::CoreStatus;
+    use gpui_kit::component::ActiveTheme as _;
+    use gpui_kit::{px, size};
+    use std::collections::BTreeMap;
+
+    let (_, holder, cx) = setup(cx);
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1280.), px(800.)));
+
+    // Helper to build a proxy snapshot with nested groups and a cycle group.
+    let make_nested_snapshot = |hk_delay: Option<u32>| {
+        std::sync::Arc::new(ProxySnapshot {
+            groups: vec![
+                ProxyGroup {
+                    name: "Proxy".into(),
+                    kind: "Selector".into(),
+                    selected: Some("Auto".into()),
+                    members: vec!["Auto".into()],
+                },
+                ProxyGroup {
+                    name: "Auto".into(),
+                    kind: "URLTest".into(),
+                    selected: Some("HK-01".into()),
+                    members: vec!["HK-01".into()],
+                },
+                ProxyGroup {
+                    name: "GLOBAL".into(),
+                    kind: "Selector".into(),
+                    selected: Some("US-01".into()),
+                    members: vec!["US-01".into()],
+                },
+            ],
+            proxies: BTreeMap::from([
+                (
+                    "Proxy".into(),
+                    ProxyDetails {
+                        kind: "Selector".into(),
+                        selected: Some("Auto".into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "Auto".into(),
+                    ProxyDetails {
+                        kind: "URLTest".into(),
+                        selected: Some("HK-01".into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "HK-01".into(),
+                    ProxyDetails {
+                        kind: "Shadowsocks".into(),
+                        delay: hk_delay,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "US-01".into(),
+                    ProxyDetails {
+                        kind: "Vless".into(),
+                        delay: Some(260),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+        })
+    };
+
+    // 1. Cycle protection, unselected groups, and depth exhaustion must never treat a group as a leaf.
+    let cycle_snapshot = ProxySnapshot {
+        groups: vec![
+            ProxyGroup {
+                name: "LoopA".into(),
+                kind: "Selector".into(),
+                selected: Some("LoopB".into()),
+                members: vec!["LoopB".into()],
+            },
+            ProxyGroup {
+                name: "LoopB".into(),
+                kind: "Selector".into(),
+                selected: Some("LoopA".into()),
+                members: vec!["LoopA".into()],
+            },
+        ],
+        proxies: BTreeMap::from([
+            (
+                "LoopA".into(),
+                ProxyDetails {
+                    kind: "Selector".into(),
+                    selected: Some("LoopB".into()),
+                    delay: Some(45),
+                    ..Default::default()
+                },
+            ),
+            (
+                "LoopB".into(),
+                ProxyDetails {
+                    kind: "Selector".into(),
+                    selected: Some("LoopA".into()),
+                    delay: Some(62),
+                    ..Default::default()
+                },
+            ),
+        ]),
+    };
+    assert_eq!(resolve_leaf(&cycle_snapshot, "LoopA"), None);
+
+    // Cyclic group with historical group delays must still resolve to Unavailable ("—", "—").
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.core_status = CoreStatus::Running;
+            v.state.mode = Some(RunMode::Rule);
+            v.state.proxies = std::sync::Arc::new(cycle_snapshot.clone());
+            v.state.delays.insert("LoopA".into(), 33);
+            v.state.delays.insert("LoopB".into(), 44);
+            assert_eq!(
+                resolve_primary_latency(&v.state),
+                PrimaryLatencyState::Unavailable
+            );
+            let (value, sub, _) =
+                format_primary_latency(&resolve_primary_latency(&v.state), Lang::ZhCn, cx);
+            assert_eq!(value, "—");
+            assert_eq!(sub, "—");
+            v.state.delays.clear();
+        });
+    });
+
+    // Unselected top-level group and unselected nested group with historical group delay both resolve to Unavailable.
+    let unselected_nested = ProxySnapshot {
+        groups: vec![
+            ProxyGroup {
+                name: "Proxy".into(),
+                kind: "Selector".into(),
+                selected: Some("EmptyAuto".into()),
+                members: vec!["EmptyAuto".into()],
+            },
+            ProxyGroup {
+                name: "EmptyAuto".into(),
+                kind: "URLTest".into(),
+                selected: None,
+                members: vec![],
+            },
+        ],
+        proxies: BTreeMap::from([(
+            "EmptyAuto".into(),
+            ProxyDetails {
+                kind: "URLTest".into(),
+                selected: None,
+                delay: Some(38),
+                ..Default::default()
+            },
+        )]),
+    };
+    assert_eq!(resolve_leaf(&unselected_nested, "EmptyAuto"), None);
+    cx.update(|_, app| {
+        view.update(app, |v, _| {
+            v.state.proxies = std::sync::Arc::new(unselected_nested);
+            v.state.delays.insert("EmptyAuto".into(), 29);
+            assert_eq!(
+                resolve_primary_latency(&v.state),
+                PrimaryLatencyState::Unavailable
+            );
+            v.state.proxies = std::sync::Arc::new(ProxySnapshot {
+                groups: vec![ProxyGroup {
+                    name: "Proxy".into(),
+                    kind: "Selector".into(),
+                    selected: None,
+                    members: vec!["HK-01".into()],
+                }],
+                proxies: BTreeMap::new(),
+            });
+            assert_eq!(
+                resolve_primary_latency(&v.state),
+                PrimaryLatencyState::Unavailable
+            );
+            v.state.delays.clear();
+        });
+    });
+
+    // Depth-exhausted chain (> 16 nested groups) must not fall back to the intermediate group's delay.
+    let mut deep_groups = Vec::new();
+    let mut deep_proxies = BTreeMap::new();
+    for depth in 0..18 {
+        let name = format!("G{depth}");
+        let next = if depth == 17 {
+            "DeepLeaf".into()
+        } else {
+            format!("G{}", depth + 1)
+        };
+        deep_groups.push(ProxyGroup {
+            name: name.clone(),
+            kind: "Selector".into(),
+            selected: Some(next.clone()),
+            members: vec![next.clone()],
+        });
+        deep_proxies.insert(
+            name,
+            ProxyDetails {
+                kind: "Selector".into(),
+                selected: Some(next),
+                delay: Some(25),
+                ..Default::default()
+            },
+        );
+    }
+    deep_proxies.insert(
+        "DeepLeaf".into(),
+        ProxyDetails {
+            kind: "Shadowsocks".into(),
+            delay: Some(50),
+            ..Default::default()
+        },
+    );
+    let deep_snapshot = ProxySnapshot {
+        groups: deep_groups,
+        proxies: deep_proxies,
+    };
+    assert_eq!(resolve_leaf(&deep_snapshot, "G1"), None);
+    cx.update(|_, app| {
+        view.update(app, |v, _| {
+            v.state.proxies = std::sync::Arc::new(deep_snapshot);
+            assert_eq!(
+                resolve_primary_latency(&v.state),
+                PrimaryLatencyState::Unavailable
+            );
+        });
+    });
+
+    // 2. Measured via nested group (Proxy -> Auto -> HK-01, 48 ms).
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.application_settings = Some(ApplicationSettingsSnapshot {
+                settings: ApplicationSettings {
+                    language: "zh-CN".into(),
+                    ..Default::default()
+                },
+                data_directory: "/tmp/verge-latency-test".into(),
+                app_version: None,
+                network_scene_status: Default::default(),
+            });
+            v.state.core_status = CoreStatus::Running;
+            v.state.mode = Some(RunMode::Rule);
+            v.state.proxies = make_nested_snapshot(Some(48));
+            v.state.delays.clear();
+            v.state.delay_errors.clear();
+            assert_eq!(
+                resolve_primary_latency(&v.state),
+                PrimaryLatencyState::Measured {
+                    delay_ms: 48,
+                    node_name: "HK-01".into(),
+                }
+            );
+            let (value, sub, color) =
+                format_primary_latency(&resolve_primary_latency(&v.state), Lang::ZhCn, cx);
+            assert_eq!(value, "48 ms");
+            assert_eq!(sub, "HK-01");
+            assert_eq!(color, cx.theme().success);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        let kpi = view.read(app).telemetry_kpi.read(app);
+        assert_eq!(
+            kpi.primary_latency_state(),
+            &PrimaryLatencyState::Measured {
+                delay_ms: 48,
+                node_name: "HK-01".into()
+            }
+        );
+        let snapshot = gpui_kit::base::test_support::snapshots(window)
+            .into_iter()
+            .find(|s| {
+                s.path()
+                    .contains(&gpui_kit::ElementId::from("home-kpi-latency"))
+            })
+            .unwrap();
+        assert!(snapshot.label().unwrap().contains("48 ms"));
+        assert!(snapshot.label().unwrap().contains("HK-01"));
+    });
+
+    // 3. Timeout via delay_errors superseding cached delay & via delay == Some(0).
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.delay_errors.insert(
+                "HK-01".into(),
+                AppError::new(ErrorCode::RequestTimeout, "timeout"),
+            );
+            let resolved = resolve_primary_latency(&v.state);
+            assert_eq!(
+                resolved,
+                PrimaryLatencyState::Timeout {
+                    node_name: "HK-01".into()
+                }
+            );
+            let (value, sub, color) = format_primary_latency(&resolved, Lang::ZhCn, cx);
+            assert_eq!(value, "超时");
+            assert_ne!(value, "0 ms");
+            assert_eq!(sub, "HK-01");
+            assert_eq!(color, cx.theme().danger);
+
+            v.state.delay_errors.clear();
+            v.state.proxies = make_nested_snapshot(Some(0));
+            assert_eq!(
+                resolve_primary_latency(&v.state),
+                PrimaryLatencyState::Timeout {
+                    node_name: "HK-01".into()
+                }
+            );
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // 4. Untested (delay == None): truthful "—", never "0 ms".
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.proxies = make_nested_snapshot(None);
+            let resolved = resolve_primary_latency(&v.state);
+            assert_eq!(
+                resolved,
+                PrimaryLatencyState::Untested {
+                    node_name: "HK-01".into()
+                }
+            );
+            let (value, sub, color) = format_primary_latency(&resolved, Lang::ZhCn, cx);
+            assert_eq!(value, "—");
+            assert!(sub.contains("未测速"));
+            assert!(sub.contains("HK-01"));
+            assert_eq!(color, cx.theme().muted_foreground);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // 5. Direct mode: displays 直连 / 不经过代理节点.
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.mode = Some(RunMode::Direct);
+            let resolved = resolve_primary_latency(&v.state);
+            assert_eq!(resolved, PrimaryLatencyState::Direct);
+            let (value, sub, color) = format_primary_latency(&resolved, Lang::ZhCn, cx);
+            assert_eq!(value, "直连");
+            assert_eq!(sub, "不经过代理节点");
+            assert_eq!(color, cx.theme().chart_2);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // 6. Global mode anchors on GLOBAL group (US-01, 260 ms -> warning color).
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.mode = Some(RunMode::Global);
+            let resolved = resolve_primary_latency(&v.state);
+            assert_eq!(
+                resolved,
+                PrimaryLatencyState::Measured {
+                    delay_ms: 260,
+                    node_name: "US-01".into(),
+                }
+            );
+            let (value, sub, color) = format_primary_latency(&resolved, Lang::ZhCn, cx);
+            assert_eq!(value, "260 ms");
+            assert_eq!(sub, "US-01");
+            assert_eq!(color, cx.theme().warning);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // 7. Offline core takes precedence over cached delays and Direct mode.
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.core_status = CoreStatus::Offline;
+            let resolved = resolve_primary_latency(&v.state);
+            assert_eq!(resolved, PrimaryLatencyState::Offline);
+            let (value, sub, color) = format_primary_latency(&resolved, Lang::ZhCn, cx);
+            assert_eq!(value, "—");
+            assert_eq!(sub, "离线");
+            assert_eq!(color, cx.theme().muted_foreground);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // 8. No profile / empty groups -> Unavailable ("—", "—").
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.core_status = CoreStatus::Running;
+            v.state.mode = Some(RunMode::Rule);
+            v.state.proxies = std::sync::Arc::new(ProxySnapshot::default());
+            let resolved = resolve_primary_latency(&v.state);
+            assert_eq!(resolved, PrimaryLatencyState::Unavailable);
+            let (value, sub, _) = format_primary_latency(&resolved, Lang::ZhCn, cx);
+            assert_eq!(value, "—");
+            assert_eq!(sub, "—");
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
 }
 
 #[gpui_kit::test]
@@ -1155,9 +3642,14 @@ fn sidebar_navigation_and_collapsed_alignment(cx: &mut TestAppContext) {
     let toggle = cx.debug_bounds("sidebar-toggle").unwrap();
     let profiles = cx.debug_bounds("nav-Profiles").unwrap();
     let home = cx.debug_bounds("nav-Home").unwrap();
+    let theme = cx.debug_bounds("theme-toggle").unwrap();
     assert!(
         (toggle.center().x - profiles.center().x).abs() < gpui_kit::px(1.),
         "toggle {toggle:?}, menu {profiles:?}"
+    );
+    assert!(
+        (theme.center().x - profiles.center().x).abs() < gpui_kit::px(1.),
+        "theme {theme:?}, menu {profiles:?}"
     );
     assert_eq!(home.origin.x, profiles.origin.x);
     assert_eq!(home.size, profiles.size);
@@ -1168,13 +3660,14 @@ fn sidebar_navigation_and_collapsed_alignment(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn sidebar_animation_reverses_without_jumping(cx: &mut TestAppContext) {
+    use crate::appearance::metrics::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH};
     use gpui_kit::{Modifiers, px};
     use std::time::Duration;
     let (_, holder, cx) = setup(cx);
     let view = holder.borrow().clone().unwrap();
     cx.run_until_parked();
     let width = cx.debug_bounds("verge-sidebar").unwrap().size.width;
-    assert_eq!(width, px(204.));
+    assert_eq!(width, px(SIDEBAR_EXPANDED_WIDTH));
     let toggle = cx.debug_bounds("sidebar-toggle").unwrap();
     cx.simulate_click(toggle.center(), Modifiers::default());
     cx.run_until_parked();
@@ -1183,14 +3676,14 @@ fn sidebar_animation_reverses_without_jumping(cx: &mut TestAppContext) {
     cx.update(|window, cx| window.simulate_next_frame(cx));
     cx.run_until_parked();
     let intermediate = cx.debug_bounds("verge-sidebar").unwrap().size.width;
-    assert!(intermediate > px(56.) && intermediate < width);
+    assert!(intermediate > px(SIDEBAR_COLLAPSED_WIDTH) && intermediate < width);
     // Invoke the same handler while the hit target is moving. Synthetic pointer
     // down/up events can straddle different animation frames in the test runner.
     cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_sidebar(cx)));
     cx.run_until_parked();
     let reversed = cx.debug_bounds("verge-sidebar").unwrap().size.width;
     assert!(
-        reversed > px(56.) && reversed < width,
+        reversed > px(SIDEBAR_COLLAPSED_WIDTH) && reversed < width,
         "reverse must preserve an intermediate width"
     );
     for _ in 0..90 {
@@ -1207,8 +3700,119 @@ fn sidebar_animation_reverses_without_jumping(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(
         cx.debug_bounds("verge-sidebar").unwrap().size.width,
-        px(56.)
+        px(SIDEBAR_COLLAPSED_WIDTH)
     );
+}
+
+#[gpui_kit::test]
+fn sidebar_theme_toggle_and_traffic_light_safe_area_hold_in_both_states(cx: &mut TestAppContext) {
+    use crate::appearance::metrics::{
+        MACOS_TRAFFIC_LIGHT_SAFE_HEIGHT, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH,
+    };
+    use crate::domain::{
+        AppCommand, ApplicationSettings, ApplicationSettingsSnapshot, ThemePreference,
+    };
+    use crate::ui::UiRequest;
+    use gpui_kit::{Modifiers, px, size};
+
+    cx.update(gpui_kit::init);
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder: ViewHolder = Default::default();
+    let copy = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *copy.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1100.), px(720.)));
+    cx.update(|window, cx| {
+        cx.set_reduce_motion(true);
+        view.update(cx, |v, cx| {
+            v.state.application_settings = Some(ApplicationSettingsSnapshot {
+                settings: ApplicationSettings {
+                    language: "zh-CN".into(),
+                    theme: ThemePreference::System,
+                    ..Default::default()
+                },
+                data_directory: "/tmp/verge-chrome-test".into(),
+                app_version: None,
+                network_scene_status: Default::default(),
+            });
+            v.sync_theme(window, cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    for (collapsed, expected_width, expected_next_theme) in [
+        (false, SIDEBAR_EXPANDED_WIDTH, ThemePreference::Light),
+        (true, SIDEBAR_COLLAPSED_WIDTH, ThemePreference::Dark),
+    ] {
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                if v.sidebar_collapsed() != collapsed {
+                    v.toggle_sidebar(cx);
+                }
+            });
+        });
+        cx.run_until_parked();
+
+        let sidebar = cx.debug_bounds("verge-sidebar").unwrap();
+        let drag = cx.debug_bounds("sidebar-window-drag").unwrap();
+        let toggle = cx.debug_bounds("sidebar-toggle").unwrap();
+        let settings = cx.debug_bounds("nav-Settings").unwrap();
+        let theme = cx.debug_bounds("theme-toggle").unwrap();
+        let pane = cx.debug_bounds("content-pane").unwrap();
+
+        assert_eq!(sidebar.size.width, px(expected_width));
+        assert_eq!(pane.top(), px(8.));
+        assert!(
+            pane.left() >= px(68.),
+            "content-pane left {:?} must clear macOS traffic lights (~68px) when collapsed={collapsed}",
+            pane.left()
+        );
+        if cfg!(target_os = "macos") {
+            assert_eq!(drag.size.height, px(MACOS_TRAFFIC_LIGHT_SAFE_HEIGHT));
+            assert!(
+                toggle.top() >= drag.bottom(),
+                "sidebar-toggle {toggle:?} must sit below macOS traffic-light safe area {drag:?}"
+            );
+        }
+        assert!(
+            theme.top() > settings.bottom(),
+            "theme-toggle {theme:?} must sit below nav-Settings {settings:?}"
+        );
+        assert!(
+            theme.bottom() <= sidebar.bottom(),
+            "theme-toggle {theme:?} must stay inside sidebar {sidebar:?}"
+        );
+
+        while rx.try_recv().is_ok() {}
+        cx.simulate_click(theme.center(), Modifiers::default());
+        cx.run_until_parked();
+        let dispatched = rx.try_iter().find_map(|req| match req.request {
+            UiRequest::Profile(AppCommand::UpdateApplicationSettings { settings }) => {
+                Some(settings.theme)
+            }
+            _ => None,
+        });
+        assert_eq!(
+            dispatched,
+            Some(expected_next_theme),
+            "theme-toggle click should cycle theme when collapsed={collapsed}"
+        );
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                if let Some(snapshot) = v.state.application_settings.as_mut() {
+                    snapshot.settings.theme = expected_next_theme;
+                }
+                v.sync_theme(window, cx);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+    }
 }
 
 #[gpui_kit::test]

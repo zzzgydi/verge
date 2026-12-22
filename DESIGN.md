@@ -79,38 +79,61 @@ window is 960 x 640; also review at 1280 x 800. There is no mobile layout or Web
 
 ## Overview
 
-The reference image informs information order, not its decorative treatment.
+Overview shares the unified `content-pane` surface (`background`, matching all
+other pages) divided by `1px` `border` hairlines with zero nested panel chrome
+or inner shadows, flush to the pane edges so standard desktop windows
+(`1100 x 720`, `1160 x 700`, `1280 x 800`) present the full dashboard on one
+screen without scrolling.
 
-1. A full-width configuration group shows the active profile, source, last update,
-   core state/version and Manage Profiles. A divided control region contains the
-   system proxy switch, port, TUN, DNS, IPv6 and the mode selector. At minimum width,
-   metadata may occupy a separate row; controls must never overlap.
-2. Traffic is the main column. Put the chart before rate details, with a clear
-   sample-window label, numbered scale and download/upload legend. Use thin,
-   shape-preserving smooth curves with vertical gradient area fills and live
-   endpoint markers over minimal horizontal hairline guides. Curves must pass
-   through the original samples without inventing peaks or negative values; never
-   average away real spikes. Download and upload each use one compact recessed
-   summary well with a direction icon, tabular rate, total and recent peak.
-   Memory and connections remain compact supporting metrics. Sampling stays
-   bounded and only invalidates the retained telemetry entity.
-3. A narrower supporting column shows observed node latency and current routes.
-   Deduplicate nodes, exclude groups, hidden entries and built-in outbounds, and
-   explicitly count untested nodes, paired with a proportional distribution bar.
-   A previous successful delay is not proof of current network health. State the
-   thresholds and that these are latest samples. Route names truncate with
-   full-text tooltips, including protocol capabilities; show at most two routes in
-   compact inset rows and provide View All to open the proxy page.
-4. Keep Check Network and Optimize as real, distinct actions. Reports preserve
-   incomplete evidence, probe consent, cancel/retry, history and separate write
-   confirmation. Do not silently start tests just to populate the overview.
-
-The overview body scrolls as one region. The traffic panel and the combined right
-column share top and bottom edges. The node summary keeps its natural height;
-Current Proxies fills the remaining space without revealing additional routes.
-Keep a compact 480px minimum height; allow both columns to grow together when
-wrapped metadata needs more space, without clipping or hiding report controls.
-Axis labels stay on one line, with enough measured width for the largest tick.
+1. **Fixed topbar (`32px` `PageHeader`, `1px` bottom hairline)**: Title left with inline core state pill (`Running`,
+   `Offline` with refresh/tray-restart hint, `Unknown`) and monospaced `Mihomo`
+   version; actions right (`Manage profiles`, `Check network`, `Optimize`, and
+   Kubai-animated `Refresh`).
+2. **Band 1 (Top, `flex_shrink_0`, `1px` bottom hairline) — Four-cell tabular KPI strip**: Download rate (`chart_1`, with
+   total/peak), Upload rate (`chart_2`, with total/peak), Primary Latency
+   (anchored to the first visible proxy group's resolved leaf node with cycle
+   guard; truthful states for measured `{ms} ms`, `Timeout`, `Untested`,
+   `Direct`, `Offline`, and `—` — never fabricated `0 ms`), and Active
+   Connections (with `Mihomo` memory, clickable to Connections). Live `1Hz`
+   updates retain bounded telemetry state inside `Telemetry` and
+   `TelemetryKpiStrip` without directly notifying `MainView` (GPUI 0.3.8 still
+   walks uncached ancestor views when a child entity repaints, so `MainView`
+   keeps Home sync cheap and side-effect-free).
+3. **Band 2 (Middle, `flex_1`, `min_h 220px`, `1px` bottom hairline) — Full-width traffic waveform + integrated `44px` vertical health rail (first-priority vertical compression zone)**:
+   The shape-preserving Hermite traffic spline spans the full remaining width
+   with vertical gradient fills, live endpoint markers, and single-line measured
+   Y-axis ticks (`min_h 120px` chart floor). Flush to its right edge, a `44px`
+   vertical health rail (`home-health-rail`, `1px` left hairline) stacks three
+   controls with zero asymmetric empty space at any window height:
+   - Top: one-click test-all shortcut (`home-test-all-nodes`, Kubai `Zap` /
+     `CircleStop` / spinner) wired directly into `ProxyPage`'s real batch delay
+     tester with live progress, cancellation, and offline/empty guards.
+   - Middle (`flex_1`): vertical 4-tier latency pillar (`home-latency-pillar`,
+     `< 200 ms`, `≥ 200 ms`, failed, untested) that opens a leftward deferred
+     latency-gradient popover on hover (with seamless hover bridge & close
+     debounce) or pins on click without displacing waveform width.
+   - Bottom: circular AI optimization button (`home-health-report`, Kubai
+     `Sparkles` + semantic status dot) whose hover card presents the full
+     non-truncated optimization status summary with a report link, and whose
+     click opens the `600px` optimization Sheet directly.
+   When window height shrinks, Band 2 compresses first while Band 1 and Band 3
+   keep their fixed heights until Band 2 reaches its `220px` safe floor.
+4. **Band 3 (Bottom, `flex_shrink_0`, `min_h 168px`, flush to `content-pane` bottom edge) — Three-segment hairline pipeline**: Equal columns divided by `1px`
+   hairlines (~`168–170px` tall on desktop 3-column layout, no extra bottom
+   border) for Local Proxy (monospaced port, `System Proxy` switch with fixed
+   right pending slot that never shifts switch bounds, and clickable `TUN` /
+   `DNS` / `IPv6` capsules linking to `Settings -> Network`), Active Profile
+   (source badge, update time, truncated profile name with tooltip, wrapping
+   clickable resource counts for Groups, Rules and Providers linking to Proxies,
+   Rules and Profiles, and `mode_selector`), and Current Proxies (at
+   most two groups with `group_box` fills, protocol/UDP tooltips and semantic
+   delay pills, plus `All proxies` link to Proxies). An ambient vector-quad
+   pipeline beam glides periodically across the dividers only when active on
+   desktop 3-column layout and stops immediately (0 frames, 0 timers) under
+   reduced motion, inactive window, page change, proxy off, or offline core.
+5. **Responsive fallback**: Below `820px` available content width (e.g. `960 x 640`
+   with expanded sidebar), Band 1 folds to `2 x 2`, Band 3 folds to `2 + 1`,
+   and `home-body` scrolls vertically while keeping `PageHeader` fixed.
 
 ## Page Patterns
 
