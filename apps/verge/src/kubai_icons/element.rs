@@ -34,6 +34,9 @@ const MAX_SLOT_ENTRIES: usize = 128;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ToolbarIconSlot {
     HomeRefresh,
+    HomeTestAll,
+    HomePopoverTestAll,
+    HomeAiOptimize,
     ProxiesRefresh,
     ProxiesTestAll,
     ProxiesExpandAll,

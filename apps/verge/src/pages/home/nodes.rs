@@ -28,6 +28,18 @@ fn is_non_node_kind(kind: &str) -> bool {
     .any(|non_node| kind.eq_ignore_ascii_case(non_node))
 }
 
+pub(crate) fn testable_node_names(snapshot: &ProxySnapshot) -> Vec<String> {
+    let groups: HashSet<_> = snapshot.groups.iter().map(|group| &group.name).collect();
+    snapshot
+        .proxies
+        .iter()
+        .filter(|(name, node)| {
+            !node.hidden && !groups.contains(name) && !is_non_node_kind(&node.kind)
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
 impl NodeSummary {
     fn from_snapshot(
         snapshot: &ProxySnapshot,

@@ -117,6 +117,9 @@ impl ProxyPage {
     }
 
     pub(super) fn test_all(&mut self, group: usize, cx: &mut Context<Self>) {
+        if self.tests_blocked() {
+            return;
+        }
         self.prune_finished_batch();
         for name in &self.snapshot.groups[group].members {
             if self.snapshot.proxies.contains_key(name)
@@ -132,6 +135,12 @@ impl ProxyPage {
     }
 
     pub(super) fn pump_tests(&mut self, cx: &mut Context<Self>) {
+        if self.tests_blocked() {
+            self.test_queue.clear();
+            self.test_queued.clear();
+            self.batch_targets.clear();
+            return;
+        }
         for _ in 0..4_usize.saturating_sub(self.pending.len()) {
             let Some(proxy) = self.test_queue.pop_front() else {
                 break;
@@ -144,6 +153,11 @@ impl ProxyPage {
             cx.defer(move |cx| {
                 let accepted = actions
                     .update(cx, |view, cx| {
+                        if view.state.connection_notice.is_some()
+                            || view.state.core_status == crate::ui::CoreStatus::Offline
+                        {
+                            return false;
+                        }
                         view.dispatch_sheet_request(
                             UiAction::TestDelay {
                                 proxy: proxy.clone(),
@@ -161,6 +175,7 @@ impl ProxyPage {
                         this.pending.remove(&proxy);
                         this.test_queue.clear();
                         this.test_queued.clear();
+                        this.batch_targets.clear();
                     }
                     cx.notify();
                 });
@@ -176,6 +191,8 @@ pub(super) fn render(group: usize, page: &ProxyPage, cx: &mut Context<ProxyPage>
     let lang = page.lang;
     let stats = page.group_stats(group);
     let can_cancel = stats.queued > 0;
+    let global_batch = global.then(|| page.batch_progress()).flatten();
+    let queued_total = page.queued_test_count();
     let filter = page.group_filters.get(&name);
     let sort = filter.map_or(0, |f| f.sort);
     let available = filter.is_some_and(|f| f.available_only);
@@ -239,7 +256,57 @@ pub(super) fn render(group: usize, page: &ProxyPage, cx: &mut Context<ProxyPage>
                 .bg(appearance::well_background(cx))
                 .border_1()
                 .border_color(cx.theme().border.opacity(0.8))
-                .child(if can_cancel {
+                .child(if let Some((done, total)) = global_batch {
+                    if queued_total > 0 {
+                        crate::kubai_icons::attach_kubai_button_icon(
+                            Button::new("stop-all-tests")
+                                .debug_selector(|| "stop-all-tests".into())
+                                .small()
+                                .h(px(metrics::COMPACT_CONTROL))
+                                .rounded(px(6.))
+                                .danger()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_all_tests(cx);
+                                })),
+                            page.kubai_icons.clone(),
+                            crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
+                                group,
+                                crate::kubai_icons::ProxyGroupActionSlot::ToolbarTestOrStop,
+                            ),
+                            crate::kubai_icons::KubaiLineIcon::CircleStop,
+                            px(14.),
+                            Some(
+                                fmt(
+                                    lang,
+                                    "proxies.testing_progress",
+                                    &[("done", &done.to_string()), ("total", &total.to_string())],
+                                )
+                                .into(),
+                            ),
+                            false,
+                            false,
+                        )
+                    } else {
+                        crate::kubai_icons::attach_kubai_button_icon(
+                            Button::new("batch-finishing")
+                                .debug_selector(|| "batch-finishing".into())
+                                .small()
+                                .h(px(metrics::COMPACT_CONTROL))
+                                .rounded(px(6.))
+                                .outline(),
+                            page.kubai_icons.clone(),
+                            crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
+                                group,
+                                crate::kubai_icons::ProxyGroupActionSlot::ToolbarTestOrStop,
+                            ),
+                            crate::kubai_icons::KubaiLineIcon::Gauge,
+                            px(14.),
+                            Some(format!("{done}/{total}").into()),
+                            true,
+                            false,
+                        )
+                    }
+                } else if can_cancel {
                     crate::kubai_icons::attach_kubai_button_icon(
                         Button::new(("test-all", group))
                             .small()
@@ -276,7 +343,7 @@ pub(super) fn render(group: usize, page: &ProxyPage, cx: &mut Context<ProxyPage>
                         crate::kubai_icons::KubaiLineIcon::Gauge,
                         px(14.),
                         Some(tr(lang, "proxies.test_all").into()),
-                        false,
+                        page.tests_blocked(),
                         false,
                     )
                 })

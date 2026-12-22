@@ -62,6 +62,7 @@ pub struct ProxyPage {
     profile: Option<ProfileId>,
     revision: u64,
     core_status: crate::ui::CoreStatus,
+    disconnected: bool,
     loading: bool,
     lang: Lang,
     expanded: HashSet<String>,
@@ -125,6 +126,7 @@ impl ProxyPage {
             profile: None,
             revision: 0,
             core_status: crate::ui::CoreStatus::Unknown,
+            disconnected: false,
             loading: false,
             lang: Lang::En,
             expanded: HashSet::new(),
@@ -257,7 +259,9 @@ impl ProxyPage {
             || self.mode != state.mode
             || self.profile != state.selected_profile;
         let loading = state.pending.contains("proxy_groups");
+        let disconnected = state.connection_notice.is_some();
         let changed = self.core_status != state.core_status
+            || self.disconnected != disconnected
             || self.loading != loading
             || layout_changed
             || self.revision != state.proxy_revision
@@ -282,14 +286,19 @@ impl ProxyPage {
         if self.mode != state.mode || self.profile != state.selected_profile {
             self.scroll.set_offset(point(px(0.), px(0.)));
         }
-        if self.mode != state.mode || state.connection_notice.is_some() {
+        if self.mode != state.mode || disconnected {
             self.animation.clear();
             self.animation_task = None;
             self.test_queue.clear();
             self.test_queued.clear();
             self.batch_targets.clear();
+        } else if state.core_status == crate::ui::CoreStatus::Offline {
+            self.test_queue.clear();
+            self.test_queued.clear();
+            self.batch_targets.clear();
         }
         self.core_status = state.core_status;
+        self.disconnected = disconnected;
         self.loading = loading;
         self.snapshot = state.proxies.clone();
         if layout_changed || self.lang != lang {
@@ -328,9 +337,15 @@ impl ProxyPage {
         if layout_changed || !self.group_filters.is_empty() {
             self.rebuild();
         }
-        self.pump_tests(cx);
+        if !self.tests_blocked() {
+            self.pump_tests(cx);
+        }
         self.prune_finished_batch();
         cx.notify();
+    }
+
+    pub(super) fn tests_blocked(&self) -> bool {
+        self.disconnected || self.core_status == crate::ui::CoreStatus::Offline
     }
 
     fn rebuild(&mut self) {
@@ -644,6 +659,9 @@ impl ProxyPage {
     }
 
     pub(super) fn test_all_visible_groups(&mut self, cx: &mut Context<Self>) {
+        if self.tests_blocked() {
+            return;
+        }
         self.prune_finished_batch();
         let groups = self.visible_rule_groups();
         for group in groups {
@@ -661,7 +679,22 @@ impl ProxyPage {
         cx.notify();
     }
 
-    pub(super) fn batch_progress(&self) -> Option<(usize, usize)> {
+    pub(crate) fn test_all_nodes(&mut self, cx: &mut Context<Self>) {
+        if self.tests_blocked() {
+            return;
+        }
+        self.prune_finished_batch();
+        for name in crate::pages::home::nodes::testable_node_names(&self.snapshot) {
+            if !self.pending.contains(&name) && self.test_queued.insert(name.clone()) {
+                self.test_queue.push_back(name.clone());
+                self.batch_targets.insert(name);
+            }
+        }
+        self.pump_tests(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn batch_progress(&self) -> Option<(usize, usize)> {
         if self.batch_targets.is_empty() {
             return None;
         }
@@ -674,6 +707,10 @@ impl ProxyPage {
             let total = self.batch_targets.len();
             (total.saturating_sub(remaining), total)
         })
+    }
+
+    pub(crate) fn queued_test_count(&self) -> usize {
+        self.test_queue.len()
     }
 
     pub(super) fn prune_finished_batch(&mut self) {
@@ -697,7 +734,7 @@ impl ProxyPage {
         cx.notify();
     }
 
-    pub(super) fn cancel_all_tests(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_all_tests(&mut self, cx: &mut Context<Self>) {
         self.test_queue.clear();
         self.test_queued.clear();
         self.batch_targets.clear();
@@ -782,69 +819,84 @@ impl Render for ProxyPage {
                         .prefix(Icon::new(IconName::Search).size_4()),
                 ),
             )
-            .when(!global && !direct && !visible_groups.is_empty(), |this| {
-                let lang = self.lang;
-                let icons = self.kubai_icons.clone();
-                let test_all_slot = crate::kubai_icons::KubaiIconSlot::Toolbar(
-                    crate::kubai_icons::ToolbarIconSlot::ProxiesTestAll,
-                );
-                this.child(if let Some((done, total)) = batch_progress {
-                    if queued_total > 0 {
-                        crate::kubai_icons::attach_kubai_button_icon(
-                            Button::new("stop-all-tests")
-                                .small()
-                                .h(px(metrics::CONTROL))
-                                .danger()
-                                .on_click(cx.listener(|this, _, _, cx| this.cancel_all_tests(cx))),
-                            icons.clone(),
-                            test_all_slot,
-                            crate::kubai_icons::KubaiLineIcon::CircleStop,
-                            px(14.),
-                            Some(
-                                fmt(
-                                    lang,
-                                    "proxies.testing_progress",
-                                    &[("done", &done.to_string()), ("total", &total.to_string())],
-                                )
-                                .into(),
-                            ),
-                            false,
-                            false,
-                        )
+            .when(
+                batch_progress.is_some() || (!global && !direct && !visible_groups.is_empty()),
+                |this| {
+                    let lang = self.lang;
+                    let icons = self.kubai_icons.clone();
+                    let test_all_slot = crate::kubai_icons::KubaiIconSlot::Toolbar(
+                        crate::kubai_icons::ToolbarIconSlot::ProxiesTestAll,
+                    );
+                    this.child(if let Some((done, total)) = batch_progress {
+                        if queued_total > 0 {
+                            crate::kubai_icons::attach_kubai_button_icon(
+                                Button::new("stop-all-tests")
+                                    .debug_selector(|| "stop-all-tests".into())
+                                    .small()
+                                    .h(px(metrics::CONTROL))
+                                    .danger()
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.cancel_all_tests(cx)),
+                                    ),
+                                icons.clone(),
+                                test_all_slot,
+                                crate::kubai_icons::KubaiLineIcon::CircleStop,
+                                px(14.),
+                                Some(
+                                    fmt(
+                                        lang,
+                                        "proxies.testing_progress",
+                                        &[
+                                            ("done", &done.to_string()),
+                                            ("total", &total.to_string()),
+                                        ],
+                                    )
+                                    .into(),
+                                ),
+                                false,
+                                false,
+                            )
+                        } else {
+                            crate::kubai_icons::attach_kubai_button_icon(
+                                Button::new("batch-finishing")
+                                    .debug_selector(|| "batch-finishing".into())
+                                    .small()
+                                    .h(px(metrics::CONTROL))
+                                    .outline(),
+                                icons.clone(),
+                                test_all_slot,
+                                crate::kubai_icons::KubaiLineIcon::Gauge,
+                                px(14.),
+                                Some(format!("{done}/{total}").into()),
+                                true,
+                                false,
+                            )
+                        }
                     } else {
                         crate::kubai_icons::attach_kubai_button_icon(
-                            Button::new("batch-finishing")
+                            Button::new("test-all-groups")
+                                .debug_selector(|| "test-all-groups".into())
                                 .small()
                                 .h(px(metrics::CONTROL))
-                                .outline(),
+                                .outline()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.test_all_visible_groups(cx);
+                                })),
                             icons.clone(),
                             test_all_slot,
                             crate::kubai_icons::KubaiLineIcon::Gauge,
                             px(14.),
-                            Some(format!("{done}/{total}").into()),
-                            true,
+                            Some(tr(lang, "proxies.test_all_groups").into()),
+                            self.tests_blocked(),
                             false,
                         )
-                    }
-                } else {
-                    crate::kubai_icons::attach_kubai_button_icon(
-                        Button::new("test-all-groups")
-                            .small()
-                            .h(px(metrics::CONTROL))
-                            .outline()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.test_all_visible_groups(cx);
-                            })),
-                        icons.clone(),
-                        test_all_slot,
-                        crate::kubai_icons::KubaiLineIcon::Gauge,
-                        px(14.),
-                        Some(tr(lang, "proxies.test_all_groups").into()),
-                        false,
-                        false,
-                    )
-                })
-                .child(
+                    })
+                },
+            )
+            .when(!global && !direct && !visible_groups.is_empty(), |this| {
+                let lang = self.lang;
+                let icons = self.kubai_icons.clone();
+                this.child(
                     h_flex()
                         .h(px(metrics::CONTROL))
                         .p(px(2.))
