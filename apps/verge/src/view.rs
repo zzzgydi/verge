@@ -72,6 +72,9 @@ pub struct MainView {
     pub state: UiState,
     pub optimization_panel: Entity<pages::home::optimization::Panel>,
     pub telemetry: Entity<pages::home::telemetry::Telemetry>,
+    pub telemetry_kpi: Entity<pages::home::telemetry::TelemetryKpiStrip>,
+    pub pipeline_beam: Entity<pages::home::pipeline_beam::PipelineBeam>,
+    pub home_overlay: pages::home::HomeOverlayState,
     pub requests: mpsc::SyncSender<UiRequestEnvelope>,
     pub sheet_state: Entity<SheetState>,
     pub script_editor: Option<Entity<pages::profiles::scripts::ScriptEditor>>,
@@ -143,6 +146,10 @@ impl MainView {
         )
     }
 
+    pub(crate) fn sidebar_collapsed(&self) -> bool {
+        self.sidebar_collapsed
+    }
+
     pub fn new(
         requests: mpsc::SyncSender<UiRequestEnvelope>,
         window: &mut Window,
@@ -156,9 +163,14 @@ impl MainView {
             let active = window.is_window_active();
             if active {
                 view.resume_tailscale_login(cx);
+            } else if view.home_overlay.dismiss_all() {
+                cx.notify();
             }
             view.kubai_icons.update(cx, |icons, cx| {
                 icons.set_window_active(active, cx);
+            });
+            view.pipeline_beam.update(cx, |beam, cx| {
+                beam.set_window_active(active, cx);
             });
         })
         .detach();
@@ -167,6 +179,12 @@ impl MainView {
         let kubai_icons =
             cx.new(|cx| crate::kubai_icons::KubaiIcons::new(initial_window_active, cx));
         let kubai_icons_subscription = cx.observe(&kubai_icons, |_, _, cx| cx.notify());
+        let telemetry = cx.new(|_| pages::home::telemetry::Telemetry::new());
+        let telemetry_kpi = cx.new(|cx| {
+            pages::home::telemetry::TelemetryKpiStrip::new(telemetry.clone(), actions.clone(), cx)
+        });
+        let pipeline_beam =
+            cx.new(|_| pages::home::pipeline_beam::PipelineBeam::new(initial_window_active));
         let proxy_page = cx.new(|cx| {
             pages::proxies::ProxyPage::new(actions.clone(), kubai_icons.clone(), window, cx)
         });
@@ -236,7 +254,10 @@ impl MainView {
         Self {
             state: UiState::default(),
             optimization_panel: cx.new(|_| pages::home::optimization::Panel::default()),
-            telemetry: cx.new(|_| pages::home::telemetry::Telemetry::new()),
+            telemetry,
+            telemetry_kpi,
+            pipeline_beam,
+            home_overlay: pages::home::HomeOverlayState::default(),
             requests,
             tailscale_form: pages::settings::tailscale::Form::new(window, cx),
             network_form: pages::settings::network::NetworkForm::new(window, cx),
@@ -724,6 +745,7 @@ impl MainView {
         self.pending_proxy_settings = None;
         self.tailscale_form.pending = None;
         self.network_form.cancel_pending();
+        self.home_overlay.dismiss_all();
         self.sync_proxies(cx);
         let lang = self.lang();
         self.optimization_panel.update(cx, |panel, cx| {
@@ -761,6 +783,24 @@ impl MainView {
             .update(cx, |page, cx| page.sync(&self.state, self.lang(), cx));
     }
 
+    pub fn test_all_nodes(&mut self, cx: &mut Context<Self>) {
+        if self.state.connection_notice.is_some()
+            || self.state.core_status == crate::ui::CoreStatus::Offline
+        {
+            return;
+        }
+        self.sync_proxies(cx);
+        self.proxy_page
+            .update(cx, |page, cx| page.test_all_nodes(cx));
+        cx.notify();
+    }
+
+    pub fn cancel_all_node_tests(&mut self, cx: &mut Context<Self>) {
+        self.proxy_page
+            .update(cx, |page, cx| page.cancel_all_tests(cx));
+        cx.notify();
+    }
+
     /// 任一请求仍在途时返回 true，用于刷新按钮的加载态（防重复提交）。
     pub fn is_pending(&self, keys: &[&'static str]) -> bool {
         keys.iter().any(|key| self.state.pending.contains(key))
@@ -793,6 +833,12 @@ impl MainView {
     /// 切换页面，并触发该页需要的首批数据加载。
     pub fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
         let changing_page = self.state.page != page;
+        if page != Page::Home {
+            self.home_overlay.dismiss_all();
+        }
+        self.pipeline_beam.update(cx, |beam, cx| {
+            beam.set_on_home(page == Page::Home, cx);
+        });
         self.kubai_icons.update(cx, |icons, cx| {
             if changing_page {
                 icons.clear_page_hovers();
@@ -885,6 +931,20 @@ impl Render for MainView {
             icons.begin_frame(window, cx);
         });
         let page = self.state.page;
+        let is_home = page == Page::Home;
+        if page != Page::Home
+            || !window.is_window_active()
+            || gpui_kit::component::WindowExt::has_active_sheet(window, cx)
+        {
+            self.home_overlay.dismiss_all();
+        } else {
+            self.home_overlay.begin_frame(window, cx);
+        }
+        if !is_home {
+            self.pipeline_beam.update(cx, |beam, cx| {
+                beam.set_on_home(false, cx);
+            });
+        }
         let content = match page {
             Page::Home => pages::home::render(self, window, cx),
             Page::Proxies => pages::proxies::render(self, cx),
@@ -902,9 +962,23 @@ impl Render for MainView {
             .flex_1()
             .min_h_0()
             .overflow_hidden()
-            .p(px(crate::appearance::metrics::PAGE_INSET))
+            .when(!is_home, |view| {
+                view.p(px(crate::appearance::metrics::PAGE_INSET))
+            })
             .when(crate::identity::AppChannel::current().is_dev(), |view| {
-                view.child(div().text_xs().pb_2().child(tr(self.lang(), "dev.notice")))
+                view.child(
+                    div()
+                        .text_xs()
+                        .when(is_home, |notice| {
+                            notice
+                                .px(px(16.))
+                                .py(px(8.))
+                                .border_b_1()
+                                .border_color(cx.theme().border)
+                        })
+                        .when(!is_home, |notice| notice.pb_2())
+                        .child(tr(self.lang(), "dev.notice")),
+                )
             })
             .child(content);
         let error = self.state.last_error.clone();
@@ -965,29 +1039,44 @@ impl Render for MainView {
                             .when_some(self.state.connection_notice.clone(), |this, message| {
                                 this.child(
                                     div()
-                                        .px_4()
-                                        .pt_4()
+                                        .when(is_home, |banner| {
+                                            banner
+                                                .px(px(16.))
+                                                .py(px(8.))
+                                                .border_b_1()
+                                                .border_color(cx.theme().border)
+                                        })
+                                        .when(!is_home, |banner| banner.px_4().pt_4())
                                         .child(Alert::warning("daemon-connection", message)),
                                 )
                             })
                             .when_some(error, |this, error| {
                                 this.child(
-                                    div().px_4().pt_4().child(
-                                        Alert::error(
-                                            "global-operation-error",
-                                            error.message.clone(),
-                                        )
-                                        .title(i18n::fmt_alert_title(
-                                            self.lang(),
-                                            &format!("{:?}", error.code),
-                                        ))
-                                        .on_close(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.state.clear_error();
-                                                cx.notify();
-                                            }),
+                                    div()
+                                        .when(is_home, |banner| {
+                                            banner
+                                                .px(px(16.))
+                                                .py(px(8.))
+                                                .border_b_1()
+                                                .border_color(cx.theme().border)
+                                        })
+                                        .when(!is_home, |banner| banner.px_4().pt_4())
+                                        .child(
+                                            Alert::error(
+                                                "global-operation-error",
+                                                error.message.clone(),
+                                            )
+                                            .title(i18n::fmt_alert_title(
+                                                self.lang(),
+                                                &format!("{:?}", error.code),
+                                            ))
+                                            .on_close(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.state.clear_error();
+                                                    cx.notify();
+                                                }),
+                                            ),
                                         ),
-                                    ),
                                 )
                             })
                             .child(content_area),

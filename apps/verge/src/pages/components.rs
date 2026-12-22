@@ -78,14 +78,6 @@ pub fn hero_panel(cx: &App) -> Div {
         .shadow(appearance::panel_shadows(cx))
 }
 
-pub fn inset_well(cx: &App) -> Div {
-    v_flex()
-        .bg(appearance::well_background(cx))
-        .border_1()
-        .border_color(cx.theme().border.opacity(0.75))
-        .rounded(px(8.))
-}
-
 pub fn status_pill(color: Hsla, label: impl Into<SharedString>, cx: &App) -> Div {
     let dark = cx.theme().is_dark();
     h_flex()
@@ -149,6 +141,7 @@ pub fn tag_pill(text: impl Into<SharedString>, accented: bool, cx: &App) -> Div 
 #[derive(IntoElement)]
 pub struct PageHeader {
     title: SharedString,
+    title_suffix: Option<AnyElement>,
     actions: Vec<AnyElement>,
 }
 
@@ -156,8 +149,14 @@ impl PageHeader {
     pub fn new(title: impl Into<SharedString>) -> Self {
         Self {
             title: title.into(),
+            title_suffix: None,
             actions: Vec::new(),
         }
+    }
+
+    pub fn title_suffix(mut self, suffix: impl IntoElement) -> Self {
+        self.title_suffix = Some(suffix.into_any_element());
+        self
     }
 }
 
@@ -189,7 +188,8 @@ impl RenderOnce for PageHeader {
                             .line_height(px(metrics::CONTROL))
                             .font_semibold()
                             .child(self.title),
-                    ),
+                    )
+                    .when_some(self.title_suffix, |row, suffix| row.child(suffix)),
             )
             .child(
                 window_drag_region("page-header-drag", window, cx)
@@ -208,6 +208,21 @@ pub fn mode_selector(
     view: &crate::view::MainView,
     cx: &mut Context<crate::view::MainView>,
 ) -> impl IntoElement {
+    mode_selector_sized(view, false, cx)
+}
+
+pub fn mode_selector_full_width(
+    view: &crate::view::MainView,
+    cx: &mut Context<crate::view::MainView>,
+) -> impl IntoElement {
+    mode_selector_sized(view, true, cx)
+}
+
+fn mode_selector_sized(
+    view: &crate::view::MainView,
+    full_width: bool,
+    cx: &mut Context<crate::view::MainView>,
+) -> impl IntoElement {
     use crate::{domain::RunMode, ui::UiAction};
     use gpui_kit::component::{
         Disableable as _, Selectable as _, Sizable as _,
@@ -217,6 +232,7 @@ pub fn mode_selector(
     let disabled = view.state.mode.is_none() || view.is_pending(&["mode"]);
     h_flex()
         .id("mode-group")
+        .when(full_width, |group| group.w_full())
         .h(px(metrics::CONTROL))
         .p(px(2.))
         .gap(px(2.))
@@ -231,7 +247,8 @@ pub fn mode_selector(
                 .ghost()
                 .small()
                 .label(super::home::mode_label(view.lang(), mode))
-                .min_w(px(64.))
+                .when(full_width, |button| button.flex_1().min_w_0())
+                .when(!full_width, |button| button.min_w(px(64.)))
                 .h_full()
                 .rounded(px(6.))
                 .border_1()

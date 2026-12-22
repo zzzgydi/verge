@@ -163,6 +163,14 @@ pub fn status(snapshot: &Snapshot) -> &'static str {
     summarize(snapshot).title
 }
 
+pub fn status_detail(snapshot: &Snapshot) -> &'static str {
+    summarize(snapshot).detail
+}
+
+pub fn status_severity(snapshot: &Snapshot) -> Severity {
+    summarize(snapshot).severity
+}
+
 impl MainView {
     pub(crate) fn open_optimization(
         &mut self,
@@ -170,6 +178,7 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.home_overlay.dismiss_all();
         let panel = self.optimization_panel.clone();
         let view = cx.entity().downgrade();
         let lang = self.lang();
