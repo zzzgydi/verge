@@ -1,11 +1,12 @@
 use crate::{
     domain::{AppCommand, AppCommandOutput, ProfileId},
-    i18n::tr,
+    i18n::{self, tr},
+    pages::components::status_pill,
     ui::{UiAction, UiResponse, UiResponseEnvelope},
     view::MainView,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Editor, EditorState, Textarea, TextareaState},
@@ -16,25 +17,28 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 pub(crate) struct ScriptEditor {
-    scope: Option<ProfileId>,
+    pub(super) scope: Option<ProfileId>,
     profile: Option<ProfileId>,
-    source: Entity<EditorState>,
+    pub(super) source: Entity<EditorState>,
+    pub(super) baseline: String,
     request: Option<u64>,
-    loaded: bool,
+    pub(super) loaded: bool,
     enabled: bool,
     error: Option<String>,
     connected: bool,
 }
 
 impl MainView {
-    pub fn open_script_sheet(
+    fn begin_script_load(
         &mut self,
         scope: Option<ProfileId>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        self.sheet_state
-            .update(cx, |state, _| *state = Default::default());
+    ) -> Entity<ScriptEditor> {
+        self.sheet_state.update(cx, |state, cx| {
+            *state = Default::default();
+            cx.notify();
+        });
         // A new entity for every open prevents stale replies from touching another draft.
         let lang = self.lang();
         let profile = scope
@@ -46,6 +50,7 @@ impl MainView {
             scope: scope.clone(),
             profile,
             source,
+            baseline: String::new(),
             request: None,
             loaded: false,
             enabled: false,
@@ -53,9 +58,131 @@ impl MainView {
             connected: true,
         });
         self.script_editor = Some(editor.clone());
+        let command = AppCommand::GetProfileScript { id: scope };
+        let request = self.dispatch_sheet_request(UiAction::ProfileScript(command), cx);
+        editor.update(cx, |state, cx| {
+            state.request = request;
+            if request.is_none() {
+                state.error = Some(tr(lang, "connection.incompatible").into());
+            }
+            cx.notify();
+        });
+        editor
+    }
+
+    pub(super) fn reload_inline_script(
+        &mut self,
+        scope: Option<ProfileId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match &scope {
+            Some(id) => {
+                self.profiles_page.target = Some(super::ProfileInspectTarget::Profile(id.clone()));
+                self.profiles_page.subview = super::ProfileDetailSubview::Script;
+            }
+            None => {
+                self.profiles_page.target = Some(super::ProfileInspectTarget::GlobalScript);
+                self.profiles_page.subview = super::ProfileDetailSubview::Overview;
+            }
+        }
+        self.begin_script_load(scope, window, cx);
+        cx.notify();
+    }
+
+    /// 在 Profiles 右侧面板内联打开全局脚本或单配置脚本编辑器（不弹窗）。
+    pub fn open_inline_script(
+        &mut self,
+        scope: Option<ProfileId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_matches = match &scope {
+            Some(id) => matches!(
+                (&self.profiles_page.target, self.profiles_page.subview),
+                (Some(super::ProfileInspectTarget::Profile(cur)), super::ProfileDetailSubview::Script)
+                    if cur == id
+            ),
+            None => matches!(
+                self.profiles_page.target,
+                Some(super::ProfileInspectTarget::GlobalScript)
+            ),
+        };
+        if target_matches
+            && self
+                .script_editor
+                .as_ref()
+                .is_some_and(|editor| editor.read(cx).scope == scope)
+        {
+            return;
+        }
+        self.stash_active_editor_draft(cx);
+        self.profiles_page.yaml_loaded_baseline = None;
+        self.profiles_page.merge_loaded_baseline = None;
+        match &scope {
+            Some(id) => {
+                self.profiles_page.target = Some(super::ProfileInspectTarget::Profile(id.clone()));
+                self.profiles_page.subview = super::ProfileDetailSubview::Script;
+            }
+            None => {
+                self.profiles_page.target = Some(super::ProfileInspectTarget::GlobalScript);
+                self.profiles_page.subview = super::ProfileDetailSubview::Overview;
+            }
+        }
+        if let Some(draft) = self
+            .profiles_page
+            .drafts
+            .get(&super::ProfileDraftKey::Script(scope.clone()))
+            .cloned()
+        {
+            self.sheet_state.update(cx, |state, cx| {
+                *state = Default::default();
+                cx.notify();
+            });
+            let profile = scope
+                .clone()
+                .or_else(|| self.state.selected_profile.clone())
+                .or_else(|| self.state.profiles.first().map(|p| p.id.clone()));
+            let enabled = self
+                .profiles_page
+                .script_enabled
+                .get(&scope)
+                .copied()
+                .unwrap_or(false);
+            let source = cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .language("javascript")
+                    .default_value(draft.content)
+            });
+            let editor = cx.new(|_| ScriptEditor {
+                scope,
+                profile,
+                source,
+                baseline: draft.baseline,
+                request: None,
+                loaded: true,
+                enabled,
+                error: None,
+                connected: self.state.connection_notice.is_none(),
+            });
+            self.script_editor = Some(editor);
+        } else {
+            self.begin_script_load(scope, window, cx);
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn open_script_sheet(
+        &mut self,
+        scope: Option<ProfileId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.lang();
+        let editor = self.begin_script_load(scope.clone(), window, cx);
         let profiles = self.state.profiles.clone();
         let view = cx.entity();
-        let command = AppCommand::GetProfileScript { id: scope.clone() };
         let title = match scope
             .as_ref()
             .and_then(|id| profiles.iter().find(|p| &p.id == id))
@@ -213,14 +340,6 @@ impl MainView {
                         ),
                 )
         });
-        let request = self.dispatch_sheet_request(UiAction::ProfileScript(command), cx);
-        editor.update(cx, |state, cx| {
-            state.request = request;
-            if request.is_none() {
-                state.error = Some(tr(lang, "connection.incompatible").into());
-            }
-            cx.notify();
-        });
     }
 
     pub(crate) fn script_disconnected(&mut self, cx: &mut Context<Self>) {
@@ -232,6 +351,7 @@ impl MainView {
                 state.error = Some(tr(lang, "connection.reconnecting").into());
                 cx.notify();
             });
+            cx.notify();
         }
     }
 
@@ -249,6 +369,7 @@ impl MainView {
             state.request = request;
             cx.notify();
         });
+        cx.notify();
     }
 
     pub(crate) fn submit_script(&mut self, operation: &str, cx: &mut Context<Self>) {
@@ -288,6 +409,7 @@ impl MainView {
                 .then(|| tr(lang, "connection.incompatible").into());
             cx.notify();
         });
+        cx.notify();
     }
 
     pub(crate) fn script_response(
@@ -306,6 +428,9 @@ impl MainView {
             return;
         };
         let lang = self.lang();
+        let scope = editor.read(cx).scope.clone();
+        let mut updated_enabled = None;
+        let mut clear_saved_draft = false;
         editor.update(cx, |state, cx| {
             state.request = None;
             match result {
@@ -315,21 +440,38 @@ impl MainView {
                     match &result.output {
                         AppCommandOutput::ProfileScript(script) => {
                             state.enabled = script.active.is_some();
+                            updated_enabled = Some(state.enabled);
+                            let server_text = if script.draft.is_empty() {
+                                crate::script::TEMPLATE.to_owned()
+                            } else {
+                                script.draft.clone()
+                            };
                             if matches!(request, AppCommand::GetProfileScript { .. })
                                 && !state.loaded
                             {
+                                state.baseline = server_text.clone();
                                 state.source.update(cx, |input, cx| {
-                                    input.set_value(
-                                        if script.draft.is_empty() {
-                                            crate::script::TEMPLATE.to_owned()
-                                        } else {
-                                            script.draft.clone()
-                                        },
-                                        window,
-                                        cx,
-                                    )
+                                    input.set_value(server_text, window, cx)
                                 });
                             } else if !matches!(request, AppCommand::GetProfileScript { .. }) {
+                                if matches!(
+                                    request,
+                                    AppCommand::SaveScriptDraft { .. }
+                                        | AppCommand::SetProfileScript {
+                                            source: Some(_),
+                                            ..
+                                        }
+                                ) {
+                                    state.baseline = state.source.read(cx).value().to_string();
+                                    clear_saved_draft = true;
+                                } else {
+                                    state.baseline = server_text;
+                                    if state.source.read(cx).value().as_str()
+                                        == state.baseline.as_str()
+                                    {
+                                        clear_saved_draft = true;
+                                    }
+                                }
                                 window.push_notification(
                                     Notification::success(tr(
                                         lang,
@@ -376,5 +518,308 @@ impl MainView {
             }
             cx.notify();
         });
+        if clear_saved_draft {
+            self.profiles_page
+                .drafts
+                .remove(&super::ProfileDraftKey::Script(scope.clone()));
+        }
+        if let Some(enabled) = updated_enabled {
+            self.profiles_page.script_enabled.insert(scope, enabled);
+        }
+        cx.notify();
     }
+}
+
+pub(super) fn render_inline_script(
+    view: &MainView,
+    scope: Option<&ProfileId>,
+    profile_name: Option<&str>,
+    hairline: Hsla,
+    cx: &mut Context<MainView>,
+) -> AnyElement {
+    let lang = view.lang();
+    let is_global = scope.is_none();
+    let matching_editor = view
+        .script_editor
+        .as_ref()
+        .filter(|editor| editor.read(cx).scope.as_ref() == scope)
+        .cloned();
+
+    let Some(editor) = matching_editor else {
+        let scope_owned = scope.cloned();
+        return v_flex()
+            .debug_selector(|| "profiles-inline-script".into())
+            .flex_1()
+            .min_h_0()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .p_6()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr(
+                        lang,
+                        if is_global {
+                            "profiles.global_script"
+                        } else {
+                            "profiles.script"
+                        },
+                    )),
+            )
+            .child(
+                Button::new("reload-inline-script")
+                    .label(tr(lang, "common.refresh"))
+                    .small()
+                    .outline()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_inline_script(scope_owned.clone(), window, cx);
+                    })),
+            )
+            .into_any_element();
+    };
+
+    let state = editor.read(cx);
+    let source = state.source.clone();
+    let busy = state.request.is_some() || !state.connected;
+    let loaded = state.loaded;
+    let enabled = state.enabled;
+    let dirty = loaded && state.source.read(cx).value().as_str() != state.baseline.as_str();
+    let discard_scope = scope.cloned();
+    let has_profile = state.profile.is_some();
+    let target_name = state
+        .profile
+        .as_ref()
+        .and_then(|id| view.state.profiles.iter().find(|p| &p.id == id))
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| "—".into());
+    let error = state.error.clone();
+    let profiles = view.state.profiles.clone();
+    let view_entity = cx.entity();
+    let status_color = if enabled {
+        cx.theme().success
+    } else {
+        cx.theme().muted_foreground
+    };
+    let status_label = tr(
+        lang,
+        if enabled {
+            "profiles.status.enabled"
+        } else {
+            "profiles.status.disabled"
+        },
+    );
+    let title = if is_global {
+        tr(lang, "profiles.global_script")
+    } else {
+        tr(lang, "profiles.action.script_title")
+    };
+
+    v_flex()
+        .debug_selector(|| "profiles-inline-script".into())
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .child(
+            h_flex()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(20.))
+                .py(px(10.))
+                .gap_3()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .bg(cx.theme().group_box)
+                .border_b_1()
+                .border_color(hairline)
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .when_some(profile_name, |row, name| {
+                            row.child(
+                                Button::new("profiles-back-overview")
+                                    .debug_selector(|| "profiles-back-overview".into())
+                                    .icon(IconName::ArrowLeft)
+                                    .label(i18n::fmt(lang, "profiles.back_to", &[("name", name)]))
+                                    .small()
+                                    .h(px(crate::appearance::metrics::COMPACT_CONTROL))
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.return_to_profile_overview(cx);
+                                    })),
+                            )
+                            .child(div().w(px(1.)).h(px(16.)).bg(hairline))
+                        })
+                        .child(div().text_sm().font_semibold().truncate().child(title))
+                        .child(status_pill(status_color, status_label, cx)),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_2()
+                        .items_center()
+                        .flex_wrap()
+                        .when(is_global, |row| {
+                            row.child(
+                                Button::new("script-preview-profile")
+                                    .small()
+                                    .h(px(crate::appearance::metrics::COMPACT_CONTROL))
+                                    .outline()
+                                    .disabled(busy || profiles.is_empty())
+                                    .label(format!(
+                                        "{}{}",
+                                        tr(lang, "script.preview_target"),
+                                        target_name
+                                    ))
+                                    .dropdown_menu({
+                                        let profiles = profiles.clone();
+                                        let editor = editor.clone();
+                                        let view_entity = view_entity.clone();
+                                        move |mut menu, _, _| {
+                                            for profile in &profiles {
+                                                let id = profile.id.clone();
+                                                let editor = editor.clone();
+                                                let view_entity = view_entity.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(profile.name.clone())
+                                                        .on_click(move |_, _, cx| {
+                                                            editor.update(cx, |state, cx| {
+                                                                state.profile = Some(id.clone());
+                                                                cx.notify();
+                                                            });
+                                                            view_entity
+                                                                .update(cx, |_, cx| cx.notify());
+                                                        }),
+                                                );
+                                            }
+                                            menu
+                                        }
+                                    }),
+                            )
+                        })
+                        .when(dirty, |row| {
+                            row.child(
+                                Button::new("profiles-discard-draft")
+                                    .debug_selector(|| "profiles-discard-draft".into())
+                                    .label(tr(lang, "profiles.discard_draft"))
+                                    .small()
+                                    .h(px(crate::appearance::metrics::COMPACT_CONTROL))
+                                    .ghost()
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.discard_inline_draft(
+                                            super::ProfileDraftKey::Script(discard_scope.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("disable-script")
+                                .label(tr(lang, "script.disable"))
+                                .small()
+                                .h(px(crate::appearance::metrics::COMPACT_CONTROL))
+                                .ghost()
+                                .disabled(!loaded || busy || !enabled)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.submit_script("disable", cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("preview-script")
+                                .debug_selector(|| "preview-script".into())
+                                .label(tr(lang, "script.preview"))
+                                .small()
+                                .h(px(crate::appearance::metrics::COMPACT_CONTROL))
+                                .outline()
+                                .disabled(!loaded || busy || !has_profile)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.submit_script("preview", cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("save-script-draft")
+                                .debug_selector(|| "save-script-draft".into())
+                                .label(tr(lang, "script.save"))
+                                .small()
+                                .h(px(crate::appearance::metrics::COMPACT_CONTROL))
+                                .outline()
+                                .disabled(!loaded || busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.submit_script("save", cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("enable-script")
+                                .debug_selector(|| "enable-script".into())
+                                .label(tr(lang, "script.enable"))
+                                .small()
+                                .h(px(crate::appearance::metrics::COMPACT_CONTROL))
+                                .primary()
+                                .disabled(!loaded || busy || !has_profile)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.submit_script("enable", cx);
+                                })),
+                        ),
+                ),
+        )
+        .child(
+            v_flex()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(20.))
+                .py(px(8.))
+                .gap_1()
+                .border_b_1()
+                .border_color(hairline)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr(lang, "script.desc")),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(if enabled {
+                            cx.theme().success
+                        } else {
+                            cx.theme().muted_foreground
+                        })
+                        .child(tr(
+                            lang,
+                            if enabled {
+                                "script.enabled"
+                            } else {
+                                "script.disabled"
+                            },
+                        )),
+                )
+                .when(!has_profile, |col| {
+                    col.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().warning)
+                            .child(tr(lang, "script.no_profile")),
+                    )
+                })
+                .when_some(error, |col, error| {
+                    col.child(div().text_xs().text_color(cx.theme().danger).child(error))
+                }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_xs()
+                .child(Editor::new(&source).readonly(!loaded || busy).h_full()),
+        )
+        .into_any_element()
 }

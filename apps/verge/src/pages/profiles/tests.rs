@@ -686,18 +686,17 @@ fn script_entries_dispatch_and_stale_load_cannot_replace_new_draft(cx: &mut Test
     );
     cx.update(|window, cx| window.close_sheet(cx));
     cx.run_until_parked();
-    assert!(cx.debug_bounds("open-global-script").is_some());
-    assert!(cx.debug_bounds("edit-profile-script").is_none());
-    assert!(cx.debug_bounds("edit-profile-details").is_none());
-    let more = cx.debug_bounds("profile-more").unwrap();
-    cx.simulate_click(more.center(), gpui_kit::Modifiers::default());
-    cx.run_until_parked();
-    cx.simulate_keystrokes("down down enter");
+    assert!(cx.debug_bounds("open-global-script").is_none());
+    assert!(cx.debug_bounds("profiles-nav-global-script").is_some());
+    let script_cell = cx.debug_bounds("profile-action-script").unwrap();
+    cx.simulate_click(script_cell.center(), gpui_kit::Modifiers::default());
     cx.run_until_parked();
     assert!(rx.try_iter().any(|r| matches!(
         r.request,
-        UiRequest::Profile(AppCommand::GetProfileScript { .. })
+        UiRequest::Profile(AppCommand::GetProfileScript { id: Some(_) })
     )));
+    assert!(!cx.update(|window, cx| window.has_active_sheet(cx)));
+    assert!(cx.debug_bounds("profiles-inline-script").is_some());
 }
 
 #[gpui_kit::test]
@@ -865,4 +864,576 @@ fn profile_editors_ship_yaml_and_javascript_grammars() {
                 .is_some_and(|grammar| grammar.has_grammar())
         );
     }
+}
+
+#[gpui_kit::test]
+fn profiles_topbar_deduplicates_global_entries_and_adapts_narrow_window(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (view, _rx, cx) = setup(cx);
+    let main_id = ProfileId::parse("main").unwrap();
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(760.)));
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.state.page = crate::ui::Page::Profiles;
+            view.state.selected_profile = Some(main_id.clone());
+            view.state.profiles = vec![
+                Profile::new(
+                    main_id.clone(),
+                    "Main Subscription",
+                    ProfileSource::Remote {
+                        url: "https://example.invalid/sub.yaml".into(),
+                    },
+                    UpdatePolicy::Interval { seconds: 3600 },
+                    0,
+                    None,
+                )
+                .unwrap(),
+            ];
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("profiles-topbar").is_some());
+    assert!(cx.debug_bounds("open-import-dialog").is_some());
+    assert!(cx.debug_bounds("refresh-profiles").is_some());
+    assert!(cx.debug_bounds("open-global-script").is_none());
+    assert!(cx.debug_bounds("open-merge-sheet").is_none());
+    assert!(cx.debug_bounds("open-runtime-sheet").is_none());
+    assert!(cx.debug_bounds("profiles-master-pane").is_some());
+    assert!(cx.debug_bounds("profiles-global-section").is_some());
+    assert!(cx.debug_bounds("profiles-overview").is_some());
+    assert!(cx.debug_bounds("profiles-action-band").is_some());
+    assert!(cx.debug_bounds("profiles-active-chain").is_some());
+
+    // Narrow window (< 760px content width) folds the left rail into a compact horizontal strip.
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(960.), gpui_kit::px(640.)));
+    cx.run_until_parked();
+    let strip = cx.debug_bounds("profiles-master-pane").unwrap();
+    let detail = cx.debug_bounds("profiles-detail-pane").unwrap();
+    assert!(strip.bottom() <= detail.top() + gpui_kit::px(1.));
+    assert!(cx.debug_bounds("profiles-nav-merge").is_some());
+    assert!(cx.debug_bounds("profiles-nav-global-script").is_some());
+    assert!(cx.debug_bounds("profiles-nav-runtime").is_some());
+    assert!(detail.right() <= gpui_kit::px(960.));
+}
+
+#[gpui_kit::test]
+fn profiles_left_pane_and_drill_in_state_machine(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (view, rx, cx) = setup(cx);
+    let main_id = ProfileId::parse("main").unwrap();
+    let backup_id = ProfileId::parse("backup").unwrap();
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(760.)));
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.state
+                .daemon_capabilities
+                .push(crate::script::CAPABILITY.into());
+            view.state.page = crate::ui::Page::Profiles;
+            view.state.selected_profile = Some(main_id.clone());
+            view.state.profiles = vec![
+                Profile::new(
+                    main_id.clone(),
+                    "Main",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    0,
+                    None,
+                )
+                .unwrap(),
+                Profile::new(
+                    backup_id.clone(),
+                    "Backup",
+                    ProfileSource::Remote {
+                        url: "https://example.invalid/backup.yaml".into(),
+                    },
+                    UpdatePolicy::Interval { seconds: 7200 },
+                    0,
+                    None,
+                )
+                .unwrap(),
+            ];
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let click = |selector: &'static str, cx: &mut VisualTestContext| {
+        let bounds = cx.debug_bounds(selector).unwrap();
+        cx.simulate_click(bounds.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+    };
+
+    // Switch to backup profile in left pane -> overview state.
+    click("profile-row-backup", cx);
+    cx.update(|_, cx| {
+        let page = &view.read(cx).profiles_page;
+        assert_eq!(
+            page.target,
+            Some(super::ProfileInspectTarget::Profile(backup_id.clone()))
+        );
+        assert_eq!(page.subview, super::ProfileDetailSubview::Overview);
+    });
+
+    // Drill into Raw YAML inline and return to overview.
+    click("profile-action-yaml", cx);
+    let yaml_req = rx.try_recv().unwrap();
+    assert!(matches!(
+        &yaml_req.request,
+        UiRequest::Profile(AppCommand::GetProfileYaml { id }) if id == &backup_id
+    ));
+    assert!(!cx.update(|window, cx| window.has_active_sheet(cx)));
+    assert!(cx.debug_bounds("profiles-inline-yaml").is_some());
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            deliver(
+                view,
+                response(
+                    &yaml_req,
+                    Ok(AppCommandOutput::ProfileYaml {
+                        id: backup_id.clone(),
+                        yaml: "mode: rule\n".into(),
+                    }),
+                ),
+                window,
+                cx,
+            );
+            assert_eq!(view.yaml_editor.read(cx).value().as_str(), "mode: rule\n");
+        });
+    });
+    cx.run_until_parked();
+    click("profiles-back-overview", cx);
+    assert!(cx.debug_bounds("profiles-overview").is_some());
+
+    // Drill into Profile Script inline, update cached enabled status, and return.
+    click("profile-action-script", cx);
+    let script_req = rx.try_recv().unwrap();
+    assert!(matches!(
+        &script_req.request,
+        UiRequest::Profile(AppCommand::GetProfileScript { id: Some(id) }) if id == &backup_id
+    ));
+    assert!(!cx.update(|window, cx| window.has_active_sheet(cx)));
+    assert!(cx.debug_bounds("profiles-inline-script").is_some());
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.script_response(
+                &response(
+                    &script_req,
+                    Ok(AppCommandOutput::ProfileScript(
+                        crate::script::ProfileScript {
+                            draft: "function main(c) { return c; }".into(),
+                            active: Some("function main(c) { return c; }".into()),
+                        },
+                    )),
+                ),
+                window,
+                cx,
+            );
+            assert_eq!(
+                view.profiles_page
+                    .script_enabled
+                    .get(&Some(backup_id.clone())),
+                Some(&true)
+            );
+        });
+    });
+    cx.run_until_parked();
+    click("profiles-back-overview", cx);
+    assert!(cx.debug_bounds("profiles-overview").is_some());
+
+    // Drill into Merged Preview inline and return.
+    click("profile-action-merged", cx);
+    let merged_req = rx.try_recv().unwrap();
+    assert!(matches!(
+        &merged_req.request,
+        UiRequest::Profile(AppCommand::GetMergedProfileYaml { id }) if id == &backup_id
+    ));
+    assert!(!cx.update(|window, cx| window.has_active_sheet(cx)));
+    assert!(cx.debug_bounds("profiles-inline-merged").is_some());
+    click("profiles-back-overview", cx);
+    assert!(cx.debug_bounds("profiles-overview").is_some());
+
+    // Left pane bottom global entries open inline without dialogs/sheets.
+    click("profiles-nav-merge", cx);
+    assert!(matches!(
+        rx.try_recv().unwrap().request,
+        UiRequest::Profile(AppCommand::GetMergeConfig)
+    ));
+    assert!(!cx.update(|window, cx| window.has_active_sheet(cx)));
+    assert!(cx.debug_bounds("profiles-inline-merge").is_some());
+
+    click("profiles-nav-global-script", cx);
+    assert!(matches!(
+        rx.try_recv().unwrap().request,
+        UiRequest::Profile(AppCommand::GetProfileScript { id: None })
+    ));
+    assert!(!cx.update(|window, cx| window.has_active_sheet(cx)));
+    assert!(cx.debug_bounds("profiles-inline-script").is_some());
+
+    click("profiles-nav-runtime", cx);
+    assert!(matches!(
+        rx.try_recv().unwrap().request,
+        UiRequest::Profile(AppCommand::GetRuntimeConfigYaml)
+    ));
+    assert!(!cx.update(|window, cx| window.has_active_sheet(cx)));
+    assert!(cx.debug_bounds("profiles-inline-runtime").is_some());
+}
+
+#[gpui_kit::test]
+fn profiles_active_chain_footer_jumps_between_stages(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (view, rx, cx) = setup(cx);
+    let main_id = ProfileId::parse("main").unwrap();
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(760.)));
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.state
+                .daemon_capabilities
+                .push(crate::script::CAPABILITY.into());
+            view.state.page = crate::ui::Page::Profiles;
+            view.state.selected_profile = Some(main_id.clone());
+            view.state.profiles = vec![
+                Profile::new(
+                    main_id.clone(),
+                    "Main",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    0,
+                    None,
+                )
+                .unwrap(),
+            ];
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("chain-node-global-script").is_none());
+
+    let click = |selector: &'static str, cx: &mut VisualTestContext| {
+        let bounds = cx.debug_bounds(selector).unwrap();
+        cx.simulate_click(bounds.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+    };
+
+    click("chain-node-merge", cx);
+    assert!(matches!(
+        rx.try_recv().unwrap().request,
+        UiRequest::Profile(AppCommand::GetMergeConfig)
+    ));
+    assert!(cx.debug_bounds("profiles-inline-merge").is_some());
+
+    click("chain-node-runtime", cx);
+    assert!(matches!(
+        rx.try_recv().unwrap().request,
+        UiRequest::Profile(AppCommand::GetRuntimeConfigYaml)
+    ));
+    assert!(cx.debug_bounds("profiles-inline-runtime").is_some());
+
+    click("chain-node-profile-script", cx);
+    assert!(matches!(
+        rx.try_recv().unwrap().request,
+        UiRequest::Profile(AppCommand::GetProfileScript { id: Some(ref id) }) if id == &main_id
+    ));
+    assert!(cx.debug_bounds("profiles-inline-script").is_some());
+
+    click("chain-node-profile", cx);
+    assert!(cx.debug_bounds("profiles-overview").is_some());
+
+    // Once global script is known enabled, its node appears in the active chain and is clickable.
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.profiles_page.script_enabled.insert(None, true);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let merge_bounds = cx.debug_bounds("chain-node-merge").unwrap();
+    let global_script_bounds = cx.debug_bounds("chain-node-global-script").unwrap();
+    let profile_script_bounds = cx.debug_bounds("chain-node-profile-script").unwrap();
+    assert!(
+        merge_bounds.right() < global_script_bounds.left()
+            && global_script_bounds.right() < profile_script_bounds.left(),
+        "Active Chain must match compile order: Global Merge -> Global Script -> Profile Script"
+    );
+    click("chain-node-global-script", cx);
+    assert!(matches!(
+        rx.try_recv().unwrap().request,
+        UiRequest::Profile(AppCommand::GetProfileScript { id: None })
+    ));
+    assert!(cx.debug_bounds("profiles-inline-script").is_some());
+}
+
+#[gpui_kit::test]
+fn profiles_empty_state_keeps_global_layer_accessible(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (view, rx, cx) = setup(cx);
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(760.)));
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.state.page = crate::ui::Page::Profiles;
+            view.state.profiles.clear();
+            view.state.selected_profile = None;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("profiles-empty-state").is_some());
+    assert!(cx.debug_bounds("empty-import").is_some());
+    let merge = cx.debug_bounds("profiles-nav-merge").unwrap();
+    cx.simulate_click(merge.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(matches!(
+        rx.try_recv().unwrap().request,
+        UiRequest::Profile(AppCommand::GetMergeConfig)
+    ));
+    assert!(cx.debug_bounds("profiles-inline-merge").is_some());
+}
+
+#[gpui_kit::test]
+fn inline_editors_keep_dirty_drafts_on_reclick_and_switch_until_saved_or_discarded(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (view, rx, cx) = setup(cx);
+    let main_id = ProfileId::parse("main").unwrap();
+    let backup_id = ProfileId::parse("backup").unwrap();
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(760.)));
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.state
+                .daemon_capabilities
+                .push(crate::script::CAPABILITY.into());
+            view.state.page = crate::ui::Page::Profiles;
+            view.state.selected_profile = Some(main_id.clone());
+            view.state.profiles = vec![
+                Profile::new(
+                    main_id.clone(),
+                    "Main",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    0,
+                    None,
+                )
+                .unwrap(),
+                Profile::new(
+                    backup_id.clone(),
+                    "Backup",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    0,
+                    None,
+                )
+                .unwrap(),
+            ];
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // 1) Profile YAML: load -> edit -> re-click is no-op -> switch away & back restores draft -> discard clears draft.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.open_inline_yaml(main_id.clone(), window, cx))
+    });
+    let yaml_req = rx.try_recv().unwrap();
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            deliver(
+                v,
+                response(
+                    &yaml_req,
+                    Ok(AppCommandOutput::ProfileYaml {
+                        id: main_id.clone(),
+                        yaml: "port: 7890\n".into(),
+                    }),
+                ),
+                window,
+                cx,
+            )
+        })
+    });
+    cx.update(|window, cx| {
+        let yaml_editor = view.read(cx).yaml_editor.clone();
+        yaml_editor.update(cx, |ed, cx| ed.set_value("port: 9999\n", window, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("profiles-discard-draft").is_some());
+
+    // Re-clicking same inline YAML must be a no-op (no reload request, draft preserved).
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.open_inline_yaml(main_id.clone(), window, cx))
+    });
+    assert!(rx.try_recv().is_err());
+    cx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).yaml_editor.read(cx).value().as_str(),
+            "port: 9999\n"
+        );
+    });
+
+    // Switching to Backup profile and back restores local draft without reloading from server.
+    cx.update(|_, cx| view.update(cx, |v, cx| v.select_profile_inspect(backup_id.clone(), cx)));
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.open_inline_yaml(main_id.clone(), window, cx))
+    });
+    assert!(rx.try_recv().is_err());
+    cx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).yaml_editor.read(cx).value().as_str(),
+            "port: 9999\n"
+        );
+    });
+    cx.run_until_parked();
+
+    // Discarding draft clears it and triggers a fresh load from daemon.
+    let discard_btn = cx.debug_bounds("profiles-discard-draft").unwrap();
+    cx.simulate_click(discard_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let reload_req = rx.try_recv().unwrap();
+    assert!(matches!(
+        reload_req.request,
+        UiRequest::Profile(AppCommand::GetProfileYaml { id }) if id == main_id
+    ));
+
+    // 2) Global Merge: load -> edit -> re-click no-op -> return to overview & reopen restores draft -> save clears draft.
+    cx.update(|window, cx| view.update(cx, |v, cx| v.open_inline_merge(window, cx)));
+    let merge_req = rx.try_recv().unwrap();
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            deliver(
+                v,
+                response(
+                    &merge_req,
+                    Ok(AppCommandOutput::MergeConfigYaml {
+                        yaml: "rules: []\n".into(),
+                    }),
+                ),
+                window,
+                cx,
+            )
+        })
+    });
+    cx.update(|window, cx| {
+        let merge_editor = view.read(cx).merge_editor.clone();
+        merge_editor.update(cx, |ed, cx| {
+            ed.set_value("rules:\n  - MATCH,DIRECT\n", window, cx)
+        });
+    });
+    cx.update(|window, cx| view.update(cx, |v, cx| v.open_inline_merge(window, cx)));
+    assert!(rx.try_recv().is_err());
+    cx.update(|_, cx| view.update(cx, |v, cx| v.select_profile_inspect(main_id.clone(), cx)));
+    cx.update(|window, cx| view.update(cx, |v, cx| v.open_inline_merge(window, cx)));
+    assert!(rx.try_recv().is_err());
+    cx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).merge_editor.read(cx).value().as_str(),
+            "rules:\n  - MATCH,DIRECT\n"
+        );
+    });
+    // Saving clears draft so a subsequent leave+reopen loads from daemon again.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            deliver(
+                v,
+                UiResponseEnvelope {
+                    request_id: Some(999),
+                    operation_id: None,
+                    response: UiResponse::Profile {
+                        request: AppCommand::UpdateMergeConfig {
+                            yaml: "rules:\n  - MATCH,DIRECT\n".into(),
+                        },
+                        result: Ok(AppCommandResult {
+                            output: AppCommandOutput::None,
+                            summary: String::new(),
+                        }),
+                    },
+                },
+                window,
+                cx,
+            )
+        })
+    });
+    cx.update(|_, cx| view.update(cx, |v, cx| v.select_profile_inspect(main_id.clone(), cx)));
+    cx.update(|window, cx| view.update(cx, |v, cx| v.open_inline_merge(window, cx)));
+    assert!(matches!(
+        rx.try_recv().unwrap().request,
+        UiRequest::Profile(AppCommand::GetMergeConfig)
+    ));
+
+    // 3) Global Script: load -> edit -> re-click no-op -> switch away & back restores draft -> save clears draft.
+    cx.update(|window, cx| view.update(cx, |v, cx| v.open_inline_script(None, window, cx)));
+    let script_req = rx.try_recv().unwrap();
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.script_response(
+                &response(
+                    &script_req,
+                    Ok(AppCommandOutput::ProfileScript(
+                        crate::script::ProfileScript {
+                            draft: "function main(c){return c;}".into(),
+                            active: None,
+                        },
+                    )),
+                ),
+                window,
+                cx,
+            );
+        })
+    });
+    cx.update(|window, cx| {
+        let editor = view.read(cx).script_editor.clone().unwrap();
+        let source = editor.read(cx).source.clone();
+        source.update(cx, |ed, cx| {
+            ed.set_value("function main(c){c.port=1;return c;}", window, cx)
+        });
+    });
+    // Re-clicking Global Script keeps exact entity & unsaved edits, dispatching nothing.
+    cx.update(|window, cx| view.update(cx, |v, cx| v.open_inline_script(None, window, cx)));
+    assert!(rx.try_recv().is_err());
+    cx.update(|_, cx| {
+        let editor = view.read(cx).script_editor.clone().unwrap();
+        assert_eq!(
+            editor.read(cx).source.read(cx).value().as_str(),
+            "function main(c){c.port=1;return c;}"
+        );
+    });
+    // Leaving via select_profile_inspect and returning restores local script draft without reload.
+    cx.update(|_, cx| view.update(cx, |v, cx| v.select_profile_inspect(main_id.clone(), cx)));
+    cx.update(|window, cx| view.update(cx, |v, cx| v.open_inline_script(None, window, cx)));
+    assert!(rx.try_recv().is_err());
+    cx.update(|_, cx| {
+        let editor = view.read(cx).script_editor.clone().unwrap();
+        assert_eq!(
+            editor.read(cx).source.read(cx).value().as_str(),
+            "function main(c){c.port=1;return c;}"
+        );
+    });
+    // Saving script draft clears the stashed dirty draft.
+    cx.update(|_, cx| view.update(cx, |v, cx| v.submit_script("save", cx)));
+    let save_req = rx.try_recv().unwrap();
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.script_response(
+                &response(
+                    &save_req,
+                    Ok(AppCommandOutput::ProfileScript(
+                        crate::script::ProfileScript {
+                            draft: "function main(c){c.port=1;return c;}".into(),
+                            active: None,
+                        },
+                    )),
+                ),
+                window,
+                cx,
+            );
+        })
+    });
+    cx.update(|_, cx| view.update(cx, |v, cx| v.select_profile_inspect(main_id.clone(), cx)));
+    cx.update(|window, cx| view.update(cx, |v, cx| v.open_inline_script(None, window, cx)));
+    assert!(matches!(
+        rx.try_recv().unwrap().request,
+        UiRequest::Profile(AppCommand::GetProfileScript { id: None })
+    ));
 }

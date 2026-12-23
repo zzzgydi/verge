@@ -2,40 +2,139 @@ use crate::{
     appearance,
     domain::{AppCommand, AppCommandOutput, AppError, ErrorCode, ProfileId},
     format,
-    i18n::{self, tr},
-    pages::components::status_pill,
+    i18n::{self, Lang, tr},
+    pages::components::{status_pill, tag_pill},
     ui::{UiAction, UiResponse, UiResponseEnvelope},
     view::{MainView, RuntimeSheetMeta, SheetState},
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::DialogButtonProps,
     h_flex,
-    input::Editor,
+    input::{Editor, EditorState},
     notification::Notification,
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
+fn copy_editor_value(lang: Lang, editor: &Entity<EditorState>, window: &mut Window, cx: &mut App) {
+    let yaml = editor.read(cx).value().to_string();
+    cx.write_to_clipboard(ClipboardItem::new_string(yaml));
+    window.push_notification(Notification::success(tr(lang, "common.copied")), cx);
+}
+
 impl MainView {
-    pub fn open_yaml_sheet(&mut self, id: ProfileId, window: &mut Window, cx: &mut Context<Self>) {
+    fn begin_yaml_load(&mut self, id: ProfileId, window: &mut Window, cx: &mut Context<Self>) {
         self.script_editor = None;
         let lang = self.lang();
-        self.sheet_state.update(cx, |state, _| {
+        self.sheet_state.update(cx, |state, cx| {
             *state = SheetState {
                 pending_yaml: Some(id.clone()),
                 ..Default::default()
             };
+            cx.notify();
         });
         self.yaml_editor.update(cx, |editor, cx| {
             editor.set_value(tr(lang, "sheet.yaml.loading"), window, cx)
         });
+        self.load_profile_sheet(UiAction::LoadProfileYaml(id), window, cx);
+    }
+
+    pub(super) fn reload_inline_yaml(
+        &mut self,
+        id: ProfileId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.profiles_page.target = Some(super::ProfileInspectTarget::Profile(id.clone()));
+        self.profiles_page.subview = super::ProfileDetailSubview::Yaml;
+        self.begin_yaml_load(id, window, cx);
+        cx.notify();
+    }
+
+    /// 在 Profiles 右侧面板内联打开单配置原始 YAML 编辑器（不弹窗）。
+    pub fn open_inline_yaml(&mut self, id: ProfileId, window: &mut Window, cx: &mut Context<Self>) {
+        let already_open = matches!(
+            (&self.profiles_page.target, self.profiles_page.subview),
+            (Some(super::ProfileInspectTarget::Profile(current)), super::ProfileDetailSubview::Yaml)
+                if current == &id
+        );
+        if already_open {
+            return;
+        }
+        self.stash_active_editor_draft(cx);
+        self.profiles_page.target = Some(super::ProfileInspectTarget::Profile(id.clone()));
+        self.profiles_page.subview = super::ProfileDetailSubview::Yaml;
+        if let Some(draft) = self
+            .profiles_page
+            .drafts
+            .get(&super::ProfileDraftKey::Yaml(id.clone()))
+            .cloned()
+        {
+            self.script_editor = None;
+            self.profiles_page.merge_loaded_baseline = None;
+            self.profiles_page.yaml_loaded_baseline = Some((id, draft.baseline));
+            self.sheet_state.update(cx, |state, cx| {
+                *state = SheetState::default();
+                cx.notify();
+            });
+            self.yaml_editor
+                .update(cx, |editor, cx| editor.set_value(draft.content, window, cx));
+        } else {
+            self.profiles_page.yaml_loaded_baseline = None;
+            self.profiles_page.merge_loaded_baseline = None;
+            self.begin_yaml_load(id, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn confirm_save_yaml(
+        &mut self,
+        id: ProfileId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.lang();
+        let view = cx.entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let view = view.clone();
+            let id = id.clone();
+            alert
+                .confirm()
+                .title(i18n::fmt_save_yaml_title(lang, id.as_str()))
+                .description(tr(lang, "sheet.yaml.confirm_desc"))
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text(tr(lang, "common.save"))
+                        .cancel_text(tr(lang, "common.cancel"))
+                        .show_cancel(true),
+                )
+                .on_ok(move |_, _, cx| {
+                    view.update(cx, |this, cx| {
+                        let yaml = this.yaml_editor.read(cx).value().to_string();
+                        this.dispatch(
+                            UiAction::UpdateProfileYaml {
+                                id: id.clone(),
+                                yaml,
+                            },
+                            cx,
+                        );
+                    });
+                    true
+                })
+        });
+    }
+
+    #[cfg(test)]
+    pub fn open_yaml_sheet(&mut self, id: ProfileId, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang();
+        self.begin_yaml_load(id.clone(), window, cx);
         let sheet_state = self.sheet_state.clone();
         let view = cx.entity();
         let editor = self.yaml_editor.clone();
         let mono = cx.theme().mono_font_family.clone();
-        let request_id = id.clone();
         window.open_sheet(cx, move |sheet, _, cx| {
             let sheet_state = sheet_state.clone();
             let id = id.clone();
@@ -48,7 +147,10 @@ impl MainView {
                 .on_close({
                     let sheet_state = sheet_state.clone();
                     move |_, _, cx| {
-                        sheet_state.update(cx, |state, _| *state = SheetState::default())
+                        sheet_state.update(cx, |state, cx| {
+                            *state = SheetState::default();
+                            cx.notify();
+                        })
                     }
                 })
                 .child(
@@ -71,12 +173,7 @@ impl MainView {
                                 .on_click({
                                     let editor = editor.clone();
                                     move |_, window, cx| {
-                                        let yaml = editor.read(cx).value().to_string();
-                                        cx.write_to_clipboard(ClipboardItem::new_string(yaml));
-                                        window.push_notification(
-                                            Notification::success(tr(lang, "common.copied")),
-                                            cx,
-                                        );
+                                        copy_editor_value(lang, &editor, window, cx);
                                     }
                                 }),
                         )
@@ -90,45 +187,14 @@ impl MainView {
                                     let view = view.clone();
                                     let id = id.clone();
                                     move |_, window, cx| {
-                                        let view = view.clone();
-                                        let id = id.clone();
-                                        window.open_alert_dialog(cx, move |alert, _, _| {
-                                            let view = view.clone();
-                                            let id = id.clone();
-                                            alert
-                                                .confirm()
-                                                .title(i18n::fmt_save_yaml_title(lang, id.as_str()))
-                                                .description(tr(lang, "sheet.yaml.confirm_desc"))
-                                                .button_props(
-                                                    DialogButtonProps::default()
-                                                        .ok_text(tr(lang, "common.save"))
-                                                        .cancel_text(tr(lang, "common.cancel"))
-                                                        .show_cancel(true),
-                                                )
-                                                .on_ok(move |_, _, cx| {
-                                                    view.update(cx, |this, cx| {
-                                                        let yaml = this
-                                                            .yaml_editor
-                                                            .read(cx)
-                                                            .value()
-                                                            .to_string();
-                                                        this.dispatch(
-                                                            UiAction::UpdateProfileYaml {
-                                                                id: id.clone(),
-                                                                yaml,
-                                                            },
-                                                            cx,
-                                                        );
-                                                    });
-                                                    true
-                                                })
+                                        view.update(cx, |this, cx| {
+                                            this.confirm_save_yaml(id.clone(), window, cx);
                                         });
                                     }
                                 }),
                         ),
                 )
         });
-        self.load_profile_sheet(UiAction::LoadProfileYaml(request_id), window, cx);
     }
 
     fn load_profile_sheet(
@@ -138,8 +204,10 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         let request_id = self.dispatch_sheet_request(action, cx);
-        self.sheet_state
-            .update(cx, |state, _| state.request_id = request_id);
+        self.sheet_state.update(cx, |state, cx| {
+            state.request_id = request_id;
+            cx.notify();
+        });
         if request_id.is_none() {
             let error = self.state.last_error.clone().unwrap_or_else(|| {
                 AppError::new(
@@ -166,6 +234,44 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let UiResponse::Profile {
+            request,
+            result: Ok(_),
+        } = &envelope.response
+        {
+            match request {
+                AppCommand::UpdateProfileYaml { id, yaml } => {
+                    self.profiles_page
+                        .drafts
+                        .remove(&super::ProfileDraftKey::Yaml(id.clone()));
+                    if self
+                        .profiles_page
+                        .yaml_loaded_baseline
+                        .as_ref()
+                        .is_some_and(|(cur, _)| cur == id)
+                    {
+                        self.profiles_page.yaml_loaded_baseline = Some((id.clone(), yaml.clone()));
+                    }
+                }
+                AppCommand::UpdateMergeConfig { yaml } => {
+                    self.profiles_page
+                        .drafts
+                        .remove(&super::ProfileDraftKey::GlobalMerge);
+                    if self.profiles_page.merge_loaded_baseline.is_some() {
+                        self.profiles_page.merge_loaded_baseline = Some(yaml.clone());
+                    }
+                }
+                AppCommand::DeleteProfile { id } => {
+                    self.profiles_page
+                        .drafts
+                        .remove(&super::ProfileDraftKey::Yaml(id.clone()));
+                    self.profiles_page
+                        .drafts
+                        .remove(&super::ProfileDraftKey::Script(Some(id.clone())));
+                }
+                _ => {}
+            }
+        }
         if envelope.request_id.is_none()
             || envelope.request_id != self.sheet_state.read(cx).request_id
         {
@@ -174,8 +280,10 @@ impl MainView {
         let UiResponse::Profile { request, result } = &envelope.response else {
             return;
         };
-        self.sheet_state
-            .update(cx, |state, _| state.request_id = None);
+        self.sheet_state.update(cx, |state, cx| {
+            state.request_id = None;
+            cx.notify();
+        });
         match request {
             AppCommand::GetProfileYaml { id }
                 if self.sheet_state.read(cx).pending_yaml.as_ref() == Some(id) =>
@@ -183,8 +291,12 @@ impl MainView {
                 match result {
                     Ok(result) => {
                         if let AppCommandOutput::ProfileYaml { yaml, .. } = &result.output {
-                            self.sheet_state
-                                .update(cx, |state, _| state.pending_yaml = None);
+                            self.sheet_state.update(cx, |state, cx| {
+                                state.pending_yaml = None;
+                                cx.notify();
+                            });
+                            self.profiles_page.yaml_loaded_baseline =
+                                Some((id.clone(), yaml.clone()));
                             self.yaml_editor.update(cx, |editor, cx| {
                                 editor.set_value(yaml.clone(), window, cx)
                             });
@@ -196,8 +308,11 @@ impl MainView {
             AppCommand::GetMergeConfig if self.sheet_state.read(cx).pending_merge => match result {
                 Ok(result) => {
                     if let AppCommandOutput::MergeConfigYaml { yaml } = &result.output {
-                        self.sheet_state
-                            .update(cx, |state, _| state.pending_merge = false);
+                        self.sheet_state.update(cx, |state, cx| {
+                            state.pending_merge = false;
+                            cx.notify();
+                        });
+                        self.profiles_page.merge_loaded_baseline = Some(yaml.clone());
                         self.merge_editor
                             .update(cx, |editor, cx| editor.set_value(yaml.clone(), window, cx));
                     }
@@ -257,8 +372,10 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sheet_state
-            .update(cx, |state, _| state.pending_yaml = None);
+        self.sheet_state.update(cx, |state, cx| {
+            state.pending_yaml = None;
+            cx.notify();
+        });
         self.yaml_editor.update(cx, |editor, cx| {
             editor.set_value(
                 i18n::fmt_load_failed(self.lang(), "sheet.yaml.load_failed", &error.message),
@@ -268,19 +385,111 @@ impl MainView {
         });
     }
 
-    /// 点击后立即打开 Merge 配置 Sheet；匹配的响应到达后填入编辑器。
-    pub fn open_merge_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn begin_merge_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.script_editor = None;
         let lang = self.lang();
-        self.sheet_state.update(cx, |state, _| {
+        self.sheet_state.update(cx, |state, cx| {
             *state = SheetState {
                 pending_merge: true,
                 ..Default::default()
             };
+            cx.notify();
         });
         self.merge_editor.update(cx, |editor, cx| {
             editor.set_value(tr(lang, "sheet.merge.loading"), window, cx)
         });
+        self.load_profile_sheet(UiAction::LoadMergeConfig, window, cx);
+    }
+
+    pub(super) fn reload_inline_merge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.profiles_page.target = Some(super::ProfileInspectTarget::GlobalMerge);
+        self.profiles_page.subview = super::ProfileDetailSubview::Overview;
+        self.begin_merge_load(window, cx);
+        cx.notify();
+    }
+
+    /// 在 Profiles 右侧面板内联打开全局覆写（Merge YAML）编辑器（不弹窗）。
+    pub fn open_inline_merge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(
+            self.profiles_page.target,
+            Some(super::ProfileInspectTarget::GlobalMerge)
+        ) {
+            return;
+        }
+        self.stash_active_editor_draft(cx);
+        self.profiles_page.target = Some(super::ProfileInspectTarget::GlobalMerge);
+        self.profiles_page.subview = super::ProfileDetailSubview::Overview;
+        if let Some(draft) = self
+            .profiles_page
+            .drafts
+            .get(&super::ProfileDraftKey::GlobalMerge)
+            .cloned()
+        {
+            self.script_editor = None;
+            self.profiles_page.yaml_loaded_baseline = None;
+            self.profiles_page.merge_loaded_baseline = Some(draft.baseline);
+            self.sheet_state.update(cx, |state, cx| {
+                *state = SheetState::default();
+                cx.notify();
+            });
+            self.merge_editor
+                .update(cx, |editor, cx| editor.set_value(draft.content, window, cx));
+        } else {
+            self.profiles_page.yaml_loaded_baseline = None;
+            self.profiles_page.merge_loaded_baseline = None;
+            self.begin_merge_load(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn preview_merge_draft(
+        &mut self,
+        id: ProfileId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.lang();
+        let yaml = self.merge_editor.read(cx).value().to_string();
+        self.sheet_state.update(cx, |state, cx| {
+            state.pending_merged = Some(id.clone());
+            state.merge_preview_dialog = true;
+            cx.notify();
+        });
+        self.state.merged_yaml = None;
+        self.load_profile_sheet(UiAction::PreviewMergeConfig { id, yaml }, window, cx);
+        window.push_notification(Notification::info(tr(lang, "sheet.merge.preview_note")), cx);
+    }
+
+    pub(super) fn confirm_save_merge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang();
+        let view = cx.entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let view = view.clone();
+            alert
+                .confirm()
+                .title(tr(lang, "sheet.merge.confirm_title"))
+                .description(tr(lang, "sheet.merge.confirm_desc"))
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text(tr(lang, "common.save"))
+                        .cancel_text(tr(lang, "common.cancel"))
+                        .show_cancel(true),
+                )
+                .on_ok(move |_, _, cx| {
+                    view.update(cx, |this, cx| {
+                        let yaml = this.merge_editor.read(cx).value().to_string();
+                        this.dispatch(UiAction::SaveMergeConfig { yaml }, cx);
+                    });
+                    true
+                })
+        });
+    }
+
+    /// 点击后立即打开 Merge 配置 Sheet；匹配的响应到达后填入编辑器。
+    #[cfg(test)]
+    pub fn open_merge_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang();
+        self.begin_merge_load(window, cx);
         let view = cx.entity();
         let sheet_state = self.sheet_state.clone();
         let editor = self.merge_editor.clone();
@@ -298,7 +507,10 @@ impl MainView {
                 .on_close({
                     let sheet_state = sheet_state.clone();
                     move |_, _, cx| {
-                        sheet_state.update(cx, |state, _| *state = SheetState::default())
+                        sheet_state.update(cx, |state, cx| {
+                            *state = SheetState::default();
+                            cx.notify();
+                        })
                     }
                 })
                 .child(
@@ -337,27 +549,7 @@ impl MainView {
                                     move |_, window, cx| {
                                         if let Some(id) = selected.clone() {
                                             view.update(cx, |view, cx| {
-                                                let yaml =
-                                                    view.merge_editor.read(cx).value().to_string();
-                                                view.sheet_state.update(cx, |state, _| {
-                                                    state.pending_merged = Some(id.clone())
-                                                });
-                                                view.sheet_state.update(cx, |state, _| {
-                                                    state.merge_preview_dialog = true
-                                                });
-                                                view.state.merged_yaml = None;
-                                                view.load_profile_sheet(
-                                                    UiAction::PreviewMergeConfig { id, yaml },
-                                                    window,
-                                                    cx,
-                                                );
-                                                window.push_notification(
-                                                    Notification::info(tr(
-                                                        lang,
-                                                        "sheet.merge.preview_note",
-                                                    )),
-                                                    cx,
-                                                );
+                                                view.preview_merge_draft(id, window, cx);
                                             });
                                         }
                                     }
@@ -371,40 +563,14 @@ impl MainView {
                                 .on_click({
                                     let view = view.clone();
                                     move |_, window, cx| {
-                                        let view = view.clone();
-                                        window.open_alert_dialog(cx, move |alert, _, _| {
-                                            let view = view.clone();
-                                            alert
-                                                .confirm()
-                                                .title(tr(lang, "sheet.merge.confirm_title"))
-                                                .description(tr(lang, "sheet.merge.confirm_desc"))
-                                                .button_props(
-                                                    DialogButtonProps::default()
-                                                        .ok_text(tr(lang, "common.save"))
-                                                        .cancel_text(tr(lang, "common.cancel"))
-                                                        .show_cancel(true),
-                                                )
-                                                .on_ok(move |_, _, cx| {
-                                                    view.update(cx, |this, cx| {
-                                                        let yaml = this
-                                                            .merge_editor
-                                                            .read(cx)
-                                                            .value()
-                                                            .to_string();
-                                                        this.dispatch(
-                                                            UiAction::SaveMergeConfig { yaml },
-                                                            cx,
-                                                        );
-                                                    });
-                                                    true
-                                                })
+                                        view.update(cx, |this, cx| {
+                                            this.confirm_save_merge(window, cx);
                                         });
                                     }
                                 }),
                         ),
                 )
         });
-        self.load_profile_sheet(UiAction::LoadMergeConfig, window, cx);
     }
 
     /// Merge 配置加载失败时保留 Sheet，并在编辑器内直接显示错误。
@@ -414,8 +580,10 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sheet_state
-            .update(cx, |state, _| state.pending_merge = false);
+        self.sheet_state.update(cx, |state, cx| {
+            state.pending_merge = false;
+            cx.notify();
+        });
         self.merge_editor.update(cx, |editor, cx| {
             editor.set_value(
                 i18n::fmt_load_failed(self.lang(), "sheet.merge.load_failed", &error.message),
@@ -425,28 +593,59 @@ impl MainView {
         });
     }
 
+    fn begin_merged_load(&mut self, id: ProfileId, window: &mut Window, cx: &mut Context<Self>) {
+        self.script_editor = None;
+        let lang = self.lang();
+        self.sheet_state.update(cx, |state, cx| {
+            *state = SheetState {
+                pending_merged: Some(id.clone()),
+                ..Default::default()
+            };
+            cx.notify();
+        });
+        self.merged_editor.update(cx, |editor, cx| {
+            editor.set_value(tr(lang, "sheet.merged.loading"), window, cx)
+        });
+        self.load_profile_sheet(UiAction::LoadMergedYaml(id), window, cx);
+    }
+
+    /// 在 Profiles 右侧面板内联打开单配置的合并后只读预览（不弹窗）。
+    pub fn open_inline_merged(
+        &mut self,
+        id: ProfileId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let already_open = matches!(
+            (&self.profiles_page.target, self.profiles_page.subview),
+            (Some(super::ProfileInspectTarget::Profile(current)), super::ProfileDetailSubview::Merged)
+                if current == &id
+        );
+        if already_open {
+            return;
+        }
+        self.stash_active_editor_draft(cx);
+        self.profiles_page.yaml_loaded_baseline = None;
+        self.profiles_page.merge_loaded_baseline = None;
+        self.profiles_page.target = Some(super::ProfileInspectTarget::Profile(id.clone()));
+        self.profiles_page.subview = super::ProfileDetailSubview::Merged;
+        self.begin_merged_load(id, window, cx);
+        cx.notify();
+    }
+
     /// 点击后立即打开合并结果 Sheet（只读）；加载完成后由响应轮询填入内容。
+    #[cfg(test)]
     pub fn open_merged_sheet(
         &mut self,
         id: ProfileId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.script_editor = None;
         let lang = self.lang();
-        self.sheet_state.update(cx, |state, _| {
-            *state = SheetState {
-                pending_merged: Some(id.clone()),
-                ..Default::default()
-            };
-        });
-        self.merged_editor.update(cx, |editor, cx| {
-            editor.set_value(tr(lang, "sheet.merged.loading"), window, cx)
-        });
+        self.begin_merged_load(id.clone(), window, cx);
         let sheet_state = self.sheet_state.clone();
         let editor = self.merged_editor.clone();
         let mono = cx.theme().mono_font_family.clone();
-        let request_id = id.clone();
         window.open_sheet(cx, move |sheet, _, cx| {
             let editor = editor.clone();
             let mono = mono.clone();
@@ -458,7 +657,10 @@ impl MainView {
                 .on_close({
                     let sheet_state = sheet_state.clone();
                     move |_, _, cx| {
-                        sheet_state.update(cx, |state, _| *state = SheetState::default())
+                        sheet_state.update(cx, |state, cx| {
+                            *state = SheetState::default();
+                            cx.notify();
+                        })
                     }
                 })
                 .child(
@@ -478,28 +680,26 @@ impl MainView {
                             .on_click({
                                 let editor = editor.clone();
                                 move |_, window, cx| {
-                                    let yaml = editor.read(cx).value().to_string();
-                                    cx.write_to_clipboard(ClipboardItem::new_string(yaml));
-                                    window.push_notification(
-                                        Notification::success(tr(lang, "common.copied")),
-                                        cx,
-                                    );
+                                    copy_editor_value(lang, &editor, window, cx);
                                 }
                             }),
                     ),
                 )
         });
-        self.load_profile_sheet(UiAction::LoadMergedYaml(request_id), window, cx);
     }
 
     fn show_merged_result(&mut self, yaml: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.sheet_state
-            .update(cx, |state, _| state.pending_merged = None);
+        self.sheet_state.update(cx, |state, cx| {
+            state.pending_merged = None;
+            cx.notify();
+        });
         self.merged_editor
             .update(cx, |editor, cx| editor.set_value(yaml.clone(), window, cx));
         if self.sheet_state.read(cx).merge_preview_dialog {
-            self.sheet_state
-                .update(cx, |state, _| state.merge_preview_dialog = false);
+            self.sheet_state.update(cx, |state, cx| {
+                state.merge_preview_dialog = false;
+                cx.notify();
+            });
             let editor = self.merged_editor.clone();
             let lang = self.lang();
             window.open_dialog(cx, move |dialog, window, _| {
@@ -522,9 +722,10 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sheet_state.update(cx, |state, _| {
+        self.sheet_state.update(cx, |state, cx| {
             state.pending_merged = None;
             state.merge_preview_dialog = false;
+            cx.notify();
         });
         self.merged_editor.update(cx, |editor, cx| {
             editor.set_value(
@@ -535,8 +736,7 @@ impl MainView {
         });
     }
 
-    /// 打开实际传给 Mihomo 的运行配置（runtime-config.yaml）只读抽屉。
-    pub fn open_runtime_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn begin_runtime_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.script_editor = None;
         let lang = self.lang();
         self.sheet_state.update(cx, |state, cx| {
@@ -549,179 +749,24 @@ impl MainView {
         self.runtime_editor.update(cx, |editor, cx| {
             editor.set_value(tr(lang, "sheet.runtime.loading"), window, cx)
         });
-        let sheet_state = self.sheet_state.clone();
-        let editor = self.runtime_editor.clone();
-        let view = cx.entity();
-        let mono = cx.theme().mono_font_family.clone();
-        window.open_sheet(cx, move |sheet, _, cx| {
-            let state = sheet_state.read(cx);
-            let loading = state.pending_runtime;
-            let missing = state.runtime_missing;
-            let meta = state.runtime_meta.clone();
-            let has_file = meta.is_some() && !missing;
-            let editor = editor.clone();
-            let view = view.clone();
-            let mono = mono.clone();
-            sheet
-                .title(tr(lang, "sheet.runtime.title"))
-                .size(rems(36.))
-                .on_close({
-                    let sheet_state = sheet_state.clone();
-                    move |_, _, cx| {
-                        sheet_state.update(cx, |state, _| *state = SheetState::default())
-                    }
-                })
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_h_0()
-                        .gap_3()
-                        .when_some(meta, |body, meta| {
-                            let status_color = if meta.core_running {
-                                cx.theme().success
-                            } else {
-                                cx.theme().muted_foreground
-                            };
-                            let status_label = tr(
-                                lang,
-                                if meta.core_running {
-                                    "sheet.runtime.running"
-                                } else {
-                                    "sheet.runtime.stopped"
-                                },
-                            );
-                            let profile_text = meta
-                                .profile_name
-                                .as_deref()
-                                .unwrap_or_else(|| tr(lang, "sheet.runtime.no_profile"));
-                            let updated_text = meta
-                                .modified_at
-                                .map(|ts| format::updated_at(lang, ts))
-                                .unwrap_or_else(|| tr(lang, "profiles.never_updated").to_owned());
-                            body.child(
-                                v_flex()
-                                    .p_3()
-                                    .gap_1p5()
-                                    .rounded(px(8.))
-                                    .bg(appearance::well_background(cx))
-                                    .border_1()
-                                    .border_color(cx.theme().border.opacity(0.8))
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .justify_between()
-                                            .flex_wrap()
-                                            .child(div().text_xs().font_medium().child(format!(
-                                                "{}: {profile_text}",
-                                                tr(lang, "sheet.runtime.active_profile")
-                                            )))
-                                            .child(status_pill(status_color, status_label, cx)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .font_features(appearance::tabular_nums())
-                                            .child(format!(
-                                                "{}: {updated_text}",
-                                                tr(lang, "sheet.runtime.generated_at")
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_family(mono.clone())
-                                            .text_color(cx.theme().muted_foreground)
-                                            .truncate()
-                                            .child(meta.path),
-                                    )
-                                    .when(meta.secret_redacted, |box_el| {
-                                        box_el.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(tr(lang, "sheet.runtime.redacted_note")),
-                                        )
-                                    }),
-                            )
-                        })
-                        .when(missing && !loading, |body| {
-                            body.child(
-                                div()
-                                    .p_4()
-                                    .rounded(px(8.))
-                                    .bg(appearance::well_background(cx))
-                                    .border_1()
-                                    .border_color(cx.theme().border.opacity(0.8))
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(tr(lang, "sheet.runtime.not_generated")),
-                            )
-                        })
-                        .when(!missing || loading, |body| {
-                            body.child(
-                                div()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .font_family(mono)
-                                    .text_xs()
-                                    .child(Editor::new(&editor).readonly(true).h_full()),
-                            )
-                        }),
-                )
-                .footer(
-                    h_flex()
-                        .gap_2()
-                        .justify_end()
-                        .child(
-                            Button::new("reveal-runtime-config")
-                                .label(tr(lang, "sheet.runtime.reveal"))
-                                .ghost()
-                                .disabled(loading || !has_file)
-                                .on_click({
-                                    let view = view.clone();
-                                    move |_, _, cx| {
-                                        view.update(cx, |this, cx| {
-                                            this.dispatch(UiAction::RevealRuntimeConfig, cx);
-                                        });
-                                    }
-                                }),
-                        )
-                        .child(
-                            Button::new("refresh-runtime-config")
-                                .label(tr(lang, "common.refresh"))
-                                .ghost()
-                                .disabled(loading)
-                                .on_click({
-                                    let view = view.clone();
-                                    move |_, window, cx| {
-                                        view.update(cx, |this, cx| {
-                                            this.refresh_runtime_sheet(window, cx);
-                                        });
-                                    }
-                                }),
-                        )
-                        .child(
-                            Button::new("copy-runtime-config")
-                                .label(tr(lang, "common.copy"))
-                                .primary()
-                                .disabled(loading || !has_file)
-                                .on_click({
-                                    let editor = editor.clone();
-                                    move |_, window, cx| {
-                                        let yaml = editor.read(cx).value().to_string();
-                                        cx.write_to_clipboard(ClipboardItem::new_string(yaml));
-                                        window.push_notification(
-                                            Notification::success(tr(lang, "common.copied")),
-                                            cx,
-                                        );
-                                    }
-                                }),
-                        ),
-                )
-        });
         self.load_profile_sheet(UiAction::LoadRuntimeConfigYaml, window, cx);
+    }
+
+    /// 在 Profiles 右侧面板内联打开当前 Mihomo 只读运行配置查看器（不弹窗）。
+    pub fn open_inline_runtime(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(
+            self.profiles_page.target,
+            Some(super::ProfileInspectTarget::RuntimeConfig)
+        ) {
+            return;
+        }
+        self.stash_active_editor_draft(cx);
+        self.profiles_page.yaml_loaded_baseline = None;
+        self.profiles_page.merge_loaded_baseline = None;
+        self.profiles_page.target = Some(super::ProfileInspectTarget::RuntimeConfig);
+        self.profiles_page.subview = super::ProfileDetailSubview::Overview;
+        self.begin_runtime_load(window, cx);
+        cx.notify();
     }
 
     fn refresh_runtime_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -755,4 +800,543 @@ impl MainView {
             });
         }
     }
+}
+
+pub(super) fn render_inline_yaml(
+    view: &MainView,
+    id: &ProfileId,
+    profile_name: &str,
+    hairline: Hsla,
+    cx: &mut Context<MainView>,
+) -> AnyElement {
+    let lang = view.lang();
+    let loading = view.sheet_state.read(cx).pending_yaml.as_ref() == Some(id);
+    let dirty = view.is_inline_yaml_dirty(id, cx);
+    let editor = view.yaml_editor.clone();
+    let save_id = id.clone();
+    let discard_id = id.clone();
+    let copy_editor = editor.clone();
+
+    v_flex()
+        .debug_selector(|| "profiles-inline-yaml".into())
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .child(
+            h_flex()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(20.))
+                .py(px(10.))
+                .gap_3()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .bg(cx.theme().group_box)
+                .border_b_1()
+                .border_color(hairline)
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("profiles-back-overview")
+                                .debug_selector(|| "profiles-back-overview".into())
+                                .icon(IconName::ArrowLeft)
+                                .label(i18n::fmt(
+                                    lang,
+                                    "profiles.back_to",
+                                    &[("name", profile_name)],
+                                ))
+                                .small()
+                                .h(px(appearance::metrics::COMPACT_CONTROL))
+                                .ghost()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.return_to_profile_overview(cx);
+                                })),
+                        )
+                        .child(div().w(px(1.)).h(px(16.)).bg(hairline))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .truncate()
+                                .child(tr(lang, "profiles.action.yaml_title")),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_2()
+                        .items_center()
+                        .when(dirty, |row| {
+                            row.child(
+                                Button::new("profiles-discard-draft")
+                                    .debug_selector(|| "profiles-discard-draft".into())
+                                    .label(tr(lang, "profiles.discard_draft"))
+                                    .small()
+                                    .h(px(appearance::metrics::COMPACT_CONTROL))
+                                    .ghost()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.discard_inline_draft(
+                                            super::ProfileDraftKey::Yaml(discard_id.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("copy-yaml")
+                                .label(tr(lang, "common.copy"))
+                                .small()
+                                .h(px(appearance::metrics::COMPACT_CONTROL))
+                                .ghost()
+                                .disabled(loading)
+                                .on_click(move |_, window, cx| {
+                                    copy_editor_value(lang, &copy_editor, window, cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("save-yaml")
+                                .debug_selector(|| "save-yaml".into())
+                                .label(tr(lang, "sheet.yaml.save"))
+                                .small()
+                                .h(px(appearance::metrics::COMPACT_CONTROL))
+                                .primary()
+                                .disabled(loading)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.confirm_save_yaml(save_id.clone(), window, cx);
+                                })),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_xs()
+                .child(Editor::new(&editor).readonly(loading).h_full()),
+        )
+        .into_any_element()
+}
+
+pub(super) fn render_inline_merged(
+    view: &MainView,
+    id: &ProfileId,
+    profile_name: &str,
+    hairline: Hsla,
+    cx: &mut Context<MainView>,
+) -> AnyElement {
+    let lang = view.lang();
+    let loading = view.sheet_state.read(cx).pending_merged.as_ref() == Some(id);
+    let editor = view.merged_editor.clone();
+    let copy_editor = editor.clone();
+
+    v_flex()
+        .debug_selector(|| "profiles-inline-merged".into())
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .child(
+            h_flex()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(20.))
+                .py(px(10.))
+                .gap_3()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .bg(cx.theme().group_box)
+                .border_b_1()
+                .border_color(hairline)
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("profiles-back-overview")
+                                .debug_selector(|| "profiles-back-overview".into())
+                                .icon(IconName::ArrowLeft)
+                                .label(i18n::fmt(
+                                    lang,
+                                    "profiles.back_to",
+                                    &[("name", profile_name)],
+                                ))
+                                .small()
+                                .h(px(appearance::metrics::COMPACT_CONTROL))
+                                .ghost()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.return_to_profile_overview(cx);
+                                })),
+                        )
+                        .child(div().w(px(1.)).h(px(16.)).bg(hairline))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .truncate()
+                                .child(tr(lang, "profiles.action.merged_title")),
+                        )
+                        .child(tag_pill(tr(lang, "profiles.readonly"), false, cx)),
+                )
+                .child(
+                    Button::new("copy-merged")
+                        .label(tr(lang, "common.copy"))
+                        .small()
+                        .h(px(appearance::metrics::COMPACT_CONTROL))
+                        .ghost()
+                        .disabled(loading)
+                        .on_click(move |_, window, cx| {
+                            copy_editor_value(lang, &copy_editor, window, cx);
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_xs()
+                .child(Editor::new(&editor).readonly(true).h_full()),
+        )
+        .into_any_element()
+}
+
+pub(super) fn render_inline_merge(
+    view: &MainView,
+    hairline: Hsla,
+    cx: &mut Context<MainView>,
+) -> AnyElement {
+    let lang = view.lang();
+    let loading = view.sheet_state.read(cx).pending_merge;
+    let dirty = view.is_inline_merge_dirty(cx);
+    let editor = view.merge_editor.clone();
+    let selected_profile = view.state.selected_profile.clone();
+    let merge_enabled = super::global_merge_enabled(view);
+
+    v_flex()
+        .debug_selector(|| "profiles-inline-merge".into())
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .child(
+            h_flex()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(20.))
+                .py(px(10.))
+                .gap_3()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .bg(cx.theme().group_box)
+                .border_b_1()
+                .border_color(hairline)
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .truncate()
+                                .child(tr(lang, "profiles.global_merge")),
+                        )
+                        .when_some(merge_enabled, |row, enabled| {
+                            let color = if enabled {
+                                cx.theme().success
+                            } else {
+                                cx.theme().muted_foreground
+                            };
+                            let label = tr(
+                                lang,
+                                if enabled {
+                                    "profiles.status.enabled"
+                                } else {
+                                    "profiles.status.disabled"
+                                },
+                            );
+                            row.child(status_pill(color, label, cx))
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_2()
+                        .items_center()
+                        .when(dirty, |row| {
+                            row.child(
+                                Button::new("profiles-discard-draft")
+                                    .debug_selector(|| "profiles-discard-draft".into())
+                                    .label(tr(lang, "profiles.discard_draft"))
+                                    .small()
+                                    .h(px(appearance::metrics::COMPACT_CONTROL))
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.discard_inline_draft(
+                                            super::ProfileDraftKey::GlobalMerge,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("preview-merge")
+                                .debug_selector(|| "preview-merge".into())
+                                .label(tr(lang, "sheet.merge.preview"))
+                                .small()
+                                .h(px(appearance::metrics::COMPACT_CONTROL))
+                                .outline()
+                                .disabled(loading || selected_profile.is_none())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(id) = selected_profile.clone() {
+                                        this.preview_merge_draft(id, window, cx);
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("save-merge")
+                                .debug_selector(|| "save-merge".into())
+                                .label(tr(lang, "sheet.merge.save"))
+                                .small()
+                                .h(px(appearance::metrics::COMPACT_CONTROL))
+                                .primary()
+                                .disabled(loading)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.confirm_save_merge(window, cx);
+                                })),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(20.))
+                .py(px(8.))
+                .border_b_1()
+                .border_color(hairline)
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(tr(lang, "sheet.merge.desc")),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_xs()
+                .child(Editor::new(&editor).readonly(loading).h_full()),
+        )
+        .into_any_element()
+}
+
+pub(super) fn render_inline_runtime(
+    view: &MainView,
+    hairline: Hsla,
+    cx: &mut Context<MainView>,
+) -> AnyElement {
+    let lang = view.lang();
+    let (loading, missing, meta) = {
+        let state = view.sheet_state.read(cx);
+        (
+            state.pending_runtime,
+            state.runtime_missing,
+            state.runtime_meta.clone(),
+        )
+    };
+    let has_file = meta.is_some() && !missing;
+    let editor = view.runtime_editor.clone();
+    let copy_editor = editor.clone();
+    let mono = cx.theme().mono_font_family.clone();
+
+    v_flex()
+        .debug_selector(|| "profiles-inline-runtime".into())
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .child(
+            h_flex()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(20.))
+                .py(px(10.))
+                .gap_3()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .bg(cx.theme().group_box)
+                .border_b_1()
+                .border_color(hairline)
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .truncate()
+                                .child(tr(lang, "sheet.runtime.title")),
+                        )
+                        .child(tag_pill(tr(lang, "profiles.readonly"), false, cx))
+                        .when_some(meta.as_ref(), |row, meta| {
+                            let status_color = if meta.core_running {
+                                cx.theme().success
+                            } else {
+                                cx.theme().muted_foreground
+                            };
+                            let status_label = tr(
+                                lang,
+                                if meta.core_running {
+                                    "sheet.runtime.running"
+                                } else {
+                                    "sheet.runtime.stopped"
+                                },
+                            );
+                            row.child(status_pill(status_color, status_label, cx))
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Button::new("reveal-runtime-config")
+                                .label(tr(lang, "sheet.runtime.reveal"))
+                                .small()
+                                .h(px(appearance::metrics::COMPACT_CONTROL))
+                                .ghost()
+                                .disabled(loading || !has_file)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dispatch(UiAction::RevealRuntimeConfig, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("refresh-runtime-config")
+                                .label(tr(lang, "common.refresh"))
+                                .small()
+                                .h(px(appearance::metrics::COMPACT_CONTROL))
+                                .ghost()
+                                .disabled(loading)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.refresh_runtime_sheet(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("copy-runtime-config")
+                                .label(tr(lang, "common.copy"))
+                                .small()
+                                .h(px(appearance::metrics::COMPACT_CONTROL))
+                                .primary()
+                                .disabled(loading || !has_file)
+                                .on_click(move |_, window, cx| {
+                                    copy_editor_value(lang, &copy_editor, window, cx);
+                                }),
+                        ),
+                ),
+        )
+        .when_some(meta, |col, meta| {
+            let profile_text = meta
+                .profile_name
+                .as_deref()
+                .unwrap_or_else(|| tr(lang, "sheet.runtime.no_profile"));
+            let updated_text = meta
+                .modified_at
+                .map(|ts| format::updated_at(lang, ts))
+                .unwrap_or_else(|| tr(lang, "profiles.never_updated").to_owned());
+            let path_tip = meta.path.clone();
+            col.child(
+                v_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(20.))
+                    .py(px(8.))
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(hairline)
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .flex_wrap()
+                            .text_xs()
+                            .child(div().font_medium().child(format!(
+                                "{}: {profile_text}",
+                                tr(lang, "sheet.runtime.active_profile")
+                            )))
+                            .child(
+                                div()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .font_features(appearance::tabular_nums())
+                                    .child(format!(
+                                        "{}: {updated_text}",
+                                        tr(lang, "sheet.runtime.generated_at")
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("runtime-meta-path")
+                            .text_xs()
+                            .font_family(mono.clone())
+                            .text_color(cx.theme().muted_foreground)
+                            .truncate()
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(path_tip.clone()).build(window, cx)
+                            })
+                            .child(meta.path),
+                    )
+                    .when(meta.secret_redacted, |box_el| {
+                        box_el.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(tr(lang, "sheet.runtime.redacted_note")),
+                        )
+                    }),
+            )
+        })
+        .when(missing && !loading, |col| {
+            col.child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_center()
+                    .justify_center()
+                    .p_6()
+                    .child(
+                        div()
+                            .max_w(px(420.))
+                            .text_sm()
+                            .text_center()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(tr(lang, "sheet.runtime.not_generated")),
+                    ),
+            )
+        })
+        .when(!missing || loading, |col| {
+            col.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .font_family(mono)
+                    .text_xs()
+                    .child(Editor::new(&editor).readonly(true).h_full()),
+            )
+        })
+        .into_any_element()
 }
