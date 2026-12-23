@@ -347,3 +347,242 @@ fn healthy_report_without_manual_groups_hides_secondary_compare_action(cx: &mut 
     assert!(cx.debug_bounds("health-primary").is_some());
     assert!(cx.debug_bounds("health-open-compare").is_none());
 }
+
+#[gpui_kit::test]
+fn floating_card_margins_dismiss_paths_and_motion_settle_cleanly(cx: &mut TestAppContext) {
+    use gpui_kit::{MouseButton, point};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder = Rc::new(RefCell::new(None));
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(960.), px(640.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("optimization-floating-card").is_none());
+
+    // Open floating card and verify 16px margins + 440px width.
+    cx.update(|window, app| {
+        view.update(app, |v, cx| v.open_optimization(false, window, cx));
+    });
+    cx.run_until_parked();
+    let card = cx
+        .debug_bounds("optimization-floating-card")
+        .expect("floating card must be mounted");
+    assert!((card.top() - px(16.)).abs() < px(1.));
+    assert!((card.right() - px(944.)).abs() < px(1.));
+    assert!((card.bottom() - px(624.)).abs() < px(1.));
+    assert!((card.size.width - px(440.)).abs() < px(1.));
+
+    // Narrow window clamps width to window_width - 32px.
+    cx.simulate_resize(size(px(360.), px(640.)));
+    cx.run_until_parked();
+    let narrow_card = cx.debug_bounds("optimization-floating-card").unwrap();
+    assert!((narrow_card.size.width - px(328.)).abs() < px(1.));
+    cx.simulate_resize(size(px(960.), px(640.)));
+    cx.run_until_parked();
+
+    // Close button dismisses card.
+    let close_btn = cx.debug_bounds("optimization-close").unwrap();
+    cx.simulate_click(close_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("optimization-floating-card").is_none());
+
+    // Backdrop click dismisses card.
+    cx.update(|window, app| {
+        view.update(app, |v, cx| v.open_optimization(false, window, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("optimization-floating-card").is_some());
+    cx.simulate_mouse_down(
+        point(px(120.), px(200.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("optimization-floating-card").is_none());
+
+    // Escape key dismisses card.
+    cx.update(|window, app| {
+        view.update(app, |v, cx| v.open_optimization(false, window, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("optimization-floating-card").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("optimization-floating-card").is_none());
+
+    // With motion enabled, opening and closing animate smoothly and settle to 0% idle CPU.
+    cx.update(|window, app| {
+        app.set_reduce_motion(false);
+        window.activate_window();
+    });
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        view.update(app, |v, cx| v.open_optimization(false, window, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.read_entity(&view, |v, _| v.optimization_overlay.is_animating()));
+    cx.update(|window, app| {
+        view.update(app, |v, _| {
+            v.optimization_overlay.advance_test_clock_ms(260.0)
+        });
+        let _ = window.simulate_next_frame(app);
+    });
+    cx.run_until_parked();
+    assert!(!cx.read_entity(&view, |v, _| v.optimization_overlay.is_animating()));
+    assert!((cx.read_entity(&view, |v, _| v.optimization_overlay.progress()) - 1.0).abs() < 0.001);
+    let settled_frames = cx.read_entity(&view, |v, _| v.optimization_overlay.frames_requested());
+    cx.update(|window, app| {
+        let _ = window.simulate_next_frame(app);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.optimization_overlay.frames_requested()),
+        settled_frames,
+        "settled floating card must request zero animation frames"
+    );
+}
+
+#[gpui_kit::test]
+fn floating_overlay_blocks_backdrop_scroll_traps_tab_focus_and_restores_focus_on_esc(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{MouseButton, ScrollDelta, ScrollWheelEvent, TouchPhase, point};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder = Rc::new(RefCell::new(None));
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    // Short window so Home's body is scrollable.
+    cx.simulate_resize(size(px(960.), px(420.)));
+    cx.run_until_parked();
+
+    let home_body = cx.debug_bounds("home-body").unwrap();
+    let kpi_initial_top = cx.debug_bounds("home-kpi-strip").unwrap().top();
+    let scroll_point = point(home_body.left() + px(80.), home_body.top() + px(80.));
+
+    // Baseline: scrolling over Home moves its content vertically.
+    cx.simulate_event(ScrollWheelEvent {
+        position: scroll_point,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-120.))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+    });
+    cx.run_until_parked();
+    let kpi_after_baseline_scroll = cx.debug_bounds("home-kpi-strip").unwrap().top();
+    assert!(
+        kpi_after_baseline_scroll < kpi_initial_top,
+        "baseline scroll must move home-body: before={kpi_initial_top:?}, after={kpi_after_baseline_scroll:?}"
+    );
+
+    // Focus a trigger/root handle before opening so we can verify focus restoration.
+    let focus_before_open = cx.update(|window, app| window.focused(app));
+    cx.update(|window, app| {
+        view.update(app, |v, cx| v.open_optimization(false, window, cx));
+    });
+    cx.run_until_parked();
+
+    let card = cx
+        .debug_bounds("optimization-floating-card")
+        .expect("floating card must be mounted");
+    assert!(
+        scroll_point.x < card.left(),
+        "scroll point {scroll_point:?} must lie on the backdrop outside card {card:?}"
+    );
+
+    // Scrolling on the backdrop must NOT scroll Home underneath.
+    cx.simulate_event(ScrollWheelEvent {
+        position: scroll_point,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-180.))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+    });
+    cx.run_until_parked();
+    let kpi_after_backdrop_scroll = cx.debug_bounds("home-kpi-strip").unwrap().top();
+    assert_eq!(
+        kpi_after_backdrop_scroll, kpi_after_baseline_scroll,
+        "backdrop scroll wheel must not scroll underlying Home page"
+    );
+
+    // Right-clicking on the backdrop over a sidebar entry must not navigate or dismiss.
+    let nav_profiles = cx.debug_bounds("nav-Profiles").unwrap();
+    cx.simulate_mouse_down(
+        nav_profiles.center(),
+        MouseButton::Right,
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("optimization-floating-card").is_some());
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.state.page),
+        crate::ui::Page::Home
+    );
+
+    // Tab and Shift+Tab must stay trapped strictly inside the floating card.
+    let mut visited_forward = Vec::new();
+    for step in 0..20 {
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        let (in_trap, focused) = cx.update(|window, app| {
+            let trap = view.read(app).optimization_overlay.focus_handle().clone();
+            let focused = window.focused(app);
+            (trap.contains_focused(window, app), focused)
+        });
+        assert!(
+            in_trap,
+            "Tab step {step} escaped optimization overlay focus trap (focused={focused:?})"
+        );
+        if let Some(handle) = focused
+            && !visited_forward.contains(&handle)
+        {
+            visited_forward.push(handle);
+        }
+    }
+    assert!(
+        visited_forward.len() >= 2,
+        "Tab must cycle across focusable controls inside the floating card, saw {visited_forward:?}"
+    );
+
+    for step in 0..20 {
+        cx.simulate_keystrokes("shift-tab");
+        cx.run_until_parked();
+        let in_trap = cx.update(|window, app| {
+            view.read(app)
+                .optimization_overlay
+                .focus_handle()
+                .contains_focused(window, app)
+        });
+        assert!(
+            in_trap,
+            "Shift+Tab step {step} escaped optimization overlay focus trap"
+        );
+    }
+
+    // Escape closes the overlay and restores focus cleanly.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("optimization-floating-card").is_none());
+    let focus_after_close = cx.update(|window, app| window.focused(app));
+    assert_eq!(
+        focus_after_close, focus_before_open,
+        "closing floating diagnostics must restore previous focus"
+    );
+}

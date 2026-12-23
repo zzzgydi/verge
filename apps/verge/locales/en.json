@@ -149,7 +149,7 @@
   "home.all_proxies": "All proxies",
   "home.core.offline": "Offline",
   "home.core.running": "Running",
-  "home.core_memory": "Mihomo memory",
+  "home.core_memory": "Memory",
   "home.core_offline_hint": "Try refreshing, or restart the core from the tray",
   "home.core_total": "Core total",
   "home.direct_bypass": "Bypassing proxies",

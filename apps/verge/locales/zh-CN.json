@@ -149,7 +149,7 @@
   "home.all_proxies": "全部代理",
   "home.core.offline": "离线",
   "home.core.running": "运行中",
-  "home.core_memory": "Mihomo 内存",
+  "home.core_memory": "内存",
   "home.core_offline_hint": "可尝试刷新，或从系统托盘重启内核",
   "home.core_total": "内核累计",
   "home.direct_bypass": "不经过代理节点",

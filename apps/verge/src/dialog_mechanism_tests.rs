@@ -198,10 +198,10 @@ fn optimization_overview_buttons_and_sheet_work_in_both_themes(cx: &mut TestAppC
                 view.update(cx, |view, cx| {
                     view.state.pending.clear();
                     view.state.optimization = Snapshot::default();
+                    view.close_optimization(window, cx);
                     view.sync_form_inputs(window, cx);
                     cx.notify();
                 });
-                window.close_sheet(cx);
             });
             cx.run_until_parked();
             let check = cx.debug_bounds("home-health-check").unwrap();
@@ -218,7 +218,21 @@ fn optimization_overview_buttons_and_sheet_work_in_both_themes(cx: &mut TestAppC
                 check_request.request,
                 UiRequest::Optimization(Command::Check)
             ));
-            assert!(cx.update(|window, _| sheet_content_is_visible(window)));
+            let card = cx
+                .debug_bounds("optimization-floating-card")
+                .expect("network diagnostics must open as a floating rounded card overlay");
+            assert!(
+                !cx.update(|window, cx| window.has_active_sheet(cx)),
+                "network diagnostics must not open a full-height Sheet"
+            );
+            let pane = cx.debug_bounds("content-pane").unwrap();
+            assert!(
+                card.top() > pane.top()
+                    && card.top() >= gpui_kit::px(15.)
+                    && card.right() <= gpui_kit::px(width - 15.)
+                    && card.bottom() <= gpui_kit::px(height - 15.),
+                "floating card {card:?} must preserve outer margins inside {width}x{height} without crowding the window top edge"
+            );
             cx.update(|window, cx| {
                 view.update(cx, |view, cx| {
                     view.state
@@ -762,13 +776,11 @@ fn overview_prioritizes_traffic_and_keeps_controls_inside_configuration(cx: &mut
                 });
                 cx.run_until_parked();
                 assert_eq!(cx.debug_bounds("page-header").unwrap(), header);
-                let report = cx.debug_bounds("home-health-report").unwrap();
-                let scrolled_mode = cx.debug_bounds("mode-Direct").unwrap();
-                assert!(report.top() > header.bottom());
                 assert!(
-                    report.bottom() < px(height),
-                    "health report remains reachable by scrolling"
+                    cx.debug_bounds("home-health-report").is_none(),
+                    "duplicate bottom-right AI button must be removed"
                 );
+                let scrolled_mode = cx.debug_bounds("mode-Direct").unwrap();
                 assert!(
                     scrolled_mode.bottom() <= px(height),
                     "bottom pipeline band remains reachable by scrolling"
@@ -831,8 +843,9 @@ fn overview_limits_routes_and_view_all_opens_proxies(cx: &mut TestAppContext) {
             let traffic = cx.debug_bounds("home-telemetry-panel").unwrap();
             let rail = cx.debug_bounds("home-health-rail").unwrap();
             assert_eq!(traffic.bottom(), rail.bottom(), "{count} routes at {width}");
-            let report = cx.debug_bounds("home-health-report").unwrap();
-            assert!(report.bottom() <= rail.bottom());
+            assert!(cx.debug_bounds("home-health-report").is_none());
+            let pillar = cx.debug_bounds("home-latency-pillar").unwrap();
+            assert!(pillar.bottom() <= rail.bottom());
             let more = cx.debug_bounds("home-view-routes").unwrap();
             if more.bottom() > px(height - 24.) {
                 cx.simulate_event(gpui_kit::ScrollWheelEvent {
@@ -908,15 +921,22 @@ fn overview_report_stays_named_and_reachable_with_large_counts(cx: &mut TestAppC
             });
             cx.run_until_parked();
             let rail = cx.debug_bounds("home-health-rail").unwrap();
-            let report = cx.debug_bounds("home-health-report").unwrap();
+            assert!(cx.debug_bounds("home-health-report").is_none());
+            let pillar = cx.debug_bounds("home-latency-pillar").unwrap();
+            let check_btn = cx.debug_bounds("home-health-check").unwrap();
+            let topbar = cx.debug_bounds("home-topbar").unwrap();
             let config = cx.debug_bounds("home-configuration").unwrap();
             let groups_btn = cx.debug_bounds("home-view-groups").unwrap();
             let rules_btn = cx.debug_bounds("home-view-rules").unwrap();
             let providers_btn = cx.debug_bounds("home-view-providers").unwrap();
             let mode = cx.debug_bounds("mode-Rule").unwrap();
             assert!(
-                report.bottom() <= rail.bottom(),
-                "{language} at {width}: report {report:?} outside {rail:?}"
+                pillar.bottom() <= rail.bottom(),
+                "{language} at {width}: pillar {pillar:?} outside {rail:?}"
+            );
+            assert!(
+                check_btn.left() >= topbar.left() && check_btn.right() <= topbar.right(),
+                "{language} at {width}: diagnostics button {check_btn:?} outside topbar {topbar:?}"
             );
             assert_eq!(
                 rail.bottom(),
@@ -943,31 +963,33 @@ fn overview_report_stays_named_and_reachable_with_large_counts(cx: &mut TestAppC
                 touch_phase: gpui_kit::TouchPhase::Moved,
             });
             cx.run_until_parked();
-            let report = cx.debug_bounds("home-health-report").unwrap();
-            assert!(report.bottom() < px(height - 8.));
+            assert!(cx.debug_bounds("home-health-report").is_none());
+            let check = cx.debug_bounds("home-health-check").unwrap();
+            assert!(check.bottom() < px(height - 8.));
             cx.update(|window, _| {
                 let snapshots = gpui_kit::base::test_support::snapshots(window);
-                let report = snapshots
+                let check_snapshot = snapshots
                     .iter()
                     .find(|s| {
                         s.path()
-                            .contains(&gpui_kit::ElementId::from("home-health-report"))
+                            .contains(&gpui_kit::ElementId::from("home-health-check"))
                     })
                     .unwrap();
-                assert!(report.visible());
+                assert!(check_snapshot.visible());
                 assert_eq!(
-                    report.label(),
+                    check_snapshot.label(),
                     Some(crate::i18n::tr(
                         Lang::from_code(language),
-                        "optimization.details"
+                        "optimization.check"
                     ))
                 );
             });
-            cx.simulate_click(report.center(), Default::default());
+            cx.simulate_click(check.center(), Default::default());
             cx.run_until_parked();
+            assert!(cx.debug_bounds("optimization-floating-card").is_some());
             cx.update(|window, cx| {
-                assert!(window.has_active_sheet(cx));
-                window.close_sheet(cx);
+                assert!(!window.has_active_sheet(cx));
+                view.update(cx, |v, cx| v.close_optimization(window, cx));
             });
             cx.run_until_parked();
         }
@@ -1109,7 +1131,8 @@ fn overview_fits_single_screen_without_scroll_at_standard_desktop_size(cx: &mut 
             let kpi_strip = cx.debug_bounds("home-kpi-strip").unwrap();
             let middle_band = cx.debug_bounds("home-dashboard").unwrap();
             let pipeline_band = cx.debug_bounds("home-configuration").unwrap();
-            let report = cx.debug_bounds("home-health-report").unwrap();
+            assert!(cx.debug_bounds("home-health-report").is_none());
+            let pillar = cx.debug_bounds("home-latency-pillar").unwrap();
             let chart = cx.debug_bounds("home-traffic-chart").unwrap();
             let routes_label = cx.debug_bounds("home-view-routes-label").unwrap();
             let routes_icon = cx.debug_bounds("home-view-routes-icon").unwrap();
@@ -1192,8 +1215,8 @@ fn overview_fits_single_screen_without_scroll_at_standard_desktop_size(cx: &mut 
                 pipeline_band.size.height
             );
             assert!(
-                report.bottom() <= body.bottom(),
-                "{language} at {width}x{height}: report {report:?} overflows home-body viewport {body:?}"
+                pillar.bottom() <= body.bottom(),
+                "{language} at {width}x{height}: latency pillar {pillar:?} overflows home-body viewport {body:?}"
             );
             assert!(chart.size.height >= px(crate::appearance::metrics::OVERVIEW_CHART_MIN_HEIGHT));
         }
@@ -1678,7 +1701,7 @@ fn overview_test_all_nodes_dispatches_real_delay_tests_and_handles_offline_and_c
 fn overview_ai_button_hover_summary_and_click_opens_sheet(cx: &mut TestAppContext) {
     use crate::optimization::{Finding, Phase, Report, Severity, Snapshot};
     use crate::ui::Page;
-    use gpui_kit::{Modifiers, px, size};
+    use gpui_kit::{Modifiers, MouseButton, point, px, size};
 
     let (_, holder, cx) = setup(cx);
     let view = holder.borrow().clone().unwrap();
@@ -1687,6 +1710,7 @@ fn overview_ai_button_hover_summary_and_click_opens_sheet(cx: &mut TestAppContex
         cx.set_reduce_motion(true);
         window.activate_window();
     });
+    cx.run_until_parked();
 
     let scenarios = [
         (Snapshot::default(), None),
@@ -1732,56 +1756,53 @@ fn overview_ai_button_hover_summary_and_click_opens_sheet(cx: &mut TestAppContex
     ];
 
     let traffic_width = cx.debug_bounds("home-telemetry-panel").unwrap().size.width;
-    let rail = cx.debug_bounds("home-health-rail").unwrap();
-    let ai_btn = cx.debug_bounds("home-health-report").unwrap();
+    assert!(
+        cx.debug_bounds("home-health-report").is_none(),
+        "duplicate bottom-right AI button must be removed"
+    );
+    assert!(cx.debug_bounds("home-optimization-popover").is_none());
 
     for (snapshot, disconnected) in scenarios {
+        let is_disconnected = disconnected.is_some();
         cx.update(|window, cx| {
             view.update(cx, |v, cx| {
                 v.state.page = Page::Home;
                 v.state.optimization = snapshot;
                 v.state.connection_notice = disconnected;
+                v.close_optimization(window, cx);
                 v.sync_form_inputs(window, cx);
                 cx.notify();
             });
         });
         cx.run_until_parked();
-        cx.simulate_mouse_move(ai_btn.center(), None, Modifiers::default());
-        cx.run_until_parked();
-        let popover = cx
-            .debug_bounds("home-optimization-popover")
-            .expect("hovering AI button opens optimization summary popover");
-        assert!(popover.right() <= rail.left());
-        assert!(cx.debug_bounds("home-optimization-status-title").is_some());
-        assert!(cx.debug_bounds("home-optimization-status-detail").is_some());
+        assert!(cx.debug_bounds("home-health-report").is_none());
         assert_eq!(
             cx.debug_bounds("home-telemetry-panel").unwrap().size.width,
             traffic_width
         );
+        let check_btn = cx.debug_bounds("home-health-check").unwrap();
+        cx.simulate_click(check_btn.center(), Modifiers::default());
+        cx.run_until_parked();
+        if is_disconnected {
+            assert!(
+                cx.debug_bounds("optimization-floating-card").is_none(),
+                "diagnostics button stays disabled when daemon is disconnected"
+            );
+        } else {
+            let card = cx
+                .debug_bounds("optimization-floating-card")
+                .expect("topbar diagnostics button must open floating card overlay");
+            assert!(!cx.update(|window, cx| window.has_active_sheet(cx)));
+            assert!(card.top() >= px(15.) && card.right() <= px(1200. - 15.));
+            let close_btn = cx.debug_bounds("optimization-close").unwrap();
+            cx.simulate_click(close_btn.center(), Modifiers::default());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("optimization-floating-card").is_none());
+        }
     }
 
-    // Clicking "View diagnostic report" inside the hover card opens the Sheet and dismisses popover.
-    let open_report = cx.debug_bounds("home-optimization-open-report").unwrap();
-    cx.simulate_click(open_report.center(), Modifiers::default());
-    cx.run_until_parked();
-    cx.update(|window, cx| {
-        assert!(window.has_active_sheet(cx));
-        assert_eq!(view.read(cx).home_overlay.active(), None);
-        window.close_sheet(cx);
-    });
-    cx.run_until_parked();
-
-    // Clicking AI button directly opens the Sheet and preserves accessibility_label.
-    let ai_btn = cx.debug_bounds("home-health-report").unwrap();
-    cx.simulate_click(ai_btn.center(), Modifiers::default());
-    cx.run_until_parked();
-    cx.update(|window, cx| {
-        assert!(window.has_active_sheet(cx));
-        window.close_sheet(cx);
-    });
-    cx.run_until_parked();
-
-    // Clicking AI button while Checking or Optimizing still opens the diagnostic Sheet.
+    // Clicking topbar diagnostics button while Checking or Optimizing still opens the floating card,
+    // and dismisses cleanly via backdrop click and Escape.
     for busy_phase in [Phase::Checking, Phase::Optimizing] {
         cx.update(|window, cx| {
             view.update(cx, |v, cx| {
@@ -1796,17 +1817,24 @@ fn overview_ai_button_hover_summary_and_click_opens_sheet(cx: &mut TestAppContex
             });
         });
         cx.run_until_parked();
-        let ai_btn = cx.debug_bounds("home-health-report").unwrap();
-        cx.simulate_click(ai_btn.center(), Modifiers::default());
+        let check_btn = cx.debug_bounds("home-health-check").unwrap();
+        cx.simulate_click(check_btn.center(), Modifiers::default());
         cx.run_until_parked();
-        cx.update(|window, cx| {
-            assert!(
-                window.has_active_sheet(cx),
-                "AI button must remain clickable during {busy_phase:?}"
+        assert!(
+            cx.debug_bounds("optimization-floating-card").is_some(),
+            "topbar diagnostics button must remain clickable during {busy_phase:?}"
+        );
+        if busy_phase == Phase::Checking {
+            cx.simulate_mouse_down(
+                point(px(120.), px(240.)),
+                MouseButton::Left,
+                Modifiers::default(),
             );
-            window.close_sheet(cx);
-        });
+        } else {
+            cx.simulate_keystrokes("escape");
+        }
         cx.run_until_parked();
+        assert!(cx.debug_bounds("optimization-floating-card").is_none());
     }
 }
 
@@ -1872,11 +1900,9 @@ fn overview_popovers_anchor_flush_to_rail_and_survive_stepped_hover_move(cx: &mu
 
         let traffic_width = cx.debug_bounds("home-telemetry-panel").unwrap().size.width;
         let rail = cx.debug_bounds("home-health-rail").unwrap();
+        assert!(cx.debug_bounds("home-health-report").is_none());
 
-        for (trigger_sel, popover_sel) in [
-            ("home-latency-pillar", "home-latency-popover"),
-            ("home-health-report", "home-optimization-popover"),
-        ] {
+        for (trigger_sel, popover_sel) in [("home-latency-pillar", "home-latency-popover")] {
             let trigger = cx.debug_bounds(trigger_sel).unwrap();
             cx.simulate_mouse_move(trigger.center(), None, Modifiers::default());
             cx.run_until_parked();
@@ -2005,7 +2031,7 @@ fn overview_switching_popovers_in_short_window_prevents_exiting_card_from_steali
         };
 
     let pillar = cx.debug_bounds("home-latency-pillar").unwrap();
-    let ai_btn = cx.debug_bounds("home-health-report").unwrap();
+    assert!(cx.debug_bounds("home-health-report").is_none());
 
     // 1. Open and settle the latency popover.
     cx.simulate_mouse_move(pillar.center(), None, Modifiers::default());
@@ -2019,14 +2045,11 @@ fn overview_switching_popovers_in_short_window_prevents_exiting_card_from_steali
     );
     let latency_bounds = cx.debug_bounds("home-latency-popover").unwrap();
 
-    // 2. Move directly to AI button so Latency enters its 130ms exit while Optimization enters.
-    cx.simulate_mouse_move(ai_btn.center(), None, Modifiers::default());
+    // 2. Leave pillar so Latency enters its exit fade-out, then re-enter mid-exit without flicker.
+    cx.simulate_mouse_move(point(px(24.), px(24.)), None, Modifiers::default());
+    cx.executor().advance_clock(Duration::from_millis(220));
     cx.run_until_parked();
     advance_overlay(cx, &view, 30.0);
-    assert_eq!(
-        cx.read_entity(&view, |v, _| v.home_overlay.active()),
-        Some(HomePopoverKind::Optimization)
-    );
     let (lat_exit_opacity, _) = cx.read_entity(&view, |v, _| {
         v.home_overlay.popover_progress(HomePopoverKind::Latency)
     });
@@ -2034,74 +2057,44 @@ fn overview_switching_popovers_in_short_window_prevents_exiting_card_from_steali
         lat_exit_opacity > 0.0 && lat_exit_opacity < 1.0,
         "latency popover must still be mid-exit at 30ms, got opacity={lat_exit_opacity}"
     );
-    let opt_bounds = cx.debug_bounds("home-optimization-popover").unwrap();
-    let overlap_top = latency_bounds.top().max(opt_bounds.top());
-    let overlap_bottom = latency_bounds.bottom().min(opt_bounds.bottom());
-    assert!(
-        overlap_top < overlap_bottom,
-        "960x640 popovers must overlap vertically to exercise the bug (latency={latency_bounds:?}, opt={opt_bounds:?})"
-    );
-    let overlap_y = px((f32::from(overlap_top) + f32::from(overlap_bottom)) / 2.0);
 
-    // 3. Slide pointer leftward from AI button into the overlap region while Latency is still exiting.
-    let start_x = f32::from(ai_btn.center().x);
-    let end_x = f32::from(opt_bounds.center().x);
+    // 3. Re-enter pillar mid-exit and slide leftward into the popover; it must reverse cleanly and stay open.
+    cx.simulate_mouse_move(pillar.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    let start_x = f32::from(pillar.center().x);
+    let end_x = f32::from(latency_bounds.center().x);
+    let mid_y = pillar.center().y;
     let steps = 8;
     for step in 1..=steps {
         let x = start_x + (end_x - start_x) * (step as f32 / steps as f32);
-        cx.simulate_mouse_move(point(px(x), overlap_y), None, Modifiers::default());
+        cx.simulate_mouse_move(point(px(x), mid_y), None, Modifiers::default());
         cx.executor().advance_clock(Duration::from_millis(15));
         advance_overlay(cx, &view, 15.0);
         assert_eq!(
             cx.read_entity(&view, |v, _| v.home_overlay.active()),
-            Some(HomePopoverKind::Optimization),
-            "exiting latency popover stole active state at step {step}/{steps} (x={x})"
+            Some(HomePopoverKind::Latency),
+            "re-entering latency popover lost active state at step {step}/{steps} (x={x})"
         );
         assert!(
-            cx.debug_bounds("home-optimization-popover").is_some(),
-            "AI popover disappeared while sliding into overlap region at step {step}/{steps}"
+            cx.debug_bounds("home-latency-popover").is_some(),
+            "latency popover disappeared while sliding into card at step {step}/{steps}"
         );
     }
 
-    // 4. After both transitions and any debounce window elapse, Optimization stays settled and Latency unmounts.
+    // 4. After transition settles, Latency stays mounted at full opacity.
     cx.executor().advance_clock(Duration::from_millis(250));
     for _ in 0..3 {
         advance_overlay(cx, &view, 80.0);
     }
     assert_eq!(
         cx.read_entity(&view, |v, _| v.home_overlay.active()),
-        Some(HomePopoverKind::Optimization)
+        Some(HomePopoverKind::Latency)
     );
-    assert!(cx.debug_bounds("home-latency-popover").is_none());
-    let (opt_opacity, opt_slide) = cx.read_entity(&view, |v, _| {
-        v.home_overlay
-            .popover_progress(HomePopoverKind::Optimization)
+    let (lat_opacity, lat_slide) = cx.read_entity(&view, |v, _| {
+        v.home_overlay.popover_progress(HomePopoverKind::Latency)
     });
-    assert!((opt_opacity - 1.0).abs() < 1e-4);
-    assert!(opt_slide.abs() < 1e-4);
-
-    // 5. Reverse direction (Optimization -> Latency) while Optimization is still exiting.
-    cx.simulate_mouse_move(pillar.center(), None, Modifiers::default());
-    cx.run_until_parked();
-    advance_overlay(cx, &view, 30.0);
-    assert_eq!(
-        cx.read_entity(&view, |v, _| v.home_overlay.active()),
-        Some(HomePopoverKind::Latency)
-    );
-    cx.simulate_mouse_move(
-        point(latency_bounds.center().x, overlap_y),
-        None,
-        Modifiers::default(),
-    );
-    cx.executor().advance_clock(Duration::from_millis(250));
-    for _ in 0..3 {
-        advance_overlay(cx, &view, 80.0);
-    }
-    assert_eq!(
-        cx.read_entity(&view, |v, _| v.home_overlay.active()),
-        Some(HomePopoverKind::Latency)
-    );
-    assert!(cx.debug_bounds("home-optimization-popover").is_none());
+    assert!((lat_opacity - 1.0).abs() < 1e-4);
+    assert!(lat_slide.abs() < 1e-4);
     assert!(cx.debug_bounds("home-latency-popover").is_some());
 }
 
@@ -2206,18 +2199,12 @@ fn overview_popovers_and_pillar_animate_enter_exit_reversal_and_respect_reduce_m
     );
 
     let rail = cx.debug_bounds("home-health-rail").unwrap();
-    for (kind, trigger_sel, popover_sel) in [
-        (
-            HomePopoverKind::Latency,
-            "home-latency-pillar",
-            "home-latency-popover",
-        ),
-        (
-            HomePopoverKind::Optimization,
-            "home-health-report",
-            "home-optimization-popover",
-        ),
-    ] {
+    assert!(cx.debug_bounds("home-health-report").is_none());
+    for (kind, trigger_sel, popover_sel) in [(
+        HomePopoverKind::Latency,
+        "home-latency-pillar",
+        "home-latency-popover",
+    )] {
         let trigger = cx.debug_bounds(trigger_sel).unwrap();
         let frames_before = cx.read_entity(&view, |v, _| v.home_overlay.frames_requested());
 
@@ -2442,12 +2429,18 @@ fn overview_popovers_and_pillar_animate_enter_exit_reversal_and_respect_reduce_m
     );
     cx.simulate_mouse_move(point(px(24.), px(24.)), None, Modifiers::default());
     cx.update(|window, app| {
-        window.close_sheet(app);
+        view.update(app, |v, cx| v.close_optimization(window, cx));
     });
     cx.run_until_parked();
     for _ in 0..3 {
+        cx.update(|_, app| {
+            view.update(app, |v, _| {
+                v.optimization_overlay.advance_test_clock_ms(400.0)
+            });
+        });
         let _ = advance_frame(cx, &view, &icons, 400.0);
     }
+    assert!(cx.debug_bounds("optimization-floating-card").is_none());
     assert_eq!(cx.update(|window, app| window.simulate_next_frame(app)), 0);
 
     // reduce_motion snaps instantaneously with zero animation frames scheduled.
@@ -3943,20 +3936,27 @@ fn sidebar_navigation_and_collapsed_alignment(cx: &mut TestAppContext) {
     let toggle = cx.debug_bounds("sidebar-toggle").unwrap();
     let profiles = cx.debug_bounds("nav-Profiles").unwrap();
     let home = cx.debug_bounds("nav-Home").unwrap();
-    let theme = cx.debug_bounds("theme-toggle").unwrap();
+    assert!(cx.debug_bounds("theme-toggle").is_none());
+    let traffic = cx
+        .debug_bounds("sidebar-traffic")
+        .expect("non-Home sidebar must render live traffic strip");
     assert!(
         (toggle.center().x - profiles.center().x).abs() < gpui_kit::px(1.),
         "toggle {toggle:?}, menu {profiles:?}"
     );
     assert!(
-        (theme.center().x - profiles.center().x).abs() < gpui_kit::px(1.),
-        "theme {theme:?}, menu {profiles:?}"
+        (traffic.center().x - profiles.center().x).abs() < gpui_kit::px(1.),
+        "traffic {traffic:?}, menu {profiles:?}"
     );
     assert_eq!(home.origin.x, profiles.origin.x);
     assert_eq!(home.size, profiles.size);
     cx.simulate_click(home.center(), gpui_kit::Modifiers::default());
     cx.run_until_parked();
     cx.update(|_, cx| assert_eq!(view.read(cx).state.page, crate::ui::Page::Home));
+    assert!(
+        cx.debug_bounds("sidebar-traffic").is_none(),
+        "sidebar traffic strip must hide on Home page"
+    );
 }
 
 #[gpui_kit::test]
@@ -4011,13 +4011,13 @@ fn sidebar_theme_toggle_and_traffic_light_safe_area_hold_in_both_states(cx: &mut
         MACOS_TRAFFIC_LIGHT_SAFE_HEIGHT, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH,
     };
     use crate::domain::{
-        AppCommand, ApplicationSettings, ApplicationSettingsSnapshot, ThemePreference,
+        ApplicationSettings, ApplicationSettingsSnapshot, RealtimeEvent, ThemePreference,
+        TrafficEvent,
     };
-    use crate::ui::UiRequest;
-    use gpui_kit::{Modifiers, px, size};
+    use gpui_kit::{px, size};
 
     cx.update(gpui_kit::init);
-    let (tx, rx) = mpsc::sync_channel(32);
+    let (tx, _rx) = mpsc::sync_channel(32);
     let holder: ViewHolder = Default::default();
     let copy = holder.clone();
     let (_, cx) = cx.add_window_view(|window, cx| {
@@ -4046,15 +4046,16 @@ fn sidebar_theme_toggle_and_traffic_light_safe_area_hold_in_both_states(cx: &mut
     });
     cx.run_until_parked();
 
-    for (collapsed, expected_width, expected_next_theme) in [
-        (false, SIDEBAR_EXPANDED_WIDTH, ThemePreference::Light),
-        (true, SIDEBAR_COLLAPSED_WIDTH, ThemePreference::Dark),
+    for (collapsed, expected_width) in [
+        (false, SIDEBAR_EXPANDED_WIDTH),
+        (true, SIDEBAR_COLLAPSED_WIDTH),
     ] {
         cx.update(|_, cx| {
             view.update(cx, |v, cx| {
                 if v.sidebar_collapsed() != collapsed {
                     v.toggle_sidebar(cx);
                 }
+                v.navigate(crate::ui::Page::Home, cx);
             });
         });
         cx.run_until_parked();
@@ -4063,7 +4064,6 @@ fn sidebar_theme_toggle_and_traffic_light_safe_area_hold_in_both_states(cx: &mut
         let drag = cx.debug_bounds("sidebar-window-drag").unwrap();
         let toggle = cx.debug_bounds("sidebar-toggle").unwrap();
         let settings = cx.debug_bounds("nav-Settings").unwrap();
-        let theme = cx.debug_bounds("theme-toggle").unwrap();
         let pane = cx.debug_bounds("content-pane").unwrap();
 
         assert_eq!(sidebar.size.width, px(expected_width));
@@ -4081,38 +4081,44 @@ fn sidebar_theme_toggle_and_traffic_light_safe_area_hold_in_both_states(cx: &mut
             );
         }
         assert!(
-            theme.top() > settings.bottom(),
-            "theme-toggle {theme:?} must sit below nav-Settings {settings:?}"
+            cx.debug_bounds("theme-toggle").is_none(),
+            "legacy theme-toggle must be removed from sidebar"
         );
         assert!(
-            theme.bottom() <= sidebar.bottom(),
-            "theme-toggle {theme:?} must stay inside sidebar {sidebar:?}"
+            cx.debug_bounds("sidebar-traffic").is_none(),
+            "sidebar-traffic must stay hidden on Home when collapsed={collapsed}"
         );
 
-        while rx.try_recv().is_ok() {}
-        cx.simulate_click(theme.center(), Modifiers::default());
-        cx.run_until_parked();
-        let dispatched = rx.try_iter().find_map(|req| match req.request {
-            UiRequest::Profile(AppCommand::UpdateApplicationSettings { settings }) => {
-                Some(settings.theme)
-            }
-            _ => None,
-        });
-        assert_eq!(
-            dispatched,
-            Some(expected_next_theme),
-            "theme-toggle click should cycle theme when collapsed={collapsed}"
-        );
-        cx.update(|window, cx| {
+        // On non-Home pages, sidebar-traffic mounts cleanly below nav-Settings inside the sidebar.
+        cx.update(|_, cx| {
             view.update(cx, |v, cx| {
-                if let Some(snapshot) = v.state.application_settings.as_mut() {
-                    snapshot.settings.theme = expected_next_theme;
-                }
-                v.sync_theme(window, cx);
-                cx.notify();
+                v.navigate(crate::ui::Page::Proxies, cx);
+                v.state.core_status = crate::ui::CoreStatus::Running;
+                v.telemetry.update(cx, |t, cx| {
+                    t.apply(
+                        &[RealtimeEvent::Traffic(TrafficEvent {
+                            up: 512_000,
+                            down: 2_400_000,
+                        })],
+                        cx,
+                    );
+                });
             });
         });
         cx.run_until_parked();
+        let traffic = cx
+            .debug_bounds("sidebar-traffic")
+            .expect("sidebar-traffic must render on non-Home pages");
+        assert!(
+            traffic.top() > settings.bottom(),
+            "sidebar-traffic {traffic:?} must sit below nav-Settings {settings:?}"
+        );
+        assert!(
+            traffic.bottom() <= sidebar.bottom()
+                && traffic.left() >= sidebar.left()
+                && traffic.right() <= sidebar.right(),
+            "sidebar-traffic {traffic:?} must stay inside sidebar {sidebar:?} when collapsed={collapsed}"
+        );
     }
 }
 
@@ -5744,8 +5750,15 @@ fn settings_s1_full_bleed_rail_search_narrow_and_corner_mask(cx: &mut TestAppCon
     for pair in category_bounds.windows(2) {
         let vertical_gap = pair[1].top() - pair[0].bottom();
         assert!(
-            vertical_gap >= px(0.) && vertical_gap <= px(4.),
-            "no secondary group header inserted between rail entries, got gap {vertical_gap:?}"
+            vertical_gap.abs() <= px(0.5),
+            "full-bleed hairline rail rows must sit edge-to-edge with zero vertical gap, got {vertical_gap:?}"
+        );
+    }
+    for row in &category_bounds {
+        assert!(
+            (row.left() - rail.left()).abs() <= px(0.5)
+                && (rail.right() - row.right()).abs() <= px(1.5),
+            "settings rail row {row:?} must span full-bleed across rail {rail:?}"
         );
     }
     assert!(cx.debug_bounds("settings-general").is_some());
@@ -5998,4 +6011,304 @@ fn settings_s1_review_regressions(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("settings-system-proxy").is_some());
     assert!(cx.debug_bounds("settings-network").is_some());
     assert!(cx.debug_bounds("settings-network-category-badge").is_none());
+}
+
+#[gpui_kit::test]
+fn settings_wide_nav_rail_supports_keyboard_tab_and_enter_space_activation(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::{ApplicationSettings, ApplicationSettingsSnapshot, CoreNetworkSettings};
+    use crate::pages::settings::SettingsCategory;
+    use crate::ui::Page;
+    use gpui_kit::{KeyDownEvent, KeyUpEvent, Keystroke, px, size};
+
+    fn press_key(cx: &mut gpui_kit::VisualTestContext, key: &str) {
+        let keystroke = Keystroke::parse(key).unwrap();
+        cx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(KeyUpEvent { keystroke });
+        cx.run_until_parked();
+    }
+
+    let (_, holder, cx) = setup(cx);
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1280.), px(800.)));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Settings;
+            v.settings_category = SettingsCategory::General;
+            v.state.application_settings = Some(ApplicationSettingsSnapshot {
+                settings: ApplicationSettings {
+                    language: "en".into(),
+                    ..ApplicationSettings::default()
+                },
+                data_directory: "/tmp/verge-data".into(),
+                app_version: Some("0.1.0".into()),
+                network_scene_status: Default::default(),
+            });
+            v.state.core_network_settings = Some(CoreNetworkSettings::default());
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-nav-rail").is_some());
+
+    // Focus the topbar search input, then Tab into the wide nav rail:
+    // 1st Tab -> General, 2nd Tab -> Network, Enter activates Network.
+    cx.update(|window, cx| {
+        let search = view.read(cx).settings_search.clone();
+        search.update(cx, |input, cx| input.focus(window, cx));
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    press_key(cx, "enter");
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.settings_category),
+        SettingsCategory::Network,
+        "Tab + Enter on wide settings nav rail must switch to Network category"
+    );
+    assert!(cx.debug_bounds("settings-network").is_some());
+
+    // Next Tab stop in the wide rail is Tailscale; Space must activate it.
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    press_key(cx, "space");
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.settings_category),
+        SettingsCategory::Tailscale,
+        "Tab + Space on wide settings nav rail must switch to Tailscale category"
+    );
+}
+
+#[gpui_kit::test]
+fn sidebar_traffic_recovers_after_reconnecting_on_fresh_traffic_sample(cx: &mut TestAppContext) {
+    use crate::domain::{RealtimeEvent, TrafficEvent};
+    use crate::ui::{CoreStatus, Page};
+    use gpui_kit::{px, size};
+    use std::time::Duration;
+
+    let (_, holder, cx) = setup(cx);
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1100.), px(720.)));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.navigate(Page::Proxies, cx);
+            v.state.core_status = CoreStatus::Running;
+            v.telemetry.update(cx, |t, cx| {
+                t.apply(
+                    &[RealtimeEvent::Traffic(TrafficEvent {
+                        down: 1024,
+                        up: 512,
+                    })],
+                    cx,
+                );
+            });
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let strip = cx.read_entity(&view, |v, _| v.sidebar_traffic.clone());
+    assert_eq!(
+        cx.read_entity(&strip, |s, _| {
+            let (down, up, offline) = s.rendered_rates();
+            (down.to_owned(), up.to_owned(), offline)
+        }),
+        ("1.0 KB/s".into(), "512 B/s".into(), false)
+    );
+
+    // Reconnecting marks core offline and blanks sidebar rates.
+    let reconnecting = RealtimeEvent::Reconnecting {
+        attempt: 1,
+        delay: Duration::from_secs(1),
+    };
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.telemetry
+                .update(cx, |t, cx| t.apply(std::slice::from_ref(&reconnecting), cx));
+            v.state.apply_realtime(reconnecting);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.state.core_status),
+        CoreStatus::Offline
+    );
+    assert_eq!(
+        cx.read_entity(&strip, |s, _| {
+            let (down, up, offline) = s.rendered_rates();
+            (down.to_owned(), up.to_owned(), offline)
+        }),
+        ("—".into(), "—".into(), true)
+    );
+
+    // Even before MainView redraws, a fresh Traffic sample immediately restores live rates.
+    let fresh = RealtimeEvent::Traffic(TrafficEvent {
+        down: 4096,
+        up: 2048,
+    });
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.telemetry
+                .update(cx, |t, cx| t.apply(std::slice::from_ref(&fresh), cx));
+            v.state.apply_realtime(fresh);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.state.core_status),
+        CoreStatus::Running
+    );
+    assert_eq!(
+        cx.read_entity(&strip, |s, _| {
+            let (down, up, offline) = s.rendered_rates();
+            (down.to_owned(), up.to_owned(), offline)
+        }),
+        ("4.0 KB/s".into(), "2.0 KB/s".into(), false)
+    );
+}
+
+#[gpui_kit::test]
+fn non_home_unchanged_rate_or_memory_frames_trigger_zero_redundant_redraws(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::{ConnectionSnapshot, MemoryEvent, RealtimeEvent, TrafficEvent};
+    use crate::ui::{CoreStatus, Page};
+    use gpui_kit::{px, size};
+    use std::cell::Cell;
+
+    let (_, holder, cx) = setup(cx);
+    let view = holder.borrow().clone().unwrap();
+    let strip = cx.read_entity(&view, |v, _| v.sidebar_traffic.clone());
+    let main_notifies = Rc::new(Cell::new(0usize));
+    let strip_notifies = Rc::new(Cell::new(0usize));
+    let _subs = cx.update(|_, cx| {
+        let main_counter = main_notifies.clone();
+        let strip_counter = strip_notifies.clone();
+        (
+            cx.observe(&view, move |_, _| main_counter.set(main_counter.get() + 1)),
+            cx.observe(&strip, move |_, _| {
+                strip_counter.set(strip_counter.get() + 1)
+            }),
+        )
+    });
+
+    cx.simulate_resize(size(px(1100.), px(720.)));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.navigate(Page::Settings, cx);
+            v.state.core_status = CoreStatus::Running;
+            v.telemetry.update(cx, |t, cx| {
+                t.apply(
+                    &[RealtimeEvent::Traffic(TrafficEvent { down: 0, up: 0 })],
+                    cx,
+                );
+            });
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_entity(&strip, |s, _| {
+            let (down, up, offline) = s.rendered_rates();
+            (down.to_owned(), up.to_owned(), offline)
+        }),
+        ("0 B/s".into(), "0 B/s".into(), false)
+    );
+
+    // Reset counters after initial settle.
+    main_notifies.set(0);
+    strip_notifies.set(0);
+
+    // Repeated identical 0 B/s traffic, memory updates, and connection totals must NOT notify.
+    cx.update(|_, cx| {
+        let telemetry = view.read(cx).telemetry.clone();
+        for step in 0..5u64 {
+            telemetry.update(cx, |t, cx| {
+                t.apply(
+                    &[
+                        RealtimeEvent::Traffic(TrafficEvent { down: 0, up: 0 }),
+                        RealtimeEvent::Memory(MemoryEvent {
+                            inuse: 64_000_000 + step * 1024,
+                            oslimit: 0,
+                        }),
+                        RealtimeEvent::Connections(ConnectionSnapshot {
+                            connection_count: (step as usize) + 1,
+                            connections: Vec::new(),
+                            download_total: 100_000 * (step + 1),
+                            upload_total: 50_000 * (step + 1),
+                        }),
+                    ],
+                    cx,
+                );
+            });
+        }
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        main_notifies.get(),
+        0,
+        "unchanged rates and memory/total frames must not redraw MainView"
+    );
+    assert_eq!(
+        strip_notifies.get(),
+        0,
+        "unchanged rates and memory/total frames must not redraw SidebarTrafficStrip"
+    );
+
+    // A genuinely different rate notifies only SidebarTrafficStrip (once), not MainView.
+    cx.update(|_, cx| {
+        let telemetry = view.read(cx).telemetry.clone();
+        telemetry.update(cx, |t, cx| {
+            t.apply(
+                &[RealtimeEvent::Traffic(TrafficEvent {
+                    down: 2048,
+                    up: 1024,
+                })],
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(main_notifies.get(), 0);
+    assert_eq!(strip_notifies.get(), 1);
+    assert_eq!(
+        cx.read_entity(&strip, |s, _| {
+            let (down, up, offline) = s.rendered_rates();
+            (down.to_owned(), up.to_owned(), offline)
+        }),
+        ("2.0 KB/s".into(), "1.0 KB/s".into(), false)
+    );
+
+    // Switching to Home hides the sidebar strip; fresh traffic must trigger zero strip redraws.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| v.navigate(Page::Home, cx));
+    });
+    cx.run_until_parked();
+    strip_notifies.set(0);
+    cx.update(|_, cx| {
+        let telemetry = view.read(cx).telemetry.clone();
+        telemetry.update(cx, |t, cx| {
+            t.apply(
+                &[RealtimeEvent::Traffic(TrafficEvent {
+                    down: 8192,
+                    up: 4096,
+                })],
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        strip_notifies.get(),
+        0,
+        "hidden sidebar strip on Home must not notify on telemetry updates"
+    );
 }
