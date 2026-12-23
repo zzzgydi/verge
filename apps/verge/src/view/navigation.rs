@@ -1,5 +1,385 @@
 use super::*;
 use crate::kubai_icons::{KubaiIconSlot, KubaiLineIcon, kubai_line_icon};
+use gpui_kit::component::tooltip::Tooltip;
+
+fn compact_rate(bytes_per_second: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let value = bytes_per_second as f64;
+    if value >= GIB {
+        format!("{:.1}G", value / GIB)
+    } else if value >= MIB {
+        format!("{:.1}M", value / MIB)
+    } else if value >= KIB {
+        let kib = value / KIB;
+        if kib >= 100.0 {
+            format!("{kib:.0}K")
+        } else {
+            format!("{kib:.1}K")
+        }
+    } else {
+        format!("{bytes_per_second}B")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RenderedTrafficState {
+    visible: bool,
+    collapsed: bool,
+    offline: bool,
+    lang: Lang,
+    down_text: String,
+    up_text: String,
+    tooltip_text: String,
+    has_down: bool,
+    has_up: bool,
+}
+
+impl Default for RenderedTrafficState {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            collapsed: false,
+            offline: false,
+            lang: Lang::En,
+            down_text: String::new(),
+            up_text: String::new(),
+            tooltip_text: String::new(),
+            has_down: false,
+            has_up: false,
+        }
+    }
+}
+
+pub struct SidebarTrafficStrip {
+    telemetry: Entity<pages::home::telemetry::Telemetry>,
+    visible: bool,
+    collapsed: bool,
+    synced_offline: bool,
+    offline_until_traffic_revision: Option<u64>,
+    lang: Lang,
+    rendered: RenderedTrafficState,
+    _telemetry_subscription: Subscription,
+}
+
+impl SidebarTrafficStrip {
+    pub fn new(
+        telemetry: Entity<pages::home::telemetry::Telemetry>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let subscription = cx.observe(&telemetry, |this, _, cx| {
+            if !this.visible {
+                return;
+            }
+            let revision = this.telemetry.read(cx).traffic_revision();
+            if this
+                .offline_until_traffic_revision
+                .is_some_and(|offline_rev| offline_rev != revision)
+            {
+                this.offline_until_traffic_revision = None;
+            }
+            let next = this.compute_rendered(cx);
+            if next != this.rendered {
+                this.rendered = next;
+                cx.notify();
+            }
+        });
+        Self {
+            telemetry,
+            visible: false,
+            collapsed: false,
+            synced_offline: false,
+            offline_until_traffic_revision: None,
+            lang: Lang::En,
+            rendered: RenderedTrafficState::default(),
+            _telemetry_subscription: subscription,
+        }
+    }
+
+    fn compute_rendered(&self, cx: &App) -> RenderedTrafficState {
+        let snapshot = self.telemetry.read(cx);
+        let offline = snapshot.is_reconnecting()
+            || self.offline_until_traffic_revision == Some(snapshot.traffic_revision());
+        let (down_raw, up_raw) = if offline {
+            (None, None)
+        } else {
+            (snapshot.latest_download(), snapshot.latest_upload())
+        };
+        let down_full = down_raw.map_or_else(|| "—".into(), crate::format::rate);
+        let up_full = up_raw.map_or_else(|| "—".into(), crate::format::rate);
+        let tooltip_text = format!("↓ {down_full} · ↑ {up_full}");
+        let (down_text, up_text) = if self.collapsed {
+            (
+                down_raw.map_or_else(|| "—".into(), compact_rate),
+                up_raw.map_or_else(|| "—".into(), compact_rate),
+            )
+        } else {
+            (down_full, up_full)
+        };
+        RenderedTrafficState {
+            visible: self.visible,
+            collapsed: self.collapsed,
+            offline,
+            lang: self.lang,
+            down_text,
+            up_text,
+            tooltip_text,
+            has_down: down_raw.is_some(),
+            has_up: up_raw.is_some(),
+        }
+    }
+
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.visible = visible;
+        if visible {
+            self.rendered = self.compute_rendered(cx);
+        } else {
+            self.rendered.visible = false;
+        }
+    }
+
+    pub fn sync(
+        &mut self,
+        visible: bool,
+        collapsed: bool,
+        offline: bool,
+        lang: Lang,
+        cx: &mut Context<Self>,
+    ) {
+        let was_visible = self.visible;
+        self.visible = visible;
+        self.collapsed = collapsed;
+        self.lang = lang;
+        if offline && !self.synced_offline {
+            let revision = self.telemetry.read(cx).traffic_revision();
+            self.offline_until_traffic_revision = Some(revision);
+        } else if !offline {
+            self.offline_until_traffic_revision = None;
+        }
+        self.synced_offline = offline;
+        if !visible {
+            self.rendered.visible = false;
+            return;
+        }
+        let next = self.compute_rendered(cx);
+        if next != self.rendered {
+            self.rendered = next;
+            if was_visible {
+                cx.notify();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rendered_rates(&self) -> (&str, &str, bool) {
+        (
+            &self.rendered.down_text,
+            &self.rendered.up_text,
+            self.rendered.offline,
+        )
+    }
+}
+
+impl Render for SidebarTrafficStrip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let dark = cx.theme().is_dark();
+        self.rendered = self.compute_rendered(cx);
+        let lang = self.rendered.lang;
+        let tooltip_text = self.rendered.tooltip_text.clone();
+        let down_text = self.rendered.down_text.clone();
+        let up_text = self.rendered.up_text.clone();
+        let mono = cx.theme().mono_font_family.clone();
+        let down_accent = cx.theme().chart_1;
+        let up_accent = cx.theme().chart_2;
+        let down_color = if self.rendered.has_down {
+            cx.theme().foreground
+        } else {
+            cx.theme().muted_foreground
+        };
+        let up_color = if self.rendered.has_up {
+            cx.theme().foreground
+        } else {
+            cx.theme().muted_foreground
+        };
+        let surface = cx.theme().group_box.opacity(if dark { 0.55 } else { 0.65 });
+        let border = cx.theme().border.opacity(if dark { 0.7 } else { 0.8 });
+
+        if self.rendered.collapsed {
+            return v_flex()
+                .id("sidebar-traffic")
+                .debug_selector(|| "sidebar-traffic".into())
+                .w_full()
+                .overflow_hidden()
+                .px(px(4.))
+                .py(px(6.))
+                .gap(px(3.))
+                .rounded(px(8.))
+                .bg(surface)
+                .border_1()
+                .border_color(border)
+                .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.))
+                                .line_height(px(13.))
+                                .font_semibold()
+                                .text_color(down_accent)
+                                .child("↓"),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(mono.clone())
+                                .font_features(crate::appearance::tabular_nums())
+                                .text_size(px(10.5))
+                                .line_height(px(13.))
+                                .font_medium()
+                                .text_color(down_color)
+                                .child(down_text),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.))
+                                .line_height(px(13.))
+                                .font_semibold()
+                                .text_color(up_accent)
+                                .child("↑"),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(mono)
+                                .font_features(crate::appearance::tabular_nums())
+                                .text_size(px(10.5))
+                                .line_height(px(13.))
+                                .font_medium()
+                                .text_color(up_color)
+                                .child(up_text),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        v_flex()
+            .id("sidebar-traffic")
+            .debug_selector(|| "sidebar-traffic".into())
+            .w_full()
+            .overflow_hidden()
+            .px(px(11.))
+            .py(px(8.))
+            .gap(px(5.))
+            .rounded(px(8.))
+            .bg(surface)
+            .border_1()
+            .border_color(border)
+            .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .line_height(px(15.))
+                                    .font_semibold()
+                                    .text_color(down_accent)
+                                    .child("↓"),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .line_height(px(15.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(tr(lang, "home.download")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .font_family(mono.clone())
+                            .font_features(crate::appearance::tabular_nums())
+                            .text_size(px(11.5))
+                            .line_height(px(15.))
+                            .font_medium()
+                            .text_color(down_color)
+                            .child(down_text),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .line_height(px(15.))
+                                    .font_semibold()
+                                    .text_color(up_accent)
+                                    .child("↑"),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .line_height(px(15.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(tr(lang, "home.upload")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .font_family(mono)
+                            .font_features(crate::appearance::tabular_nums())
+                            .text_size(px(11.5))
+                            .line_height(px(15.))
+                            .font_medium()
+                            .text_color(up_color)
+                            .child(up_text),
+                    ),
+            )
+            .into_any_element()
+    }
+}
 
 pub(crate) const ENTRIES: [(Page, &str, KubaiLineIcon); 7] = [
     (Page::Home, "home.title", KubaiLineIcon::LayoutDashboard),
@@ -222,89 +602,11 @@ impl MainView {
         };
         let icons_for_toggle = self.kubai_icons.clone();
 
-        let preference = self
-            .state
-            .application_settings
-            .as_ref()
-            .map_or(ThemePreference::System, |snapshot| snapshot.settings.theme);
-        let (theme_icon, theme_label, theme_tooltip) = match preference {
-            ThemePreference::System => (
-                KubaiLineIcon::Palette,
-                tr(lang, "sidebar.theme.system"),
-                tr(lang, "titlebar.theme.system"),
-            ),
-            ThemePreference::Light => (
-                KubaiLineIcon::Sun,
-                tr(lang, "sidebar.theme.light"),
-                tr(lang, "titlebar.theme.light"),
-            ),
-            ThemePreference::Dark => (
-                KubaiLineIcon::Moon,
-                tr(lang, "sidebar.theme.dark"),
-                tr(lang, "titlebar.theme.dark"),
-            ),
-        };
-        let theme_slot = KubaiIconSlot::TitlebarTheme;
-        let theme_hovered = self.kubai_icons.read(cx).is_hovered(theme_slot);
-        let theme_color = if theme_hovered {
-            cx.theme().foreground
-        } else {
-            cx.theme().sidebar_foreground
-        };
-        let theme_button = Button::new("theme-toggle")
-            .debug_selector(|| "theme-toggle".into())
-            .ghost()
-            .w_full()
-            .h(px(metrics::NAV_ROW))
-            .px(px(11.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(gpui_kit::transparent_black())
-            .text_color(theme_color)
-            .accessibility_label(theme_tooltip)
-            .tooltip(theme_tooltip)
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(kubai_line_icon(
-                        self.kubai_icons.clone(),
-                        theme_slot,
-                        theme_icon,
-                        px(17.),
-                        theme_color,
-                    ))
-                    .child(reveal(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .truncate()
-                            .whitespace_nowrap()
-                            .text_size(px(13.))
-                            .child(theme_label),
-                        "sidebar-theme-label",
-                        expanded,
-                    ))
-                    .with_spring(
-                        "sidebar-theme-gap",
-                        sidebar_motion(expanded),
-                        |row, value| {
-                            let value = value.clamp(0., 1.);
-                            row.gap(px(11. * value)).pl(px(11.5 * (1. - value)))
-                        },
-                    ),
-            )
-            .on_click(cx.listener(|this, _, _, cx| this.cycle_theme(cx)));
-        let theme_row = crate::kubai_icons::kubai_hover_wrap(
-            theme_button,
-            self.kubai_icons.clone(),
-            theme_slot,
-            theme_icon,
-            true,
-        )
-        .w_full();
+        let show_traffic = self.state.page != Page::Home;
+        let offline = self.state.core_status == crate::ui::CoreStatus::Offline;
+        self.sidebar_traffic.update(cx, |strip, cx| {
+            strip.sync(show_traffic, collapsed, offline, lang, cx);
+        });
 
         v_flex()
             .id("verge-sidebar")
@@ -414,7 +716,7 @@ impl MainView {
                     )
                     .child(navigation)
                     .child(div().flex_1())
-                    .child(theme_row),
+                    .when(show_traffic, |col| col.child(self.sidebar_traffic.clone())),
             )
             .with_spring(
                 "sidebar-width",

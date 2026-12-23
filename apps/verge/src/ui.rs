@@ -1184,7 +1184,10 @@ impl UiState {
 
     pub fn apply_realtime(&mut self, event: RealtimeEvent) {
         match event {
-            RealtimeEvent::Traffic(traffic) => self.traffic = Some(traffic),
+            RealtimeEvent::Traffic(traffic) => {
+                self.traffic = Some(traffic);
+                self.core_status = CoreStatus::Running;
+            }
             RealtimeEvent::Memory(memory) => self.memory = Some(memory),
             RealtimeEvent::Connections(connections) => {
                 self.connections = Some(Arc::new(connections))

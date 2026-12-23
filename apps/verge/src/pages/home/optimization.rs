@@ -10,8 +10,8 @@ use crate::{
     view::MainView,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, Size as ComponentSize,
-    StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, FocusTrapElement as _, Icon, IconName, Sizable as _,
+    Size as ComponentSize, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     scroll::ScrollableElement as _,
@@ -24,6 +24,391 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 use presentation::{
     LocalCheckItem, Next, VisualState, node_samples, nodes, partition_local_checks, summarize,
 };
+#[cfg(not(test))]
+use std::time::Instant;
+
+const OVERLAY_ENTER_DURATION_MS: f64 = 200.0;
+const OVERLAY_EXIT_DURATION_MS: f64 = 160.0;
+const OVERLAY_SLIDE_PX: f32 = 24.0;
+const OVERLAY_MARGIN_PX: f32 = 16.0;
+const OVERLAY_MAX_WIDTH_PX: f32 = 440.0;
+const OVERLAY_RADIUS_PX: f32 = 12.0;
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+fn ease_out_quad(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv
+}
+
+pub struct OverlayState {
+    #[cfg(not(test))]
+    epoch: Instant,
+    focus_handle: FocusHandle,
+    previous_focus: Option<FocusHandle>,
+    progress: f32,
+    from_progress: f32,
+    target_open: bool,
+    started_at_ms: f64,
+    duration_ms: f64,
+    animating: bool,
+    #[cfg(test)]
+    test_time_offset_ms: f64,
+    #[cfg(test)]
+    frames_requested: usize,
+}
+
+impl OverlayState {
+    pub fn new(cx: &mut Context<MainView>) -> Self {
+        Self {
+            #[cfg(not(test))]
+            epoch: Instant::now(),
+            focus_handle: cx.focus_handle(),
+            previous_focus: None,
+            progress: 0.0,
+            from_progress: 0.0,
+            target_open: false,
+            started_at_ms: 0.0,
+            duration_ms: 0.0,
+            animating: false,
+            #[cfg(test)]
+            test_time_offset_ms: 0.0,
+            #[cfg(test)]
+            frames_requested: 0,
+        }
+    }
+
+    fn now_ms(&self) -> f64 {
+        #[cfg(test)]
+        {
+            self.test_time_offset_ms
+        }
+        #[cfg(not(test))]
+        {
+            self.epoch.elapsed().as_secs_f64() * 1000.0
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.target_open
+    }
+
+    pub fn is_mounted(&self) -> bool {
+        self.target_open || self.progress > 0.001
+    }
+
+    pub fn progress(&self) -> f32 {
+        self.progress.clamp(0.0, 1.0)
+    }
+
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
+    }
+
+    pub fn set_previous_focus(&mut self, handle: Option<FocusHandle>) {
+        self.previous_focus = handle;
+    }
+
+    pub fn take_previous_focus(&mut self) -> Option<FocusHandle> {
+        self.previous_focus.take()
+    }
+
+    pub fn open(&mut self, reduce_motion: bool) -> bool {
+        let now_ms = self.now_ms();
+        self.sample(now_ms, reduce_motion);
+        if reduce_motion {
+            let changed =
+                !self.target_open || (self.progress - 1.0).abs() > 0.0001 || self.animating;
+            self.target_open = true;
+            self.progress = 1.0;
+            self.from_progress = 1.0;
+            self.duration_ms = 0.0;
+            self.animating = false;
+            return changed;
+        }
+        if self.target_open {
+            return false;
+        }
+        self.target_open = true;
+        self.from_progress = self.progress;
+        let remaining = (1.0 - self.progress).clamp(0.0, 1.0) as f64;
+        if remaining <= 0.001 {
+            self.progress = 1.0;
+            self.from_progress = 1.0;
+            self.duration_ms = 0.0;
+            self.animating = false;
+        } else {
+            self.duration_ms = (OVERLAY_ENTER_DURATION_MS * remaining).max(16.0);
+            self.started_at_ms = now_ms;
+            self.animating = true;
+        }
+        true
+    }
+
+    pub fn close(&mut self, reduce_motion: bool) -> bool {
+        let now_ms = self.now_ms();
+        self.sample(now_ms, reduce_motion);
+        if reduce_motion {
+            let changed = self.target_open || self.progress > 0.0001 || self.animating;
+            self.target_open = false;
+            self.progress = 0.0;
+            self.from_progress = 0.0;
+            self.duration_ms = 0.0;
+            self.animating = false;
+            return changed;
+        }
+        if !self.target_open {
+            return false;
+        }
+        self.target_open = false;
+        self.from_progress = self.progress;
+        let remaining = self.progress.clamp(0.0, 1.0) as f64;
+        if remaining <= 0.001 {
+            self.progress = 0.0;
+            self.from_progress = 0.0;
+            self.duration_ms = 0.0;
+            self.animating = false;
+        } else {
+            self.duration_ms = (OVERLAY_EXIT_DURATION_MS * remaining).max(16.0);
+            self.started_at_ms = now_ms;
+            self.animating = true;
+        }
+        true
+    }
+
+    pub fn settle_to_target(&mut self) -> bool {
+        let target = if self.target_open { 1.0 } else { 0.0 };
+        let changed = self.animating || (self.progress - target).abs() > 0.0001;
+        self.progress = target;
+        self.from_progress = target;
+        self.duration_ms = 0.0;
+        self.animating = false;
+        changed
+    }
+
+    fn sample(&mut self, now_ms: f64, reduce_motion: bool) -> bool {
+        if reduce_motion {
+            self.settle_to_target();
+            return false;
+        }
+        if !self.animating {
+            return false;
+        }
+        let elapsed = (now_ms - self.started_at_ms).max(0.0);
+        let t = if self.duration_ms <= 0.0 {
+            1.0
+        } else {
+            (elapsed / self.duration_ms).clamp(0.0, 1.0) as f32
+        };
+        let target = if self.target_open { 1.0 } else { 0.0 };
+        if t >= 1.0 {
+            self.progress = target;
+            self.from_progress = target;
+            self.animating = false;
+            return false;
+        }
+        let eased = if self.target_open {
+            ease_out_cubic(t)
+        } else {
+            ease_out_quad(t)
+        };
+        self.progress = self.from_progress + (target - self.from_progress) * eased;
+        true
+    }
+
+    pub fn begin_frame(&mut self, window: &Window, cx: &App) {
+        if !window.is_window_active() || cx.reduce_motion() {
+            self.settle_to_target();
+            return;
+        }
+        let now_ms = self.now_ms();
+        if self.sample(now_ms, false) {
+            #[cfg(test)]
+            {
+                self.frames_requested += 1;
+            }
+            window.request_animation_frame();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_test_clock_ms(&mut self, delta_ms: f64) {
+        self.test_time_offset_ms += delta_ms;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_animating(&self) -> bool {
+        self.animating
+    }
+
+    #[cfg(test)]
+    pub(crate) fn frames_requested(&self) -> usize {
+        self.frames_requested
+    }
+}
+
+fn floating_card_shadows(cx: &App) -> Vec<BoxShadow> {
+    if cx.theme().is_dark() {
+        vec![
+            BoxShadow {
+                color: Hsla::white().opacity(0.06),
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(0.),
+                spread_radius: px(0.),
+                inset: true,
+            },
+            BoxShadow {
+                color: Hsla::black().opacity(0.5),
+                offset: point(px(0.), px(12.)),
+                blur_radius: px(32.),
+                spread_radius: px(-6.),
+                inset: false,
+            },
+            BoxShadow {
+                color: Hsla::black().opacity(0.28),
+                offset: point(px(0.), px(4.)),
+                blur_radius: px(12.),
+                spread_radius: px(-2.),
+                inset: false,
+            },
+        ]
+    } else {
+        vec![
+            BoxShadow {
+                color: Hsla::black().opacity(0.10),
+                offset: point(px(0.), px(12.)),
+                blur_radius: px(32.),
+                spread_radius: px(-6.),
+                inset: false,
+            },
+            BoxShadow {
+                color: Hsla::black().opacity(0.05),
+                offset: point(px(0.), px(4.)),
+                blur_radius: px(12.),
+                spread_radius: px(-2.),
+                inset: false,
+            },
+        ]
+    }
+}
+
+pub(crate) fn render_overlay(
+    view: &MainView,
+    window: &Window,
+    cx: &mut Context<MainView>,
+) -> impl IntoElement {
+    let lang = view.lang();
+    let dark = cx.theme().is_dark();
+    let hairline = cx.theme().border.opacity(if dark { 0.85 } else { 0.9 });
+    let progress = view.optimization_overlay.progress();
+    let slide_x = (1.0 - progress) * OVERLAY_SLIDE_PX;
+    let window_width = f32::from(window.bounds().size.width);
+    let card_width = (window_width - OVERLAY_MARGIN_PX * 2.0).clamp(0.0, OVERLAY_MAX_WIDTH_PX);
+    let scrim_alpha = if dark { 0.42 } else { 0.22 } * progress;
+
+    div()
+        .id("optimization-overlay")
+        .debug_selector(|| "optimization-overlay".into())
+        .absolute()
+        .inset_0()
+        .overflow_hidden()
+        .child(
+            div()
+                .id("optimization-overlay-backdrop")
+                .debug_selector(|| "optimization-overlay-backdrop".into())
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(Hsla::black().opacity(scrim_alpha))
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if event.button == MouseButton::Left {
+                        this.close_optimization(window, cx);
+                    }
+                }))
+                .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation()),
+        )
+        .child(
+            v_flex()
+                .id("optimization-floating-card")
+                .debug_selector(|| "optimization-floating-card".into())
+                .absolute()
+                .top(px(OVERLAY_MARGIN_PX))
+                .bottom(px(OVERLAY_MARGIN_PX))
+                .right(px(OVERLAY_MARGIN_PX - slide_x))
+                .w(px(card_width))
+                .occlude()
+                .tab_group()
+                .opacity(progress)
+                .rounded(px(OVERLAY_RADIUS_PX))
+                .bg(cx.theme().popover)
+                .border_1()
+                .border_color(cx.theme().border)
+                .shadow(floating_card_shadows(cx))
+                .overflow_hidden()
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" && this.optimization_overlay.is_open() {
+                        this.close_optimization(window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .flex_shrink_0()
+                        .h(px(48.))
+                        .px_4()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .border_b_1()
+                        .border_color(hairline)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(15.))
+                                .font_semibold()
+                                .text_color(cx.theme().popover_foreground)
+                                .child(tr(lang, "health.title")),
+                        )
+                        .child(
+                            Button::new("optimization-close")
+                                .debug_selector(|| "optimization-close".into())
+                                .ghost()
+                                .xsmall()
+                                .size(px(28.))
+                                .rounded(px(6.))
+                                .icon(IconName::Close)
+                                .accessibility_label(tr(lang, "common.close"))
+                                .tooltip(tr(lang, "common.close"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_optimization(window, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(view.optimization_panel.clone()),
+                )
+                .focus_trap(
+                    "optimization-floating-card-trap",
+                    view.optimization_overlay.focus_handle(),
+                ),
+        )
+}
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum SubView {
@@ -170,10 +555,10 @@ impl Panel {
     }
 
     fn navigate(&self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
-        window.close_sheet(cx);
         if let Some(view) = self.view.clone() {
-            cx.defer(move |cx| {
+            window.defer(cx, move |window, cx| {
                 let _ = view.update(cx, |view, cx| {
+                    view.close_optimization(window, cx);
                     if page == Page::Settings {
                         view.navigate_to_settings_category(
                             crate::pages::settings::SettingsCategory::Network,
@@ -182,22 +567,11 @@ impl Panel {
                     } else {
                         view.navigate(page, cx);
                     }
+                    view.restore_root_focus(window, cx);
                 });
             });
         }
     }
-}
-
-pub fn status(snapshot: &Snapshot) -> &'static str {
-    summarize(snapshot).title
-}
-
-pub fn status_detail(snapshot: &Snapshot) -> &'static str {
-    summarize(snapshot).detail
-}
-
-pub fn status_severity(snapshot: &Snapshot) -> Severity {
-    summarize(snapshot).severity
 }
 
 impl MainView {
@@ -227,13 +601,35 @@ impl MainView {
                 cx,
             );
         });
-        window.open_sheet(cx, move |sheet, _, _| {
-            sheet
-                .title(tr(lang, "health.title"))
-                .size(px(450.))
-                .p_0()
-                .child(panel.clone())
-        });
+        self.optimization_overlay.open(cx.reduce_motion());
+        if !self
+            .optimization_overlay
+            .focus_handle()
+            .contains_focused(window, cx)
+        {
+            self.optimization_overlay
+                .set_previous_focus(window.focused(cx));
+        }
+        self.optimization_overlay.focus_handle().focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_optimization(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.optimization_overlay.close(cx.reduce_motion()) {
+            let previous_focus = self.optimization_overlay.take_previous_focus();
+            if self
+                .optimization_overlay
+                .focus_handle()
+                .contains_focused(window, cx)
+            {
+                if let Some(previous) = previous_focus {
+                    previous.focus(window, cx);
+                } else {
+                    self.restore_root_focus(window, cx);
+                }
+            }
+            cx.notify();
+        }
     }
 }
 

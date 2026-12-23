@@ -2,6 +2,9 @@
 mod chart;
 use super::number_flow::{NumberFlowState, render_number_flow};
 use crate::appearance::{self, metrics};
+use crate::kubai_icons::{
+    KubaiIconSlot, KubaiIcons, KubaiLineIcon, ToolbarIconSlot, kubai_line_icon,
+};
 use crate::ui::{CoreStatus, Page, UiState};
 use crate::view::MainView;
 use crate::{
@@ -10,9 +13,7 @@ use crate::{
     i18n::{self, Lang, tr},
 };
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, StyledExt as _, h_flex, tooltip::Tooltip, v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use std::collections::VecDeque;
 #[cfg(not(test))]
@@ -192,6 +193,8 @@ pub struct Telemetry {
     memory: Option<MemoryEvent>,
     connections: Option<usize>,
     totals: Option<(u64, u64)>,
+    traffic_revision: u64,
+    reconnecting: bool,
     language: Lang,
 }
 
@@ -202,6 +205,8 @@ impl Telemetry {
             memory: None,
             connections: None,
             totals: None,
+            traffic_revision: 0,
+            reconnecting: false,
             language: Lang::En,
         }
     }
@@ -222,6 +227,8 @@ impl Telemetry {
                         self.history.pop_front();
                     }
                     self.history.push_back(traffic.clone());
+                    self.traffic_revision = self.traffic_revision.wrapping_add(1);
+                    self.reconnecting = false;
                     changed = true;
                 }
                 RealtimeEvent::Memory(memory) => {
@@ -235,12 +242,24 @@ impl Telemetry {
                     self.connections = Some(snapshot.connection_count);
                     self.totals = Some(totals);
                 }
+                RealtimeEvent::Reconnecting { .. } if !self.reconnecting => {
+                    self.reconnecting = true;
+                    changed = true;
+                }
                 _ => {}
             }
         }
         if changed {
             cx.notify();
         }
+    }
+
+    pub fn traffic_revision(&self) -> u64 {
+        self.traffic_revision
+    }
+
+    pub fn is_reconnecting(&self) -> bool {
+        self.reconnecting
     }
 
     pub fn latest_download(&self) -> Option<u64> {
@@ -334,21 +353,25 @@ impl Render for Telemetry {
                 .unwrap_or(0),
         );
         let ticks = [1., 0.5, 0.].map(|fraction| axis.label(fraction));
-        let tick_width = ticks.iter().fold(px(28.), |width, label| {
-            let run = TextRun {
-                len: label.len(),
-                font: window.text_style().font(),
-                ..Default::default()
-            };
-            width.max(
-                window
-                    .text_system()
-                    .shape_line(label.clone().into(), px(12.), &[run], None)
-                    .width()
-                    .ceil()
-                    + px(2.),
-            )
-        });
+        let tick_width = ticks
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(axis.unit))
+            .fold(px(28.), |width, label| {
+                let run = TextRun {
+                    len: label.len(),
+                    font: window.text_style().font(),
+                    ..Default::default()
+                };
+                width.max(
+                    window
+                        .text_system()
+                        .shape_line(SharedString::from(label.to_owned()), px(12.), &[run], None)
+                        .width()
+                        .ceil()
+                        + px(2.),
+                )
+            });
         let maximum = axis.maximum;
         let samples = self.history.clone();
         let colors = [cx.theme().chart_1, cx.theme().chart_2];
@@ -436,6 +459,12 @@ impl Render for Telemetry {
                     .child(
                         div()
                             .id("traffic-scale")
+                            .debug_selector(|| "home-traffic-unit".into())
+                            .w(tick_width)
+                            .flex_shrink_0()
+                            .text_right()
+                            .whitespace_nowrap()
+                            .font_features(appearance::tabular_nums())
                             .child(axis.unit)
                             .tooltip(move |window, cx| {
                                 Tooltip::new(tr(lang, "home.chart_scale")).build(window, cx)
@@ -537,6 +566,7 @@ impl Render for Telemetry {
 pub struct TelemetryKpiStrip {
     telemetry: Entity<Telemetry>,
     view: WeakEntity<MainView>,
+    kubai_icons: Entity<KubaiIcons>,
     lang: Lang,
     primary_latency: PrimaryLatencyState,
     compact: bool,
@@ -560,6 +590,7 @@ impl TelemetryKpiStrip {
     pub fn new(
         telemetry: Entity<Telemetry>,
         view: WeakEntity<MainView>,
+        kubai_icons: Entity<KubaiIcons>,
         cx: &mut Context<Self>,
     ) -> Self {
         let subscription = cx.observe(&telemetry, |this, _, cx| {
@@ -572,6 +603,7 @@ impl TelemetryKpiStrip {
         Self {
             telemetry,
             view,
+            kubai_icons,
             lang: Lang::En,
             primary_latency: PrimaryLatencyState::Unavailable,
             compact: false,
@@ -800,9 +832,19 @@ impl Render for TelemetryKpiStrip {
         let chart_2 = cx.theme().chart_2;
         let mono_font = cx.theme().mono_font_family.clone();
 
+        let dl_slot = KubaiIconSlot::Toolbar(ToolbarIconSlot::HomeKpiDownload);
+        let dl_icon = kubai_line_icon(
+            self.kubai_icons.clone(),
+            dl_slot,
+            KubaiLineIcon::ArrowDown,
+            px(13.),
+            chart_1,
+        )
+        .stroke_width(1.5)
+        .into_any_element();
         let download_cell = kpi_cell(
             "home-kpi-download",
-            Some((IconName::ArrowDown, chart_1)),
+            Some(dl_icon),
             tr(lang, "home.tile.download"),
             &down_rate,
             render_number_flow(
@@ -815,10 +857,27 @@ impl Render for TelemetryKpiStrip {
             ),
             down_sub,
             cx,
-        );
+        )
+        .on_hover(cx.listener(move |this, hovered, window, cx| {
+            let active = window.is_window_active();
+            this.kubai_icons.update(cx, |icons, cx| {
+                icons.set_hovered(dl_slot, KubaiLineIcon::ArrowDown, *hovered, active, cx);
+            });
+            cx.notify();
+        }));
+        let ul_slot = KubaiIconSlot::Toolbar(ToolbarIconSlot::HomeKpiUpload);
+        let ul_icon = kubai_line_icon(
+            self.kubai_icons.clone(),
+            ul_slot,
+            KubaiLineIcon::ArrowUp,
+            px(13.),
+            chart_2,
+        )
+        .stroke_width(1.5)
+        .into_any_element();
         let upload_cell = kpi_cell(
             "home-kpi-upload",
-            Some((IconName::ArrowUp, chart_2)),
+            Some(ul_icon),
             tr(lang, "home.tile.upload"),
             &up_rate,
             render_number_flow(
@@ -831,7 +890,14 @@ impl Render for TelemetryKpiStrip {
             ),
             up_sub,
             cx,
-        );
+        )
+        .on_hover(cx.listener(move |this, hovered, window, cx| {
+            let active = window.is_window_active();
+            this.kubai_icons.update(cx, |icons, cx| {
+                icons.set_hovered(ul_slot, KubaiLineIcon::ArrowUp, *hovered, active, cx);
+            });
+            cx.notify();
+        }));
         let latency_cell = kpi_cell(
             "home-kpi-latency",
             None,
@@ -940,7 +1006,7 @@ impl Render for TelemetryKpiStrip {
 
 fn kpi_cell(
     id: &'static str,
-    icon: Option<(IconName, Hsla)>,
+    icon: Option<AnyElement>,
     label: &'static str,
     value_text: &str,
     value_element: AnyElement,
@@ -968,9 +1034,7 @@ fn kpi_cell(
                 .text_size(px(11.))
                 .font_medium()
                 .text_color(cx.theme().muted_foreground)
-                .when_some(icon, |row, (name, color)| {
-                    row.child(Icon::new(name).size(px(12.)).text_color(color))
-                })
+                .when_some(icon, |row, element| row.child(element))
                 .child(label),
         )
         .child(value_element)

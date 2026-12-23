@@ -7,7 +7,6 @@ pub mod telemetry;
 use super::components::{PageHeader, full_bleed_topbar, status_pill, tag_pill};
 use crate::appearance::{self, metrics};
 use crate::domain::{ProfileSource, ProxyGroup, RunMode};
-use crate::optimization::Severity;
 use crate::pages::settings::SettingsCategory;
 use crate::ui::{CoreStatus, Page, UiAction};
 use crate::{
@@ -15,13 +14,12 @@ use crate::{
     view::MainView,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, Size as ComponentSize,
-    StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     notification::Notification,
     scroll::ScrollableElement as _,
-    spinner::Spinner,
     switch::Switch,
     tooltip::Tooltip,
     v_flex,
@@ -885,45 +883,25 @@ fn visible_route_groups(view: &MainView) -> Vec<&ProxyGroup> {
 
 fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
     let lang = view.lang();
-    let dark = cx.theme().is_dark();
     let proxy_available = view
         .state
         .runtime_settings
         .as_ref()
         .is_some_and(crate::domain::RuntimeSettings::supports_system_proxy)
         || view.state.system_proxy_enabled();
-    let listen_endpoint = view.state.runtime_settings.as_ref().and_then(|settings| {
+    let listen_port = view.state.runtime_settings.as_ref().and_then(|settings| {
         if settings.system_proxy_endpoint.port > 0 {
-            Some((
-                settings.system_proxy_endpoint.host.as_str(),
-                settings.system_proxy_endpoint.port,
-            ))
+            Some(settings.system_proxy_endpoint.port)
         } else {
             settings
                 .system_proxy_socks_endpoint
                 .as_ref()
                 .filter(|ep| ep.port > 0)
-                .map(|ep| (ep.host.as_str(), ep.port))
+                .map(|ep| ep.port)
         }
     });
-    let port_display = listen_endpoint
-        .map(|(host, port)| {
-            let trimmed = host.trim();
-            let unbracketed = trimmed
-                .strip_prefix('[')
-                .and_then(|value| value.strip_suffix(']'))
-                .unwrap_or(trimmed);
-            let display_host = if unbracketed.is_empty() || unbracketed == "0.0.0.0" {
-                "127.0.0.1".to_owned()
-            } else if unbracketed == "::" {
-                "[::1]".to_owned()
-            } else if unbracketed.contains(':') {
-                format!("[{unbracketed}]")
-            } else {
-                unbracketed.to_owned()
-            };
-            format!("{display_host}:{port}")
-        })
+    let port_display = listen_port
+        .map(|port| port.to_string())
         .unwrap_or_else(|| "—".into());
     let proxy_env = view.state.runtime_settings.as_ref().and_then(|settings| {
         let http = (settings.system_proxy_endpoint.port > 0).then_some((
@@ -1033,20 +1011,15 @@ fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
                         .debug_selector(|| "home-proxy-endpoint-row".into())
                         .w_full()
                         .min_w_0()
-                        .h(px(28.))
-                        .px(px(8.))
-                        .gap(px(6.))
+                        .h(px(24.))
+                        .gap_2()
                         .items_center()
                         .justify_between()
-                        .rounded(px(6.))
-                        .bg(cx.theme().muted.opacity(if dark { 0.55 } else { 0.65 }))
-                        .border_1()
-                        .border_color(cx.theme().border.opacity(if dark { 0.65 } else { 0.75 }))
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_xs()
-                                .line_height(px(16.))
+                                .text_sm()
+                                .line_height(px(20.))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(tr(lang, "home.listen_port")),
                         )
@@ -1061,7 +1034,7 @@ fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
                                         .ghost()
                                         .xsmall()
                                         .h(px(22.))
-                                        .px(px(5.))
+                                        .px(px(4.))
                                         .rounded(px(4.))
                                         .cursor_pointer()
                                         .accessibility_label(port_accessible)
@@ -1072,10 +1045,10 @@ fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
                                                 .truncate()
                                                 .font_family(cx.theme().mono_font_family.clone())
                                                 .font_features(appearance::tabular_nums())
-                                                .text_xs()
-                                                .line_height(px(16.))
+                                                .text_sm()
+                                                .line_height(px(20.))
                                                 .font_medium()
-                                                .text_color(if listen_endpoint.is_some() {
+                                                .text_color(if listen_port.is_some() {
                                                     cx.theme().foreground
                                                 } else {
                                                     cx.theme().muted_foreground
@@ -1097,13 +1070,6 @@ fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
                                         .w(px(22.))
                                         .h(px(22.))
                                         .rounded(px(4.))
-                                        .bg(cx.theme().group_box)
-                                        .border_1()
-                                        .border_color(cx.theme().border.opacity(if dark {
-                                            0.75
-                                        } else {
-                                            0.85
-                                        }))
                                         .icon(IconName::Copy)
                                         .accessibility_label(tr(lang, "proxy_env.copy"))
                                         .tooltip(copy_env_tooltip)
@@ -1661,7 +1627,6 @@ fn health_rail(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) -> i
         .items_center()
         .child(test_all_rail_button(view, &batch_state, cx))
         .child(nodes::render_pillar(view, &summary, &batch_state, cx))
-        .child(ai_optimization_rail_button(view, cx))
 }
 
 fn test_all_rail_button(
@@ -1777,297 +1742,4 @@ fn test_all_rail_button(
             )
         }
     }
-}
-
-fn optimization_dot_color(
-    disconnected: bool,
-    status_key: &'static str,
-    severity: Severity,
-    cx: &App,
-) -> Option<Hsla> {
-    if disconnected {
-        return Some(cx.theme().danger);
-    }
-    match severity {
-        Severity::Warning => Some(cx.theme().danger),
-        Severity::Pass => Some(cx.theme().success),
-        Severity::Notice => match status_key {
-            "health.stale" | "health.candidate" | "health.insufficient" => Some(cx.theme().warning),
-            "health.ready" => None,
-            _ => Some(cx.theme().primary),
-        },
-        Severity::Unknown => Some(cx.theme().muted_foreground),
-    }
-}
-
-fn ai_optimization_rail_button(view: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
-    let lang = view.lang();
-    let dark = cx.theme().is_dark();
-    let disconnected = view.state.connection_notice.is_some();
-    let write_pending = view.is_pending(&["optimization_write"]);
-    let pending_start = write_pending && !view.state.optimization.busy();
-    let ai_busy = view.state.optimization.busy() || write_pending;
-    let (status_key, detail_key, severity) = if disconnected {
-        (
-            "health.disconnected",
-            "connection.action_unavailable",
-            Severity::Unknown,
-        )
-    } else if pending_start {
-        (
-            "health.starting",
-            "health.starting_detail",
-            Severity::Notice,
-        )
-    } else {
-        (
-            optimization::status(&view.state.optimization),
-            optimization::status_detail(&view.state.optimization),
-            optimization::status_severity(&view.state.optimization),
-        )
-    };
-    let status_dot = optimization_dot_color(disconnected, status_key, severity, cx);
-    let show_popover = view.home_overlay.active() == Some(HomePopoverKind::Optimization);
-    let popover_frame = view
-        .home_overlay
-        .popover_frame(HomePopoverKind::Optimization);
-    let ai_slot = crate::kubai_icons::KubaiIconSlot::Toolbar(
-        crate::kubai_icons::ToolbarIconSlot::HomeAiOptimize,
-    );
-    let ai_icon = crate::kubai_icons::KubaiLineIcon::Sparkles;
-    let ai_hovered = view.kubai_icons.read(cx).is_hovered(ai_slot)
-        || view.home_overlay.is_hovered(HomePopoverKind::Optimization);
-    let icons_for_hover = view.kubai_icons.clone();
-    let bounds_cell = view
-        .home_overlay
-        .trigger_bounds(HomePopoverKind::Optimization);
-    let bounds_tracker = canvas(
-        |_, _, _| (),
-        move |bounds, _, _, _| {
-            bounds_cell.set(Some(bounds));
-        },
-    )
-    .absolute()
-    .size_full();
-
-    let ai_button_base = Button::new("home-health-report")
-        .debug_selector(|| "home-health-report".into())
-        .ghost()
-        .small()
-        .size(px(30.))
-        .rounded(px(15.))
-        .bg(if ai_hovered || show_popover || ai_busy {
-            cx.theme().accent
-        } else {
-            cx.theme().group_box
-        })
-        .border_1()
-        .border_color(if ai_hovered || show_popover || ai_busy {
-            cx.theme().primary.opacity(0.75)
-        } else {
-            cx.theme().border.opacity(if dark { 0.8 } else { 0.9 })
-        })
-        .text_color(if ai_hovered || show_popover {
-            cx.theme().accent_foreground
-        } else {
-            cx.theme().primary
-        })
-        .accessibility_label(tr(lang, "health.title"))
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.open_optimization(false, window, cx);
-        }));
-    let ai_button = if ai_busy {
-        // Keep the button clickable while checking/optimizing so users can open
-        // the diagnostic Sheet to inspect progress or cancel.
-        ai_button_base
-            .px_0()
-            .child(Spinner::new().with_size(ComponentSize::Size(px(15.))))
-    } else {
-        crate::kubai_icons::kubai_button_content(
-            ai_button_base,
-            view.kubai_icons.clone(),
-            ai_slot,
-            ai_icon,
-            px(15.),
-            None,
-            false,
-            false,
-        )
-    };
-
-    div()
-        .id("home-optimization-trigger")
-        .relative()
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .on_hover(cx.listener(move |this, hovered, window, cx| {
-            let active = window.is_window_active();
-            icons_for_hover.update(cx, |icons, cx| {
-                icons.set_hovered_interactive(ai_slot, ai_icon, *hovered, active, !ai_busy, cx);
-            });
-            if active {
-                this.home_overlay
-                    .set_trigger_hovered(HomePopoverKind::Optimization, *hovered, cx);
-            }
-        }))
-        .child(bounds_tracker)
-        .child(div().relative().size(px(30.)).child(ai_button).when_some(
-            status_dot.filter(|_| !ai_busy),
-            |wrap, dot_color| {
-                wrap.child(
-                    div()
-                        .debug_selector(|| "home-health-status-dot".into())
-                        .absolute()
-                        .top(px(0.))
-                        .right(px(0.))
-                        .size(px(8.))
-                        .rounded(px(4.))
-                        .bg(dot_color)
-                        .border_1()
-                        .border_color(cx.theme().background),
-                )
-            },
-        ))
-        .when(popover_frame.mounted, |slot| {
-            slot.child(
-                div().absolute().bottom_0().left_0().size_0().child(
-                    deferred(
-                        anchored()
-                            .anchor(Anchor::BottomRight)
-                            .offset(point(px(4.), px(0.)))
-                            .snap_to_window_with_margin(Edges::all(px(12.)))
-                            .child(optimization_popover_card(
-                                view,
-                                status_key,
-                                detail_key,
-                                status_dot.unwrap_or(cx.theme().primary),
-                                popover_frame,
-                                cx,
-                            )),
-                    )
-                    .with_priority(
-                        view.home_overlay
-                            .popover_priority(HomePopoverKind::Optimization),
-                    ),
-                ),
-            )
-        })
-}
-
-fn optimization_popover_card(
-    view: &MainView,
-    status_key: &'static str,
-    detail_key: &'static str,
-    dot_color: Hsla,
-    popover_frame: PopoverFrame,
-    cx: &mut Context<MainView>,
-) -> impl IntoElement {
-    let lang = view.lang();
-    let dark = cx.theme().is_dark();
-    let hairline = cx.theme().border.opacity(if dark { 0.8 } else { 0.9 });
-    let trigger_bounds = view
-        .home_overlay
-        .trigger_bounds(HomePopoverKind::Optimization);
-    let allows_hover = view
-        .home_overlay
-        .allows_popover_hover(HomePopoverKind::Optimization);
-
-    div()
-        .id("home-optimization-popover-bridge")
-        .pr(px(12.))
-        .when(allows_hover, |bridge| {
-            bridge.on_hover(cx.listener(|this, hovered, window, cx| {
-                if window.is_window_active() {
-                    this.home_overlay.set_popover_hovered(
-                        HomePopoverKind::Optimization,
-                        *hovered,
-                        cx,
-                    );
-                }
-            }))
-        })
-        .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-            if this.home_overlay.active() == Some(HomePopoverKind::Optimization)
-                && !trigger_bounds
-                    .get()
-                    .is_some_and(|bounds| bounds.contains(&event.position))
-                && this.home_overlay.close_animated(cx)
-            {
-                cx.notify();
-            }
-        }))
-        .child(
-            v_flex()
-                .id("home-optimization-popover")
-                .debug_selector(|| "home-optimization-popover".into())
-                .relative()
-                .left(px(popover_frame.slide_x_px))
-                .opacity(popover_frame.opacity)
-                .w(px(300.))
-                .p(px(14.))
-                .gap(px(8.))
-                .rounded(px(metrics::PANEL_RADIUS))
-                .bg(cx.theme().popover)
-                .border_1()
-                .border_color(cx.theme().border)
-                .shadow(appearance::panel_shadows(cx))
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .size(px(7.))
-                                .flex_shrink_0()
-                                .rounded(px(3.5))
-                                .bg(dot_color),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(tr(lang, "health.title")),
-                        ),
-                )
-                .child(
-                    div()
-                        .debug_selector(|| "home-optimization-status-title".into())
-                        .text_sm()
-                        .line_height(px(20.))
-                        .font_semibold()
-                        .whitespace_normal()
-                        .text_color(cx.theme().popover_foreground)
-                        .child(tr(lang, status_key)),
-                )
-                .child(
-                    div()
-                        .debug_selector(|| "home-optimization-status-detail".into())
-                        .text_xs()
-                        .line_height(px(18.))
-                        .whitespace_normal()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(tr(lang, detail_key)),
-                )
-                .child(
-                    h_flex()
-                        .pt(px(8.))
-                        .border_t_1()
-                        .border_color(hairline)
-                        .justify_end()
-                        .child(
-                            Button::new("home-optimization-open-report")
-                                .debug_selector(|| "home-optimization-open-report".into())
-                                .xsmall()
-                                .ghost()
-                                .label(tr(lang, "home.optimization_view_report"))
-                                .child(Icon::new(IconName::ChevronRight).xsmall())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_optimization(false, window, cx);
-                                })),
-                        ),
-                ),
-        )
 }

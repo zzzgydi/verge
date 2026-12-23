@@ -39,22 +39,14 @@ pub(super) struct Verdict {
     pub title: &'static str,
     pub detail: &'static str,
     pub next: Next,
-    pub severity: Severity,
     pub state: VisualState,
 }
 
-fn verdict(
-    title: &'static str,
-    detail: &'static str,
-    next: Next,
-    severity: Severity,
-    state: VisualState,
-) -> Verdict {
+fn verdict(title: &'static str, detail: &'static str, next: Next, state: VisualState) -> Verdict {
     Verdict {
         title,
         detail,
         next,
-        severity,
         state,
     }
 }
@@ -351,31 +343,13 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
     use VisualState::*;
     match snapshot.phase {
         Phase::Checking => {
-            return verdict(
-                "health.checking",
-                "health.checking_detail",
-                None,
-                Notice,
-                Running,
-            );
+            return verdict("health.checking", "health.checking_detail", None, Running);
         }
         Phase::Optimizing => {
-            return verdict(
-                "health.comparing",
-                "health.comparing_detail",
-                None,
-                Notice,
-                Running,
-            );
+            return verdict("health.comparing", "health.comparing_detail", None, Running);
         }
         Phase::Verifying => {
-            return verdict(
-                "health.verifying",
-                "health.verifying_detail",
-                None,
-                Notice,
-                Running,
-            );
+            return verdict("health.verifying", "health.verifying_detail", None, Running);
         }
         Phase::Idle => {}
     }
@@ -394,7 +368,6 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
             "health.uncertain",
             "health.uncertain_detail",
             Proxies,
-            Warning,
             Fault,
         );
     }
@@ -404,54 +377,38 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
                 "health.incomplete",
                 "health.incomplete_detail",
                 Check,
-                Unknown,
                 Attention,
             );
         }
-        return verdict("health.ready", "health.ready_detail", Check, Notice, Ready);
+        return verdict("health.ready", "health.ready_detail", Check, Ready);
     };
     if r.cancelled {
         return verdict(
             "health.cancelled",
             "health.cancelled_detail",
             Check,
-            Notice,
             Attention,
         );
     }
     if finding(r, "stale").is_some() {
-        return verdict(
-            "health.stale",
-            "health.stale_detail",
-            Check,
-            Notice,
-            Attention,
-        );
+        return verdict("health.stale", "health.stale_detail", Check, Attention);
     }
     if finding(r, "profile").is_some_and(|f| f.severity == Unknown) {
         return verdict(
             "health.no_profile",
             "health.no_profile_detail",
             Profiles,
-            Warning,
             Fault,
         );
     }
     if finding(r, "core").is_some_and(|f| f.severity == Warning) {
-        return verdict(
-            "health.core_down",
-            "health.core_down_detail",
-            Check,
-            Warning,
-            Fault,
-        );
+        return verdict("health.core_down", "health.core_down_detail", Check, Fault);
     }
     if finding(r, "system_proxy").is_some_and(|f| f.severity == Warning) {
         return verdict(
             "health.proxy_mismatch",
             "health.proxy_mismatch_detail",
             Network,
-            Warning,
             Fault,
         );
     }
@@ -460,7 +417,6 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
             "health.tun_problem",
             "health.tun_problem_detail",
             Network,
-            Warning,
             Fault,
         );
     }
@@ -469,7 +425,6 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
             "health.tun_problem",
             "health.tun_problem_detail",
             Network,
-            Warning,
             Fault,
         );
     }
@@ -478,7 +433,6 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
             "health.config_problem",
             "health.config_problem_detail",
             Profiles,
-            Warning,
             Fault,
         );
     }
@@ -487,7 +441,6 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
             "health.incomplete",
             "health.incomplete_detail",
             Check,
-            Unknown,
             Attention,
         );
     }
@@ -496,18 +449,11 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
             "health.candidate",
             "health.candidate_detail",
             Review,
-            Notice,
             Attention,
         );
     }
     if r.outcome.as_deref() == Some("optimization.applied") {
-        return verdict(
-            "health.switched",
-            "health.switched_detail",
-            None,
-            Pass,
-            Healthy,
-        );
+        return verdict("health.switched", "health.switched_detail", None, Healthy);
     }
     if matches!(
         r.outcome.as_deref(),
@@ -517,7 +463,6 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
             "health.not_fixed",
             "health.not_fixed_detail",
             Compare,
-            Warning,
             Fault,
         );
     }
@@ -527,7 +472,6 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
                 "health.no_candidate",
                 "health.no_candidate_detail",
                 Proxies,
-                Warning,
                 Fault,
             );
         }
@@ -536,7 +480,6 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
                 "health.insufficient",
                 "health.insufficient_detail",
                 Check,
-                Notice,
                 Attention,
             );
         }
@@ -552,7 +495,6 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
             "health.probe_problem",
             "health.probe_problem_detail",
             if r.groups.is_empty() { Check } else { Compare },
-            Warning,
             Fault,
         );
     }
@@ -561,25 +503,17 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
             "health.log_problem",
             "health.log_problem_detail",
             Logs,
-            Warning,
             Attention,
         );
     }
     if finding(r, "direct_mode").is_some() {
-        return verdict(
-            "health.direct",
-            "health.direct_detail",
-            Network,
-            Notice,
-            Attention,
-        );
+        return verdict("health.direct", "health.direct_detail", Network, Attention);
     }
     if finding(r, "probes_disabled").is_some() {
         return verdict(
             "health.local_only",
             "health.local_only_detail",
             Probe,
-            Notice,
             Attention,
         );
     }
@@ -599,7 +533,6 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
                 "health.reachable_detail"
             },
             None,
-            Pass,
             Healthy,
         );
     }
@@ -607,7 +540,6 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
         "health.incomplete",
         "health.incomplete_detail",
         Check,
-        Unknown,
         Attention,
     )
 }
@@ -640,7 +572,7 @@ mod tests {
             ("probes_disabled", Severity::Unknown),
         ]);
         assert_eq!(summarize(&local).next, Next::Probe);
-        assert_ne!(summarize(&local).severity, Severity::Pass);
+        assert_ne!(summarize(&local).state, VisualState::Healthy);
         for (code, severity, next) in [
             ("profile", Severity::Unknown, Next::Profiles),
             ("core", Severity::Warning, Next::Check),
@@ -684,7 +616,7 @@ mod tests {
             let verdict = summarize(&snapshot);
             assert_eq!(verdict.title, title);
             assert_eq!(verdict.next, next);
-            assert_ne!(verdict.severity, Severity::Pass);
+            assert_ne!(verdict.state, VisualState::Healthy);
         }
     }
 
@@ -753,7 +685,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(verdict.title, "health.insufficient");
-        assert_ne!(verdict.severity, Severity::Pass);
+        assert_ne!(verdict.state, VisualState::Healthy);
     }
 
     #[test]
@@ -774,7 +706,7 @@ mod tests {
         });
         assert_eq!(nodes(r).len(), 1);
         assert_eq!(nodes(r)[0].1[0].unwrap().delay_ms, Some(23));
-        assert_ne!(summarize(&s).severity, Severity::Pass);
+        assert_ne!(summarize(&s).state, VisualState::Healthy);
         s.report.as_mut().unwrap().measurements.push(Measurement {
             node: "a".into(),
             target: 1,

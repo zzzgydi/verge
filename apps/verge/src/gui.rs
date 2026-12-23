@@ -334,6 +334,8 @@ pub fn run() {
                             let _ = weak_view.update_in(cx, |view, _, cx| {
                                 view.telemetry
                                     .update(cx, |telemetry, cx| telemetry.apply(&events, cx));
+                                let was_offline =
+                                    view.state.core_status == crate::ui::CoreStatus::Offline;
                                 let mut redraw = false;
                                 let mut connections_updated = false;
                                 let mut reconnecting = false;
@@ -354,12 +356,17 @@ pub fn run() {
                                     };
                                     view.state.apply_realtime(event);
                                 }
+                                let recovered = was_offline
+                                    && view.state.core_status == crate::ui::CoreStatus::Running;
+                                if recovered {
+                                    redraw = true;
+                                }
                                 if connections_updated
                                     && view.state.page == crate::ui::Page::Connections
                                 {
                                     view.sync_connections(cx);
                                 }
-                                if reconnecting {
+                                if reconnecting || recovered {
                                     view.sync_proxies(cx);
                                 }
                                 if redraw {

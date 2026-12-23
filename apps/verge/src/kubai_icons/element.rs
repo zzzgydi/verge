@@ -37,7 +37,8 @@ pub enum ToolbarIconSlot {
     HomeDiagnostics,
     HomeTestAll,
     HomePopoverTestAll,
-    HomeAiOptimize,
+    HomeKpiDownload,
+    HomeKpiUpload,
     ProxiesRefresh,
     ProxiesTestAll,
     ProxiesPopoverTestGroup,
@@ -73,7 +74,6 @@ pub enum ProxyGroupActionSlot {
 pub enum KubaiIconSlot {
     SidebarNav(Page),
     SidebarToggle,
-    TitlebarTheme,
     SettingsTab(SettingsCategory),
     Toolbar(ToolbarIconSlot),
     ProxyGroupAction(usize, ProxyGroupActionSlot),
@@ -887,9 +887,10 @@ mod tests {
             gpui_kit::base::test_support::snapshots(window)
                 .into_iter()
                 .find(|element| element.visible() && element.path().contains(&ElementId::from(id)))
-                .unwrap_or_else(|| panic!("expected visible element `{id}`"))
-                .bounds()
+                .map(|element| element.bounds())
         })
+        .or_else(|| cx.debug_bounds(id))
+        .unwrap_or_else(|| panic!("expected visible element `{id}`"))
     }
 
     #[gpui_kit::test]
@@ -1249,92 +1250,54 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn titlebar_theme_switch_sun_moon_resets_playback_origin_and_preserves_hover(
-        cx: &mut TestAppContext,
-    ) {
+    fn home_kpi_arrow_hover_plays_once_and_respects_reduce_motion(cx: &mut TestAppContext) {
         let (view, cx) = open_test_main_view(cx, false);
         let icons = cx.read_entity(&view, |main, _| main.kubai_icons.clone());
 
-        // Seed application settings in Light theme so titlebar shows Sun.
-        cx.update(|window, app| {
-            view.update(app, |main, cx| {
-                let settings = crate::domain::ApplicationSettings {
-                    theme: crate::domain::ThemePreference::Light,
-                    ..Default::default()
-                };
-                main.state.application_settings =
-                    Some(crate::domain::ApplicationSettingsSnapshot {
-                        settings,
-                        data_directory: String::new(),
-                        app_version: None,
-                        network_scene_status: crate::domain::NetworkSceneStatus::default(),
-                    });
-                main.sync_theme(window, cx);
-                cx.notify();
-            });
-        });
-        cx.run_until_parked();
+        let dl_bounds = bounds_for_id(cx, "home-kpi-download");
+        let ul_bounds = bounds_for_id(cx, "home-kpi-upload");
+        let dl_slot = KubaiIconSlot::Toolbar(ToolbarIconSlot::HomeKpiDownload);
+        let ul_slot = KubaiIconSlot::Toolbar(ToolbarIconSlot::HomeKpiUpload);
 
-        let theme_bounds = bounds_for_id(cx, "theme-toggle");
-        cx.simulate_mouse_move(theme_bounds.center(), None, Modifiers::default());
+        assert!(!cx.read_entity(&icons, |state, _| state.is_slot_animating(dl_slot)));
+        assert!(!cx.read_entity(&icons, |state, _| state.is_slot_animating(ul_slot)));
+
+        // Hover download KPI cell -> triggers ArrowDown once.
+        cx.simulate_mouse_move(dl_bounds.center(), None, Modifiers::default());
         cx.run_until_parked();
         assert!(cx.read_entity(&icons, |state, _| {
-            state.is_hovered(KubaiIconSlot::TitlebarTheme)
-                && state.is_slot_animating(KubaiIconSlot::TitlebarTheme)
+            state.is_hovered(dl_slot) && state.is_slot_animating(dl_slot)
         }));
 
+        // Advance past duration -> settles to idle (0% CPU) even while still hovered.
         cx.update(|window, app| {
-            icons.update(app, |state, _| state.advance_test_clock_ms(260.0));
+            icons.update(app, |state, _| state.advance_test_clock_ms(2000.0));
             let _ = window.simulate_next_frame(app);
         });
         cx.run_until_parked();
-        let before_switch = cx
-            .read_entity(&icons, |state, _| {
-                state.slot_elapsed_ms(KubaiIconSlot::TitlebarTheme)
-            })
-            .expect("Sun should be mid-motion");
-        assert!(before_switch >= 250.0);
-
-        // Clicking theme-toggle before the daemon confirms must not prematurely mutate
-        // the slot icon or restart playback while application_settings is unchanged.
-        cx.simulate_click(theme_bounds.center(), Modifiers::default());
-        cx.run_until_parked();
-        let before_daemon_confirm = cx
-            .read_entity(&icons, |state, _| {
-                state.slot_elapsed_ms(KubaiIconSlot::TitlebarTheme)
-            })
-            .expect("Sun should keep its ongoing playback until settings commit");
         assert!(
-            before_daemon_confirm >= before_switch,
-            "unconfirmed theme click must not prematurely reset playback (was {before_switch}ms, got {before_daemon_confirm}ms)"
+            !cx.read_entity(&icons, |state, _| state.is_slot_animating(dl_slot)),
+            "ArrowDown hover motion must play once and settle to 0% idle CPU"
         );
 
-        // Switch theme preference Light -> Dark (Sun -> Moon) while cursor stays hovered.
+        // Hover upload KPI cell -> triggers ArrowUp once.
+        cx.simulate_mouse_move(ul_bounds.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.read_entity(&icons, |state, _| {
+            state.is_hovered(ul_slot) && state.is_slot_animating(ul_slot)
+        }));
+
+        // Reduced motion disables KPI arrow playback completely.
         cx.update(|window, app| {
-            view.update(app, |main, cx| {
-                if let Some(snapshot) = main.state.application_settings.as_mut() {
-                    snapshot.settings.theme = crate::domain::ThemePreference::Dark;
-                }
-                main.sync_theme(window, cx);
-                cx.notify();
-            });
+            app.set_reduce_motion(true);
+            let _ = window.simulate_next_frame(app);
         });
         cx.run_until_parked();
-
-        let (hovered_after, elapsed_after) = cx.read_entity(&icons, |state, _| {
-            (
-                state.is_hovered(KubaiIconSlot::TitlebarTheme),
-                state.slot_elapsed_ms(KubaiIconSlot::TitlebarTheme),
-            )
-        });
+        cx.simulate_mouse_move(dl_bounds.center(), None, Modifiers::default());
+        cx.run_until_parked();
         assert!(
-            hovered_after,
-            "hover state must survive Sun -> Moon icon identity switch"
-        );
-        let restarted_ms = elapsed_after.expect("Moon must replay from 0ms while hovered");
-        assert!(
-            restarted_ms < 80.0,
-            "switched Moon icon must restart near 0ms instead of inheriting {before_switch}ms (got {restarted_ms}ms)"
+            !cx.read_entity(&icons, |state, _| state.is_slot_animating(dl_slot)),
+            "reduce_motion must keep KPI arrow icons static"
         );
     }
 

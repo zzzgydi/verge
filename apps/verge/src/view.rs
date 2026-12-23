@@ -74,8 +74,10 @@ pub struct SheetState {
 pub struct MainView {
     pub state: UiState,
     pub optimization_panel: Entity<pages::home::optimization::Panel>,
+    pub optimization_overlay: pages::home::optimization::OverlayState,
     pub telemetry: Entity<pages::home::telemetry::Telemetry>,
     pub telemetry_kpi: Entity<pages::home::telemetry::TelemetryKpiStrip>,
+    pub sidebar_traffic: Entity<navigation::SidebarTrafficStrip>,
     pub pipeline_beam: Entity<pages::home::pipeline_beam::PipelineBeam>,
     pub home_overlay: pages::home::HomeOverlayState,
     pub requests: mpsc::SyncSender<UiRequestEnvelope>,
@@ -139,7 +141,6 @@ pub struct MainView {
     pub(crate) kubai_icons: Entity<crate::kubai_icons::KubaiIcons>,
     sidebar_collapsed: bool,
     applied_theme: Option<ThemeMode>,
-    applied_theme_preference: Option<ThemePreference>,
     /// 已同步进日志缓冲输入框的值；外部变更（如导入设置）与输入框不一致时回填。
     log_limit_applied: Option<u16>,
     /// 已同步进全局快捷键输入框的值，语义同 `log_limit_applied`。
@@ -186,6 +187,7 @@ impl MainView {
                 }
                 dismissed |= view.connections_inspector.settle_to_target();
                 dismissed |= view.log_drawer.settle_inactive();
+                dismissed |= view.optimization_overlay.settle_to_target();
                 if dismissed {
                     cx.notify();
                 }
@@ -208,8 +210,16 @@ impl MainView {
         let kubai_icons_subscription = cx.observe(&kubai_icons, |_, _, cx| cx.notify());
         let telemetry = cx.new(|_| pages::home::telemetry::Telemetry::new());
         let telemetry_kpi = cx.new(|cx| {
-            pages::home::telemetry::TelemetryKpiStrip::new(telemetry.clone(), actions.clone(), cx)
+            pages::home::telemetry::TelemetryKpiStrip::new(
+                telemetry.clone(),
+                actions.clone(),
+                kubai_icons.clone(),
+                cx,
+            )
         });
+        let sidebar_traffic =
+            cx.new(|cx| navigation::SidebarTrafficStrip::new(telemetry.clone(), cx));
+        let optimization_overlay = pages::home::optimization::OverlayState::new(cx);
         let pipeline_beam =
             cx.new(|_| pages::home::pipeline_beam::PipelineBeam::new(initial_window_active));
         let proxy_page = cx.new(|cx| {
@@ -318,8 +328,10 @@ impl MainView {
         Self {
             state: UiState::default(),
             optimization_panel: cx.new(|_| pages::home::optimization::Panel::default()),
+            optimization_overlay,
             telemetry,
             telemetry_kpi,
+            sidebar_traffic,
             pipeline_beam,
             home_overlay: pages::home::HomeOverlayState::default(),
             requests,
@@ -389,7 +401,6 @@ impl MainView {
             kubai_icons,
             sidebar_collapsed: false,
             applied_theme: None,
-            applied_theme_preference: None,
             log_limit_applied: None,
             global_hotkey_applied: None,
             placeholders_lang: Some(lang),
@@ -1104,11 +1115,15 @@ impl MainView {
         if page != Page::Logs {
             self.log_drawer.reset_closed();
         }
+        self.optimization_overlay.close(cx.reduce_motion());
         self.pipeline_beam.update(cx, |beam, cx| {
             beam.set_on_home(page == Page::Home, cx);
         });
         self.telemetry_kpi.update(cx, |kpi, cx| {
             kpi.set_on_home(page == Page::Home, cx);
+        });
+        self.sidebar_traffic.update(cx, |strip, cx| {
+            strip.set_visible(page != Page::Home, cx);
         });
         self.kubai_icons.update(cx, |icons, cx| {
             if changing_page {
@@ -1147,6 +1162,10 @@ impl MainView {
         self.navigate(Page::Settings, cx);
     }
 
+    pub(crate) fn restore_root_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+    }
+
     /// 刷新当前页；连接与日志内容走实时推送，日志页另刷新最低日志等级。
     pub(crate) fn refresh_current_page(&mut self, cx: &mut Context<Self>) {
         match self.state.page {
@@ -1169,25 +1188,6 @@ impl MainView {
             .application_settings
             .as_ref()
             .map_or(ThemePreference::System, |snapshot| snapshot.settings.theme);
-        if let Some(previous) = self.applied_theme_preference
-            && previous != preference
-        {
-            let next_icon = match preference {
-                ThemePreference::System => crate::kubai_icons::KubaiLineIcon::Palette,
-                ThemePreference::Light => crate::kubai_icons::KubaiLineIcon::Sun,
-                ThemePreference::Dark => crate::kubai_icons::KubaiLineIcon::Moon,
-            };
-            self.kubai_icons.update(cx, |icons, cx| {
-                icons.trigger_play(
-                    crate::kubai_icons::KubaiIconSlot::TitlebarTheme,
-                    next_icon,
-                    cx,
-                );
-            });
-        }
-        if self.state.application_settings.is_some() {
-            self.applied_theme_preference = Some(preference);
-        }
         let mode = match preference {
             ThemePreference::Light => ThemeMode::Light,
             ThemePreference::Dark => ThemeMode::Dark,
@@ -1200,20 +1200,6 @@ impl MainView {
             self.kubai_icons.update(cx, |icons, _| icons.clear_cache());
         }
     }
-
-    /// 侧边栏底部的主题切换按钮：System → Light → Dark 循环。
-    pub(crate) fn cycle_theme(&mut self, cx: &mut Context<Self>) {
-        let Some(snapshot) = self.state.application_settings.clone() else {
-            return;
-        };
-        let mut settings = snapshot.settings;
-        settings.theme = match settings.theme {
-            ThemePreference::System => ThemePreference::Light,
-            ThemePreference::Light => ThemePreference::Dark,
-            ThemePreference::Dark => ThemePreference::System,
-        };
-        self.dispatch(UiAction::UpdateSettings(settings), cx);
-    }
 }
 
 impl Render for MainView {
@@ -1221,10 +1207,13 @@ impl Render for MainView {
         self.kubai_icons.update(cx, |icons, cx| {
             icons.begin_frame(window, cx);
         });
+        self.optimization_overlay.begin_frame(window, cx);
+        let optimization_open = self.optimization_overlay.is_open();
         let page = self.state.page;
         let is_home = page == Page::Home;
         if page != Page::Home
             || !window.is_window_active()
+            || optimization_open
             || gpui_kit::component::WindowExt::has_active_sheet(window, cx)
         {
             self.home_overlay.dismiss_all();
@@ -1240,10 +1229,11 @@ impl Render for MainView {
                 .sync_viewport(narrow, cx.reduce_motion());
             self.connections_inspector.begin_frame(window, cx);
         }
-        if (page != Page::Proxies
-            || !window.is_window_active()
-            || gpui_kit::component::WindowExt::has_active_sheet(window, cx))
-            && self.proxy_page.read(cx).has_active_overlay()
+        if self.proxy_page.read(cx).has_active_overlay()
+            && (page != Page::Proxies
+                || !window.is_window_active()
+                || optimization_open
+                || gpui_kit::component::WindowExt::has_active_sheet(window, cx))
         {
             self.proxy_page.update(cx, |page, _| page.dismiss_overlay());
         }
@@ -1303,8 +1293,15 @@ impl Render for MainView {
 
         h_flex()
             .id("verge-root")
+            .relative()
             .key_context("Verge")
             .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && this.optimization_overlay.is_open() {
+                    this.close_optimization(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(|_: &crate::gui::CloseWindow, window, _| window.remove_window())
             .on_action(cx.listener(|this, _: &GoToHome, _, cx| this.navigate(Page::Home, cx)))
             .on_action(cx.listener(|this, _: &GoToProxies, _, cx| this.navigate(Page::Proxies, cx)))
@@ -1390,5 +1387,8 @@ impl Render for MainView {
                             )),
                     ),
             )
+            .when(self.optimization_overlay.is_mounted(), |root| {
+                root.child(pages::home::optimization::render_overlay(self, window, cx))
+            })
     }
 }
