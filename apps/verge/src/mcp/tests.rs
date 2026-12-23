@@ -1,0 +1,2571 @@
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use reqwest::blocking::Client;
+use serde_json::{Value, json};
+use url::Url;
+
+use crate::{
+    config::FileMcpStore,
+    domain::{
+        AppError, ErrorCode, MCP_SCOPE_READ, MCP_SCOPE_WRITE, McpAccessMode, McpAuditEntry,
+        McpSettings, RunMode,
+    },
+};
+
+use super::{
+    McpServerHandle,
+    backend::{
+        BoxFutureResult, McpActiveProfileSummary, McpAddRuleOutput, McpBackend,
+        McpCloseConnectionsOutput, McpConnectionEntry, McpConnectionsOutput, McpDelayTestOutput,
+        McpDiagnosticsReportOutput, McpDoctorFinding, McpDoctorOutput, McpExplainRuleOutput,
+        McpGroupDelayItem, McpGroupDelayOutput, McpLogItem, McpLogsOutput, McpMergeApplyOutput,
+        McpMergeKeyChange, McpMergePreviewOutput, McpProfileSummary, McpProfilesOutput,
+        McpProxiesOutput, McpProxyGroupSummary, McpProxyNodeSummary, McpRuleCountBucket,
+        McpRuleItem, McpRulesOutput, McpRulesSummaryOutput, McpSelectFastestProxyOutput,
+        McpSelectProxyOutput, McpSetModeOutput, McpStatusOutput, McpSwitchProfileOutput,
+        McpTailscaleStatusOutput, McpUpdateProfileOutput,
+    },
+    security::{
+        CimdClientMetadata, pkce_s256_challenge, validate_cimd_client_id_url,
+        validate_cimd_document, validate_redirect_uri,
+    },
+    state::{AuthContext, McpSharedState},
+};
+
+fn temp_data_dir(tag: &str) -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("verge-mcp-test-{tag}-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn http_client() -> Client {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap()
+}
+
+struct MockState {
+    mode: String,
+    selected_proxy: String,
+    active_profile_id: String,
+    closed_connections: Vec<String>,
+    pinned_rules: Vec<String>,
+    merged_yamls: Vec<String>,
+    profile_refreshes: usize,
+}
+
+struct MockBackend {
+    inner: Mutex<MockState>,
+}
+
+impl MockBackend {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(MockState {
+                mode: "rule".into(),
+                selected_proxy: "HK-01".into(),
+                active_profile_id: "sub_main".into(),
+                closed_connections: Vec::new(),
+                pinned_rules: Vec::new(),
+                merged_yamls: Vec::new(),
+                profile_refreshes: 0,
+            }),
+        }
+    }
+}
+
+impl McpBackend for MockBackend {
+    fn status(&self) -> BoxFutureResult<McpStatusOutput> {
+        let st = self.inner.lock().unwrap();
+        let out = McpStatusOutput {
+            core_running: true,
+            core_version: Some("1.19.1".into()),
+            core_error: None,
+            mode: Some(st.mode.clone()),
+            mixed_port: Some(7897),
+            allow_lan: Some(false),
+            system_proxy_enabled: Some(true),
+            tun_enabled: false,
+            active_profile: Some(McpActiveProfileSummary {
+                id: st.active_profile_id.clone(),
+                name: "Primary Subscription".into(),
+            }),
+            profile_count: 2,
+        };
+        Box::pin(async move { Ok(out) })
+    }
+
+    fn proxies(&self) -> BoxFutureResult<McpProxiesOutput> {
+        let selected = self.inner.lock().unwrap().selected_proxy.clone();
+        let out = McpProxiesOutput {
+            groups: vec![McpProxyGroupSummary {
+                name: "PROXY".into(),
+                kind: "Selector".into(),
+                selected: Some(selected),
+                member_count: 2,
+                members: vec![
+                    McpProxyNodeSummary {
+                        name: "HK-01".into(),
+                        kind: "Trojan".into(),
+                        delay_ms: Some(45),
+                    },
+                    McpProxyNodeSummary {
+                        name: "SG-01".into(),
+                        kind: "VLESS".into(),
+                        delay_ms: Some(28),
+                    },
+                ],
+            }],
+        };
+        Box::pin(async move { Ok(out) })
+    }
+
+    fn connections(
+        &self,
+        host: Option<String>,
+        _chain: Option<String>,
+        limit: usize,
+    ) -> BoxFutureResult<McpConnectionsOutput> {
+        let mut items = vec![
+            McpConnectionEntry {
+                id: "conn-1".into(),
+                network: "tcp".into(),
+                host: "api.github.com".into(),
+                destination: "140.82.121.6:443".into(),
+                upload: 512,
+                download: 2048,
+                start: "2026-12-24T00:00:00Z".into(),
+                rule: "DOMAIN-SUFFIX".into(),
+                rule_payload: "github.com".into(),
+                chains: vec!["PROXY".into(), "HK-01".into()],
+            },
+            McpConnectionEntry {
+                id: "conn-2".into(),
+                network: "tcp".into(),
+                host: "example.org".into(),
+                destination: "93.184.216.34:443".into(),
+                upload: 128,
+                download: 256,
+                start: "2026-12-24T00:00:01Z".into(),
+                rule: "MATCH".into(),
+                rule_payload: String::new(),
+                chains: vec!["DIRECT".into()],
+            },
+        ];
+        if let Some(h) = host {
+            let q = h.to_ascii_lowercase();
+            items.retain(|item| item.host.to_ascii_lowercase().contains(&q));
+        }
+        let matched = items.len();
+        items.truncate(limit);
+        Box::pin(async move {
+            Ok(McpConnectionsOutput {
+                upload_total: 640,
+                download_total: 2304,
+                total_connections: 2,
+                matched_connections: matched,
+                connections: items,
+            })
+        })
+    }
+
+    fn rules(&self, query: Option<String>, limit: usize) -> BoxFutureResult<McpRulesOutput> {
+        let mut rules = vec![
+            McpRuleItem {
+                kind: "DOMAIN-SUFFIX".into(),
+                payload: "github.com".into(),
+                proxy: "PROXY".into(),
+            },
+            McpRuleItem {
+                kind: "MATCH".into(),
+                payload: String::new(),
+                proxy: "DIRECT".into(),
+            },
+        ];
+        if let Some(q) = query {
+            let q = q.to_ascii_lowercase();
+            rules.retain(|r| {
+                r.kind.to_ascii_lowercase().contains(&q)
+                    || r.payload.to_ascii_lowercase().contains(&q)
+                    || r.proxy.to_ascii_lowercase().contains(&q)
+            });
+        }
+        let matched = rules.len();
+        rules.truncate(limit);
+        Box::pin(async move {
+            Ok(McpRulesOutput {
+                total_rules: 2,
+                matched_rules: matched,
+                rules,
+            })
+        })
+    }
+
+    fn rules_summary(&self) -> BoxFutureResult<McpRulesSummaryOutput> {
+        Box::pin(async move {
+            Ok(McpRulesSummaryOutput {
+                total_rules: 2,
+                by_type: vec![McpRuleCountBucket {
+                    name: "DOMAIN-SUFFIX".into(),
+                    count: 1,
+                }],
+                by_target: vec![McpRuleCountBucket {
+                    name: "PROXY".into(),
+                    count: 1,
+                }],
+                top_rules: vec![McpRuleItem {
+                    kind: "DOMAIN-SUFFIX".into(),
+                    payload: "github.com".into(),
+                    proxy: "PROXY".into(),
+                }],
+            })
+        })
+    }
+
+    fn logs(&self, _level: Option<String>, limit: usize) -> BoxFutureResult<McpLogsOutput> {
+        let mut logs = vec![McpLogItem {
+            level: "info".into(),
+            payload: "Mihomo ready (token=[REDACTED])".into(),
+        }];
+        logs.truncate(limit);
+        Box::pin(async move {
+            Ok(McpLogsOutput {
+                count: logs.len(),
+                logs,
+            })
+        })
+    }
+
+    fn doctor(&self) -> BoxFutureResult<McpDoctorOutput> {
+        Box::pin(async move {
+            Ok(McpDoctorOutput {
+                core_running: true,
+                core_version: Some("1.19.1".into()),
+                mode: Some("rule".into()),
+                system_proxy_enabled: Some(true),
+                tun_enabled: false,
+                active_profile: Some(McpActiveProfileSummary {
+                    id: "sub_main".into(),
+                    name: "Primary Subscription".into(),
+                }),
+                observe_enabled: true,
+                active_probes_enabled: true,
+                failover_enabled: false,
+                recent_failover_events: Vec::new(),
+                latest_report: Some(McpDiagnosticsReportOutput {
+                    report_id: 7,
+                    captured_at: 1_700_000_000,
+                    completed_at: 1_700_000_002,
+                    partial: false,
+                    all_local_passed: true,
+                    findings: vec![McpDoctorFinding {
+                        code: "core".into(),
+                        severity: "pass".into(),
+                        detail: "reachable".into(),
+                    }],
+                    measurements: Vec::new(),
+                    suggestions: vec!["本地代理内核、配置与探测状态正常。".into()],
+                }),
+                static_config_audit: None,
+                last_error: None,
+            })
+        })
+    }
+
+    fn tailscale_status(&self) -> BoxFutureResult<McpTailscaleStatusOutput> {
+        Box::pin(async move {
+            Ok(McpTailscaleStatusOutput {
+                enabled: true,
+                state: "authorized".into(),
+                hostname: Some("verge-mac".into()),
+                exit_node: None,
+                dns_domains: vec!["10.10.0.0/16".into()],
+                has_login_url: false,
+                detail: Some("tailnet_ipv4=100.64.0.12".into()),
+            })
+        })
+    }
+
+    fn profiles(&self) -> BoxFutureResult<McpProfilesOutput> {
+        let active = self.inner.lock().unwrap().active_profile_id.clone();
+        Box::pin(async move {
+            Ok(McpProfilesOutput {
+                selected_profile_id: Some(active.clone()),
+                profiles: vec![
+                    McpProfileSummary {
+                        id: "sub_main".into(),
+                        name: "Primary Subscription".into(),
+                        source_kind: "remote".into(),
+                        is_active: active == "sub_main",
+                        updated_at: 1_700_000_100,
+                        rule_count: 120,
+                        proxy_group_count: 4,
+                        consecutive_failures: 0,
+                    },
+                    McpProfileSummary {
+                        id: "local_dev".into(),
+                        name: "Local Dev".into(),
+                        source_kind: "local".into(),
+                        is_active: active == "local_dev",
+                        updated_at: 1_700_000_200,
+                        rule_count: 12,
+                        proxy_group_count: 2,
+                        consecutive_failures: 0,
+                    },
+                ],
+            })
+        })
+    }
+
+    fn delay_test(
+        &self,
+        proxy: String,
+        url: Option<String>,
+        timeout_ms: Option<u32>,
+    ) -> BoxFutureResult<McpDelayTestOutput> {
+        Box::pin(async move {
+            Ok(McpDelayTestOutput {
+                proxy,
+                url: url.unwrap_or_else(|| "https://www.gstatic.com/generate_204".into()),
+                timeout_ms: timeout_ms.unwrap_or(5000),
+                delay_ms: 33,
+            })
+        })
+    }
+
+    fn test_group_delay(
+        &self,
+        group: String,
+        url: Option<String>,
+        timeout_ms: Option<u32>,
+    ) -> BoxFutureResult<McpGroupDelayOutput> {
+        Box::pin(async move {
+            Ok(McpGroupDelayOutput {
+                group,
+                url: url.unwrap_or_else(|| "https://www.gstatic.com/generate_204".into()),
+                timeout_ms: timeout_ms.unwrap_or(5000),
+                tested_count: 2,
+                reachable_count: 2,
+                results: vec![
+                    McpGroupDelayItem {
+                        proxy: "SG-01".into(),
+                        delay_ms: Some(28),
+                        reachable: true,
+                        error: None,
+                    },
+                    McpGroupDelayItem {
+                        proxy: "HK-01".into(),
+                        delay_ms: Some(45),
+                        reachable: true,
+                        error: None,
+                    },
+                ],
+            })
+        })
+    }
+
+    fn explain_rule(&self, target: String) -> BoxFutureResult<McpExplainRuleOutput> {
+        Box::pin(async move {
+            Ok(McpExplainRuleOutput {
+                target,
+                normalized_host: "api.github.com".into(),
+                target_kind: "domain".into(),
+                matched: true,
+                rule_index: Some(0),
+                rule_type: Some("DOMAIN-SUFFIX".into()),
+                payload: Some("github.com".into()),
+                proxy: Some("PROXY".into()),
+                note: "matched first rule".into(),
+            })
+        })
+    }
+
+    fn merge_preview(&self, _yaml: String) -> BoxFutureResult<McpMergePreviewOutput> {
+        Box::pin(async move {
+            Ok(McpMergePreviewOutput {
+                profile_id: "sub_main".into(),
+                changed_keys: vec!["tcp-concurrent".into()],
+                changes: vec![McpMergeKeyChange {
+                    key: "tcp-concurrent".into(),
+                    change_kind: "modified".into(),
+                    before: Some("false".into()),
+                    after: Some("true".into()),
+                }],
+                note: "Redacted diff preview".into(),
+            })
+        })
+    }
+
+    fn run_diagnostics(&self) -> BoxFutureResult<McpDiagnosticsReportOutput> {
+        Box::pin(async move {
+            Ok(McpDiagnosticsReportOutput {
+                report_id: 99,
+                captured_at: 1_700_000_500,
+                completed_at: 1_700_000_501,
+                partial: false,
+                all_local_passed: true,
+                findings: vec![McpDoctorFinding {
+                    code: "core".into(),
+                    severity: "pass".into(),
+                    detail: "healthy".into(),
+                }],
+                measurements: Vec::new(),
+                suggestions: vec!["本地代理内核、配置与探测状态正常。".into()],
+            })
+        })
+    }
+
+    fn set_mode(&self, _auth: AuthContext, mode: RunMode) -> BoxFutureResult<McpSetModeOutput> {
+        let mode_str = match mode {
+            RunMode::Rule => "rule",
+            RunMode::Global => "global",
+            RunMode::Direct => "direct",
+        }
+        .to_owned();
+        self.inner.lock().unwrap().mode = mode_str.clone();
+        Box::pin(async move {
+            Ok(McpSetModeOutput {
+                mode: mode_str,
+                summary: "Mode updated".into(),
+            })
+        })
+    }
+
+    fn select_proxy(
+        &self,
+        _auth: AuthContext,
+        group: String,
+        proxy: String,
+    ) -> BoxFutureResult<McpSelectProxyOutput> {
+        self.inner.lock().unwrap().selected_proxy = proxy.clone();
+        Box::pin(async move {
+            Ok(McpSelectProxyOutput {
+                group,
+                proxy,
+                summary: "Proxy switched".into(),
+            })
+        })
+    }
+
+    fn select_fastest_proxy(
+        &self,
+        _auth: AuthContext,
+        group: String,
+        retest: bool,
+    ) -> BoxFutureResult<McpSelectFastestProxyOutput> {
+        self.inner.lock().unwrap().selected_proxy = "SG-01".into();
+        Box::pin(async move {
+            Ok(McpSelectFastestProxyOutput {
+                group,
+                selected_proxy: "SG-01".into(),
+                delay_ms: 28,
+                retested: retest,
+                candidates_considered: 2,
+                summary: "Switched to fastest node SG-01".into(),
+            })
+        })
+    }
+
+    fn close_connections(
+        &self,
+        _auth: AuthContext,
+        id: Option<String>,
+        host: Option<String>,
+    ) -> BoxFutureResult<McpCloseConnectionsOutput> {
+        let closed = if let Some(id) = id {
+            vec![id]
+        } else if host.is_some() {
+            vec!["conn-1".into()]
+        } else {
+            return Box::pin(async {
+                Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "requires id or host",
+                ))
+            });
+        };
+        self.inner
+            .lock()
+            .unwrap()
+            .closed_connections
+            .extend(closed.clone());
+        let count = closed.len();
+        Box::pin(async move {
+            Ok(McpCloseConnectionsOutput {
+                closed_count: count,
+                closed_ids: closed,
+                summary: format!("Closed {count} connection(s)"),
+            })
+        })
+    }
+
+    fn switch_profile(
+        &self,
+        _auth: AuthContext,
+        profile_id: Option<String>,
+        name: Option<String>,
+    ) -> BoxFutureResult<McpSwitchProfileOutput> {
+        let target_id = if let Some(id) = profile_id {
+            id
+        } else if name.as_deref() == Some("Local Dev") {
+            "local_dev".into()
+        } else {
+            return Box::pin(async {
+                Err(AppError::new(ErrorCode::NotFound, "Profile not found"))
+            });
+        };
+        self.inner.lock().unwrap().active_profile_id = target_id.clone();
+        Box::pin(async move {
+            Ok(McpSwitchProfileOutput {
+                profile_id: target_id,
+                profile_name: "Local Dev".into(),
+                summary: "Switched active profile".into(),
+            })
+        })
+    }
+
+    fn update_profile(
+        &self,
+        _auth: AuthContext,
+        profile_id: Option<String>,
+    ) -> BoxFutureResult<McpUpdateProfileOutput> {
+        self.inner.lock().unwrap().profile_refreshes += 1;
+        let id = profile_id.unwrap_or_else(|| "sub_main".into());
+        Box::pin(async move {
+            Ok(McpUpdateProfileOutput {
+                profile_id: id,
+                profile_name: "Primary Subscription".into(),
+                updated_at: 1_700_000_999,
+                summary: "Subscription refreshed".into(),
+            })
+        })
+    }
+
+    fn add_rule(
+        &self,
+        _auth: AuthContext,
+        rule: String,
+        dry_run: bool,
+    ) -> BoxFutureResult<McpAddRuleOutput> {
+        if !dry_run {
+            self.inner.lock().unwrap().pinned_rules.push(rule.clone());
+        }
+        Box::pin(async move {
+            Ok(McpAddRuleOutput {
+                rule,
+                dry_run,
+                summary: if dry_run {
+                    "Previewed pinned rule".into()
+                } else {
+                    "Pinned rule applied".into()
+                },
+                preview_profile_id: dry_run.then(|| "sub_main".into()),
+                preview_diff: dry_run.then(|| McpMergePreviewOutput {
+                    profile_id: "sub_main".into(),
+                    changed_keys: vec!["rules".into()],
+                    changes: vec![McpMergeKeyChange {
+                        key: "rules".into(),
+                        change_kind: "modified".into(),
+                        before: None,
+                        after: Some("- DOMAIN-SUFFIX,example.com,PROXY".into()),
+                    }],
+                    note: "Redacted diff".into(),
+                }),
+            })
+        })
+    }
+
+    fn merge_apply(
+        &self,
+        _auth: AuthContext,
+        yaml: String,
+    ) -> BoxFutureResult<McpMergeApplyOutput> {
+        self.inner.lock().unwrap().merged_yamls.push(yaml);
+        Box::pin(async move {
+            Ok(McpMergeApplyOutput {
+                applied: true,
+                summary: "Merge config applied".into(),
+            })
+        })
+    }
+}
+
+fn post_mcp(client: &Client, port: u16, token: &str, body: Value) -> reqwest::blocking::Response {
+    client
+        .post(format!("http://127.0.0.1:{port}/mcp"))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .body(serde_json::to_vec(&body).unwrap())
+        .send()
+        .unwrap()
+}
+
+fn post_json(client: &Client, url: String, body: Value) -> reqwest::blocking::Response {
+    client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .body(serde_json::to_vec(&body).unwrap())
+        .send()
+        .unwrap()
+}
+
+fn post_form(client: &Client, url: String, pairs: &[(&str, &str)]) -> reqwest::blocking::Response {
+    let encoded: String = form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(pairs.iter().copied())
+        .finish();
+    client
+        .post(url)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(encoded)
+        .send()
+        .unwrap()
+}
+
+fn get_query(client: &Client, url: String, pairs: &[(&str, &str)]) -> reqwest::blocking::Response {
+    let mut parsed = Url::parse(&url).unwrap();
+    {
+        let mut qp = parsed.query_pairs_mut();
+        for (k, v) in pairs {
+            qp.append_pair(k, v);
+        }
+    }
+    client.get(parsed.as_str()).send().unwrap()
+}
+
+fn resp_json(resp: reqwest::blocking::Response) -> Value {
+    let text = resp.text().unwrap();
+    serde_json::from_str(&text).unwrap_or_else(|err| panic!("invalid JSON '{text}': {err}"))
+}
+
+fn extract_status_url(html: &str) -> String {
+    let marker = r#"var statusUrl = ""#;
+    let start = html.find(marker).expect("statusUrl must exist") + marker.len();
+    let rest = &html[start..];
+    let end = rest.find('"').expect("closing quote");
+    rest[..end].to_owned()
+}
+
+fn extract_query_param(url_str: &str, key: &str) -> String {
+    let parsed = Url::parse(&format!("http://127.0.0.1{url_str}")).unwrap();
+    parsed
+        .query_pairs()
+        .find(|(k, _)| k == key)
+        .expect("missing query param")
+        .1
+        .into_owned()
+}
+
+#[test]
+fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
+    let dir = temp_data_dir("mcp-e2e");
+    let store = FileMcpStore::open(&dir).unwrap();
+    let backend = Arc::new(MockBackend::new());
+    let activities = Arc::new(Mutex::new(Vec::<McpAuditEntry>::new()));
+    let activities_cb = activities.clone();
+    let mut handle = McpServerHandle::new_for_test(
+        store,
+        Arc::new(|_, _| Err("not used".into())),
+        backend,
+        Some(Arc::new(move |entry| {
+            activities_cb.lock().unwrap().push(entry);
+        })),
+        None,
+        None,
+    );
+    let port = handle.start_on_port(0).unwrap();
+    handle
+        .shared_state()
+        .update_settings(McpSettings {
+            enabled: true,
+            port,
+            access_mode: McpAccessMode::ReadWrite,
+            static_token_enabled: true,
+        })
+        .unwrap();
+    let token = handle
+        .shared_state()
+        .ensure_static_token()
+        .unwrap()
+        .expect("static token");
+
+    let client = http_client();
+
+    // 1. Initialize (2025-11-25)
+    let init_resp = post_mcp(
+        &client,
+        port,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "test-client", "version": "1.0.0" }
+            }
+        }),
+    );
+    assert_eq!(init_resp.status(), 200);
+    let init_json = resp_json(init_resp);
+    assert_eq!(init_json["result"]["protocolVersion"], "2025-11-25");
+    assert_eq!(init_json["result"]["serverInfo"]["name"], "verge");
+    assert!(init_json["result"]["capabilities"]["tools"].is_object());
+    assert!(init_json["result"]["capabilities"]["resources"].is_object());
+    assert!(init_json["result"]["capabilities"]["prompts"].is_object());
+
+    // 2. tools/list: all 21 tools with inputSchema, outputSchema, and annotations
+    let tools_resp = post_mcp(
+        &client,
+        port,
+        &token,
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+    );
+    assert_eq!(tools_resp.status(), 200);
+    let tools_json = resp_json(tools_resp);
+    let tools = tools_json["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 21);
+    for tool in tools {
+        assert!(
+            tool["inputSchema"].is_object(),
+            "missing inputSchema on {tool}"
+        );
+        assert!(
+            tool["outputSchema"].is_object(),
+            "missing outputSchema on {tool}"
+        );
+        assert!(tool["annotations"]["readOnlyHint"].is_boolean());
+    }
+
+    // 3. Call read-only tools including verge_profiles (redaction check) & verge_run_diagnostics
+    let profiles_resp = post_mcp(
+        &client,
+        port,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "verge_profiles", "arguments": {} }
+        }),
+    );
+    assert_eq!(profiles_resp.status(), 200);
+    let profiles_json = resp_json(profiles_resp);
+    let serialized_profiles = profiles_json.to_string();
+    assert!(!serialized_profiles.contains("https://"));
+    assert!(!serialized_profiles.contains("http://"));
+    assert!(!serialized_profiles.contains("user_agent"));
+    assert_eq!(
+        profiles_json["result"]["structuredContent"]["profiles"][0]["source_kind"],
+        "remote"
+    );
+
+    for (id, name, args) in [
+        (4, "verge_status", json!({})),
+        (5, "verge_proxies", json!({})),
+        (
+            6,
+            "verge_connections",
+            json!({ "host": "github", "limit": 10 }),
+        ),
+        (7, "verge_rules", json!({ "query": "github", "limit": 10 })),
+        (8, "verge_logs", json!({ "level": "info", "limit": 10 })),
+        (9, "verge_doctor", json!({})),
+        (10, "verge_tailscale_status", json!({})),
+        (11, "verge_delay_test", json!({ "proxy": "HK-01" })),
+        (12, "verge_test_group_delay", json!({ "group": "PROXY" })),
+        (
+            13,
+            "verge_explain_rule",
+            json!({ "target": "https://api.github.com" }),
+        ),
+        (
+            14,
+            "verge_merge_preview",
+            json!({ "yaml": "rules:\n  - key: tcp-concurrent\n    op: override\n    value: true\n" }),
+        ),
+        (15, "verge_run_diagnostics", json!({})),
+    ] {
+        let resp = post_mcp(
+            &client,
+            port,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            }),
+        );
+        assert_eq!(resp.status(), 200, "tool {name} failed HTTP status");
+        let body = resp_json(resp);
+        assert_eq!(
+            body["result"]["isError"], false,
+            "tool {name} returned error: {body}"
+        );
+        assert!(body["result"]["structuredContent"].is_object());
+    }
+
+    // 4. Call all 8 write tools & verify McpActivity broadcast
+    for (id, name, args) in [
+        (20, "verge_set_mode", json!({ "mode": "global" })),
+        (
+            21,
+            "verge_select_proxy",
+            json!({ "group": "PROXY", "proxy": "SG-01" }),
+        ),
+        (
+            22,
+            "verge_select_fastest_proxy",
+            json!({ "group": "PROXY", "retest": true }),
+        ),
+        (23, "verge_close_connections", json!({ "host": "github" })),
+        (24, "verge_switch_profile", json!({ "name": "Local Dev" })),
+        (25, "verge_update_profile", json!({})),
+        (
+            26,
+            "verge_add_rule",
+            json!({ "rule": "DOMAIN-SUFFIX,openai.com,PROXY" }),
+        ),
+        (
+            27,
+            "verge_merge_apply",
+            json!({ "yaml": "rules:\n  - key: tcp-concurrent\n    op: override\n    value: true\n" }),
+        ),
+    ] {
+        let resp = post_mcp(
+            &client,
+            port,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            }),
+        );
+        assert_eq!(resp.status(), 200, "write tool {name} failed");
+        let body = resp_json(resp);
+        assert_eq!(
+            body["result"]["isError"], false,
+            "write tool {name} error: {body}"
+        );
+    }
+    // All read + write tool calls are broadcast in real time; 8 of them are successful writes.
+    {
+        let recorded = activities.lock().unwrap();
+        assert_eq!(recorded.len(), 21);
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|entry| entry.write_action && entry.ok)
+                .count(),
+            8
+        );
+    }
+
+    // Safety guard: verge_close_connections without id or host must fail
+    let close_all_err = post_mcp(
+        &client,
+        port,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 28,
+            "method": "tools/call",
+            "params": { "name": "verge_close_connections", "arguments": {} }
+        }),
+    );
+    let close_all_json = resp_json(close_all_err);
+    assert_eq!(close_all_json["result"]["isError"], true);
+
+    // 5. Resources list & read
+    let res_list = resp_json(post_mcp(
+        &client,
+        port,
+        &token,
+        json!({ "jsonrpc": "2.0", "id": 30, "method": "resources/list" }),
+    ));
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 4);
+    for (idx, uri) in [
+        "verge://status",
+        "verge://proxies",
+        "verge://diagnostics/latest",
+        "verge://rules/summary",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let read_json = resp_json(post_mcp(
+            &client,
+            port,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 31 + idx,
+                "method": "resources/read",
+                "params": { "uri": uri }
+            }),
+        ));
+        assert_eq!(read_json["result"]["contents"][0]["uri"], *uri);
+        assert_eq!(
+            read_json["result"]["contents"][0]["mimeType"],
+            "application/json"
+        );
+    }
+
+    // 6. Prompts list & get
+    let prompts_list = resp_json(post_mcp(
+        &client,
+        port,
+        &token,
+        json!({ "jsonrpc": "2.0", "id": 40, "method": "prompts/list" }),
+    ));
+    assert_eq!(
+        prompts_list["result"]["prompts"].as_array().unwrap().len(),
+        3
+    );
+    for (id, name, args) in [
+        (41, "diagnose_website", json!({ "target": "github.com" })),
+        (42, "pick_best_node", json!({ "group": "PROXY" })),
+        (
+            43,
+            "route_domain",
+            json!({ "domain": "github.com", "action": "direct" }),
+        ),
+    ] {
+        let prompt_json = resp_json(post_mcp(
+            &client,
+            port,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "prompts/get",
+                "params": { "name": name, "arguments": args }
+            }),
+        ));
+        assert!(
+            !prompt_json["result"]["messages"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    // Audit log recorded calls and can be cleared
+    let snap = handle.snapshot();
+    assert!(!snap.recent_calls.is_empty());
+    // Failed write + 4 resources + 3 prompts also emitted real-time McpActivity events.
+    assert_eq!(activities.lock().unwrap().len(), 29);
+    let cleared = handle.clear_audit_log();
+    assert!(cleared.recent_calls.is_empty());
+
+    handle.shutdown();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn oauth_2_1_full_flow_pkce_csrf_scopes_refresh_revocation_and_origin_guards() {
+    let dir = temp_data_dir("oauth-e2e");
+    let store = FileMcpStore::open(&dir).unwrap();
+    let backend = Arc::new(MockBackend::new());
+    let pending_events = Arc::new(Mutex::new(
+        Vec::<crate::domain::PendingMcpAuthRequest>::new(),
+    ));
+    let pending_events_cb = pending_events.clone();
+    let mut handle = McpServerHandle::new_for_test(
+        store,
+        Arc::new(|cid, redirect_uri| {
+            if cid == "https://client.example.com/oauth/metadata.json"
+                && redirect_uri.starts_with("http://127.0.0.1:")
+            {
+                Ok(CimdClientMetadata {
+                    client_id: cid.to_owned(),
+                    client_name: "CIMD Example Client".into(),
+                    redirect_uris: vec!["http://127.0.0.1:9999/cb".into()],
+                })
+            } else {
+                Err("unknown CIMD client".into())
+            }
+        }),
+        backend,
+        None,
+        Some(Arc::new(move |req| {
+            pending_events_cb.lock().unwrap().push(req);
+        })),
+        None,
+    );
+    let port = handle.start_on_port(0).unwrap();
+    handle
+        .shared_state()
+        .update_settings(McpSettings {
+            enabled: true,
+            port,
+            access_mode: McpAccessMode::ReadWrite,
+            static_token_enabled: true,
+        })
+        .unwrap();
+
+    let client = http_client();
+    let base = format!("http://127.0.0.1:{port}");
+
+    // 1. Discovery endpoints (RFC 9728 + RFC 8414)
+    for path in [
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/mcp",
+    ] {
+        let resp = client.get(format!("{base}{path}")).send().unwrap();
+        assert_eq!(resp.status(), 200);
+        let meta = resp_json(resp);
+        assert_eq!(meta["resource"], format!("{base}/mcp"));
+        assert_eq!(meta["authorization_servers"], json!([base]));
+        assert_eq!(
+            meta["scopes_supported"],
+            json!(["verge:read", "verge:write"])
+        );
+    }
+    let as_meta = resp_json(
+        client
+            .get(format!("{base}/.well-known/oauth-authorization-server"))
+            .send()
+            .unwrap(),
+    );
+    assert_eq!(as_meta["issuer"], base);
+    assert_eq!(as_meta["code_challenge_methods_supported"], json!(["S256"]));
+    assert_eq!(as_meta["client_id_metadata_document_supported"], true);
+
+    // 2. DNS Rebinding protection: illegal Origin & Host -> 403 Forbidden
+    let bad_origin = client
+        .get(format!("{base}/.well-known/oauth-protected-resource"))
+        .header("Origin", "https://evil.example")
+        .send()
+        .unwrap();
+    assert_eq!(bad_origin.status(), 403);
+
+    let bad_host = client
+        .get(format!("{base}/.well-known/oauth-protected-resource"))
+        .header("Host", "evil.example:31415")
+        .send()
+        .unwrap();
+    assert_eq!(bad_host.status(), 403);
+
+    // 3. Unauthenticated /mcp -> 401 with WWW-Authenticate resource_metadata
+    let unauth = client
+        .post(format!("{base}/mcp"))
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .body(
+            serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+                .unwrap(),
+        )
+        .send()
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+    let www_auth = unauth
+        .headers()
+        .get("www-authenticate")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(www_auth.contains(&format!(
+        r#"resource_metadata="{base}/.well-known/oauth-protected-resource""#
+    )));
+
+    // 4. DCR: reject public http(s) and javascript/data redirect URIs
+    for bad_uri in [
+        "https://evil.example/callback",
+        "http://evil.example/callback",
+        "javascript:alert(1)",
+        "data:text/html,hi",
+    ] {
+        let reg_err = post_json(
+            &client,
+            format!("{base}/oauth/register"),
+            json!({
+                "client_name": "Bad Client",
+                "redirect_uris": [bad_uri]
+            }),
+        );
+        assert_eq!(reg_err.status(), 400, "must reject redirect_uri {bad_uri}");
+    }
+
+    // DCR: accept loopback and custom app schemes
+    let reg_ok = post_json(
+        &client,
+        format!("{base}/oauth/register"),
+        json!({
+            "client_name": "Cursor Local",
+            "redirect_uris": ["http://127.0.0.1:41234/callback", "cursor://oauth/callback"]
+        }),
+    );
+    assert_eq!(reg_ok.status(), 201);
+    let reg_json = resp_json(reg_ok);
+    let client_id = reg_json["client_id"].as_str().unwrap().to_owned();
+
+    // 5. Authorize rejects plain PKCE
+    let verifier = "a_very_secure_pkce_code_verifier_with_at_least_43_chars_12345";
+    let challenge = pkce_s256_challenge(verifier);
+    let plain_pkce = get_query(
+        &client,
+        format!("{base}/oauth/authorize"),
+        &[
+            ("response_type", "code"),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", "http://127.0.0.1:49999/callback"),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "plain"),
+            ("state", "st-plain"),
+        ],
+    );
+    assert_eq!(plain_pkce.status(), 302);
+    assert!(
+        plain_pkce
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("error=invalid_request")
+    );
+
+    // 5b. CORS preflight OPTIONS works on /mcp without Bearer auth for trusted loopback Origin,
+    // and rejects untrusted Origin with 403.
+    let preflight_ok = client
+        .request(reqwest::Method::OPTIONS, format!("{base}/mcp"))
+        .header("Origin", "http://localhost:6274")
+        .header("Access-Control-Request-Method", "POST")
+        .header(
+            "Access-Control-Request-Headers",
+            "authorization, content-type",
+        )
+        .send()
+        .unwrap();
+    assert_eq!(preflight_ok.status(), 204);
+    assert_eq!(
+        preflight_ok
+            .headers()
+            .get("access-control-allow-origin")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "http://localhost:6274"
+    );
+    assert!(
+        preflight_ok
+            .headers()
+            .get("access-control-expose-headers")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("WWW-Authenticate")
+    );
+    let preflight_bad = client
+        .request(reqwest::Method::OPTIONS, format!("{base}/mcp"))
+        .header("Origin", "https://evil.example")
+        .send()
+        .unwrap();
+    assert_eq!(preflight_bad.status(), 403);
+
+    // Unauthenticated POST /mcp from trusted loopback origin also exposes CORS + WWW-Authenticate.
+    let cors_unauth = client
+        .post(format!("{base}/mcp"))
+        .header("Origin", "http://localhost:6274")
+        .send()
+        .unwrap();
+    assert_eq!(cors_unauth.status(), 401);
+    assert_eq!(
+        cors_unauth
+            .headers()
+            .get("access-control-allow-origin")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "http://localhost:6274"
+    );
+
+    // 6. Authorize GET creates a pending GUI approval request (RFC 8252 dynamic loopback port);
+    // HTTP POST /oauth/authorize is completely removed (405) so no loopback process can self-approve!
+    let resource_uri = format!("{base}/mcp");
+    let consent_resp = get_query(
+        &client,
+        format!("{base}/oauth/authorize"),
+        &[
+            ("response_type", "code"),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", "http://127.0.0.1:49999/callback"),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("scope", "verge:read verge:write"),
+            ("resource", resource_uri.as_str()),
+            ("state", "st-1"),
+        ],
+    );
+    assert_eq!(consent_resp.status(), 200);
+    let consent_html = consent_resp.text().unwrap();
+    assert!(consent_html.contains("Cursor Local"));
+    assert!(!consent_html.contains("csrf_token"));
+    let status_url = extract_status_url(&consent_html);
+    let req_id = extract_query_param(&status_url, "id");
+    let poll_token = extract_query_param(&status_url, "poll_token");
+    assert_eq!(handle.snapshot().pending_auth_requests.len(), 1);
+    assert_eq!(pending_events.lock().unwrap().len(), 1);
+
+    // Any HTTP POST to /oauth/authorize MUST fail with 405 Method Not Allowed.
+    let self_approve_post = post_form(
+        &client,
+        format!("{base}/oauth/authorize"),
+        &[
+            ("request_id", req_id.as_str()),
+            ("decision", "approve"),
+            ("scope_choice", "read_write"),
+        ],
+    );
+    assert_eq!(self_approve_post.status(), 405);
+
+    // Status polling with wrong poll_token -> 403; with right poll_token -> pending.
+    let bad_poll = get_query(
+        &client,
+        format!("{base}/oauth/authorize/status"),
+        &[("id", req_id.as_str()), ("poll_token", "wrong_token")],
+    );
+    assert_eq!(bad_poll.status(), 403);
+    let pending_status = resp_json(client.get(format!("{base}{status_url}")).send().unwrap());
+    assert_eq!(pending_status["status"], "pending");
+
+    // Trusted Verge GUI approval with read_only scope
+    let after_resolve = handle.resolve_auth_request(&req_id, true, false).unwrap();
+    assert!(after_resolve.pending_auth_requests.is_empty());
+    // Re-resolving the same request fails
+    assert!(handle.resolve_auth_request(&req_id, true, false).is_err());
+
+    let approved_status = resp_json(client.get(format!("{base}{status_url}")).send().unwrap());
+    assert_eq!(approved_status["status"], "approved");
+    let loc = Url::parse(approved_status["redirect_url"].as_str().unwrap()).unwrap();
+    let ro_params: std::collections::HashMap<_, _> = loc.query_pairs().into_owned().collect();
+    assert_eq!(ro_params.get("state").map(String::as_str), Some("st-1"));
+    assert_eq!(
+        ro_params.get("iss").map(String::as_str),
+        Some(base.as_str())
+    );
+    let ro_code = ro_params.get("code").unwrap().clone();
+    let _ = poll_token;
+
+    // Verbatim redirect_uri check on /oauth/token (different loopback port MUST be rejected!)
+    let wrong_port_exchange = post_form(
+        &client,
+        format!("{base}/oauth/token"),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", ro_code.as_str()),
+            ("code_verifier", verifier),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", "http://127.0.0.1:41234/callback"),
+        ],
+    );
+    assert_eq!(wrong_port_exchange.status(), 400);
+
+    // Replaying consumed code with exact redirect_uri & right verifier ALSO fails
+    let replay_code = post_form(
+        &client,
+        format!("{base}/oauth/token"),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", ro_code.as_str()),
+            ("code_verifier", verifier),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", "http://127.0.0.1:49999/callback"),
+        ],
+    );
+    assert_eq!(replay_code.status(), 400);
+
+    // Denial flow via GUI
+    let deny_html = get_query(
+        &client,
+        format!("{base}/oauth/authorize"),
+        &[
+            ("response_type", "code"),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", "http://127.0.0.1:49999/callback"),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("scope", "verge:read"),
+            ("state", "st-deny"),
+        ],
+    )
+    .text()
+    .unwrap();
+    let deny_status_url = extract_status_url(&deny_html);
+    let deny_req_id = extract_query_param(&deny_status_url, "id");
+    handle
+        .resolve_auth_request(&deny_req_id, false, false)
+        .unwrap();
+    let denied_status = resp_json(
+        client
+            .get(format!("{base}{deny_status_url}"))
+            .send()
+            .unwrap(),
+    );
+    assert_eq!(denied_status["status"], "denied");
+    assert!(
+        denied_status["redirect_url"]
+            .as_str()
+            .unwrap()
+            .contains("error=access_denied")
+    );
+
+    // Wrong PKCE verifier fails AND consumes one-time code (anti-replay)
+    let bad_pkce_html = get_query(
+        &client,
+        format!("{base}/oauth/authorize"),
+        &[
+            ("response_type", "code"),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", "http://127.0.0.1:49999/callback"),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("scope", "verge:read"),
+        ],
+    )
+    .text()
+    .unwrap();
+    let bad_pkce_status_url = extract_status_url(&bad_pkce_html);
+    let bad_pkce_req_id = extract_query_param(&bad_pkce_status_url, "id");
+    handle
+        .resolve_auth_request(&bad_pkce_req_id, true, false)
+        .unwrap();
+    let bad_pkce_status = resp_json(
+        client
+            .get(format!("{base}{bad_pkce_status_url}"))
+            .send()
+            .unwrap(),
+    );
+    let bad_pkce_code = Url::parse(bad_pkce_status["redirect_url"].as_str().unwrap())
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .into_owned();
+    let bad_pkce = post_form(
+        &client,
+        format!("{base}/oauth/token"),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", bad_pkce_code.as_str()),
+            (
+                "code_verifier",
+                "wrong_verifier_of_sufficient_length_123456789012345",
+            ),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", "http://127.0.0.1:49999/callback"),
+        ],
+    );
+    assert_eq!(bad_pkce.status(), 400);
+
+    // Issue fresh read_only code and exchange successfully
+    let ro_html = get_query(
+        &client,
+        format!("{base}/oauth/authorize"),
+        &[
+            ("response_type", "code"),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", "http://127.0.0.1:49999/callback"),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("scope", "verge:read"),
+            ("resource", resource_uri.as_str()),
+        ],
+    )
+    .text()
+    .unwrap();
+    let ro_status_url2 = extract_status_url(&ro_html);
+    let ro_req_id2 = extract_query_param(&ro_status_url2, "id");
+    handle
+        .resolve_auth_request(&ro_req_id2, true, false)
+        .unwrap();
+    let ro_approved2 = resp_json(
+        client
+            .get(format!("{base}{ro_status_url2}"))
+            .send()
+            .unwrap(),
+    );
+    let ro_loc2 = Url::parse(ro_approved2["redirect_url"].as_str().unwrap()).unwrap();
+    let ro_code2 = ro_loc2
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .into_owned();
+    let ro_tokens = resp_json(post_form(
+        &client,
+        format!("{base}/oauth/token"),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", ro_code2.as_str()),
+            ("code_verifier", verifier),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", "http://127.0.0.1:49999/callback"),
+            ("resource", resource_uri.as_str()),
+        ],
+    ));
+    let ro_access = ro_tokens["access_token"].as_str().unwrap().to_owned();
+    let ro_refresh = ro_tokens["refresh_token"].as_str().unwrap().to_owned();
+
+    // Verify persisted state.json never stores plaintext OAuth tokens and has 0600 mode on Unix
+    let state_path = dir.join("mcp/state.json");
+    let disk_state = fs::read_to_string(&state_path).unwrap();
+    assert!(!disk_state.contains(&ro_access));
+    assert!(!disk_state.contains(&ro_refresh));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&state_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Read-only OAuth token can call verge_status (200), but calling write tool -> 403 insufficient_scope
+    let ro_read = post_mcp(
+        &client,
+        port,
+        &ro_access,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/call",
+            "params": { "name": "verge_status", "arguments": {} }
+        }),
+    );
+    assert_eq!(ro_read.status(), 200);
+
+    let ro_write = post_mcp(
+        &client,
+        port,
+        &ro_access,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": { "name": "verge_set_mode", "arguments": { "mode": "direct" } }
+        }),
+    );
+    assert_eq!(ro_write.status(), 403);
+    let scope_hdr = ro_write
+        .headers()
+        .get("www-authenticate")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(scope_hdr.contains(r#"error="insufficient_scope""#));
+    assert!(scope_hdr.contains(r#"scope="verge:write""#));
+
+    // 7. CIMD client flow with read_write scope
+    let cimd_id = "https://client.example.com/oauth/metadata.json";
+    let cimd_html = get_query(
+        &client,
+        format!("{base}/oauth/authorize"),
+        &[
+            ("response_type", "code"),
+            ("client_id", cimd_id),
+            ("redirect_uri", "http://127.0.0.1:45555/cb"),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("scope", "verge:read verge:write"),
+        ],
+    )
+    .text()
+    .unwrap();
+    assert!(cimd_html.contains("CIMD Example Client"));
+    let cimd_status_url = extract_status_url(&cimd_html);
+    let cimd_req_id = extract_query_param(&cimd_status_url, "id");
+    handle
+        .resolve_auth_request(&cimd_req_id, true, true)
+        .unwrap();
+    let cimd_approved = resp_json(
+        client
+            .get(format!("{base}{cimd_status_url}"))
+            .send()
+            .unwrap(),
+    );
+    let cimd_code = Url::parse(cimd_approved["redirect_url"].as_str().unwrap())
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .into_owned();
+    let rw_tokens = resp_json(post_form(
+        &client,
+        format!("{base}/oauth/token"),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", cimd_code.as_str()),
+            ("code_verifier", verifier),
+            ("client_id", cimd_id),
+            ("redirect_uri", "http://127.0.0.1:45555/cb"),
+        ],
+    ));
+    let rw_access = rw_tokens["access_token"].as_str().unwrap().to_owned();
+    let rw_refresh = rw_tokens["refresh_token"].as_str().unwrap().to_owned();
+
+    // Write tool succeeds while global mode is ReadWrite
+    let rw_ok = post_mcp(
+        &client,
+        port,
+        &rw_access,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 200,
+            "method": "tools/call",
+            "params": { "name": "verge_set_mode", "arguments": { "mode": "direct" } }
+        }),
+    );
+    assert_eq!(rw_ok.status(), 200);
+
+    // Switching global access_mode back to ReadOnly IMMEDIATELY blocks verge:write token
+    handle
+        .shared_state()
+        .update_settings(McpSettings {
+            enabled: true,
+            port,
+            access_mode: McpAccessMode::ReadOnly,
+            static_token_enabled: true,
+        })
+        .unwrap();
+    let rw_blocked = post_mcp(
+        &client,
+        port,
+        &rw_access,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "tools/call",
+            "params": { "name": "verge_set_mode", "arguments": { "mode": "rule" } }
+        }),
+    );
+    assert_eq!(rw_blocked.status(), 403);
+
+    // Refresh token rotates; replaying the consumed refresh token immediately revokes ALL active
+    // access + refresh tokens for that grant!
+    let refreshed = resp_json(post_form(
+        &client,
+        format!("{base}/oauth/token"),
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", rw_refresh.as_str()),
+            ("client_id", cimd_id),
+        ],
+    ));
+    let rw_access2 = refreshed["access_token"].as_str().unwrap().to_owned();
+    let rw_refresh2 = refreshed["refresh_token"].as_str().unwrap().to_owned();
+    assert_ne!(rw_access, rw_access2);
+    // Before replay, rw_access2 works on read tools
+    assert_eq!(
+        post_mcp(
+            &client,
+            port,
+            &rw_access2,
+            json!({ "jsonrpc": "2.0", "id": 2010, "method": "tools/list" }),
+        )
+        .status(),
+        200
+    );
+    // Replay old rw_refresh -> 400 invalid_grant AND revokes rw_access2 + rw_refresh2!
+    let old_refresh_err = post_form(
+        &client,
+        format!("{base}/oauth/token"),
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", rw_refresh.as_str()),
+            ("client_id", cimd_id),
+        ],
+    );
+    assert_eq!(old_refresh_err.status(), 400);
+    assert_eq!(
+        post_mcp(
+            &client,
+            port,
+            &rw_access2,
+            json!({ "jsonrpc": "2.0", "id": 2011, "method": "tools/list" }),
+        )
+        .status(),
+        401,
+        "replay of consumed refresh token must immediately revoke rotated access token"
+    );
+    let rotated_refresh_revoked = post_form(
+        &client,
+        format!("{base}/oauth/token"),
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", rw_refresh2.as_str()),
+            ("client_id", cimd_id),
+        ],
+    );
+    assert_eq!(
+        rotated_refresh_revoked.status(),
+        400,
+        "replay of consumed refresh token must immediately revoke rotated refresh token"
+    );
+
+    // Re-authorize same client_id with ReadWrite then downgrade to ReadOnly:
+    // old ReadWrite access + refresh tokens MUST be invalidated immediately!
+    handle
+        .shared_state()
+        .update_settings(McpSettings {
+            enabled: true,
+            port,
+            access_mode: McpAccessMode::ReadWrite,
+            static_token_enabled: true,
+        })
+        .unwrap();
+    let reauth_rw_html = get_query(
+        &client,
+        format!("{base}/oauth/authorize"),
+        &[
+            ("response_type", "code"),
+            ("client_id", cimd_id),
+            ("redirect_uri", "http://127.0.0.1:45555/cb"),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("scope", "verge:read verge:write"),
+        ],
+    )
+    .text()
+    .unwrap();
+    let reauth_rw_url = extract_status_url(&reauth_rw_html);
+    let reauth_rw_id = extract_query_param(&reauth_rw_url, "id");
+    handle
+        .resolve_auth_request(&reauth_rw_id, true, true)
+        .unwrap();
+    let reauth_rw_code = Url::parse(
+        resp_json(client.get(format!("{base}{reauth_rw_url}")).send().unwrap())["redirect_url"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap()
+    .query_pairs()
+    .find(|(k, _)| k == "code")
+    .unwrap()
+    .1
+    .into_owned();
+    let reauth_rw_tokens = resp_json(post_form(
+        &client,
+        format!("{base}/oauth/token"),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", reauth_rw_code.as_str()),
+            ("code_verifier", verifier),
+            ("client_id", cimd_id),
+            ("redirect_uri", "http://127.0.0.1:45555/cb"),
+        ],
+    ));
+    let old_write_at = reauth_rw_tokens["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let old_write_rt = reauth_rw_tokens["refresh_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Downgrade same client_id to ReadOnly
+    let reauth_ro_html = get_query(
+        &client,
+        format!("{base}/oauth/authorize"),
+        &[
+            ("response_type", "code"),
+            ("client_id", cimd_id),
+            ("redirect_uri", "http://127.0.0.1:45555/cb"),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("scope", "verge:read"),
+        ],
+    )
+    .text()
+    .unwrap();
+    let reauth_ro_url = extract_status_url(&reauth_ro_html);
+    let reauth_ro_id = extract_query_param(&reauth_ro_url, "id");
+    handle
+        .resolve_auth_request(&reauth_ro_id, true, false)
+        .unwrap();
+    let reauth_ro_code = Url::parse(
+        resp_json(client.get(format!("{base}{reauth_ro_url}")).send().unwrap())["redirect_url"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap()
+    .query_pairs()
+    .find(|(k, _)| k == "code")
+    .unwrap()
+    .1
+    .into_owned();
+    let reauth_ro_tokens = resp_json(post_form(
+        &client,
+        format!("{base}/oauth/token"),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", reauth_ro_code.as_str()),
+            ("code_verifier", verifier),
+            ("client_id", cimd_id),
+            ("redirect_uri", "http://127.0.0.1:45555/cb"),
+        ],
+    ));
+    let new_ro_at = reauth_ro_tokens["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        post_mcp(
+            &client,
+            port,
+            &old_write_at,
+            json!({ "jsonrpc": "2.0", "id": 2012, "method": "tools/list" }),
+        )
+        .status(),
+        401,
+        "downgraded re-authorization must invalidate old write access token"
+    );
+    assert_eq!(
+        post_form(
+            &client,
+            format!("{base}/oauth/token"),
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", old_write_rt.as_str()),
+                ("client_id", cimd_id),
+            ],
+        )
+        .status(),
+        400,
+        "downgraded re-authorization must invalidate old write refresh token"
+    );
+
+    // RFC 7009 /oauth/revoke immediately invalidates active token -> 401
+    let revoke_resp = post_form(
+        &client,
+        format!("{base}/oauth/revoke"),
+        &[("token", new_ro_at.as_str())],
+    );
+    assert_eq!(revoke_resp.status(), 200);
+    let after_revoke = post_mcp(
+        &client,
+        port,
+        &new_ro_at,
+        json!({ "jsonrpc": "2.0", "id": 202, "method": "tools/list" }),
+    );
+    assert_eq!(after_revoke.status(), 401);
+
+    // Port migration audience check (RFC 8707): moving server to a new port immediately invalidates
+    // tokens bound to the old port's resource URI, and refresh without resource MUST fail!
+    let port2 = handle.start_on_port(0).unwrap();
+    assert_ne!(port2, port);
+    handle
+        .shared_state()
+        .update_settings(McpSettings {
+            enabled: true,
+            port: port2,
+            access_mode: McpAccessMode::ReadWrite,
+            static_token_enabled: true,
+        })
+        .unwrap();
+    let base2 = format!("http://127.0.0.1:{port2}");
+    assert_eq!(
+        post_mcp(
+            &client,
+            port2,
+            &ro_access,
+            json!({ "jsonrpc": "2.0", "id": 2020, "method": "tools/list" }),
+        )
+        .status(),
+        401,
+        "access token bound to old port resource must be rejected on new port"
+    );
+    assert_eq!(
+        post_form(
+            &client,
+            format!("{base2}/oauth/token"),
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", ro_refresh.as_str()),
+                ("client_id", client_id.as_str()),
+            ],
+        )
+        .status(),
+        400,
+        "refresh token bound to old port resource must be rejected on new port even when resource param is omitted"
+    );
+    let port = port2;
+    let base = base2;
+
+    // RevokeMcpClient immediately invalidates client's access + refresh tokens -> 401 / 400
+    handle.revoke_client(&client_id).unwrap();
+    let revoked_call = post_mcp(
+        &client,
+        port,
+        &ro_access,
+        json!({ "jsonrpc": "2.0", "id": 203, "method": "tools/list" }),
+    );
+    assert_eq!(revoked_call.status(), 401);
+    let revoked_refresh = post_form(
+        &client,
+        format!("{base}/oauth/token"),
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", ro_refresh.as_str()),
+            ("client_id", client_id.as_str()),
+        ],
+    );
+    assert_eq!(revoked_refresh.status(), 400);
+
+    // Static token toggle & rotation
+    let static_tok1 = handle
+        .shared_state()
+        .ensure_static_token()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        post_mcp(
+            &client,
+            port,
+            &static_tok1,
+            json!({ "jsonrpc": "2.0", "id": 300, "method": "tools/list" }),
+        )
+        .status(),
+        200
+    );
+    handle
+        .shared_state()
+        .update_settings(McpSettings {
+            enabled: true,
+            port,
+            access_mode: McpAccessMode::ReadOnly,
+            static_token_enabled: false,
+        })
+        .unwrap();
+    assert_eq!(
+        post_mcp(
+            &client,
+            port,
+            &static_tok1,
+            json!({ "jsonrpc": "2.0", "id": 301, "method": "tools/list" }),
+        )
+        .status(),
+        401
+    );
+    handle
+        .shared_state()
+        .update_settings(McpSettings {
+            enabled: true,
+            port,
+            access_mode: McpAccessMode::ReadOnly,
+            static_token_enabled: true,
+        })
+        .unwrap();
+    let static_tok2 = handle.rotate_static_token().unwrap().static_token.unwrap();
+    assert_eq!(
+        post_mcp(
+            &client,
+            port,
+            &static_tok1,
+            json!({ "jsonrpc": "2.0", "id": 302, "method": "tools/list" }),
+        )
+        .status(),
+        401
+    );
+    assert_eq!(
+        post_mcp(
+            &client,
+            port,
+            &static_tok2,
+            json!({ "jsonrpc": "2.0", "id": 303, "method": "tools/list" }),
+        )
+        .status(),
+        200
+    );
+
+    handle.shutdown();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cimd_and_redirect_uri_security_validators_reject_ssrf_and_unsafe_callbacks() {
+    // CIMD URL SSRF checks
+    assert!(validate_cimd_client_id_url("https://mcp.example.com/client.json").is_ok());
+    for bad_url in [
+        "http://mcp.example.com/client.json",
+        "https://127.0.0.1/client.json",
+        "https://[::1]/client.json",
+        "https://localhost/client.json",
+        "https://service.local/client.json",
+        "https://10.0.0.5/client.json",
+        "https://mcp.example.com/",
+    ] {
+        assert!(
+            validate_cimd_client_id_url(bad_url).is_err(),
+            "CIMD validator must reject {bad_url}"
+        );
+    }
+
+    // CIMD document verification
+    let valid_doc = json!({
+        "client_id": "https://mcp.example.com/client.json",
+        "client_name": "Example AI",
+        "redirect_uris": ["http://127.0.0.1:8080/cb", "claude://oauth/cb"]
+    });
+    assert!(
+        validate_cimd_document(
+            "https://mcp.example.com/client.json",
+            "http://127.0.0.1:51234/cb",
+            &serde_json::to_vec(&valid_doc).unwrap()
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_cimd_document(
+            "https://other.example.com/client.json",
+            "http://127.0.0.1:51234/cb",
+            &serde_json::to_vec(&valid_doc).unwrap()
+        )
+        .is_err()
+    );
+    let bad_redirect_doc = json!({
+        "client_id": "https://mcp.example.com/client.json",
+        "redirect_uris": ["https://attacker.example/steal"]
+    });
+    assert!(
+        validate_cimd_document(
+            "https://mcp.example.com/client.json",
+            "https://attacker.example/steal",
+            &serde_json::to_vec(&bad_redirect_doc).unwrap()
+        )
+        .is_err()
+    );
+
+    // Redirect URI checks
+    assert!(validate_redirect_uri("http://127.0.0.1:8080/callback").is_ok());
+    assert!(validate_redirect_uri("http://localhost:3000/cb").is_ok());
+    assert!(validate_redirect_uri("http://[::1]:3000/cb").is_ok());
+    assert!(validate_redirect_uri("vscode://verge.mcp/callback").is_ok());
+    assert!(validate_redirect_uri("https://public.example/cb").is_err());
+    assert!(validate_redirect_uri("http://public.example/cb").is_err());
+    assert!(validate_redirect_uri("javascript:alert(1)").is_err());
+    assert!(validate_redirect_uri("data:text/plain,abc").is_err());
+}
+
+#[test]
+fn dcr_metadata_bounds_and_atomic_persistence_protect_state_consistency() {
+    let dir = temp_data_dir("mcp-bounds");
+    let store = FileMcpStore::open(&dir).unwrap();
+    let backend = Arc::new(MockBackend::new());
+    let mut handle = McpServerHandle::new_for_test(
+        store,
+        Arc::new(|_, _| Err("not used".into())),
+        backend,
+        None,
+        None,
+        None,
+    );
+    let port = handle.start_on_port(0).unwrap();
+    handle
+        .shared_state()
+        .update_settings(McpSettings {
+            enabled: true,
+            port,
+            access_mode: McpAccessMode::ReadWrite,
+            static_token_enabled: true,
+        })
+        .unwrap();
+    let client = http_client();
+    let base = format!("http://127.0.0.1:{port}");
+
+    // > 8 redirect_uris rejected with 400
+    let nine_uris: Vec<String> = (0..9)
+        .map(|idx| format!("http://127.0.0.1:{}/cb", 40000 + idx))
+        .collect();
+    let too_many_uris = post_json(
+        &client,
+        format!("{base}/oauth/register"),
+        json!({ "client_name": "TooMany", "redirect_uris": nine_uris }),
+    );
+    assert_eq!(too_many_uris.status(), 400);
+
+    // > 128 char client_name rejected with 400
+    let long_name = "a".repeat(129);
+    let too_long_name = post_json(
+        &client,
+        format!("{base}/oauth/register"),
+        json!({ "client_name": long_name, "redirect_uris": ["http://127.0.0.1:41111/cb"] }),
+    );
+    assert_eq!(too_long_name.status(), 400);
+
+    // > 8 KiB single client metadata rejected with 400
+    let huge_path = "x".repeat(4500);
+    let huge_client = post_json(
+        &client,
+        format!("{base}/oauth/register"),
+        json!({
+            "client_name": "HugeClient",
+            "redirect_uris": [
+                format!("http://127.0.0.1:41111/{huge_path}"),
+                format!("http://127.0.0.1:41112/{huge_path}")
+            ]
+        }),
+    );
+    assert_eq!(huge_client.status(), 400);
+
+    // Issue an OAuth token so we can test /oauth/revoke error propagation when disk write fails
+    let reg = resp_json(post_json(
+        &client,
+        format!("{base}/oauth/register"),
+        json!({ "client_name": "PersistTest", "redirect_uris": ["http://127.0.0.1:42222/cb"] }),
+    ));
+    let cid = reg["client_id"].as_str().unwrap().to_owned();
+    let (at, _rt, _) = handle
+        .shared_state()
+        .issue_oauth_tokens(
+            cid.clone(),
+            "PersistTest".into(),
+            vec!["verge:read".into()],
+            Some(format!("{base}/mcp")),
+        )
+        .unwrap();
+
+    // Replace state.json with a directory so atomic rename fails deterministically;
+    // in-memory state MUST NOT diverge and /oauth/revoke MUST return 500 instead of 200!
+    {
+        let state_path = dir.join("mcp/state.json");
+        let backup_bytes = fs::read(&state_path).unwrap();
+        fs::remove_file(&state_path).unwrap();
+        fs::create_dir(&state_path).unwrap();
+        let before_token = handle.snapshot().static_token.clone();
+        assert!(handle.rotate_static_token().is_err());
+        assert_eq!(
+            handle.snapshot().static_token,
+            before_token,
+            "failed disk write must not mutate in-memory static token"
+        );
+        let revoke_fail = post_form(
+            &client,
+            format!("{base}/oauth/revoke"),
+            &[("token", at.as_str())],
+        );
+        assert_eq!(
+            revoke_fail.status(),
+            500,
+            "/oauth/revoke must propagate storage failure instead of returning 200"
+        );
+        fs::remove_dir(&state_path).unwrap();
+        fs::write(&state_path, backup_bytes).unwrap();
+        assert_eq!(
+            post_mcp(
+                &client,
+                port,
+                &at,
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            )
+            .status(),
+            200
+        );
+    }
+
+    handle.shutdown();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cimd_slow_resolver_does_not_hang_server_shutdown() {
+    let dir = temp_data_dir("mcp-cimd-shutdown");
+    let store = FileMcpStore::open(&dir).unwrap();
+    let backend = Arc::new(MockBackend::new());
+    let mut handle = McpServerHandle::new_for_test(
+        store,
+        Arc::new(|_, _| {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            Err("slow".into())
+        }),
+        backend,
+        None,
+        None,
+        None,
+    );
+    let port = handle.start_on_port(0).unwrap();
+    let base = format!("http://127.0.0.1:{port}");
+    let challenge =
+        pkce_s256_challenge("a_very_secure_pkce_code_verifier_with_at_least_43_chars_99999");
+
+    let bg = std::thread::spawn(move || {
+        let client = Client::builder()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let mut url = Url::parse(&format!("{base}/oauth/authorize")).unwrap();
+        {
+            let mut qp = url.query_pairs_mut();
+            for (k, v) in [
+                ("response_type", "code"),
+                ("client_id", "https://slow.example.com/client.json"),
+                ("redirect_uri", "http://127.0.0.1:43333/cb"),
+                ("code_challenge", challenge.as_str()),
+                ("code_challenge_method", "S256"),
+            ] {
+                qp.append_pair(k, v);
+            }
+        }
+        let _ = client.get(url.as_str()).send();
+    });
+    std::thread::sleep(std::time::Duration::from_millis(150));
+
+    let started = std::time::Instant::now();
+    handle.shutdown();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(3),
+        "shutdown must complete via shutdown_timeout instead of hanging 30s on blocking DNS (took {elapsed:?})"
+    );
+    let _ = bg.join();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cimd_timeout_keeps_semaphore_permit_until_blocking_resolver_exits() {
+    use std::sync::mpsc;
+
+    let dir = temp_data_dir("mcp-cimd-permit-hold");
+    let store = FileMcpStore::open(&dir).unwrap();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let state = Arc::new(McpSharedState::with_cimd_resolver(
+        store,
+        Arc::new(move |cid, _| {
+            let _ = entered_tx.send(cid.to_owned());
+            let _ = release_rx.lock().unwrap().recv();
+            Err("slow dns finished".into())
+        }),
+        None,
+        None,
+        None,
+    ));
+    let initial_permits = state.cimd_semaphore().available_permits();
+    assert_eq!(
+        initial_permits,
+        super::security::CIMD_MAX_CONCURRENT_FETCHES
+    );
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let timed_out = runtime.block_on(super::oauth::resolve_cimd_with_timeout(
+        &state,
+        "https://slow-dns.example.com/client.json".into(),
+        "http://127.0.0.1:43334/cb".into(),
+        std::time::Duration::from_millis(80),
+    ));
+    assert!(timed_out.is_err(), "outer timeout must fire first");
+    assert_eq!(
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap(),
+        "https://slow-dns.example.com/client.json"
+    );
+    assert_eq!(
+        state.cimd_semaphore().available_permits(),
+        initial_permits - 1,
+        "permit must remain held while blocking resolver thread is still running"
+    );
+
+    release_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while state.cimd_semaphore().available_permits() != initial_permits
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        state.cimd_semaphore().available_permits(),
+        initial_permits,
+        "permit must be released once the blocking resolver exits"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn refresh_replay_detected_beyond_history_cap_and_propagates_write_errors() {
+    let dir = temp_data_dir("mcp-refresh-family-replay");
+    let store = FileMcpStore::open(&dir).unwrap();
+    let client_updates = Arc::new(Mutex::new(Vec::<Vec<crate::domain::McpClientGrant>>::new()));
+    let client_updates_cb = client_updates.clone();
+    let state = Arc::new(McpSharedState::new(
+        store,
+        None,
+        None,
+        Some(Arc::new(move |clients| {
+            client_updates_cb.lock().unwrap().push(clients);
+        })),
+    ));
+    let port = 31415u16;
+    state.set_runtime_status(Some(port), None);
+    state
+        .update_settings(McpSettings {
+            enabled: true,
+            port,
+            access_mode: McpAccessMode::ReadWrite,
+            static_token_enabled: false,
+        })
+        .unwrap();
+    let resource = Some(super::security::canonical_resource_uri(port));
+    let (_at_initial, rt_initial, _) = state
+        .issue_oauth_tokens(
+            "vrg_cli_family".into(),
+            "Family Test Client".into(),
+            vec![MCP_SCOPE_READ.into(), MCP_SCOPE_WRITE.into()],
+            resource.clone(),
+        )
+        .unwrap();
+
+    // Rotate 70 times (> MAX_CONSUMED_REFRESH_HASHES_PER_GRANT = 64) so rt_initial is evicted from
+    // the consumed hash ring buffer, yet family/generation tracking must still detect its replay.
+    let mut current_rt = rt_initial.clone();
+    let mut current_at = String::new();
+    for _ in 0..70 {
+        let (next_at, next_rt, _, _) = state
+            .refresh_oauth_tokens(
+                &current_rt,
+                Some("vrg_cli_family"),
+                resource.as_deref(),
+                port,
+            )
+            .unwrap();
+        current_at = next_at;
+        current_rt = next_rt;
+    }
+    assert!(state.authenticate_bearer(&current_at).is_some());
+
+    // Replay gen-1 refresh token -> must revoke entire grant and invalidate current_at & current_rt.
+    let replay_err = state
+        .refresh_oauth_tokens(
+            &rt_initial,
+            Some("vrg_cli_family"),
+            resource.as_deref(),
+            port,
+        )
+        .unwrap_err();
+    assert_eq!(replay_err, "invalid_grant");
+    assert!(
+        state.authenticate_bearer(&current_at).is_none(),
+        "replaying evicted gen-1 refresh token must revoke active successor access token"
+    );
+    assert_eq!(
+        state
+            .refresh_oauth_tokens(
+                &current_rt,
+                Some("vrg_cli_family"),
+                resource.as_deref(),
+                port
+            )
+            .unwrap_err(),
+        "invalid_grant"
+    );
+    assert!(
+        client_updates
+            .lock()
+            .unwrap()
+            .last()
+            .and_then(|list| list.iter().find(|g| g.client_id == "vrg_cli_family"))
+            .is_some_and(|grant| grant.revoked),
+        "clients callback must observe replay revocation"
+    );
+
+    // Second part: simulate disk persistence failure during replay revocation -> must propagate
+    // server_error (never swallow) AND fail closed in memory so successor tokens cannot be used.
+    let (at_second, rt_second, _) = state
+        .issue_oauth_tokens(
+            "vrg_cli_disk_fail".into(),
+            "Disk Fail Client".into(),
+            vec![MCP_SCOPE_READ.into()],
+            resource.clone(),
+        )
+        .unwrap();
+    let (at_successor, rt_successor, _, _) = state
+        .refresh_oauth_tokens(
+            &rt_second,
+            Some("vrg_cli_disk_fail"),
+            resource.as_deref(),
+            port,
+        )
+        .unwrap();
+    let _ = at_second;
+    assert!(state.authenticate_bearer(&at_successor).is_some());
+
+    let mcp_dir = dir.join("mcp");
+    fs::remove_dir_all(&mcp_dir).unwrap();
+    fs::write(&mcp_dir, b"block-directory-creation").unwrap();
+
+    let err = state
+        .refresh_oauth_tokens(
+            &rt_second,
+            Some("vrg_cli_disk_fail"),
+            resource.as_deref(),
+            port,
+        )
+        .unwrap_err();
+    assert_eq!(
+        err, "server_error",
+        "persistence failure during replay revocation must propagate server_error"
+    );
+    assert!(
+        state.authenticate_bearer(&at_successor).is_none(),
+        "successor access token must still be invalidated in memory on persistence failure"
+    );
+    assert_eq!(
+        state
+            .refresh_oauth_tokens(
+                &rt_successor,
+                Some("vrg_cli_disk_fail"),
+                resource.as_deref(),
+                port,
+            )
+            .unwrap_err(),
+        "invalid_grant"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn approving_reauth_immediately_invalidates_old_codes_and_tokens_and_emits_client_updates() {
+    let dir = temp_data_dir("mcp-reauth-immediate-revoke");
+    let store = FileMcpStore::open(&dir).unwrap();
+    let backend = Arc::new(MockBackend::new());
+    let client_updates = Arc::new(Mutex::new(Vec::<Vec<crate::domain::McpClientGrant>>::new()));
+    let client_updates_cb = client_updates.clone();
+    let mut handle = McpServerHandle::new_for_test(
+        store,
+        Arc::new(|_, _| Err("not used".into())),
+        backend,
+        None,
+        None,
+        Some(Arc::new(move |clients| {
+            client_updates_cb.lock().unwrap().push(clients);
+        })),
+    );
+    let port = handle.start_on_port(0).unwrap();
+    handle
+        .shared_state()
+        .update_settings(McpSettings {
+            enabled: true,
+            port,
+            access_mode: McpAccessMode::ReadWrite,
+            static_token_enabled: false,
+        })
+        .unwrap();
+    let client = http_client();
+    let base = format!("http://127.0.0.1:{port}");
+    let verifier = "a_very_secure_pkce_code_verifier_with_at_least_43_chars_77777";
+    let challenge = pkce_s256_challenge(verifier);
+
+    let dcr = resp_json(post_json(
+        &client,
+        format!("{base}/oauth/register"),
+        json!({
+            "client_name": "Realtime Client",
+            "redirect_uris": ["http://127.0.0.1:46666/cb"]
+        }),
+    ));
+    let client_id = dcr["client_id"].as_str().unwrap().to_owned();
+
+    // 1. First ReadWrite authorization -> exchange -> verify live clients update emitted.
+    let html_1 = get_query(
+        &client,
+        format!("{base}/oauth/authorize"),
+        &[
+            ("response_type", "code"),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", "http://127.0.0.1:46666/cb"),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("scope", "verge:read verge:write"),
+        ],
+    )
+    .text()
+    .unwrap();
+    let status_1 = extract_status_url(&html_1);
+    let req_1 = extract_query_param(&status_1, "id");
+    handle.resolve_auth_request(&req_1, true, true).unwrap();
+    let code_1 = Url::parse(
+        resp_json(client.get(format!("{base}{status_1}")).send().unwrap())["redirect_url"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap()
+    .query_pairs()
+    .find(|(k, _)| k == "code")
+    .unwrap()
+    .1
+    .into_owned();
+    let tokens_1 = resp_json(post_form(
+        &client,
+        format!("{base}/oauth/token"),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", code_1.as_str()),
+            ("code_verifier", verifier),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", "http://127.0.0.1:46666/cb"),
+        ],
+    ));
+    let old_write_at = tokens_1["access_token"].as_str().unwrap().to_owned();
+    let old_write_rt = tokens_1["refresh_token"].as_str().unwrap().to_owned();
+    assert!(
+        client_updates
+            .lock()
+            .unwrap()
+            .last()
+            .and_then(|list| list.iter().find(|g| g.client_id == client_id))
+            .is_some_and(|grant| grant.scopes.iter().any(|s| s == MCP_SCOPE_WRITE)),
+        "initial /oauth/token exchange must emit McpClientsUpdated with granted scopes"
+    );
+
+    // 2. Approve a second ReadWrite auth code, leave it unredeemed, then approve a ReadOnly
+    // downgrade BEFORE redeeming either code.
+    let html_2 = get_query(
+        &client,
+        format!("{base}/oauth/authorize"),
+        &[
+            ("response_type", "code"),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", "http://127.0.0.1:46666/cb"),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("scope", "verge:read verge:write"),
+        ],
+    )
+    .text()
+    .unwrap();
+    let status_2 = extract_status_url(&html_2);
+    let req_2 = extract_query_param(&status_2, "id");
+    handle.resolve_auth_request(&req_2, true, true).unwrap();
+    let unredeemed_write_code = Url::parse(
+        resp_json(client.get(format!("{base}{status_2}")).send().unwrap())["redirect_url"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap()
+    .query_pairs()
+    .find(|(k, _)| k == "code")
+    .unwrap()
+    .1
+    .into_owned();
+
+    let html_3 = get_query(
+        &client,
+        format!("{base}/oauth/authorize"),
+        &[
+            ("response_type", "code"),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", "http://127.0.0.1:46666/cb"),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("scope", "verge:read"),
+        ],
+    )
+    .text()
+    .unwrap();
+    let status_3 = extract_status_url(&html_3);
+    let req_3 = extract_query_param(&status_3, "id");
+    let snap_after_downgrade = handle.resolve_auth_request(&req_3, true, false).unwrap();
+    assert!(
+        snap_after_downgrade
+            .clients
+            .iter()
+            .find(|g| g.client_id == client_id)
+            .is_some_and(|grant| !grant.scopes.iter().any(|s| s == MCP_SCOPE_WRITE)),
+        "snapshot must reflect read-only downgrade immediately at GUI approval"
+    );
+
+    // WITHOUT redeeming req_3's code yet: old write AT, old write RT, and unredeemed write code
+    // must ALL already be dead.
+    assert_eq!(
+        post_mcp(
+            &client,
+            port,
+            &old_write_at,
+            json!({ "jsonrpc": "2.0", "id": 3001, "method": "tools/list" }),
+        )
+        .status(),
+        401,
+        "old write access token must be invalidated immediately upon GUI approval"
+    );
+    assert_eq!(
+        post_form(
+            &client,
+            format!("{base}/oauth/token"),
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", old_write_rt.as_str()),
+                ("client_id", client_id.as_str()),
+            ],
+        )
+        .status(),
+        400,
+        "old write refresh token must be invalidated immediately upon GUI approval"
+    );
+    assert_eq!(
+        post_form(
+            &client,
+            format!("{base}/oauth/token"),
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", unredeemed_write_code.as_str()),
+                ("code_verifier", verifier),
+                ("client_id", client_id.as_str()),
+                ("redirect_uri", "http://127.0.0.1:46666/cb"),
+            ],
+        )
+        .status(),
+        400,
+        "prior unredeemed write auth code must be invalidated immediately upon GUI approval"
+    );
+
+    // The freshly approved read-only code still redeems cleanly and emits client update.
+    let ro_code = Url::parse(
+        resp_json(client.get(format!("{base}{status_3}")).send().unwrap())["redirect_url"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap()
+    .query_pairs()
+    .find(|(k, _)| k == "code")
+    .unwrap()
+    .1
+    .into_owned();
+    let ro_resp = post_form(
+        &client,
+        format!("{base}/oauth/token"),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", ro_code.as_str()),
+            ("code_verifier", verifier),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", "http://127.0.0.1:46666/cb"),
+        ],
+    );
+    assert_eq!(ro_resp.status(), 200);
+    let ro_json = resp_json(ro_resp);
+    assert_eq!(ro_json["scope"].as_str(), Some("verge:read"));
+
+    handle.shutdown();
+    let _ = fs::remove_dir_all(dir);
+}

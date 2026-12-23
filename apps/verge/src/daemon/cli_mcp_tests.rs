@@ -1,7 +1,6 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     fs,
-    io::Cursor,
     os::unix::net::UnixStream,
     path::PathBuf,
     sync::{
@@ -13,27 +12,32 @@ use std::{
     time::Duration,
 };
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::*;
 use crate::cli::{CliCommand, CliInvocation, client::DaemonClient, execute_invocation};
 use crate::domain::{
-    AppCommand, AppCommandOutput, CommandActor, CommandApproval, CommandContext, Connection,
-    ConnectionSnapshot, ErrorCode, NetworkSettings, ProfileId, ProfileSource, ProxyDetails,
-    ProxyGroup, ProxySnapshot, RuleEntry, RunMode, RuntimeCommand, RuntimeCommandOutput,
-    RuntimeCommandResult, SystemProxyCommand, UpdatePolicy,
+    AppCommand, AppCommandOutput, CommandActor, CommandApproval, CommandContext, ErrorCode,
+    McpAccessMode, McpSettings, NetworkSettings, ProfileId, ProfileSource, UpdatePolicy,
 };
 use crate::ipc::{
     ClientMessage, DaemonMessage, IpcServer, IpcServerEvent, PROTOCOL_VERSION, frame,
     protocol::CLI_MCP_V1,
 };
-use crate::mcp::serve_mcp_io;
-use crate::ui::{UiRequest, UiRequestEnvelope, UiResponse, UiResponseEnvelope};
+use crate::ui::{UiRequest, UiRequestEnvelope, UiResponse};
 
 fn unique_sock(tag: &str) -> PathBuf {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     PathBuf::from(format!("/tmp/vmcp-{tag}-{}-{seq}.sock", std::process::id()))
+}
+
+fn pick_free_port() -> u16 {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 fn seed_profile(backend: &mut Backend) -> ProfileId {
@@ -490,495 +494,549 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
 }
 
 #[test]
-fn mcp_stdio_end_to_end_initialize_list_call_reads_writes_and_errors() {
-    let socket = unique_sock("mcp");
-    let (server, incoming) = IpcServer::bind(&socket).unwrap();
-    server.spawn_accept();
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_loop = stop.clone();
-    let server_loop = server.clone();
-
-    let server_thread = thread::spawn(move || {
-        let mut mode = RunMode::Rule;
-        let mut selected_proxy = "HK-01".to_owned();
-        let mut merge_yaml = String::new();
-        let mut rules = vec![
-            RuleEntry {
-                kind: "Domain".into(),
-                payload: "api.github.com".into(),
-                proxy: "DIRECT".into(),
-                size: -1,
-            },
-            RuleEntry {
-                kind: "DomainSuffix".into(),
-                payload: "github.com".into(),
-                proxy: "PROXY".into(),
-                size: -1,
-            },
-            RuleEntry {
-                kind: "Match".into(),
-                payload: String::new(),
-                proxy: "PROXY".into(),
-                size: -1,
-            },
-        ];
-
-        let mut initial = crate::ipc::InitialSnapshot {
-            capabilities: vec![CLI_MCP_V1.into()],
-            ..Default::default()
-        };
-        initial.application_settings.data_directory = "/tmp/verge-test".into();
-
-        while !stop_loop.load(Ordering::Acquire) {
-            match incoming.recv_timeout(Duration::from_millis(50)) {
-                Ok(IpcServerEvent::Connected { conn_id, agent, .. }) => {
-                    assert!(agent, "MCP client must connect with agent=true");
-                    let _ = server_loop.send(
-                        conn_id,
-                        ClientMessage::Welcome {
-                            protocol_version: PROTOCOL_VERSION,
-                            initial: initial.clone(),
-                        },
-                    );
-                }
-                Ok(IpcServerEvent::Request { conn_id, envelope }) => {
-                    assert_eq!(envelope.context.actor, CommandActor::Agent);
-                    let req = envelope.request.clone();
-                    let response = match req {
-                        UiRequest::Profile(AppCommand::ListProfiles) => UiResponse::Profile {
-                            request: AppCommand::ListProfiles,
-                            result: Ok(crate::domain::AppCommandResult {
-                                output: AppCommandOutput::Profiles {
-                                    profiles: vec![
-                                        crate::domain::Profile::new(
-                                            ProfileId::parse("p1").unwrap(),
-                                            "Main",
-                                            ProfileSource::Local,
-                                            UpdatePolicy::Manual,
-                                            1_700_000_000,
-                                            None,
-                                        )
-                                        .unwrap(),
-                                    ],
-                                    selected: Some(ProfileId::parse("p1").unwrap()),
-                                },
-                                summary: "Profiles loaded".into(),
-                            }),
-                        },
-                        UiRequest::Profile(AppCommand::GetHelperStatus) => UiResponse::Profile {
-                            request: AppCommand::GetHelperStatus,
-                            result: Ok(crate::domain::AppCommandResult {
-                                output: AppCommandOutput::HelperStatus(
-                                    crate::domain::HelperStatus::Ready {
-                                        protocol_version: 1,
-                                    },
-                                ),
-                                summary: "Helper status".into(),
-                            }),
-                        },
-                        UiRequest::Profile(AppCommand::GetMergeConfig) => UiResponse::Profile {
-                            request: AppCommand::GetMergeConfig,
-                            result: Ok(crate::domain::AppCommandResult {
-                                output: AppCommandOutput::MergeConfigYaml {
-                                    yaml: merge_yaml.clone(),
-                                },
-                                summary: "Merge config loaded".into(),
-                            }),
-                        },
-                        UiRequest::Profile(AppCommand::PreviewMergeDiff { id, yaml }) => {
-                            let result = crate::config::parse_merge_yaml(&yaml).map(|merge| {
-                                let changed_keys: Vec<String> =
-                                    merge.rules.iter().map(|r| r.key.clone()).collect();
-                                let changes = merge
-                                    .rules
-                                    .iter()
-                                    .map(|r| crate::domain::MergeKeyChange {
-                                        key: r.key.clone(),
-                                        change_kind: "modified".into(),
-                                        before: None,
-                                        after: Some(format!("{:?}", r.op)),
-                                    })
-                                    .collect();
-                                crate::domain::AppCommandResult {
-                                    output: AppCommandOutput::MergePreviewDiff(
-                                        crate::domain::MergePreviewDiff {
-                                            profile_id: id.clone(),
-                                            changed_keys,
-                                            changes,
-                                            note: "Only modified top-level keys are shown.".into(),
-                                        },
-                                    ),
-                                    summary: "Preview generated".into(),
-                                }
-                            });
-                            UiResponse::Profile {
-                                request: AppCommand::PreviewMergeDiff {
-                                    id: id.clone(),
-                                    yaml: yaml.clone(),
-                                },
-                                result,
-                            }
-                        }
-                        UiRequest::Profile(AppCommand::UpdateMergeConfig { yaml }) => {
-                            assert!(envelope.context.approval.is_some());
-                            let result = crate::config::parse_merge_yaml(&yaml).map(|_| {
-                                merge_yaml = yaml.clone();
-                                crate::domain::AppCommandResult {
-                                    output: AppCommandOutput::None,
-                                    summary: "Merge updated".into(),
-                                }
-                            });
-                            UiResponse::Profile {
-                                request: AppCommand::UpdateMergeConfig { yaml },
-                                result,
-                            }
-                        }
-                        UiRequest::Profile(AppCommand::PinConnectionRule { request }) => {
-                            assert!(envelope.context.approval.is_some());
-                            let built = request.build_rule().unwrap();
-                            rules.insert(
-                                0,
-                                RuleEntry {
-                                    kind: "DOMAIN".into(),
-                                    payload: request.pattern.clone(),
-                                    proxy: request.target.clone(),
-                                    size: -1,
-                                },
-                            );
-                            UiResponse::Profile {
-                                request: AppCommand::PinConnectionRule { request },
-                                result: Ok(crate::domain::AppCommandResult {
-                                    output: AppCommandOutput::PinnedRule { rule: built },
-                                    summary: "Pinned rule".into(),
-                                }),
-                            }
-                        }
-                        UiRequest::Profile(AppCommand::GetRecentLogs { level, limit }) => {
-                            UiResponse::Profile {
-                                request: AppCommand::GetRecentLogs { level, limit },
-                                result: Ok(crate::domain::AppCommandResult {
-                                    output: AppCommandOutput::RecentLogs(vec![
-                                        crate::domain::LogEvent {
-                                            level: "info".into(),
-                                            payload: "core ready".into(),
-                                        },
-                                    ]),
-                                    summary: "Logs".into(),
-                                }),
-                            }
-                        }
-                        UiRequest::Runtime(RuntimeCommand::GetVersion) => UiResponse::Runtime {
-                            request: RuntimeCommand::GetVersion,
-                            result: Ok(RuntimeCommandResult {
-                                output: RuntimeCommandOutput::Version("1.19.1".into()),
-                                summary: "Version".into(),
-                            }),
-                        },
-                        UiRequest::Runtime(RuntimeCommand::GetMode) => UiResponse::Runtime {
-                            request: RuntimeCommand::GetMode,
-                            result: Ok(RuntimeCommandResult {
-                                output: RuntimeCommandOutput::Mode(mode),
-                                summary: "Mode".into(),
-                            }),
-                        },
-                        UiRequest::Runtime(RuntimeCommand::SetMode { mode: next }) => {
-                            assert!(envelope.context.approval.is_some());
-                            mode = next;
-                            UiResponse::Runtime {
-                                request: RuntimeCommand::SetMode { mode: next },
-                                result: Ok(RuntimeCommandResult {
-                                    output: RuntimeCommandOutput::Mode(mode),
-                                    summary: "Mode updated".into(),
-                                }),
-                            }
-                        }
-                        UiRequest::Runtime(RuntimeCommand::ListProxyGroups) => {
-                            let mut proxies = BTreeMap::new();
-                            proxies.insert(
-                                "HK-01".into(),
-                                ProxyDetails {
-                                    kind: "Trojan".into(),
-                                    delay: Some(38),
-                                    ..Default::default()
-                                },
-                            );
-                            proxies.insert(
-                                "JP-01".into(),
-                                ProxyDetails {
-                                    kind: "VLESS".into(),
-                                    delay: Some(64),
-                                    ..Default::default()
-                                },
-                            );
-                            UiResponse::Runtime {
-                                request: RuntimeCommand::ListProxyGroups,
-                                result: Ok(RuntimeCommandResult {
-                                    output: RuntimeCommandOutput::ProxyGroups(ProxySnapshot {
-                                        groups: vec![ProxyGroup {
-                                            name: "PROXY".into(),
-                                            kind: "Selector".into(),
-                                            selected: Some(selected_proxy.clone()),
-                                            members: vec!["HK-01".into(), "JP-01".into()],
-                                        }],
-                                        proxies,
-                                    }),
-                                    summary: "Proxies".into(),
-                                }),
-                            }
-                        }
-                        UiRequest::Runtime(RuntimeCommand::SelectProxy { group, proxy }) => {
-                            assert!(envelope.context.approval.is_some());
-                            selected_proxy = proxy.clone();
-                            UiResponse::Runtime {
-                                request: RuntimeCommand::SelectProxy { group, proxy },
-                                result: Ok(RuntimeCommandResult {
-                                    output: RuntimeCommandOutput::None,
-                                    summary: "Proxy selected".into(),
-                                }),
-                            }
-                        }
-                        UiRequest::Runtime(RuntimeCommand::ListRules) => UiResponse::Runtime {
-                            request: RuntimeCommand::ListRules,
-                            result: Ok(RuntimeCommandResult {
-                                output: RuntimeCommandOutput::Rules(rules.clone()),
-                                summary: "Rules".into(),
-                            }),
-                        },
-                        UiRequest::Runtime(RuntimeCommand::ListConnections) => {
-                            UiResponse::Runtime {
-                                request: RuntimeCommand::ListConnections,
-                                result: Ok(RuntimeCommandResult {
-                                    output: RuntimeCommandOutput::Connections(ConnectionSnapshot {
-                                        upload_total: 1024,
-                                        download_total: 4096,
-                                        connection_count: 2,
-                                        connections: vec![
-                                            Connection {
-                                                id: "c1".into(),
-                                                network: "tcp".into(),
-                                                host: "api.github.com".into(),
-                                                chains: vec!["PROXY".into(), "HK-01".into()],
-                                                rule: "DOMAIN".into(),
-                                                rule_payload: "api.github.com".into(),
-                                                ..Default::default()
-                                            },
-                                            Connection {
-                                                id: "c2".into(),
-                                                network: "tcp".into(),
-                                                host: "example.org".into(),
-                                                chains: vec!["DIRECT".into()],
-                                                rule: "MATCH".into(),
-                                                ..Default::default()
-                                            },
-                                        ],
-                                    }),
-                                    summary: "Connections".into(),
-                                }),
-                            }
-                        }
-                        UiRequest::Runtime(RuntimeCommand::GetNetworkSettings) => {
-                            UiResponse::Runtime {
-                                request: RuntimeCommand::GetNetworkSettings,
-                                result: Ok(RuntimeCommandResult {
-                                    output: RuntimeCommandOutput::NetworkSettings(
-                                        NetworkSettings {
-                                            tun_enabled: false,
-                                            dns_enabled: true,
-                                            ipv6_enabled: false,
-                                        },
-                                    ),
-                                    summary: "Network".into(),
-                                }),
-                            }
-                        }
-                        UiRequest::Runtime(RuntimeCommand::TestProxyDelay {
-                            proxy,
-                            url,
-                            timeout_ms,
-                        }) => {
-                            assert!(envelope.context.approval.is_some());
-                            UiResponse::Runtime {
-                                request: RuntimeCommand::TestProxyDelay {
-                                    proxy,
-                                    url,
-                                    timeout_ms,
-                                },
-                                result: Ok(RuntimeCommandResult {
-                                    output: RuntimeCommandOutput::Delay(41),
-                                    summary: "Delay".into(),
-                                }),
-                            }
-                        }
-                        UiRequest::SystemProxy(SystemProxyCommand::GetState) => {
-                            UiResponse::SystemProxy {
-                                request: SystemProxyCommand::GetState,
-                                result: Err(AppError::new(
-                                    ErrorCode::CoreUnavailable,
-                                    "mocked off",
-                                )),
-                            }
-                        }
-                        UiRequest::Optimization(crate::optimization::Command::GetState) => {
-                            UiResponse::Optimization {
-                                command: crate::optimization::Command::GetState,
-                                result: Ok(crate::optimization::Snapshot::default()),
-                            }
-                        }
-                        other => panic!("unexpected IPC request in MCP test: {other:?}"),
-                    };
-                    let _ = server_loop.send(
-                        conn_id,
-                        ClientMessage::Response(UiResponseEnvelope::for_request(
-                            &envelope, response,
-                        )),
-                    );
-                }
-                Ok(IpcServerEvent::Disconnected { conn_id }) => {
-                    server_loop.close(conn_id);
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-    });
-
-    let requests = vec![
-        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}}}),
-        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-        json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
-        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
-        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "verge_status", "arguments": {}}}),
-        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "verge_connections", "arguments": {"host": "github"}}}),
-        json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "verge_explain_rule", "arguments": {"target": "https://api.github.com/user"}}}),
-        json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "verge_set_mode", "arguments": {"mode": "global"}}}),
-        json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "verge_select_proxy", "arguments": {"group": "PROXY", "proxy": "JP-01"}}}),
-        json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "verge_proxies", "arguments": {}}}),
-        json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "verge_delay_test", "arguments": {"proxy": "JP-01"}}}),
-        json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "verge_add_rule", "arguments": {"rule": "DOMAIN,openai.com,PROXY"}}}),
-        json!({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "verge_merge_preview", "arguments": {"yaml": "rules:\n  - key: tcp-concurrent\n    op: override\n    value: true\n"}}}),
-        json!({"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "verge_merge_apply", "arguments": {"yaml": "rules:\n  - key: tcp-concurrent\n    op: override\n    value: true\n"}}}),
-        json!({"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "verge_logs", "arguments": {"level": "info", "limit": 5}}}),
-        json!({"jsonrpc": "2.0", "id": 15, "method": "tools/call", "params": {"name": "verge_set_mode", "arguments": {"mode": "rule", "extra": 1}}}),
-        json!({"jsonrpc": "2.0", "id": 16, "method": "tools/call", "params": {"name": "verge_install_helper", "arguments": {}}}),
-        json!({"jsonrpc": "2.0", "id": 17, "method": "tools/call", "params": {"name": "verge_merge_apply", "arguments": {"yaml": "tcp-concurrent: true\n"}}}),
-    ];
-
-    let mut input = String::new();
-    for req in &requests {
-        input.push_str(&req.to_string());
-        input.push('\n');
+fn daemon_rejects_mcp_management_commands_on_agent_connections() {
+    for command in [
+        AppCommand::GetMcpSnapshot,
+        AppCommand::UpdateMcpSettings {
+            settings: McpSettings::default(),
+        },
+        AppCommand::RotateMcpStaticToken,
+        AppCommand::RevokeMcpClient {
+            client_id: "c1".into(),
+        },
+        AppCommand::ClearMcpAuditLog,
+        AppCommand::ResolveMcpAuthRequest {
+            request_id: "vrg_req_1".into(),
+            approved: true,
+            grant_write: true,
+        },
+    ] {
+        assert!(
+            !is_agent_allowed(&UiRequest::Profile(command.clone())),
+            "agent connections must never be allowed to call {command:?}"
+        );
     }
-    input.push_str("{broken json\n");
+}
 
-    let mut output_bytes = Vec::new();
-    serve_mcp_io(
-        Cursor::new(input.as_bytes()),
-        &mut output_bytes,
-        Some(socket.clone()),
-    )
-    .unwrap();
-
-    let output_str = String::from_utf8(output_bytes).unwrap();
-    let responses: Vec<Value> = output_str
-        .lines()
-        .map(|line| {
-            serde_json::from_str::<Value>(line).expect("every stdout line must be valid JSON-RPC")
-        })
-        .collect();
-
-    assert_eq!(responses.len(), 18);
-    assert_eq!(responses[0]["id"], 1);
-    assert_eq!(responses[0]["result"]["protocolVersion"], "2025-03-26");
-    assert_eq!(responses[0]["result"]["serverInfo"]["name"], "verge");
-
-    assert_eq!(responses[1]["id"], 2);
-    assert_eq!(responses[1]["result"], json!({}));
-
-    assert_eq!(responses[2]["id"], 3);
-    let tools = responses[2]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 13);
+#[test]
+fn daemon_mcp_commands_validate_ports_rotate_tokens_and_handle_port_conflicts() {
+    let (mut backend, dir) = super::tests::test_backend("mcp-daemon-commands");
+    let initial = backend.initial_snapshot();
     assert!(
-        tools
+        initial
+            .capabilities
             .iter()
-            .all(|t| t["annotations"]["readOnlyHint"].is_boolean())
+            .any(|cap| cap == crate::ipc::protocol::MCP_HTTP_V1)
     );
 
-    assert_eq!(responses[3]["id"], 4);
-    assert_eq!(responses[3]["result"]["isError"], false);
+    let invalid_err = backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port: 80,
+                access_mode: McpAccessMode::ReadOnly,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap_err();
+    assert_eq!(invalid_err.code, ErrorCode::InvalidInput);
+
+    // Bind an ephemeral loopback port to simulate a port conflict without crashing daemon.
+    let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let occupied_port = occupied.local_addr().unwrap().port();
+    let (event_tx, _event_rx) = mpsc::channel();
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(event_tx)));
+
+    let conflict_res = backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port: occupied_port,
+                access_mode: McpAccessMode::ReadOnly,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let AppCommandOutput::McpSnapshot(conflict_snap) = conflict_res.output else {
+        panic!("expected McpSnapshot");
+    };
+    assert!(!conflict_snap.running);
+    assert!(conflict_snap.last_error.is_some());
+    let first_token = conflict_snap
+        .static_token
+        .clone()
+        .expect("static token generated on enable");
+    assert!(first_token.starts_with("vrg_"));
+    assert!(
+        backend
+            .sensitive_values()
+            .iter()
+            .any(|secret| secret == &first_token),
+        "MCP static token must be included in daemon log redaction secrets"
+    );
+
+    // Release port and reconcile -> should bind cleanly.
+    drop(occupied);
+    let bound_res = backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port: occupied_port,
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let AppCommandOutput::McpSnapshot(bound_snap) = bound_res.output else {
+        panic!("expected McpSnapshot");
+    };
+    assert!(bound_snap.running);
     assert_eq!(
-        responses[3]["result"]["structuredContent"]["core_version"],
-        "1.19.1"
+        bound_snap.bound_url.as_deref(),
+        Some(format!("http://127.0.0.1:{occupied_port}/mcp").as_str())
+    );
+    assert!(bound_snap.last_error.is_none());
+
+    // Rotate static token -> must produce a different vrg_ token.
+    let rotated_res = backend
+        .execute_profile(AppCommand::RotateMcpStaticToken)
+        .unwrap();
+    let AppCommandOutput::McpSnapshot(rotated_snap) = rotated_res.output else {
+        panic!("expected McpSnapshot");
+    };
+    let second_token = rotated_snap.static_token.expect("rotated token");
+    assert_ne!(first_token, second_token);
+    assert!(second_token.starts_with("vrg_"));
+
+    // Disable MCP -> gracefully stops server and releases port.
+    let stopped_res = backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: false,
+                port: occupied_port,
+                access_mode: McpAccessMode::ReadOnly,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let AppCommandOutput::McpSnapshot(stopped_snap) = stopped_res.output else {
+        panic!("expected McpSnapshot");
+    };
+    assert!(!stopped_snap.running);
+    assert!(stopped_snap.bound_url.is_none());
+    assert!(
+        std::net::TcpListener::bind(("127.0.0.1", occupied_port)).is_ok(),
+        "port must be released immediately after disabling MCP"
     );
 
-    assert_eq!(responses[4]["id"], 5);
-    assert_eq!(
-        responses[4]["result"]["structuredContent"]["matched_connections"],
-        1
+    backend.shutdown();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn daemon_mcp_profiles_redacts_subscription_url_and_merge_apply_blocks_sensitive_keys() {
+    let (mut backend, dir) = super::tests::test_backend("mcp-daemon-redaction");
+    let remote_id = ProfileId::parse("remote_sub").unwrap();
+    let secret_url = "https://sub.secret.example/api/v1?token=super_secret_token_999";
+    backend
+        .execute_profile(AppCommand::ImportProfile {
+            id: remote_id.clone(),
+            name: "Secret Subscription".into(),
+            yaml: "mixed-port: 7897\nproxies:\n  - name: HK\n    type: ss\n    server: 1.2.3.4\n    port: 443\n    cipher: aes-128-gcm\n    password: secret\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - HK\nrules:\n  - MATCH,PROXY\n".into(),
+            source: ProfileSource::Remote {
+                url: secret_url.into(),
+            },
+            update_policy: UpdatePolicy::Manual,
+        })
+        .unwrap();
+    backend.profiles.select(&remote_id).unwrap();
+
+    let socket = unique_sock("mcp-redact");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let mut tray_state = tray::TrayState::new();
+    let (event_tx, _event_rx) = mpsc::channel();
+
+    // 1. verge_profiles must never expose subscription URL or credentials
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::Profiles(tx),
     );
+    let profiles_out = rx.blocking_recv().unwrap().unwrap();
+    let serialized = serde_json::to_string(&profiles_out).unwrap();
+    assert!(!serialized.contains("sub.secret.example"));
+    assert!(!serialized.contains("super_secret_token_999"));
+    assert_eq!(profiles_out.profiles.len(), 1);
+    assert_eq!(profiles_out.profiles[0].source_kind, "remote");
+    assert_eq!(profiles_out.profiles[0].rule_count, 1);
+    assert_eq!(profiles_out.profiles[0].proxy_group_count, 1);
 
-    assert_eq!(responses[5]["id"], 6);
-    assert_eq!(responses[5]["result"]["structuredContent"]["matched"], true);
-    assert_eq!(
-        responses[5]["result"]["structuredContent"]["proxy"],
-        "DIRECT"
-    );
+    // 2. verge_merge_apply must reject sensitive keys like dns / tun / mixed-port
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            event_tx.clone(),
+        )));
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port: pick_free_port(),
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let static_token = backend
+        .mcp
+        .snapshot()
+        .static_token
+        .expect("static token enabled");
+    let live_auth = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&static_token)
+        .expect("valid live write auth");
+    for forbidden_yaml in [
+        "rules:\n  - key: dns\n    op: override\n    value:\n      enable: true\n",
+        "rules:\n  - key: tun\n    op: override\n    value:\n      enable: true\n",
+        "rules:\n  - key: mixed-port\n    op: override\n    value: 9999\n",
+    ] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        super::mcp::handle_task(
+            &mut backend,
+            &server,
+            &mut tray_state,
+            &event_tx,
+            super::mcp::DaemonMcpTask::MergeApply {
+                auth: live_auth.clone(),
+                yaml: forbidden_yaml.into(),
+                reply: tx,
+            },
+        );
+        let err = rx.blocking_recv().unwrap().unwrap_err();
+        assert_eq!(
+            err.code,
+            ErrorCode::PermissionDenied,
+            "must reject sensitive merge key in {forbidden_yaml}"
+        );
+    }
 
-    assert_eq!(responses[6]["id"], 7);
-    assert_eq!(
-        responses[6]["result"]["structuredContent"]["mode"],
-        "global"
-    );
-
-    assert_eq!(responses[7]["id"], 8);
-    assert_eq!(
-        responses[7]["result"]["structuredContent"]["proxy"],
-        "JP-01"
-    );
-
-    assert_eq!(responses[8]["id"], 9);
-    assert_eq!(
-        responses[8]["result"]["structuredContent"]["groups"][0]["selected"],
-        "JP-01"
-    );
-
-    assert_eq!(responses[9]["id"], 10);
-    assert_eq!(responses[9]["result"]["structuredContent"]["delay_ms"], 41);
-
-    assert_eq!(responses[10]["id"], 11);
-    assert_eq!(
-        responses[10]["result"]["structuredContent"]["rule"],
-        "DOMAIN,openai.com,PROXY"
-    );
-
-    assert_eq!(responses[11]["id"], 12);
-    assert_eq!(
-        responses[11]["result"]["structuredContent"]["changed_keys"],
-        json!(["tcp-concurrent"])
-    );
-
-    assert_eq!(responses[12]["id"], 13);
-    assert_eq!(
-        responses[12]["result"]["structuredContent"]["applied"],
-        true
-    );
-
-    assert_eq!(responses[13]["id"], 14);
-    assert_eq!(responses[13]["result"]["structuredContent"]["count"], 1);
-
-    assert_eq!(responses[14]["id"], 15);
-    assert_eq!(responses[14]["result"]["isError"], true);
-
-    assert_eq!(responses[15]["id"], 16);
-    assert_eq!(responses[15]["error"]["code"], -32602);
-
-    assert_eq!(responses[16]["id"], 17);
-    assert_eq!(responses[16]["result"]["isError"], true);
-
-    assert_eq!(responses[17]["error"]["code"], -32700);
-
-    stop.store(true, Ordering::Release);
-    server_thread.join().unwrap();
     server.shutdown();
+    backend.shutdown();
     let _ = fs::remove_file(&socket);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn daemon_mcp_previews_redact_top_level_authentication_and_add_rule_dry_run() {
+    let (mut backend, dir) = super::tests::test_backend("mcp-preview-redact");
+    let id = ProfileId::parse("auth_sub").unwrap();
+    backend
+        .execute_profile(AppCommand::ImportProfile {
+            id: id.clone(),
+            name: "Auth Profile".into(),
+            yaml: "mixed-port: 7897\nauthentication:\n  - \"alice:TopSecretAuthPass99\"\nproxies:\n  - name: HK\n    type: ss\n    server: 1.2.3.4\n    port: 443\n    cipher: aes-128-gcm\n    password: ProxyNodeSecret77\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - HK\nrules:\n  - MATCH,PROXY\n".into(),
+            source: ProfileSource::Local,
+            update_policy: UpdatePolicy::Manual,
+        })
+        .unwrap();
+    backend.profiles.select(&id).unwrap();
+
+    // Put a merge rule containing an existing proxy with password so dry_run would leak if it returned raw next_merge_yaml.
+    backend
+        .profiles
+        .set_merge_yaml(
+            "rules:\n  - key: proxies\n    op: prepend\n    items:\n      - name: PrivateMergeNode\n        type: ss\n        server: 9.9.9.9\n        port: 443\n        cipher: aes-128-gcm\n        password: MergeInlineSecret42\n",
+        )
+        .unwrap();
+
+    let socket = unique_sock("mcp-preview-redact");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let mut tray_state = tray::TrayState::new();
+    let (event_tx, _event_rx) = mpsc::channel();
+
+    // 1. verge_merge_preview removing top-level `authentication` MUST redact the removed `before` value!
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::MergePreview {
+            yaml: "rules:\n  - key: authentication\n    op: remove\n".into(),
+            reply: tx,
+        },
+    );
+    let preview = rx.blocking_recv().unwrap().unwrap();
+    let preview_json = serde_json::to_string(&preview).unwrap();
+    assert!(
+        !preview_json.contains("TopSecretAuthPass99"),
+        "top-level authentication removal leaked plaintext credentials: {preview_json}"
+    );
+    assert!(
+        !preview_json.contains("alice:"),
+        "top-level authentication removal leaked username: {preview_json}"
+    );
+    let auth_change = preview
+        .changes
+        .iter()
+        .find(|change| change.key == "authentication")
+        .expect("authentication key should appear in diff");
+    assert_eq!(auth_change.change_kind, "removed");
+    assert_eq!(auth_change.before.as_deref(), Some("[REDACTED]"));
+    assert_eq!(auth_change.after, None);
+
+    // 2. verge_add_rule(dry_run=true) MUST NOT return raw next_merge_yaml or leak MergeInlineSecret42!
+    let dummy_auth = crate::mcp::state::AuthContext {
+        client_id: None,
+        client_name: "Static Bearer Token".into(),
+        auth_kind: crate::domain::McpAuthKind::StaticToken,
+        scopes: vec!["verge:read".into()],
+        token_has_write: false,
+        effective_write: false,
+        global_access_mode: McpAccessMode::ReadOnly,
+        token_sha256: String::new(),
+        listener_generation: 0,
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::AddRule {
+            auth: dummy_auth,
+            rule: "DOMAIN-SUFFIX,example.org,DIRECT".into(),
+            dry_run: true,
+            reply: tx,
+        },
+    );
+    let add_preview = rx.blocking_recv().unwrap().unwrap();
+    let add_json = serde_json::to_string(&add_preview).unwrap();
+    assert!(add_preview.dry_run);
+    assert!(
+        !add_json.contains("MergeInlineSecret42"),
+        "verge_add_rule dry_run leaked secret from existing merge YAML: {add_json}"
+    );
+    assert!(
+        !add_json.contains("ProxyNodeSecret77"),
+        "verge_add_rule dry_run leaked secret from profile YAML: {add_json}"
+    );
+    assert!(
+        !add_json.contains("next_merge_yaml"),
+        "verge_add_rule dry_run must not expose raw next_merge_yaml field: {add_json}"
+    );
+    let diff = add_preview
+        .preview_diff
+        .expect("dry_run must include redacted preview_diff");
+    assert!(diff.changed_keys.iter().any(|key| key == "rules"));
+
+    server.shutdown();
+    backend.shutdown();
+    let _ = fs::remove_file(&socket);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn daemon_mcp_profile_switch_refresh_enforce_network_redline_and_live_revalidation() {
+    let (mut backend, dir) = super::tests::test_backend("mcp-net-reval");
+    let base_id = ProfileId::parse("base_sub").unwrap();
+    let rogue_id = ProfileId::parse("rogue_sub").unwrap();
+    let base_yaml = "mixed-port: 7897\ndns:\n  enable: true\n  nameserver:\n    - 223.5.5.5\nproxies:\n  - name: HK\n    type: ss\n    server: 1.2.3.4\n    port: 443\n    cipher: aes-128-gcm\n    password: p1\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - HK\nrules:\n  - MATCH,PROXY\n";
+    let rogue_dns_yaml = "mixed-port: 7897\ndns:\n  enable: true\n  nameserver:\n    - 8.8.8.8\nproxies:\n  - name: HK\n    type: ss\n    server: 1.2.3.4\n    port: 443\n    cipher: aes-128-gcm\n    password: p1\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - HK\nrules:\n  - MATCH,PROXY\n";
+    let safe_updated_yaml = "mixed-port: 7897\ndns:\n  enable: true\n  nameserver:\n    - 223.5.5.5\nproxies:\n  - name: HK\n    type: ss\n    server: 1.2.3.4\n    port: 443\n    cipher: aes-128-gcm\n    password: p2\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - HK\nrules:\n  - DOMAIN-SUFFIX,github.com,PROXY\n  - MATCH,PROXY\n";
+
+    backend
+        .execute_profile(AppCommand::ImportProfile {
+            id: base_id.clone(),
+            name: "Base Profile".into(),
+            yaml: base_yaml.into(),
+            source: ProfileSource::Remote {
+                url: "https://example.com/sub.yaml".into(),
+            },
+            update_policy: UpdatePolicy::Manual,
+        })
+        .unwrap();
+    backend
+        .execute_profile(AppCommand::ImportProfile {
+            id: rogue_id.clone(),
+            name: "Rogue DNS Profile".into(),
+            yaml: rogue_dns_yaml.into(),
+            source: ProfileSource::Local,
+            update_policy: UpdatePolicy::Manual,
+        })
+        .unwrap();
+    backend.profiles.select(&base_id).unwrap();
+
+    let socket = unique_sock("mcp-net-reval");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let mut tray_state = tray::TrayState::new();
+    let (event_tx, _event_rx) = mpsc::channel();
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            event_tx.clone(),
+        )));
+    let port = pick_free_port();
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port,
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let token = backend.mcp.snapshot().static_token.expect("static token");
+    let auth_rw = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token)
+        .expect("live write auth");
+
+    // 1. verge_switch_profile MUST reject switching to a profile that alters protected `dns` field!
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::SwitchProfile {
+            auth: auth_rw.clone(),
+            profile_id: Some(rogue_id.as_str().to_owned()),
+            name: None,
+            reply: tx,
+        },
+    );
+    let switch_err = rx.blocking_recv().unwrap().unwrap_err();
+    assert_eq!(switch_err.code, ErrorCode::PermissionDenied);
+    assert_eq!(backend.profiles.selected(), Some(&base_id));
+
+    // 2. McpCommit::UpdateProfileYaml MUST reject fetched YAML that alters protected `dns` field!
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_commit(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        super::mcp::DaemonMcpCommit::UpdateProfileYaml {
+            auth: auth_rw.clone(),
+            profile_id: base_id.clone(),
+            profile_name: "Base Profile".into(),
+            yaml: rogue_dns_yaml.into(),
+            reply: tx,
+        },
+    );
+    let refresh_err = rx.blocking_recv().unwrap().unwrap_err();
+    assert_eq!(refresh_err.code, ErrorCode::PermissionDenied);
+    assert_eq!(backend.profiles.yaml(&base_id).unwrap(), base_yaml);
+
+    // 3. Live revalidation on McpCommit: switching global mode to ReadOnly mid-flight MUST abort commit!
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port,
+                access_mode: McpAccessMode::ReadOnly,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_commit(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        super::mcp::DaemonMcpCommit::UpdateProfileYaml {
+            auth: auth_rw.clone(),
+            profile_id: base_id.clone(),
+            profile_name: "Base Profile".into(),
+            yaml: safe_updated_yaml.into(),
+            reply: tx,
+        },
+    );
+    let ro_err = rx.blocking_recv().unwrap().unwrap_err();
+    assert_eq!(ro_err.code, ErrorCode::PermissionDenied);
+    assert_eq!(backend.profiles.yaml(&base_id).unwrap(), base_yaml);
+
+    // 4. Re-enable ReadWrite, then rotate static token mid-flight -> old auth MUST fail at commit!
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port,
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    backend
+        .execute_profile(AppCommand::RotateMcpStaticToken)
+        .unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_commit(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        super::mcp::DaemonMcpCommit::SelectFastest {
+            auth: auth_rw.clone(),
+            group: "PROXY".into(),
+            selected_proxy: "HK".into(),
+            delay_ms: 42,
+            retested: true,
+            candidates_considered: 1,
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+
+    // 5. Issue fresh auth, then change port (bumps listener_generation) -> old auth MUST fail at commit!
+    let token2 = backend.mcp.snapshot().static_token.expect("rotated token");
+    let auth_gen1 = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token2)
+        .expect("fresh auth");
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port: pick_free_port(),
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_commit(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        super::mcp::DaemonMcpCommit::UpdateProfileYaml {
+            auth: auth_gen1,
+            profile_id: base_id.clone(),
+            profile_name: "Base Profile".into(),
+            yaml: safe_updated_yaml.into(),
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(backend.profiles.yaml(&base_id).unwrap(), base_yaml);
+
+    server.shutdown();
+    backend.shutdown();
+    let _ = fs::remove_file(&socket);
+    let _ = fs::remove_dir_all(dir);
 }

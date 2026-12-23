@@ -5739,7 +5739,7 @@ fn settings_s1_full_bleed_rail_search_narrow_and_corner_mask(cx: &mut TestAppCon
     assert!((corner_mask.top() - pane.top()).abs() <= px(2.));
     assert!((corner_mask.bottom() - pane.bottom()).abs() <= px(2.));
 
-    // 2) Left navigation rail renders 6 pure entries with no secondary group headers or badges.
+    // 2) Left navigation rail renders 7 pure entries with no secondary group headers or badges.
     let rail = cx
         .debug_bounds("settings-nav-rail")
         .expect("desktop settings shows left navigation rail");
@@ -5750,6 +5750,7 @@ fn settings_s1_full_bleed_rail_search_narrow_and_corner_mask(cx: &mut TestAppCon
         "settings-category-settings.group.network",
         "settings-category-ts.title",
         "settings-category-settings.group.automation",
+        "settings-category-settings.group.mcp",
         "settings-category-settings.group.app_update",
         "settings-category-settings.group.system",
     ];
@@ -6327,4 +6328,561 @@ fn non_home_unchanged_rate_or_memory_frames_trigger_zero_redundant_redraws(
         0,
         "hidden sidebar strip on Home must not notify on telemetry updates"
     );
+}
+
+#[gpui_kit::test]
+fn settings_mcp_s1_rail_search_controls_and_actions(cx: &mut TestAppContext) {
+    use crate::domain::{
+        AppCommand, ApplicationSettings, ApplicationSettingsSnapshot, CoreNetworkSettings,
+        MCP_SCOPE_READ, MCP_SCOPE_WRITE, McpAccessMode, McpAuditEntry, McpAuthKind, McpCallKind,
+        McpClientGrant, McpSettings, McpSnapshot,
+    };
+    use crate::pages::settings::SettingsCategory;
+    use crate::ui::{Page, UiRequest};
+    use gpui_kit::{KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, px, size};
+
+    fn press_key(cx: &mut VisualTestContext, key: &'static str) {
+        let keystroke = Keystroke::parse(key).unwrap();
+        cx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(KeyUpEvent { keystroke });
+        cx.run_until_parked();
+    }
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, rx) = mpsc::sync_channel(64);
+    let holder: ViewHolder = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1280.), px(1400.)));
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Settings;
+            v.settings_category = SettingsCategory::General;
+            v.state.application_settings = Some(ApplicationSettingsSnapshot {
+                settings: ApplicationSettings {
+                    language: "zh-CN".into(),
+                    ..ApplicationSettings::default()
+                },
+                data_directory: "/tmp/verge-data".into(),
+                app_version: Some("0.1.0".into()),
+                network_scene_status: Default::default(),
+            });
+            v.state.core_network_settings = Some(CoreNetworkSettings::default());
+            v.state.mcp_snapshot = Some(McpSnapshot {
+                settings: McpSettings {
+                    enabled: true,
+                    port: 31415,
+                    access_mode: McpAccessMode::ReadWrite,
+                    static_token_enabled: true,
+                },
+                running: true,
+                bound_url: Some("http://127.0.0.1:31415/mcp".into()),
+                last_error: Some("Port 31415 warning sample".into()),
+                static_token: Some("vrg_test_token_123456".into()),
+                clients: vec![
+                    McpClientGrant {
+                        client_id: "cursor-1".into(),
+                        client_name: "Cursor".into(),
+                        scopes: vec![MCP_SCOPE_READ.into(), MCP_SCOPE_WRITE.into()],
+                        created_at: 1_700_000_000,
+                        last_used_at: Some(1_700_000_600),
+                        revoked: false,
+                    },
+                    McpClientGrant {
+                        client_id: "revoked-2".into(),
+                        client_name: "RevokedClient".into(),
+                        scopes: vec![MCP_SCOPE_READ.into()],
+                        created_at: 1_700_000_000,
+                        last_used_at: None,
+                        revoked: true,
+                    },
+                ],
+                recent_calls: vec![
+                    McpAuditEntry {
+                        id: 11,
+                        timestamp: 1_700_000_700,
+                        client_name: "Cursor".into(),
+                        auth_kind: McpAuthKind::OAuth,
+                        kind: McpCallKind::Tool,
+                        target: "verge_select_proxy".into(),
+                        write_action: true,
+                        ok: true,
+                        summary: "Switched Proxy to HK-01".into(),
+                    },
+                    McpAuditEntry {
+                        id: 10,
+                        timestamp: 1_700_000_500,
+                        client_name: "Static Bearer Token".into(),
+                        auth_kind: McpAuthKind::StaticToken,
+                        kind: McpCallKind::Tool,
+                        target: "verge_status".into(),
+                        write_action: false,
+                        ok: true,
+                        summary: "Read core status".into(),
+                    },
+                ],
+                pending_auth_requests: Vec::new(),
+            });
+            v.sync_form_inputs(window, cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+
+    // 1) Keyboard Tab navigation reaches MCP category (5th rail entry) and loads snapshot.
+    cx.update(|window, cx| {
+        let search = view.read(cx).settings_search.clone();
+        search.update(cx, |input, cx| input.focus(window, cx));
+    });
+    cx.run_until_parked();
+    for _ in 0..5 {
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+    }
+    press_key(cx, "enter");
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.settings_category),
+        SettingsCategory::Mcp
+    );
+    let sent: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    assert!(
+        sent.iter()
+            .any(|env| env.request == UiRequest::Profile(AppCommand::GetMcpSnapshot)),
+        "activating MCP category must dispatch GetMcpSnapshot"
+    );
+    // Clear in-flight state so interactive assertions below aren't throttled by test channel.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.pending.clear();
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // 2) All 4 MCP sections render, revoked client is hidden, and controls align to 28px.
+    for section_id in [
+        "settings-mcp-service",
+        "settings-mcp-connect",
+        "settings-mcp-clients",
+        "settings-mcp-audit",
+        "settings-mcp-error",
+        "mcp-audit-entry-11",
+        "mcp-audit-entry-10",
+    ] {
+        assert!(
+            cx.debug_bounds(section_id).is_some(),
+            "expected MCP element {section_id} to be rendered"
+        );
+    }
+    assert!(cx.debug_bounds("mcp-revoke-client-cursor-1").is_some());
+    assert!(
+        cx.debug_bounds("mcp-revoke-client-revoked-2").is_none(),
+        "revoked OAuth clients must not be shown"
+    );
+    let expected_height = px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT);
+    for control_id in [
+        "mcp-copy-endpoint",
+        "mcp-port-input",
+        "mcp-save-port",
+        "mcp-access-mode-group",
+        "mcp-toggle-token",
+        "mcp-copy-token",
+        "mcp-rotate-token",
+        "mcp-copy-oauth-url",
+        "mcp-copy-cursor",
+        "mcp-copy-claude",
+        "mcp-copy-codex",
+        "mcp-revoke-client-cursor-1",
+        "mcp-clear-audit",
+    ] {
+        let bounds = cx
+            .debug_bounds(control_id)
+            .unwrap_or_else(|| panic!("missing MCP control {control_id}"));
+        assert!(
+            (bounds.size.height - expected_height).abs() <= px(0.5),
+            "control {control_id} height {:?} must align to 28px",
+            bounds.size.height
+        );
+    }
+
+    // 3) Copy buttons write expected OAuth URL and client snippets to clipboard.
+    let oauth_btn = cx.debug_bounds("mcp-copy-oauth-url").unwrap();
+    cx.simulate_click(oauth_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("http://127.0.0.1:31415/mcp")
+    );
+
+    let cursor_btn = cx.debug_bounds("mcp-copy-cursor").unwrap();
+    cx.simulate_click(cursor_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    let cursor_text = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap();
+    assert!(cursor_text.contains("\"mcpServers\""));
+    assert!(cursor_text.contains("Bearer vrg_test_token_123456"));
+
+    let codex_btn = cx.debug_bounds("mcp-copy-codex").unwrap();
+    cx.simulate_click(codex_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    let codex_text = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap();
+    assert!(codex_text.contains("[mcp_servers.verge]"));
+    assert!(codex_text.contains("Bearer vrg_test_token_123456"));
+
+    // 4) Reveal token toggle flips retained state; revoke & clear dispatch expected commands.
+    let toggle_btn = cx.debug_bounds("mcp-toggle-token").unwrap();
+    cx.simulate_click(toggle_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.read_entity(&view, |v, _| v.mcp_form.reveal_static_token));
+
+    let revoke_btn = cx.debug_bounds("mcp-revoke-client-cursor-1").unwrap();
+    cx.simulate_click(revoke_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    let revoke_req = rx.try_recv().expect("expected RevokeMcpClient request");
+    assert_eq!(
+        revoke_req.request,
+        UiRequest::Profile(AppCommand::RevokeMcpClient {
+            client_id: "cursor-1".into()
+        })
+    );
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.pending.clear();
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let clear_btn = cx.debug_bounds("mcp-clear-audit").unwrap();
+    cx.simulate_click(clear_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    let clear_req = rx.try_recv().expect("expected ClearMcpAuditLog request");
+    assert_eq!(
+        clear_req.request,
+        UiRequest::Profile(AppCommand::ClearMcpAuditLog)
+    );
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.pending.clear();
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // 5) Rotate token requires confirmation alert dialog before dispatching.
+    let rotate_btn = cx.debug_bounds("mcp-rotate-token").unwrap();
+    cx.simulate_click(rotate_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert!(
+        rx.try_recv().is_err(),
+        "rotate token must wait for user confirmation"
+    );
+    cx.update(|window, cx| window.close_dialog(cx));
+    cx.run_until_parked();
+
+    // 6) Cross-category search hits MCP terms (OAuth, 令牌, Cursor, 端口) and preserves port save button.
+    for query in ["OAuth", "令牌", "Cursor", "Claude", "Codex"] {
+        cx.update(|window, cx| {
+            let input = view.read(cx).settings_search.clone();
+            input.update(cx, |state, cx| state.set_value(query, window, cx));
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("settings-mcp-connect").is_some(),
+            "searching {query:?} must match MCP Quick Connect section"
+        );
+    }
+    cx.update(|window, cx| {
+        let input = view.read(cx).settings_search.clone();
+        input.update(cx, |state, cx| state.set_value("监听端口", window, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-mcp-service").is_some());
+    assert!(cx.debug_bounds("settings-highlight-match").is_some());
+    assert!(cx.debug_bounds("mcp-port-input").is_some());
+    assert!(
+        cx.debug_bounds("mcp-save-port").is_some(),
+        "searching MCP port must retain save action button"
+    );
+
+    // Updating port in search results and saving dispatches UpdateMcpSettings.
+    cx.update(|window, cx| {
+        let port_input = view.read(cx).mcp_form.port.clone();
+        port_input.update(cx, |state, cx| state.set_value("32000", window, cx));
+    });
+    cx.run_until_parked();
+    let save_port_btn = cx.debug_bounds("mcp-save-port").unwrap();
+    cx.simulate_click(save_port_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    let save_req = rx.try_recv().expect("expected UpdateMcpSettings request");
+    assert_eq!(
+        save_req.request,
+        UiRequest::Profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port: 32000,
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            }
+        })
+    );
+}
+
+#[gpui_kit::test]
+fn mcp_realtime_activity_updates_state_and_pushes_write_toast(cx: &mut TestAppContext) {
+    use crate::domain::{
+        ApplicationSettings, ApplicationSettingsSnapshot, MCP_AUDIT_LIMIT, McpAuditEntry,
+        McpAuthKind, McpCallKind, McpSnapshot, RealtimeEvent,
+    };
+    use crate::ui::Page;
+    use gpui_kit::{px, size};
+
+    let (_, holder, cx) = setup(cx);
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1100.), px(720.)));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Home;
+            v.state.application_settings = Some(ApplicationSettingsSnapshot {
+                settings: ApplicationSettings {
+                    language: "zh-CN".into(),
+                    ..ApplicationSettings::default()
+                },
+                data_directory: "/tmp/verge-data".into(),
+                app_version: None,
+                network_scene_status: Default::default(),
+            });
+            let existing = (1..=MCP_AUDIT_LIMIT as u64)
+                .map(|id| McpAuditEntry {
+                    id,
+                    timestamp: 1_700_000_000 + id as i64,
+                    client_name: "Cursor".into(),
+                    auth_kind: McpAuthKind::OAuth,
+                    kind: McpCallKind::Tool,
+                    target: "verge_status".into(),
+                    write_action: false,
+                    ok: true,
+                    summary: "Status read".into(),
+                })
+                .collect();
+            v.state.mcp_snapshot = Some(McpSnapshot {
+                recent_calls: existing,
+                ..McpSnapshot::default()
+            });
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let read_entry = McpAuditEntry {
+        id: 1001,
+        timestamp: 1_700_001_000,
+        client_name: "Cursor".into(),
+        auth_kind: McpAuthKind::OAuth,
+        kind: McpCallKind::Tool,
+        target: "verge_status".into(),
+        write_action: false,
+        ok: true,
+        summary: "Read status".into(),
+    };
+    let failed_write = McpAuditEntry {
+        id: 1002,
+        timestamp: 1_700_001_001,
+        client_name: "Cursor".into(),
+        auth_kind: McpAuthKind::OAuth,
+        kind: McpCallKind::Tool,
+        target: "verge_set_mode".into(),
+        write_action: true,
+        ok: false,
+        summary: "Permission denied".into(),
+    };
+    let ok_write = McpAuditEntry {
+        id: 1003,
+        timestamp: 1_700_001_002,
+        client_name: "Cursor".into(),
+        auth_kind: McpAuthKind::OAuth,
+        kind: McpCallKind::Tool,
+        target: "verge_select_proxy".into(),
+        write_action: true,
+        ok: true,
+        summary: "Switched Proxy to JP-01".into(),
+    };
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.apply_realtime_batch(
+                vec![
+                    RealtimeEvent::McpActivity(read_entry.clone()),
+                    RealtimeEvent::McpActivity(failed_write.clone()),
+                    RealtimeEvent::McpActivity(ok_write.clone()),
+                ],
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    cx.read_entity(&view, |v, _| {
+        assert_eq!(v.state.latest_mcp_activity, Some(ok_write.clone()));
+        let calls = &v.state.mcp_snapshot.as_ref().unwrap().recent_calls;
+        assert_eq!(calls.len(), MCP_AUDIT_LIMIT);
+        assert_eq!(calls[0].id, 1003);
+        assert_eq!(calls[1].id, 1002);
+        assert_eq!(calls[2].id, 1001);
+    });
+
+    let notif_count = cx.update(|window, cx| window.notifications(cx).len());
+    assert_eq!(
+        notif_count, 1,
+        "only successful MCP write actions should trigger GUI info toast"
+    );
+}
+
+#[gpui_kit::test]
+fn mcp_pending_auth_dialog_and_settings_row_dispatch_resolve_command(cx: &mut TestAppContext) {
+    use crate::domain::{
+        AppCommand, ApplicationSettings, ApplicationSettingsSnapshot, MCP_SCOPE_READ,
+        MCP_SCOPE_WRITE, McpAccessMode, McpSettings, McpSnapshot, PendingMcpAuthRequest,
+        RealtimeEvent,
+    };
+    use crate::ui::{Page, UiRequest};
+    use gpui_kit::{Modifiers, px, size};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, rx) = std::sync::mpsc::sync_channel(64);
+    let holder: ViewHolder = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1100.), px(720.)));
+
+    // Start in ReadOnly global mode: write scope option must remain locked even if client requested write.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Settings;
+            v.state.application_settings = Some(ApplicationSettingsSnapshot {
+                settings: ApplicationSettings {
+                    language: "zh-CN".into(),
+                    ..ApplicationSettings::default()
+                },
+                data_directory: "/tmp/verge-data".into(),
+                app_version: None,
+                network_scene_status: Default::default(),
+            });
+            v.state.mcp_snapshot = Some(McpSnapshot {
+                settings: McpSettings {
+                    enabled: true,
+                    port: 31415,
+                    access_mode: McpAccessMode::ReadOnly,
+                    static_token_enabled: true,
+                },
+                running: true,
+                bound_url: Some("http://127.0.0.1:31415/mcp".into()),
+                ..McpSnapshot::default()
+            });
+            cx.notify();
+            let _ = window;
+        });
+    });
+    cx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+
+    let pending = PendingMcpAuthRequest {
+        request_id: "vrg_req_ui_test_1".into(),
+        client_id: "vrg_cli_cursor".into(),
+        client_name: "Cursor Desktop".into(),
+        redirect_uri: "http://127.0.0.1:45555/callback".into(),
+        requested_scopes: vec![MCP_SCOPE_READ.into(), MCP_SCOPE_WRITE.into()],
+        created_at: 1_700_000_000,
+        expires_at: 1_700_000_300,
+    };
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.apply_realtime_batch(
+                vec![RealtimeEvent::McpAuthPending(pending.clone())],
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    cx.read_entity(&view, |v, _| {
+        let list = &v.state.mcp_snapshot.as_ref().unwrap().pending_auth_requests;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].request_id, "vrg_req_ui_test_1");
+    });
+
+    // Clicking Approve in the opened dialog while global mode is ReadOnly must grant_write = false.
+    let approve_btn = cx
+        .debug_bounds("mcp-auth-dialog-approve")
+        .expect("expected native MCP auth approval dialog button");
+    cx.simulate_click(approve_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    let req = rx
+        .try_recv()
+        .expect("expected ResolveMcpAuthRequest command from dialog");
+    assert_eq!(
+        req.request,
+        UiRequest::Profile(AppCommand::ResolveMcpAuthRequest {
+            request_id: "vrg_req_ui_test_1".into(),
+            approved: true,
+            grant_write: false,
+        })
+    );
+
+    // Live RealtimeEvent::McpClientsUpdated must update the client list in place without leaving Settings -> MCP.
+    let live_clients = vec![crate::domain::McpClientGrant {
+        client_id: "vrg_cli_cursor".into(),
+        client_name: "Cursor Desktop".into(),
+        scopes: vec![MCP_SCOPE_READ.into()],
+        created_at: 1_700_000_010,
+        last_used_at: Some(1_700_000_010),
+        revoked: false,
+    }];
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.apply_realtime_batch(
+                vec![RealtimeEvent::McpClientsUpdated(live_clients.clone())],
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    cx.read_entity(&view, |v, _| {
+        let clients = &v.state.mcp_snapshot.as_ref().unwrap().clients;
+        assert_eq!(clients, &live_clients);
+    });
 }
