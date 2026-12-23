@@ -23,6 +23,12 @@ mod rule_explain;
 pub use rule_explain::{
     ExplainTargetKind, RuleExplanation, explain_rule, parse_explain_target, parse_pin_rule_spec,
 };
+mod mcp;
+pub use mcp::{
+    DEFAULT_MCP_PORT, MAX_MCP_PORT, MCP_AUDIT_LIMIT, MCP_SCOPE_READ, MCP_SCOPE_WRITE, MIN_MCP_PORT,
+    McpAccessMode, McpAuditEntry, McpAuthKind, McpCallKind, McpClientGrant, McpRuntimeStatus,
+    McpSettings, McpSnapshot, PendingMcpAuthRequest,
+};
 
 use std::{error::Error, fmt, time::Duration};
 
@@ -246,6 +252,20 @@ pub enum AppCommand {
         id: ProfileId,
         update_policy: UpdatePolicy,
     },
+    GetMcpSnapshot,
+    UpdateMcpSettings {
+        settings: McpSettings,
+    },
+    RotateMcpStaticToken,
+    RevokeMcpClient {
+        client_id: String,
+    },
+    ClearMcpAuditLog,
+    ResolveMcpAuthRequest {
+        request_id: String,
+        approved: bool,
+        grant_write: bool,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -386,6 +406,7 @@ pub enum AppCommandOutput {
     MergePreviewDiff(MergePreviewDiff),
     RuntimeConfigAudit(Option<RuntimeConfigAudit>),
     RecentLogs(Vec<LogEvent>),
+    McpSnapshot(McpSnapshot),
     None,
 }
 
@@ -893,6 +914,9 @@ pub enum RealtimeEvent {
     Connections(ConnectionSnapshot),
     Log(LogEvent),
     Reconnecting { attempt: u32, delay: Duration },
+    McpActivity(McpAuditEntry),
+    McpAuthPending(PendingMcpAuthRequest),
+    McpClientsUpdated(Vec<McpClientGrant>),
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1102,7 +1126,8 @@ impl AppCommand {
             | Self::RevealRuntimeConfig
             | Self::AuditRuntimeConfig
             | Self::GetRecentLogs { .. }
-            | Self::CheckAppUpdate => CommandRisk::ReadOnly,
+            | Self::CheckAppUpdate
+            | Self::GetMcpSnapshot => CommandRisk::ReadOnly,
             Self::MoveProfile { .. }
             | Self::ImportProfile { .. }
             | Self::ImportRemoteProfile { .. }
@@ -1121,7 +1146,12 @@ impl AppCommand {
             | Self::ExportApplicationSettings { .. }
             | Self::ImportApplicationSettings { .. }
             | Self::ResetApplicationSettingsScope { .. }
-            | Self::ExportDiagnostics { .. } => CommandRisk::LowRiskWrite,
+            | Self::ExportDiagnostics { .. }
+            | Self::UpdateMcpSettings { .. }
+            | Self::RotateMcpStaticToken
+            | Self::RevokeMcpClient { .. }
+            | Self::ClearMcpAuditLog
+            | Self::ResolveMcpAuthRequest { .. } => CommandRisk::LowRiskWrite,
             Self::UpdateNetworkScenes { scenes } => {
                 if scenes.iter().any(|rule| rule.action.system_proxy.is_some()) {
                     CommandRisk::PrivilegedWrite

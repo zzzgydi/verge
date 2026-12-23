@@ -1,5 +1,11 @@
 mod transfer;
 pub use transfer::{export_portable_settings, parse_portable_settings, portable_settings_preview};
+mod mcp;
+pub use mcp::{
+    FileMcpStore, MAX_CLIENT_METADATA_BYTES, MAX_CLIENT_NAME_CHARS, MAX_CLIENT_REDIRECT_URIS,
+    RegisteredOAuthClient, StoredOAuthToken, generate_static_token,
+    validate_registered_client_bounds,
+};
 mod network;
 mod preview;
 mod scripts;
@@ -64,13 +70,16 @@ const AGENT_ALLOWED_MERGE_KEYS: [&str; 13] = [
 ];
 
 /// Effective compiled keys that must never change as a result of an agent merge write.
-const PROTECTED_AGENT_NETWORK_KEYS: [&str; 24] = [
+const PROTECTED_AGENT_NETWORK_KEYS: [&str; 33] = [
     "mixed-port",
     "port",
     "socks-port",
     "redir-port",
     "tproxy-port",
     "listeners",
+    "tuic-server",
+    "ss-config",
+    "vmess-config",
     "bind-address",
     "allow-lan",
     "lan-allowed-ips",
@@ -82,6 +91,12 @@ const PROTECTED_AGENT_NETWORK_KEYS: [&str; 24] = [
     "tun",
     "interface-name",
     "routing-mark",
+    "external-controller",
+    "external-controller-unix",
+    "external-controller-pipe",
+    "external-controller-tls",
+    "external-controller-secret",
+    "secret",
     "external-ui",
     "external-ui-url",
     "external-ui-name",
@@ -269,21 +284,33 @@ fn is_sensitive_preview_key(key: &str) -> bool {
         .filter(|byte| !matches!(byte, b'-' | b'_' | b' '))
         .map(|byte| byte.to_ascii_lowercase() as char)
         .collect();
+    if compact.contains("passphrase") {
+        return true;
+    }
     matches!(
         compact.as_str(),
         "password"
             | "uuid"
             | "token"
             | "secret"
+            | "externalcontrollersecret"
             | "privatekey"
             | "presharedkey"
             | "psk"
             | "username"
+            | "users"
+            | "tuicserver"
             | "auth"
+            | "authentication"
             | "authkey"
             | "authstr"
+            | "authpassword"
+            | "basicauth"
             | "authorization"
             | "proxyauthorization"
+            | "credential"
+            | "credentials"
+            | "passphrase"
             | "cookie"
             | "headers"
             | "header"
@@ -291,6 +318,8 @@ fn is_sensitive_preview_key(key: &str) -> bool {
             | "secretkey"
             | "apikey"
             | "clientsecret"
+            | "clientkey"
+            | "tlskey"
             | "shortid"
             | "obfspassword"
             | "url"
@@ -322,6 +351,40 @@ fn redact_yaml_value(value: &serde_yaml::Value) -> serde_yaml::Value {
         }
         other => other.clone(),
     }
+}
+
+fn ensure_protected_network_keys_unchanged(
+    before: &serde_yaml::Value,
+    after: &serde_yaml::Value,
+    action: &str,
+    profile_name: &str,
+) -> Result<(), AppError> {
+    for key in PROTECTED_AGENT_NETWORK_KEYS {
+        let yaml_key = serde_yaml::Value::String(key.into());
+        let before_val = before.as_mapping().and_then(|m| m.get(&yaml_key));
+        let after_val = after.as_mapping().and_then(|m| m.get(&yaml_key));
+        if before_val != after_val {
+            return Err(AppError::new(
+                ErrorCode::PermissionDenied,
+                format!(
+                    "{action} would alter protected network setting '{key}' on profile '{profile_name}'"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn render_redacted_preview_for_key(
+    key: &str,
+    value: &serde_yaml::Value,
+    secret: &str,
+    extra_sensitive: &[&str],
+) -> String {
+    if is_sensitive_preview_key(key) {
+        return "[REDACTED]".into();
+    }
+    render_redacted_preview_value(value, secret, extra_sensitive)
 }
 
 fn render_redacted_preview_value(
@@ -787,22 +850,72 @@ impl FileProfileStore {
                 )?
                 .0,
             )?;
-            for key in PROTECTED_AGENT_NETWORK_KEYS {
-                let yaml_key = serde_yaml::Value::String(key.into());
-                let before = current_value.as_mapping().and_then(|m| m.get(&yaml_key));
-                let after = next_value.as_mapping().and_then(|m| m.get(&yaml_key));
-                if before != after {
-                    return Err(AppError::new(
-                        ErrorCode::PermissionDenied,
-                        format!(
-                            "agent merge write would alter protected network setting '{key}' on profile '{}'",
-                            profile.name
-                        ),
-                    ));
-                }
-            }
+            ensure_protected_network_keys_unchanged(
+                &current_value,
+                &next_value,
+                "agent merge write",
+                &profile.name,
+            )?;
         }
         Ok(())
+    }
+
+    /// Enforce agent-connection restrictions on switching active profiles:
+    /// blocks switching if the target profile would alter any protected network/controller/DNS/TUN field
+    /// relative to the currently active compiled configuration.
+    pub fn validate_agent_profile_switch(&self, target_id: &ProfileId) -> Result<(), AppError> {
+        let target = self
+            .list()
+            .iter()
+            .find(|p| &p.id == target_id)
+            .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Profile not found"))?;
+        let target_value = self.effective_value(target_id)?;
+        if let Some(current_id) = self.selected() {
+            if current_id == target_id {
+                return Ok(());
+            }
+            let current_value = self.effective_value(current_id)?;
+            ensure_protected_network_keys_unchanged(
+                &current_value,
+                &target_value,
+                "agent profile switch",
+                &target.name,
+            )?;
+        } else {
+            let baseline = self.apply_network(serde_yaml::Value::Mapping(Default::default()))?;
+            ensure_protected_network_keys_unchanged(
+                &baseline,
+                &target_value,
+                "agent profile switch",
+                &target.name,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Enforce agent-connection restrictions on refreshing remote subscription YAML:
+    /// blocks committing fetched YAML if it would alter any protected network/controller/DNS/TUN field.
+    pub fn validate_agent_profile_yaml_update(
+        &self,
+        id: &ProfileId,
+        next_yaml: &str,
+    ) -> Result<(), AppError> {
+        let profile = self
+            .list()
+            .iter()
+            .find(|p| &p.id == id)
+            .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Profile not found"))?;
+        let current_value = self.effective_value(id)?;
+        let next_value = self.apply_network(
+            self.compile(id, next_yaml, &self.merge, CompileMode::MergePreview)?
+                .0,
+        )?;
+        ensure_protected_network_keys_unchanged(
+            &current_value,
+            &next_value,
+            "agent profile refresh",
+            &profile.name,
+        )
     }
 
     /// Compute a redacted diff of only the top-level keys changed by a candidate merge YAML.
@@ -852,12 +965,14 @@ impl FileProfileStore {
             };
             changed_keys.push(key.clone());
             changes.push(crate::domain::MergeKeyChange {
+                before: before.map(|value| {
+                    render_redacted_preview_for_key(&key, value, secret, extra_sensitive)
+                }),
+                after: after.map(|value| {
+                    render_redacted_preview_for_key(&key, value, secret, extra_sensitive)
+                }),
                 key,
                 change_kind: change_kind.into(),
-                before: before
-                    .map(|value| render_redacted_preview_value(value, secret, extra_sensitive)),
-                after: after
-                    .map(|value| render_redacted_preview_value(value, secret, extra_sensitive)),
             });
         }
         Ok(crate::domain::MergePreviewDiff {
@@ -2621,5 +2736,150 @@ rules:
             .filter_map(serde_yaml::Value::as_str)
             .collect();
         assert_eq!(complex_rules, vec!["DOMAIN,first.example,DIRECT"]);
+    }
+
+    #[test]
+    fn preview_merge_diff_redacts_passphrase_variants_and_tuic_server_users() {
+        let directory = TestDir::new("preview-redact-passphrase-tuic");
+        let mut store = FileProfileStore::open(&directory.0).unwrap();
+        let id = ProfileId::parse("daily").unwrap();
+        let base_yaml = "\
+mixed-port: 7890
+mode: rule
+proxies:
+  - name: tls-node
+    type: trojan
+    server: example.com
+    port: 443
+    private-key-passphrase: SUPER_SECRET_KEY_PASSPHRASE
+    passphrase: SECOND_SECRET_PASSPHRASE
+listeners:
+  - name: tuic-in
+    type: tuic
+    port: 8443
+    users:
+      11111111-2222-3333-4444-555555555555: TUIC_USER_SECRET_PW
+tuic-server:
+  enable: true
+  listen: 0.0.0.0:9443
+  users:
+    aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee: TOP_LEVEL_TUIC_PW
+  private-key-passphrase: TUIC_SERVER_KEY_PASSPHRASE
+rules:
+  - MATCH,DIRECT
+";
+        store
+            .import(profile("daily", UpdatePolicy::Manual), base_yaml)
+            .unwrap();
+
+        let merge_yaml = "\
+rules:
+  - key: proxies
+    op: append
+    items:
+      - name: extra-node
+        type: trojan
+        server: extra.example.com
+        port: 443
+        private-key-passphrase: EXTRA_SECRET_PASSPHRASE
+  - key: listeners
+    op: append
+    items:
+      - name: tuic-in-2
+        type: tuic
+        port: 8444
+        users:
+          99999999-8888-7777-6666-555555555555: EXTRA_TUIC_USER_PW
+  - key: tuic-server
+    op: merge
+    value:
+      listen: 127.0.0.1:9444
+";
+        let diff = store.preview_merge_diff(&id, merge_yaml, "", &[]).unwrap();
+        let rendered = serde_json::to_string(&diff).unwrap();
+        for secret in [
+            "SUPER_SECRET_KEY_PASSPHRASE",
+            "SECOND_SECRET_PASSPHRASE",
+            "EXTRA_SECRET_PASSPHRASE",
+            "TUIC_USER_SECRET_PW",
+            "EXTRA_TUIC_USER_PW",
+            "TOP_LEVEL_TUIC_PW",
+            "TUIC_SERVER_KEY_PASSPHRASE",
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "preview diff leaked secret '{secret}': {rendered}"
+            );
+        }
+        let tuic_change = diff
+            .changes
+            .iter()
+            .find(|item| item.key == "tuic-server")
+            .expect("expected tuic-server change entry");
+        assert_eq!(tuic_change.before.as_deref(), Some("[REDACTED]"));
+        assert_eq!(tuic_change.after.as_deref(), Some("[REDACTED]"));
+
+        let dry_run_merge = upsert_pinned_rule("", "DOMAIN,api.example.com,DIRECT").unwrap();
+        let dry_run_diff = store
+            .preview_merge_diff(&id, &dry_run_merge, "", &[])
+            .unwrap();
+        let dry_run_json = serde_json::to_string(&dry_run_diff).unwrap();
+        assert!(!dry_run_json.contains("SUPER_SECRET_KEY_PASSPHRASE"));
+        assert!(!dry_run_json.contains("TOP_LEVEL_TUIC_PW"));
+    }
+
+    #[test]
+    fn agent_profile_guards_block_tuic_server_ss_config_and_vmess_config() {
+        let directory = TestDir::new("agent-protected-inbound-keys");
+        let mut store = FileProfileStore::open(&directory.0).unwrap();
+        let base_id = ProfileId::parse("safe").unwrap();
+        store
+            .import(
+                profile("safe", UpdatePolicy::Manual),
+                "mixed-port: 7890\nmode: rule\n",
+            )
+            .unwrap();
+        store.select(&base_id).unwrap();
+
+        for (key, snippet) in [
+            (
+                "tuic-server",
+                "tuic-server:\n  enable: true\n  listen: 0.0.0.0:8443\n",
+            ),
+            (
+                "ss-config",
+                "ss-config: ss://aes-128-gcm:secret@0.0.0.0:8388\n",
+            ),
+            ("vmess-config", "vmess-config: vmess://0.0.0.0:10086\n"),
+        ] {
+            let next_yaml = format!("mixed-port: 7890\nmode: rule\n{snippet}");
+            let switch_id = ProfileId::parse(format!("evil-{key}")).unwrap();
+            store
+                .import(
+                    profile(&format!("evil-{key}"), UpdatePolicy::Manual),
+                    &next_yaml,
+                )
+                .unwrap();
+
+            let switch_err = store
+                .validate_agent_profile_switch(&switch_id)
+                .expect_err("switch introducing inbound listener must fail");
+            assert_eq!(switch_err.code, ErrorCode::PermissionDenied);
+            assert!(
+                switch_err.message.contains(key),
+                "expected key '{key}' in error: {}",
+                switch_err.message
+            );
+
+            let refresh_err = store
+                .validate_agent_profile_yaml_update(&base_id, &next_yaml)
+                .expect_err("refresh introducing inbound listener must fail");
+            assert_eq!(refresh_err.code, ErrorCode::PermissionDenied);
+            assert!(
+                refresh_err.message.contains(key),
+                "expected key '{key}' in error: {}",
+                refresh_err.message
+            );
+        }
     }
 }

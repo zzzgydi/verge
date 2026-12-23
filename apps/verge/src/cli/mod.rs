@@ -103,10 +103,7 @@ pub fn run_main(args: &[String]) -> i32 {
     }
 }
 
-pub fn execute_invocation(
-    invocation: &CliInvocation,
-    mut out: impl Write,
-) -> Result<(), AppError> {
+pub fn execute_invocation(invocation: &CliInvocation, mut out: impl Write) -> Result<(), AppError> {
     let socket_path = resolve_socket_path(invocation.socket.as_deref())?;
     let mut client = DaemonClient::connect(&socket_path)?;
     match &invocation.command {
@@ -328,7 +325,10 @@ fn parse_connections_args(args: &[String]) -> Result<CliCommand, AppError> {
             "--limit" => {
                 let raw = next_value(args, i, "--limit")?;
                 limit = raw.parse::<usize>().map_err(|_| {
-                    AppError::new(ErrorCode::InvalidInput, "--limit must be a positive integer")
+                    AppError::new(
+                        ErrorCode::InvalidInput,
+                        "--limit must be a positive integer",
+                    )
                 })?;
                 i += 2;
             }
@@ -356,7 +356,10 @@ fn parse_rules_args(args: &[String]) -> Result<CliCommand, AppError> {
             "--limit" => {
                 let raw = next_value(args, i, "--limit")?;
                 limit = raw.parse::<usize>().map_err(|_| {
-                    AppError::new(ErrorCode::InvalidInput, "--limit must be a positive integer")
+                    AppError::new(
+                        ErrorCode::InvalidInput,
+                        "--limit must be a positive integer",
+                    )
                 })?;
                 i += 2;
             }
@@ -384,7 +387,10 @@ fn parse_logs_args(args: &[String]) -> Result<CliCommand, AppError> {
             "--limit" => {
                 let raw = next_value(args, i, "--limit")?;
                 limit = raw.parse::<usize>().map_err(|_| {
-                    AppError::new(ErrorCode::InvalidInput, "--limit must be a positive integer")
+                    AppError::new(
+                        ErrorCode::InvalidInput,
+                        "--limit must be a positive integer",
+                    )
                 })?;
                 i += 2;
             }
@@ -514,9 +520,9 @@ fn parse_merge_args(args: &[String]) -> Result<CliCommand, AppError> {
 }
 
 fn next_value(args: &[String], index: usize, flag: &str) -> Result<String, AppError> {
-    args.get(index + 1).cloned().ok_or_else(|| {
-        AppError::new(ErrorCode::InvalidInput, format!("{flag} requires a value"))
-    })
+    args.get(index + 1)
+        .cloned()
+        .ok_or_else(|| AppError::new(ErrorCode::InvalidInput, format!("{flag} requires a value")))
 }
 
 fn read_merge_input(input: &MergeInput) -> Result<String, AppError> {
@@ -849,7 +855,10 @@ fn format_merge_preview(preview: &MergePreviewOutput) -> String {
         out.push_str("No effective changes.\n");
         return out;
     }
-    out.push_str(&format!("Changed keys: {}\n", preview.changed_keys.join(", ")));
+    out.push_str(&format!(
+        "Changed keys: {}\n",
+        preview.changed_keys.join(", ")
+    ));
     for change in &preview.changes {
         out.push_str(&format!("\n[{}] {}\n", change.change_kind, change.key));
         if let Some(ref before) = change.before {
@@ -899,9 +908,7 @@ Controlled Write Commands (validated with automatic rollback):\n\
   select <group> <node>       Select a node in a proxy group\n\
   add-rule <rule> [--dry-run] Prepend/upsert a pinned rule (DOMAIN|DOMAIN-SUFFIX|IP-CIDR|IP-CIDR6)\n\
   merge apply <src>           Validate and apply global merge YAML (<yaml> | --file <path> | -)\n\
-\n\
-MCP Server:\n\
-  verge-gpui mcp [--socket <path>]  Run standard JSON-RPC 2.0 stdio MCP server\n"
+"
 }
 
 #[cfg(test)]

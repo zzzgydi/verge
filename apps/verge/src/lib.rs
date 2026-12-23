@@ -36,8 +36,5 @@ pub fn run() {
     if args.get(1).map(String::as_str) == Some("cli") {
         std::process::exit(cli::run_main(&args[2..]));
     }
-    if args.get(1).map(String::as_str) == Some("mcp") {
-        std::process::exit(mcp::run_main(&args[2..]));
-    }
     gui::run();
 }
