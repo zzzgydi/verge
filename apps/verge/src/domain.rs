@@ -818,6 +818,12 @@ pub struct ProviderSummary {
     pub item_count: usize,
 }
 
+impl ProviderSummary {
+    pub fn is_updatable(&self) -> bool {
+        self.vehicle.eq_ignore_ascii_case("HTTP") || self.vehicle.eq_ignore_ascii_case("File")
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct NetworkSettings {
     pub tun_enabled: bool,

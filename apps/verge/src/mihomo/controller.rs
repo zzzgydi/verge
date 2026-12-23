@@ -477,11 +477,14 @@ impl<T: ControllerTransport> MihomoClient<T> {
             ProviderKind::Proxy => "proxies",
             ProviderKind::Rule => "rules",
         };
-        self.empty(
-            "PUT",
-            &format!("/providers/{category}/{}", encode_path_segment(name)),
-            None,
-        )
+        let response = self.transport.send(ControllerRequest {
+            method: "PUT",
+            path: format!("/providers/{category}/{}", encode_path_segment(name)),
+            body: None,
+            // Remote HTTP providers may take longer than the 2s local controller timeout to fetch.
+            response_timeout: Some(Duration::from_secs(30)),
+        })?;
+        ensure_success(&response).map(|_| ())
     }
 
     fn providers_at(
@@ -1221,6 +1224,10 @@ mod tests {
         assert_eq!(
             client.transport.requests[3].path,
             "/providers/rules/ads%20%2F%20rules"
+        );
+        assert_eq!(
+            client.transport.requests[3].response_timeout,
+            Some(Duration::from_secs(30))
         );
     }
 

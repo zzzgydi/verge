@@ -14,8 +14,8 @@ use crate::config::{FileProfileStore, ProfileUpdateJob, UpdateScheduler, UpdateT
 use crate::domain::{
     AppCommand, AppCommandOutput, AppCommandResult, AppError, CommandActor, CommandContext,
     CommandRisk, ConnectionSnapshot, ErrorCode, HelperStatus, NetworkSettings, Profile, ProfileId,
-    ProviderKind, ProviderSummary, ProxySnapshot, RealtimeEvent, RealtimeTopic, RuleEntry,
-    RunMode, RuntimeCommand, RuntimeCommandOutput, RuntimeCommandResult, SystemProxyCommand,
+    ProviderKind, ProviderSummary, ProxySnapshot, RealtimeEvent, RealtimeTopic, RuleEntry, RunMode,
+    RuntimeCommand, RuntimeCommandOutput, RuntimeCommandResult, SystemProxyCommand,
     SystemProxyCommandResult, SystemProxyState,
 };
 use crate::mihomo::{
@@ -507,9 +507,7 @@ fn redact_realtime_event(
         return event;
     };
     let refs: Vec<&str> = sensitive_values.iter().map(String::as_str).collect();
-    if let std::borrow::Cow::Owned(redacted) =
-        redact_sensitive_text(&log.payload, secret, &refs)
-    {
+    if let std::borrow::Cow::Owned(redacted) = redact_sensitive_text(&log.payload, secret, &refs) {
         log.payload = redacted;
     }
     RealtimeEvent::Log(log)
@@ -1175,8 +1173,7 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         now: i64,
     ) -> Result<(String, String, String), CommandFailure> {
         let rule = request.build_rule().map_err(no_recovery)?;
-        validate_pin_target_for_profiles(self.profiles, &request.target)
-            .map_err(no_recovery)?;
+        validate_pin_target_for_profiles(self.profiles, &request.target).map_err(no_recovery)?;
         let previous_yaml = self.profiles.merge_yaml().map_err(no_recovery)?;
         let next_yaml =
             crate::config::upsert_pinned_rule(&previous_yaml, &rule).map_err(no_recovery)?;
@@ -1290,8 +1287,45 @@ pub trait ProfileFetcher {
     fn fetch(&mut self, url: &str, user_agent: Option<&str>) -> Result<String, AppError>;
 }
 
+pub const DEFAULT_PROFILE_USER_AGENT: &str = "clash-verge/v2.2.3 mihomo/1.19";
+const PROFILE_ACCEPT_HEADER: &str = "application/yaml, text/yaml, text/plain, */*;q=0.8";
+
+const CLASH_MAPPING_KEYS: &[&str] = &[
+    "proxies",
+    "proxy-groups",
+    "proxy-providers",
+    "rules",
+    "rule-providers",
+    "sub-rules",
+    "mode",
+    "port",
+    "mixed-port",
+    "socks-port",
+    "redir-port",
+    "tproxy-port",
+    "dns",
+    "tun",
+    "listeners",
+    "hosts",
+    "sniffer",
+];
+
+const PROXY_URI_PREFIXES: &[&str] = &[
+    "vmess://",
+    "vless://",
+    "ss://",
+    "ssr://",
+    "trojan://",
+    "hysteria://",
+    "hysteria2://",
+    "hy2://",
+    "tuic://",
+    "anytls://",
+    "wireguard://",
+];
+
 pub struct ReqwestProfileFetcher {
-    client: reqwest::blocking::Client,
+    timeout: Duration,
     max_bytes: u64,
 }
 
@@ -1303,32 +1337,56 @@ impl ReqwestProfileFetcher {
                 "profile fetch timeout and size limit must be greater than zero",
             ));
         }
-        let client = reqwest::blocking::Client::builder()
-            .timeout(timeout)
-            .user_agent(concat!("clash-verge/v", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(profile_fetch_error)?;
-        Ok(Self { client, max_bytes })
+        Ok(Self { timeout, max_bytes })
+    }
+
+    fn build_client(&self, parsed: &reqwest::Url) -> Result<reqwest::blocking::Client, AppError> {
+        let mut builder = reqwest::blocking::Client::builder().timeout(self.timeout);
+        if is_loopback_host(parsed.host_str()) {
+            builder = builder.no_proxy();
+        }
+        builder.build().map_err(reqwest_fetch_error)
     }
 }
 
 impl ProfileFetcher for ReqwestProfileFetcher {
     fn fetch(&mut self, url: &str, user_agent: Option<&str>) -> Result<String, AppError> {
-        let parsed = reqwest::Url::parse(url).map_err(profile_fetch_error)?;
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|_| AppError::new(ErrorCode::InvalidInput, "订阅链接格式无效"))?;
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(AppError::new(
                 ErrorCode::InvalidInput,
                 "profile URL must use HTTP or HTTPS",
             ));
         }
-        let mut request = self.client.get(parsed);
-        if let Some(ua) = user_agent.filter(|ua| !ua.trim().is_empty()) {
-            request = request.header(reqwest::header::USER_AGENT, ua);
-        }
-        let mut response = request
+        let client = self.build_client(&parsed)?;
+        let effective_ua = user_agent
+            .map(str::trim)
+            .filter(|ua| !ua.is_empty())
+            .unwrap_or(DEFAULT_PROFILE_USER_AGENT);
+        let mut response = client
+            .get(parsed)
+            .header(reqwest::header::USER_AGENT, effective_ua)
+            .header(reqwest::header::ACCEPT, PROFILE_ACCEPT_HEADER)
             .send()
-            .and_then(reqwest::blocking::Response::error_for_status)
-            .map_err(profile_fetch_error)?;
+            .map_err(reqwest_fetch_error)?;
+        let status = response.status();
+        if !status.is_success() {
+            let status_text = match status.canonical_reason() {
+                Some(reason) if !reason.is_empty() => format!("HTTP {} {reason}", status.as_u16()),
+                _ => format!("HTTP {}", status.as_u16()),
+            };
+            return Err(AppError::new(
+                ErrorCode::CoreUnavailable,
+                format!("订阅请求失败（{status_text}），请检查订阅链接是否有效或网络代理设置"),
+            ));
+        }
+        let content_encoding = response
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
         if response
             .content_length()
             .is_some_and(|length| length > self.max_bytes)
@@ -1343,15 +1401,193 @@ impl ProfileFetcher for ReqwestProfileFetcher {
             .by_ref()
             .take(self.max_bytes + 1)
             .read_to_end(&mut bytes)
-            .map_err(profile_fetch_error)?;
+            .map_err(|error| {
+                AppError::new(
+                    ErrorCode::CoreUnavailable,
+                    format!("读取订阅响应失败：{}", error.kind()),
+                )
+            })?;
         if bytes.len() as u64 > self.max_bytes {
             return Err(AppError::new(
                 ErrorCode::ValidationFailed,
                 "remote profile exceeds the configured size limit",
             ));
         }
-        String::from_utf8(bytes).map_err(profile_fetch_error)
+        let is_gzip = content_encoding
+            .split(',')
+            .any(|encoding| encoding.trim().eq_ignore_ascii_case("gzip"))
+            || bytes.starts_with(&[0x1f, 0x8b]);
+        let payload = if is_gzip {
+            let mut decoded = Vec::new();
+            flate2::read::GzDecoder::new(Cursor::new(bytes))
+                .take(self.max_bytes + 1)
+                .read_to_end(&mut decoded)
+                .map_err(|_| {
+                    AppError::new(
+                        ErrorCode::ValidationFailed,
+                        "订阅返回的 gzip 压缩数据损坏，无法解析为 Clash YAML",
+                    )
+                })?;
+            if decoded.len() as u64 > self.max_bytes {
+                return Err(AppError::new(
+                    ErrorCode::ValidationFailed,
+                    "remote profile exceeds the configured size limit",
+                ));
+            }
+            decoded
+        } else {
+            bytes
+        };
+        let text = String::from_utf8(payload).map_err(|_| {
+            AppError::new(
+                ErrorCode::ValidationFailed,
+                "订阅返回了非 UTF-8 二进制内容，无法解析为 Clash YAML",
+            )
+        })?;
+        let body = text.strip_prefix('\u{FEFF}').unwrap_or(&text).to_owned();
+        validate_fetched_profile_body(&body)?;
+        Ok(body)
     }
+}
+
+fn is_loopback_host(host: Option<&str>) -> bool {
+    let Some(host) = host else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|address| address.is_loopback())
+}
+
+fn looks_like_html(trimmed: &str) -> bool {
+    let prefix: String = trimmed.chars().take(128).collect();
+    let lower = prefix.to_ascii_lowercase();
+    let markers = [
+        "<!doctype html",
+        "<html",
+        "<head",
+        "<body",
+        "<script",
+        "<title",
+    ];
+    markers.iter().any(|marker| lower.starts_with(marker))
+        || (lower.starts_with("<!--") && markers.iter().any(|marker| lower.contains(marker)))
+}
+
+fn looks_like_proxy_uri_list(trimmed: &str) -> bool {
+    let Some(first_line) = trimmed.lines().map(str::trim).find(|line| !line.is_empty()) else {
+        return false;
+    };
+    let lower = first_line.to_ascii_lowercase();
+    PROXY_URI_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
+fn looks_like_base64_subscription(trimmed: &str) -> bool {
+    if !trimmed.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(byte, b'+' | b'/' | b'=' | b'-' | b'_' | b'\r' | b'\n')
+    }) {
+        return false;
+    }
+    let mut compact_len = 0usize;
+    let mut has_upper = false;
+    let mut has_lower = false;
+    let mut has_digit_or_symbol = false;
+    for byte in trimmed.bytes() {
+        if matches!(byte, b'\r' | b'\n') {
+            continue;
+        }
+        compact_len += 1;
+        has_upper |= byte.is_ascii_uppercase();
+        has_lower |= byte.is_ascii_lowercase();
+        has_digit_or_symbol |=
+            byte.is_ascii_digit() || matches!(byte, b'+' | b'/' | b'=' | b'-' | b'_');
+    }
+    compact_len >= 24 && (has_digit_or_symbol || (has_upper && has_lower))
+}
+
+fn validate_fetched_profile_body(body: &str) -> Result<(), AppError> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "订阅返回内容为空，请确认订阅链接有效且未过期",
+        ));
+    }
+    if looks_like_html(trimmed) {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "订阅返回了 HTML 页面而非 Clash YAML（可能是登录拦截、WAF 验证或链接已失效）",
+        ));
+    }
+    if looks_like_proxy_uri_list(trimmed) {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "订阅返回了原始节点 URI 列表而非 Clash YAML，请改用 Clash/Mihomo 格式订阅链接",
+        ));
+    }
+    if looks_like_base64_subscription(trimmed) {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "订阅返回了 Base64 节点文本而非 Clash YAML，请确认链接为 Clash 格式或在编辑资料中调整 User-Agent",
+        ));
+    }
+    let value: serde_yaml::Value = serde_yaml::from_str(trimmed).map_err(|_| {
+        AppError::new(
+            ErrorCode::ValidationFailed,
+            "订阅返回内容不是有效的 Clash YAML 配置，请检查订阅格式或调整 User-Agent",
+        )
+    })?;
+    if let Some(mapping) = value.as_mapping() {
+        if CLASH_MAPPING_KEYS
+            .iter()
+            .any(|key| mapping.contains_key(serde_yaml::Value::String((*key).to_owned())))
+        {
+            return Ok(());
+        }
+        if trimmed.starts_with('{') && trimmed.ends_with('}') {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                "订阅返回了非 Clash 配置的 JSON 响应，请检查订阅链接或账号状态",
+            ));
+        }
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "订阅返回内容缺少有效的 Clash/Mihomo 配置段，请检查订阅链接或账号状态",
+        ));
+    }
+    if value.is_sequence() {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "订阅返回了 YAML 列表而非完整 Clash 配置（根节点须为键值对映射）",
+        ));
+    }
+    Err(AppError::new(
+        ErrorCode::ValidationFailed,
+        "订阅返回了纯文本而非 Clash YAML 配置，请确认订阅链接有效或调整 User-Agent",
+    ))
+}
+
+fn reqwest_fetch_error(error: reqwest::Error) -> AppError {
+    let sanitized = error.without_url();
+    let message = if sanitized.is_timeout() {
+        "订阅请求超时，请检查网络连接或代理设置".to_owned()
+    } else if sanitized.is_connect() {
+        "无法连接到订阅服务器，请检查网络连接或代理设置".to_owned()
+    } else if sanitized.is_redirect() {
+        "订阅请求重定向失败，请检查订阅链接是否有效".to_owned()
+    } else if sanitized.is_decode() {
+        "订阅响应解码失败，请检查订阅链接或服务端压缩设置".to_owned()
+    } else {
+        format!("订阅请求失败：{sanitized}")
+    };
+    AppError::new(ErrorCode::CoreUnavailable, message)
 }
 
 fn profile_fetch_error(error: impl fmt::Display) -> AppError {
@@ -1717,8 +1953,8 @@ impl<'a, C: CoreControl> ProfileCommandHandler<'a, C> {
                 validate_pin_target_for_profiles(self.profiles, &request.target)
                     .map_err(no_recovery)?;
                 let current_merge = self.profiles.merge_yaml().map_err(no_recovery)?;
-                let next_merge_yaml =
-                    crate::config::upsert_pinned_rule(&current_merge, &rule).map_err(no_recovery)?;
+                let next_merge_yaml = crate::config::upsert_pinned_rule(&current_merge, &rule)
+                    .map_err(no_recovery)?;
                 verify_pinned_rule_precedence(self.profiles, &next_merge_yaml, &rule)
                     .map_err(no_recovery)?;
                 for profile in self.profiles.list() {
@@ -2427,6 +2663,162 @@ mod tests {
         );
     }
 
+    fn serve_custom_response(
+        status_line: &'static str,
+        extra_headers: &'static str,
+        body: Vec<u8>,
+    ) -> (String, std::sync::mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 4096];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let _ = tx.send(String::from_utf8_lossy(&request[..read]).into_owned());
+            let header = format!(
+                "HTTP/1.1 {status_line}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(&body).unwrap();
+        });
+        (format!("http://{address}/profile.yaml"), rx)
+    }
+
+    #[test]
+    fn http_profile_fetcher_sends_clash_mihomo_headers_and_supports_custom_ua() {
+        let mut fetcher = ReqwestProfileFetcher::new(Duration::from_secs(2), 1024).unwrap();
+
+        let (url, rx) = serve_custom_response(
+            "200 OK",
+            "Content-Type: text/yaml; charset=utf-8\r\n",
+            b"\xEF\xBB\xBFmode: rule\n".to_vec(),
+        );
+        assert_eq!(fetcher.fetch(&url, None).unwrap(), "mode: rule\n");
+        let req = rx.recv().unwrap().to_ascii_lowercase();
+        assert!(req.contains("user-agent: clash-verge/v2.2.3 mihomo/1.19"));
+        assert!(req.contains("accept: application/yaml"));
+
+        let (url, rx) = serve_custom_response("200 OK", "", b"mode: global\n".to_vec());
+        assert_eq!(
+            fetcher.fetch(&url, Some("  CustomClash/3.0  ")).unwrap(),
+            "mode: global\n"
+        );
+        let req = rx.recv().unwrap().to_ascii_lowercase();
+        assert!(req.contains("user-agent: customclash/3.0"));
+    }
+
+    #[test]
+    fn http_profile_fetcher_rejects_non_2xx_html_base64_empty_and_plain_text() {
+        let mut fetcher = ReqwestProfileFetcher::new(Duration::from_secs(2), 4096).unwrap();
+
+        let (url, _) = serve_custom_response("403 Forbidden", "", b"denied".to_vec());
+        let err = fetcher.fetch(&url, None).unwrap_err();
+        assert_eq!(err.code, ErrorCode::CoreUnavailable);
+        assert!(err.message.contains("HTTP 403"));
+
+        let (url, _) = serve_custom_response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            b"<!DOCTYPE html><html><body>Cloudflare</body></html>".to_vec(),
+        );
+        let err = fetcher.fetch(&url, None).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+        assert!(err.message.contains("HTML"));
+
+        let (url, _) = serve_custom_response(
+            "200 OK",
+            "Content-Type: text/plain\r\n",
+            b"dm1lc3M6Ly9leUoySWpvaU1pSXNJbkJ6SWpvaVZHVnpkQ0o5Cg==".to_vec(),
+        );
+        let err = fetcher.fetch(&url, None).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+        assert!(err.message.contains("Base64"));
+
+        let (url, _) = serve_custom_response("200 OK", "", b"   \n".to_vec());
+        let err = fetcher.fetch(&url, None).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+        assert!(err.message.contains("为空"));
+
+        let (url, _) = serve_custom_response(
+            "200 OK",
+            "",
+            b"Subscription expired (token=SECRET_BODY_SNIPPET_12345)".to_vec(),
+        );
+        let err = fetcher.fetch(&url, None).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+        assert!(err.message.contains("纯文本"));
+        assert!(!err.message.contains("SECRET_BODY_SNIPPET_12345"));
+        assert!(!err.message.contains("Subscription expired"));
+
+        let (url, _) = serve_custom_response(
+            "200 OK",
+            "Content-Type: text/plain\r\n",
+            b"error: invalid token SECRET_YAML_MAP_123\n".to_vec(),
+        );
+        let err = fetcher.fetch(&url, None).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+        assert!(err.message.contains("Clash/Mihomo"));
+        assert!(!err.message.contains("SECRET_YAML_MAP_123"));
+
+        // HTTP 200 JSON error objects must be rejected regardless of Content-Type (including text/plain & problem+json),
+        // and must never echo response body fragments.
+        for content_type in [
+            "Content-Type: application/json\r\n",
+            "Content-Type: text/plain\r\n",
+            "Content-Type: application/problem+json\r\n",
+        ] {
+            let (url, _) = serve_custom_response(
+                "200 OK",
+                content_type,
+                br#"{"code":403,"message":"invalid token SECRET_JSON_999"}"#.to_vec(),
+            );
+            let err = fetcher.fetch(&url, None).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ValidationFailed);
+            assert!(err.message.contains("JSON"));
+            assert!(!err.message.contains("SECRET_JSON_999"));
+            assert!(!err.message.contains("invalid token"));
+        }
+
+        // Valid Clash YAML mislabeled as text/html must be accepted based on body structure.
+        let (url, _) = serve_custom_response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            b"mode: rule\nproxies: []\n".to_vec(),
+        );
+        assert_eq!(
+            fetcher.fetch(&url, None).unwrap(),
+            "mode: rule\nproxies: []\n"
+        );
+
+        // Failed reqwest transport errors must strip the subscription URL and query tokens.
+        let unused_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = unused_listener.local_addr().unwrap();
+        drop(unused_listener);
+        let secret_url = format!("http://{closed_addr}/api/subscribe?token=SUPER_SECRET_TOKEN_XYZ");
+        let err = fetcher.fetch(&secret_url, None).unwrap_err();
+        assert_eq!(err.code, ErrorCode::CoreUnavailable);
+        assert!(!err.message.contains("SUPER_SECRET_TOKEN_XYZ"));
+        assert!(!err.message.contains("/api/subscribe"));
+        assert!(!err.message.contains("token="));
+    }
+
+    #[test]
+    fn http_profile_fetcher_decompresses_gzip_yaml() {
+        use flate2::{Compression, write::GzEncoder};
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(b"mode: rule\nproxies: []\n").unwrap();
+        let compressed = encoder.finish().unwrap();
+        let (url, _) = serve_custom_response("200 OK", "Content-Encoding: gzip\r\n", compressed);
+        let mut fetcher = ReqwestProfileFetcher::new(Duration::from_secs(2), 4096).unwrap();
+        assert_eq!(
+            fetcher.fetch(&url, None).unwrap(),
+            "mode: rule\nproxies: []\n"
+        );
+    }
+
     struct FakeArtifactFetcher {
         bytes: Vec<u8>,
     }
@@ -2577,30 +2969,30 @@ mod tests {
         let mut core = FakeCore::default();
         let (rule, previous_yaml, _) =
             ConfigCommandHandler::with_runtime_credentials(&mut store, &mut core, credentials())
-            .pin_connection_rule(
-                &crate::domain::PinRuleRequest {
-                    match_kind: crate::domain::PinMatchKind::DomainSuffix,
-                    pattern: "github.com".into(),
-                    target: "DIRECT".into(),
-                },
-                2_000,
-            )
-            .unwrap();
+                .pin_connection_rule(
+                    &crate::domain::PinRuleRequest {
+                        match_kind: crate::domain::PinMatchKind::DomainSuffix,
+                        pattern: "github.com".into(),
+                        target: "DIRECT".into(),
+                    },
+                    2_000,
+                )
+                .unwrap();
         assert_eq!(rule, "DOMAIN-SUFFIX,github.com,DIRECT");
         assert!(core.applied_yaml[0].contains("DOMAIN-SUFFIX,github.com,DIRECT"));
 
         // Unknown proxy group must be rejected before touching Merge config.
         let err =
             ConfigCommandHandler::with_runtime_credentials(&mut store, &mut core, credentials())
-            .pin_connection_rule(
-                &crate::domain::PinRuleRequest {
-                    match_kind: crate::domain::PinMatchKind::Domain,
-                    pattern: "api.github.com".into(),
-                    target: "NONEXISTENT".into(),
-                },
-                2_001,
-            )
-            .unwrap_err();
+                .pin_connection_rule(
+                    &crate::domain::PinRuleRequest {
+                        match_kind: crate::domain::PinMatchKind::Domain,
+                        pattern: "api.github.com".into(),
+                        target: "NONEXISTENT".into(),
+                    },
+                    2_001,
+                )
+                .unwrap_err();
         assert_eq!(err.cause.code, ErrorCode::InvalidInput);
 
         // Core validation failure rolls back Merge config to previous persisted state.
@@ -2611,15 +3003,15 @@ mod tests {
         )));
         let fail =
             ConfigCommandHandler::with_runtime_credentials(&mut store, &mut core, credentials())
-            .pin_connection_rule(
-                &crate::domain::PinRuleRequest {
-                    match_kind: crate::domain::PinMatchKind::IpCidr,
-                    pattern: "1.1.1.1".into(),
-                    target: "PROXY".into(),
-                },
-                2_002,
-            )
-            .unwrap_err();
+                .pin_connection_rule(
+                    &crate::domain::PinRuleRequest {
+                        match_kind: crate::domain::PinMatchKind::IpCidr,
+                        pattern: "1.1.1.1".into(),
+                        target: "PROXY".into(),
+                    },
+                    2_002,
+                )
+                .unwrap_err();
         assert_eq!(fail.recovery, RecoveryStatus::Restored);
         assert_eq!(store.merge_yaml().unwrap(), before_failed_pin);
         assert_ne!(before_failed_pin, previous_yaml);

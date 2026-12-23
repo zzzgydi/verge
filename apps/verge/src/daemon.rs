@@ -198,6 +198,8 @@ struct Backend {
     optimization_connections: std::collections::HashMap<u64, u64>,
     agent_connections: std::collections::HashSet<u64>,
     geo_job_running: bool,
+    provider_update_jobs: usize,
+    pending_provider_ops: std::collections::HashMap<(u64, u64), Vec<UiRequestEnvelope>>,
     tun_lease: Option<crate::platform::TunLease>,
     last_pinned_rule: Option<PinnedRuleUndo>,
     network_context: Box<dyn crate::platform::NetworkContextProvider>,
@@ -280,6 +282,8 @@ impl Backend {
             optimization_connections: Default::default(),
             agent_connections: Default::default(),
             geo_job_running: false,
+            provider_update_jobs: 0,
+            pending_provider_ops: Default::default(),
             tun_lease: None,
             last_pinned_rule: None,
             network_context,
@@ -570,7 +574,7 @@ impl Backend {
             controller: self.config.controller,
             secret: self.config.secret.clone(),
         };
-        let _results = ProfileUpdateCoordinator::new(
+        let results = ProfileUpdateCoordinator::new(
             &mut self.profiles,
             &mut core,
             &mut self.update_scheduler,
@@ -578,6 +582,15 @@ impl Backend {
             Some(credentials),
         )
         .update_due(unix_timestamp()?, trigger)?;
+        for (id, outcome) in results {
+            if let Err(failure) = outcome {
+                let message = self.redact_text(&failure.cause.message);
+                self.log_app(
+                    "warning",
+                    format!("订阅自动更新失败（{}）: {message}", id.as_str()),
+                );
+            }
+        }
         if self.profiles.preview_digest().ok() != previous {
             self.optimization.invalidate();
         }
@@ -1918,7 +1931,7 @@ impl Backend {
     /// 记录一条应用运行事件：写 stderr（已重定向到日志文件），并推入有界缓冲
     /// 以便经实时流显示在 GUI 日志页。
     fn log_app(&mut self, level: &'static str, message: impl std::fmt::Display) {
-        let line = format!("[{level}] {message}");
+        let line = self.redact_log_text(&format!("[{level}] {message}"));
         eprintln!("[verge] {line}");
         let event = LogEvent {
             level: level.to_owned(),
@@ -1929,11 +1942,7 @@ impl Backend {
         while self.app_log_buffer.len() > APP_LOG_CAP {
             self.app_log_buffer.pop_front();
         }
-        let redacted = LogEvent {
-            level: event.level,
-            payload: self.redact_log_text(&event.payload),
-        };
-        self.push_recent_log(redacted);
+        self.push_recent_log(event);
     }
 
     fn push_recent_log(&mut self, event: LogEvent) {
@@ -2423,6 +2432,9 @@ fn run_daemon_backend(
                 command_buses.remove(&conn_id);
                 backend.optimization_connections.remove(&conn_id);
                 backend.agent_connections.remove(&conn_id);
+                backend
+                    .pending_provider_ops
+                    .retain(|(id, _), _| *id != conn_id);
             }
             DaemonEvent::GeoDownloaded {
                 conn_id,
@@ -2484,6 +2496,32 @@ fn run_daemon_backend(
                     conn_id,
                     ClientMessage::Response(UiResponseEnvelope::for_request(&envelope, *response)),
                 );
+            }
+            DaemonEvent::ProviderUpdateDone {
+                conn_id,
+                envelope,
+                response,
+            } => {
+                if response_succeeded(&response) {
+                    tray_state.invalidate();
+                }
+                if let Some(command_bus) = command_buses.get_mut(&conn_id) {
+                    finish_provider_update(
+                        &mut backend,
+                        &server,
+                        command_bus,
+                        &event_tx,
+                        conn_id,
+                        envelope,
+                        *response,
+                        &mut isolated_jobs,
+                    );
+                } else {
+                    backend.provider_update_jobs = backend.provider_update_jobs.saturating_sub(1);
+                    backend
+                        .pending_provider_ops
+                        .remove(&(conn_id, envelope.operation_id));
+                }
             }
             // 全局快捷键按下 = 托盘"Show Verge"：唤醒主 GUI 或拉起 GUI 进程。
             DaemonEvent::Tray(TrayCommand::ShowMainWindow) | DaemonEvent::HotkeyPressed => {
@@ -2805,6 +2843,16 @@ fn handle_daemon_request(
     if !server.is_connected(conn_id) {
         return None;
     }
+    if !matches!(
+        envelope.request,
+        UiRequest::Profile(AppCommand::QuitApplication)
+    ) && let Some(queued) = backend
+        .pending_provider_ops
+        .get_mut(&(conn_id, envelope.operation_id))
+    {
+        queued.push(envelope);
+        return None;
+    }
     let is_agent_conn = backend.agent_connections.contains(&conn_id);
     if is_agent_conn {
         envelope.context.actor = crate::domain::CommandActor::Agent;
@@ -2939,6 +2987,61 @@ fn handle_daemon_request(
                 });
             }
         }
+        return None;
+    }
+    if matches!(
+        &request,
+        UiRequest::Runtime(RuntimeCommand::UpdateProvider { .. })
+    ) {
+        const MAX_PROVIDER_UPDATE_JOBS: usize = 8;
+        if backend.provider_update_jobs >= MAX_PROVIDER_UPDATE_JOBS {
+            let response = failed_response(
+                request,
+                AppError::new(
+                    ErrorCode::Conflict,
+                    "too many provider updates are already running",
+                ),
+            );
+            command_bus.complete(envelope.operation_id, risk, false, last_in_operation);
+            let _ = server.send(
+                conn_id,
+                ClientMessage::Response(UiResponseEnvelope::for_request(&envelope, response)),
+            );
+            return None;
+        }
+        let runtime = match command_bus
+            .authorize(envelope.operation_id, envelope.context, risk)
+            .and_then(|()| backend.check_dev_request(&request))
+            .and_then(|()| backend.query_runtime())
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let response = failed_response(request, error);
+                command_bus.complete(envelope.operation_id, risk, false, last_in_operation);
+                let _ = server.send(
+                    conn_id,
+                    ClientMessage::Response(UiResponseEnvelope::for_request(&envelope, response)),
+                );
+                return None;
+            }
+        };
+        backend.optimization.invalidate();
+        backend.provider_update_jobs += 1;
+        if !last_in_operation {
+            backend
+                .pending_provider_ops
+                .entry((conn_id, envelope.operation_id))
+                .or_default();
+        }
+        let worker_tx = event_tx.clone();
+        std::thread::spawn(move || {
+            let response = execute_isolated_runtime(request, runtime);
+            let _ = worker_tx.send(DaemonEvent::ProviderUpdateDone {
+                conn_id,
+                envelope,
+                response: Box::new(response),
+            });
+        });
         return None;
     }
     let check_tailscale = matches!(request, UiRequest::Profile(AppCommand::CheckTailscale));
@@ -3242,6 +3345,11 @@ enum DaemonEvent {
         envelope: UiRequestEnvelope,
         response: Box<UiResponse>,
     },
+    ProviderUpdateDone {
+        conn_id: u64,
+        envelope: UiRequestEnvelope,
+        response: Box<UiResponse>,
+    },
     Tray(TrayCommand),
     TrayRefreshed(Box<tray::RefreshResult>),
     /// 全局快捷键按下（守护进程持有注册，GUI 不在跑时也能呼出主窗口）。
@@ -3332,6 +3440,47 @@ fn probe_tailscale(
         output: AppCommandOutput::Tailscale(status),
         summary: "Tailscale probe finished".into(),
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_provider_update(
+    backend: &mut Backend,
+    server: &Arc<IpcServer>,
+    command_bus: &mut CommandBus,
+    event_tx: &Sender<DaemonEvent>,
+    conn_id: u64,
+    envelope: UiRequestEnvelope,
+    response: UiResponse,
+    isolated_jobs: &mut usize,
+) {
+    backend.provider_update_jobs = backend.provider_update_jobs.saturating_sub(1);
+    let queued = backend
+        .pending_provider_ops
+        .remove(&(conn_id, envelope.operation_id))
+        .unwrap_or_default();
+    let risk = envelope.request.risk();
+    let last_in_operation = envelope.operation_index + 1 == envelope.operation_len;
+    command_bus.complete(
+        envelope.operation_id,
+        risk,
+        response_succeeded(&response),
+        last_in_operation,
+    );
+    let _ = server.send(
+        conn_id,
+        ClientMessage::Response(UiResponseEnvelope::for_request(&envelope, response)),
+    );
+    for follow_up in queued {
+        let _ = handle_daemon_request(
+            backend,
+            server,
+            command_bus,
+            event_tx,
+            conn_id,
+            follow_up,
+            isolated_jobs,
+        );
+    }
 }
 
 fn execute_isolated_runtime(
@@ -3442,6 +3591,58 @@ mod tests {
                 mode: crate::domain::RunMode::Rule,
             },
         )));
+    }
+
+    #[test]
+    fn log_app_redacts_secrets_and_subscription_urls_before_buffering() {
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let dir = PathBuf::from(format!(
+            "/tmp/verge-log-redact-{}-{hex}",
+            std::process::id()
+        ));
+        let config = BackendConfig {
+            channel: crate::identity::AppChannel::Stable,
+            data_dir: dir.clone(),
+            binary: dir.join("unused-mihomo"),
+            manifest: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../assets/mihomo/manifest.json"),
+            controller: available_controller().unwrap(),
+            secret: "controller-secret-xyz".into(),
+            services: vec!["Wi-Fi".into()],
+            recovery_path: dir.join("recovery.json"),
+            helper_socket: dir.join("unused-helper.sock"),
+        };
+        let mut backend = Backend::new(config).unwrap();
+        let sub_url = "https://sub.example.invalid/link?token=TOP_SECRET_SUB_999";
+        let profile = crate::domain::Profile::new(
+            ProfileId::parse("sub").unwrap(),
+            "Sub",
+            ProfileSource::Remote {
+                url: sub_url.into(),
+            },
+            UpdatePolicy::Manual,
+            0,
+            None,
+        )
+        .unwrap();
+        backend
+            .profiles
+            .import(profile, "mode: rule\nproxies: []\n")
+            .unwrap();
+        backend.log_app(
+            "warning",
+            format!("failed fetching {sub_url} with secret controller-secret-xyz"),
+        );
+        let app_entry = backend.app_log_buffer.back().unwrap();
+        let recent_entry = backend.recent_logs.back().unwrap();
+        for payload in [&app_entry.payload, &recent_entry.payload] {
+            assert!(!payload.contains("TOP_SECRET_SUB_999"), "{payload}");
+            assert!(!payload.contains("controller-secret-xyz"), "{payload}");
+            assert!(!payload.contains("sub.example.invalid"), "{payload}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

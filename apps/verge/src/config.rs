@@ -1270,9 +1270,13 @@ impl FileProfileStore {
         profile.last_error = Some(error.message.clone());
         profile.next_update_at = match profile.update_policy {
             UpdatePolicy::Manual => None,
-            UpdatePolicy::Interval { .. } => {
-                let shift = profile.consecutive_failures.saturating_sub(1).min(6);
-                let delay = 60_i64.saturating_mul(1_i64 << shift).min(3_600);
+            UpdatePolicy::Interval { seconds } => {
+                let delay = if error.code == ErrorCode::ValidationFailed {
+                    i64::try_from(seconds).unwrap_or(3_600).max(3_600)
+                } else {
+                    let shift = profile.consecutive_failures.saturating_sub(1).min(6);
+                    60_i64.saturating_mul(1_i64 << shift).min(3_600)
+                };
                 Some(now.checked_add(delay).ok_or_else(|| {
                     AppError::new(ErrorCode::InvalidInput, "update retry time overflowed")
                 })?)
@@ -1533,7 +1537,8 @@ fn validate_manifest(manifest: &Manifest) -> Result<(), AppError> {
 }
 
 fn validate_yaml(yaml: &str) -> Result<(), AppError> {
-    let value: serde_yaml::Value = serde_yaml::from_str(yaml).map_err(|error| {
+    let cleaned = yaml.strip_prefix('\u{FEFF}').unwrap_or(yaml);
+    let value: serde_yaml::Value = serde_yaml::from_str(cleaned).map_err(|error| {
         AppError::new(
             ErrorCode::ValidationFailed,
             format!("invalid YAML: {error}"),
@@ -1971,6 +1976,25 @@ pub(crate) mod tests {
         assert_eq!(store.list()[0].next_update_at, Some(1_200));
         assert_eq!(store.list()[0].consecutive_failures, 0);
         assert_eq!(store.list()[0].last_error, None);
+
+        store
+            .mark_update_failed(
+                &id,
+                1_200,
+                &AppError::new(
+                    ErrorCode::ValidationFailed,
+                    "profile YAML root must be a mapping",
+                ),
+            )
+            .unwrap();
+        let profile = &store.list()[0];
+        assert_eq!(profile.consecutive_failures, 1);
+        assert_eq!(profile.next_update_at, Some(4_800));
+    }
+
+    #[test]
+    fn validate_yaml_accepts_utf8_bom_prefix() {
+        assert!(validate_yaml("\u{FEFF}mode: rule\n").is_ok());
     }
 
     #[test]

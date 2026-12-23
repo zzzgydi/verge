@@ -679,3 +679,263 @@ fn tun_cleanup_does_not_require_a_profile_or_running_controller() {
     worker.join().unwrap();
     assert_eq!(*calls.lock().unwrap(), ["prepare", "activate", "release"]);
 }
+
+#[test]
+fn slow_provider_update_does_not_block_concurrent_ipc_and_orders_followup_list() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let (dir, config) = fixture();
+    fs::create_dir_all(config.internal_socket().parent().unwrap()).unwrap();
+    fs::write(&config.binary, b"dummy").unwrap();
+    let dummy_config = dir.0.join("runtime.yaml");
+    fs::write(&dummy_config, "mode: rule\n").unwrap();
+
+    let mut backend = Backend::new(config.clone()).unwrap();
+    let mihomo_cfg = crate::mihomo::MihomoConfig {
+        binary: config.binary.clone(),
+        working_dir: dir.0.clone(),
+        controller: config.controller,
+        secret: config.secret.clone(),
+        max_restarts: 1,
+        restart_backoff: Duration::from_millis(50),
+        stop_timeout: Duration::from_secs(1),
+        log_capacity: 64,
+    };
+    let supervisor = crate::mihomo::CoreSupervisor::new(mihomo_cfg, dummy_config).unwrap();
+    let runtime = config.build_runtime().unwrap();
+    backend.engine = Some(Engine {
+        supervisor,
+        runtime,
+    });
+
+    let listener = UnixListener::bind(config.internal_socket()).unwrap();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let provider_put_started = Arc::new(AtomicBool::new(false));
+    let provider_put_finished = Arc::new(AtomicBool::new(false));
+    let list_saw_finished = Arc::new(AtomicBool::new(false));
+    let put_started_srv = provider_put_started.clone();
+    let put_finished_srv = provider_put_finished.clone();
+    let list_saw_srv = list_saw_finished.clone();
+    let release_srv = release_rx.clone();
+
+    // Serve 4 concurrent Mihomo HTTP requests: 1 slow PUT, 1 fast GET /configs, and 2 GET /providers/*
+    let mock_server = std::thread::spawn(move || {
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let put_started = put_started_srv.clone();
+            let put_finished = put_finished_srv.clone();
+            let list_saw = list_saw_srv.clone();
+            let release = release_srv.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
+                        break;
+                    }
+                }
+                if request_line.starts_with("PUT /providers/rules/slow%2Dfeed") {
+                    put_started.store(true, Ordering::SeqCst);
+                    let _ = release.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                    put_finished.store(true, Ordering::SeqCst);
+                    write!(
+                        stream,
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                } else if request_line.starts_with("GET /configs") {
+                    let body = r#"{"mode":"rule"}"#;
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .unwrap();
+                } else if request_line.starts_with("GET /providers/") {
+                    if put_finished.load(Ordering::SeqCst) {
+                        list_saw.store(true, Ordering::SeqCst);
+                    }
+                    let body = r#"{"providers":{}}"#;
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .unwrap();
+                } else {
+                    panic!("unexpected mock Mihomo request: {request_line}");
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    });
+
+    let socket = dir.0.join("daemon.sock");
+    let (server, ipc_events) = IpcServer::bind(&socket).unwrap();
+    server.spawn_accept();
+    let mut client = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    crate::ipc::frame::write_message(
+        &mut client,
+        &crate::ipc::protocol::DaemonMessage::Hello {
+            protocol_version: crate::ipc::protocol::PROTOCOL_VERSION,
+            app_version: "test".into(),
+            maintenance: false,
+            channel: "stable".into(),
+            agent: false,
+        },
+    )
+    .unwrap();
+    let IpcServerEvent::Connected { conn_id, .. } =
+        ipc_events.recv_timeout(Duration::from_secs(2)).unwrap()
+    else {
+        panic!("expected connected client");
+    };
+
+    let (event_tx, event_rx) = mpsc::channel();
+    let mut bus = CommandBus::default();
+    let mut isolated_jobs = 0_usize;
+
+    // 1) Dispatch pipelined UpdateProvider + ListProviders (same operation_id = 1).
+    let update_env = UiRequestEnvelope {
+        request_id: 1,
+        operation_id: 1,
+        operation_index: 0,
+        operation_len: 2,
+        context: CommandContext {
+            actor: CommandActor::UserInterface,
+            approval: None,
+        },
+        request: UiRequest::Runtime(RuntimeCommand::UpdateProvider {
+            kind: crate::domain::ProviderKind::Rule,
+            name: "slow-feed".into(),
+        }),
+    };
+    let followup_list_env = UiRequestEnvelope {
+        request_id: 2,
+        operation_id: 1,
+        operation_index: 1,
+        operation_len: 2,
+        context: CommandContext {
+            actor: CommandActor::UserInterface,
+            approval: None,
+        },
+        request: UiRequest::Runtime(RuntimeCommand::ListProviders),
+    };
+    handle_daemon_request(
+        &mut backend,
+        &server,
+        &mut bus,
+        &event_tx,
+        conn_id,
+        update_env,
+        &mut isolated_jobs,
+    );
+    handle_daemon_request(
+        &mut backend,
+        &server,
+        &mut bus,
+        &event_tx,
+        conn_id,
+        followup_list_env,
+        &mut isolated_jobs,
+    );
+    assert_eq!(backend.provider_update_jobs, 1);
+    assert_eq!(
+        isolated_jobs, 0,
+        "provider updates must not consume isolated query slots"
+    );
+
+    // Wait until the slow PUT actually reached the mock controller.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !provider_put_started.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "slow provider PUT never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // 2) Dispatch an unrelated GetMode IPC request while UpdateProvider is still blocked.
+    let mode_env = UiRequestEnvelope {
+        request_id: 3,
+        operation_id: 2,
+        operation_index: 0,
+        operation_len: 1,
+        context: CommandContext {
+            actor: CommandActor::UserInterface,
+            approval: None,
+        },
+        request: UiRequest::Runtime(RuntimeCommand::GetMode),
+    };
+    handle_daemon_request(
+        &mut backend,
+        &server,
+        &mut bus,
+        &event_tx,
+        conn_id,
+        mode_env,
+        &mut isolated_jobs,
+    );
+    let DaemonEvent::WorkerDone { response, .. } =
+        event_rx.recv_timeout(Duration::from_secs(2)).unwrap()
+    else {
+        panic!("expected concurrent GetMode to finish while UpdateProvider is still blocked");
+    };
+    isolated_jobs = isolated_jobs.saturating_sub(1);
+    assert!(response_succeeded(&response));
+    assert!(
+        !provider_put_finished.load(Ordering::SeqCst),
+        "GetMode must finish before slow UpdateProvider completes"
+    );
+    assert!(
+        !list_saw_finished.load(Ordering::SeqCst),
+        "follow-up ListProviders must wait until its UpdateProvider completes"
+    );
+
+    // 3) Release the slow provider PUT -> ProviderUpdateDone triggers follow-up ListProviders.
+    release_tx.send(()).unwrap();
+    let DaemonEvent::ProviderUpdateDone {
+        conn_id: done_conn,
+        envelope,
+        response,
+    } = event_rx.recv_timeout(Duration::from_secs(2)).unwrap()
+    else {
+        panic!("expected ProviderUpdateDone");
+    };
+    assert!(response_succeeded(&response));
+    finish_provider_update(
+        &mut backend,
+        &server,
+        &mut bus,
+        &event_tx,
+        done_conn,
+        envelope,
+        *response,
+        &mut isolated_jobs,
+    );
+    assert_eq!(backend.provider_update_jobs, 0);
+
+    let DaemonEvent::WorkerDone {
+        response: list_resp,
+        ..
+    } = event_rx.recv_timeout(Duration::from_secs(2)).unwrap()
+    else {
+        panic!("expected follow-up ListProviders WorkerDone");
+    };
+    assert!(response_succeeded(&list_resp));
+    assert!(
+        list_saw_finished.load(Ordering::SeqCst),
+        "follow-up ListProviders must observe completed provider update"
+    );
+    mock_server.join().unwrap();
+}
