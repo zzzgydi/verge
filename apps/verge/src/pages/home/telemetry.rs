@@ -48,6 +48,9 @@ pub enum PrimaryLatencyState {
     Untested {
         node_name: String,
     },
+    TailnetOnly {
+        node_name: String,
+    },
 }
 
 pub fn resolve_leaf<'a>(snapshot: &'a ProxySnapshot, start: &'a str) -> Option<&'a str> {
@@ -104,6 +107,11 @@ pub fn resolve_primary_latency(state: &UiState) -> PrimaryLatencyState {
     let Some(leaf) = resolve_leaf(&state.proxies, selected) else {
         return PrimaryLatencyState::Unavailable;
     };
+    if state.is_tailnet_only(leaf) {
+        return PrimaryLatencyState::TailnetOnly {
+            node_name: leaf.to_owned(),
+        };
+    }
     if state.delay_errors.contains_key(leaf) {
         return PrimaryLatencyState::Timeout {
             node_name: leaf.to_owned(),
@@ -152,6 +160,14 @@ pub fn format_primary_latency(
         PrimaryLatencyState::Untested { node_name } => (
             "—".into(),
             format!("{} · {node_name}", tr(lang, "home.nodes_untested")),
+            cx.theme().muted_foreground,
+        ),
+        PrimaryLatencyState::TailnetOnly { node_name } => (
+            "—".into(),
+            format!(
+                "{} · {node_name}",
+                tr(lang, "proxies.tailscale_tailnet_only")
+            ),
             cx.theme().muted_foreground,
         ),
         PrimaryLatencyState::Direct => (
@@ -933,5 +949,48 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(notifications.get(), 3, "unchanged counters need no redraw");
+    }
+
+    #[test]
+    fn primary_latency_marks_tailnet_only_tailscale_as_non_timeout() {
+        use super::{PrimaryLatencyState, resolve_primary_latency};
+        use crate::domain::{
+            CoreNetworkSettings, ProxyDetails, ProxyGroup, ProxySnapshot, RunMode, TAILSCALE_PROXY,
+            TailscaleSettings,
+        };
+        use crate::ui::{CoreStatus, UiState};
+        use std::sync::Arc;
+
+        let mut no_exit = CoreNetworkSettings::default();
+        *no_exit.tailscale = TailscaleSettings::from_inputs("verge", "", "").unwrap();
+        let mut snapshot = ProxySnapshot {
+            groups: vec![ProxyGroup {
+                name: "GLOBAL".into(),
+                kind: "Selector".into(),
+                selected: Some(TAILSCALE_PROXY.into()),
+                members: vec![TAILSCALE_PROXY.into()],
+            }],
+            ..Default::default()
+        };
+        snapshot.proxies.insert(
+            TAILSCALE_PROXY.into(),
+            ProxyDetails {
+                kind: "Tailscale".into(),
+                delay: Some(0),
+                tailscale_exit_node: Some(false),
+                ..Default::default()
+            },
+        );
+        let mut state = UiState::default();
+        state.core_status = CoreStatus::Running;
+        state.mode = Some(RunMode::Global);
+        state.core_network_settings = Some(no_exit);
+        state.proxies = Arc::new(snapshot);
+        assert_eq!(
+            resolve_primary_latency(&state),
+            PrimaryLatencyState::TailnetOnly {
+                node_name: TAILSCALE_PROXY.into(),
+            }
+        );
     }
 }

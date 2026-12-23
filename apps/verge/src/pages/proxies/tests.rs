@@ -792,3 +792,405 @@ fn trailing_odd_proxy_card_matches_full_row_column_width(cx: &mut TestAppContext
     assert_eq!(trailing_card.size.width, first_row_left.size.width);
     assert_eq!(trailing_card.right(), first_row_left.right());
 }
+
+#[gpui_kit::test]
+fn tailscale_nodes_skip_delay_tests_without_exit_node_and_clean_up_on_toggle(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::{
+        AppCommand, AppCommandOutput, AppCommandResult, AppError, CoreNetworkSettings, ErrorCode,
+        LoginUrl, TAILSCALE_PROXY, TailscaleOutboundMode, TailscaleSettings, TailscaleStatus,
+    };
+    use crate::i18n::{Lang, tr};
+    use std::net::Ipv4Addr;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, rx) = mpsc::sync_channel(64);
+    let holder = Rc::new(RefCell::new(None));
+    let copy = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *copy.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    let page = cx.update(|_, cx| view.read(cx).proxy_page.clone());
+    cx.simulate_resize(size(px(1200.), px(800.)));
+
+    let ts_snapshot = ProxySnapshot {
+        groups: vec![
+            ProxyGroup {
+                name: "Proxy".into(),
+                kind: "Selector".into(),
+                selected: Some("HK-01".into()),
+                members: vec![
+                    "HK-01".into(),
+                    TAILSCALE_PROXY.into(),
+                    "Custom-Tailnet".into(),
+                    "Custom-Exit".into(),
+                ],
+            },
+            ProxyGroup {
+                name: "GLOBAL".into(),
+                kind: "Selector".into(),
+                selected: Some("HK-01".into()),
+                members: vec![
+                    "HK-01".into(),
+                    TAILSCALE_PROXY.into(),
+                    "Custom-Tailnet".into(),
+                    "Custom-Exit".into(),
+                ],
+            },
+        ],
+        proxies: [
+            (
+                "HK-01".into(),
+                ProxyDetails {
+                    kind: "Shadowsocks".into(),
+                    delay: Some(45),
+                    ..Default::default()
+                },
+            ),
+            (
+                TAILSCALE_PROXY.into(),
+                ProxyDetails {
+                    kind: "Tailscale".into(),
+                    tailscale_exit_node: Some(false),
+                    ..Default::default()
+                },
+            ),
+            (
+                "Custom-Tailnet".into(),
+                ProxyDetails {
+                    kind: "tailscale".into(),
+                    tailscale_exit_node: Some(false),
+                    ..Default::default()
+                },
+            ),
+            (
+                "Custom-Exit".into(),
+                ProxyDetails {
+                    kind: "Tailscale".into(),
+                    tailscale_exit_node: Some(true),
+                    ..Default::default()
+                },
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    };
+
+    let mut no_exit = CoreNetworkSettings::default();
+    *no_exit.tailscale = TailscaleSettings::from_inputs("verge", "", "").unwrap();
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Proxies;
+            v.state.mode = Some(RunMode::Global);
+            v.state.core_network_settings = Some(no_exit.clone());
+            v.state.tailscale_status = TailscaleStatus::Authorized {
+                ipv4: Some(Ipv4Addr::new(100, 64, 0, 8)),
+            };
+            v.state.proxies = Arc::new(ts_snapshot);
+            v.sync_proxies(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let _ = rx.try_iter().count();
+
+    // Tailnet-only cards render status pills instead of delay test buttons.
+    assert!(cx.debug_bounds("delay-1-0").is_some());
+    assert!(cx.debug_bounds("delay-1-1").is_none());
+    assert!(cx.debug_bounds("tailnet-status-1-1").is_some());
+    assert!(cx.debug_bounds("delay-1-2").is_none());
+    assert!(cx.debug_bounds("tailnet-status-1-2").is_some());
+    assert!(cx.debug_bounds("delay-1-3").is_some());
+
+    // Group stats exclude tailnet-only nodes from testable and failed counts.
+    cx.update(|_, cx| {
+        let stats = page.read(cx).group_stats(1);
+        assert_eq!(stats.testable, 2);
+        assert_eq!(stats.failed, 0);
+    });
+
+    // Clicking the tailnet-only card selects it in GLOBAL mode without dispatching TestProxyDelay.
+    let card = cx.debug_bounds("proxy-card-1-1").unwrap();
+    cx.simulate_click(
+        point(card.left() + px(40.), card.center().y),
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    let click_requests: Vec<_> = rx.try_iter().map(|env| env.request).collect();
+    assert!(click_requests.iter().any(|req| {
+        matches!(
+            req,
+            UiRequest::Runtime(RuntimeCommand::SelectProxy { group, proxy })
+            if group == "GLOBAL" && proxy == TAILSCALE_PROXY
+        )
+    }));
+    assert!(!click_requests.iter().any(|req| matches!(
+        req,
+        UiRequest::Runtime(RuntimeCommand::TestProxyDelay { .. })
+    )));
+
+    // All batch test paths (test_all, test_all_visible_groups, test_all_nodes) skip tailnet-only nodes.
+    let drain_tested = || -> Vec<String> {
+        let mut names: Vec<String> = rx
+            .try_iter()
+            .filter_map(|env| match env.request {
+                UiRequest::Runtime(RuntimeCommand::TestProxyDelay { proxy, .. }) => Some(proxy),
+                _ => None,
+            })
+            .collect();
+        names.sort();
+        names
+    };
+
+    cx.update(|_, cx| page.update(cx, |p, cx| p.test_all(1, cx)));
+    cx.run_until_parked();
+    assert_eq!(drain_tested(), vec!["Custom-Exit", "HK-01"]);
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.delay_pending.clear();
+            v.state.mode = Some(RunMode::Rule);
+            v.sync_proxies(cx);
+        });
+        page.update(cx, |p, cx| p.test_all_visible_groups(cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(drain_tested(), vec!["Custom-Exit", "HK-01"]);
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.delay_pending.clear();
+            v.sync_proxies(cx);
+        });
+        page.update(cx, |p, cx| p.test_all_nodes(cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(drain_tested(), vec!["Custom-Exit", "HK-01"]);
+
+    // Configure an exit node on Verge-Tailscale -> delay button appears and single-node test works.
+    let mut with_exit = CoreNetworkSettings::default();
+    *with_exit.tailscale = TailscaleSettings::from_inputs("verge", "", "100.64.1.1").unwrap();
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.delay_pending.clear();
+            v.state.mode = Some(RunMode::Global);
+            v.state.apply_profile(
+                &AppCommand::UpdateCoreNetworkSettings {
+                    settings: with_exit.clone(),
+                },
+                AppCommandResult {
+                    output: AppCommandOutput::CoreNetworkSettings(with_exit.clone()),
+                    summary: String::new(),
+                },
+            );
+            v.sync_proxies(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let _ = rx.try_iter().count();
+
+    assert!(cx.debug_bounds("tailnet-status-1-1").is_none());
+    let delay_btn = cx.debug_bounds("delay-1-1").unwrap();
+    cx.simulate_click(delay_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(drain_tested(), vec![TAILSCALE_PROXY]);
+
+    // When exit-node test fails, targeted failure hint is produced without developer jargon,
+    // and clearing exit_node removes stale failure state immediately.
+    let err = AppError::new(ErrorCode::ProxyDelayFailed, "503 outbound netstack");
+    let tip_zh = super::rows::delay_failure_tooltip(
+        TailscaleOutboundMode::ExitNode,
+        Some(&err),
+        None,
+        Lang::ZhCn,
+    )
+    .unwrap();
+    assert_eq!(
+        tip_zh,
+        tr(Lang::ZhCn, "proxies.tailscale_exit_failed_tooltip")
+    );
+    assert!(!tip_zh.contains("503"));
+    assert!(!tip_zh.contains("outbound"));
+    assert!(!tip_zh.contains("netstack"));
+
+    cx.update(|_, cx| {
+        let sign_in = super::rows::tailnet_status_presentation(
+            TAILSCALE_PROXY,
+            &TailscaleStatus::SignIn(LoginUrl::parse("https://login.tailscale.com/a/abc").unwrap()),
+            Lang::ZhCn,
+            cx,
+        );
+        assert_eq!(sign_in.label, tr(Lang::ZhCn, "proxies.tailscale_sign_in"));
+        let auth = super::rows::tailnet_status_presentation(
+            TAILSCALE_PROXY,
+            &TailscaleStatus::Authorized {
+                ipv4: Some(Ipv4Addr::new(100, 64, 0, 8)),
+            },
+            Lang::ZhCn,
+            cx,
+        );
+        assert_eq!(auth.label, tr(Lang::ZhCn, "proxies.tailscale_tailnet_only"));
+        assert!(auth.tooltip.contains("100.64.0.8"));
+
+        view.update(cx, |v, cx| {
+            v.state.delay_errors.insert(TAILSCALE_PROXY.into(), err);
+            v.state.apply_profile(
+                &AppCommand::UpdateCoreNetworkSettings {
+                    settings: no_exit.clone(),
+                },
+                AppCommandResult {
+                    output: AppCommandOutput::CoreNetworkSettings(no_exit),
+                    summary: String::new(),
+                },
+            );
+            v.sync_proxies(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(!page.read(cx).delay_errors.contains_key(TAILSCALE_PROXY));
+        assert_eq!(page.read(cx).group_stats(1).failed, 0);
+    });
+    assert!(cx.debug_bounds("delay-1-1").is_none());
+    assert!(cx.debug_bounds("tailnet-status-1-1").is_some());
+}
+
+#[gpui_kit::test]
+fn nested_group_selecting_tailnet_only_tailscale_is_skipped_in_batch_tests_and_stats(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::{
+        AppError, CoreNetworkSettings, ErrorCode, TAILSCALE_PROXY, TailscaleSettings,
+    };
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, rx) = mpsc::sync_channel(64);
+    let holder = Rc::new(RefCell::new(None));
+    let copy = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *copy.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    let page = cx.update(|_, cx| view.read(cx).proxy_page.clone());
+    cx.simulate_resize(size(px(1200.), px(800.)));
+
+    let nested_snapshot = ProxySnapshot {
+        groups: vec![
+            ProxyGroup {
+                name: "Outer".into(),
+                kind: "Selector".into(),
+                selected: Some("HK-01".into()),
+                members: vec!["HK-01".into(), "Inner".into()],
+            },
+            ProxyGroup {
+                name: "Inner".into(),
+                kind: "Selector".into(),
+                selected: Some(TAILSCALE_PROXY.into()),
+                members: vec![TAILSCALE_PROXY.into(), "HK-01".into()],
+            },
+        ],
+        proxies: [
+            (
+                "Outer".into(),
+                ProxyDetails {
+                    kind: "Selector".into(),
+                    selected: Some("HK-01".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "Inner".into(),
+                ProxyDetails {
+                    kind: "Selector".into(),
+                    selected: Some(TAILSCALE_PROXY.into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "HK-01".into(),
+                ProxyDetails {
+                    kind: "Shadowsocks".into(),
+                    delay: Some(36),
+                    ..Default::default()
+                },
+            ),
+            (
+                TAILSCALE_PROXY.into(),
+                ProxyDetails {
+                    kind: "Tailscale".into(),
+                    tailscale_exit_node: Some(false),
+                    ..Default::default()
+                },
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    };
+
+    let mut no_exit = CoreNetworkSettings::default();
+    *no_exit.tailscale = TailscaleSettings::from_inputs("verge", "", "").unwrap();
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Proxies;
+            v.state.mode = Some(RunMode::Rule);
+            v.state.core_network_settings = Some(no_exit);
+            v.state.proxies = Arc::new(nested_snapshot);
+            v.state.delay_errors.insert(
+                "Inner".into(),
+                AppError::new(ErrorCode::ProxyDelayFailed, "stale nested error"),
+            );
+            v.sync_proxies(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let _ = rx.try_iter().count();
+
+    // Outer group's stats must exclude Inner because Inner currently resolves to tailnet-only Verge-Tailscale.
+    cx.update(|_, cx| {
+        let stats = page.read(cx).group_stats(0);
+        assert_eq!(stats.testable, 1);
+        assert_eq!(stats.failed, 0);
+        assert!(!page.read(cx).is_delay_testable("Inner"));
+    });
+
+    // Batch testing Outer or all visible groups must not enqueue Inner or Verge-Tailscale.
+    let drain_tested = || -> Vec<String> {
+        let mut names: Vec<String> = rx
+            .try_iter()
+            .filter_map(|env| match env.request {
+                UiRequest::Runtime(RuntimeCommand::TestProxyDelay { proxy, .. }) => Some(proxy),
+                _ => None,
+            })
+            .collect();
+        names.sort();
+        names
+    };
+    cx.update(|_, cx| page.update(cx, |p, cx| p.test_all(0, cx)));
+    cx.run_until_parked();
+    assert_eq!(drain_tested(), vec!["HK-01"]);
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.delay_pending.clear();
+            v.sync_proxies(cx);
+        });
+        page.update(cx, |p, cx| p.test_all_visible_groups(cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(drain_tested(), vec!["HK-01"]);
+}

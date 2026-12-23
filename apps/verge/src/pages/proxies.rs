@@ -7,7 +7,10 @@ mod tools;
 use super::components::{PageHeader, mode_selector, panel};
 use crate::{
     appearance::{self, metrics},
-    domain::{AppError, ProfileId, ProxySnapshot, RunMode},
+    domain::{
+        AppError, ProfileId, ProxySnapshot, RunMode, TailscaleOutboundMode, TailscaleSettings,
+        TailscaleStatus, tailscale_outbound_mode,
+    },
     i18n::{Lang, fmt, tr},
     ui::{UiAction, UiState},
     view::MainView,
@@ -18,6 +21,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputEvent, InputState},
     scroll::Scrollbar,
+    tooltip::Tooltip,
     v_flex, v_virtual_list,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
@@ -28,12 +32,40 @@ use std::{
     sync::Arc,
 };
 
+fn resolve_leaf_in<'a>(snapshot: &'a ProxySnapshot, start: &'a str) -> &'a str {
+    let mut current = start;
+    let mut visited: Vec<&str> = Vec::with_capacity(8);
+    for _ in 0..8 {
+        visited.push(current);
+        let next = snapshot
+            .proxies
+            .get(current)
+            .and_then(|detail| detail.selected.as_deref())
+            .or_else(|| {
+                snapshot
+                    .groups
+                    .iter()
+                    .find(|group| group.name == current)
+                    .and_then(|group| group.selected.as_deref())
+            });
+        let Some(next) = next else {
+            break;
+        };
+        if visited.contains(&next) {
+            break;
+        }
+        current = next;
+    }
+    current
+}
+
 pub(super) struct ResolvedRoute<'a> {
     pub(super) leaf: String,
     pub(super) chained: bool,
     pub(super) delay: Option<u32>,
     pub(super) error: Option<&'a AppError>,
     pub(super) pending: bool,
+    pub(super) tailscale_mode: TailscaleOutboundMode,
 }
 
 #[derive(Default)]
@@ -78,6 +110,8 @@ pub struct ProxyPage {
     delays: HashMap<String, u32>,
     delay_errors: HashMap<String, AppError>,
     pending: HashSet<String>,
+    tailscale_settings: Option<TailscaleSettings>,
+    tailscale_status: TailscaleStatus,
     group_filters: HashMap<String, tools::GroupFilter>,
     group_searches: HashMap<String, Entity<InputState>>,
     group_subscriptions: HashMap<String, Subscription>,
@@ -142,6 +176,8 @@ impl ProxyPage {
             delays: HashMap::new(),
             delay_errors: HashMap::new(),
             pending: HashSet::new(),
+            tailscale_settings: None,
+            tailscale_status: TailscaleStatus::default(),
             group_filters: HashMap::new(),
             group_searches: HashMap::new(),
             group_subscriptions: HashMap::new(),
@@ -260,10 +296,14 @@ impl ProxyPage {
             || self.profile != state.selected_profile;
         let loading = state.pending.contains("proxy_groups");
         let disconnected = state.connection_notice.is_some();
+        let next_tailscale = state.tailscale_settings();
+        let tailscale_changed = self.tailscale_settings.as_ref() != next_tailscale
+            || self.tailscale_status != state.tailscale_status;
         let changed = self.core_status != state.core_status
             || self.disconnected != disconnected
             || self.loading != loading
             || layout_changed
+            || tailscale_changed
             || self.revision != state.proxy_revision
             || self.lang != lang
             || self.pending != state.delay_pending;
@@ -301,6 +341,8 @@ impl ProxyPage {
         self.disconnected = disconnected;
         self.loading = loading;
         self.snapshot = state.proxies.clone();
+        self.tailscale_settings = next_tailscale.cloned();
+        self.tailscale_status = state.tailscale_status.clone();
         if layout_changed || self.lang != lang {
             self.prepare_task = Some(cx.spawn(async move |page, cx| {
                 let _ = page.update_in(cx, |page, window, cx| {
@@ -315,12 +357,21 @@ impl ProxyPage {
             .retain(|name, _| self.group_searches.contains_key(name));
         self.group_filters
             .retain(|name, _| self.group_searches.contains_key(name));
-        self.test_queue
-            .retain(|name| self.snapshot.proxies.contains_key(name));
-        self.test_queued
-            .retain(|name| self.snapshot.proxies.contains_key(name));
-        self.batch_targets
-            .retain(|name| self.snapshot.proxies.contains_key(name));
+        let snapshot = &self.snapshot;
+        let tailscale = self.tailscale_settings.as_ref();
+        let is_testable = |name: &String| {
+            if !snapshot.proxies.contains_key(name) {
+                return false;
+            }
+            let leaf = resolve_leaf_in(snapshot, name);
+            snapshot.proxies.get(leaf).is_none_or(|detail| {
+                tailscale_outbound_mode(leaf, detail, tailscale)
+                    != TailscaleOutboundMode::TailnetOnly
+            })
+        };
+        self.test_queue.retain(is_testable);
+        self.test_queued.retain(is_testable);
+        self.batch_targets.retain(is_testable);
         self.mode = state.mode;
         self.profile = state.selected_profile.clone();
         self.revision = state.proxy_revision;
@@ -328,7 +379,7 @@ impl ProxyPage {
         self.delays.clone_from(&state.delays);
         self.delay_errors.clone_from(&state.delay_errors);
         self.test_reserved
-            .retain(|name| !state.delay_pending.contains(name));
+            .retain(|name| !state.delay_pending.contains(name) && is_testable(name));
         self.pending.clone_from(&state.delay_pending);
         self.pending.extend(self.test_reserved.iter().cloned());
         self.prune_finished_batch();
@@ -346,6 +397,24 @@ impl ProxyPage {
 
     pub(super) fn tests_blocked(&self) -> bool {
         self.disconnected || self.core_status == crate::ui::CoreStatus::Offline
+    }
+
+    pub(super) fn tailscale_mode(&self, name: &str) -> TailscaleOutboundMode {
+        self.snapshot
+            .proxies
+            .get(name)
+            .map_or(TailscaleOutboundMode::NotTailscale, |detail| {
+                tailscale_outbound_mode(name, detail, self.tailscale_settings.as_ref())
+            })
+    }
+
+    pub(super) fn is_tailnet_only(&self, name: &str) -> bool {
+        let leaf = resolve_leaf_in(&self.snapshot, name);
+        self.tailscale_mode(leaf) == TailscaleOutboundMode::TailnetOnly
+    }
+
+    pub(super) fn is_delay_testable(&self, name: &str) -> bool {
+        self.snapshot.proxies.contains_key(name) && !self.is_tailnet_only(name)
     }
 
     fn rebuild(&mut self) {
@@ -497,6 +566,9 @@ impl ProxyPage {
     }
 
     pub(super) fn effective_delay(&self, name: &str) -> Option<u32> {
+        if self.is_tailnet_only(name) {
+            return None;
+        }
         self.delays
             .get(name)
             .copied()
@@ -504,39 +576,27 @@ impl ProxyPage {
     }
 
     pub(super) fn resolve_route(&self, start: &str) -> ResolvedRoute<'_> {
-        let mut current = start;
-        let mut visited: Vec<&str> = Vec::with_capacity(8);
-        for _ in 0..8 {
-            visited.push(current);
-            let next = self
-                .snapshot
-                .proxies
-                .get(current)
-                .and_then(|detail| detail.selected.as_deref())
-                .or_else(|| {
-                    self.snapshot
-                        .groups
-                        .iter()
-                        .find(|group| group.name == current)
-                        .and_then(|group| group.selected.as_deref())
-                });
-            let Some(next) = next else {
-                break;
-            };
-            if visited.contains(&next) {
-                break;
-            }
-            current = next;
-        }
-        let delay = self.effective_delay(current);
-        let error = self.delay_errors.get(current);
-        let pending = self.pending.contains(current);
+        let current = resolve_leaf_in(&self.snapshot, start);
+        let tailscale_mode = self.tailscale_mode(current);
+        let tailnet_only = tailscale_mode == TailscaleOutboundMode::TailnetOnly;
+        let delay = if tailnet_only {
+            None
+        } else {
+            self.effective_delay(current)
+        };
+        let error = if tailnet_only {
+            None
+        } else {
+            self.delay_errors.get(current)
+        };
+        let pending = !tailnet_only && self.pending.contains(current);
         ResolvedRoute {
             leaf: current.to_owned(),
             chained: current != start,
             delay,
             error,
             pending,
+            tailscale_mode,
         }
     }
 
@@ -545,6 +605,9 @@ impl ProxyPage {
         let mut stats = GroupStats::default();
         for member in &entry.members {
             let has_detail = self.snapshot.proxies.contains_key(member);
+            if self.is_tailnet_only(member) {
+                continue;
+            }
             if has_detail {
                 stats.testable += 1;
             }
@@ -666,7 +729,7 @@ impl ProxyPage {
         let groups = self.visible_rule_groups();
         for group in groups {
             for name in &self.snapshot.groups[group].members {
-                if self.snapshot.proxies.contains_key(name)
+                if self.is_delay_testable(name)
                     && !self.pending.contains(name)
                     && self.test_queued.insert(name.clone())
                 {
@@ -684,7 +747,10 @@ impl ProxyPage {
             return;
         }
         self.prune_finished_batch();
-        for name in crate::pages::home::nodes::testable_node_names(&self.snapshot) {
+        for name in crate::pages::home::nodes::testable_node_names(
+            &self.snapshot,
+            self.tailscale_settings.as_ref(),
+        ) {
             if !self.pending.contains(&name) && self.test_queued.insert(name.clone()) {
                 self.test_queue.push_back(name.clone());
                 self.batch_targets.insert(name);
@@ -969,6 +1035,15 @@ impl Render for ProxyPage {
                 .as_ref()
                 .and_then(|r| self.snapshot.proxies.get(&r.leaf));
             let dot_color = match route.as_ref() {
+                Some(route) if route.tailscale_mode == TailscaleOutboundMode::TailnetOnly => {
+                    rows::tailnet_status_presentation(
+                        &route.leaf,
+                        &self.tailscale_status,
+                        self.lang,
+                        cx,
+                    )
+                    .dot_color
+                }
                 Some(route) if route.error.is_some() || route.delay == Some(0) => cx.theme().danger,
                 Some(route) => match route.delay {
                     Some(ms) => appearance::delay_color(ms, cx),
@@ -977,11 +1052,54 @@ impl Render for ProxyPage {
                 None => cx.theme().muted_foreground.opacity(0.45),
             };
             let delay_chip = route.as_ref().map(|route| {
+                if route.tailscale_mode == TailscaleOutboundMode::TailnetOnly {
+                    let status = rows::tailnet_status_presentation(
+                        &route.leaf,
+                        &self.tailscale_status,
+                        self.lang,
+                        cx,
+                    );
+                    let tooltip = status.tooltip.clone();
+                    return h_flex()
+                        .id("global-exit-delay")
+                        .debug_selector(|| "global-exit-delay".into())
+                        .flex_shrink_0()
+                        .h(px(26.))
+                        .px_2()
+                        .gap_1p5()
+                        .items_center()
+                        .rounded(px(6.))
+                        .bg(appearance::well_background(cx))
+                        .border_1()
+                        .border_color(cx.theme().border.opacity(0.8))
+                        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(status.dot_color),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_medium()
+                                .whitespace_nowrap()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(status.label),
+                        );
+                }
                 let target = self
                     .snapshot
                     .proxies
                     .contains_key(&route.leaf)
                     .then(|| route.leaf.clone());
+                let failure_tooltip = rows::delay_failure_tooltip(
+                    route.tailscale_mode,
+                    route.error,
+                    route.delay,
+                    self.lang,
+                );
                 let (label, color) = if route.pending {
                     (
                         tr(self.lang, "proxies.testing").to_owned(),
@@ -1028,6 +1146,9 @@ impl Render for ProxyPage {
                     .bg(color.opacity(if dark { 0.1 } else { 0.05 }))
                     .border_1()
                     .border_color(color.opacity(0.24))
+                    .when_some(failure_tooltip, |chip, tip| {
+                        chip.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    })
                     .when(target.is_some(), |chip| {
                         chip.cursor_pointer()
                             .hover(|s| s.bg(color.opacity(if dark { 0.16 } else { 0.1 })))
@@ -1185,7 +1306,7 @@ impl Render for ProxyPage {
             let unique_nodes: HashSet<&str> = visible_groups
                 .iter()
                 .flat_map(|&ix| self.snapshot.groups[ix].members.iter().map(String::as_str))
-                .filter(|name| self.snapshot.proxies.contains_key(*name))
+                .filter(|name| self.is_delay_testable(name))
                 .collect();
             let mut healthy_nodes = 0usize;
             let mut failed_nodes = 0usize;
@@ -1220,6 +1341,20 @@ impl Render for ProxyPage {
                         .as_deref()
                         .map(|selected| self.resolve_route(selected));
                     let (dot_color, ms_label) = match route.as_ref() {
+                        Some(route)
+                            if route.tailscale_mode == TailscaleOutboundMode::TailnetOnly =>
+                        {
+                            (
+                                rows::tailnet_status_presentation(
+                                    &route.leaf,
+                                    &self.tailscale_status,
+                                    self.lang,
+                                    cx,
+                                )
+                                .dot_color,
+                                None,
+                            )
+                        }
                         Some(route) if route.error.is_some() || route.delay == Some(0) => {
                             (cx.theme().danger, None)
                         }

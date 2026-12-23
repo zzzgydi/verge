@@ -84,11 +84,15 @@ impl ProxyPage {
                         || detail.is_some_and(|p| contains_ignore_case(&p.kind, &query));
                     matches
                         && (!filter.available_only
+                            || self.is_tailnet_only(name)
                             || (!self.delay_errors.contains_key(name) && delay != Some(0)))
                         && (!filter.udp_only || detail.is_some_and(|p| p.udp == Some(true)))
                 });
                 if filter.sort != 0 {
                     let delay_key = |name: &String| {
+                        if self.is_tailnet_only(name) {
+                            return u32::MAX;
+                        }
                         self.delays
                             .get(name)
                             .copied()
@@ -122,7 +126,7 @@ impl ProxyPage {
         }
         self.prune_finished_batch();
         for name in &self.snapshot.groups[group].members {
-            if self.snapshot.proxies.contains_key(name)
+            if self.is_delay_testable(name)
                 && !self.pending.contains(name)
                 && self.test_queued.insert(name.clone())
             {
@@ -146,6 +150,10 @@ impl ProxyPage {
                 break;
             };
             self.test_queued.remove(&proxy);
+            if !self.is_delay_testable(&proxy) {
+                self.batch_targets.remove(&proxy);
+                continue;
+            }
             self.pending.insert(proxy.clone());
             self.test_reserved.insert(proxy.clone());
             let actions = self.actions.clone();

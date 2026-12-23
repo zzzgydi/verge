@@ -453,6 +453,7 @@ impl UiAction {
                 UiRequest::Profile(AppCommand::UpdateCoreNetworkSettings { settings }),
                 UiRequest::Profile(AppCommand::GetRuntimeSettings),
                 UiRequest::Runtime(RuntimeCommand::GetNetworkSettings),
+                UiRequest::Runtime(RuntimeCommand::ListProxyGroups),
                 UiRequest::SystemProxy(SystemProxyCommand::GetState),
             ],
             Self::UpdateSystemProxySettings(settings) => vec![
@@ -684,6 +685,9 @@ pub struct UiState {
     /// Present while the daemon connection is unavailable; independent of command errors.
     pub connection_notice: Option<String>,
     discarded_request_id: u64,
+    highest_request_id: u64,
+    discarded_all_delay_request_id: u64,
+    discarded_delay_request_ids: HashMap<String, u64>,
     pub page: Page,
     pub core_status: CoreStatus,
     pub mode: Option<RunMode>,
@@ -742,6 +746,54 @@ pub struct UiState {
 }
 
 impl UiState {
+    pub fn tailscale_settings(&self) -> Option<&crate::domain::TailscaleSettings> {
+        self.core_network_settings
+            .as_ref()
+            .map(|settings| settings.tailscale.as_ref())
+    }
+
+    pub fn is_tailnet_only(&self, name: &str) -> bool {
+        self.proxies.proxies.get(name).is_some_and(|detail| {
+            crate::domain::tailscale_outbound_mode(name, detail, self.tailscale_settings())
+                == crate::domain::TailscaleOutboundMode::TailnetOnly
+        })
+    }
+
+    fn clear_proxy_delay_cache(&mut self, name: &str) {
+        let fence = self
+            .highest_request_id
+            .max(self.latest_delay_requests.get(name).copied().unwrap_or(0));
+        if fence > 0 {
+            self.discarded_delay_request_ids
+                .entry(name.to_owned())
+                .and_modify(|existing| *existing = (*existing).max(fence))
+                .or_insert(fence);
+        }
+        self.delays.remove(name);
+        self.delay_errors.remove(name);
+        self.delay_pending.remove(name);
+        self.latest_delay_requests.remove(name);
+    }
+
+    fn clear_all_delay_caches(&mut self) {
+        let max_delay = self
+            .latest_delay_requests
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(0);
+        let fence = self.highest_request_id.max(max_delay);
+        if fence > 0 {
+            self.discarded_all_delay_request_id = self.discarded_all_delay_request_id.max(fence);
+        }
+        self.discarded_delay_request_ids.clear();
+        self.delays.clear();
+        self.delay_errors.clear();
+        self.delay_pending.clear();
+        self.latest_delay_requests.clear();
+        self.proxy_revision = self.proxy_revision.wrapping_add(1);
+    }
+
     pub fn system_proxy_switching(&self) -> bool {
         !self.pending_proxy_writes.is_empty()
     }
@@ -762,6 +814,7 @@ impl UiState {
         self.discarded_request_id = self
             .discarded_request_id
             .max(self.pending_requests.keys().copied().max().unwrap_or(0));
+        self.discarded_delay_request_ids.clear();
         self.pending.clear();
         self.pending_requests.clear();
         self.pending_proxy_writes.clear();
@@ -773,6 +826,7 @@ impl UiState {
     }
 
     pub fn begin_envelope(&mut self, envelope: &UiRequestEnvelope) {
+        self.highest_request_id = self.highest_request_id.max(envelope.request_id);
         if matches!(&envelope.request, UiRequest::SystemProxy(command) if !matches!(command, SystemProxyCommand::GetState))
         {
             self.pending_proxy_writes.insert(envelope.request_id);
@@ -845,7 +899,11 @@ impl UiState {
         if let UiRequest::Runtime(RuntimeCommand::TestProxyDelay { proxy, .. }) = request {
             self.delay_pending.remove(proxy);
             self.delays.remove(proxy);
-            self.delay_errors.insert(proxy.clone(), error.clone());
+            if self.is_tailnet_only(proxy) {
+                self.delay_errors.remove(proxy);
+            } else {
+                self.delay_errors.insert(proxy.clone(), error.clone());
+            }
             self.proxy_revision = self.proxy_revision.wrapping_add(1);
             // A node's timeout/rejection says nothing about the health of the core.
             if error.code != ErrorCode::CoreUnavailable {
@@ -895,11 +953,40 @@ impl UiState {
             }
             RuntimeCommandOutput::Mode(mode) => self.mode = Some(mode),
             RuntimeCommandOutput::ProxyGroups(snapshot) => {
-                self.delays
-                    .retain(|name, _| snapshot.proxies.contains_key(name));
-                self.delay_errors
-                    .retain(|name, _| snapshot.proxies.contains_key(name));
+                let tailscale = self.tailscale_settings().cloned();
+                let tailscale_ref = tailscale.as_ref();
+                let mode_changed = |name: &str, next: &crate::domain::ProxyDetails| {
+                    self.proxies.proxies.get(name).is_some_and(|prev| {
+                        crate::domain::tailscale_outbound_mode(name, prev, tailscale_ref)
+                            != crate::domain::tailscale_outbound_mode(name, next, tailscale_ref)
+                    })
+                };
+                self.delays.retain(|name, _| {
+                    snapshot.proxies.get(name).is_some_and(|detail| {
+                        crate::domain::tailscale_outbound_mode(name, detail, tailscale_ref)
+                            != crate::domain::TailscaleOutboundMode::TailnetOnly
+                            && !mode_changed(name, detail)
+                    })
+                });
+                self.delay_errors.retain(|name, _| {
+                    snapshot.proxies.get(name).is_some_and(|detail| {
+                        crate::domain::tailscale_outbound_mode(name, detail, tailscale_ref)
+                            != crate::domain::TailscaleOutboundMode::TailnetOnly
+                            && !mode_changed(name, detail)
+                    })
+                });
+                self.delay_pending.retain(|name| {
+                    snapshot.proxies.get(name).is_some_and(|detail| {
+                        crate::domain::tailscale_outbound_mode(name, detail, tailscale_ref)
+                            != crate::domain::TailscaleOutboundMode::TailnetOnly
+                    })
+                });
                 for (name, proxy) in &snapshot.proxies {
+                    if crate::domain::tailscale_outbound_mode(name, proxy, tailscale_ref)
+                        == crate::domain::TailscaleOutboundMode::TailnetOnly
+                    {
+                        continue;
+                    }
                     if let Some(delay) = proxy.delay {
                         self.delays.entry(name.clone()).or_insert(delay);
                     }
@@ -924,7 +1011,11 @@ impl UiState {
                 if let RuntimeCommand::TestProxyDelay { proxy, .. } = request {
                     self.delay_pending.remove(proxy);
                     self.delay_errors.remove(proxy);
-                    self.delays.insert(proxy.clone(), delay);
+                    if self.is_tailnet_only(proxy) {
+                        self.delays.remove(proxy);
+                    } else {
+                        self.delays.insert(proxy.clone(), delay);
+                    }
                 }
             }
             RuntimeCommandOutput::Realtime(events) => {
@@ -941,8 +1032,47 @@ impl UiState {
         match result.output {
             AppCommandOutput::Tailscale(status) => self.tailscale_status = status,
             AppCommandOutput::CoreNetworkSettings(settings) => {
-                if matches!(request, AppCommand::UpdateCoreNetworkSettings { .. }) {
+                let is_update = matches!(request, AppCommand::UpdateCoreNetworkSettings { .. });
+                let tailscale_changed = self
+                    .core_network_settings
+                    .as_ref()
+                    .is_some_and(|prev| prev.tailscale != settings.tailscale);
+                let verge_tailscale_tailnet_only =
+                    settings.tailscale.enabled && settings.tailscale.exit_node.is_none();
+                if is_update {
                     self.tailscale_status = Default::default();
+                }
+                if is_update || tailscale_changed || verge_tailscale_tailnet_only {
+                    let had_cached = self.delays.contains_key(crate::domain::TAILSCALE_PROXY)
+                        || self
+                            .delay_errors
+                            .contains_key(crate::domain::TAILSCALE_PROXY)
+                        || self.delay_pending.contains(crate::domain::TAILSCALE_PROXY);
+                    self.clear_proxy_delay_cache(crate::domain::TAILSCALE_PROXY);
+                    let mut snapshot_touched = false;
+                    if self
+                        .proxies
+                        .proxies
+                        .contains_key(crate::domain::TAILSCALE_PROXY)
+                    {
+                        let snapshot = Arc::make_mut(&mut self.proxies);
+                        if let Some(detail) =
+                            snapshot.proxies.get_mut(crate::domain::TAILSCALE_PROXY)
+                            && crate::domain::is_tailscale_proxy_kind(&detail.kind)
+                        {
+                            if is_update || tailscale_changed || verge_tailscale_tailnet_only {
+                                detail.delay = None;
+                            }
+                            if settings.tailscale.enabled {
+                                detail.tailscale_exit_node =
+                                    Some(settings.tailscale.exit_node.is_some());
+                            }
+                            snapshot_touched = true;
+                        }
+                    }
+                    if had_cached || snapshot_touched || tailscale_changed {
+                        self.proxy_revision = self.proxy_revision.wrapping_add(1);
+                    }
                 }
                 let before = self.logs.len();
                 self.logs
@@ -957,7 +1087,7 @@ impl UiState {
                     self.log_revision += 1;
                 }
                 self.core_network_settings = Some(settings);
-                if matches!(request, AppCommand::UpdateCoreNetworkSettings { .. }) {
+                if is_update {
                     self.core_network_revision = self.core_network_revision.wrapping_add(1);
                 }
             }
@@ -1017,6 +1147,17 @@ impl UiState {
                 // 才更新选中态，否则跟随读取失败时会出现“成功但界面未启用”。
                 if let AppCommand::SelectProfile { id } = request {
                     self.selected_profile = Some(id.clone());
+                    self.clear_all_delay_caches();
+                } else if matches!(
+                    request,
+                    AppCommand::UpdateMergeConfig { .. } | AppCommand::SetProfileScript { .. }
+                ) || matches!(
+                    request,
+                    AppCommand::UpdateProfileYaml { id, .. }
+                        | AppCommand::UpdateRemoteProfile { id, .. }
+                        if self.selected_profile.as_ref() == Some(id)
+                ) {
+                    self.clear_all_delay_caches();
                 }
                 if matches!(
                     request,
@@ -1114,6 +1255,7 @@ impl UiState {
             self.apply_response(envelope.response);
             return;
         };
+        self.highest_request_id = self.highest_request_id.max(request_id);
         if request_id <= self.discarded_request_id {
             return;
         }
@@ -1122,13 +1264,22 @@ impl UiState {
             return;
         };
         let key = request_key(&request);
-        let latest =
+        let stale =
             if let UiRequest::Runtime(RuntimeCommand::TestProxyDelay { proxy, .. }) = &request {
-                self.latest_delay_requests.get(proxy)
+                request_id <= self.discarded_all_delay_request_id
+                    || self
+                        .discarded_delay_request_ids
+                        .get(proxy)
+                        .is_some_and(|discarded| request_id <= *discarded)
+                    || self
+                        .latest_delay_requests
+                        .get(proxy)
+                        .is_some_and(|latest| *latest != request_id)
             } else {
-                self.latest_requests.get(key)
+                self.latest_requests
+                    .get(key)
+                    .is_some_and(|latest| *latest != request_id)
             };
-        let stale = latest.is_some_and(|latest| *latest != request_id);
         self.pending_requests.remove(&request_id);
         self.pending_proxy_writes.remove(&request_id);
         self.pending_refreshes.remove(&request_id);
@@ -1926,5 +2077,267 @@ mod tests {
         );
         assert_eq!(state.merge_yaml.as_deref(), Some("rules: []\n"));
         assert_eq!(state.merged_yaml, Some((id, "mode: global\n".into())));
+    }
+
+    #[test]
+    fn updating_tailscale_exit_node_clears_stale_delay_cache_and_requests_proxy_refresh() {
+        let mut with_exit = crate::domain::CoreNetworkSettings::default();
+        *with_exit.tailscale =
+            crate::domain::TailscaleSettings::from_inputs("verge", "", "100.64.1.2").unwrap();
+        let requests = UiAction::UpdateCoreNetworkSettings(with_exit.clone()).requests();
+        assert!(requests.contains(&UiRequest::Runtime(RuntimeCommand::ListProxyGroups)));
+
+        let mut snapshot = crate::domain::ProxySnapshot::default();
+        snapshot.proxies.insert(
+            crate::domain::TAILSCALE_PROXY.into(),
+            crate::domain::ProxyDetails {
+                kind: "Tailscale".into(),
+                delay: Some(0),
+                tailscale_exit_node: Some(true),
+                ..Default::default()
+            },
+        );
+        let mut state = UiState {
+            core_network_settings: Some(with_exit.clone()),
+            proxies: Arc::new(snapshot),
+            ..Default::default()
+        };
+        state
+            .delays
+            .insert(crate::domain::TAILSCALE_PROXY.into(), 88);
+        state.delay_errors.insert(
+            crate::domain::TAILSCALE_PROXY.into(),
+            AppError::new(ErrorCode::ProxyDelayFailed, "exit node offline"),
+        );
+
+        let mut no_exit = crate::domain::CoreNetworkSettings::default();
+        *no_exit.tailscale =
+            crate::domain::TailscaleSettings::from_inputs("verge", "", "").unwrap();
+        let prev_rev = state.proxy_revision;
+        state.apply_profile(
+            &AppCommand::UpdateCoreNetworkSettings {
+                settings: no_exit.clone(),
+            },
+            AppCommandResult {
+                output: AppCommandOutput::CoreNetworkSettings(no_exit),
+                summary: "saved".into(),
+            },
+        );
+        assert!(!state.delays.contains_key(crate::domain::TAILSCALE_PROXY));
+        assert!(
+            !state
+                .delay_errors
+                .contains_key(crate::domain::TAILSCALE_PROXY)
+        );
+        assert_eq!(
+            state.proxies.proxies[crate::domain::TAILSCALE_PROXY].delay,
+            None
+        );
+        assert_eq!(
+            state.proxies.proxies[crate::domain::TAILSCALE_PROXY].tailscale_exit_node,
+            Some(false)
+        );
+        assert_ne!(state.proxy_revision, prev_rev);
+
+        // Late failure for a tailnet-only node must not re-populate delay_errors.
+        state.fail(
+            &UiRequest::Runtime(RuntimeCommand::TestProxyDelay {
+                proxy: crate::domain::TAILSCALE_PROXY.into(),
+                url: "https://www.gstatic.com/generate_204".into(),
+                timeout_ms: 5_000,
+            }),
+            AppError::new(ErrorCode::ProxyDelayFailed, "503"),
+        );
+        assert!(
+            !state
+                .delay_errors
+                .contains_key(crate::domain::TAILSCALE_PROXY)
+        );
+
+        // Re-enabling an exit node updates metadata and clears any stale state.
+        state.apply_profile(
+            &AppCommand::UpdateCoreNetworkSettings {
+                settings: with_exit.clone(),
+            },
+            AppCommandResult {
+                output: AppCommandOutput::CoreNetworkSettings(with_exit),
+                summary: "saved".into(),
+            },
+        );
+        assert_eq!(
+            state.proxies.proxies[crate::domain::TAILSCALE_PROXY].tailscale_exit_node,
+            Some(true)
+        );
+        assert!(!state.is_tailnet_only(crate::domain::TAILSCALE_PROXY));
+    }
+
+    #[test]
+    fn in_flight_delay_failure_from_previous_exit_node_or_profile_is_discarded() {
+        let mut exit_a = crate::domain::CoreNetworkSettings::default();
+        *exit_a.tailscale =
+            crate::domain::TailscaleSettings::from_inputs("verge", "", "100.64.1.1").unwrap();
+        let mut exit_b = crate::domain::CoreNetworkSettings::default();
+        *exit_b.tailscale =
+            crate::domain::TailscaleSettings::from_inputs("verge", "", "100.64.1.2").unwrap();
+
+        let mut snapshot = crate::domain::ProxySnapshot::default();
+        snapshot.proxies.insert(
+            crate::domain::TAILSCALE_PROXY.into(),
+            crate::domain::ProxyDetails {
+                kind: "Tailscale".into(),
+                tailscale_exit_node: Some(true),
+                ..Default::default()
+            },
+        );
+        snapshot.proxies.insert(
+            "Custom-Exit".into(),
+            crate::domain::ProxyDetails {
+                kind: "Tailscale".into(),
+                tailscale_exit_node: Some(true),
+                ..Default::default()
+            },
+        );
+        let mut state = UiState {
+            core_network_settings: Some(exit_a),
+            selected_profile: Some(ProfileId::parse("first").unwrap()),
+            proxies: Arc::new(snapshot),
+            ..Default::default()
+        };
+
+        let req_envelope =
+            |request_id: u64, operation_id: u64, request: UiRequest| UiRequestEnvelope {
+                request_id,
+                operation_id,
+                operation_index: 0,
+                operation_len: 1,
+                context: CommandContext {
+                    actor: crate::domain::CommandActor::UserInterface,
+                    approval: None,
+                },
+                request,
+            };
+
+        let delay_a = req_envelope(
+            10,
+            1,
+            UiRequest::Runtime(RuntimeCommand::TestProxyDelay {
+                proxy: crate::domain::TAILSCALE_PROXY.into(),
+                url: "https://www.gstatic.com/generate_204".into(),
+                timeout_ms: 5_000,
+            }),
+        );
+        state.begin_envelope(&delay_a);
+
+        let switch_to_b = req_envelope(
+            11,
+            2,
+            UiRequest::Profile(AppCommand::UpdateCoreNetworkSettings {
+                settings: exit_b.clone(),
+            }),
+        );
+        state.begin_envelope(&switch_to_b);
+        state.apply_response_envelope(UiResponseEnvelope::for_request(
+            &switch_to_b,
+            UiResponse::Profile {
+                request: AppCommand::UpdateCoreNetworkSettings {
+                    settings: exit_b.clone(),
+                },
+                result: Ok(AppCommandResult {
+                    output: AppCommandOutput::CoreNetworkSettings(exit_b),
+                    summary: "saved".into(),
+                }),
+            },
+        ));
+
+        // Late timeout response from Exit Node A must be discarded even though Exit Node B is testable.
+        state.apply_response_envelope(UiResponseEnvelope::for_request(
+            &delay_a,
+            UiResponse::Runtime {
+                request: RuntimeCommand::TestProxyDelay {
+                    proxy: crate::domain::TAILSCALE_PROXY.into(),
+                    url: "https://www.gstatic.com/generate_204".into(),
+                    timeout_ms: 5_000,
+                },
+                result: Err(AppError::new(ErrorCode::RequestTimeout, "exit A timed out")),
+            },
+        ));
+        assert!(
+            !state
+                .delay_errors
+                .contains_key(crate::domain::TAILSCALE_PROXY)
+        );
+        assert!(!state.delay_pending.contains(crate::domain::TAILSCALE_PROXY));
+
+        // A new test against Exit Node B (request_id > 11) succeeds normally.
+        let delay_b = req_envelope(
+            12,
+            3,
+            UiRequest::Runtime(RuntimeCommand::TestProxyDelay {
+                proxy: crate::domain::TAILSCALE_PROXY.into(),
+                url: "https://www.gstatic.com/generate_204".into(),
+                timeout_ms: 5_000,
+            }),
+        );
+        state.begin_envelope(&delay_b);
+        state.apply_response_envelope(UiResponseEnvelope::for_request(
+            &delay_b,
+            UiResponse::Runtime {
+                request: RuntimeCommand::TestProxyDelay {
+                    proxy: crate::domain::TAILSCALE_PROXY.into(),
+                    url: "https://www.gstatic.com/generate_204".into(),
+                    timeout_ms: 5_000,
+                },
+                result: Ok(RuntimeCommandResult {
+                    output: RuntimeCommandOutput::Delay(62),
+                    summary: String::new(),
+                }),
+            },
+        ));
+        assert_eq!(state.delays.get(crate::domain::TAILSCALE_PROXY), Some(&62));
+
+        // Switching profile clears cached delays for same-named custom nodes and fences in-flight probes.
+        let custom_probe = req_envelope(
+            13,
+            4,
+            UiRequest::Runtime(RuntimeCommand::TestProxyDelay {
+                proxy: "Custom-Exit".into(),
+                url: "https://www.gstatic.com/generate_204".into(),
+                timeout_ms: 5_000,
+            }),
+        );
+        state.begin_envelope(&custom_probe);
+        let select_second = req_envelope(
+            14,
+            5,
+            UiRequest::Profile(AppCommand::SelectProfile {
+                id: ProfileId::parse("second").unwrap(),
+            }),
+        );
+        state.begin_envelope(&select_second);
+        state.apply_response_envelope(UiResponseEnvelope::for_request(
+            &select_second,
+            UiResponse::Profile {
+                request: AppCommand::SelectProfile {
+                    id: ProfileId::parse("second").unwrap(),
+                },
+                result: Ok(AppCommandResult {
+                    output: AppCommandOutput::None,
+                    summary: "selected".into(),
+                }),
+            },
+        ));
+        assert!(state.delays.is_empty());
+        state.apply_response_envelope(UiResponseEnvelope::for_request(
+            &custom_probe,
+            UiResponse::Runtime {
+                request: RuntimeCommand::TestProxyDelay {
+                    proxy: "Custom-Exit".into(),
+                    url: "https://www.gstatic.com/generate_204".into(),
+                    timeout_ms: 5_000,
+                },
+                result: Err(AppError::new(ErrorCode::ProxyDelayFailed, "old profile")),
+            },
+        ));
+        assert!(!state.delay_errors.contains_key("Custom-Exit"));
     }
 }

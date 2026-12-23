@@ -1,5 +1,7 @@
 use super::*;
-use crate::domain::ProxySnapshot;
+use crate::domain::{
+    ProxySnapshot, TailscaleOutboundMode, TailscaleSettings, tailscale_outbound_mode,
+};
 use std::collections::{HashMap, HashSet};
 
 const PILLAR_HALO_WIDTH: f32 = 18.0;
@@ -157,13 +159,20 @@ fn is_non_node_kind(kind: &str) -> bool {
     .any(|non_node| kind.eq_ignore_ascii_case(non_node))
 }
 
-pub(crate) fn testable_node_names(snapshot: &ProxySnapshot) -> Vec<String> {
+pub(crate) fn testable_node_names(
+    snapshot: &ProxySnapshot,
+    tailscale: Option<&TailscaleSettings>,
+) -> Vec<String> {
     let groups: HashSet<_> = snapshot.groups.iter().map(|group| &group.name).collect();
     snapshot
         .proxies
         .iter()
         .filter(|(name, node)| {
-            !node.hidden && !groups.contains(name) && !is_non_node_kind(&node.kind)
+            !node.hidden
+                && !groups.contains(name)
+                && !is_non_node_kind(&node.kind)
+                && tailscale_outbound_mode(name, node, tailscale)
+                    != TailscaleOutboundMode::TailnetOnly
         })
         .map(|(name, _)| name.clone())
         .collect()
@@ -174,11 +183,17 @@ impl NodeSummary {
         snapshot: &ProxySnapshot,
         delays: &HashMap<String, u32>,
         errors: &HashMap<String, crate::domain::AppError>,
+        tailscale: Option<&TailscaleSettings>,
     ) -> Self {
         let groups: HashSet<_> = snapshot.groups.iter().map(|group| &group.name).collect();
         let mut summary = Self::default();
         for (name, node) in &snapshot.proxies {
-            if node.hidden || groups.contains(name) || is_non_node_kind(&node.kind) {
+            if node.hidden
+                || groups.contains(name)
+                || is_non_node_kind(&node.kind)
+                || tailscale_outbound_mode(name, node, tailscale)
+                    == TailscaleOutboundMode::TailnetOnly
+            {
                 continue;
             }
             let delay = if errors.contains_key(name) {
@@ -705,8 +720,13 @@ fn render_popover_test_all_button(
 
 #[cfg(test)]
 mod tests {
-    use super::{NodeSummary, horizontal_segment_radii, pillar_geometry, vertical_segment_radii};
-    use crate::domain::{ProxyDetails, ProxyGroup, ProxySnapshot};
+    use super::{
+        NodeSummary, horizontal_segment_radii, pillar_geometry, testable_node_names,
+        vertical_segment_radii,
+    };
+    use crate::domain::{
+        ProxyDetails, ProxyGroup, ProxySnapshot, TAILSCALE_PROXY, TailscaleSettings,
+    };
     use std::collections::HashMap;
 
     #[test]
@@ -787,7 +807,7 @@ mod tests {
             selected: Some("fast".into()),
             members: vec!["fast".into(), "fast".into()],
         });
-        let summary = NodeSummary::from_snapshot(&snapshot, &HashMap::new(), &HashMap::new());
+        let summary = NodeSummary::from_snapshot(&snapshot, &HashMap::new(), &HashMap::new(), None);
         assert_eq!(
             summary,
             NodeSummary {
@@ -802,24 +822,114 @@ mod tests {
             &snapshot,
             &HashMap::from([("fast".into(), 0)]),
             &HashMap::new(),
+            None,
         );
         assert_eq!(summary.low, 0);
         assert_eq!(summary.failed, 2);
         assert_eq!(
-            NodeSummary::from_snapshot(&ProxySnapshot::default(), &HashMap::new(), &HashMap::new())
-                .total(),
+            NodeSummary::from_snapshot(
+                &ProxySnapshot::default(),
+                &HashMap::new(),
+                &HashMap::new(),
+                None,
+            )
+            .total(),
             0
         );
         let errors = HashMap::from([(
             "fast".into(),
             crate::domain::AppError::new(crate::domain::ErrorCode::RequestTimeout, "test failed"),
         )]);
-        let summary =
-            NodeSummary::from_snapshot(&snapshot, &HashMap::from([("fast".into(), 38)]), &errors);
+        let summary = NodeSummary::from_snapshot(
+            &snapshot,
+            &HashMap::from([("fast".into(), 38)]),
+            &errors,
+            None,
+        );
         assert_eq!(
             summary.low, 0,
             "a recent failure supersedes an older successful delay"
         );
         assert_eq!(summary.failed, 2);
+    }
+
+    #[test]
+    fn tailscale_nodes_are_excluded_without_exit_node_and_included_with_exit_node() {
+        let mut snapshot = ProxySnapshot::default();
+        snapshot.proxies.insert(
+            "HK-01".into(),
+            ProxyDetails {
+                kind: "Shadowsocks".into(),
+                delay: Some(42),
+                ..Default::default()
+            },
+        );
+        snapshot.proxies.insert(
+            TAILSCALE_PROXY.into(),
+            ProxyDetails {
+                kind: "Tailscale".into(),
+                delay: Some(0),
+                tailscale_exit_node: Some(false),
+                ..Default::default()
+            },
+        );
+        snapshot.proxies.insert(
+            "Custom-Tailnet".into(),
+            ProxyDetails {
+                kind: "tailscale".into(),
+                delay: Some(0),
+                tailscale_exit_node: Some(false),
+                ..Default::default()
+            },
+        );
+        snapshot.proxies.insert(
+            "Custom-Exit".into(),
+            ProxyDetails {
+                kind: "Tailscale".into(),
+                delay: Some(120),
+                tailscale_exit_node: Some(true),
+                ..Default::default()
+            },
+        );
+
+        let no_exit = TailscaleSettings::from_inputs("verge", "", "").unwrap();
+        let mut testable = testable_node_names(&snapshot, Some(&no_exit));
+        testable.sort();
+        assert_eq!(testable, vec!["Custom-Exit", "HK-01"]);
+
+        let errors = HashMap::from([(
+            TAILSCALE_PROXY.into(),
+            crate::domain::AppError::new(crate::domain::ErrorCode::ProxyDelayFailed, "503"),
+        )]);
+        let summary =
+            NodeSummary::from_snapshot(&snapshot, &HashMap::new(), &errors, Some(&no_exit));
+        assert_eq!(
+            summary,
+            NodeSummary {
+                low: 2,
+                slow: 0,
+                failed: 0,
+                untested: 0,
+            }
+        );
+
+        let with_exit = TailscaleSettings::from_inputs("verge", "", "100.64.1.1").unwrap();
+        let mut testable_with_exit = testable_node_names(&snapshot, Some(&with_exit));
+        testable_with_exit.sort();
+        assert_eq!(
+            testable_with_exit,
+            vec!["Custom-Exit", "HK-01", TAILSCALE_PROXY]
+        );
+        let summary_with_exit =
+            NodeSummary::from_snapshot(&snapshot, &HashMap::new(), &errors, Some(&with_exit));
+        assert_eq!(
+            summary_with_exit,
+            NodeSummary {
+                low: 2,
+                slow: 0,
+                failed: 1,
+                untested: 0,
+            }
+        );
     }
 }

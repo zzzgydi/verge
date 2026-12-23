@@ -1319,20 +1319,22 @@ fn routes_column(view: &MainView, groups: &[&ProxyGroup], cx: &mut Context<MainV
         for (index, group) in groups.iter().take(2).enumerate() {
             let selected = group.selected.as_deref().unwrap_or("—");
             let details = view.state.proxies.proxies.get(selected);
-            let delay =
-                group
-                    .selected
-                    .as_deref()
-                    .and_then(|name| telemetry::resolve_leaf(&view.state.proxies, name))
-                    .and_then(|leaf| {
-                        if view.state.delay_errors.contains_key(leaf) {
-                            Some(0)
-                        } else {
-                            view.state.delays.get(leaf).copied().or_else(|| {
-                                view.state.proxies.proxies.get(leaf).and_then(|p| p.delay)
-                            })
-                        }
-                    });
+            let leaf = group
+                .selected
+                .as_deref()
+                .and_then(|name| telemetry::resolve_leaf(&view.state.proxies, name));
+            let tailnet_only = leaf.is_some_and(|name| view.state.is_tailnet_only(name));
+            let delay = (!tailnet_only).then_some(leaf).flatten().and_then(|leaf| {
+                if view.state.delay_errors.contains_key(leaf) {
+                    Some(0)
+                } else {
+                    view.state
+                        .delays
+                        .get(leaf)
+                        .copied()
+                        .or_else(|| view.state.proxies.proxies.get(leaf).and_then(|p| p.delay))
+                }
+            });
             let description = details.map(|info| {
                 let mut parts = vec![info.kind.clone()];
                 if info.udp == Some(true) {
@@ -1436,6 +1438,22 @@ fn routes_column(view: &MainView, groups: &[&ProxyGroup], cx: &mut Context<MainV
                                         Tooltip::new(selected_tooltip.clone()).build(window, cx)
                                     }),
                             )
+                            .when(tailnet_only, |row| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded(px(5.))
+                                        .bg(cx.theme().muted)
+                                        .text_size(px(11.))
+                                        .line_height(px(14.))
+                                        .font_medium()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(tr(lang, "proxies.tailscale_tailnet_only")),
+                                )
+                            })
                             .when_some(delay, |row, ms| {
                                 let color = appearance::delay_color(ms, cx);
                                 row.child(
@@ -1502,6 +1520,7 @@ fn health_rail(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) -> i
         &view.state.proxies,
         &view.state.delays,
         &view.state.delay_errors,
+        view.state.tailscale_settings(),
     );
     let batch_state = batch_test_state(view, summary.total(), cx);
 

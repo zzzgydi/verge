@@ -4,7 +4,8 @@ use super::{
 };
 use crate::{
     appearance::{self, metrics},
-    i18n::tr,
+    domain::{AppError, TAILSCALE_PROXY, TailscaleOutboundMode, TailscaleStatus},
+    i18n::{Lang, fmt, tr},
     pages::components::tag_pill,
     ui::UiAction,
 };
@@ -17,6 +18,120 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
+
+pub(super) struct TailnetStatusPresentation {
+    pub(super) label: String,
+    pub(super) tooltip: String,
+    pub(super) dot_color: Hsla,
+}
+
+pub(super) fn tailnet_status_presentation(
+    name: &str,
+    status: &TailscaleStatus,
+    lang: Lang,
+    cx: &App,
+) -> TailnetStatusPresentation {
+    if name == TAILSCALE_PROXY {
+        match status {
+            TailscaleStatus::Authorized { ipv4: Some(ip) } => {
+                return TailnetStatusPresentation {
+                    label: tr(lang, "proxies.tailscale_tailnet_only").to_owned(),
+                    tooltip: fmt(
+                        lang,
+                        "proxies.tailscale_authorized_ip_tooltip",
+                        &[("ip", &ip.to_string())],
+                    ),
+                    dot_color: cx.theme().success,
+                };
+            }
+            TailscaleStatus::Authorized { ipv4: None } => {
+                return TailnetStatusPresentation {
+                    label: tr(lang, "proxies.tailscale_tailnet_only").to_owned(),
+                    tooltip: tr(lang, "proxies.tailscale_authorized_tooltip").to_owned(),
+                    dot_color: cx.theme().success,
+                };
+            }
+            TailscaleStatus::SignIn(_) => {
+                return TailnetStatusPresentation {
+                    label: tr(lang, "proxies.tailscale_sign_in").to_owned(),
+                    tooltip: tr(lang, "proxies.tailscale_sign_in_tooltip").to_owned(),
+                    dot_color: cx.theme().warning,
+                };
+            }
+            TailscaleStatus::AwaitingApproval => {
+                return TailnetStatusPresentation {
+                    label: tr(lang, "proxies.tailscale_approval").to_owned(),
+                    tooltip: tr(lang, "proxies.tailscale_approval_tooltip").to_owned(),
+                    dot_color: cx.theme().warning,
+                };
+            }
+            TailscaleStatus::Unconfirmed => {
+                return TailnetStatusPresentation {
+                    label: tr(lang, "proxies.tailscale_unconfirmed").to_owned(),
+                    tooltip: tr(lang, "proxies.tailscale_unconfirmed_tooltip").to_owned(),
+                    dot_color: cx.theme().warning,
+                };
+            }
+            TailscaleStatus::Unchecked => {}
+        }
+    }
+    TailnetStatusPresentation {
+        label: tr(lang, "proxies.tailscale_tailnet_only").to_owned(),
+        tooltip: tr(lang, "proxies.tailscale_tailnet_tooltip").to_owned(),
+        dot_color: cx.theme().muted_foreground.opacity(0.65),
+    }
+}
+
+pub(super) fn delay_failure_tooltip(
+    tailscale_mode: TailscaleOutboundMode,
+    error: Option<&AppError>,
+    delay: Option<u32>,
+    lang: Lang,
+) -> Option<String> {
+    if tailscale_mode == TailscaleOutboundMode::ExitNode && (error.is_some() || delay == Some(0)) {
+        return Some(tr(lang, "proxies.tailscale_exit_failed_tooltip").to_owned());
+    }
+    error.map(|err| format!("{}: {}", tr(lang, "proxies.delay_retry"), err.message))
+}
+
+fn render_tailnet_status_badge(
+    id: impl Into<SharedString>,
+    debug_id: String,
+    status: TailnetStatusPresentation,
+    cx: &App,
+) -> AnyElement {
+    let tooltip = status.tooltip.clone();
+    h_flex()
+        .id(id.into())
+        .debug_selector(move || debug_id.clone())
+        .h(px(metrics::COMPACT_CONTROL))
+        .px_2p5()
+        .gap_1p5()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .rounded(px(6.))
+        .bg(appearance::well_background(cx))
+        .border_1()
+        .border_color(cx.theme().border.opacity(0.8))
+        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .child(
+            div()
+                .size(px(6.))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(status.dot_color),
+        )
+        .child(
+            div()
+                .text_size(px(12.))
+                .font_medium()
+                .whitespace_nowrap()
+                .text_color(cx.theme().muted_foreground)
+                .child(status.label),
+        )
+        .into_any_element()
+}
 
 fn protocol_badge(text: impl Into<SharedString>, cx: &App) -> impl IntoElement {
     div()
@@ -166,11 +281,21 @@ pub fn render(row: &Row, page: &ProxyPage, cx: &mut Context<ProxyPage>) -> AnyEl
             let active_delay_view = route.as_ref().map(|route| {
                 DelayPresentation::new(route.pending, route.delay, route.error, page.lang, cx)
             });
+            let active_tailnet_only = route
+                .as_ref()
+                .is_some_and(|route| route.tailscale_mode == TailscaleOutboundMode::TailnetOnly);
+            let active_failure_tooltip = route.as_ref().and_then(|route| {
+                delay_failure_tooltip(route.tailscale_mode, route.error, route.delay, page.lang)
+            });
             let active_leaf_target = route
                 .as_ref()
-                .filter(|route| page.snapshot.proxies.contains_key(&route.leaf))
+                .filter(|route| page.is_delay_testable(&route.leaf))
                 .map(|route| route.leaf.clone());
             let dot_color = match route.as_ref() {
+                Some(route) if route.tailscale_mode == TailscaleOutboundMode::TailnetOnly => {
+                    tailnet_status_presentation(&route.leaf, &page.tailscale_status, page.lang, cx)
+                        .dot_color
+                }
                 Some(route) if route.error.is_some() || route.delay == Some(0) => cx.theme().danger,
                 Some(route) => match route.delay {
                     Some(ms) => appearance::delay_color(ms, cx),
@@ -338,9 +463,27 @@ pub fn render(row: &Row, page: &ProxyPage, cx: &mut Context<ProxyPage>) -> AnyEl
                         )
                         .child(health_column(&stats, cx))
                         .when_some(active_delay_view, |card, delay_view| {
+                            if active_tailnet_only {
+                                let leaf = route
+                                    .as_ref()
+                                    .map_or("", |route| route.leaf.as_str());
+                                let status = tailnet_status_presentation(
+                                    leaf,
+                                    &page.tailscale_status,
+                                    page.lang,
+                                    cx,
+                                );
+                                return card.child(render_tailnet_status_badge(
+                                    format!("group-delay-{ix}"),
+                                    format!("group-delay-{ix}"),
+                                    status,
+                                    cx,
+                                ));
+                            }
                             let target = active_leaf_target.clone();
                             let pending = route.as_ref().is_some_and(|route| route.pending);
                             let test_disabled = target.is_none();
+                            let failure_tooltip = active_failure_tooltip.clone();
                             card.child(
                                 Button::new(SharedString::from(format!("group-delay-{ix}")))
                                     .debug_selector(move || format!("group-delay-{ix}"))
@@ -355,6 +498,7 @@ pub fn render(row: &Row, page: &ProxyPage, cx: &mut Context<ProxyPage>) -> AnyEl
                                     .loading(pending)
                                     .disabled(test_disabled)
                                     .child(delay_view.content(pending))
+                                    .when_some(failure_tooltip, |this, tip| this.tooltip(tip))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         if let Some(proxy) = &target {
@@ -509,16 +653,33 @@ fn card(group: usize, member: usize, page: &ProxyPage, cx: &mut Context<ProxyPag
     let selected = entry.selected.as_ref() == Some(proxy);
     let selectable =
         has_detail && matches!(entry.kind.as_str(), "Selector" | "URLTest" | "Fallback");
-    let delay = page
-        .delays
-        .get(proxy)
-        .copied()
-        .or_else(|| detail.and_then(|p| p.delay));
-    let error = page.delay_errors.get(proxy);
-    let pending = page.pending.contains(proxy);
+    let direct_tailscale_mode = page.tailscale_mode(proxy);
+    let direct_tailnet_only = direct_tailscale_mode == TailscaleOutboundMode::TailnetOnly;
+    let delay = if direct_tailnet_only {
+        None
+    } else {
+        page.delays
+            .get(proxy)
+            .copied()
+            .or_else(|| detail.and_then(|p| p.delay))
+    };
+    let error = (!direct_tailnet_only)
+        .then(|| page.delay_errors.get(proxy))
+        .flatten();
+    let pending = !direct_tailnet_only && page.pending.contains(proxy);
     let nested_route = detail
         .and_then(|details| details.selected.as_deref())
         .map(|_| page.resolve_route(proxy));
+    let effective_tailscale_mode = if direct_tailscale_mode != TailscaleOutboundMode::NotTailscale {
+        direct_tailscale_mode
+    } else {
+        nested_route
+            .as_ref()
+            .map_or(TailscaleOutboundMode::NotTailscale, |route| {
+                route.tailscale_mode
+            })
+    };
+    let tailnet_only = effective_tailscale_mode == TailscaleOutboundMode::TailnetOnly;
     let effective_delay = delay.or_else(|| nested_route.as_ref().and_then(|r| r.delay));
     let effective_error = error.or_else(|| nested_route.as_ref().and_then(|r| r.error));
     let effective_pending = pending || nested_route.as_ref().is_some_and(|r| r.pending);
@@ -529,9 +690,21 @@ fn card(group: usize, member: usize, page: &ProxyPage, cx: &mut Context<ProxyPag
         page.lang,
         cx,
     );
-    let failed = effective_error.is_some() || effective_delay == Some(0);
+    let failed = !tailnet_only && (effective_error.is_some() || effective_delay == Some(0));
+    let failure_tooltip = delay_failure_tooltip(
+        effective_tailscale_mode,
+        effective_error,
+        effective_delay,
+        page.lang,
+    );
     let nested_group = page.group_index_by_name(proxy);
     let nested_leaf = nested_route.as_ref().map(|route| route.leaf.clone());
+    let tailnet_target_name = if direct_tailnet_only {
+        proxy.as_str()
+    } else {
+        nested_leaf.as_deref().unwrap_or(proxy.as_str())
+    };
+    let can_test_delay = has_detail && !tailnet_only;
     let select_group = entry.name.clone();
     let select_proxy = proxy.clone();
     let test_proxy = proxy.clone();
@@ -748,7 +921,20 @@ fn card(group: usize, member: usize, page: &ProxyPage, cx: &mut Context<ProxyPag
                 )
                 .child(metadata),
         )
-        .child(
+        .child(if tailnet_only {
+            let status = tailnet_status_presentation(
+                tailnet_target_name,
+                &page.tailscale_status,
+                page.lang,
+                cx,
+            );
+            render_tailnet_status_badge(
+                format!("tailnet-status-{group}-{member}"),
+                format!("tailnet-status-{group}-{member}"),
+                status,
+                cx,
+            )
+        } else {
             Button::new(SharedString::from(format!("delay-{group}-{member}")))
                 .debug_selector(move || format!("delay-{group}-{member}"))
                 .accessibility_label(format!("{}: {}", proxy, delay_view.label))
@@ -764,13 +950,7 @@ fn card(group: usize, member: usize, page: &ProxyPage, cx: &mut Context<ProxyPag
                 .child(delay_view.content(effective_pending))
                 .disabled(detail.is_none())
                 .loading(effective_pending)
-                .when_some(effective_error, |this, error| {
-                    this.tooltip(format!(
-                        "{}: {}",
-                        tr(page.lang, "proxies.delay_retry"),
-                        error.message
-                    ))
-                })
+                .when_some(failure_tooltip, |this, tip| this.tooltip(tip))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.dispatch(
@@ -781,8 +961,9 @@ fn card(group: usize, member: usize, page: &ProxyPage, cx: &mut Context<ProxyPag
                         },
                         cx,
                     );
-                })),
-        )
+                }))
+                .into_any_element()
+        })
         .context_menu(move |menu, _, _| {
             let name = copy_name.clone();
             let mut menu = menu;
@@ -802,7 +983,7 @@ fn card(group: usize, member: usize, page: &ProxyPage, cx: &mut Context<ProxyPag
                     });
                 }));
             }
-            if has_detail {
+            if can_test_delay {
                 let entity = menu_entity.clone();
                 let proxy_name = menu_test_proxy.clone();
                 menu = menu.item(PopupMenuItem::new(test_label).on_click(move |_, _, cx| {
