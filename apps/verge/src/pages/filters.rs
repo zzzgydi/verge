@@ -421,11 +421,16 @@ pub fn clear(view: &mut MainView, page: Page, window: &mut Window, cx: &mut Cont
 }
 
 pub fn search(input: &Entity<InputState>, id: &'static str) -> impl IntoElement {
+    let height = px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT);
     div()
         .debug_selector(move || id.into())
         .flex_1()
         .min_w(px(110.))
-        .child(Input::new(input).small().cleanable(true))
+        .h(height)
+        .child(gpui_kit::Styled::h(
+            Input::new(input).small().cleanable(true),
+            height,
+        ))
 }
 
 pub fn count(visible: usize, total: usize, cx: &Context<MainView>) -> impl IntoElement {
@@ -452,6 +457,7 @@ pub fn clear_button(view: &MainView, page: Page, cx: &mut Context<MainView>) -> 
     Button::new(id)
         .debug_selector(move || id.into())
         .small()
+        .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
         .ghost()
         .label(tr(view.lang(), "filters.clear"))
         .disabled(!view.filters.active(page))
@@ -509,6 +515,7 @@ pub fn choice(view: &MainView, mut choice: Choice, cx: &mut Context<MainView>) -
     Button::new(id)
         .debug_selector(move || id.into())
         .small()
+        .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
         .outline()
         .max_w(px(145.))
         .dropdown_caret(true)

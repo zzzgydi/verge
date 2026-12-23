@@ -1437,3 +1437,120 @@ fn inline_editors_keep_dirty_drafts_on_reclick_and_switch_until_saved_or_discard
         UiRequest::Profile(AppCommand::GetProfileScript { id: None })
     ));
 }
+
+#[test]
+fn format_profile_last_error_localizes_legacy_yaml_mapping_error() {
+    let zh = super::format_profile_last_error(
+        crate::i18n::Lang::ZhCn,
+        "profile YAML root must be a mapping",
+    );
+    assert!(zh.contains("Clash YAML"));
+    assert!(zh.contains("User-Agent"));
+    assert_eq!(
+        super::format_profile_last_error(crate::i18n::Lang::ZhCn, "custom error"),
+        "custom error"
+    );
+}
+
+#[gpui_kit::test]
+fn inline_script_toolbar_groups_actions_and_shows_dirty_hint_only_when_modified(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (view, rx, cx) = setup(cx);
+    let main_id = ProfileId::parse("main").unwrap();
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1360.), gpui_kit::px(760.)));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state
+                .daemon_capabilities
+                .push(crate::script::CAPABILITY.into());
+            v.state.page = crate::ui::Page::Profiles;
+            v.state.selected_profile = Some(main_id.clone());
+            v.state.profiles = vec![
+                Profile::new(
+                    main_id.clone(),
+                    "1111",
+                    ProfileSource::Remote {
+                        url: "https://example.invalid/sub.yaml".into(),
+                    },
+                    UpdatePolicy::Interval { seconds: 3600 },
+                    0,
+                    None,
+                )
+                .unwrap(),
+            ];
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("profiles-list-header").is_some());
+
+    // Open Global Script (disabled, clean): no disable button, no dirty hint.
+    cx.update(|window, cx| view.update(cx, |v, cx| v.open_inline_script(None, window, cx)));
+    let script_req = rx.try_recv().unwrap();
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.script_response(
+                &response(
+                    &script_req,
+                    Ok(AppCommandOutput::ProfileScript(
+                        crate::script::ProfileScript {
+                            draft: "function main(c){return c;}".into(),
+                            active: None,
+                        },
+                    )),
+                ),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("script-help-tip").is_some());
+    assert!(cx.debug_bounds("disable-script").is_none());
+    assert!(cx.debug_bounds("script-dirty-hint").is_none());
+
+    // Enable script: preview target + preview result grouped left of disable, left of save + enable.
+    cx.update(|_, cx| view.update(cx, |v, cx| v.submit_script("enable", cx)));
+    let enable_req = rx.try_recv().unwrap();
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.script_response(
+                &response(
+                    &enable_req,
+                    Ok(AppCommandOutput::ProfileScript(
+                        crate::script::ProfileScript {
+                            draft: "function main(c){return c;}".into(),
+                            active: Some("function main(c){return c;}".into()),
+                        },
+                    )),
+                ),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    let target_btn = cx.debug_bounds("script-preview-profile").unwrap();
+    let preview_btn = cx.debug_bounds("preview-script").unwrap();
+    let disable_btn = cx.debug_bounds("disable-script").unwrap();
+    let save_btn = cx.debug_bounds("save-script-draft").unwrap();
+    let enable_btn = cx.debug_bounds("enable-script").unwrap();
+    assert!(target_btn.right() <= preview_btn.left());
+    assert!(preview_btn.right() <= disable_btn.left());
+    assert!(disable_btn.right() <= save_btn.left());
+    assert!(save_btn.right() <= enable_btn.left());
+    assert!(cx.debug_bounds("script-dirty-hint").is_none());
+
+    // Modifying editor source reveals the concise dirty hint.
+    cx.update(|window, cx| {
+        let editor = view.read(cx).script_editor.clone().unwrap();
+        let source = editor.read(cx).source.clone();
+        source.update(cx, |ed, cx| {
+            ed.set_value("function main(c){c.port=7890;return c;}", window, cx)
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("script-dirty-hint").is_some());
+}

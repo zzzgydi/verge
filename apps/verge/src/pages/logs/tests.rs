@@ -63,6 +63,18 @@ fn multiline_logs_fit_and_longest_log_scrolls_both_axes(cx: &mut TestAppContext)
     assert_eq!(row.bottom(), next.top());
     let viewport = cx.debug_bounds("log-viewport").unwrap();
     let scroll = cx.update(|_, cx| view.read(cx).log_scroll.clone());
+    assert!(
+        scroll.bounds().right() <= viewport.right() - px(14.) + px(0.5),
+        "log list must reserve right scrollbar gutter: {:?} vs {:?}",
+        scroll.bounds(),
+        viewport
+    );
+    assert!(
+        scroll.bounds().bottom() <= viewport.bottom() - px(12.) + px(0.5),
+        "log list must reserve bottom padding above rounded pane edge: {:?} vs {:?}",
+        scroll.bounds(),
+        viewport
+    );
     assert!(scroll.content_size().width > viewport.size.width * 4.);
     let before = cx.debug_bounds("log-row-0").unwrap();
     cx.simulate_event(ScrollWheelEvent {

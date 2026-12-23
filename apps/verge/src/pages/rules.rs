@@ -1,4 +1,4 @@
-use super::components::PageHeader;
+use super::components::{PageHeader, full_bleed_topbar};
 use super::filters::{self, Choice};
 use crate::appearance::{self, metrics};
 use crate::domain::{ProviderKind, ProviderSummary, RuleEntry, TAILSCALE_PROXY};
@@ -22,6 +22,10 @@ const RULE_ROW_HEIGHT: f32 = 38.;
 const PROVIDER_ROW_HEIGHT: f32 = 48.;
 const SPECTRUM_BAR_HEIGHT: f32 = 8.;
 const SPECTRUM_SEGMENT_JOINT_RADIUS: f32 = 1.;
+const RULE_LIST_BOTTOM_PAD: f32 = 12.;
+const RULE_LIST_RIGHT_PAD: f32 = 12.;
+const RULES_SEARCH_WIDTH: f32 = 196.;
+const SPECTRUM_MIN_WIDTH: f32 = 320.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum RulesTab {
@@ -199,6 +203,18 @@ fn matches_provider_query(provider: &ProviderSummary, query: &str) -> bool {
         filters::contains_ignore_case(&provider.name, &lower)
             || filters::contains_ignore_case(&provider.vehicle, &lower)
     })
+}
+
+fn is_provider_updatable(provider: &ProviderSummary) -> bool {
+    provider.is_updatable()
+}
+
+fn provider_updated_label(lang: Lang, provider: &ProviderSummary) -> String {
+    if is_provider_updatable(provider) {
+        crate::format::provider_updated_at(lang, &provider.updated_at)
+    } else {
+        tr(lang, "rules.provider.bundled").into()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -400,7 +416,13 @@ pub fn render(view: &mut MainView, cx: &mut Context<MainView>) -> AnyElement {
             .min_h_0()
             .w_full()
             .overflow_hidden()
-            .child(list)
+            .child(
+                div()
+                    .size_full()
+                    .pb(px(RULE_LIST_BOTTOM_PAD))
+                    .pr(px(RULE_LIST_RIGHT_PAD))
+                    .child(list),
+            )
             .child(Scrollbar::vertical(&view.rule_scroll))
             .into_any_element()
     };
@@ -410,11 +432,13 @@ pub fn render(view: &mut MainView, cx: &mut Context<MainView>) -> AnyElement {
         .min_h_0()
         .w_full()
         .child(render_topbar(view, hairline, refreshing, cx))
-        .child(render_tab_band(view, hairline, cx));
-
-    if show_spectrum {
-        page = page.child(render_spectrum_band(view, hairline, cx));
-    }
+        .child(render_rules_toolbar_band(
+            view,
+            active_tab,
+            show_spectrum,
+            hairline,
+            cx,
+        ));
     if !empty {
         page = page.child(render_column_header(active_tab, hairline, lang, cx));
     }
@@ -427,118 +451,27 @@ fn render_topbar(
     refreshing: bool,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
-    let lang = view.lang();
-    let is_rules_tab = view.rule_layout.active_tab == RulesTab::Rules;
-    let (matched, total) = if is_rules_tab {
-        (view.rule_layout.rule_count, view.state.rules.len())
-    } else {
-        (view.rule_layout.provider_count, view.state.providers.len())
-    };
-    let has_active_filter =
-        view.filters.active(Page::Rules) || view.rule_layout.category_filter.is_some();
-
-    let left_controls = h_flex()
-        .items_center()
-        .gap_2()
-        .child(filters::count(matched, total, cx))
-        .child(
-            h_flex()
-                .w(px(164.))
-                .flex_shrink_0()
-                .child(filters::search(&view.filters.rule_search, "rules-search")),
-        );
-
-    let clear_btn = Button::new("clear-rules-filter")
-        .debug_selector(|| "clear-rules-filter".into())
-        .small()
-        .ghost()
-        .label(tr(lang, "filters.clear"))
-        .disabled(!has_active_filter)
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.rule_layout.category_filter = None;
-            filters::clear(this, Page::Rules, window, cx);
-        }));
-
-    let refresh_btn = crate::kubai_icons::attach_kubai_button_icon(
-        Button::new("refresh-rules")
-            .debug_selector(|| "refresh-rules".into())
-            .accessibility_label(tr(lang, "common.refresh"))
-            .tooltip(tr(lang, "common.refresh"))
-            .small()
-            .w(px(metrics::COMPACT_CONTROL))
-            .h(px(metrics::COMPACT_CONTROL))
-            .ghost()
-            .on_click(cx.listener(|this, _, _, cx| this.dispatch(UiAction::RefreshRules, cx))),
-        view.kubai_icons.clone(),
-        crate::kubai_icons::KubaiIconSlot::Toolbar(
-            crate::kubai_icons::ToolbarIconSlot::RulesRefresh,
-        ),
-        crate::kubai_icons::KubaiLineIcon::RotateCw,
-        px(14.),
-        None,
-        false,
-        refreshing,
-    );
-
-    let mut header = PageHeader::new(tr(lang, "rules.title")).title_suffix(left_controls);
-    if is_rules_tab {
-        header = header
-            .child(filters::choice(
-                view,
-                Choice {
-                    id: "rules-kind-filter",
-                    label: "rules.column.type",
-                    page: Page::Rules,
-                    selected: view.filters.rules.kind.clone(),
-                    options: view.rule_layout.kind_options.clone(),
-                    set: |v, value| v.filters.rules.kind = value,
-                },
-                cx,
-            ))
-            .child(filters::choice(
-                view,
-                Choice {
-                    id: "rules-target-filter",
-                    label: "rules.column.target",
-                    page: Page::Rules,
-                    selected: view.filters.rules.target.clone(),
-                    options: view.rule_layout.target_options.clone(),
-                    set: |v, value| {
-                        v.filters.rules.target = value;
-                        v.rule_layout.category_filter = None;
-                    },
-                },
-                cx,
-            ));
-    }
-    header = header.child(clear_btn).child(refresh_btn);
-
-    div()
-        .debug_selector(|| "rules-topbar".into())
-        .w_full()
-        .flex_shrink_0()
-        .px(px(20.))
-        .py(px(12.))
-        .border_b_1()
-        .border_color(hairline)
-        .child(header)
-}
-
-fn render_tab_band(
-    view: &MainView,
-    hairline: Hsla,
-    cx: &mut Context<MainView>,
-) -> impl IntoElement {
     const TABS: [RulesTab; 2] = [RulesTab::Rules, RulesTab::Providers];
     let lang = view.lang();
     let current = view.rule_layout.active_tab;
+    let is_rules_tab = current == RulesTab::Rules;
     let total_rules = view.state.rules.len();
     let total_providers = view.state.providers.len();
+    let (matched, total) = if is_rules_tab {
+        (view.rule_layout.rule_count, total_rules)
+    } else {
+        (view.rule_layout.provider_count, total_providers)
+    };
+    let has_active_filter = if is_rules_tab {
+        view.filters.active(Page::Rules) || view.rule_layout.category_filter.is_some()
+    } else {
+        !view.filters.rules.query.trim().is_empty()
+    };
 
     let tabs = h_flex()
         .id("rules-tab-group")
         .debug_selector(|| "rules-tab-group".into())
-        .h(px(metrics::COMPACT_CONTROL))
+        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
         .p(px(2.))
         .gap(px(2.))
         .rounded(px(8.))
@@ -586,83 +519,198 @@ fn render_tab_band(
                 }))
         }));
 
-    let trailing = match current {
-        RulesTab::Rules => div()
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
-            .child(tr(lang, "rules.order_hint"))
-            .into_any_element(),
-        RulesTab::Providers => {
-            let rule_providers = view
-                .state
-                .providers
-                .iter()
-                .filter(|provider| provider.kind == ProviderKind::Rule)
-                .count();
-            let proxy_providers = total_providers.saturating_sub(rule_providers);
-            let summary = i18n::fmt(
-                lang,
-                "rules.provider.summary",
-                &[
-                    ("rules", &rule_providers.to_string()),
-                    ("proxies", &proxy_providers.to_string()),
-                ],
-            );
-            let core_offline = view.state.core_status != crate::ui::CoreStatus::Running;
-            let updating =
-                view.is_pending(&["provider_write"]) || view.has_pending_provider_updates();
-            let can_update_all = total_providers > 0;
-            h_flex()
-                .items_center()
-                .gap_3()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_features(appearance::tabular_nums())
-                        .text_color(cx.theme().muted_foreground)
-                        .child(summary),
-                )
-                .when(can_update_all, |row| {
-                    row.child(
-                        Button::new("update-all-providers")
-                            .debug_selector(|| "update-all-providers".into())
-                            .small()
-                            .h(px(metrics::COMPACT_CONTROL))
-                            .outline()
-                            .label(tr(lang, "rules.update_all"))
-                            .loading(updating)
-                            .disabled(
-                                updating || view.state.connection_notice.is_some() || core_offline,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.update_all_providers(cx);
-                            })),
-                    )
-                })
-                .into_any_element()
-        }
-    };
-
-    h_flex()
+    let title_suffix = h_flex()
         .debug_selector(|| "rules-tab-band".into())
-        .w_full()
-        .flex_shrink_0()
-        .px(px(20.))
-        .py(px(8.))
         .items_center()
-        .justify_between()
-        .gap_3()
-        .border_b_1()
-        .border_color(hairline)
+        .gap_2()
         .child(tabs)
-        .child(trailing)
+        .when(has_active_filter, |row| {
+            row.child(filters::count(matched, total, cx))
+        });
+
+    let refresh_btn = crate::kubai_icons::attach_kubai_button_icon(
+        Button::new("refresh-rules")
+            .debug_selector(|| "refresh-rules".into())
+            .accessibility_label(tr(lang, "common.refresh"))
+            .tooltip(tr(lang, "common.refresh"))
+            .small()
+            .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+            .ghost()
+            .on_click(cx.listener(|this, _, _, cx| this.dispatch(UiAction::RefreshRules, cx))),
+        view.kubai_icons.clone(),
+        crate::kubai_icons::KubaiIconSlot::Toolbar(
+            crate::kubai_icons::ToolbarIconSlot::RulesRefresh,
+        ),
+        crate::kubai_icons::KubaiLineIcon::RotateCw,
+        px(14.),
+        None,
+        false,
+        refreshing,
+    );
+
+    let mut header = PageHeader::new(tr(lang, "rules.title")).title_suffix(title_suffix);
+    if !is_rules_tab {
+        let rule_providers = view
+            .state
+            .providers
+            .iter()
+            .filter(|provider| provider.kind == ProviderKind::Rule)
+            .count();
+        let proxy_providers = total_providers.saturating_sub(rule_providers);
+        let updatable_count = view
+            .state
+            .providers
+            .iter()
+            .filter(|provider| is_provider_updatable(provider))
+            .count();
+        let summary = i18n::fmt(
+            lang,
+            "rules.provider.summary",
+            &[
+                ("rules", &rule_providers.to_string()),
+                ("proxies", &proxy_providers.to_string()),
+            ],
+        );
+        let core_offline = view.state.core_status != crate::ui::CoreStatus::Running;
+        let updating = view.is_pending(&["provider_write"]) || view.has_pending_provider_updates();
+
+        header = header.child(
+            div()
+                .text_xs()
+                .font_features(appearance::tabular_nums())
+                .text_color(cx.theme().muted_foreground)
+                .child(summary),
+        );
+        if total_providers > 0 {
+            let all_bundled = updatable_count == 0;
+            let update_all_btn = Button::new("update-all-providers")
+                .debug_selector(|| "update-all-providers".into())
+                .small()
+                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                .outline()
+                .label(tr(lang, "rules.update_all"))
+                .loading(updating && !all_bundled)
+                .disabled(
+                    all_bundled
+                        || updating
+                        || view.state.connection_notice.is_some()
+                        || core_offline,
+                )
+                .when(all_bundled, |button| {
+                    button.tooltip(tr(lang, "rules.update_all_bundled_hint"))
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.update_all_providers(cx);
+                }));
+            header = header.child(update_all_btn);
+        }
+    }
+    header = header.child(refresh_btn);
+
+    full_bleed_topbar("rules-topbar", hairline).child(header)
 }
 
-fn render_spectrum_band(
+fn render_rules_toolbar_band(
     view: &MainView,
+    active_tab: RulesTab,
+    show_spectrum: bool,
     hairline: Hsla,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
+    let lang = view.lang();
+    let dark = cx.theme().is_dark();
+    let is_rules_tab = active_tab == RulesTab::Rules;
+    let has_active_filter = if is_rules_tab {
+        view.filters.active(Page::Rules) || view.rule_layout.category_filter.is_some()
+    } else {
+        !view.filters.rules.query.trim().is_empty()
+    };
+
+    let clear_btn = Button::new("clear-rules-filter")
+        .debug_selector(|| "clear-rules-filter".into())
+        .small()
+        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+        .when(has_active_filter, |button| {
+            button
+                .outline()
+                .bg(cx.theme().primary.opacity(if dark { 0.16 } else { 0.10 }))
+                .border_color(cx.theme().primary.opacity(if dark { 0.45 } else { 0.35 }))
+                .text_color(cx.theme().primary)
+                .font_medium()
+        })
+        .when(!has_active_filter, |button| button.ghost())
+        .label(tr(lang, "filters.clear"))
+        .disabled(!has_active_filter)
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.rule_layout.category_filter = None;
+            filters::clear(this, Page::Rules, window, cx);
+        }));
+
+    let mut filter_controls = h_flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(
+            h_flex()
+                .w(px(RULES_SEARCH_WIDTH))
+                .flex_shrink_0()
+                .child(filters::search(&view.filters.rule_search, "rules-search")),
+        )
+        .child(clear_btn);
+    if is_rules_tab {
+        filter_controls = filter_controls
+            .child(filters::choice(
+                view,
+                Choice {
+                    id: "rules-kind-filter",
+                    label: "rules.column.type",
+                    page: Page::Rules,
+                    selected: view.filters.rules.kind.clone(),
+                    options: view.rule_layout.kind_options.clone(),
+                    set: |v, value| v.filters.rules.kind = value,
+                },
+                cx,
+            ))
+            .child(filters::choice(
+                view,
+                Choice {
+                    id: "rules-target-filter",
+                    label: "rules.column.target",
+                    page: Page::Rules,
+                    selected: view.filters.rules.target.clone(),
+                    options: view.rule_layout.target_options.clone(),
+                    set: |v, value| {
+                        v.filters.rules.target = value;
+                        v.rule_layout.category_filter = None;
+                    },
+                },
+                cx,
+            ));
+    }
+
+    let mut band = h_flex()
+        .debug_selector(|| "rules-toolbar-band".into())
+        .w_full()
+        .flex_shrink_0()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_x(px(16.))
+        .gap_y(px(8.))
+        .px(px(20.))
+        .py(px(10.))
+        .border_b_1()
+        .border_color(hairline)
+        .child(filter_controls);
+
+    if show_spectrum {
+        band = band.child(render_spectrum_inline(view, cx));
+    }
+    band
+}
+
+fn render_spectrum_inline(view: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
     let lang = view.lang();
     let dark = cx.theme().is_dark();
     let total_rules = view.state.rules.len();
@@ -680,7 +728,6 @@ fn render_spectrum_band(
             let color = category.color(cx);
             let active = is_segment_active(view, category);
             let dimmed = has_target_filter && !active;
-            let pct = percent(segment.count, total_rules);
             let label = tr(lang, category.label_key());
             let tooltip = segment_tooltip(lang, segment, total_rules);
             let single_target = segment.single_target.clone();
@@ -691,7 +738,7 @@ fn render_spectrum_band(
                 .debug_selector(move || format!("rules-spectrum-legend-{seg_key}"))
                 .items_center()
                 .gap_1p5()
-                .px(px(7.))
+                .px(px(6.))
                 .py(px(2.))
                 .rounded(px(5.))
                 .border_1()
@@ -742,17 +789,6 @@ fn render_spectrum_band(
                             cx.theme().foreground
                         })
                         .child(segment.count.to_string()),
-                )
-                .child(
-                    div()
-                        .text_color(if active {
-                            color.opacity(0.85)
-                        } else {
-                            cx.theme()
-                                .muted_foreground
-                                .opacity(if dimmed { 0.5 } else { 0.75 })
-                        })
-                        .child(format!("{pct}%")),
                 )
         })
         .collect();
@@ -805,45 +841,18 @@ fn render_spectrum_band(
         })
         .collect();
 
-    let hint = tr(
-        lang,
-        if has_target_filter {
-            "rules.spectrum.active_hint"
-        } else {
-            "rules.spectrum.hint"
-        },
-    );
-
     v_flex()
         .debug_selector(|| "rules-spectrum-band".into())
-        .w_full()
-        .flex_shrink_0()
-        .px(px(20.))
-        .py(px(10.))
-        .gap(px(6.))
-        .border_b_1()
-        .border_color(hairline)
+        .flex_1()
+        .min_w(px(SPECTRUM_MIN_WIDTH))
+        .gap(px(5.))
         .child(
             h_flex()
                 .w_full()
+                .flex_wrap()
                 .items_center()
-                .justify_between()
-                .gap_3()
-                .child(
-                    h_flex()
-                        .min_w_0()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1p5()
-                        .children(legend_items),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(hint),
-                ),
+                .gap_1()
+                .children(legend_items),
         )
         .child(
             h_flex()
@@ -867,7 +876,8 @@ fn render_column_header(
         .w_full()
         .h(px(30.))
         .flex_shrink_0()
-        .px(px(20.))
+        .pl(px(20.))
+        .pr(px(20. + RULE_LIST_RIGHT_PAD))
         .gap_3()
         .items_center()
         .bg(cx.theme().table_head)
@@ -1054,7 +1064,8 @@ fn render_provider_row(
     };
     let vehicle = provider.vehicle.clone();
     let item_count = provider.item_count.to_string();
-    let updated = crate::format::provider_updated_at(lang, &provider.updated_at);
+    let updatable = is_provider_updatable(provider);
+    let updated = provider_updated_label(lang, provider);
 
     h_flex()
         .debug_selector(move || format!("provider-row-{provider_ix}"))
@@ -1123,8 +1134,11 @@ fn render_provider_row(
                     .small()
                     .h(px(metrics::COMPACT_CONTROL))
                     .outline()
-                    .loading(updating)
-                    .disabled(disabled)
+                    .loading(updatable && updating)
+                    .disabled(!updatable || disabled)
+                    .when(!updatable, |button| {
+                        button.tooltip(tr(lang, "rules.provider.bundled_hint"))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.dispatch(
                             UiAction::UpdateProvider {
@@ -1361,5 +1375,53 @@ mod tests {
         assert!(matches_provider_query(&provider, ""));
         assert!(matches_provider_query(&provider, "apple http"));
         assert!(!matches_provider_query(&provider, "apple file"));
+    }
+
+    #[test]
+    fn provider_updatability_and_updated_label_distinguish_compatible_from_remote() {
+        let http = ProviderSummary {
+            name: "Apple-CN".into(),
+            kind: ProviderKind::Rule,
+            vehicle: "HTTP".into(),
+            updated_at: String::new(),
+            item_count: 120,
+        };
+        let file = ProviderSummary {
+            name: "Local-Nodes".into(),
+            kind: ProviderKind::Proxy,
+            vehicle: "File".into(),
+            updated_at: "2026-12-23T08:00:00Z".into(),
+            item_count: 12,
+        };
+        let compatible = ProviderSummary {
+            name: "Proxy".into(),
+            kind: ProviderKind::Proxy,
+            vehicle: "Compatible".into(),
+            updated_at: String::new(),
+            item_count: 10,
+        };
+        let inline = ProviderSummary {
+            name: "Inline-Rules".into(),
+            kind: ProviderKind::Rule,
+            vehicle: "Inline".into(),
+            updated_at: "0001-01-01T00:00:00Z".into(),
+            item_count: 5,
+        };
+        assert!(is_provider_updatable(&http));
+        assert!(is_provider_updatable(&file));
+        assert!(!is_provider_updatable(&compatible));
+        assert!(!is_provider_updatable(&inline));
+        assert_eq!(
+            provider_updated_label(Lang::ZhCn, &compatible),
+            tr(Lang::ZhCn, "rules.provider.bundled")
+        );
+        assert_eq!(
+            provider_updated_label(Lang::En, &inline),
+            tr(Lang::En, "rules.provider.bundled")
+        );
+        assert_eq!(
+            provider_updated_label(Lang::ZhCn, &http),
+            tr(Lang::ZhCn, "profiles.never_updated")
+        );
     }
 }

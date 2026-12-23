@@ -10,6 +10,7 @@ use gpui_kit::component::{
     ActiveTheme as _, IconName, Sizable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
+    input::Input,
     notification::Notification,
     scroll::{ScrollableElement as _, Scrollbar, ScrollbarMode},
     v_flex, v_virtual_list,
@@ -24,7 +25,7 @@ use crate::{
     view::MainView,
 };
 
-use super::components::PageHeader;
+use super::components::{PageHeader, full_bleed_topbar};
 use super::filters::{self, LogFilter, normalized_level};
 
 /// 日志行高。虚拟列表要求渲染行高与 item_sizes 逐像素一致。
@@ -35,6 +36,8 @@ const LOG_INSET: f32 = 44.;
 const LOG_ROW_PAD_X: f32 = 12.;
 const LOG_LINE_NUM_WIDTH: f32 = 36.;
 const LOG_LEVEL_BADGE_WIDTH: f32 = 54.;
+const LOG_LIST_BOTTOM_PAD: f32 = 14.;
+const LOG_LIST_RIGHT_PAD: f32 = 14.;
 const DRAWER_ENTER_DURATION_MS: f64 = 180.0;
 const DRAWER_EXIT_DURATION_MS: f64 = 140.0;
 const DRAWER_WIDTH_WIDE: f32 = 312.0;
@@ -721,34 +724,39 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
         .as_ref()
         .is_some_and(|item| view.log_drawer.is_copied(item.seq_id, item.epoch));
 
-    let search_width = if narrow { 148. } else { 196. };
-    let exclude_width = if narrow { 144. } else { 184. };
+    let search_width = if narrow { 172. } else { 196. };
+    let exclude_width = if narrow { 172. } else { 192. };
+    let control_height = px(metrics::TOOLBAR_CONTROL_HEIGHT);
 
-    let topbar = div()
-        .debug_selector(|| "logs-topbar".into())
-        .w_full()
-        .flex_shrink_0()
-        .px(px(20.))
-        .py(px(12.))
-        .border_b_1()
-        .border_color(hairline)
-        .child(
-            PageHeader::new(tr(lang, "logs.title"))
-                .title_suffix(filters::count(matched_count, total_count, cx))
-                .child(
-                    div()
-                        .w(px(search_width))
-                        .flex_shrink_0()
-                        .child(filters::search(&view.filters.log_search, "logs-search")),
-                )
-                .child(
-                    div()
-                        .w(px(exclude_width))
-                        .flex_shrink_0()
-                        .child(filters::search(&view.filters.log_exclude, "logs-exclude")),
-                )
-                .child(filters::clear_button(view, Page::Logs, cx)),
-        );
+    let topbar = full_bleed_topbar("logs-topbar", hairline).child(
+        PageHeader::new(tr(lang, "logs.title"))
+            .title_suffix(filters::count(matched_count, total_count, cx))
+            .child(
+                div()
+                    .debug_selector(|| "logs-search".into())
+                    .w(px(search_width))
+                    .h(control_height)
+                    .flex_shrink_0()
+                    .child(gpui_kit::Styled::h(
+                        Input::new(&view.filters.log_search).small().cleanable(true),
+                        control_height,
+                    )),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "logs-exclude".into())
+                    .w(px(exclude_width))
+                    .h(control_height)
+                    .flex_shrink_0()
+                    .child(gpui_kit::Styled::h(
+                        Input::new(&view.filters.log_exclude)
+                            .small()
+                            .cleanable(true),
+                        control_height,
+                    )),
+            )
+            .child(filters::clear_button(view, Page::Logs, cx).h(control_height)),
+    );
 
     let level_band = level_filter_band(view, &level_counts, hairline, cx);
 
@@ -758,7 +766,6 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
             .flex_1()
             .min_w_0()
             .h_full()
-            .bg(cx.theme().background)
             .flex()
             .items_center()
             .justify_center()
@@ -792,43 +799,48 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
             .min_w_0()
             .h_full()
             .overflow_hidden()
-            .bg(cx.theme().background)
             .child(
-                v_virtual_list(
-                    view_entity,
-                    "log-list",
-                    item_sizes,
-                    move |this, range, _, cx| {
-                        let first = this
-                            .state
-                            .log_revision
-                            .saturating_sub(this.state.logs.len() as u64);
-                        let epoch = this.state.log_layout_epoch;
-                        let selected = this.log_drawer.selected().cloned();
-                        range
-                            .filter_map(|ix| {
-                                rows.get(ix).and_then(|&source| {
-                                    this.state
-                                        .logs
-                                        .get(source)
-                                        .map(|log| (source, log, row_sizes[ix]))
-                                })
-                            })
-                            .map(|(source, log, dimensions)| {
-                                render_log_row(
-                                    source,
-                                    log,
-                                    dimensions,
-                                    first,
-                                    epoch,
-                                    selected.as_ref(),
-                                    cx,
-                                )
-                            })
-                            .collect()
-                    },
-                )
-                .track_scroll(&view.log_scroll),
+                div()
+                    .size_full()
+                    .pb(px(LOG_LIST_BOTTOM_PAD))
+                    .pr(px(LOG_LIST_RIGHT_PAD))
+                    .child(
+                        v_virtual_list(
+                            view_entity,
+                            "log-list",
+                            item_sizes,
+                            move |this, range, _, cx| {
+                                let first = this
+                                    .state
+                                    .log_revision
+                                    .saturating_sub(this.state.logs.len() as u64);
+                                let epoch = this.state.log_layout_epoch;
+                                let selected = this.log_drawer.selected().cloned();
+                                range
+                                    .filter_map(|ix| {
+                                        rows.get(ix).and_then(|&source| {
+                                            this.state
+                                                .logs
+                                                .get(source)
+                                                .map(|log| (source, log, row_sizes[ix]))
+                                        })
+                                    })
+                                    .map(|(source, log, dimensions)| {
+                                        render_log_row(
+                                            source,
+                                            log,
+                                            dimensions,
+                                            first,
+                                            epoch,
+                                            selected.as_ref(),
+                                            cx,
+                                        )
+                                    })
+                                    .collect()
+                            },
+                        )
+                        .track_scroll(&view.log_scroll),
+                    ),
             )
             .child(Scrollbar::new(&view.log_scroll).mode(ScrollbarMode::Always))
             .into_any_element()
@@ -868,7 +880,6 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
         .flex_1()
         .min_h_0()
         .w_full()
-        .bg(cx.theme().background)
         .child(topbar)
         .child(level_band)
         .child(body)
@@ -1151,7 +1162,8 @@ fn render_detail_drawer(
         .debug_selector(|| "log-detail-drawer".into())
         .w(px(target_width))
         .h_full()
-        .bg(cx.theme().background)
+        .rounded_br(px(metrics::CONTENT_RADIUS))
+        .when(overlay, |panel| panel.bg(cx.theme().background))
         .opacity(progress.clamp(0.0, 1.0))
         .child(
             h_flex()
@@ -1311,6 +1323,7 @@ fn render_detail_drawer(
         .w(px(visible_width))
         .h_full()
         .overflow_hidden()
+        .rounded_br(px(metrics::CONTENT_RADIUS))
         .border_l_1()
         .border_color(hairline)
         .child(inner);

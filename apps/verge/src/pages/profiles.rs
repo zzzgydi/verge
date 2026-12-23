@@ -7,7 +7,7 @@ mod tests;
 
 use std::collections::HashMap;
 
-use super::components::{PageHeader, status_pill, tag_pill};
+use super::components::{PageHeader, full_bleed_topbar, status_pill, tag_pill};
 use crate::appearance::{self, metrics};
 use crate::{
     domain::{Profile, ProfileId, ProfileSource, UpdatePolicy},
@@ -269,6 +269,14 @@ fn status_label_and_color(
     }
 }
 
+fn format_profile_last_error(lang: Lang, error: &str) -> &str {
+    if error.trim() == "profile YAML root must be a mapping" {
+        tr(lang, "profiles.error.yaml_not_mapping")
+    } else {
+        error
+    }
+}
+
 pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) -> AnyElement {
     let lang = view.lang();
     let dark = cx.theme().is_dark();
@@ -284,63 +292,54 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
     let narrow = content_width < NARROW_BREAKPOINT;
     let (resolved_target, subview) = resolve_inspect_target(view);
 
-    let topbar = div()
-        .debug_selector(|| "profiles-topbar".into())
-        .w_full()
-        .flex_shrink_0()
-        .px(px(metrics::PAGE_INSET))
-        .pt(px(metrics::PAGE_INSET))
-        .pb(px(12.))
-        .border_b_1()
-        .border_color(hairline)
-        .child(
-            PageHeader::new(tr(lang, "profiles.title"))
-                .title_suffix(
-                    tag_pill(view.state.profiles.len().to_string(), false, cx)
-                        .font_features(appearance::tabular_nums()),
-                )
-                .child(crate::kubai_icons::attach_kubai_button_icon(
-                    Button::new("open-import-dialog")
-                        .debug_selector(|| "open-import-dialog".into())
-                        .small()
-                        .h(px(metrics::COMPACT_CONTROL))
-                        .primary()
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.open_import_dialog(window, cx)),
-                        ),
-                    view.kubai_icons.clone(),
-                    crate::kubai_icons::KubaiIconSlot::Toolbar(
-                        crate::kubai_icons::ToolbarIconSlot::ProfilesImport,
+    let topbar = full_bleed_topbar("profiles-topbar", hairline).child(
+        PageHeader::new(tr(lang, "profiles.title"))
+            .title_suffix(
+                tag_pill(view.state.profiles.len().to_string(), false, cx)
+                    .font_features(appearance::tabular_nums()),
+            )
+            .child(crate::kubai_icons::attach_kubai_button_icon(
+                Button::new("open-import-dialog")
+                    .debug_selector(|| "open-import-dialog".into())
+                    .small()
+                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                    .primary()
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_import_dialog(window, cx)),
                     ),
-                    crate::kubai_icons::KubaiLineIcon::Plus,
-                    px(14.),
-                    Some(tr(lang, "profiles.import").into()),
-                    false,
-                    false,
-                ))
-                .child(crate::kubai_icons::attach_kubai_button_icon(
-                    Button::new("refresh-profiles")
-                        .debug_selector(|| "refresh-profiles".into())
-                        .accessibility_label(tr(lang, "common.refresh"))
-                        .tooltip(tr(lang, "common.refresh"))
-                        .small()
-                        .w(px(metrics::COMPACT_CONTROL))
-                        .h(px(metrics::COMPACT_CONTROL))
-                        .ghost()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.dispatch(UiAction::RefreshProfiles, cx)
-                        })),
-                    view.kubai_icons.clone(),
-                    crate::kubai_icons::KubaiIconSlot::Toolbar(
-                        crate::kubai_icons::ToolbarIconSlot::ProfilesRefresh,
+                view.kubai_icons.clone(),
+                crate::kubai_icons::KubaiIconSlot::Toolbar(
+                    crate::kubai_icons::ToolbarIconSlot::ProfilesImport,
+                ),
+                crate::kubai_icons::KubaiLineIcon::Plus,
+                px(14.),
+                Some(tr(lang, "profiles.import").into()),
+                false,
+                false,
+            ))
+            .child(crate::kubai_icons::attach_kubai_button_icon(
+                Button::new("refresh-profiles")
+                    .debug_selector(|| "refresh-profiles".into())
+                    .accessibility_label(tr(lang, "common.refresh"))
+                    .tooltip(tr(lang, "common.refresh"))
+                    .small()
+                    .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                    .ghost()
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.dispatch(UiAction::RefreshProfiles, cx)),
                     ),
-                    crate::kubai_icons::KubaiLineIcon::RotateCw,
-                    px(14.),
-                    None,
-                    false,
-                    refreshing,
-                )),
-        );
+                view.kubai_icons.clone(),
+                crate::kubai_icons::KubaiIconSlot::Toolbar(
+                    crate::kubai_icons::ToolbarIconSlot::ProfilesRefresh,
+                ),
+                crate::kubai_icons::KubaiLineIcon::RotateCw,
+                px(14.),
+                None,
+                false,
+                refreshing,
+            )),
+    );
 
     let detail_pane = render_detail_pane(view, resolved_target.as_ref(), subview, hairline, cx);
 
@@ -563,11 +562,14 @@ fn render_master_pane(
         .border_color(hairline)
         .child(
             div()
+                .debug_selector(|| "profiles-list-header".into())
                 .w_full()
                 .flex_shrink_0()
                 .px(px(14.))
                 .pt(px(10.))
-                .pb(px(6.))
+                .pb(px(8.))
+                .border_b_1()
+                .border_color(cx.theme().border)
                 .text_size(px(11.))
                 .font_medium()
                 .text_color(cx.theme().muted_foreground)
@@ -1134,7 +1136,7 @@ fn render_profile_overview(
                     if !notice.is_empty() {
                         notice.push_str(" · ");
                     }
-                    notice.push_str(error);
+                    notice.push_str(format_profile_last_error(lang, error));
                 }
                 panel.child(div().text_xs().text_color(cx.theme().warning).child(notice))
             },
@@ -1601,6 +1603,7 @@ fn render_active_chain_footer(
         .flex_wrap()
         .border_t_1()
         .border_color(hairline)
+        .rounded_b(px(metrics::CONTENT_RADIUS - 1.))
         .bg(cx.theme().group_box.opacity(0.65))
         .child(
             h_flex()
