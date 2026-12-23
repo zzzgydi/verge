@@ -1,6 +1,7 @@
 mod actions;
 mod automation;
 mod components;
+pub(crate) mod mcp;
 pub(crate) mod network;
 mod system_proxy;
 pub(crate) mod tailscale;
@@ -54,11 +55,12 @@ pub enum SettingsCategory {
     Network,
     Tailscale,
     Automation,
+    Mcp,
     Updates,
     System,
 }
 
-const CATEGORIES: [(SettingsCategory, &str, &str, KubaiLineIcon); 6] = [
+const CATEGORIES: [(SettingsCategory, &str, &str, KubaiLineIcon); 7] = [
     (
         SettingsCategory::General,
         "settings.group.general",
@@ -82,6 +84,12 @@ const CATEGORIES: [(SettingsCategory, &str, &str, KubaiLineIcon); 6] = [
         "settings.group.automation",
         "settings.group.automation",
         KubaiLineIcon::Sliders,
+    ),
+    (
+        SettingsCategory::Mcp,
+        "settings.group.mcp",
+        "settings.nav.mcp",
+        KubaiLineIcon::Bot,
     ),
     (
         SettingsCategory::Updates,
@@ -138,7 +146,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
     let search_active = search.is_active();
 
     let sections: Vec<SettingsSection> = if search_active {
-        let mut all = Vec::with_capacity(9);
+        let mut all = Vec::with_capacity(13);
         all.push(build_general_section(view, &settings, dev, lang, cx));
         all.push(system_proxy::render(view, cx));
         all.push(network::render(view, cx));
@@ -150,6 +158,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
             lang,
             cx,
         ));
+        all.extend(mcp::render(view, &search, cx));
         all.push(build_core_section(view, lang, cx));
         all.push(build_app_update_section(view, app_version, dev, lang, cx));
         all.push(build_system_section(
@@ -174,6 +183,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
             SettingsCategory::Automation => {
                 automation::render(view, &settings, &network_scene_status, lang, cx)
             }
+            SettingsCategory::Mcp => mcp::render(view, &search, cx),
             SettingsCategory::Updates => vec![
                 build_core_section(view, lang, cx),
                 build_app_update_section(view, app_version, dev, lang, cx),
@@ -385,6 +395,9 @@ fn render_nav_rail(
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.settings_category = category;
                     this.clear_settings_search(window, cx);
+                    if category == SettingsCategory::Mcp {
+                        this.dispatch(UiAction::LoadMcpSnapshot, cx);
+                    }
                     this.kubai_icons.update(cx, |icons, cx| {
                         icons.trigger_play(slot, icon, cx);
                     });
@@ -513,6 +526,9 @@ fn render_nav_strip(
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.settings_category = category;
                     this.clear_settings_search(window, cx);
+                    if category == SettingsCategory::Mcp {
+                        this.dispatch(UiAction::LoadMcpSnapshot, cx);
+                    }
                     this.kubai_icons.update(cx, |icons, cx| {
                         icons.trigger_play(slot, icon, cx);
                     });

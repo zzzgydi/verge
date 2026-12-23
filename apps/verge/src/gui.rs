@@ -343,47 +343,8 @@ pub fn run() {
                             }
                         }
                         ClientEvent::RealtimeBatch(events) => {
-                            let _ = weak_view.update_in(cx, |view, _, cx| {
-                                view.telemetry
-                                    .update(cx, |telemetry, cx| telemetry.apply(&events, cx));
-                                let was_offline =
-                                    view.state.core_status == crate::ui::CoreStatus::Offline;
-                                let mut redraw = false;
-                                let mut connections_updated = false;
-                                let mut reconnecting = false;
-                                for event in events {
-                                    redraw |= match &event {
-                                        crate::domain::RealtimeEvent::Log(_) => {
-                                            view.state.page == crate::ui::Page::Logs
-                                        }
-                                        crate::domain::RealtimeEvent::Connections(_) => {
-                                            connections_updated = true;
-                                            view.state.page == crate::ui::Page::Connections
-                                        }
-                                        crate::domain::RealtimeEvent::Reconnecting { .. } => {
-                                            reconnecting = true;
-                                            true
-                                        }
-                                        _ => false,
-                                    };
-                                    view.state.apply_realtime(event);
-                                }
-                                let recovered = was_offline
-                                    && view.state.core_status == crate::ui::CoreStatus::Running;
-                                if recovered {
-                                    redraw = true;
-                                }
-                                if connections_updated
-                                    && view.state.page == crate::ui::Page::Connections
-                                {
-                                    view.sync_connections(cx);
-                                }
-                                if reconnecting || recovered {
-                                    view.sync_proxies(cx);
-                                }
-                                if redraw {
-                                    cx.notify();
-                                }
+                            let _ = weak_view.update_in(cx, |view, window, cx| {
+                                view.apply_realtime_batch(events, window, cx);
                             });
                         }
                         ClientEvent::ActivateWindow => {
@@ -631,6 +592,17 @@ fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
                 AppCommand::UpdateMihomo => Some(tr(lang, "toast.mihomo_updated")),
                 AppCommand::UpdateApplication => Some(tr(lang, "toast.app_updated")),
                 AppCommand::RestartApplication => Some(tr(lang, "toast.app_restarting")),
+                AppCommand::RotateMcpStaticToken => Some(tr(lang, "mcp.toast.token_rotated")),
+                AppCommand::RevokeMcpClient { .. } => Some(tr(lang, "mcp.toast.client_revoked")),
+                AppCommand::ClearMcpAuditLog => Some(tr(lang, "mcp.toast.audit_cleared")),
+                AppCommand::ResolveMcpAuthRequest { approved, .. } => Some(tr(
+                    lang,
+                    if *approved {
+                        "mcp.toast.auth_approved"
+                    } else {
+                        "mcp.toast.auth_denied"
+                    },
+                )),
                 // UpdateApplicationSettings / CheckAppUpdate：结果在界面上直接可见，不再弹 toast。
                 _ => None,
             };
@@ -645,6 +617,7 @@ fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
                                 | AppCommand::UpdateSystemProxySettings { .. }
                                 | AppCommand::UpdateNetworkScenes { .. }
                                 | AppCommand::UpdateTailRemoteTargets { .. }
+                                | AppCommand::UpdateMcpSettings { .. }
                                 | AppCommand::RevealRuntimeConfig
                                 | AppCommand::PreviewApplicationSettingsImport { .. }
                                 | AppCommand::CheckAppUpdate

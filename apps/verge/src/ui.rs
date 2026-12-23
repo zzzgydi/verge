@@ -402,6 +402,16 @@ pub enum UiAction {
         kind: ProviderKind,
         name: String,
     },
+    LoadMcpSnapshot,
+    UpdateMcpSettings(crate::domain::McpSettings),
+    RotateMcpStaticToken,
+    RevokeMcpClient(String),
+    ClearMcpAuditLog,
+    ResolveMcpAuthRequest {
+        request_id: String,
+        approved: bool,
+        grant_write: bool,
+    },
 }
 
 impl UiAction {
@@ -444,6 +454,7 @@ impl UiAction {
                 UiRequest::Profile(AppCommand::GetCoreNetworkSettings),
                 UiRequest::Profile(AppCommand::GetApplicationSettings),
                 UiRequest::Profile(AppCommand::GetHelperStatus),
+                UiRequest::Profile(AppCommand::GetMcpSnapshot),
                 UiRequest::Profile(AppCommand::GetRuntimeSettings),
                 UiRequest::Runtime(RuntimeCommand::GetNetworkSettings),
                 UiRequest::SystemProxy(SystemProxyCommand::GetState),
@@ -674,6 +685,30 @@ impl UiAction {
                 UiRequest::Runtime(RuntimeCommand::UpdateProvider { kind, name }),
                 UiRequest::Runtime(RuntimeCommand::ListProviders),
             ],
+            Self::LoadMcpSnapshot => vec![UiRequest::Profile(AppCommand::GetMcpSnapshot)],
+            Self::UpdateMcpSettings(settings) => {
+                vec![UiRequest::Profile(AppCommand::UpdateMcpSettings {
+                    settings,
+                })]
+            }
+            Self::RotateMcpStaticToken => {
+                vec![UiRequest::Profile(AppCommand::RotateMcpStaticToken)]
+            }
+            Self::RevokeMcpClient(client_id) => {
+                vec![UiRequest::Profile(AppCommand::RevokeMcpClient {
+                    client_id,
+                })]
+            }
+            Self::ClearMcpAuditLog => vec![UiRequest::Profile(AppCommand::ClearMcpAuditLog)],
+            Self::ResolveMcpAuthRequest {
+                request_id,
+                approved,
+                grant_write,
+            } => vec![UiRequest::Profile(AppCommand::ResolveMcpAuthRequest {
+                request_id,
+                approved,
+                grant_write,
+            })],
         }
     }
 }
@@ -723,6 +758,10 @@ pub struct UiState {
     pub last_diagnostic_path: Option<String>,
     /// 最近一次设置导入预览的结果,确认弹窗据此展示差异。
     pub settings_import_preview: Option<SettingsImportPreview>,
+    /// 本地 MCP 服务配置、运行状态、客户端授权与近期调用快照（供设置页 S1 展示）。
+    pub mcp_snapshot: Option<crate::domain::McpSnapshot>,
+    /// 最近一条通过实时通道收到的 MCP 写操作记录（供 GUI 轻提示展示）。
+    pub latest_mcp_activity: Option<crate::domain::McpAuditEntry>,
     pub connections: Option<Arc<ConnectionSnapshot>>,
     pub logs: VecDeque<LogEvent>,
     /// Monotonic sequence for incremental log layout, including buffer eviction.
@@ -838,6 +877,7 @@ impl UiState {
                     | AppCommand::GetCoreNetworkSettings
                     | AppCommand::GetApplicationSettings
                     | AppCommand::GetHelperStatus
+                    | AppCommand::GetMcpSnapshot
                     | AppCommand::ListProfiles
             ) | UiRequest::Runtime(
                 RuntimeCommand::GetMode
@@ -1145,6 +1185,9 @@ impl UiState {
             | AppCommandOutput::PinRulePreview { .. }
             | AppCommandOutput::MergePreviewDiff(_)
             | AppCommandOutput::RuntimeConfigAudit(_) => {}
+            AppCommandOutput::McpSnapshot(snapshot) => {
+                self.mcp_snapshot = Some(snapshot);
+            }
             AppCommandOutput::None => {
                 // SelectProfile 本身已经是事务提交点；不要依赖后续 ListProfiles
                 // 才更新选中态，否则跟随读取失败时会出现“成功但界面未启用”。
@@ -1228,6 +1271,31 @@ impl UiState {
                 self.log_revision += 1;
             }
             RealtimeEvent::Reconnecting { .. } => self.core_status = CoreStatus::Offline,
+            RealtimeEvent::McpActivity(entry) => {
+                self.latest_mcp_activity = Some(entry.clone());
+                if let Some(snapshot) = self.mcp_snapshot.as_mut() {
+                    snapshot
+                        .recent_calls
+                        .retain(|existing| existing.id != entry.id);
+                    snapshot.recent_calls.insert(0, entry);
+                    snapshot
+                        .recent_calls
+                        .truncate(crate::domain::MCP_AUDIT_LIMIT);
+                }
+            }
+            RealtimeEvent::McpAuthPending(request) => {
+                if let Some(snapshot) = self.mcp_snapshot.as_mut() {
+                    snapshot
+                        .pending_auth_requests
+                        .retain(|existing| existing.request_id != request.request_id);
+                    snapshot.pending_auth_requests.push(request);
+                }
+            }
+            RealtimeEvent::McpClientsUpdated(clients) => {
+                if let Some(snapshot) = self.mcp_snapshot.as_mut() {
+                    snapshot.clients = clients;
+                }
+            }
         }
     }
 
@@ -1344,6 +1412,14 @@ fn request_key(request: &UiRequest) -> &'static str {
         UiRequest::Profile(AppCommand::UpdateCoreNetworkSettings { .. }) => "core_network_write",
         UiRequest::Profile(AppCommand::GetApplicationSettings) => "application_settings",
         UiRequest::Profile(AppCommand::GetHelperStatus) => "helper_status",
+        UiRequest::Profile(AppCommand::GetMcpSnapshot) => "mcp_snapshot",
+        UiRequest::Profile(
+            AppCommand::UpdateMcpSettings { .. }
+            | AppCommand::RotateMcpStaticToken
+            | AppCommand::RevokeMcpClient { .. }
+            | AppCommand::ClearMcpAuditLog
+            | AppCommand::ResolveMcpAuthRequest { .. },
+        ) => "mcp_write",
         UiRequest::Profile(AppCommand::CheckAppUpdate) => "app_update",
         UiRequest::Profile(AppCommand::UpdateApplication | AppCommand::RestartApplication) => {
             "app_update_write"

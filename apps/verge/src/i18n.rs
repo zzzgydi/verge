@@ -222,6 +222,61 @@ pub fn fmt_toast_error(lang: Lang, message: &str, hint: Option<&str>) -> String 
     )
 }
 
+/// AI 写操作 GUI 轻提示正文。
+pub fn fmt_mcp_activity_toast(lang: Lang, client: &str, summary: &str) -> String {
+    fmt(
+        lang,
+        "mcp.toast.write_activity",
+        &[("client", client), ("summary", summary)],
+    )
+}
+
+/// 客户端配置复制成功提示。
+pub fn fmt_mcp_copied_client(lang: Lang, client: &str, mode: &str) -> String {
+    fmt(
+        lang,
+        "mcp.toast.client_copied",
+        &[("client", client), ("mode", mode)],
+    )
+}
+
+/// 已授权客户端最近使用时间描述。
+pub fn fmt_mcp_client_last_used(lang: Lang, time: &str) -> String {
+    fmt(lang, "mcp.clients.last_used", &[("time", time)])
+}
+
+/// 已授权客户端首次授权时间描述。
+pub fn fmt_mcp_client_authorized(lang: Lang, time: &str) -> String {
+    fmt(lang, "mcp.clients.authorized_at", &[("time", time)])
+}
+
+/// 最近调用记录条数汇总。
+pub fn fmt_mcp_audit_count(lang: Lang, count: usize) -> String {
+    fmt(lang, "mcp.audit.count", &[("count", &count.to_string())])
+}
+
+/// 最近调用记录截断展示汇总。
+pub fn fmt_mcp_audit_showing(lang: Lang, shown: usize, total: usize) -> String {
+    fmt(
+        lang,
+        "mcp.audit.showing",
+        &[("shown", &shown.to_string()), ("total", &total.to_string())],
+    )
+}
+
+/// 本机 OAuth 授权确认弹窗说明文案。
+pub fn fmt_mcp_auth_dialog_desc(lang: Lang, client: &str) -> String {
+    fmt(lang, "mcp.auth_dialog.desc", &[("client", client)])
+}
+
+/// 待处理 OAuth 授权请求回调说明。
+pub fn fmt_mcp_pending_row_desc(lang: Lang, redirect_uri: &str) -> String {
+    fmt(
+        lang,
+        "mcp.pending.callback",
+        &[("redirect_uri", redirect_uri)],
+    )
+}
 #[cfg(test)]
 mod tests {
     use super::*;

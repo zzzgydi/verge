@@ -94,6 +94,7 @@ pub struct MainView {
     pending_clear_settings_search: bool,
     pub tailscale_form: pages::settings::tailscale::Form,
     pub network_form: pages::settings::network::NetworkForm,
+    pub mcp_form: pages::settings::mcp::McpForm,
     pub profile_id: Entity<InputState>,
     pub profile_name: Entity<InputState>,
     pub profile_url: Entity<InputState>,
@@ -325,6 +326,16 @@ impl MainView {
                     cx.notify();
                 }
             });
+        let mcp_form = pages::settings::mcp::McpForm::new(window, cx);
+        let mcp_port_subscription = cx.subscribe_in(
+            &mcp_form.port,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_mcp_port(window, cx);
+                }
+            },
+        );
         Self {
             state: UiState::default(),
             optimization_panel: cx.new(|_| pages::home::optimization::Panel::default()),
@@ -337,6 +348,7 @@ impl MainView {
             requests,
             tailscale_form: pages::settings::tailscale::Form::new(window, cx),
             network_form: pages::settings::network::NetworkForm::new(window, cx),
+            mcp_form,
             profile_id: cx.new(|cx| {
                 InputState::new(window, cx).placeholder(tr(lang, "placeholder.profile_id"))
             }),
@@ -407,6 +419,7 @@ impl MainView {
             _subscriptions: vec![
                 log_limit_subscription,
                 settings_search_subscription,
+                mcp_port_subscription,
                 column_subscription,
                 sheet_subscription,
                 kubai_icons_subscription,
@@ -507,6 +520,14 @@ impl MainView {
         self.network_form.sync(
             self.state.core_network_settings.as_ref(),
             self.state.core_network_revision,
+            window,
+            cx,
+        );
+        self.mcp_form.sync(
+            self.state
+                .mcp_snapshot
+                .as_ref()
+                .map(|snapshot| &snapshot.settings),
             window,
             cx,
         );
@@ -736,6 +757,7 @@ impl MainView {
                 | UiAction::RefreshProfiles
                 | UiAction::RefreshSettings
                 | UiAction::RefreshLogSettings
+                | UiAction::LoadMcpSnapshot
         );
         let requests: Vec<_> = action
             .requests()
@@ -886,6 +908,78 @@ impl MainView {
         );
         if proxies_changed {
             self.sync_connections(cx);
+        }
+    }
+
+    /// 应用实时事件批，并在 AI 成功执行写操作时弹出温和轻提示。
+    pub fn apply_realtime_batch(
+        &mut self,
+        events: Vec<crate::domain::RealtimeEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.telemetry
+            .update(cx, |telemetry, cx| telemetry.apply(&events, cx));
+        let was_offline = self.state.core_status == crate::ui::CoreStatus::Offline;
+        let mut redraw = false;
+        let mut connections_updated = false;
+        let mut reconnecting = false;
+        let mut mcp_toasts = Vec::new();
+        let mut pending_mcp_auths = Vec::new();
+        let lang = self.lang();
+        for event in events {
+            redraw |= match &event {
+                crate::domain::RealtimeEvent::Log(_) => self.state.page == Page::Logs,
+                crate::domain::RealtimeEvent::Connections(_) => {
+                    connections_updated = true;
+                    self.state.page == Page::Connections
+                }
+                crate::domain::RealtimeEvent::Reconnecting { .. } => {
+                    reconnecting = true;
+                    true
+                }
+                crate::domain::RealtimeEvent::McpActivity(entry) => {
+                    if entry.write_action && entry.ok {
+                        mcp_toasts
+                            .push(pages::settings::mcp::format_mcp_activity_toast(lang, entry));
+                    }
+                    true
+                }
+                crate::domain::RealtimeEvent::McpAuthPending(request) => {
+                    pending_mcp_auths.push(request.clone());
+                    true
+                }
+                crate::domain::RealtimeEvent::McpClientsUpdated(_) => true,
+                _ => false,
+            };
+            self.state.apply_realtime(event);
+        }
+        for message in mcp_toasts {
+            gpui_kit::component::WindowExt::push_notification(
+                window,
+                gpui_kit::component::notification::Notification::info(message),
+                cx,
+            );
+        }
+        if !pending_mcp_auths.is_empty() {
+            #[cfg(not(test))]
+            crate::gui::foreground_window(window, cx);
+            for request in pending_mcp_auths {
+                self.open_mcp_auth_dialog(request, window, cx);
+            }
+        }
+        let recovered = was_offline && self.state.core_status == crate::ui::CoreStatus::Running;
+        if recovered {
+            redraw = true;
+        }
+        if connections_updated && self.state.page == Page::Connections {
+            self.sync_connections(cx);
+        }
+        if reconnecting || recovered {
+            self.sync_proxies(cx);
+        }
+        if redraw {
+            cx.notify();
         }
     }
 

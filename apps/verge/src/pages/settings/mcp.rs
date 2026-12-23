@@ -1,0 +1,1341 @@
+use super::components::{
+    SettingsSearch, SettingsSection, field, segmented_group, segmented_option,
+};
+use crate::{
+    appearance::{self, metrics},
+    domain::{
+        DEFAULT_MCP_PORT, MAX_MCP_PORT, MCP_SCOPE_WRITE, MIN_MCP_PORT, McpAccessMode,
+        McpAuditEntry, McpAuthKind, McpSettings, McpSnapshot, PendingMcpAuthRequest,
+    },
+    i18n::{self, Lang, tr},
+    pages::components::{status_pill, tag_pill},
+    ui::UiAction,
+    view::MainView,
+};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    dialog::DialogButtonProps,
+    h_flex,
+    input::{Input, InputState},
+    notification::Notification,
+    switch::Switch,
+    v_flex,
+};
+use gpui_kit::{prelude::FluentBuilder as _, *};
+use serde_json::json;
+
+const MAX_VISIBLE_AUDIT_ENTRIES: usize = 20;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum McpClientSnippetKind {
+    OAuthUrl,
+    Cursor,
+    Claude,
+    Codex,
+}
+
+pub(crate) struct McpForm {
+    pub(crate) port: Entity<InputState>,
+    applied_port: Option<u16>,
+    pub(crate) reveal_static_token: bool,
+}
+
+impl McpForm {
+    pub(crate) fn new(window: &mut Window, cx: &mut App) -> Self {
+        let default_port = DEFAULT_MCP_PORT.to_string();
+        Self {
+            port: cx.new(|cx| InputState::new(window, cx).placeholder(default_port)),
+            applied_port: None,
+            reveal_static_token: false,
+        }
+    }
+
+    pub(crate) fn sync(
+        &mut self,
+        settings: Option<&McpSettings>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(settings) = settings else {
+            return;
+        };
+        if self.applied_port != Some(settings.port) {
+            let clean = self
+                .applied_port
+                .is_none_or(|port| self.port.read(cx).value().as_str() == port.to_string());
+            if clean {
+                self.port.update(cx, |input, cx| {
+                    input.set_value(settings.port.to_string(), window, cx)
+                });
+            }
+            self.applied_port = Some(settings.port);
+        }
+        if !settings.static_token_enabled {
+            self.reveal_static_token = false;
+        }
+    }
+}
+
+pub(crate) fn mask_static_token(token: &str) -> String {
+    if token.starts_with("vrg_") {
+        "vrg_••••••".into()
+    } else {
+        "••••••".into()
+    }
+}
+
+pub(crate) fn effective_endpoint_url(snapshot: &McpSnapshot) -> String {
+    snapshot
+        .bound_url
+        .clone()
+        .unwrap_or_else(|| format!("http://127.0.0.1:{}/mcp", snapshot.settings.port))
+}
+
+pub(crate) fn active_static_token(snapshot: &McpSnapshot) -> Option<&str> {
+    snapshot
+        .settings
+        .static_token_enabled
+        .then_some(snapshot.static_token.as_deref())
+        .flatten()
+        .filter(|token| !token.is_empty())
+}
+
+fn escape_toml_basic_string(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+pub(crate) fn build_client_snippet(
+    kind: McpClientSnippetKind,
+    url: &str,
+    static_token: Option<&str>,
+) -> String {
+    match kind {
+        McpClientSnippetKind::OAuthUrl => url.to_owned(),
+        McpClientSnippetKind::Cursor => {
+            let server = match static_token {
+                Some(token) => json!({
+                    "url": url,
+                    "headers": {
+                        "Authorization": format!("Bearer {token}")
+                    }
+                }),
+                None => json!({ "url": url }),
+            };
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "verge": server
+                }
+            }))
+            .unwrap_or_else(|_| url.to_owned())
+        }
+        McpClientSnippetKind::Claude => {
+            let server = match static_token {
+                Some(token) => json!({
+                    "type": "http",
+                    "url": url,
+                    "headers": {
+                        "Authorization": format!("Bearer {token}")
+                    }
+                }),
+                None => json!({
+                    "type": "http",
+                    "url": url
+                }),
+            };
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "verge": server
+                }
+            }))
+            .unwrap_or_else(|_| url.to_owned())
+        }
+        McpClientSnippetKind::Codex => {
+            let escaped_url = escape_toml_basic_string(url);
+            match static_token {
+                Some(token) => {
+                    let escaped_token = escape_toml_basic_string(token);
+                    format!(
+                        "[mcp_servers.verge]\nurl = \"{escaped_url}\"\nhttp_headers = {{ Authorization = \"Bearer {escaped_token}\" }}\n"
+                    )
+                }
+                None => format!("[mcp_servers.verge]\nurl = \"{escaped_url}\"\n"),
+            }
+        }
+    }
+}
+
+pub(crate) fn display_client_name(lang: Lang, entry: &McpAuditEntry) -> String {
+    if entry.auth_kind == McpAuthKind::StaticToken {
+        tr(lang, "mcp.audit.static_token").to_owned()
+    } else if entry.client_name.trim().is_empty() {
+        tr(lang, "common.unknown").to_owned()
+    } else {
+        entry.client_name.clone()
+    }
+}
+
+pub(crate) fn format_mcp_activity_toast(lang: Lang, entry: &McpAuditEntry) -> String {
+    let client = display_client_name(lang, entry);
+    let summary = if entry.summary.trim().is_empty() {
+        entry.target.as_str()
+    } else {
+        entry.summary.trim()
+    };
+    i18n::fmt_mcp_activity_toast(lang, &client, summary)
+}
+
+fn format_grant_time(timestamp: i64) -> String {
+    chrono::DateTime::from_timestamp(timestamp, 0)
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| "-".into())
+}
+
+fn format_audit_time(timestamp: i64) -> String {
+    chrono::DateTime::from_timestamp(timestamp, 0)
+        .map(|dt| {
+            let local = dt.with_timezone(&chrono::Local);
+            let today = chrono::Local::now().date_naive();
+            if local.date_naive() == today {
+                local.format("%H:%M:%S").to_string()
+            } else {
+                local.format("%m-%d %H:%M").to_string()
+            }
+        })
+        .unwrap_or_else(|| "-".into())
+}
+
+impl MainView {
+    pub(crate) fn submit_mcp_port(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.mcp_form.port.read(cx).value();
+        let parsed = raw
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|port| (MIN_MCP_PORT..=MAX_MCP_PORT).contains(port));
+        let Some(port) = parsed else {
+            window.push_notification(Notification::error(tr(self.lang(), "mcp.port.invalid")), cx);
+            return;
+        };
+        let Some(mut settings) = self
+            .state
+            .mcp_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.settings.clone())
+        else {
+            return;
+        };
+        settings.port = port;
+        match settings.validate() {
+            Ok(()) => self.dispatch(UiAction::UpdateMcpSettings(settings), cx),
+            Err(error) => window.push_notification(Notification::error(error.message), cx),
+        }
+    }
+
+    pub fn confirm_rotate_mcp_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang();
+        let view = cx.entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let view = view.clone();
+            alert
+                .confirm()
+                .title(tr(lang, "mcp.rotate_dialog.title"))
+                .description(tr(lang, "mcp.rotate_dialog.desc"))
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text(tr(lang, "mcp.static_token.rotate"))
+                        .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
+                        .cancel_text(tr(lang, "common.cancel"))
+                        .show_cancel(true),
+                )
+                .on_ok(move |_, _, cx| {
+                    view.update(cx, |this, cx| {
+                        this.dispatch(UiAction::RotateMcpStaticToken, cx);
+                    });
+                    true
+                })
+        });
+    }
+
+    pub fn open_mcp_auth_dialog(
+        &mut self,
+        request: PendingMcpAuthRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.lang();
+        let global_read_write = self
+            .state
+            .mcp_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.settings.access_mode == McpAccessMode::ReadWrite);
+        let wants_write = request
+            .requested_scopes
+            .iter()
+            .any(|scope| scope == MCP_SCOPE_WRITE);
+        let grant_write_state = cx.new(|_| global_read_write && wants_write);
+        let observation = std::rc::Rc::new(cx.observe(&grant_write_state, |_, _, cx| cx.notify()));
+        let owner = cx.entity();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let _observation = &observation;
+            let grant_write = *grant_write_state.read(cx) && global_read_write;
+            let mono = cx.theme().mono_font_family.clone();
+            let request_id_approve = request.request_id.clone();
+            let request_id_deny = request.request_id.clone();
+            let approve_owner = owner.clone();
+            let deny_owner = owner.clone();
+            let draft_ro = grant_write_state.clone();
+            let draft_rw = grant_write_state.clone();
+
+            let mut body = v_flex()
+                .gap_3()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().foreground)
+                        .child(i18n::fmt_mcp_auth_dialog_desc(lang, &request.client_name)),
+                )
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .p_3()
+                        .rounded_lg()
+                        .bg(cx.theme().muted)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(tr(lang, "mcp.auth_dialog.callback")),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono)
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child(request.redirect_uri.clone()),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().foreground)
+                                .child(tr(lang, "mcp.auth_dialog.scope")),
+                        )
+                        .child(
+                            segmented_group(cx)
+                                .child(
+                                    segmented_option(
+                                        "mcp-auth-scope-ro",
+                                        tr(lang, "mcp.access_mode.readonly"),
+                                        !grant_write,
+                                        cx,
+                                    )
+                                    .debug_selector(|| "mcp-auth-scope-ro".into())
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            draft_ro.update(cx, |value, cx| {
+                                                *value = false;
+                                                cx.notify();
+                                            });
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    segmented_option(
+                                        "mcp-auth-scope-rw",
+                                        tr(lang, "mcp.access_mode.readwrite"),
+                                        grant_write,
+                                        cx,
+                                    )
+                                    .debug_selector(|| "mcp-auth-scope-rw".into())
+                                    .disabled(!global_read_write)
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            if !global_read_write {
+                                                return;
+                                            }
+                                            draft_rw.update(cx, |value, cx| {
+                                                *value = true;
+                                                cx.notify();
+                                            });
+                                        },
+                                    ),
+                                ),
+                        ),
+                );
+
+            if !global_read_write {
+                body = body.child(
+                    div()
+                        .p_2p5()
+                        .rounded_md()
+                        .bg(cx.theme().muted)
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr(lang, "mcp.auth_dialog.readonly_locked")),
+                );
+            }
+
+            dialog
+                .title(tr(lang, "mcp.auth_dialog.title"))
+                .width(px(480.))
+                .child(body)
+                .footer(
+                    h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("mcp-auth-dialog-deny")
+                                .debug_selector(|| "mcp-auth-dialog-deny".into())
+                                .outline()
+                                .label(tr(lang, "mcp.auth_dialog.deny"))
+                                .on_click(move |_, window, cx| {
+                                    deny_owner.update(cx, |this, cx| {
+                                        this.dispatch(
+                                            UiAction::ResolveMcpAuthRequest {
+                                                request_id: request_id_deny.clone(),
+                                                approved: false,
+                                                grant_write: false,
+                                            },
+                                            cx,
+                                        );
+                                    });
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("mcp-auth-dialog-approve")
+                                .debug_selector(|| "mcp-auth-dialog-approve".into())
+                                .primary()
+                                .label(tr(lang, "mcp.auth_dialog.approve"))
+                                .on_click(move |_, window, cx| {
+                                    approve_owner.update(cx, |this, cx| {
+                                        this.dispatch(
+                                            UiAction::ResolveMcpAuthRequest {
+                                                request_id: request_id_approve.clone(),
+                                                approved: true,
+                                                grant_write,
+                                            },
+                                            cx,
+                                        );
+                                    });
+                                    window.close_dialog(cx);
+                                }),
+                        ),
+                )
+        });
+    }
+}
+
+pub(super) fn render(
+    view: &MainView,
+    _search: &SettingsSearch,
+    cx: &mut Context<MainView>,
+) -> Vec<SettingsSection> {
+    let lang = view.lang();
+    let category_label = tr(lang, "settings.nav.mcp");
+    let Some(snapshot) = view.state.mcp_snapshot.clone() else {
+        let section = SettingsSection::new()
+            .id("settings-mcp-service")
+            .category(category_label)
+            .title(tr(lang, "mcp.section.service"))
+            .subtitle(tr(lang, "mcp.section.service.desc"))
+            .notice(super::super::skeleton_rows(4));
+        return vec![section];
+    };
+
+    let busy = view.is_pending(&["mcp_write"]);
+    let control_height = px(metrics::TOOLBAR_CONTROL_HEIGHT);
+    let mono = cx.theme().mono_font_family.clone();
+    let endpoint_url = effective_endpoint_url(&snapshot);
+    let active_token = active_static_token(&snapshot).map(str::to_owned);
+
+    let status_badge = if snapshot.running {
+        status_pill(cx.theme().success, tr(lang, "mcp.status.running"), cx)
+    } else if snapshot.settings.enabled && snapshot.last_error.is_some() {
+        status_pill(cx.theme().danger, tr(lang, "mcp.status.error"), cx)
+    } else {
+        status_pill(
+            cx.theme().muted_foreground,
+            tr(lang, "mcp.status.stopped"),
+            cx,
+        )
+    };
+
+    let access_desc = match snapshot.settings.access_mode {
+        McpAccessMode::ReadOnly => tr(lang, "mcp.access_mode.readonly.desc"),
+        McpAccessMode::ReadWrite => tr(lang, "mcp.access_mode.readwrite.desc"),
+    };
+
+    let settings_for_switch = snapshot.settings.clone();
+    let endpoint_for_copy = endpoint_url.clone();
+    let mono_endpoint = mono.clone();
+
+    let mut service_section =
+        SettingsSection::new()
+            .id("settings-mcp-service")
+            .category(category_label)
+            .title(tr(lang, "mcp.section.service"))
+            .subtitle(tr(lang, "mcp.section.service.desc"))
+            .row(
+                field()
+                    .label(tr(lang, "mcp.service.label"))
+                    .description(tr(lang, "mcp.service.desc"))
+                    .keywords(&[
+                        "mcp",
+                        "ai",
+                        "server",
+                        "http",
+                        "streamable",
+                        "local",
+                        "服务",
+                        "开关",
+                        "本地",
+                    ])
+                    .child(
+                        h_flex().items_center().gap_2p5().child(status_badge).child(
+                            div().debug_selector(|| "mcp-enabled-switch".into()).child(
+                                Switch::new("mcp-enabled-switch")
+                                    .accessibility_label(tr(lang, "mcp.service.label"))
+                                    .checked(snapshot.settings.enabled)
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                        let mut updated = settings_for_switch.clone();
+                                        updated.enabled = *checked;
+                                        this.dispatch(UiAction::UpdateMcpSettings(updated), cx);
+                                    })),
+                            ),
+                        ),
+                    ),
+            )
+            .when_row(snapshot.running, || {
+                let copy_url = endpoint_for_copy.clone();
+                field()
+                    .label(tr(lang, "mcp.endpoint.label"))
+                    .description(tr(lang, "mcp.endpoint.desc"))
+                    .keywords(&[
+                        "mcp",
+                        "url",
+                        "endpoint",
+                        "http",
+                        "localhost",
+                        "127.0.0.1",
+                        "地址",
+                        "复制",
+                    ])
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(mono_endpoint)
+                                    .font_features(appearance::tabular_nums())
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .child(endpoint_for_copy),
+                            )
+                            .child(
+                                Button::new("mcp-copy-endpoint")
+                                    .debug_selector(|| "mcp-copy-endpoint".into())
+                                    .small()
+                                    .h(control_height)
+                                    .outline()
+                                    .icon(IconName::Copy)
+                                    .label(tr(lang, "common.copy"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_url.clone(),
+                                        ));
+                                        window.push_notification(
+                                            Notification::success(tr(
+                                                this.lang(),
+                                                "mcp.toast.endpoint_copied",
+                                            )),
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+            })
+            .row(
+                field()
+                    .label(tr(lang, "mcp.port.label"))
+                    .description(tr(lang, "mcp.port.desc"))
+                    .keywords(&["mcp", "port", "listen", "127.0.0.1", "端口", "监听"])
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .debug_selector(|| "mcp-port-input".into())
+                                    .w(px(100.))
+                                    .h(control_height)
+                                    .flex_shrink_0()
+                                    .font_features(appearance::tabular_nums())
+                                    .child(gpui_kit::Styled::h(
+                                        Input::new(&view.mcp_form.port).small().disabled(busy),
+                                        control_height,
+                                    )),
+                            )
+                            .child(
+                                Button::new("mcp-save-port")
+                                    .debug_selector(|| "mcp-save-port".into())
+                                    .small()
+                                    .h(control_height)
+                                    .outline()
+                                    .disabled(busy)
+                                    .label(tr(lang, "common.save"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_mcp_port(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .row(
+                field()
+                    .label(tr(lang, "mcp.access_mode.label"))
+                    .description(access_desc)
+                    .keywords(&[
+                        "mcp",
+                        "permission",
+                        "access",
+                        "read",
+                        "write",
+                        "mode",
+                        "权限",
+                        "只读",
+                        "读写",
+                        "诊断",
+                        "控制",
+                    ])
+                    .child(
+                        segmented_group(cx)
+                            .debug_selector(|| "mcp-access-mode-group".into())
+                            .children(
+                                [
+                                    (
+                                        McpAccessMode::ReadOnly,
+                                        tr(lang, "mcp.access_mode.readonly"),
+                                    ),
+                                    (
+                                        McpAccessMode::ReadWrite,
+                                        tr(lang, "mcp.access_mode.readwrite"),
+                                    ),
+                                ]
+                                .map(|(mode, label)| {
+                                    let mut updated = snapshot.settings.clone();
+                                    updated.access_mode = mode;
+                                    let selector = match mode {
+                                        McpAccessMode::ReadOnly => "mcp-access-readonly",
+                                        McpAccessMode::ReadWrite => "mcp-access-readwrite",
+                                    };
+                                    segmented_option(
+                                        selector,
+                                        label,
+                                        snapshot.settings.access_mode == mode,
+                                        cx,
+                                    )
+                                    .debug_selector(move || selector.into())
+                                    .disabled(busy)
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if this.state.mcp_snapshot.as_ref().is_some_and(
+                                                |snap| snap.settings.access_mode == mode,
+                                            ) {
+                                                return;
+                                            }
+                                            this.dispatch(
+                                                UiAction::UpdateMcpSettings(updated.clone()),
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                }),
+                            ),
+                    ),
+            );
+
+    if let Some(error_text) = snapshot.last_error.clone() {
+        let dark = cx.theme().is_dark();
+        service_section = service_section.persistent_notice(
+            h_flex()
+                .debug_selector(|| "settings-mcp-error".into())
+                .w_full()
+                .items_center()
+                .gap_2()
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(6.))
+                .bg(cx.theme().danger.opacity(if dark { 0.14 } else { 0.08 }))
+                .border_1()
+                .border_color(cx.theme().danger.opacity(if dark { 0.35 } else { 0.25 }))
+                .child(
+                    Icon::new(IconName::TriangleAlert)
+                        .size(px(14.))
+                        .text_color(cx.theme().danger),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(cx.theme().danger)
+                        .whitespace_normal()
+                        .child(error_text),
+                ),
+        );
+    }
+
+    let settings_for_token = snapshot.settings.clone();
+    let token_display = match active_token.as_deref() {
+        Some(token) if view.mcp_form.reveal_static_token => token.to_owned(),
+        Some(token) => mask_static_token(token),
+        None => tr(lang, "mcp.static_token.pending").to_owned(),
+    };
+    let token_for_copy = active_token.clone();
+    let has_token = token_for_copy.is_some();
+    let revealed = view.mcp_form.reveal_static_token;
+    let snippet_auth_desc = if has_token {
+        tr(lang, "mcp.quick_copy.snippets.desc_token")
+    } else {
+        tr(lang, "mcp.quick_copy.snippets.desc_oauth")
+    };
+    let oauth_copy_url = endpoint_url.clone();
+
+    let connect_section = SettingsSection::new()
+        .id("settings-mcp-connect")
+        .category(category_label)
+        .title(tr(lang, "mcp.section.connect"))
+        .subtitle(tr(lang, "mcp.section.connect.desc"))
+        .row(
+            field()
+                .label(tr(lang, "mcp.static_token.label"))
+                .description(tr(lang, "mcp.static_token.desc"))
+                .keywords(&[
+                    "mcp", "token", "static", "bearer", "oauth", "auth", "令牌", "密钥", "授权",
+                ])
+                .child(
+                    div()
+                        .debug_selector(|| "mcp-static-token-switch".into())
+                        .child(
+                            Switch::new("mcp-static-token-switch")
+                                .accessibility_label(tr(lang, "mcp.static_token.label"))
+                                .checked(snapshot.settings.static_token_enabled)
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                    let mut updated = settings_for_token.clone();
+                                    updated.static_token_enabled = *checked;
+                                    this.dispatch(UiAction::UpdateMcpSettings(updated), cx);
+                                })),
+                        ),
+                ),
+        )
+        .when_row(snapshot.settings.static_token_enabled, || {
+            field()
+                .label(tr(lang, "mcp.static_token.current"))
+                .description(token_display)
+                .keywords(&[
+                    "mcp",
+                    "token",
+                    "static",
+                    "bearer",
+                    "copy",
+                    "rotate",
+                    "令牌",
+                    "复制",
+                    "重新生成",
+                ])
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Button::new("mcp-toggle-token")
+                                .debug_selector(|| "mcp-toggle-token".into())
+                                .small()
+                                .h(control_height)
+                                .w(control_height)
+                                .outline()
+                                .disabled(!has_token)
+                                .accessibility_label(tr(
+                                    lang,
+                                    if revealed {
+                                        "mcp.static_token.hide"
+                                    } else {
+                                        "mcp.static_token.show"
+                                    },
+                                ))
+                                .icon(if revealed {
+                                    IconName::EyeOff
+                                } else {
+                                    IconName::Eye
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.mcp_form.reveal_static_token =
+                                        !this.mcp_form.reveal_static_token;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("mcp-copy-token")
+                                .debug_selector(|| "mcp-copy-token".into())
+                                .small()
+                                .h(control_height)
+                                .outline()
+                                .disabled(!has_token)
+                                .label(tr(lang, "mcp.static_token.copy"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(token) = token_for_copy.as_ref() {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            token.clone(),
+                                        ));
+                                        window.push_notification(
+                                            Notification::success(tr(
+                                                this.lang(),
+                                                "mcp.toast.token_copied",
+                                            )),
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("mcp-rotate-token")
+                                .debug_selector(|| "mcp-rotate-token".into())
+                                .small()
+                                .h(control_height)
+                                .outline()
+                                .disabled(busy)
+                                .label(tr(lang, "mcp.static_token.rotate"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.confirm_rotate_mcp_token(window, cx);
+                                })),
+                        ),
+                )
+        })
+        .row(
+            field()
+                .label(tr(lang, "mcp.quick_copy.oauth_url.label"))
+                .description(tr(lang, "mcp.quick_copy.oauth_url.desc"))
+                .keywords(&[
+                    "mcp",
+                    "oauth",
+                    "url",
+                    "endpoint",
+                    "discovery",
+                    "免配",
+                    "地址",
+                    "授权",
+                ])
+                .child(
+                    Button::new("mcp-copy-oauth-url")
+                        .debug_selector(|| "mcp-copy-oauth-url".into())
+                        .small()
+                        .h(control_height)
+                        .outline()
+                        .icon(IconName::Copy)
+                        .label(tr(lang, "mcp.quick_copy.oauth_url.button"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let text = build_client_snippet(
+                                McpClientSnippetKind::OAuthUrl,
+                                &oauth_copy_url,
+                                None,
+                            );
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            window.push_notification(
+                                Notification::success(tr(this.lang(), "mcp.toast.endpoint_copied")),
+                                cx,
+                            );
+                        })),
+                ),
+        )
+        .row(
+            field()
+                .label(tr(lang, "mcp.quick_copy.snippets.label"))
+                .description(snippet_auth_desc)
+                .keywords(&[
+                    "mcp",
+                    "oauth",
+                    "cursor",
+                    "claude",
+                    "codex",
+                    "client",
+                    "config",
+                    "snippet",
+                    "配置",
+                    "客户端",
+                    "复制",
+                ])
+                .child(
+                    h_flex().items_center().gap_1p5().children(
+                        [
+                            (McpClientSnippetKind::Cursor, "Cursor", "mcp-copy-cursor"),
+                            (McpClientSnippetKind::Claude, "Claude", "mcp-copy-claude"),
+                            (McpClientSnippetKind::Codex, "Codex", "mcp-copy-codex"),
+                        ]
+                        .map(|(kind, client_label, selector)| {
+                            let url = endpoint_url.clone();
+                            let token = active_token.clone();
+                            Button::new(selector)
+                                .debug_selector(move || selector.into())
+                                .small()
+                                .h(control_height)
+                                .outline()
+                                .label(client_label)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let snippet =
+                                        build_client_snippet(kind, &url, token.as_deref());
+                                    cx.write_to_clipboard(ClipboardItem::new_string(snippet));
+                                    let mode_label = tr(
+                                        this.lang(),
+                                        if token.is_some() {
+                                            "mcp.quick_copy.mode_token"
+                                        } else {
+                                            "mcp.quick_copy.mode_oauth"
+                                        },
+                                    );
+                                    window.push_notification(
+                                        Notification::success(i18n::fmt_mcp_copied_client(
+                                            this.lang(),
+                                            client_label,
+                                            mode_label,
+                                        )),
+                                        cx,
+                                    );
+                                }))
+                        }),
+                    ),
+                ),
+        );
+
+    let active_clients: Vec<_> = snapshot
+        .clients
+        .iter()
+        .filter(|client| !client.revoked)
+        .cloned()
+        .collect();
+    let mut clients_section = SettingsSection::new()
+        .id("settings-mcp-clients")
+        .category(category_label)
+        .title(tr(lang, "mcp.section.clients"))
+        .subtitle(tr(lang, "mcp.section.clients.desc"));
+    if active_clients.is_empty() {
+        clients_section = clients_section.notice(
+            div()
+                .debug_selector(|| "mcp-clients-empty".into())
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(tr(lang, "mcp.clients.empty")),
+        );
+    } else {
+        clients_section = clients_section.rows(active_clients.into_iter().map(|client| {
+            let has_write = client.scopes.iter().any(|scope| scope == MCP_SCOPE_WRITE);
+            let scope_label = tr(
+                lang,
+                if has_write {
+                    "mcp.clients.scope_readwrite"
+                } else {
+                    "mcp.clients.scope_readonly"
+                },
+            );
+            let time_desc = match client.last_used_at {
+                Some(ts) => i18n::fmt_mcp_client_last_used(lang, &format_grant_time(ts)),
+                None => {
+                    i18n::fmt_mcp_client_authorized(lang, &format_grant_time(client.created_at))
+                }
+            };
+            let client_id = client.client_id.clone();
+            let selector: SharedString = format!("mcp-revoke-client-{client_id}").into();
+            let debug_selector = selector.clone();
+            field()
+                .label(client.client_name)
+                .description(time_desc)
+                .keywords(&[
+                    "mcp",
+                    "oauth",
+                    "client",
+                    "grant",
+                    "revoke",
+                    "客户端",
+                    "授权",
+                    "吊销",
+                ])
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(tag_pill(scope_label, has_write, cx))
+                        .child(
+                            Button::new(selector)
+                                .debug_selector(move || debug_selector.to_string())
+                                .small()
+                                .h(control_height)
+                                .outline()
+                                .danger()
+                                .disabled(busy)
+                                .label(tr(lang, "mcp.clients.revoke"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.dispatch(UiAction::RevokeMcpClient(client_id.clone()), cx);
+                                })),
+                        ),
+                )
+        }));
+    }
+
+    let total_calls = snapshot.recent_calls.len();
+    let audit_summary = if total_calls == 0 {
+        tr(lang, "mcp.audit.empty").to_owned()
+    } else if total_calls > MAX_VISIBLE_AUDIT_ENTRIES {
+        i18n::fmt_mcp_audit_showing(lang, MAX_VISIBLE_AUDIT_ENTRIES, total_calls)
+    } else {
+        i18n::fmt_mcp_audit_count(lang, total_calls)
+    };
+
+    let mut audit_section = SettingsSection::new()
+        .id("settings-mcp-audit")
+        .category(category_label)
+        .title(tr(lang, "mcp.section.audit"))
+        .subtitle(tr(lang, "mcp.section.audit.desc"))
+        .row(
+            field()
+                .label(tr(lang, "mcp.audit.summary_label"))
+                .description(audit_summary)
+                .keywords(&[
+                    "mcp", "audit", "log", "history", "clear", "调用", "记录", "审计", "清空",
+                ])
+                .child(
+                    Button::new("mcp-clear-audit")
+                        .debug_selector(|| "mcp-clear-audit".into())
+                        .small()
+                        .h(control_height)
+                        .outline()
+                        .disabled(total_calls == 0 || busy)
+                        .label(tr(lang, "mcp.audit.clear"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dispatch(UiAction::ClearMcpAuditLog, cx);
+                        })),
+                ),
+        );
+
+    if snapshot.recent_calls.is_empty() {
+        audit_section = audit_section.notice(
+            div()
+                .debug_selector(|| "mcp-audit-empty".into())
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(tr(lang, "mcp.audit.empty_hint")),
+        );
+    } else {
+        audit_section = audit_section.rows(
+            snapshot
+                .recent_calls
+                .iter()
+                .take(MAX_VISIBLE_AUDIT_ENTRIES)
+                .map(|entry| {
+                    let client_label = display_client_name(lang, entry);
+                    let title = format!("{client_label} · {}", entry.target);
+                    let status_color = if entry.ok {
+                        cx.theme().success
+                    } else {
+                        cx.theme().danger
+                    };
+                    let status_text = tr(
+                        lang,
+                        if entry.ok {
+                            "mcp.audit.ok"
+                        } else {
+                            "mcp.audit.failed"
+                        },
+                    );
+                    let time_text = format_audit_time(entry.timestamp);
+                    let mono_time = mono.clone();
+                    let row_debug = format!("mcp-audit-entry-{}", entry.id);
+                    field()
+                        .label(title)
+                        .description(entry.summary.clone())
+                        .keywords(&["mcp", "audit", "call", "调用", "记录", "审计"])
+                        .child(
+                            h_flex()
+                                .debug_selector(move || row_debug.clone())
+                                .items_center()
+                                .gap_2()
+                                .when(entry.write_action, |row| {
+                                    row.child(tag_pill(tr(lang, "mcp.audit.write"), true, cx))
+                                })
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(div().size(px(6.)).rounded_full().bg(status_color))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(status_color)
+                                                .child(status_text),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono_time)
+                                        .font_features(appearance::tabular_nums())
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(time_text),
+                                ),
+                        )
+                }),
+        );
+    }
+
+    let mut sections = Vec::with_capacity(5);
+    if !snapshot.pending_auth_requests.is_empty() {
+        let global_read_write = snapshot.settings.access_mode == McpAccessMode::ReadWrite;
+        let pending_section = SettingsSection::new()
+            .id("settings-mcp-pending")
+            .category(category_label)
+            .title(tr(lang, "mcp.section.pending"))
+            .subtitle(tr(lang, "mcp.section.pending.desc"))
+            .rows(snapshot.pending_auth_requests.into_iter().map(|req| {
+                let req_for_dialog = req.clone();
+                let req_id_ro = req.request_id.clone();
+                let req_id_rw = req.request_id.clone();
+                let req_id_deny = req.request_id.clone();
+                let review_selector: SharedString =
+                    format!("mcp-pending-review-{}", req.request_id).into();
+                let ro_selector: SharedString =
+                    format!("mcp-pending-approve-ro-{}", req.request_id).into();
+                let rw_selector: SharedString =
+                    format!("mcp-pending-approve-rw-{}", req.request_id).into();
+                let deny_selector: SharedString =
+                    format!("mcp-pending-deny-{}", req.request_id).into();
+                let review_dbg = review_selector.clone();
+                let ro_dbg = ro_selector.clone();
+                let rw_dbg = rw_selector.clone();
+                let deny_dbg = deny_selector.clone();
+                let desc = i18n::fmt_mcp_pending_row_desc(lang, &req.redirect_uri);
+                field()
+                    .label(req.client_name)
+                    .description(desc)
+                    .keywords(&[
+                        "mcp",
+                        "oauth",
+                        "pending",
+                        "approve",
+                        "deny",
+                        "授权",
+                        "待处理",
+                        "批准",
+                        "拒绝",
+                    ])
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Button::new(review_selector)
+                                    .debug_selector(move || review_dbg.to_string())
+                                    .small()
+                                    .h(control_height)
+                                    .outline()
+                                    .disabled(busy)
+                                    .label(tr(lang, "mcp.pending.review"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_mcp_auth_dialog(
+                                            req_for_dialog.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new(ro_selector)
+                                    .debug_selector(move || ro_dbg.to_string())
+                                    .small()
+                                    .h(control_height)
+                                    .outline()
+                                    .disabled(busy)
+                                    .label(tr(lang, "mcp.pending.approve_ro"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.dispatch(
+                                            UiAction::ResolveMcpAuthRequest {
+                                                request_id: req_id_ro.clone(),
+                                                approved: true,
+                                                grant_write: false,
+                                            },
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .when(global_read_write, |row| {
+                                row.child(
+                                    Button::new(rw_selector)
+                                        .debug_selector(move || rw_dbg.to_string())
+                                        .small()
+                                        .h(control_height)
+                                        .primary()
+                                        .disabled(busy)
+                                        .label(tr(lang, "mcp.pending.approve_rw"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.dispatch(
+                                                UiAction::ResolveMcpAuthRequest {
+                                                    request_id: req_id_rw.clone(),
+                                                    approved: true,
+                                                    grant_write: true,
+                                                },
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new(deny_selector)
+                                    .debug_selector(move || deny_dbg.to_string())
+                                    .small()
+                                    .h(control_height)
+                                    .outline()
+                                    .danger()
+                                    .disabled(busy)
+                                    .label(tr(lang, "mcp.auth_dialog.deny"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.dispatch(
+                                            UiAction::ResolveMcpAuthRequest {
+                                                request_id: req_id_deny.clone(),
+                                                approved: false,
+                                                grant_write: false,
+                                            },
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+            }));
+        sections.push(pending_section);
+    }
+    sections.extend([
+        service_section,
+        connect_section,
+        clients_section,
+        audit_section,
+    ]);
+    sections
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        McpClientSnippetKind, build_client_snippet, format_mcp_activity_toast, mask_static_token,
+    };
+    use crate::{
+        domain::{McpAuditEntry, McpAuthKind, McpCallKind},
+        i18n::Lang,
+    };
+
+    #[test]
+    fn mask_static_token_preserves_prefix() {
+        assert_eq!(mask_static_token("vrg_abcdef123456"), "vrg_••••••");
+        assert_eq!(mask_static_token("other_secret"), "••••••");
+    }
+
+    #[test]
+    fn client_snippets_render_oauth_and_static_token_variants() {
+        let url = "http://127.0.0.1:31415/mcp";
+
+        let cursor_oauth: serde_json::Value = serde_json::from_str(&build_client_snippet(
+            McpClientSnippetKind::Cursor,
+            url,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(cursor_oauth["mcpServers"]["verge"]["url"], url);
+        assert!(cursor_oauth["mcpServers"]["verge"].get("headers").is_none());
+
+        let cursor_tok: serde_json::Value = serde_json::from_str(&build_client_snippet(
+            McpClientSnippetKind::Cursor,
+            url,
+            Some("vrg_secret"),
+        ))
+        .unwrap();
+        assert_eq!(
+            cursor_tok["mcpServers"]["verge"]["headers"]["Authorization"],
+            "Bearer vrg_secret"
+        );
+
+        let claude_oauth: serde_json::Value = serde_json::from_str(&build_client_snippet(
+            McpClientSnippetKind::Claude,
+            url,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(claude_oauth["mcpServers"]["verge"]["type"], "http");
+        assert_eq!(claude_oauth["mcpServers"]["verge"]["url"], url);
+
+        let claude_tok: serde_json::Value = serde_json::from_str(&build_client_snippet(
+            McpClientSnippetKind::Claude,
+            url,
+            Some("vrg_secret"),
+        ))
+        .unwrap();
+        assert_eq!(
+            claude_tok["mcpServers"]["verge"]["headers"]["Authorization"],
+            "Bearer vrg_secret"
+        );
+
+        let codex_oauth = build_client_snippet(McpClientSnippetKind::Codex, url, None);
+        assert!(codex_oauth.contains("[mcp_servers.verge]"));
+        assert!(codex_oauth.contains("url = \"http://127.0.0.1:31415/mcp\""));
+        assert!(!codex_oauth.contains("Authorization"));
+
+        let codex_tok = build_client_snippet(McpClientSnippetKind::Codex, url, Some("vrg_secret"));
+        assert!(codex_tok.contains("Authorization = \"Bearer vrg_secret\""));
+    }
+
+    #[test]
+    fn format_mcp_activity_toast_localizes_client_and_summary() {
+        let oauth_entry = McpAuditEntry {
+            id: 1,
+            timestamp: 1_700_000_000,
+            client_name: "Cursor".into(),
+            auth_kind: McpAuthKind::OAuth,
+            kind: McpCallKind::Tool,
+            target: "verge_select_proxy".into(),
+            write_action: true,
+            ok: true,
+            summary: "Switched Proxy to HK-01".into(),
+        };
+        assert_eq!(
+            format_mcp_activity_toast(Lang::ZhCn, &oauth_entry),
+            "AI（Cursor）已执行：Switched Proxy to HK-01"
+        );
+        assert_eq!(
+            format_mcp_activity_toast(Lang::En, &oauth_entry),
+            "AI (Cursor) applied: Switched Proxy to HK-01"
+        );
+
+        let static_entry = McpAuditEntry {
+            auth_kind: McpAuthKind::StaticToken,
+            client_name: "Static Bearer Token".into(),
+            summary: String::new(),
+            ..oauth_entry
+        };
+        assert_eq!(
+            format_mcp_activity_toast(Lang::ZhCn, &static_entry),
+            "AI（静态令牌）已执行：verge_select_proxy"
+        );
+    }
+}
