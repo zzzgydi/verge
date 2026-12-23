@@ -30,7 +30,11 @@ pub struct RuleExplanation {
 /// Normalize a domain, URL, or IP (with optional port) for deterministic rule matching.
 pub fn parse_explain_target(raw: &str) -> Result<(String, ExplainTargetKind), AppError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
             "explain-rule target must be a non-empty domain, URL, or IP address",
@@ -135,7 +139,9 @@ pub fn parse_explain_target(raw: &str) -> Result<(String, ExplainTargetKind), Ap
 pub fn explain_rule(rules: &[RuleEntry], target: &str) -> Result<RuleExplanation, AppError> {
     let (normalized_target, target_kind) = parse_explain_target(target)?;
     let parsed_ip = match target_kind {
-        ExplainTargetKind::IpV4 | ExplainTargetKind::IpV6 => normalized_target.parse::<IpAddr>().ok(),
+        ExplainTargetKind::IpV4 | ExplainTargetKind::IpV6 => {
+            normalized_target.parse::<IpAddr>().ok()
+        }
         ExplainTargetKind::Domain => None,
     };
 

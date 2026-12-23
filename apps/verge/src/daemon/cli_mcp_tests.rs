@@ -77,9 +77,11 @@ rules:
     .unwrap();
     backend.profiles.import(profile, yaml).unwrap();
     backend.profiles.select(&id).unwrap();
-    let _ = backend
-        .profiles
-        .materialize_runtime(&id, backend.config.controller, &backend.config.secret);
+    let _ = backend.profiles.materialize_runtime(
+        &id,
+        backend.config.controller,
+        &backend.config.secret,
+    );
     id
 }
 
@@ -923,10 +925,16 @@ fn mcp_stdio_end_to_end_initialize_list_call_reads_writes_and_errors() {
     );
 
     assert_eq!(responses[6]["id"], 7);
-    assert_eq!(responses[6]["result"]["structuredContent"]["mode"], "global");
+    assert_eq!(
+        responses[6]["result"]["structuredContent"]["mode"],
+        "global"
+    );
 
     assert_eq!(responses[7]["id"], 8);
-    assert_eq!(responses[7]["result"]["structuredContent"]["proxy"], "JP-01");
+    assert_eq!(
+        responses[7]["result"]["structuredContent"]["proxy"],
+        "JP-01"
+    );
 
     assert_eq!(responses[8]["id"], 9);
     assert_eq!(
@@ -950,7 +958,10 @@ fn mcp_stdio_end_to_end_initialize_list_call_reads_writes_and_errors() {
     );
 
     assert_eq!(responses[12]["id"], 13);
-    assert_eq!(responses[12]["result"]["structuredContent"]["applied"], true);
+    assert_eq!(
+        responses[12]["result"]["structuredContent"]["applied"],
+        true
+    );
 
     assert_eq!(responses[13]["id"], 14);
     assert_eq!(responses[13]["result"]["structuredContent"]["count"], 1);

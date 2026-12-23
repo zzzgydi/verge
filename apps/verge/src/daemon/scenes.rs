@@ -155,25 +155,41 @@ mod tests {
         // Unchanged initial context never triggers.
         assert!(
             engine
-                .poll(start + Duration::from_secs(1), ctx("Wi-Fi", Some("Home-5G")), &rules)
+                .poll(
+                    start + Duration::from_secs(1),
+                    ctx("Wi-Fi", Some("Home-5G")),
+                    &rules
+                )
                 .is_none()
         );
 
         // Switch to Office-5G: debounced for 3 seconds.
         assert!(
             engine
-                .poll(start + Duration::from_secs(2), ctx("Wi-Fi", Some("Office-5G")), &rules)
+                .poll(
+                    start + Duration::from_secs(2),
+                    ctx("Wi-Fi", Some("Office-5G")),
+                    &rules
+                )
                 .is_none()
         );
         assert!(
             engine
-                .poll(start + Duration::from_secs(4), ctx("Wi-Fi", Some("Office-5G")), &rules)
+                .poll(
+                    start + Duration::from_secs(4),
+                    ctx("Wi-Fi", Some("Office-5G")),
+                    &rules
+                )
                 .is_none()
         );
 
         // Stable after 3s -> fires once!
         let matched = engine
-            .poll(start + Duration::from_secs(5), ctx("Wi-Fi", Some("Office-5G")), &rules)
+            .poll(
+                start + Duration::from_secs(5),
+                ctx("Wi-Fi", Some("Office-5G")),
+                &rules,
+            )
             .expect("should fire after debounce");
         assert_eq!(matched.id, "office");
         engine.record_applied(&matched, 1_000, None);
@@ -195,12 +211,20 @@ mod tests {
         // Moving to an unmatched network clears matched_rule_id after debounce.
         assert!(
             engine
-                .poll(start + Duration::from_secs(130), ctx("Ethernet", None), &rules)
+                .poll(
+                    start + Duration::from_secs(130),
+                    ctx("Ethernet", None),
+                    &rules
+                )
                 .is_none()
         );
         assert!(
             engine
-                .poll(start + Duration::from_secs(134), ctx("Ethernet", None), &rules)
+                .poll(
+                    start + Duration::from_secs(134),
+                    ctx("Ethernet", None),
+                    &rules
+                )
                 .is_none()
         );
         assert!(engine.status().matched_rule_id.is_none());

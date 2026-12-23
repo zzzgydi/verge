@@ -81,20 +81,16 @@ impl NetworkSceneMatch {
     /// Higher score means higher matching specificity (`SsidExact` > longer `SsidPrefix` > `ServiceName`).
     pub fn match_priority(&self, context: &NetworkContext) -> Option<(u8, usize)> {
         match self {
-            Self::SsidExact { value } => {
-                context
-                    .wifi_ssid
-                    .as_deref()
-                    .filter(|ssid| *ssid == value.as_str())
-                    .map(|_| (3, value.len()))
-            }
-            Self::SsidPrefix { value } => {
-                context
-                    .wifi_ssid
-                    .as_deref()
-                    .filter(|ssid| ssid.starts_with(value.as_str()))
-                    .map(|_| (2, value.len()))
-            }
+            Self::SsidExact { value } => context
+                .wifi_ssid
+                .as_deref()
+                .filter(|ssid| *ssid == value.as_str())
+                .map(|_| (3, value.len())),
+            Self::SsidPrefix { value } => context
+                .wifi_ssid
+                .as_deref()
+                .filter(|ssid| ssid.starts_with(value.as_str()))
+                .map(|_| (2, value.len())),
             Self::ServiceName { value } => {
                 let target = value.trim();
                 context
@@ -141,7 +137,9 @@ impl NetworkSceneAction {
                     {
                         return Err(AppError::new(
                             ErrorCode::InvalidInput,
-                            format!("network scene proxy {label} must be 1..=128 printable characters"),
+                            format!(
+                                "network scene proxy {label} must be 1..=128 printable characters"
+                            ),
                         ));
                     }
                 }
@@ -188,9 +186,7 @@ impl NetworkSceneRule {
             ));
         }
         let name = self.name.trim();
-        if name.is_empty()
-            || name.len() > MAX_SCENE_TEXT_LEN
-            || name.chars().any(char::is_control)
+        if name.is_empty() || name.len() > MAX_SCENE_TEXT_LEN || name.chars().any(char::is_control)
         {
             return Err(AppError::new(
                 ErrorCode::InvalidInput,
@@ -237,7 +233,9 @@ pub fn match_network_scene<'a>(
             continue;
         }
         if let Some(score) = rule.matcher.match_priority(context)
-            && best.as_ref().is_none_or(|(best_score, _)| score > *best_score)
+            && best
+                .as_ref()
+                .is_none_or(|(best_score, _)| score > *best_score)
         {
             best = Some((score, rule));
         }
