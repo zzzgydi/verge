@@ -6,6 +6,11 @@ mod service;
 mod tests;
 pub(crate) use checks::Context;
 pub(crate) use checks::audit_runtime_yaml;
+pub(crate) fn run_readonly_check(context: &checks::Context) -> Result<Report, AppError> {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let result = checks::check(context, now(), None, false, &cancel, |_| {})?;
+    Ok(result.report)
+}
 #[cfg(test)]
 pub(crate) use checks::proxy_severity;
 pub use failover::{

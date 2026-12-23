@@ -172,6 +172,7 @@ fn current_app_version() -> Option<String> {
 }
 
 mod dev;
+mod mcp;
 mod optimization;
 mod proxy_job;
 mod scenes;
@@ -197,6 +198,7 @@ struct Backend {
     optimization: crate::optimization::Service,
     optimization_connections: std::collections::HashMap<u64, u64>,
     agent_connections: std::collections::HashSet<u64>,
+    mcp: crate::mcp::McpServerHandle,
     geo_job_running: bool,
     provider_update_jobs: usize,
     pending_provider_ops: std::collections::HashMap<(u64, u64), Vec<UiRequestEnvelope>>,
@@ -256,6 +258,7 @@ impl Backend {
         }
         profiles.set_internal_socket(config.internal_socket());
         let settings = FileSettingsStore::open(&config.data_dir)?;
+        let mcp_store = crate::config::FileMcpStore::open(&config.data_dir)?;
         let mut platform = MacSystemProxy::system_with_helper(
             config.recovery_path.clone(),
             config.helper_socket.clone(),
@@ -281,6 +284,7 @@ impl Backend {
             optimization: crate::optimization::Service::new(config.data_dir.clone()),
             optimization_connections: Default::default(),
             agent_connections: Default::default(),
+            mcp: crate::mcp::McpServerHandle::new(mcp_store, None, None, None),
             geo_job_running: false,
             provider_update_jobs: 0,
             pending_provider_ops: Default::default(),
@@ -415,6 +419,7 @@ impl Backend {
     fn shutdown(&mut self) {
         let started = Instant::now();
         let phase = Instant::now();
+        self.mcp.shutdown();
         self.optimization.shutdown();
         self.log_app(
             "info",
@@ -1055,6 +1060,57 @@ impl Backend {
                 return Ok(AppCommandResult {
                     output: AppCommandOutput::RecentLogs(logs),
                     summary: "Recent logs loaded".into(),
+                });
+            }
+            AppCommand::GetMcpSnapshot => {
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::McpSnapshot(self.mcp.snapshot()),
+                    summary: "MCP snapshot loaded".into(),
+                });
+            }
+            AppCommand::UpdateMcpSettings { settings } => {
+                let snapshot = self.mcp.update_settings(settings.clone())?;
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::McpSnapshot(snapshot),
+                    summary: "MCP settings updated".into(),
+                });
+            }
+            AppCommand::RotateMcpStaticToken => {
+                let snapshot = self.mcp.rotate_static_token()?;
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::McpSnapshot(snapshot),
+                    summary: "MCP static Bearer token rotated".into(),
+                });
+            }
+            AppCommand::RevokeMcpClient { client_id } => {
+                let snapshot = self.mcp.revoke_client(client_id)?;
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::McpSnapshot(snapshot),
+                    summary: "MCP OAuth client revoked".into(),
+                });
+            }
+            AppCommand::ClearMcpAuditLog => {
+                let snapshot = self.mcp.clear_audit_log();
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::McpSnapshot(snapshot),
+                    summary: "MCP recent activity cleared".into(),
+                });
+            }
+            AppCommand::ResolveMcpAuthRequest {
+                request_id,
+                approved,
+                grant_write,
+            } => {
+                let snapshot =
+                    self.mcp
+                        .resolve_auth_request(request_id, *approved, *grant_write)?;
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::McpSnapshot(snapshot),
+                    summary: if *approved {
+                        "MCP OAuth request approved".into()
+                    } else {
+                        "MCP OAuth request denied".into()
+                    },
                 });
             }
             AppCommand::ImportProfile {
@@ -1965,6 +2021,9 @@ impl Backend {
         {
             sensitive.push(settings.external_controller.secret);
         }
+        if let Some(token) = self.mcp.snapshot().static_token {
+            sensitive.push(token);
+        }
         sensitive
     }
 
@@ -2097,6 +2156,7 @@ impl Backend {
                 crate::ipc::protocol::PIN_ROUTE.into(),
                 crate::ipc::protocol::AUTOMATION_V1.into(),
                 crate::ipc::protocol::CLI_MCP_V1.into(),
+                crate::ipc::protocol::MCP_HTTP_V1.into(),
                 crate::script::CAPABILITY.into(),
                 crate::optimization::CAPABILITY.into(),
             ],
@@ -2300,6 +2360,34 @@ fn run_daemon_backend(
     // 启动即按已持久化设置同步一次全局快捷键注册。
     backend.queue_hotkey_sync(backend.settings.get().global_hotkey.as_deref());
     let (event_tx, event_rx) = mpsc::channel::<DaemonEvent>();
+    {
+        let activity_tx = event_tx.clone();
+        let auth_pending_tx = event_tx.clone();
+        let clients_changed_tx = event_tx.clone();
+        let mcp_store =
+            crate::config::FileMcpStore::open(&backend.config.data_dir).unwrap_or_else(|_| {
+                panic!(
+                    "MCP store already opened for {}",
+                    backend.config.data_dir.display()
+                )
+            });
+        backend.mcp = crate::mcp::McpServerHandle::new(
+            mcp_store,
+            Some(Arc::new(move |entry| {
+                let _ = activity_tx.send(DaemonEvent::McpActivity(entry));
+            })),
+            Some(Arc::new(move |request| {
+                let _ = auth_pending_tx.send(DaemonEvent::McpAuthPending(request));
+            })),
+            Some(Arc::new(move |clients| {
+                let _ = clients_changed_tx.send(DaemonEvent::McpClientsUpdated(clients));
+            })),
+        );
+        backend
+            .mcp
+            .attach_backend(Arc::new(mcp::DaemonMcpBackend::new(event_tx.clone())));
+        backend.mcp.reconcile();
+    }
     let mut tray_state = tray::TrayState::new();
     tray_state.publish(&backend, |snapshot| tray_updates.send(snapshot));
 
@@ -2562,6 +2650,21 @@ fn run_daemon_backend(
             }
             DaemonEvent::TrayRefreshed(result) => {
                 tray_state.accept(*result, &server);
+            }
+            DaemonEvent::McpTask(task) => {
+                mcp::handle_task(&mut backend, &server, &mut tray_state, &event_tx, *task);
+            }
+            DaemonEvent::McpCommit(commit) => {
+                mcp::handle_commit(&mut backend, &server, &mut tray_state, *commit);
+            }
+            DaemonEvent::McpActivity(entry) => {
+                server.broadcast_gui_realtime(RealtimeEvent::McpActivity(entry));
+            }
+            DaemonEvent::McpAuthPending(request) => {
+                server.broadcast_gui_realtime(RealtimeEvent::McpAuthPending(request));
+            }
+            DaemonEvent::McpClientsUpdated(clients) => {
+                server.broadcast_gui_realtime(RealtimeEvent::McpClientsUpdated(clients));
             }
             DaemonEvent::RealtimeTick => {
                 let revision = backend.optimization.revision();
@@ -3352,6 +3455,11 @@ enum DaemonEvent {
     },
     Tray(TrayCommand),
     TrayRefreshed(Box<tray::RefreshResult>),
+    McpTask(Box<mcp::DaemonMcpTask>),
+    McpCommit(Box<mcp::DaemonMcpCommit>),
+    McpActivity(crate::domain::McpAuditEntry),
+    McpAuthPending(crate::domain::PendingMcpAuthRequest),
+    McpClientsUpdated(Vec<crate::domain::McpClientGrant>),
     /// 全局快捷键按下（守护进程持有注册，GUI 不在跑时也能呼出主窗口）。
     HotkeyPressed,
     RealtimeTick,

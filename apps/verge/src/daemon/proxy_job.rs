@@ -265,6 +265,9 @@ pub(super) fn deferred(event: &DaemonEvent, operation: Option<(u64, u64)>) -> bo
         | DaemonEvent::WorkerDone { .. }
         | DaemonEvent::ProviderUpdateDone { .. }
         | DaemonEvent::HotkeyPressed
+        | DaemonEvent::McpActivity(_)
+        | DaemonEvent::McpAuthPending(_)
+        | DaemonEvent::McpClientsUpdated(_)
         | DaemonEvent::Ipc(
             IpcServerEvent::Connected { .. } | IpcServerEvent::Disconnected { .. },
         )

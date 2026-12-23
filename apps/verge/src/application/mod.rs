@@ -1870,6 +1870,12 @@ impl<'a, C: CoreControl> ProfileCommandHandler<'a, C> {
             | AppCommand::UpdateTailRemoteTargets { .. }
             | AppCommand::GetRuntimeConfigYaml
             | AppCommand::RevealRuntimeConfig
+            | AppCommand::GetMcpSnapshot
+            | AppCommand::UpdateMcpSettings { .. }
+            | AppCommand::RotateMcpStaticToken
+            | AppCommand::RevokeMcpClient { .. }
+            | AppCommand::ClearMcpAuditLog
+            | AppCommand::ResolveMcpAuthRequest { .. }
             | AppCommand::ExportApplicationSettings { .. }
             | AppCommand::PreviewApplicationSettingsImport { .. }
             | AppCommand::ImportApplicationSettings { .. }

@@ -303,6 +303,33 @@ impl IpcServer {
         }
     }
 
+    /// 广播面向 GUI 的全局事件（例如 MCP 写操作提醒），即使主 GUI 尚未订阅
+    /// Traffic/Logs 主题也能收到。
+    pub fn broadcast_gui_realtime(&self, event: RealtimeEvent) {
+        let connections = self.connections.lock().unwrap();
+        if connections.is_empty() {
+            return;
+        }
+        let primary = *self.primary.lock().unwrap();
+        let subscriptions = self.subscriptions.lock().unwrap();
+        let mut delivered = HashSet::new();
+        if let Some(primary_id) = primary
+            && let Some(handle) = connections.get(&primary_id)
+        {
+            let _ = handle
+                .writer_tx
+                .try_send(ClientMessage::RealtimeBatch(vec![event.clone()]));
+            delivered.insert(primary_id);
+        }
+        for (&conn_id, handle) in connections.iter() {
+            if delivered.contains(&conn_id) || !subscriptions.contains_key(&conn_id) {
+                continue;
+            }
+            let _ = handle
+                .writer_tx
+                .try_send(ClientMessage::RealtimeBatch(vec![event.clone()]));
+        }
+    }
     /// 记录某连接的实时订阅。backend 在处理 `StartRealtime` 时调用。
     pub fn set_subscriptions(&self, conn_id: u64, topics: Vec<RealtimeTopic>) {
         self.subscriptions
@@ -397,7 +424,10 @@ fn event_topic(event: &RealtimeEvent) -> Option<RealtimeTopic> {
         RealtimeEvent::Memory(_) => RealtimeTopic::Memory,
         RealtimeEvent::Connections(_) => RealtimeTopic::Connections,
         RealtimeEvent::Log(_) => RealtimeTopic::Logs,
-        RealtimeEvent::Reconnecting { .. } => return None,
+        RealtimeEvent::Reconnecting { .. }
+        | RealtimeEvent::McpActivity(_)
+        | RealtimeEvent::McpAuthPending(_)
+        | RealtimeEvent::McpClientsUpdated(_) => return None,
     })
 }
 
@@ -619,8 +649,7 @@ mod tests {
             .set_read_timeout(Some(std::time::Duration::from_secs(2)))
             .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while server.connections.lock().unwrap().is_empty()
-            && std::time::Instant::now() < deadline
+        while server.connections.lock().unwrap().is_empty() && std::time::Instant::now() < deadline
         {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
