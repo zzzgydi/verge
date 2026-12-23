@@ -4,7 +4,7 @@ pub mod optimization;
 pub mod pipeline_beam;
 pub mod telemetry;
 
-use super::components::{PageHeader, status_pill, tag_pill};
+use super::components::{PageHeader, full_bleed_topbar, status_pill, tag_pill};
 use crate::appearance::{self, metrics};
 use crate::domain::{ProfileSource, ProxyGroup, RunMode};
 use crate::optimization::Severity;
@@ -16,9 +16,10 @@ use crate::{
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, Size as ComponentSize,
-    StyledExt as _,
+    StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
+    notification::Notification,
     scroll::ScrollableElement as _,
     spinner::Spinner,
     switch::Switch,
@@ -777,78 +778,71 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
         .min_h_0()
         .w_full()
         .child(
-            div()
-                .debug_selector(|| "home-topbar".into())
-                .w_full()
-                .flex_shrink_0()
-                .px(px(20.))
-                .py(px(12.))
-                .border_b_1()
-                .border_color(hairline)
-                .child(
-                    PageHeader::new(tr(lang, "home.title"))
-                        .title_suffix(core_badge)
-                        .child(crate::kubai_icons::attach_kubai_button_icon(
-                            Button::new("home-health-check")
-                                .debug_selector(|| "home-health-check".into())
-                                .small()
-                                .primary()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_optimization(false, window, cx);
-                                    let stale =
-                                        this.state.optimization.report.as_ref().is_some_and(
-                                            |report| {
-                                                report
-                                                    .findings
-                                                    .iter()
-                                                    .any(|finding| finding.code == "stale")
-                                            },
-                                        );
-                                    if !this.state.optimization.busy()
-                                        && !this.is_pending(&["optimization_write"])
-                                        && (this.state.optimization.report.is_none() || stale)
-                                    {
-                                        this.dispatch(
-                                            UiAction::Optimization(
-                                                crate::optimization::Command::Check,
-                                            ),
-                                            cx,
-                                        );
-                                        this.sync_form_inputs(window, cx);
-                                    }
-                                })),
-                            view.kubai_icons.clone(),
-                            crate::kubai_icons::KubaiIconSlot::Toolbar(
-                                crate::kubai_icons::ToolbarIconSlot::HomeDiagnostics,
-                            ),
-                            crate::kubai_icons::KubaiLineIcon::Sparkles,
-                            px(14.),
-                            Some(tr(lang, "optimization.check").into()),
-                            view.state.connection_notice.is_some(),
-                            false,
-                        ))
-                        .child(crate::kubai_icons::attach_kubai_button_icon(
-                            Button::new("refresh-home")
-                                .ghost()
-                                .small()
-                                .w(px(metrics::COMPACT_CONTROL))
-                                .h(px(metrics::COMPACT_CONTROL))
-                                .accessibility_label(tr(lang, "common.refresh"))
-                                .tooltip(tr(lang, "common.refresh"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.dispatch(UiAction::RefreshHome, cx)
-                                })),
-                            view.kubai_icons.clone(),
-                            crate::kubai_icons::KubaiIconSlot::Toolbar(
-                                crate::kubai_icons::ToolbarIconSlot::HomeRefresh,
-                            ),
-                            crate::kubai_icons::KubaiLineIcon::RotateCw,
-                            px(14.),
-                            None,
-                            false,
-                            view.is_pending(&["runtime_settings", "mode", "system_proxy"]),
-                        )),
-                ),
+            full_bleed_topbar("home-topbar", hairline).child(
+                PageHeader::new(tr(lang, "home.title"))
+                    .title_suffix(core_badge)
+                    .child(crate::kubai_icons::attach_kubai_button_icon(
+                        Button::new("home-health-check")
+                            .debug_selector(|| "home-health-check".into())
+                            .small()
+                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .primary()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_optimization(false, window, cx);
+                                let stale =
+                                    this.state
+                                        .optimization
+                                        .report
+                                        .as_ref()
+                                        .is_some_and(|report| {
+                                            report
+                                                .findings
+                                                .iter()
+                                                .any(|finding| finding.code == "stale")
+                                        });
+                                if !this.state.optimization.busy()
+                                    && !this.is_pending(&["optimization_write"])
+                                    && (this.state.optimization.report.is_none() || stale)
+                                {
+                                    this.dispatch(
+                                        UiAction::Optimization(crate::optimization::Command::Check),
+                                        cx,
+                                    );
+                                    this.sync_form_inputs(window, cx);
+                                }
+                            })),
+                        view.kubai_icons.clone(),
+                        crate::kubai_icons::KubaiIconSlot::Toolbar(
+                            crate::kubai_icons::ToolbarIconSlot::HomeDiagnostics,
+                        ),
+                        crate::kubai_icons::KubaiLineIcon::Sparkles,
+                        px(14.),
+                        Some(tr(lang, "optimization.check").into()),
+                        view.state.connection_notice.is_some(),
+                        false,
+                    ))
+                    .child(crate::kubai_icons::attach_kubai_button_icon(
+                        Button::new("refresh-home")
+                            .ghost()
+                            .small()
+                            .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .accessibility_label(tr(lang, "common.refresh"))
+                            .tooltip(tr(lang, "common.refresh"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch(UiAction::RefreshHome, cx)
+                            })),
+                        view.kubai_icons.clone(),
+                        crate::kubai_icons::KubaiIconSlot::Toolbar(
+                            crate::kubai_icons::ToolbarIconSlot::HomeRefresh,
+                        ),
+                        crate::kubai_icons::KubaiLineIcon::RotateCw,
+                        px(14.),
+                        None,
+                        false,
+                        view.is_pending(&["runtime_settings", "mode", "system_proxy"]),
+                    )),
+            ),
         )
         .child(
             v_flex()
@@ -891,31 +885,68 @@ fn visible_route_groups(view: &MainView) -> Vec<&ProxyGroup> {
 
 fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
     let lang = view.lang();
+    let dark = cx.theme().is_dark();
     let proxy_available = view
         .state
         .runtime_settings
         .as_ref()
         .is_some_and(crate::domain::RuntimeSettings::supports_system_proxy)
         || view.state.system_proxy_enabled();
-    let port = view
-        .state
-        .runtime_settings
-        .as_ref()
-        .and_then(|settings| {
-            (settings.system_proxy_endpoint.port > 0)
-                .then_some(settings.system_proxy_endpoint.port)
-                .or_else(|| {
-                    settings
-                        .system_proxy_socks_endpoint
-                        .as_ref()
-                        .filter(|ep| ep.port > 0)
-                        .map(|ep| ep.port)
-                })
+    let listen_endpoint = view.state.runtime_settings.as_ref().and_then(|settings| {
+        if settings.system_proxy_endpoint.port > 0 {
+            Some((
+                settings.system_proxy_endpoint.host.as_str(),
+                settings.system_proxy_endpoint.port,
+            ))
+        } else {
+            settings
+                .system_proxy_socks_endpoint
+                .as_ref()
+                .filter(|ep| ep.port > 0)
+                .map(|ep| (ep.host.as_str(), ep.port))
+        }
+    });
+    let port_display = listen_endpoint
+        .map(|(host, port)| {
+            let trimmed = host.trim();
+            let unbracketed = trimmed
+                .strip_prefix('[')
+                .and_then(|value| value.strip_suffix(']'))
+                .unwrap_or(trimmed);
+            let display_host = if unbracketed.is_empty() || unbracketed == "0.0.0.0" {
+                "127.0.0.1".to_owned()
+            } else if unbracketed == "::" {
+                "[::1]".to_owned()
+            } else if unbracketed.contains(':') {
+                format!("[{unbracketed}]")
+            } else {
+                unbracketed.to_owned()
+            };
+            format!("{display_host}:{port}")
         })
-        .map(|port| format!(":{port}"))
         .unwrap_or_else(|| "—".into());
+    let proxy_env = view.state.runtime_settings.as_ref().and_then(|settings| {
+        let http = (settings.system_proxy_endpoint.port > 0).then_some((
+            settings.system_proxy_endpoint.host.as_str(),
+            settings.system_proxy_endpoint.port,
+        ));
+        let socks = settings
+            .system_proxy_socks_endpoint
+            .as_ref()
+            .filter(|endpoint| endpoint.port > 0)
+            .map(|endpoint| (endpoint.host.as_str(), endpoint.port));
+        crate::format::proxy_env_command_from_endpoints(http, socks)
+    });
+    let copy_env_disabled = proxy_env.is_none();
+    let copy_env_tooltip = proxy_env
+        .as_ref()
+        .map(|command| format!("{} · {command}", tr(lang, "proxy_env.copy")))
+        .unwrap_or_else(|| tr(lang, "proxy_env.unavailable").to_owned());
     let port_hint = tr(lang, "home.proxy_port_hint");
-    let port_accessible = format!("{} {port} · {port_hint}", tr(lang, "home.port"));
+    let port_accessible = format!(
+        "{} {port_display} · {port_hint}",
+        tr(lang, "home.listen_port")
+    );
 
     v_flex()
         .flex_1()
@@ -923,10 +954,10 @@ fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
         .px(px(20.))
         .py(px(18.))
         .justify_between()
-        .gap(px(10.))
+        .gap(px(8.))
         .child(
             h_flex()
-                .h(px(20.))
+                .h(px(18.))
                 .justify_between()
                 .items_center()
                 .gap_2()
@@ -936,38 +967,13 @@ fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
                         .font_medium()
                         .text_color(cx.theme().muted_foreground)
                         .child(tr(lang, "home.local_proxy")),
-                )
-                .child(
-                    Button::new("home-proxy-port")
-                        .debug_selector(|| "home-proxy-port".into())
-                        .ghost()
-                        .xsmall()
-                        .h(px(20.))
-                        .px(px(5.))
-                        .mr(px(-5.))
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .accessibility_label(port_accessible)
-                        .tooltip(port_hint)
-                        .child(
-                            div()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .font_features(appearance::tabular_nums())
-                                .text_xs()
-                                .line_height(px(16.))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(port),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.settings_category = SettingsCategory::Network;
-                            this.navigate(Page::Settings, cx);
-                        })),
                 ),
         )
         .child(
             v_flex()
                 .debug_selector(|| "home-controls".into())
                 .min_w_0()
+                .gap(px(8.))
                 .child(
                     h_flex()
                         .w_full()
@@ -1020,6 +1026,103 @@ fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
                                         );
                                     })),
                             ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .debug_selector(|| "home-proxy-endpoint-row".into())
+                        .w_full()
+                        .min_w_0()
+                        .h(px(28.))
+                        .px(px(8.))
+                        .gap(px(6.))
+                        .items_center()
+                        .justify_between()
+                        .rounded(px(6.))
+                        .bg(cx.theme().muted.opacity(if dark { 0.55 } else { 0.65 }))
+                        .border_1()
+                        .border_color(cx.theme().border.opacity(if dark { 0.65 } else { 0.75 }))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .line_height(px(16.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(tr(lang, "home.listen_port")),
+                        )
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    Button::new("home-proxy-port")
+                                        .debug_selector(|| "home-proxy-port".into())
+                                        .ghost()
+                                        .xsmall()
+                                        .h(px(22.))
+                                        .px(px(5.))
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .accessibility_label(port_accessible)
+                                        .tooltip(port_hint)
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .font_features(appearance::tabular_nums())
+                                                .text_xs()
+                                                .line_height(px(16.))
+                                                .font_medium()
+                                                .text_color(if listen_endpoint.is_some() {
+                                                    cx.theme().foreground
+                                                } else {
+                                                    cx.theme().muted_foreground
+                                                })
+                                                .child(port_display),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.navigate_to_settings_category(
+                                                SettingsCategory::Network,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("home-copy-proxy-env")
+                                        .debug_selector(|| "home-copy-proxy-env".into())
+                                        .ghost()
+                                        .xsmall()
+                                        .w(px(22.))
+                                        .h(px(22.))
+                                        .rounded(px(4.))
+                                        .bg(cx.theme().group_box)
+                                        .border_1()
+                                        .border_color(cx.theme().border.opacity(if dark {
+                                            0.75
+                                        } else {
+                                            0.85
+                                        }))
+                                        .icon(IconName::Copy)
+                                        .accessibility_label(tr(lang, "proxy_env.copy"))
+                                        .tooltip(copy_env_tooltip)
+                                        .disabled(copy_env_disabled)
+                                        .on_click(move |_, window, cx| {
+                                            if let Some(command) = proxy_env.clone() {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    command,
+                                                ));
+                                                window.push_notification(
+                                                    Notification::success(tr(
+                                                        lang,
+                                                        "proxy_env.copied",
+                                                    )),
+                                                    cx,
+                                                );
+                                            }
+                                        }),
+                                ),
                         ),
                 ),
         )
@@ -1110,8 +1213,7 @@ fn network_capsules(view: &MainView, cx: &mut Context<MainView>) -> impl IntoEle
                         ),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.settings_category = SettingsCategory::Network;
-                    this.navigate(Page::Settings, cx);
+                    this.navigate_to_settings_category(SettingsCategory::Network, cx);
                 }))
         }))
 }

@@ -1340,7 +1340,7 @@ mod tests {
                 command: Some(TrayCommand::CopyProxyEnv),
                 checked: None,
                 enabled: false,
-            } if label == "Copy Proxy Env"
+            } if label == "Copy Env"
         ));
 
         state.proxy_env_command = Some(
@@ -1355,7 +1355,7 @@ mod tests {
                 command: Some(TrayCommand::CopyProxyEnv),
                 checked: None,
                 enabled: true,
-            } if label == "Copy Proxy Env"
+            } if label == "Copy Env"
         ));
 
         state.language = "zh-CN".into();
@@ -1366,7 +1366,7 @@ mod tests {
                 command: Some(TrayCommand::CopyProxyEnv),
                 checked: None,
                 enabled: true,
-            } if label == "复制代理环境变量"
+            } if label == "复制环境变量"
         ));
     }
 }

@@ -30,7 +30,7 @@ use crate::{
     view::MainView,
 };
 
-use super::components::{PageHeader, status_pill, tag_pill};
+use super::components::{PageHeader, full_bleed_topbar, status_pill, tag_pill};
 use super::filters::{self, Choice, ConnectionFilter, ConnectionOutboundFilter};
 use crate::ui::Page;
 
@@ -1610,42 +1610,36 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
                 .debug_selector(|| "connections-search".into())
                 .w(px(search_width))
                 .min_w(px(110.))
+                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                 .flex_shrink(1.)
-                .child(
+                .child(gpui_kit::Styled::h(
                     Input::new(&view.filters.connection_search)
                         .small()
                         .cleanable(true)
                         .prefix(Icon::new(IconName::Search).size(px(13.))),
-                ),
+                    px(metrics::TOOLBAR_CONTROL_HEIGHT),
+                )),
         );
 
-    let topbar = div()
-        .debug_selector(|| "connections-topbar".into())
-        .w_full()
-        .flex_shrink_0()
-        .px(px(20.))
-        .py(px(12.))
-        .border_b_1()
-        .border_color(hairline)
-        .child(
-            PageHeader::new(tr(lang, "connections.title"))
-                .title_suffix(title_suffix)
-                .child(layout_switcher(
-                    view.kubai_icons.clone(),
-                    layout,
-                    compact_topbar,
-                    lang,
-                    cx,
-                ))
-                .child(pause_button(
-                    view.kubai_icons.clone(),
-                    paused,
-                    compact_topbar,
-                    lang,
-                    cx,
-                ))
-                .child(header_action),
-        );
+    let topbar = full_bleed_topbar("connections-topbar", hairline).child(
+        PageHeader::new(tr(lang, "connections.title"))
+            .title_suffix(title_suffix)
+            .child(layout_switcher(
+                view.kubai_icons.clone(),
+                layout,
+                compact_topbar,
+                lang,
+                cx,
+            ))
+            .child(pause_button(
+                view.kubai_icons.clone(),
+                paused,
+                compact_topbar,
+                lang,
+                cx,
+            ))
+            .child(header_action),
+    );
 
     let summary_band = render_summary_strip(
         tab,

@@ -175,9 +175,13 @@ impl Panel {
             cx.defer(move |cx| {
                 let _ = view.update(cx, |view, cx| {
                     if page == Page::Settings {
-                        view.settings_category = crate::pages::settings::SettingsCategory::Network;
+                        view.navigate_to_settings_category(
+                            crate::pages::settings::SettingsCategory::Network,
+                            cx,
+                        );
+                    } else {
+                        view.navigate(page, cx);
                     }
-                    view.navigate(page, cx);
                 });
             });
         }
