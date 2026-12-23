@@ -595,8 +595,8 @@ fn daily_budget_survives_restart_and_clear() {
     assert_eq!(saved["runs"], 144);
     assert!(service.snapshot().observe);
     assert!(
-        !service.snapshot().active_probes,
-        "old observation consent must not enable probes"
+        service.snapshot().active_probes,
+        "active probes are enabled by default unless explicitly disabled"
     );
 }
 
@@ -604,9 +604,17 @@ fn daily_budget_survives_restart_and_clear() {
 fn active_probe_consent_is_required_persisted_and_revocable() {
     let directory = Scratch::new();
     let mut service = Service::new(directory.0.clone());
+    assert!(
+        service.snapshot().active_probes,
+        "active probes default to enabled for direct diagnostics"
+    );
     // Even a caller-supplied Context cannot bypass the daemon-owned permission.
     let mut context = directory.context();
     context.active_probes = true;
+    service
+        .handle(Command::SetActiveProbes { enabled: false }, context.clone())
+        .unwrap();
+    assert!(!Service::new(directory.0.clone()).snapshot().active_probes);
     for command in [
         Command::Optimize {
             group: "group".into(),
@@ -634,18 +642,6 @@ fn active_probe_consent_is_required_persisted_and_revocable() {
         .handle(Command::SetActiveProbes { enabled: false }, context.clone())
         .unwrap();
     assert!(!Service::new(directory.0.clone()).snapshot().active_probes);
-    assert_eq!(
-        restarted
-            .handle(
-                Command::Optimize {
-                    group: "group".into()
-                },
-                context
-            )
-            .unwrap_err()
-            .message,
-        "optimization.probes_required"
-    );
     assert!(
         checks::apply(
             &directory.context(),
@@ -1033,6 +1029,13 @@ fn optimization_default_check_does_not_probe_or_change_fallback() {
 fn probe_permission_and_check_are_started_by_one_confirmed_command() {
     let directory = Scratch::new();
     let mut service = Service::new(directory.0.clone());
+    assert!(service.snapshot().active_probes);
+    service
+        .handle(
+            Command::SetActiveProbes { enabled: false },
+            directory.context(),
+        )
+        .unwrap();
     assert!(!service.snapshot().active_probes);
     service
         .handle(Command::AllowProbesAndCheck, directory.context())

@@ -1,4 +1,5 @@
 use crate::optimization::{Finding, Measurement, Phase, Report, Severity, Snapshot};
+use crate::ui::Page;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Next {
@@ -13,20 +14,87 @@ pub(super) enum Next {
     None,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum VisualState {
+    Running,
+    Healthy,
+    Attention,
+    Fault,
+    Ready,
+}
+
+impl VisualState {
+    pub(super) fn label_key(self) -> &'static str {
+        match self {
+            Self::Running => "health.state_running",
+            Self::Healthy => "health.state_healthy",
+            Self::Attention => "health.state_attention",
+            Self::Fault => "health.state_fault",
+            Self::Ready => "health.state_ready",
+        }
+    }
+}
+
 pub(super) struct Verdict {
     pub title: &'static str,
     pub detail: &'static str,
     pub next: Next,
     pub severity: Severity,
+    pub state: VisualState,
 }
 
-fn verdict(title: &'static str, detail: &'static str, next: Next, severity: Severity) -> Verdict {
+fn verdict(
+    title: &'static str,
+    detail: &'static str,
+    next: Next,
+    severity: Severity,
+    state: VisualState,
+) -> Verdict {
     Verdict {
         title,
         detail,
         next,
         severity,
+        state,
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum LocalAction {
+    Profiles,
+    Network,
+    Proxies,
+    Logs,
+}
+
+impl LocalAction {
+    pub(super) fn page(self) -> Page {
+        match self {
+            Self::Profiles => Page::Profiles,
+            Self::Network => Page::Settings,
+            Self::Proxies => Page::Proxies,
+            Self::Logs => Page::Logs,
+        }
+    }
+
+    pub(super) fn label_key(self) -> &'static str {
+        match self {
+            Self::Profiles => "health.open_profiles",
+            Self::Network => "health.open_network",
+            Self::Proxies => "health.open_proxies",
+            Self::Logs => "health.open_logs",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct LocalCheckItem {
+    pub code: &'static str,
+    pub label_key: &'static str,
+    pub status_key: &'static str,
+    pub detail: String,
+    pub severity: Severity,
+    pub action: Option<LocalAction>,
 }
 
 pub(super) fn finding<'a>(report: &'a Report, code: &str) -> Option<&'a Finding> {
@@ -52,18 +120,262 @@ pub(super) fn nodes(report: &Report) -> Vec<(&str, [Option<&Measurement>; 2])> {
     result
 }
 
+pub(super) fn node_samples<'a>(
+    report: &'a Report,
+    node_name: &str,
+) -> [Option<&'a Measurement>; 2] {
+    nodes(report)
+        .into_iter()
+        .find(|(name, _)| *name == node_name)
+        .map(|(_, samples)| samples)
+        .unwrap_or([None, None])
+}
+
+pub(super) fn partition_local_checks(
+    report: &Report,
+) -> (Vec<LocalCheckItem>, Vec<LocalCheckItem>) {
+    let mut alerts = Vec::new();
+    let mut passed = Vec::new();
+
+    for f in &report.findings {
+        match f.code.as_str() {
+            "profile" => match f.severity {
+                Severity::Pass => passed.push(LocalCheckItem {
+                    code: "profile",
+                    label_key: "optimization.profile",
+                    status_key: "health.profile_ok",
+                    detail: String::new(),
+                    severity: Severity::Pass,
+                    action: None,
+                }),
+                _ => alerts.push(LocalCheckItem {
+                    code: "profile",
+                    label_key: "optimization.profile",
+                    status_key: "health.profile_missing",
+                    detail: String::new(),
+                    severity: Severity::Warning,
+                    action: Some(LocalAction::Profiles),
+                }),
+            },
+            "core" => match f.severity {
+                Severity::Pass => passed.push(LocalCheckItem {
+                    code: "core",
+                    label_key: "optimization.core",
+                    status_key: "health.core_ok",
+                    detail: String::new(),
+                    severity: Severity::Pass,
+                    action: None,
+                }),
+                _ => alerts.push(LocalCheckItem {
+                    code: "core",
+                    label_key: "optimization.core",
+                    status_key: "health.core_unreachable",
+                    detail: String::new(),
+                    severity: Severity::Warning,
+                    action: None,
+                }),
+            },
+            "system_proxy" => match f.severity {
+                Severity::Pass => passed.push(LocalCheckItem {
+                    code: "system_proxy",
+                    label_key: "optimization.system_proxy",
+                    status_key: "health.proxy_ok",
+                    detail: String::new(),
+                    severity: Severity::Pass,
+                    action: None,
+                }),
+                Severity::Notice => passed.push(LocalCheckItem {
+                    code: "system_proxy",
+                    label_key: "optimization.system_proxy",
+                    status_key: "health.proxy_unmanaged",
+                    detail: String::new(),
+                    severity: Severity::Pass,
+                    action: None,
+                }),
+                Severity::Warning => alerts.push(LocalCheckItem {
+                    code: "system_proxy",
+                    label_key: "optimization.system_proxy",
+                    status_key: "health.proxy_different",
+                    detail: String::new(),
+                    severity: Severity::Warning,
+                    action: Some(LocalAction::Network),
+                }),
+                Severity::Unknown => {}
+            },
+            "tun" => match f.severity {
+                Severity::Warning => alerts.push(LocalCheckItem {
+                    code: "tun",
+                    label_key: "optimization.tun",
+                    status_key: "health.tun_disconnected",
+                    detail: String::new(),
+                    severity: Severity::Warning,
+                    action: Some(LocalAction::Network),
+                }),
+                Severity::Notice | Severity::Pass => passed.push(LocalCheckItem {
+                    code: "tun",
+                    label_key: "optimization.tun",
+                    status_key: "health.tun_ok",
+                    detail: String::new(),
+                    severity: Severity::Pass,
+                    action: None,
+                }),
+                Severity::Unknown => {}
+            },
+            "helper" => match f.severity {
+                Severity::Warning => alerts.push(LocalCheckItem {
+                    code: "helper",
+                    label_key: "optimization.helper",
+                    status_key: match f.detail.as_str() {
+                        "missing" => "health.helper_missing",
+                        "incompatible" => "health.helper_incompatible",
+                        _ => "health.helper_issue",
+                    },
+                    detail: String::new(),
+                    severity: Severity::Warning,
+                    action: Some(LocalAction::Network),
+                }),
+                Severity::Pass => passed.push(LocalCheckItem {
+                    code: "helper",
+                    label_key: "optimization.helper",
+                    status_key: "health.helper_ready",
+                    detail: String::new(),
+                    severity: Severity::Pass,
+                    action: None,
+                }),
+                Severity::Notice => passed.push(LocalCheckItem {
+                    code: "helper",
+                    label_key: "optimization.helper",
+                    status_key: if f.detail == "incompatible" {
+                        "health.helper_incompatible"
+                    } else {
+                        "health.helper_optional"
+                    },
+                    detail: String::new(),
+                    severity: Severity::Pass,
+                    action: None,
+                }),
+                Severity::Unknown => {}
+            },
+            "config_audit" => match f.severity {
+                Severity::Warning => alerts.push(LocalCheckItem {
+                    code: "config_audit",
+                    label_key: "optimization.config_audit",
+                    status_key: "health.config_audit_warning",
+                    detail: f.detail.clone(),
+                    severity: Severity::Warning,
+                    action: Some(LocalAction::Profiles),
+                }),
+                Severity::Notice if !f.detail.is_empty() && f.detail != "clean" => {
+                    alerts.push(LocalCheckItem {
+                        code: "config_audit",
+                        label_key: "optimization.config_audit",
+                        status_key: "health.config_audit_notice",
+                        detail: f.detail.clone(),
+                        severity: Severity::Notice,
+                        action: Some(LocalAction::Profiles),
+                    })
+                }
+                Severity::Pass | Severity::Notice => passed.push(LocalCheckItem {
+                    code: "config_audit",
+                    label_key: "optimization.config_audit",
+                    status_key: "health.config_audit_clean",
+                    detail: String::new(),
+                    severity: Severity::Pass,
+                    action: None,
+                }),
+                Severity::Unknown => {}
+            },
+            "logs" => match f.severity {
+                Severity::Warning => alerts.push(LocalCheckItem {
+                    code: "logs",
+                    label_key: "optimization.logs",
+                    status_key: "health.logs_errors",
+                    detail: f.detail.clone(),
+                    severity: Severity::Warning,
+                    action: Some(LocalAction::Logs),
+                }),
+                Severity::Notice | Severity::Pass => passed.push(LocalCheckItem {
+                    code: "logs",
+                    label_key: "optimization.logs",
+                    status_key: "health.logs_clean",
+                    detail: String::new(),
+                    severity: Severity::Pass,
+                    action: None,
+                }),
+                Severity::Unknown => {}
+            },
+            "dns" if f.severity == Severity::Notice || f.severity == Severity::Pass => {
+                passed.push(LocalCheckItem {
+                    code: "dns",
+                    label_key: "optimization.dns",
+                    status_key: "health.dns_enabled",
+                    detail: String::new(),
+                    severity: Severity::Pass,
+                    action: None,
+                });
+            }
+            "direct_mode" => alerts.push(LocalCheckItem {
+                code: "direct_mode",
+                label_key: "optimization.routes",
+                status_key: "health.direct_mode_note",
+                detail: String::new(),
+                severity: Severity::Notice,
+                action: Some(LocalAction::Network),
+            }),
+            "routes" if f.severity == Severity::Unknown => alerts.push(LocalCheckItem {
+                code: "routes",
+                label_key: "optimization.routes",
+                status_key: "health.routes_missing",
+                detail: String::new(),
+                severity: Severity::Notice,
+                action: Some(LocalAction::Proxies),
+            }),
+            "probes_disabled" => alerts.push(LocalCheckItem {
+                code: "probes_disabled",
+                label_key: "health.active_probes",
+                status_key: "health.probes_off_note",
+                detail: String::new(),
+                severity: Severity::Notice,
+                action: None,
+            }),
+            _ => {}
+        }
+    }
+
+    (alerts, passed)
+}
+
 pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
     use Next::*;
     use Severity::*;
+    use VisualState::*;
     match snapshot.phase {
         Phase::Checking => {
-            return verdict("health.checking", "health.checking_detail", None, Notice);
+            return verdict(
+                "health.checking",
+                "health.checking_detail",
+                None,
+                Notice,
+                Running,
+            );
         }
         Phase::Optimizing => {
-            return verdict("health.comparing", "health.comparing_detail", None, Notice);
+            return verdict(
+                "health.comparing",
+                "health.comparing_detail",
+                None,
+                Notice,
+                Running,
+            );
         }
         Phase::Verifying => {
-            return verdict("health.verifying", "health.verifying_detail", None, Notice);
+            return verdict(
+                "health.verifying",
+                "health.verifying_detail",
+                None,
+                Notice,
+                Running,
+            );
         }
         Phase::Idle => {}
     }
@@ -83,6 +395,7 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
             "health.uncertain_detail",
             Proxies,
             Warning,
+            Fault,
         );
     }
     let Some(r) = &snapshot.report else {
@@ -92,15 +405,28 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
                 "health.incomplete_detail",
                 Check,
                 Unknown,
+                Attention,
             );
         }
-        return verdict("health.ready", "health.ready_detail", Check, Notice);
+        return verdict("health.ready", "health.ready_detail", Check, Notice, Ready);
     };
     if r.cancelled {
-        return verdict("health.cancelled", "health.cancelled_detail", Check, Notice);
+        return verdict(
+            "health.cancelled",
+            "health.cancelled_detail",
+            Check,
+            Notice,
+            Attention,
+        );
     }
     if finding(r, "stale").is_some() {
-        return verdict("health.stale", "health.stale_detail", Check, Notice);
+        return verdict(
+            "health.stale",
+            "health.stale_detail",
+            Check,
+            Notice,
+            Attention,
+        );
     }
     if finding(r, "profile").is_some_and(|f| f.severity == Unknown) {
         return verdict(
@@ -108,6 +434,7 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
             "health.no_profile_detail",
             Profiles,
             Warning,
+            Fault,
         );
     }
     if finding(r, "core").is_some_and(|f| f.severity == Warning) {
@@ -116,6 +443,7 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
             "health.core_down_detail",
             Check,
             Warning,
+            Fault,
         );
     }
     if finding(r, "system_proxy").is_some_and(|f| f.severity == Warning) {
@@ -124,6 +452,7 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
             "health.proxy_mismatch_detail",
             Network,
             Warning,
+            Fault,
         );
     }
     if finding(r, "tun").is_some_and(|f| f.severity == Warning) {
@@ -132,6 +461,7 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
             "health.tun_problem_detail",
             Network,
             Warning,
+            Fault,
         );
     }
     if finding(r, "helper").is_some_and(|f| f.severity == Warning) {
@@ -140,6 +470,7 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
             "health.tun_problem_detail",
             Network,
             Warning,
+            Fault,
         );
     }
     if finding(r, "config_audit").is_some_and(|f| f.severity == Warning) {
@@ -148,6 +479,7 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
             "health.config_problem_detail",
             Profiles,
             Warning,
+            Fault,
         );
     }
     if finding(r, "check_failed").is_some() || snapshot.error.is_some() {
@@ -156,6 +488,7 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
             "health.incomplete_detail",
             Check,
             Unknown,
+            Attention,
         );
     }
     if r.plan.is_some() {
@@ -164,10 +497,17 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
             "health.candidate_detail",
             Review,
             Notice,
+            Attention,
         );
     }
     if r.outcome.as_deref() == Some("optimization.applied") {
-        return verdict("health.switched", "health.switched_detail", None, Pass);
+        return verdict(
+            "health.switched",
+            "health.switched_detail",
+            None,
+            Pass,
+            Healthy,
+        );
     }
     if matches!(
         r.outcome.as_deref(),
@@ -178,6 +518,7 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
             "health.not_fixed_detail",
             Compare,
             Warning,
+            Fault,
         );
     }
     match r.outcome.as_deref() {
@@ -187,6 +528,7 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
                 "health.no_candidate_detail",
                 Proxies,
                 Warning,
+                Fault,
             );
         }
         Some("optimization.inconclusive") => {
@@ -195,6 +537,7 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
                 "health.insufficient_detail",
                 Check,
                 Notice,
+                Attention,
             );
         }
         _ => {}
@@ -210,6 +553,7 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
             "health.probe_problem_detail",
             if r.groups.is_empty() { Check } else { Compare },
             Warning,
+            Fault,
         );
     }
     if finding(r, "logs").is_some_and(|f| f.severity == Warning) {
@@ -218,10 +562,17 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
             "health.log_problem_detail",
             Logs,
             Warning,
+            Attention,
         );
     }
     if finding(r, "direct_mode").is_some() {
-        return verdict("health.direct", "health.direct_detail", Network, Notice);
+        return verdict(
+            "health.direct",
+            "health.direct_detail",
+            Network,
+            Notice,
+            Attention,
+        );
     }
     if finding(r, "probes_disabled").is_some() {
         return verdict(
@@ -229,6 +580,7 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
             "health.local_only_detail",
             Probe,
             Notice,
+            Attention,
         );
     }
     let measured = nodes(r);
@@ -248,6 +600,7 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
             },
             None,
             Pass,
+            Healthy,
         );
     }
     verdict(
@@ -255,21 +608,8 @@ pub(super) fn summarize(snapshot: &Snapshot) -> Verdict {
         "health.incomplete_detail",
         Check,
         Unknown,
+        Attention,
     )
-}
-
-pub(super) fn row_text(code: &str, severity: Option<Severity>) -> &'static str {
-    match (code, severity) {
-        (_, None) => "health.waiting",
-        ("profile", Some(Severity::Pass)) => "health.profile_ok",
-        ("profile", _) => "health.profile_missing",
-        ("core", Some(Severity::Pass)) => "health.core_ok",
-        ("core", _) => "health.core_unreachable",
-        ("system_proxy", Some(Severity::Pass)) => "health.proxy_ok",
-        ("system_proxy", Some(Severity::Notice)) => "health.proxy_unmanaged",
-        ("system_proxy", Some(Severity::Warning)) => "health.proxy_different",
-        _ => "health.unread",
-    }
 }
 
 #[cfg(test)]
@@ -448,5 +788,52 @@ mod tests {
             detail: String::new(),
         });
         assert_eq!(summarize(&s).next, Next::Check);
+    }
+
+    #[test]
+    fn dynamic_local_checks_pin_tun_helper_config_and_log_alerts_above_passed_baseline() {
+        let report = Report {
+            findings: vec![
+                Finding {
+                    code: "profile".into(),
+                    severity: Severity::Pass,
+                    detail: String::new(),
+                },
+                Finding {
+                    code: "core".into(),
+                    severity: Severity::Pass,
+                    detail: String::new(),
+                },
+                Finding {
+                    code: "system_proxy".into(),
+                    severity: Severity::Pass,
+                    detail: String::new(),
+                },
+                Finding {
+                    code: "tun".into(),
+                    severity: Severity::Warning,
+                    detail: String::new(),
+                },
+                Finding {
+                    code: "config_audit".into(),
+                    severity: Severity::Warning,
+                    detail: "fake-ip conflict".into(),
+                },
+                Finding {
+                    code: "logs".into(),
+                    severity: Severity::Warning,
+                    detail: "4".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let (alerts, passed) = partition_local_checks(&report);
+        let alert_codes: Vec<&str> = alerts.iter().map(|item| item.code).collect();
+        let passed_codes: Vec<&str> = passed.iter().map(|item| item.code).collect();
+        assert_eq!(alert_codes, vec!["tun", "config_audit", "logs"]);
+        assert_eq!(passed_codes, vec!["profile", "core", "system_proxy"]);
+        assert_eq!(alerts[0].action, Some(LocalAction::Network));
+        assert_eq!(alerts[1].action, Some(LocalAction::Profiles));
+        assert_eq!(alerts[2].action, Some(LocalAction::Logs));
     }
 }

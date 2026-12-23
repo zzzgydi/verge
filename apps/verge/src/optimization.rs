@@ -98,20 +98,40 @@ pub struct Report {
     pub explanation: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) fn default_active_probes() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Snapshot {
     pub revision: u64,
     pub phase: Phase,
     pub report: Option<Report>,
     pub history: Vec<Report>,
     pub observe: bool,
-    #[serde(default)]
+    #[serde(default = "default_active_probes")]
     pub active_probes: bool,
     pub error: Option<String>,
     #[serde(default)]
     pub failover_policy: FailoverPolicy,
     #[serde(default)]
     pub failover_history: Vec<FailoverEvent>,
+}
+
+impl Default for Snapshot {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            phase: Phase::default(),
+            report: None,
+            history: Vec::new(),
+            observe: false,
+            active_probes: default_active_probes(),
+            error: None,
+            failover_policy: FailoverPolicy::default(),
+            failover_history: Vec::new(),
+        }
+    }
 }
 
 impl Snapshot {

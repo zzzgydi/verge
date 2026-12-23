@@ -1,4 +1,4 @@
-use super::{Panel, Tab};
+use super::{Panel, SubView};
 use crate::{
     i18n::Lang,
     optimization::{Command, Finding, Measurement, Report, Severity, Snapshot},
@@ -6,7 +6,7 @@ use crate::{
     view::MainView,
 };
 use gpui_kit::component::Root;
-use gpui_kit::{AppContext as _, ElementId, Modifiers, TestAppContext, px, size};
+use gpui_kit::{AppContext as _, Modifiers, TestAppContext, px, size};
 use std::{cell::RefCell, rc::Rc, sync::mpsc};
 
 #[gpui_kit::test]
@@ -52,9 +52,10 @@ fn comparison_does_not_guess_a_group_or_reuse_another_reports_choice(cx: &mut Te
     let panel = holder.borrow().clone().unwrap();
     cx.simulate_resize(size(px(960.), px(640.)));
     cx.run_until_parked();
-    let primary = cx.debug_bounds("health-primary").unwrap();
-    cx.simulate_click(primary.center(), Modifiers::default());
-    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("health-primary").is_none(),
+        "inline comparison should own the single primary CTA"
+    );
     let compare = cx.debug_bounds("health-optimize").unwrap();
     cx.simulate_click(compare.center(), Modifiers::default());
     cx.run_until_parked();
@@ -95,7 +96,10 @@ fn comparison_does_not_guess_a_group_or_reuse_another_reports_choice(cx: &mut Te
 
 #[gpui_kit::test]
 fn failed_preferences_show_errors_and_a_sole_report_can_be_cleared(cx: &mut TestAppContext) {
-    cx.update(gpui_kit::init);
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
     let (tx, rx) = mpsc::sync_channel(32);
     let holder = Rc::new(RefCell::new(None));
     let slot = holder.clone();
@@ -118,19 +122,18 @@ fn failed_preferences_show_errors_and_a_sole_report_can_be_cleared(cx: &mut Test
         root
     });
     let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(960.), px(640.)));
     cx.run_until_parked();
-    let tab = cx.debug_bounds("health-tab-2").unwrap();
-    cx.simulate_click(tab.center(), Modifiers::default());
+    let settings = cx.debug_bounds("health-subview-settings").unwrap();
+    cx.simulate_click(settings.center(), Modifiers::default());
     cx.run_until_parked();
-    let enable = cx.update(|window, _| {
-        gpui_kit::base::test_support::snapshots(window)
-            .into_iter()
-            .find(|e| e.visible() && e.path().contains(&ElementId::from("health-observe")))
-            .unwrap()
-            .bounds()
-    });
+    let enable = cx.debug_bounds("health-observe").unwrap();
     cx.simulate_click(enable.center(), Modifiers::default());
     cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("health-subview-back").is_some(),
+        "toggling a setting stays inside the settings subview"
+    );
     let request = rx.try_recv().unwrap();
     assert!(matches!(
         request.request,
@@ -152,8 +155,11 @@ fn failed_preferences_show_errors_and_a_sole_report_can_be_cleared(cx: &mut Test
     cx.run_until_parked();
     assert!(cx.debug_bounds("health-operation-error").is_some());
     assert!(!cx.update(|_, cx| view.read(cx).state.optimization.observe));
-    let tab = cx.debug_bounds("health-tab-1").unwrap();
-    cx.simulate_click(tab.center(), Modifiers::default());
+    let back = cx.debug_bounds("health-subview-back").unwrap();
+    cx.simulate_click(back.center(), Modifiers::default());
+    cx.run_until_parked();
+    let history = cx.debug_bounds("health-subview-history").unwrap();
+    cx.simulate_click(history.center(), Modifiers::default());
     cx.run_until_parked();
     assert!(cx.debug_bounds("health-operation-error").is_some());
     let clear = cx.debug_bounds("health-clear").unwrap();
@@ -206,7 +212,7 @@ fn historical_terminal_failure_keeps_the_incomplete_verdict(cx: &mut TestAppCont
     };
     let (_, cx) = cx.add_window_view(|window, cx| {
         let panel = cx.new(|_| Panel {
-            tab: Tab::History,
+            subview: SubView::History,
             snapshot: Snapshot {
                 history: vec![report],
                 ..Default::default()
@@ -225,4 +231,119 @@ fn historical_terminal_failure_keeps_the_incomplete_verdict(cx: &mut TestAppCont
                 })
             })
     }));
+}
+
+#[gpui_kit::test]
+fn direct_check_runs_without_consent_wall_and_probes_toggle_in_place(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, rx) = mpsc::sync_channel(32);
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        view.update(cx, |v, _| {
+            v.state
+                .daemon_capabilities
+                .push(crate::optimization::CAPABILITY.into());
+            assert!(v.state.optimization.active_probes);
+        });
+        let root = Root::new(view.clone(), window, cx);
+        window.defer(cx, move |w, cx| {
+            view.update(cx, |v, cx| v.open_optimization(false, w, cx))
+        });
+        root
+    });
+    cx.simulate_resize(size(px(960.), px(640.)));
+    cx.run_until_parked();
+    let primary = cx.debug_bounds("health-primary").unwrap();
+    cx.simulate_click(primary.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(matches!(
+        rx.try_recv().unwrap().request,
+        UiRequest::Optimization(Command::Check)
+    ));
+    assert!(rx.try_recv().is_err());
+}
+
+#[gpui_kit::test]
+fn healthy_report_with_manual_groups_exposes_secondary_compare_action(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let healthy_with_groups = Report {
+        id: 1,
+        groups: vec!["Proxy".into(), "Media".into()],
+        measurements: (0..2)
+            .map(|target| Measurement {
+                node: "HK-01".into(),
+                target,
+                delay_ms: Some(42),
+                captured_at: 1,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let panel = cx.new(|_| Panel {
+            snapshot: Snapshot {
+                active_probes: true,
+                report: Some(healthy_with_groups),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        Root::new(panel, window, cx)
+    });
+    cx.simulate_resize(size(px(450.), px(720.)));
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("health-primary").is_some());
+    let compare_btn = cx
+        .debug_bounds("health-open-compare")
+        .expect("healthy report with manual groups must show secondary compare button");
+    assert!(cx.debug_bounds("health-group-picker").is_none());
+
+    cx.simulate_click(compare_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("health-group-picker").is_some());
+    assert!(cx.debug_bounds("health-optimize").is_some());
+}
+
+#[gpui_kit::test]
+fn healthy_report_without_manual_groups_hides_secondary_compare_action(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let healthy_no_groups = Report {
+        id: 1,
+        groups: Vec::new(),
+        measurements: (0..2)
+            .map(|target| Measurement {
+                node: "HK-01".into(),
+                target,
+                delay_ms: Some(42),
+                captured_at: 1,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let panel = cx.new(|_| Panel {
+            snapshot: Snapshot {
+                active_probes: true,
+                report: Some(healthy_no_groups),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        Root::new(panel, window, cx)
+    });
+    cx.simulate_resize(size(px(450.), px(720.)));
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("health-primary").is_some());
+    assert!(cx.debug_bounds("health-open-compare").is_none());
 }

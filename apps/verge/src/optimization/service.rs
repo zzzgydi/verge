@@ -9,17 +9,33 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(default)]
 struct Saved {
     observe: bool,
     history: Vec<Report>,
     day: u64,
     runs: u16,
+    #[serde(default = "default_active_probes")]
     active_probes: bool,
     sample_cursor: u64,
     failover_policy: FailoverPolicy,
     failover_history: Vec<FailoverEvent>,
+}
+
+impl Default for Saved {
+    fn default() -> Self {
+        Self {
+            observe: false,
+            history: Vec::new(),
+            day: 0,
+            runs: 0,
+            active_probes: default_active_probes(),
+            sample_cursor: 0,
+            failover_policy: FailoverPolicy::default(),
+            failover_history: Vec::new(),
+        }
+    }
 }
 
 struct State {

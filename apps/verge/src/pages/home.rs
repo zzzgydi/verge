@@ -1,4 +1,5 @@
 pub(crate) mod nodes;
+pub mod number_flow;
 pub mod optimization;
 pub mod pipeline_beam;
 pub mod telemetry;
@@ -14,7 +15,7 @@ use crate::{
     view::MainView,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, Size as ComponentSize,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, Size as ComponentSize,
     StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -656,7 +657,7 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
 
     let primary_latency = telemetry::resolve_primary_latency(&view.state);
     view.telemetry_kpi.update(cx, |kpi, cx| {
-        kpi.sync(lang, primary_latency, compact, cx);
+        kpi.sync(lang, primary_latency, compact, true, cx);
     });
     view.pipeline_beam.update(cx, |beam, cx| {
         beam.sync(
@@ -787,46 +788,25 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
                 .child(
                     PageHeader::new(tr(lang, "home.title"))
                         .title_suffix(core_badge)
-                        .child(
-                            Button::new("manage-profiles")
-                                .small()
-                                .outline()
-                                .label(tr(lang, "home.manage_profiles"))
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.navigate(Page::Profiles, cx)),
-                                ),
-                        )
-                        .child(
+                        .child(crate::kubai_icons::attach_kubai_button_icon(
                             Button::new("home-health-check")
                                 .debug_selector(|| "home-health-check".into())
                                 .small()
-                                .outline()
-                                .label(tr(lang, "optimization.check"))
-                                .disabled(
-                                    view.state.connection_notice.is_some()
-                                        || view.state.optimization.busy()
-                                        || view.is_pending(&["optimization_write"]),
-                                )
+                                .primary()
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_optimization(false, window, cx);
-                                    this.dispatch(
-                                        UiAction::Optimization(crate::optimization::Command::Check),
-                                        cx,
-                                    );
-                                    this.sync_form_inputs(window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("home-health-optimize")
-                                .debug_selector(|| "home-health-optimize".into())
-                                .small()
-                                .primary()
-                                .label(tr(lang, "optimization.optimize"))
-                                .disabled(view.state.connection_notice.is_some())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_optimization(true, window, cx);
+                                    let stale =
+                                        this.state.optimization.report.as_ref().is_some_and(
+                                            |report| {
+                                                report
+                                                    .findings
+                                                    .iter()
+                                                    .any(|finding| finding.code == "stale")
+                                            },
+                                        );
                                     if !this.state.optimization.busy()
-                                        && this.state.optimization.report.is_none()
+                                        && !this.is_pending(&["optimization_write"])
+                                        && (this.state.optimization.report.is_none() || stale)
                                     {
                                         this.dispatch(
                                             UiAction::Optimization(
@@ -837,7 +817,16 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
                                         this.sync_form_inputs(window, cx);
                                     }
                                 })),
-                        )
+                            view.kubai_icons.clone(),
+                            crate::kubai_icons::KubaiIconSlot::Toolbar(
+                                crate::kubai_icons::ToolbarIconSlot::HomeDiagnostics,
+                            ),
+                            crate::kubai_icons::KubaiLineIcon::Sparkles,
+                            px(14.),
+                            Some(tr(lang, "optimization.check").into()),
+                            view.state.connection_notice.is_some(),
+                            false,
+                        ))
                         .child(crate::kubai_icons::attach_kubai_button_icon(
                             Button::new("refresh-home")
                                 .ghost()
@@ -902,19 +891,31 @@ fn visible_route_groups(view: &MainView) -> Vec<&ProxyGroup> {
 
 fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
     let lang = view.lang();
-    let proxy_available =
-        view.state.runtime_settings.is_some() || view.state.system_proxy_enabled();
+    let proxy_available = view
+        .state
+        .runtime_settings
+        .as_ref()
+        .is_some_and(crate::domain::RuntimeSettings::supports_system_proxy)
+        || view.state.system_proxy_enabled();
     let port = view
         .state
         .runtime_settings
         .as_ref()
-        .map(|settings| format!(":{}", settings.system_proxy_endpoint.port))
+        .and_then(|settings| {
+            (settings.system_proxy_endpoint.port > 0)
+                .then_some(settings.system_proxy_endpoint.port)
+                .or_else(|| {
+                    settings
+                        .system_proxy_socks_endpoint
+                        .as_ref()
+                        .filter(|ep| ep.port > 0)
+                        .map(|ep| ep.port)
+                })
+        })
+        .map(|port| format!(":{port}"))
         .unwrap_or_else(|| "—".into());
-    let proxy_desc = if view.state.system_proxy_enabled() {
-        tr(lang, "home.system_proxy_on_desc")
-    } else {
-        tr(lang, "home.system_proxy_off_desc")
-    };
+    let port_hint = tr(lang, "home.proxy_port_hint");
+    let port_accessible = format!("{} {port} · {port_hint}", tr(lang, "home.port"));
 
     v_flex()
         .flex_1()
@@ -925,7 +926,7 @@ fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
         .gap(px(10.))
         .child(
             h_flex()
-                .h(px(18.))
+                .h(px(20.))
                 .justify_between()
                 .items_center()
                 .gap_2()
@@ -937,19 +938,36 @@ fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
                         .child(tr(lang, "home.local_proxy")),
                 )
                 .child(
-                    div()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .font_features(appearance::tabular_nums())
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(port),
+                    Button::new("home-proxy-port")
+                        .debug_selector(|| "home-proxy-port".into())
+                        .ghost()
+                        .xsmall()
+                        .h(px(20.))
+                        .px(px(5.))
+                        .mr(px(-5.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .accessibility_label(port_accessible)
+                        .tooltip(port_hint)
+                        .child(
+                            div()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .font_features(appearance::tabular_nums())
+                                .text_xs()
+                                .line_height(px(16.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(port),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings_category = SettingsCategory::Network;
+                            this.navigate(Page::Settings, cx);
+                        })),
                 ),
         )
         .child(
             v_flex()
                 .debug_selector(|| "home-controls".into())
                 .min_w_0()
-                .gap(px(5.))
                 .child(
                     h_flex()
                         .w_full()
@@ -1003,14 +1021,6 @@ fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
                                     })),
                             ),
                         ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .line_height(px(16.))
-                        .truncate()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(proxy_desc),
                 ),
         )
         .child(network_capsules(view, cx))
@@ -1505,10 +1515,23 @@ fn routes_column(view: &MainView, groups: &[&ProxyGroup], cx: &mut Context<MainV
                         .xsmall()
                         .ghost()
                         .h(px(20.))
-                        .label(tr(lang, "home.all_proxies"))
-                        .icon(IconName::ChevronRight)
                         .accessibility_label(tr(lang, "proxies.title"))
                         .tooltip(tr(lang, "proxies.title"))
+                        .child(
+                            div()
+                                .debug_selector(|| "home-view-routes-label".into())
+                                .min_w_0()
+                                .whitespace_nowrap()
+                                .child(tr(lang, "home.all_proxies")),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "home-view-routes-icon".into())
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(Icon::new(IconName::ChevronRight).xsmall()),
+                        )
                         .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Proxies, cx))),
                 ),
         )
@@ -1747,7 +1770,7 @@ fn ai_optimization_rail_button(view: &MainView, cx: &mut Context<MainView>) -> i
         } else {
             cx.theme().primary
         })
-        .accessibility_label(tr(lang, "optimization.details"))
+        .accessibility_label(tr(lang, "health.title"))
         .on_click(cx.listener(|this, _, window, cx| {
             this.open_optimization(false, window, cx);
         }));
@@ -1904,7 +1927,7 @@ fn optimization_popover_card(
                                 .text_xs()
                                 .font_medium()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(tr(lang, "optimization.title")),
+                                .child(tr(lang, "health.title")),
                         ),
                 )
                 .child(
@@ -1938,7 +1961,7 @@ fn optimization_popover_card(
                                 .xsmall()
                                 .ghost()
                                 .label(tr(lang, "home.optimization_view_report"))
-                                .icon(IconName::ChevronRight)
+                                .child(Icon::new(IconName::ChevronRight).xsmall())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_optimization(false, window, cx);
                                 })),
