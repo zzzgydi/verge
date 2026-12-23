@@ -64,34 +64,41 @@ pub(crate) fn resolve_proxy_env_command(
     runtime_settings.and_then(format::proxy_env_command_for_runtime)
 }
 
-pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
+pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSection {
     let lang = view.lang();
     let mut section = SettingsSection::new()
         .id("settings-network")
-        .title(tr(lang, "settings.group.network"));
+        .category(tr(lang, "settings.group.network"))
+        .title(tr(lang, "settings.group.network"))
+        .subtitle(tr(lang, "settings.group.network.desc"));
     let Some(settings) = view.state.core_network_settings.clone() else {
-        return section
-            .child(super::super::skeleton_rows(4))
-            .into_any_element();
+        return section.notice(super::super::skeleton_rows(4));
     };
     let busy = view.is_pending(&["core_network_write"]);
-    let mut rows = v_form();
-    for (id, title, description, value) in [
+    for (id, title, description, keywords, value) in [
         (
             "allow-lan",
             "network.lan",
             "network.lan.desc",
+            &["lan", "allow-lan", "局域网"][..],
             settings.allow_lan,
         ),
-        ("ipv6", "IPv6", "network.ipv6.desc", settings.ipv6),
+        (
+            "ipv6",
+            "IPv6",
+            "network.ipv6.desc",
+            &["ipv6"][..],
+            settings.ipv6,
+        ),
         (
             "unified-delay",
             "network.delay",
             "network.delay.desc",
+            &["delay", "latency", "延迟"][..],
             settings.unified_delay,
         ),
     ] {
-        rows = rows.child(
+        section = section.row(
             field()
                 .label(if title == "IPv6" {
                     title
@@ -99,6 +106,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                     tr(lang, title)
                 })
                 .description(tr(lang, description))
+                .keywords(keywords)
                 .child(
                     h_flex().justify_end().child(
                         Switch::new(id)
@@ -127,13 +135,15 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                 ),
         );
     }
-    rows = rows.child(
+    section = section.row(
         field()
             .label(tr(lang, "network.dns"))
             .description(tr(lang, "network.dns.desc"))
+            .keywords(&["dns", "override", "解析"])
             .child(
                 h_flex()
                     .justify_end()
+                    .items_center()
                     .gap_3()
                     .child(
                         Button::new("dns-options")
@@ -142,7 +152,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                             .icon(IconName::Settings)
                             .ghost()
                             .small()
-                            .h(px(crate::appearance::metrics::COMPACT_CONTROL))
+                            .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_core_network_dialog(true, window, cx)
@@ -167,65 +177,76 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
             ),
     );
     let owner = cx.entity();
-    rows = rows.child(
-        field().label(tr(lang, "network.log")).child(
-            h_flex().justify_end().child(
-                Button::new("core-log-level")
-                    .small()
-                    .h(px(crate::appearance::metrics::CONTROL))
-                    .label(settings.log_level.clone())
-                    .icon(IconName::ChevronDown)
-                    .outline()
-                    .disabled(busy)
-                    .dropdown_menu(move |menu, _, _| {
-                        let mut menu = menu;
-                        for level in ["silent", "error", "warning", "info", "debug"] {
-                            let owner = owner.clone();
-                            menu =
-                                menu.item(PopupMenuItem::new(level).on_click(move |_, _, cx| {
-                                    owner.update(cx, |this, cx| {
-                                        if let Some(mut settings) =
-                                            this.state.core_network_settings.clone()
-                                        {
-                                            settings.log_level = level.into();
-                                            this.dispatch(
-                                                UiAction::UpdateCoreNetworkSettings(settings),
-                                                cx,
-                                            );
-                                        }
-                                    });
-                                }));
-                        }
-                        menu
-                    }),
+    section = section.row(
+        field()
+            .label(tr(lang, "network.log"))
+            .keywords(&["log", "level", "日志"])
+            .child(
+                h_flex().justify_end().child(
+                    Button::new("core-log-level")
+                        .small()
+                        .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
+                        .label(settings.log_level.clone())
+                        .icon(IconName::ChevronDown)
+                        .outline()
+                        .disabled(busy)
+                        .dropdown_menu(move |menu, _, _| {
+                            let mut menu = menu;
+                            for level in ["silent", "error", "warning", "info", "debug"] {
+                                let owner = owner.clone();
+                                menu = menu.item(PopupMenuItem::new(level).on_click(
+                                    move |_, _, cx| {
+                                        owner.update(cx, |this, cx| {
+                                            if let Some(mut settings) =
+                                                this.state.core_network_settings.clone()
+                                            {
+                                                settings.log_level = level.into();
+                                                this.dispatch(
+                                                    UiAction::UpdateCoreNetworkSettings(settings),
+                                                    cx,
+                                                );
+                                            }
+                                        });
+                                    },
+                                ));
+                            }
+                            menu
+                        }),
+                ),
             ),
-        ),
     );
     let proxy_env = resolve_proxy_env_command(view.state.runtime_settings.as_ref());
     let proxy_env_tooltip = proxy_env
         .clone()
         .unwrap_or_else(|| tr(lang, "proxy_env.unavailable").to_owned());
     let copy_env_disabled = busy || proxy_env.is_none();
-    rows = rows.child(
+    section = section.row(
         field()
             .label(tr(lang, "network.port"))
             .description(tr(lang, "network.port.desc"))
+            .keywords(&[
+                "port",
+                "mixed-port",
+                "http",
+                "socks",
+                "env",
+                "端口",
+                "环境变量",
+            ])
             .child(
                 h_flex()
                     .w_full()
                     .justify_end()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .w(px(84.))
-                            .flex_shrink_0()
-                            .child(Input::new(&view.network_form.port).disabled(busy)),
-                    )
+                    .child(div().w(px(84.)).flex_shrink_0().child(gpui_kit::Styled::h(
+                        Input::new(&view.network_form.port).small().disabled(busy),
+                        px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT),
+                    )))
                     .child(
                         Button::new("save-core-port")
                             .small()
-                            .h(px(crate::appearance::metrics::CONTROL))
+                            .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
                             .label(tr(lang, "common.save"))
                             .outline()
                             .disabled(busy)
@@ -263,7 +284,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                         Button::new("copy-proxy-env")
                             .debug_selector(|| "copy-proxy-env".to_string())
                             .small()
-                            .h(px(crate::appearance::metrics::CONTROL))
+                            .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
                             .icon(IconName::Copy)
                             .label(tr(lang, "proxy_env.copy"))
                             .accessibility_label(tr(lang, "proxy_env.copy"))
@@ -283,15 +304,16 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
             ),
     );
     let controller = settings.external_controller;
-    rows = rows.child(
+    section = section.row(
         field()
             .label(tr(lang, "network.controller"))
             .description(tr(lang, "network.controller.desc"))
+            .keywords(&["controller", "api", "secret", "控制器"])
             .child(
                 h_flex().justify_end().child(
                     Button::new("external-controller-options")
                         .small()
-                        .h(px(crate::appearance::metrics::CONTROL))
+                        .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
                         .label(if controller.enabled {
                             controller.address
                         } else {
@@ -307,10 +329,11 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
             ),
     );
     if let Some(network) = &view.state.network_settings {
-        rows = rows.child(
+        section = section.row(
             field()
                 .label(tr(lang, "settings.network.tun"))
                 .description(tr(lang, "settings.network.tun.desc"))
+                .keywords(&["tun", "helper", "vpn", "虚拟网卡"])
                 .child(
                     h_flex().justify_end().child(
                         Switch::new("switch-tun")
@@ -331,8 +354,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                 ),
         );
     }
-    section = section.child(rows);
-    section.into_any_element()
+    section
 }
 
 #[cfg(test)]

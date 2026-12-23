@@ -18,7 +18,7 @@ struct ProxyDialog {
     pac: Entity<TextareaState>,
 }
 
-pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
+pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSection {
     let lang = view.lang();
     let runtime = view.state.runtime_settings.clone();
     let enabled = view.state.system_proxy_enabled();
@@ -27,14 +27,18 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
         || view.is_pending(&["system_proxy", "application_settings_write"]);
     SettingsSection::new()
         .id("settings-system-proxy")
+        .category(tr(lang, "settings.group.network"))
         .title(tr(lang, "settings.group.proxy"))
-        .child(
+        .subtitle(tr(lang, "settings.group.proxy.desc"))
+        .row(
             field()
                 .label(tr(lang, "proxy.master"))
                 .description(status_text(view, lang))
+                .keywords(&["proxy", "pac", "bypass", "guard", "绕过", "守卫"])
                 .child(
                     h_flex()
                         .justify_end()
+                        .items_center()
                         .gap_3()
                         .child(
                             Button::new("system-proxy-options")
@@ -43,6 +47,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                                 .icon(IconName::Settings)
                                 .ghost()
                                 .small()
+                                .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
                                 .disabled(busy)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_system_proxy_dialog(window, cx)
@@ -67,7 +72,6 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                         ),
                 ),
         )
-        .into_any_element()
 }
 fn status_text(view: &MainView, lang: Lang) -> String {
     if crate::identity::AppChannel::current().is_dev() {

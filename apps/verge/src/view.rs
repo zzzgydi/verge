@@ -86,6 +86,10 @@ pub struct MainView {
     pub profiles_page: pages::profiles::ProfilesPageState,
     /// 当前设置分类。
     pub settings_category: pages::settings::SettingsCategory,
+    /// 设置页顶栏跨分类搜索输入框。
+    pub settings_search: Entity<InputState>,
+    /// 离开设置页或深链直达特定分类时待清空搜索框的标记。
+    pending_clear_settings_search: bool,
     pub tailscale_form: pages::settings::tailscale::Form,
     pub network_form: pages::settings::network::NetworkForm,
     pub profile_id: Entity<InputState>,
@@ -303,6 +307,14 @@ impl MainView {
         );
         // 创建时设置尚未到达，占位文案先用英文；sync_form_inputs 会按实际语言重设。
         let lang = Lang::En;
+        let settings_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr(lang, "settings.search")));
+        let settings_search_subscription =
+            cx.subscribe(&settings_search, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
         Self {
             state: UiState::default(),
             optimization_panel: cx.new(|_| pages::home::optimization::Panel::default()),
@@ -371,6 +383,8 @@ impl MainView {
             profile_import: cx.new(|_| pages::profiles::ImportDialogState::default()),
             profiles_page: pages::profiles::ProfilesPageState::default(),
             settings_category: pages::settings::SettingsCategory::General,
+            settings_search,
+            pending_clear_settings_search: false,
             focus_handle,
             kubai_icons,
             sidebar_collapsed: false,
@@ -381,6 +395,7 @@ impl MainView {
             placeholders_lang: Some(lang),
             _subscriptions: vec![
                 log_limit_subscription,
+                settings_search_subscription,
                 column_subscription,
                 sheet_subscription,
                 kubai_icons_subscription,
@@ -401,7 +416,7 @@ impl MainView {
         search.update(cx, |input, cx| {
             input.set_placeholder(tr(lang, "proxies.search_global"), window, cx)
         });
-        let fields: [(Entity<InputState>, &'static str); 10] = [
+        let fields: [(Entity<InputState>, &'static str); 11] = [
             (self.profile_id.clone(), "placeholder.profile_id"),
             (self.profile_name.clone(), "placeholder.profile_name"),
             (
@@ -417,6 +432,7 @@ impl MainView {
                 "placeholder.settings_import_path",
             ),
             (self.global_hotkey.clone(), "placeholder.global_hotkey"),
+            (self.settings_search.clone(), "settings.search"),
             (self.filters.rule_search.clone(), "rules.search"),
             (self.filters.connection_search.clone(), "connections.search"),
             (self.filters.log_search.clone(), "logs.search"),
@@ -950,6 +966,7 @@ impl MainView {
             .state
             .providers
             .iter()
+            .filter(|provider| provider.is_updatable())
             .map(|provider| (provider.kind, provider.name.clone()))
             .collect();
         for target in targets {
@@ -1072,6 +1089,9 @@ impl MainView {
     /// 切换页面，并触发该页需要的首批数据加载。
     pub fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
         let changing_page = self.state.page != page;
+        if page != Page::Settings {
+            self.pending_clear_settings_search = true;
+        }
         if page != Page::Home {
             self.home_overlay.dismiss_all();
         }
@@ -1105,6 +1125,26 @@ impl MainView {
             self.sync_connections(cx);
         }
         self.refresh_current_page(cx);
+    }
+
+    /// 清空设置页搜索框与待清理标记。
+    pub fn clear_settings_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_clear_settings_search = false;
+        if !self.settings_search.read(cx).value().is_empty() {
+            self.settings_search
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+    }
+
+    /// 深链直达设置页特定分类，同时清空旧搜索词以避免被上次搜索过滤遮挡。
+    pub fn navigate_to_settings_category(
+        &mut self,
+        category: pages::settings::SettingsCategory,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_category = category;
+        self.pending_clear_settings_search = true;
+        self.navigate(Page::Settings, cx);
     }
 
     /// 刷新当前页；连接与日志内容走实时推送，日志页另刷新最低日志等级。
@@ -1183,15 +1223,6 @@ impl Render for MainView {
         });
         let page = self.state.page;
         let is_home = page == Page::Home;
-        let is_full_bleed = matches!(
-            page,
-            Page::Home
-                | Page::Proxies
-                | Page::Connections
-                | Page::Profiles
-                | Page::Rules
-                | Page::Logs
-        );
         if page != Page::Home
             || !window.is_window_active()
             || gpui_kit::component::WindowExt::has_active_sheet(window, cx)
@@ -1221,6 +1252,9 @@ impl Render for MainView {
         } else {
             self.log_drawer.begin_frame(window, cx);
         }
+        if page != Page::Settings || self.pending_clear_settings_search {
+            self.clear_settings_search(window, cx);
+        }
         if !is_home {
             self.pipeline_beam.update(cx, |beam, cx| {
                 beam.set_on_home(false, cx);
@@ -1236,7 +1270,7 @@ impl Render for MainView {
             Page::Connections => pages::connections::render(self, window, cx),
             Page::Rules => pages::rules::render(self, cx),
             Page::Logs => pages::logs::render(self, window, cx),
-            Page::Settings => pages::settings::render(self, cx),
+            Page::Settings => pages::settings::render(self, window, cx),
         };
 
         // Each page owns its scrollable body; shared chrome never retains page offsets.
@@ -1246,21 +1280,14 @@ impl Render for MainView {
             .flex_1()
             .min_h_0()
             .overflow_hidden()
-            .when(!is_full_bleed, |view| {
-                view.p(px(crate::appearance::metrics::PAGE_INSET))
-            })
             .when(crate::identity::AppChannel::current().is_dev(), |view| {
                 view.child(
                     div()
                         .text_xs()
-                        .when(is_full_bleed, |notice| {
-                            notice
-                                .px(px(16.))
-                                .py(px(8.))
-                                .border_b_1()
-                                .border_color(cx.theme().border)
-                        })
-                        .when(!is_full_bleed, |notice| notice.pb_2())
+                        .px(px(16.))
+                        .py(px(8.))
+                        .border_b_1()
+                        .border_color(cx.theme().border)
                         .child(tr(self.lang(), "dev.notice")),
                 )
             })
@@ -1310,6 +1337,7 @@ impl Render for MainView {
                     .child(top_drag)
                     .child(
                         v_flex()
+                            .relative()
                             .flex_1()
                             .min_h_0()
                             .w_full()
@@ -1323,28 +1351,20 @@ impl Render for MainView {
                             .when_some(self.state.connection_notice.clone(), |this, message| {
                                 this.child(
                                     div()
-                                        .when(is_full_bleed, |banner| {
-                                            banner
-                                                .px(px(16.))
-                                                .py(px(8.))
-                                                .border_b_1()
-                                                .border_color(cx.theme().border)
-                                        })
-                                        .when(!is_full_bleed, |banner| banner.px_4().pt_4())
+                                        .px(px(16.))
+                                        .py(px(8.))
+                                        .border_b_1()
+                                        .border_color(cx.theme().border)
                                         .child(Alert::warning("daemon-connection", message)),
                                 )
                             })
                             .when_some(error, |this, error| {
                                 this.child(
                                     div()
-                                        .when(is_full_bleed, |banner| {
-                                            banner
-                                                .px(px(16.))
-                                                .py(px(8.))
-                                                .border_b_1()
-                                                .border_color(cx.theme().border)
-                                        })
-                                        .when(!is_full_bleed, |banner| banner.px_4().pt_4())
+                                        .px(px(16.))
+                                        .py(px(8.))
+                                        .border_b_1()
+                                        .border_color(cx.theme().border)
                                         .child(
                                             Alert::error(
                                                 "global-operation-error",
@@ -1363,7 +1383,11 @@ impl Render for MainView {
                                         ),
                                 )
                             })
-                            .child(content_area),
+                            .child(content_area)
+                            .child(pages::components::content_pane_corner_mask(
+                                cx.theme().sidebar,
+                                px(crate::appearance::metrics::CONTENT_RADIUS),
+                            )),
                     ),
             )
     }

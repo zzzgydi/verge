@@ -4,11 +4,14 @@ mod components;
 pub(crate) mod network;
 mod system_proxy;
 pub(crate) mod tailscale;
-use crate::domain::{HelperStatus, SettingsScope, ThemePreference};
+use crate::appearance::metrics;
+use crate::domain::{ApplicationSettings, HelperStatus, SettingsScope, ThemePreference};
+use crate::kubai_icons::{KubaiIconSlot, KubaiLineIcon, kubai_line_icon};
 use crate::ui::UiAction;
-use components::{SettingsSection, field, v_form};
+use components::{SettingsSearch, SettingsSection, field, segmented_group, segmented_option};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, NumberInput},
@@ -23,7 +26,14 @@ use crate::{
     view::MainView,
 };
 
-use super::{components::PageHeader, muted};
+use super::{
+    EmptyState,
+    components::{PageHeader, full_bleed_topbar},
+    muted,
+};
+
+const SETTINGS_NAV_WIDTH: f32 = 192.;
+const SETTINGS_NARROW_BREAKPOINT: f32 = 760.;
 
 fn helper_label(lang: Lang, view: &MainView) -> String {
     match &view.state.helper_status {
@@ -48,13 +58,71 @@ pub enum SettingsCategory {
     System,
 }
 
-pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
+const CATEGORIES: [(SettingsCategory, &str, &str, KubaiLineIcon); 6] = [
+    (
+        SettingsCategory::General,
+        "settings.group.general",
+        "settings.nav.general",
+        KubaiLineIcon::Palette,
+    ),
+    (
+        SettingsCategory::Network,
+        "settings.group.network",
+        "settings.group.network",
+        KubaiLineIcon::Network,
+    ),
+    (
+        SettingsCategory::Tailscale,
+        "ts.title",
+        "ts.title",
+        KubaiLineIcon::Globe,
+    ),
+    (
+        SettingsCategory::Automation,
+        "settings.group.automation",
+        "settings.group.automation",
+        KubaiLineIcon::Sliders,
+    ),
+    (
+        SettingsCategory::Updates,
+        "settings.group.app_update",
+        "settings.nav.updates",
+        KubaiLineIcon::Redo,
+    ),
+    (
+        SettingsCategory::System,
+        "settings.group.system",
+        "settings.group.system",
+        KubaiLineIcon::Settings,
+    ),
+];
+
+pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) -> AnyElement {
     let lang = view.lang();
+    let hairline = cx.theme().border;
+    let sidebar_width = if view.sidebar_collapsed() {
+        metrics::SIDEBAR_COLLAPSED_WIDTH
+    } else {
+        metrics::SIDEBAR_EXPANDED_WIDTH
+    };
+    let chrome_inset = metrics::WINDOW_INSET + 2.;
+    let content_width = f32::from(window.bounds().size.width) - sidebar_width - chrome_inset;
+    let narrow = content_width < SETTINGS_NARROW_BREAKPOINT;
+    let topbar = render_topbar(view, narrow, hairline, lang);
+
     let Some(snapshot) = view.state.application_settings.clone() else {
         return v_flex()
-            .gap_4()
-            .child(PageHeader::new(tr(lang, "settings.title")))
-            .child(super::skeleton_rows(4))
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(topbar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .p(px(24.))
+                    .child(super::skeleton_rows(4)),
+            )
             .into_any_element();
     };
     let dev = crate::identity::AppChannel::current().is_dev();
@@ -64,8 +132,745 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     let network_scene_status = snapshot.network_scene_status;
     let diagnostic_path = format!("{data_directory}/diagnostics.json");
     let settings_export_path = format!("{data_directory}/settings-export.json");
+
+    let raw_query = view.settings_search.read(cx).value();
+    let search = SettingsSearch::new(raw_query.as_ref());
+    let search_active = search.is_active();
+
+    let sections: Vec<SettingsSection> = if search_active {
+        let mut all = Vec::with_capacity(9);
+        all.push(build_general_section(view, &settings, dev, lang, cx));
+        all.push(system_proxy::render(view, cx));
+        all.push(network::render(view, cx));
+        all.extend(tailscale::render(view, &search, cx));
+        all.extend(automation::render(
+            view,
+            &settings,
+            &network_scene_status,
+            lang,
+            cx,
+        ));
+        all.push(build_core_section(view, lang, cx));
+        all.push(build_app_update_section(view, app_version, dev, lang, cx));
+        all.push(build_system_section(
+            view,
+            data_directory,
+            diagnostic_path,
+            settings_export_path,
+            dev,
+            lang,
+            cx,
+        ));
+        all
+    } else {
+        match view.settings_category {
+            SettingsCategory::General => {
+                vec![build_general_section(view, &settings, dev, lang, cx)]
+            }
+            SettingsCategory::Network => {
+                vec![system_proxy::render(view, cx), network::render(view, cx)]
+            }
+            SettingsCategory::Tailscale => tailscale::render(view, &search, cx),
+            SettingsCategory::Automation => {
+                automation::render(view, &settings, &network_scene_status, lang, cx)
+            }
+            SettingsCategory::Updates => vec![
+                build_core_section(view, lang, cx),
+                build_app_update_section(view, app_version, dev, lang, cx),
+            ],
+            SettingsCategory::System => vec![build_system_section(
+                view,
+                data_directory,
+                diagnostic_path,
+                settings_export_path,
+                dev,
+                lang,
+                cx,
+            )],
+        }
+    };
+
+    let rendered_sections: Vec<AnyElement> = sections
+        .into_iter()
+        .filter_map(|section| section.into_filtered_element(&search))
+        .collect();
+
+    let scroll_key = if search_active {
+        "settings-body-search".to_owned()
+    } else {
+        format!("settings-body-{:?}", view.settings_category)
+    };
+    let scroll_pane = div()
+        .id(SharedString::from(scroll_key.clone()))
+        .debug_selector(|| "settings-scroll-pane".into())
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .h_full()
+        .overflow_hidden()
+        .child(
+            v_flex()
+                .size_full()
+                .overflow_y_scrollbar()
+                .id(SharedString::from(format!("{scroll_key}-scroll")))
+                .child(if rendered_sections.is_empty() {
+                    div()
+                        .w_full()
+                        .py_12()
+                        .px_6()
+                        .child(
+                            EmptyState::new(
+                                IconName::Search,
+                                tr(lang, "settings.search.empty"),
+                                tr(lang, "settings.search.empty.desc"),
+                            )
+                            .action(
+                                Button::new("settings-clear-search")
+                                    .debug_selector(|| "settings-clear-search".into())
+                                    .small()
+                                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                    .outline()
+                                    .label(tr(lang, "settings.search.clear"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.clear_settings_search(window, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                        )
+                        .into_any_element()
+                } else {
+                    v_flex()
+                        .w_full()
+                        .pb(px(16.))
+                        .children(rendered_sections)
+                        .into_any_element()
+                }),
+        );
+
+    let body: AnyElement = if narrow {
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(render_nav_strip(view, search_active, hairline, lang, cx))
+            .child(scroll_pane)
+            .into_any_element()
+    } else {
+        h_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .items_stretch()
+            .child(render_nav_rail(view, search_active, hairline, lang, cx))
+            .child(scroll_pane)
+            .into_any_element()
+    };
+
+    v_flex()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .child(topbar)
+        .child(body)
+        .into_any_element()
+}
+
+fn render_topbar(view: &MainView, narrow: bool, hairline: Hsla, lang: Lang) -> Div {
+    let search_width = if narrow { 184. } else { 236. };
+    let control_height = px(metrics::TOOLBAR_CONTROL_HEIGHT);
+    full_bleed_topbar("settings-topbar", hairline).child(
+        PageHeader::new(tr(lang, "settings.title")).child(
+            div()
+                .debug_selector(|| "settings-search".into())
+                .w(px(search_width))
+                .min_w(px(140.))
+                .h(control_height)
+                .flex_shrink_0()
+                .child(gpui_kit::Styled::h(
+                    Input::new(&view.settings_search)
+                        .small()
+                        .cleanable(true)
+                        .prefix(Icon::new(IconName::Search).size(px(13.))),
+                    control_height,
+                )),
+        ),
+    )
+}
+
+fn render_nav_rail(
+    view: &MainView,
+    search_active: bool,
+    hairline: Hsla,
+    lang: Lang,
+    cx: &mut Context<MainView>,
+) -> Div {
+    let dark = cx.theme().is_dark();
+    v_flex()
+        .debug_selector(|| "settings-nav-rail".into())
+        .w(px(SETTINGS_NAV_WIDTH))
+        .flex_shrink_0()
+        .h_full()
+        .border_r_1()
+        .border_color(hairline)
+        .p(px(10.))
+        .gap(px(2.))
+        .children(CATEGORIES.map(|(category, selector_key, label_key, icon)| {
+            let active = !search_active && view.settings_category == category;
+            let slot = KubaiIconSlot::SettingsTab(category);
+            let hovered = view.kubai_icons.read(cx).is_hovered(slot);
+            let icon_color = if active {
+                cx.theme().primary
+            } else if hovered {
+                cx.theme().foreground
+            } else {
+                cx.theme().muted_foreground
+            };
+            let icons_for_hover = view.kubai_icons.clone();
+            let accessible_name = tr(lang, label_key);
+            let button = Button::new(format!("settings-category-{selector_key}"))
+                .debug_selector(move || format!("settings-category-{selector_key}"))
+                .accessibility_label(accessible_name)
+                .ghost()
+                .w_full()
+                .h(px(metrics::NAV_ROW))
+                .px(px(12.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(gpui_kit::transparent_black())
+                .text_color(if active {
+                    cx.theme().accent_foreground
+                } else if hovered {
+                    cx.theme().foreground
+                } else {
+                    cx.theme().muted_foreground
+                })
+                .selected(active)
+                .when(active, |button| {
+                    button
+                        .bg(cx.theme().group_box)
+                        .border_color(cx.theme().border.opacity(if dark { 0.65 } else { 0.85 }))
+                        .font_medium()
+                })
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(kubai_line_icon(
+                            view.kubai_icons.clone(),
+                            slot,
+                            icon,
+                            px(16.),
+                            icon_color,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .whitespace_nowrap()
+                                .text_size(px(13.5))
+                                .child(tr(lang, label_key)),
+                        ),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.settings_category = category;
+                    this.clear_settings_search(window, cx);
+                    this.kubai_icons.update(cx, |icons, cx| {
+                        icons.trigger_play(slot, icon, cx);
+                    });
+                    cx.notify();
+                }));
+            div()
+                .id(SharedString::from(format!(
+                    "settings-nav-row-{selector_key}"
+                )))
+                .relative()
+                .w_full()
+                .on_hover(move |is_hovered, window, cx| {
+                    let window_active = window.is_window_active();
+                    icons_for_hover.update(cx, |icons, cx| {
+                        icons.set_hovered(slot, icon, *is_hovered, window_active, cx);
+                    });
+                })
+                .child(button)
+                .when(active, |row| {
+                    row.child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .top(px(8.))
+                            .bottom(px(8.))
+                            .w(px(3.))
+                            .rounded_full()
+                            .bg(cx.theme().primary),
+                    )
+                })
+        }))
+}
+
+fn render_nav_strip(
+    view: &MainView,
+    search_active: bool,
+    hairline: Hsla,
+    lang: Lang,
+    cx: &mut Context<MainView>,
+) -> Stateful<Div> {
+    let dark = cx.theme().is_dark();
+    h_flex()
+        .id("settings-nav-strip")
+        .debug_selector(|| "settings-nav-strip".into())
+        .w_full()
+        .flex_shrink_0()
+        .overflow_x_scroll()
+        .px(px(16.))
+        .py(px(6.))
+        .gap(px(4.))
+        .items_center()
+        .border_b_1()
+        .border_color(hairline)
+        .children(CATEGORIES.map(|(category, selector_key, label_key, icon)| {
+            let active = !search_active && view.settings_category == category;
+            let slot = KubaiIconSlot::SettingsTab(category);
+            let hovered = view.kubai_icons.read(cx).is_hovered(slot);
+            let icon_color = if active {
+                cx.theme().primary
+            } else if hovered {
+                cx.theme().foreground
+            } else {
+                cx.theme().muted_foreground
+            };
+            let icons_for_hover = view.kubai_icons.clone();
+            let accessible_name = tr(lang, label_key);
+            let button = Button::new(format!("settings-category-{selector_key}"))
+                .debug_selector(move || format!("settings-category-{selector_key}"))
+                .accessibility_label(accessible_name)
+                .ghost()
+                .small()
+                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                .px(px(10.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(gpui_kit::transparent_black())
+                .text_color(if active {
+                    cx.theme().accent_foreground
+                } else if hovered {
+                    cx.theme().foreground
+                } else {
+                    cx.theme().muted_foreground
+                })
+                .selected(active)
+                .when(active, |button| {
+                    button
+                        .bg(cx.theme().group_box)
+                        .border_color(cx.theme().border.opacity(if dark { 0.65 } else { 0.85 }))
+                        .font_medium()
+                })
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(kubai_line_icon(
+                            view.kubai_icons.clone(),
+                            slot,
+                            icon,
+                            px(15.),
+                            icon_color,
+                        ))
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_size(px(13.))
+                                .child(tr(lang, label_key)),
+                        ),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.settings_category = category;
+                    this.clear_settings_search(window, cx);
+                    this.kubai_icons.update(cx, |icons, cx| {
+                        icons.trigger_play(slot, icon, cx);
+                    });
+                    cx.notify();
+                }));
+            div()
+                .id(SharedString::from(format!(
+                    "settings-nav-chip-{selector_key}"
+                )))
+                .relative()
+                .flex_shrink_0()
+                .on_hover(move |is_hovered, window, cx| {
+                    let window_active = window.is_window_active();
+                    icons_for_hover.update(cx, |icons, cx| {
+                        icons.set_hovered(slot, icon, *is_hovered, window_active, cx);
+                    });
+                })
+                .child(button)
+                .when(active, |chip| {
+                    chip.child(
+                        div()
+                            .absolute()
+                            .left(px(8.))
+                            .right(px(8.))
+                            .bottom(px(0.))
+                            .h(px(2.5))
+                            .rounded_full()
+                            .bg(cx.theme().primary),
+                    )
+                })
+        }))
+}
+
+fn build_general_section(
+    view: &MainView,
+    settings: &ApplicationSettings,
+    dev: bool,
+    lang: Lang,
+    cx: &mut Context<MainView>,
+) -> SettingsSection {
+    SettingsSection::new()
+        .id("settings-general")
+        .category(tr(lang, "settings.nav.general"))
+        .title(tr(lang, "settings.nav.general"))
+        .subtitle(tr(lang, "settings.group.general.desc"))
+        .row(
+            field()
+                .label(tr(lang, "settings.theme"))
+                .keywords(&[
+                    "theme",
+                    "appearance",
+                    "dark",
+                    "light",
+                    "外观",
+                    "深色",
+                    "浅色",
+                ])
+                .child(
+                    segmented_group(cx).children(
+                        [
+                            (ThemePreference::System, tr(lang, "settings.theme.system")),
+                            (ThemePreference::Light, tr(lang, "settings.theme.light")),
+                            (ThemePreference::Dark, tr(lang, "settings.theme.dark")),
+                        ]
+                        .map(|(theme, label)| {
+                            let mut updated = settings.clone();
+                            updated.theme = theme;
+                            segmented_option(
+                                format!("theme-{theme:?}"),
+                                label,
+                                settings.theme == theme,
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.dispatch(UiAction::UpdateSettings(updated.clone()), cx);
+                                },
+                            ))
+                        }),
+                    ),
+                ),
+        )
+        .row(
+            field()
+                .label(tr(lang, "settings.language"))
+                .keywords(&["language", "locale", "english", "chinese", "中文"])
+                .child(
+                    segmented_group(cx).children(i18n::supported_languages().map(
+                        |(language, label)| {
+                            let mut updated = settings.clone();
+                            updated.language = language.into();
+                            segmented_option(
+                                format!("language-{language}"),
+                                label,
+                                settings.language == language,
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.dispatch(UiAction::UpdateSettings(updated.clone()), cx);
+                                },
+                            ))
+                        },
+                    )),
+                ),
+        )
+        .row(
+            field()
+                .label(tr(lang, "settings.log_limit"))
+                .description(tr(lang, "settings.log_limit.desc"))
+                .keywords(&["log", "buffer", "limit", "日志"])
+                .child(
+                    h_flex()
+                        .w_full()
+                        .debug_selector(|| "settings-log-limit".into())
+                        .child(gpui_kit::Styled::h(
+                            NumberInput::new(&view.log_limit).small(),
+                            px(metrics::TOOLBAR_CONTROL_HEIGHT),
+                        )),
+                ),
+        )
+        .row(
+            field()
+                .label(tr(lang, "settings.launch_at_login"))
+                .description(tr(lang, "settings.launch_at_login.desc"))
+                .keywords(&["launch", "login", "autostart", "startup", "自启"])
+                .child({
+                    let current = settings.clone();
+                    h_flex().child(
+                        Switch::new("switch-launch-at-login")
+                            .accessibility_label(tr(lang, "settings.launch_at_login"))
+                            .checked(settings.launch_at_login)
+                            .disabled(dev || view.is_pending(&["application_settings_write"]))
+                            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                let mut updated = current.clone();
+                                updated.launch_at_login = *checked;
+                                this.dispatch(UiAction::UpdateSettings(updated), cx);
+                            })),
+                    )
+                }),
+        )
+        .row(
+            field()
+                .label(tr(lang, "settings.global_hotkey"))
+                .description(tr(lang, "settings.global_hotkey.desc"))
+                .keywords(&["hotkey", "shortcut", "keybinding", "快捷键"])
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .child(gpui_kit::Styled::h(
+                            Input::new(&view.global_hotkey).small(),
+                            px(metrics::TOOLBAR_CONTROL_HEIGHT),
+                        ))
+                        .child(
+                            Button::new("save-global-hotkey")
+                                .disabled(dev)
+                                .label(tr(lang, "common.save"))
+                                .small()
+                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                .outline()
+                                .loading(view.is_pending(&["application_settings_write"]))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let value =
+                                        this.global_hotkey.read(cx).value().trim().to_string();
+                                    let Some(snapshot) = this.state.application_settings.clone()
+                                    else {
+                                        return;
+                                    };
+                                    let mut updated = snapshot.settings;
+                                    updated.global_hotkey =
+                                        if value.is_empty() { None } else { Some(value) };
+                                    this.dispatch(UiAction::UpdateSettings(updated), cx);
+                                })),
+                        ),
+                ),
+        )
+        .row(
+            field()
+                .label(tr(lang, "settings.reset_default"))
+                .description(tr(lang, "settings.reset_default.desc"))
+                .keywords(&["reset", "default", "restore", "重置", "恢复默认"])
+                .child(
+                    h_flex().gap_2().children(
+                        [
+                            (
+                                SettingsScope::Appearance,
+                                tr(lang, "settings.scope.appearance"),
+                            ),
+                            (SettingsScope::Network, tr(lang, "settings.scope.network")),
+                            (SettingsScope::System, tr(lang, "settings.scope.system")),
+                        ]
+                        .map(|(scope, label)| {
+                            Button::new(format!("reset-scope-{scope:?}"))
+                                .label(label)
+                                .small()
+                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                .outline()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.confirm_reset_scope(scope, window, cx);
+                                }))
+                        }),
+                    ),
+                ),
+        )
+}
+
+fn build_core_section(view: &MainView, lang: Lang, cx: &mut Context<MainView>) -> SettingsSection {
+    SettingsSection::new()
+        .id("settings-core")
+        .category(tr(lang, "settings.nav.updates"))
+        .title(tr(lang, "settings.group.core"))
+        .subtitle(tr(lang, "settings.group.core.desc"))
+        .row(
+            field()
+                .label(tr(lang, "settings.core.update"))
+                .description(tr(lang, "settings.core.update.desc"))
+                .keywords(&["mihomo", "core", "kernel", "update", "内核"])
+                .child(
+                    h_flex().child(
+                        Button::new("update-mihomo")
+                            .label(tr(lang, "common.update_now"))
+                            .small()
+                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .outline()
+                            .loading(view.is_pending(&["application_settings_write"]))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch(UiAction::UpdateMihomo, cx);
+                            })),
+                    ),
+                ),
+        )
+        .row(
+            field()
+                .label(tr(lang, "settings.geo"))
+                .description(tr(lang, "settings.geo.desc"))
+                .keywords(&["geo", "geoip", "geosite", "mmdb", "country"])
+                .child(
+                    h_flex().gap_2().children(
+                        [
+                            ("GeoIP", crate::domain::GeoDataKind::GeoIp),
+                            ("GeoSite", crate::domain::GeoDataKind::GeoSite),
+                            ("IP DB", crate::domain::GeoDataKind::Country),
+                        ]
+                        .map(|(label, kind)| {
+                            Button::new(format!("update-{label}"))
+                                .label(label)
+                                .small()
+                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                .outline()
+                                .disabled(
+                                    view.state.selected_profile.is_none()
+                                        || view.state.connection_notice.is_some()
+                                        || view.is_pending(&["application_settings_write"]),
+                                )
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.dispatch(UiAction::UpdateGeoData(kind), cx)
+                                }))
+                        }),
+                    ),
+                ),
+        )
+        .when_some_row(view.state.mihomo_version.clone(), |version| {
+            field()
+                .label(tr(lang, "settings.core.version"))
+                .keywords(&["mihomo", "version", "版本"])
+                .child(muted(i18n::fmt_core_installed(lang, &version), cx))
+        })
+}
+
+fn build_app_update_section(
+    view: &MainView,
+    app_version: Option<String>,
+    dev: bool,
+    lang: Lang,
+    cx: &mut Context<MainView>,
+) -> SettingsSection {
+    SettingsSection::new()
+        .id("settings-app-update")
+        .category(tr(lang, "settings.nav.updates"))
+        .title(tr(lang, "settings.group.app_update"))
+        .subtitle(tr(lang, "settings.group.app_update.desc"))
+        .row(
+            field()
+                .label(tr(lang, "settings.app.version"))
+                .keywords(&["version", "release", "版本"])
+                .child(muted(
+                    app_version.map_or_else(
+                        || tr(lang, "settings.app.version_dev").into(),
+                        |version| format!("v{version}"),
+                    ),
+                    cx,
+                )),
+        )
+        .row(
+            field()
+                .label(tr(lang, "settings.app.check"))
+                .description(tr(lang, "settings.app.check.desc"))
+                .keywords(&["update", "check", "github", "更新"])
+                .child(
+                    h_flex().child(
+                        Button::new("check-app-update")
+                            .disabled(dev)
+                            .label(tr(lang, "settings.app.check"))
+                            .small()
+                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .outline()
+                            .loading(view.is_pending(&["app_update"]))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch(UiAction::CheckAppUpdate, cx);
+                            })),
+                    ),
+                ),
+        )
+        .when_some_row(view.state.app_update.clone(), |status| {
+            field()
+                .label(tr(lang, "settings.app.latest"))
+                .keywords(&["update", "latest", "version"])
+                .child(muted(
+                    i18n::fmt_app_latest(lang, &status.latest_version, status.update_available),
+                    cx,
+                ))
+        })
+        .when_row(
+            view.state
+                .app_update
+                .as_ref()
+                .is_some_and(|status| status.update_available),
+            || {
+                field()
+                    .label(tr(lang, "settings.app.update"))
+                    .keywords(&["update", "download", "upgrade"])
+                    .child(
+                        h_flex().child(
+                            Button::new("update-application")
+                                .disabled(dev)
+                                .label(tr(lang, "settings.app.update.download"))
+                                .small()
+                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                .outline()
+                                .loading(view.is_pending(&["app_update_write"]))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.confirm_update_application(window, cx);
+                                })),
+                        ),
+                    )
+            },
+        )
+        .when_some_row(view.state.app_update_installed.clone(), |version| {
+            field()
+                .label(tr(lang, "settings.app.pending_restart"))
+                .keywords(&["restart", "update", "重启"])
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(muted(i18n::fmt_pending_restart(lang, &version), cx))
+                        .child(
+                            Button::new("restart-application")
+                                .label(tr(lang, "settings.app.restart"))
+                                .small()
+                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                .primary()
+                                .loading(view.is_pending(&["app_update_write"]))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.confirm_restart_application(window, cx);
+                                })),
+                        ),
+                )
+        })
+}
+
+fn build_system_section(
+    view: &MainView,
+    data_directory: String,
+    diagnostic_path: String,
+    settings_export_path: String,
+    dev: bool,
+    lang: Lang,
+    cx: &mut Context<MainView>,
+) -> SettingsSection {
     let helper = helper_label(lang, view);
-    // 未安装/不兼容 → 提供“安装/修复”；就绪 → 提供“卸载”（确认弹窗 + 显式授权）。
     let helper_installable = matches!(
         view.state.helper_status,
         Some(HelperStatus::NotInstalled | HelperStatus::Incompatible { .. })
@@ -73,540 +878,145 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     let helper_ready = matches!(view.state.helper_status, Some(HelperStatus::Ready { .. }));
     let mono = cx.theme().mono_font_family.clone();
 
-    let general_group = SettingsSection::new()
-        .id("settings-general")
-        .title(tr(lang, "settings.group.general"))
-        .child(
-            v_form()
+    let mut section = SettingsSection::new()
+        .id("settings-system")
+        .category(tr(lang, "settings.group.system"))
+        .title(tr(lang, "settings.group.system"))
+        .subtitle(tr(lang, "settings.group.system.desc"))
+        .row(
+            field()
+                .label(tr(lang, "settings.system.data_dir"))
+                .keywords(&["data", "directory", "folder", "path", "目录"])
                 .child(
-                    field().label(tr(lang, "settings.theme")).child(
-                        h_flex().gap_2().children(
-                            [
-                                (ThemePreference::System, tr(lang, "settings.theme.system")),
-                                (ThemePreference::Light, tr(lang, "settings.theme.light")),
-                                (ThemePreference::Dark, tr(lang, "settings.theme.dark")),
-                            ]
-                            .map(|(theme, label)| {
-                                let mut updated = settings.clone();
-                                updated.theme = theme;
-                                Button::new(format!("theme-{theme:?}"))
-                                    .label(label)
+                    super::selectable_text("settings-data-dir", data_directory)
+                        .font_family(mono)
+                        .text_sm(),
+                ),
+        )
+        .row(
+            field()
+                .label(tr(lang, "settings.system.helper"))
+                .keywords(&[
+                    "helper",
+                    "daemon",
+                    "tun",
+                    "privilege",
+                    "特权",
+                    "卸载",
+                    "安装",
+                ])
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(muted(helper, cx))
+                        .when(helper_installable, |row| {
+                            row.child(
+                                Button::new("install-helper")
+                                    .disabled(dev)
+                                    .label(tr(lang, "settings.system.helper.install"))
                                     .small()
-                                    .h(px(crate::appearance::metrics::COMPACT_CONTROL))
+                                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                     .outline()
-                                    .selected(settings.theme == theme)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.dispatch(
-                                            UiAction::UpdateSettings(updated.clone()),
-                                            cx,
-                                        );
-                                    }))
-                            }),
-                        ),
-                    ),
-                )
-                .child(
-                    field().label(tr(lang, "settings.language")).child(
-                        h_flex()
-                            .gap_2()
-                            .flex_wrap()
-                            .children(i18n::supported_languages().map(|(language, label)| {
-                                let mut updated = settings.clone();
-                                updated.language = language.into();
-                                Button::new(format!("language-{language}"))
-                                    .label(label)
+                                    .loading(view.is_pending(&["helper_write"]))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dispatch(UiAction::InstallHelper, cx);
+                                    })),
+                            )
+                        })
+                        .when(helper_ready, |row| {
+                            row.child(
+                                Button::new("uninstall-helper")
+                                    .disabled(dev)
+                                    .label(tr(lang, "settings.system.helper.uninstall"))
                                     .small()
-                                    .h(px(crate::appearance::metrics::COMPACT_CONTROL))
+                                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                     .outline()
-                                    .selected(settings.language == language)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.dispatch(
-                                            UiAction::UpdateSettings(updated.clone()),
-                                            cx,
-                                        );
-                                    }))
-                            })),
-                    ),
-                )
-                .child(
-                    field()
-                        .label(tr(lang, "settings.log_limit"))
-                        .description(tr(lang, "settings.log_limit.desc"))
-                        .child(NumberInput::new(&view.log_limit)),
-                )
-                .child(
-                    field()
-                        .label(tr(lang, "settings.launch_at_login"))
-                        .description(tr(lang, "settings.launch_at_login.desc"))
-                        .child({
-                            let current = settings.clone();
-                            h_flex().child(
-                                Switch::new("switch-launch-at-login")
-                                    .accessibility_label(tr(lang, "settings.launch_at_login"))
-                                    .checked(settings.launch_at_login)
-                                    .disabled(
-                                        dev || view.is_pending(&["application_settings_write"]),
-                                    )
-                                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                                        let mut updated = current.clone();
-                                        updated.launch_at_login = *checked;
-                                        this.dispatch(UiAction::UpdateSettings(updated), cx);
+                                    .danger()
+                                    .loading(view.is_pending(&["helper_write"]))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_uninstall_helper(window, cx);
                                     })),
                             )
                         }),
-                )
-                .child(
-                    field()
-                        .label(tr(lang, "settings.global_hotkey"))
-                        .description(tr(lang, "settings.global_hotkey.desc"))
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .gap_2()
-                                .child(Input::new(&view.global_hotkey))
-                                .child(
-                                    Button::new("save-global-hotkey")
-                                        .disabled(dev)
-                                        .label(tr(lang, "common.save"))
-                                        .small()
-                                        .h(px(crate::appearance::metrics::COMPACT_CONTROL))
-                                        .outline()
-                                        .loading(view.is_pending(&["application_settings_write"]))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let value = this
-                                                .global_hotkey
-                                                .read(cx)
-                                                .value()
-                                                .trim()
-                                                .to_string();
-                                            let Some(snapshot) =
-                                                this.state.application_settings.clone()
-                                            else {
-                                                return;
-                                            };
-                                            let mut updated = snapshot.settings;
-                                            updated.global_hotkey =
-                                                if value.is_empty() { None } else { Some(value) };
-                                            this.dispatch(UiAction::UpdateSettings(updated), cx);
-                                        })),
-                                ),
-                        ),
-                )
-                .child(
-                    field()
-                        .label(tr(lang, "settings.reset_default"))
-                        .description(tr(lang, "settings.reset_default.desc"))
-                        .child(
-                            h_flex().gap_2().children(
-                                [
-                                    (
-                                        SettingsScope::Appearance,
-                                        tr(lang, "settings.scope.appearance"),
-                                    ),
-                                    (SettingsScope::Network, tr(lang, "settings.scope.network")),
-                                    (SettingsScope::System, tr(lang, "settings.scope.system")),
-                                ]
-                                .map(|(scope, label)| {
-                                    Button::new(format!("reset-scope-{scope:?}"))
-                                        .label(label)
-                                        .small()
-                                        .h(px(crate::appearance::metrics::COMPACT_CONTROL))
-                                        .outline()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.confirm_reset_scope(scope, window, cx);
-                                        }))
-                                }),
-                            ),
-                        ),
-                ),
-        );
-
-    let network_group = network::render(view, cx);
-
-    let proxy_group = system_proxy::render(view, cx);
-
-    let core_group = SettingsSection::new()
-        .id("settings-core")
-        .title(tr(lang, "settings.group.core"))
-        .child(
-            v_form()
-                .child(
-                    field()
-                        .label(tr(lang, "settings.core.update"))
-                        .description(tr(lang, "settings.core.update.desc"))
-                        .child(
-                            h_flex().child(
-                                Button::new("update-mihomo")
-                                    .label(tr(lang, "common.update_now"))
-                                    .small()
-                                    .h(px(crate::appearance::metrics::COMPACT_CONTROL))
-                                    .outline()
-                                    .loading(view.is_pending(&["application_settings_write"]))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.dispatch(UiAction::UpdateMihomo, cx);
-                                    })),
-                            ),
-                        ),
-                )
-                .child(
-                    field()
-                        .label(tr(lang, "settings.geo"))
-                        .description(tr(lang, "settings.geo.desc"))
-                        .child(
-                            h_flex().gap_2().children(
-                                [
-                                    ("GeoIP", crate::domain::GeoDataKind::GeoIp),
-                                    ("GeoSite", crate::domain::GeoDataKind::GeoSite),
-                                    ("IP DB", crate::domain::GeoDataKind::Country),
-                                ]
-                                .map(|(label, kind)| {
-                                    Button::new(format!("update-{label}"))
-                                        .label(label)
-                                        .small()
-                                        .outline()
-                                        .disabled(
-                                            view.state.selected_profile.is_none()
-                                                || view.state.connection_notice.is_some()
-                                                || view.is_pending(&["application_settings_write"]),
-                                        )
-                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                            view.dispatch(UiAction::UpdateGeoData(kind), cx)
-                                        }))
-                                }),
-                            ),
-                        ),
-                )
-                .when_some(view.state.mihomo_version.clone(), |form, version| {
-                    form.child(
-                        field()
-                            .label(tr(lang, "settings.core.version"))
-                            .child(muted(i18n::fmt_core_installed(lang, &version), cx)),
-                    )
-                }),
-        );
-
-    let app_update_group = SettingsSection::new()
-        .id("settings-app-update")
-        .title(tr(lang, "settings.group.app_update"))
-        .child(
-            v_form()
-                .child(field().label(tr(lang, "settings.app.version")).child(muted(
-                    app_version.map_or_else(
-                        || tr(lang, "settings.app.version_dev").into(),
-                        |version| format!("v{version}"),
-                    ),
-                    cx,
-                )))
-                .child(
-                    field()
-                        .label(tr(lang, "settings.app.check"))
-                        .description(tr(lang, "settings.app.check.desc"))
-                        .child(
-                            h_flex().child(
-                                Button::new("check-app-update")
-                                    .disabled(dev)
-                                    .label(tr(lang, "settings.app.check"))
-                                    .small()
-                                    .h(px(crate::appearance::metrics::COMPACT_CONTROL))
-                                    .outline()
-                                    .loading(view.is_pending(&["app_update"]))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.dispatch(UiAction::CheckAppUpdate, cx);
-                                    })),
-                            ),
-                        ),
-                )
-                .when_some(view.state.app_update.clone(), |form, status| {
-                    form.child(field().label(tr(lang, "settings.app.latest")).child(muted(
-                        i18n::fmt_app_latest(lang, &status.latest_version, status.update_available),
-                        cx,
-                    )))
-                })
-                .when(
-                    view.state
-                        .app_update
-                        .as_ref()
-                        .is_some_and(|status| status.update_available),
-                    |form| {
-                        form.child(
-                            field().label(tr(lang, "settings.app.update")).child(
-                                h_flex().child(
-                                    Button::new("update-application")
-                                        .disabled(dev)
-                                        .label(tr(lang, "settings.app.update.download"))
-                                        .small()
-                                        .h(px(crate::appearance::metrics::COMPACT_CONTROL))
-                                        .outline()
-                                        .loading(view.is_pending(&["app_update_write"]))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.confirm_update_application(window, cx);
-                                        })),
-                                ),
-                            ),
-                        )
-                    },
-                )
-                .when_some(view.state.app_update_installed.clone(), |form, version| {
-                    form.child(
-                        field()
-                            .label(tr(lang, "settings.app.pending_restart"))
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(muted(i18n::fmt_pending_restart(lang, &version), cx))
-                                    .child(
-                                        Button::new("restart-application")
-                                            .label(tr(lang, "settings.app.restart"))
-                                            .small()
-                                            .h(px(crate::appearance::metrics::COMPACT_CONTROL))
-                                            .primary()
-                                            .loading(view.is_pending(&["app_update_write"]))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.confirm_restart_application(window, cx);
-                                            })),
-                                    ),
-                            ),
-                    )
-                }),
-        );
-
-    let system_group = SettingsSection::new()
-        .id("settings-system")
-        .title(tr(lang, "settings.group.system"))
-        .child(
-            v_form()
-                .child(
-                    field().label(tr(lang, "settings.system.data_dir")).child(
-                        super::selectable_text("settings-data-dir", data_directory)
-                            .font_family(mono)
-                            .text_sm(),
-                    ),
-                )
-                .child(
-                    field().label(tr(lang, "settings.system.helper")).child(
-                        h_flex()
-                            .gap_2()
-                            .child(muted(helper, cx))
-                            .when(helper_installable, |row| {
-                                row.child(
-                                    Button::new("install-helper")
-                                        .disabled(dev)
-                                        .label(tr(lang, "settings.system.helper.install"))
-                                        .small()
-                                        .h(px(crate::appearance::metrics::COMPACT_CONTROL))
-                                        .outline()
-                                        .loading(view.is_pending(&["helper_write"]))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.dispatch(UiAction::InstallHelper, cx);
-                                        })),
-                                )
-                            })
-                            .when(helper_ready, |row| {
-                                row.child(
-                                    Button::new("uninstall-helper")
-                                        .disabled(dev)
-                                        .label(tr(lang, "settings.system.helper.uninstall"))
-                                        .small()
-                                        .h(px(crate::appearance::metrics::COMPACT_CONTROL))
-                                        .outline()
-                                        .danger()
-                                        .loading(view.is_pending(&["helper_write"]))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.confirm_uninstall_helper(window, cx);
-                                        })),
-                                )
-                            }),
-                    ),
-                )
-                .child(
-                    field()
-                        .label(tr(lang, "settings.system.diagnostics"))
-                        .child(
-                            h_flex().child(
-                                Button::new("export-diagnostics")
-                                    .label(tr(lang, "settings.system.diagnostics.export"))
-                                    .small()
-                                    .h(px(crate::appearance::metrics::COMPACT_CONTROL))
-                                    .outline()
-                                    .loading(view.is_pending(&["application_settings_write"]))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.dispatch(
-                                            UiAction::ExportDiagnostics {
-                                                destination: diagnostic_path.clone(),
-                                            },
-                                            cx,
-                                        );
-                                    })),
-                            ),
-                        ),
-                )
-                .child(
-                    field()
-                        .label(tr(lang, "settings.system.settings_export"))
-                        .description(tr(lang, "settings.system.settings_export.desc"))
-                        .child(
-                            h_flex().child(
-                                Button::new("export-application-settings")
-                                    .label(tr(lang, "settings.system.settings_export.button"))
-                                    .small()
-                                    .h(px(crate::appearance::metrics::COMPACT_CONTROL))
-                                    .outline()
-                                    .loading(view.is_pending(&["application_settings_write"]))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.dispatch(
-                                            UiAction::ExportApplicationSettings {
-                                                destination: settings_export_path.clone(),
-                                            },
-                                            cx,
-                                        );
-                                    })),
-                            ),
-                        ),
-                )
-                .child(
-                    field()
-                        .label(tr(lang, "settings.system.settings_import"))
-                        .description(tr(lang, "settings.system.settings_import.desc"))
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .gap_2()
-                                .child(Input::new(&view.settings_import_path))
-                                .child(
-                                    Button::new("preview-settings-import")
-                                        .label(tr(lang, "settings.system.settings_import.button"))
-                                        .small()
-                                        .h(px(crate::appearance::metrics::COMPACT_CONTROL))
-                                        .outline()
-                                        .loading(view.is_pending(&["settings_import_preview"]))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let _ = this.preview_settings_import(cx);
-                                        })),
-                                ),
-                        ),
-                ),
-        );
-
-    let categories = [
-        (
-            SettingsCategory::General,
-            "settings.group.general",
-            crate::kubai_icons::KubaiLineIcon::Palette,
-        ),
-        (
-            SettingsCategory::Network,
-            "settings.group.network",
-            crate::kubai_icons::KubaiLineIcon::Network,
-        ),
-        (
-            SettingsCategory::Tailscale,
-            "ts.title",
-            crate::kubai_icons::KubaiLineIcon::Globe,
-        ),
-        (
-            SettingsCategory::Automation,
-            "settings.group.automation",
-            crate::kubai_icons::KubaiLineIcon::Sliders,
-        ),
-        (
-            SettingsCategory::Updates,
-            "settings.group.app_update",
-            crate::kubai_icons::KubaiLineIcon::Redo,
-        ),
-        (
-            SettingsCategory::System,
-            "settings.group.system",
-            crate::kubai_icons::KubaiLineIcon::Settings,
-        ),
-    ];
-    let tabs = h_flex().flex_shrink_0().child(
-        h_flex()
-            .p(px(3.))
-            .gap(px(2.))
-            .rounded(px(9.))
-            .bg(cx.theme().muted)
-            .border_1()
-            .border_color(cx.theme().border)
-            .children(categories.map(|(category, label, icon)| {
-                let active = view.settings_category == category;
-                let slot = crate::kubai_icons::KubaiIconSlot::SettingsTab(category);
-                crate::kubai_icons::attach_kubai_button_icon(
-                    Button::new(format!("settings-category-{label}"))
-                        .debug_selector(move || format!("settings-category-{label}"))
-                        .small()
-                        .h(px(crate::appearance::metrics::COMPACT_CONTROL))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(gpui_kit::transparent_black())
-                        .ghost()
-                        .selected(active)
-                        .when(active, |button| {
-                            button
-                                .bg(cx.theme().group_box)
-                                .border_color(cx.theme().list_active_border.opacity(0.75))
-                                .shadow(crate::appearance::elevated_pill_shadows(cx))
-                                .text_color(cx.theme().accent_foreground)
-                                .font_medium()
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.settings_category = category;
-                            this.kubai_icons.update(cx, |icons, cx| {
-                                icons.trigger_play(slot, icon, cx);
-                            });
-                            cx.notify();
-                        })),
-                    view.kubai_icons.clone(),
-                    slot,
-                    icon,
-                    px(16.),
-                    Some(tr(lang, label).into()),
-                    false,
-                    false,
-                )
-            })),
-    );
-    let content = match view.settings_category {
-        SettingsCategory::General => v_flex().gap_4().child(general_group),
-        SettingsCategory::Network => v_flex().gap_4().child(proxy_group).child(network_group),
-        SettingsCategory::Tailscale => v_flex().child(tailscale::render(view, cx)),
-        SettingsCategory::Automation => v_flex().gap_4().child(automation::render(
-            view,
-            &settings,
-            &network_scene_status,
-            lang,
-            cx,
-        )),
-        SettingsCategory::Updates => v_flex().gap_4().child(core_group).child(app_update_group),
-        SettingsCategory::System => v_flex()
-            .gap_4()
-            .child(system_group)
-            .when_some(view.state.last_diagnostic_path.clone(), |group, path| {
-                group.child(muted(i18n::fmt_exported(lang, &path), cx))
-            }),
-    };
-    v_flex()
-        .flex_1()
-        .min_h_0()
-        .gap_4()
-        .child(super::components::PageHeader::new(tr(
-            lang,
-            "settings.title",
-        )))
-        .child(tabs)
-        .child(
-            v_flex()
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scrollbar()
-                .id(SharedString::from(format!(
-                    "settings-body-{:?}",
-                    view.settings_category
-                )))
-                .child(
-                    content
-                        .w_full()
-                        .max_w(px(crate::appearance::metrics::SETTINGS_WIDTH)),
                 ),
         )
-        .into_any_element()
+        .row(
+            field()
+                .label(tr(lang, "settings.system.diagnostics"))
+                .keywords(&["diagnostics", "export", "logs", "诊断", "日志"])
+                .child(
+                    h_flex().child(
+                        Button::new("export-diagnostics")
+                            .label(tr(lang, "settings.system.diagnostics.export"))
+                            .small()
+                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .outline()
+                            .loading(view.is_pending(&["application_settings_write"]))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.dispatch(
+                                    UiAction::ExportDiagnostics {
+                                        destination: diagnostic_path.clone(),
+                                    },
+                                    cx,
+                                );
+                            })),
+                    ),
+                ),
+        )
+        .row(
+            field()
+                .label(tr(lang, "settings.system.settings_export"))
+                .description(tr(lang, "settings.system.settings_export.desc"))
+                .keywords(&["export", "backup", "migration", "导出", "迁移"])
+                .child(
+                    h_flex().child(
+                        Button::new("export-application-settings")
+                            .label(tr(lang, "settings.system.settings_export.button"))
+                            .small()
+                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .outline()
+                            .loading(view.is_pending(&["application_settings_write"]))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.dispatch(
+                                    UiAction::ExportApplicationSettings {
+                                        destination: settings_export_path.clone(),
+                                    },
+                                    cx,
+                                );
+                            })),
+                    ),
+                ),
+        )
+        .row(
+            field()
+                .label(tr(lang, "settings.system.settings_import"))
+                .description(tr(lang, "settings.system.settings_import.desc"))
+                .keywords(&["import", "restore", "migration", "导入", "迁移"])
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .child(gpui_kit::Styled::h(
+                            Input::new(&view.settings_import_path).small(),
+                            px(metrics::TOOLBAR_CONTROL_HEIGHT),
+                        ))
+                        .child(
+                            Button::new("preview-settings-import")
+                                .label(tr(lang, "settings.system.settings_import.button"))
+                                .small()
+                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                .outline()
+                                .loading(view.is_pending(&["settings_import_preview"]))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let _ = this.preview_settings_import(cx);
+                                })),
+                        ),
+                ),
+        );
+    if let Some(path) = view.state.last_diagnostic_path.clone() {
+        section = section.persistent_notice(muted(i18n::fmt_exported(lang, &path), cx));
+    }
+    section
 }

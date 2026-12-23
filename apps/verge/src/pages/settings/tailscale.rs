@@ -1,5 +1,6 @@
-use super::components::{SettingsSection, field, v_form};
+use super::components::{SettingsSearch, SettingsSection, field};
 use crate::{
+    appearance::metrics,
     domain::{
         AppCommand, AppCommandOutput, RunMode, TailRemoteTarget, TailscaleSettings, TailscaleStatus,
     },
@@ -16,7 +17,6 @@ use gpui_kit::component::{
     input::{Input, InputState},
     notification::Notification,
     switch::Switch,
-    v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
@@ -163,15 +163,22 @@ impl MainView {
     }
 }
 
-pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
+pub(super) fn render(
+    view: &MainView,
+    search: &SettingsSearch,
+    cx: &mut Context<MainView>,
+) -> Vec<SettingsSection> {
     let lang = view.lang();
-    let section = SettingsSection::new()
+    let category_label = tr(lang, "ts.title");
+    let section_title = "Tailscale";
+    let section_subtitle = tr(lang, "settings.group.tailscale.desc");
+    let mut section = SettingsSection::new()
         .id("settings-tailscale")
-        .title("Tailscale");
+        .category(category_label)
+        .title(section_title)
+        .subtitle(section_subtitle);
     let Some(settings) = &view.state.core_network_settings else {
-        return section
-            .child(super::super::skeleton_rows(4))
-            .into_any_element();
+        return vec![section.notice(super::super::skeleton_rows(4))];
     };
     let ts = &settings.tailscale;
     let form = &view.tailscale_form;
@@ -211,21 +218,94 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
             connection.push_str(tr(lang, if !rule_mode { "ts.rule" } else { "ts.proxy" }));
         }
     }
-    let mut rows = v_form()
-        .child(
+    let name_row = field()
+        .label(tr(lang, "ts.name"))
+        .description(tr(lang, "ts.name_hint"))
+        .keywords(&["tailscale", "hostname", "device", "主机名"])
+        .child(gpui_kit::Styled::h(
+            Input::new(&form.name).small().disabled(busy),
+            px(metrics::TOOLBAR_CONTROL_HEIGHT),
+        ));
+    let advanced_rows = if form.advanced || search.is_active() {
+        let mut rows = Vec::with_capacity(4);
+        for (key, hint, keywords, value) in [
+            (
+                "ts.route_ips",
+                "ts.route_ips_hint",
+                &["tailscale", "route", "ip", "100.64"][..],
+                form.route_ips,
+            ),
+            (
+                "ts.magic",
+                "ts.magic_hint",
+                &["tailscale", "magicdns", "dns", "ts.net"][..],
+                form.magic_dns,
+            ),
+        ] {
+            rows.push(
+                field()
+                    .label(tr(lang, key))
+                    .description(tr(lang, hint))
+                    .keywords(keywords)
+                    .child(
+                        h_flex().justify_end().child(
+                            Switch::new(key)
+                                .accessibility_label(tr(lang, key))
+                                .checked(value)
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                    if key == "ts.route_ips" {
+                                        this.tailscale_form.route_ips = *checked;
+                                    } else {
+                                        this.tailscale_form.magic_dns = *checked;
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                    ),
+            );
+        }
+        rows.push(
             field()
-                .label(tr(lang, "ts.name"))
-                .description(tr(lang, "ts.name_hint"))
-                .child(Input::new(&form.name).disabled(busy)),
-        )
-        .child(
+                .label(tr(lang, "ts.subnets"))
+                .description(tr(lang, "ts.subnets_hint"))
+                .keywords(&["tailscale", "subnet", "cidr", "子网"])
+                .child(gpui_kit::Styled::h(
+                    Input::new(&form.subnets).small().disabled(busy),
+                    px(metrics::TOOLBAR_CONTROL_HEIGHT),
+                )),
+        );
+        rows.push(
+            field()
+                .label(tr(lang, "ts.exit"))
+                .description(tr(lang, "ts.exit_hint"))
+                .keywords(&["tailscale", "exit node", "出口节点"])
+                .child(gpui_kit::Styled::h(
+                    Input::new(&form.exit).small().disabled(busy),
+                    px(metrics::TOOLBAR_CONTROL_HEIGHT),
+                )),
+        );
+        rows
+    } else {
+        Vec::new()
+    };
+    let keep_save_row = search.is_active()
+        && std::iter::once(&name_row)
+            .chain(advanced_rows.iter())
+            .any(|row| row.matches_search(search, category_label, section_title, section_subtitle));
+    section = section
+        .row(name_row)
+        .row(
             field()
                 .label(tr(lang, "ts.connection"))
                 .description(connection)
+                .keywords(&["tailscale", "login", "auth", "connect", "登录", "授权"])
+                .keep_when_filtered(keep_save_row)
                 .when(ts.enabled, |row| {
                     row.child(
                         Button::new("ts-disable")
                             .small()
+                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                             .outline()
                             .disabled(busy)
                             .label(tr(lang, "common.disable"))
@@ -245,6 +325,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                     Button::new("ts-connect")
                         .debug_selector(|| "ts-connect".to_string())
                         .small()
+                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                         .primary()
                         .disabled(busy || no_profile)
                         .loading(checking)
@@ -260,15 +341,16 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                             cx.listener(|this, _, window, cx| this.connect_tailscale(window, cx)),
                         ),
                 ),
-        );
-    rows = rows
-        .child(
+        )
+        .row(
             field()
                 .label(tr(lang, "ts.permissions"))
                 .description(tr(lang, "ts.permissions_hint"))
+                .keywords(&["tailscale", "admin", "machines", "权限"])
                 .child(
                     Button::new("ts-admin")
                         .small()
+                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                         .ghost()
                         .label(tr(lang, "ts.manage"))
                         .on_click(|_, _, cx| {
@@ -276,13 +358,15 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                         }),
                 ),
         )
-        .child(
+        .row(
             field()
                 .label(tr(lang, "ts.routing"))
                 .description(tr(lang, "ts.routing_hint"))
+                .keywords(&["tailscale", "routing", "advanced", "分流", "高级"])
                 .child(
                     Button::new("ts-advanced")
                         .small()
+                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                         .outline()
                         .debug_selector(|| "ts-advanced".to_string())
                         .label(tr(
@@ -298,48 +382,8 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                             cx.notify();
                         })),
                 ),
-        );
-    if form.advanced {
-        for (key, hint, value) in [
-            ("ts.route_ips", "ts.route_ips_hint", form.route_ips),
-            ("ts.magic", "ts.magic_hint", form.magic_dns),
-        ] {
-            rows = rows.child(
-                field()
-                    .label(tr(lang, key))
-                    .description(tr(lang, hint))
-                    .child(
-                        h_flex().justify_end().child(
-                            Switch::new(key)
-                                .accessibility_label(tr(lang, key))
-                                .checked(value)
-                                .disabled(busy)
-                                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                                    if key == "ts.route_ips" {
-                                        this.tailscale_form.route_ips = *checked;
-                                    } else {
-                                        this.tailscale_form.magic_dns = *checked;
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
-                    ),
-            );
-        }
-        rows = rows
-            .child(
-                field()
-                    .label(tr(lang, "ts.subnets"))
-                    .description(tr(lang, "ts.subnets_hint"))
-                    .child(Input::new(&form.subnets).disabled(busy)),
-            )
-            .child(
-                field()
-                    .label(tr(lang, "ts.exit"))
-                    .description(tr(lang, "ts.exit_hint"))
-                    .child(Input::new(&form.exit).disabled(busy)),
-            );
-    }
+        )
+        .rows(advanced_rows);
 
     let hint = if !ts.enabled || !ts.magic_dns {
         "ts.remote_requirements"
@@ -361,15 +405,21 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
         .map(|snap| snap.settings.tailremote_targets.clone())
         .unwrap_or_default();
 
-    let mut remote_rows = v_form()
-        .child(
+    let mut remote = SettingsSection::new()
+        .id("settings-tailremote")
+        .category(tr(lang, "ts.title"))
+        .title(tr(lang, "ts.remote"))
+        .subtitle(tr(lang, "settings.group.tailremote.desc"))
+        .row(
             field()
                 .label(tr(lang, "ts.remote.devices"))
                 .description(tr(lang, hint))
+                .keywords(&["tailremote", "remote", "desktop", "远程桌面"])
                 .child(
                     Button::new("ts-remote-add")
                         .debug_selector(|| "ts-remote-add".to_string())
                         .small()
+                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                         .outline()
                         .disabled(remote_busy)
                         .label(tr(lang, "ts.remote.add"))
@@ -377,16 +427,15 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                             this.open_tailremote_dialog(None, window, cx);
                         })),
                 ),
-        )
-        .when(targets.is_empty(), |rows| {
-            rows.child(
-                div()
-                    .py_2()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(tr(lang, "ts.remote.empty")),
-            )
-        });
+        );
+    if targets.is_empty() {
+        remote = remote.notice(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(tr(lang, "ts.remote.empty")),
+        );
+    }
 
     for (ix, target) in targets.iter().enumerate() {
         let open_url = target.address.clone();
@@ -394,10 +443,11 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
         let mut removed = targets.clone();
         removed.remove(ix);
         let display_addr = crate::domain::tailremote_display(&target.address).to_owned();
-        remote_rows = remote_rows.child(
+        remote = remote.row(
             field()
                 .label(target.name.clone())
                 .description(display_addr)
+                .keywords(&["tailremote", "device", "remote"])
                 .child(
                     h_flex()
                         .gap_1p5()
@@ -408,6 +458,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                                 target.id
                             )))
                             .small()
+                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                             .outline()
                             .disabled(!can_open_remote)
                             .label(tr(lang, "ts.remote.open_short"))
@@ -425,6 +476,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                                 target.id
                             )))
                             .small()
+                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                             .ghost()
                             .disabled(remote_busy)
                             .label(tr(lang, "ts.remote.edit"))
@@ -446,7 +498,9 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                             .icon(IconName::Close)
                             .accessibility_label(tr(lang, "ts.remote.delete"))
                             .tooltip(tr(lang, "ts.remote.delete"))
-                            .xsmall()
+                            .small()
+                            .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                             .ghost()
                             .disabled(remote_busy)
                             .on_click(cx.listener(
@@ -462,24 +516,25 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
         );
     }
 
-    remote_rows = remote_rows.child(
+    remote = remote.row(
         field()
             .label(tr(lang, "ts.remote.quick_open"))
             .description(tr(lang, "ts.target_hint"))
+            .keywords(&["tailremote", "quick", "desktop", "远程"])
             .child(
                 h_flex()
+                    .w_full()
                     .gap_2()
                     .items_center()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(180.))
-                            .child(Input::new(&form.target)),
-                    )
+                    .child(div().flex_1().min_w(px(180.)).child(gpui_kit::Styled::h(
+                        Input::new(&form.target).small(),
+                        px(metrics::TOOLBAR_CONTROL_HEIGHT),
+                    )))
                     .child(
                         Button::new("ts-open")
                             .debug_selector(|| "ts-open".to_string())
                             .small()
+                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                             .outline()
                             .label(tr(lang, "ts.remote.open_short"))
                             .disabled(!can_open_remote)
@@ -498,16 +553,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
             ),
     );
 
-    let remote = SettingsSection::new()
-        .id("settings-tailremote")
-        .title(tr(lang, "ts.remote"))
-        .child(remote_rows);
-    v_flex()
-        .w_full()
-        .gap_4()
-        .child(section.child(rows))
-        .child(remote)
-        .into_any_element()
+    vec![section, remote]
 }
 
 impl MainView {

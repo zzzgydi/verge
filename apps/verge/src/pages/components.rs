@@ -54,6 +54,100 @@ pub fn window_drag_region(
         }))
 }
 
+/// Paints four non-interactive outer corner spandrels inside `content-pane` before its rounded
+/// border renders. GPUI's `overflow_hidden()` clips children to an unrounded rectangle, so opaque
+/// flush children (full-bleed backgrounds, scrolled rows, highlights) would otherwise poke out past
+/// the `CONTENT_RADIUS` corners.
+pub fn content_pane_corner_mask(mask_color: Hsla, outer_radius: Pixels) -> impl IntoElement {
+    div()
+        .debug_selector(|| "content-pane-corner-mask".into())
+        .absolute()
+        .inset_0()
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let left = f32::from(bounds.left()) - 0.5;
+                    let top = f32::from(bounds.top()) - 0.5;
+                    let right = f32::from(bounds.right()) + 0.5;
+                    let bottom = f32::from(bounds.bottom()) + 0.5;
+                    let max_radius = ((right - left) * 0.5).min((bottom - top) * 0.5);
+                    let radius = (f32::from(outer_radius) - 0.5).max(0.).min(max_radius);
+                    if radius <= 0. {
+                        return;
+                    }
+                    let kappa = radius * 0.552_284_8;
+
+                    let mut top_left = PathBuilder::fill();
+                    top_left.move_to(point(px(left), px(top)));
+                    top_left.line_to(point(px(left), px(top + radius)));
+                    top_left.cubic_bezier_to(
+                        point(px(left + radius), px(top)),
+                        point(px(left), px(top + radius - kappa)),
+                        point(px(left + radius - kappa), px(top)),
+                    );
+                    top_left.close();
+                    if let Ok(path) = top_left.build() {
+                        window.paint_path(path, mask_color);
+                    }
+
+                    let mut top_right = PathBuilder::fill();
+                    top_right.move_to(point(px(right), px(top)));
+                    top_right.line_to(point(px(right - radius), px(top)));
+                    top_right.cubic_bezier_to(
+                        point(px(right), px(top + radius)),
+                        point(px(right - radius + kappa), px(top)),
+                        point(px(right), px(top + radius - kappa)),
+                    );
+                    top_right.close();
+                    if let Ok(path) = top_right.build() {
+                        window.paint_path(path, mask_color);
+                    }
+
+                    let mut bottom_right = PathBuilder::fill();
+                    bottom_right.move_to(point(px(right), px(bottom)));
+                    bottom_right.line_to(point(px(right), px(bottom - radius)));
+                    bottom_right.cubic_bezier_to(
+                        point(px(right - radius), px(bottom)),
+                        point(px(right), px(bottom - radius + kappa)),
+                        point(px(right - radius + kappa), px(bottom)),
+                    );
+                    bottom_right.close();
+                    if let Ok(path) = bottom_right.build() {
+                        window.paint_path(path, mask_color);
+                    }
+
+                    let mut bottom_left = PathBuilder::fill();
+                    bottom_left.move_to(point(px(left), px(bottom)));
+                    bottom_left.line_to(point(px(left + radius), px(bottom)));
+                    bottom_left.cubic_bezier_to(
+                        point(px(left), px(bottom - radius)),
+                        point(px(left + radius - kappa), px(bottom)),
+                        point(px(left), px(bottom - radius + kappa)),
+                    );
+                    bottom_left.close();
+                    if let Ok(path) = bottom_left.build() {
+                        window.paint_path(path, mask_color);
+                    }
+                },
+            )
+            .size_full(),
+        )
+}
+
+pub fn full_bleed_topbar(debug_id: &'static str, hairline: Hsla) -> Div {
+    h_flex()
+        .debug_selector(move || debug_id.into())
+        .w_full()
+        .h(px(metrics::FULL_BLEED_HEADER_HEIGHT))
+        .flex_shrink_0()
+        .items_center()
+        .px(px(metrics::FULL_BLEED_HEADER_PX))
+        .rounded_t(px(metrics::CONTENT_INNER_RADIUS))
+        .border_b_1()
+        .border_color(hairline)
+}
+
 pub fn status_pill(color: Hsla, label: impl Into<SharedString>, cx: &App) -> Div {
     let dark = cx.theme().is_dark();
     h_flex()
@@ -175,7 +269,13 @@ impl RenderOnce for PageHeader {
                     .min_w(px(8.)),
             )
             .when(has_actions, |row| {
-                row.child(h_flex().flex_shrink_0().gap_2().children(self.actions))
+                row.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_2()
+                        .children(self.actions),
+                )
             })
     }
 }
@@ -209,7 +309,7 @@ fn mode_selector_sized(
     h_flex()
         .id("mode-group")
         .when(full_width, |group| group.w_full())
-        .h(px(metrics::CONTROL))
+        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
         .p(px(2.))
         .gap(px(2.))
         .rounded(px(8.))

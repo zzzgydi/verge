@@ -21,7 +21,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
-use super::components::{SettingsSection, field, v_form};
+use super::components::{SettingsSection, field, segmented_group, segmented_option};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum SceneMatcherKind {
@@ -136,7 +136,7 @@ pub(super) fn render(
     scene_status: &NetworkSceneStatus,
     lang: Lang,
     cx: &mut Context<MainView>,
-) -> AnyElement {
+) -> Vec<SettingsSection> {
     let opt = &view.state.optimization;
     let policy = opt.failover_policy.clone();
     let busy = opt.busy() || view.is_pending(&["optimization_write"]);
@@ -150,78 +150,29 @@ pub(super) fn render(
         .map(|g| g.name.clone())
         .collect();
 
-    let failover_section = SettingsSection::new()
+    let mut failover_section = SettingsSection::new()
         .id("settings-automation-failover")
+        .category(tr(lang, "settings.group.automation"))
         .title(tr(lang, "settings.automation.failover.title"))
-        .child(
-            v_form()
-                .child(
-                    field()
-                        .label(tr(lang, "settings.automation.failover.enable"))
-                        .description(tr(lang, "settings.automation.failover.enable_desc"))
-                        .child({
-                            let mut next = policy.clone();
-                            next.enabled = !policy.enabled;
-                            div()
-                                .debug_selector(|| "smart-failover-toggle".into())
-                                .child(
-                                    Switch::new("smart-failover-toggle")
-                                        .checked(policy.enabled)
-                                        .disabled(busy)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.dispatch(
-                                                UiAction::Optimization(
-                                                    OptCommand::ConfigureFailover {
-                                                        policy: next.clone(),
-                                                    },
-                                                ),
-                                                cx,
-                                            );
-                                        })),
-                                )
-                        }),
-                )
-                .when(policy.enabled && !opt.active_probes, |form| {
-                    form.child(
-                        field()
-                            .label(tr(lang, "settings.automation.failover.probes_needed"))
-                            .description(format!(
-                                "{} {}",
-                                tr(lang, "settings.automation.failover.probes_needed_desc"),
-                                tr(lang, "health.probe_consent")
-                            ))
-                            .child(
-                                Button::new("smart-failover-enable-probes")
-                                    .label(tr(lang, "settings.automation.failover.enable_probes"))
-                                    .small()
-                                    .h(px(metrics::COMPACT_CONTROL))
-                                    .outline()
-                                    .disabled(busy)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.dispatch(
-                                            UiAction::Optimization(OptCommand::SetActiveProbes {
-                                                enabled: true,
-                                            }),
-                                            cx,
-                                        );
-                                    })),
-                            ),
-                    )
-                })
-                .child(
-                    field()
-                        .label(tr(lang, "settings.automation.failover.threshold"))
-                        .description(tr(lang, "settings.automation.failover.threshold_desc"))
-                        .child(h_flex().gap_2().children([2u8, 3u8, 5u8].map(|threshold| {
-                            let mut next = policy.clone();
-                            next.failure_threshold = threshold;
-                            Button::new(format!("failover-threshold-{threshold}"))
-                                .label(format!("{threshold}x"))
-                                .small()
-                                .h(px(metrics::COMPACT_CONTROL))
-                                .outline()
+        .subtitle(tr(lang, "settings.automation.failover.subtitle"))
+        .row(
+            field()
+                .label(tr(lang, "settings.automation.failover.enable"))
+                .description(tr(lang, "settings.automation.failover.enable_desc"))
+                .keywords(&["failover", "probe", "auto switch", "故障转移"])
+                .child({
+                    let mut next = policy.clone();
+                    next.enabled = !policy.enabled;
+                    div()
+                        .debug_selector(|| "smart-failover-toggle".into())
+                        .child(
+                            Switch::new("smart-failover-toggle")
+                                .accessibility_label(tr(
+                                    lang,
+                                    "settings.automation.failover.enable",
+                                ))
+                                .checked(policy.enabled)
                                 .disabled(busy)
-                                .selected(policy.failure_threshold == threshold)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.dispatch(
                                         UiAction::Optimization(OptCommand::ConfigureFailover {
@@ -229,25 +180,119 @@ pub(super) fn render(
                                         }),
                                         cx,
                                     );
-                                }))
-                        }))),
-                )
+                                })),
+                        )
+                }),
+        )
+        .when_row(policy.enabled && !opt.active_probes, || {
+            field()
+                .label(tr(lang, "settings.automation.failover.probes_needed"))
+                .description(format!(
+                    "{} {}",
+                    tr(lang, "settings.automation.failover.probes_needed_desc"),
+                    tr(lang, "health.probe_consent")
+                ))
+                .keywords(&["probe", "failover", "主动探测"])
                 .child(
-                    field()
-                        .label(tr(lang, "settings.automation.failover.cooldown"))
-                        .description(tr(lang, "settings.automation.failover.cooldown_desc"))
-                        .child(h_flex().gap_2().flex_wrap().children(
-                            [(60u64, "1m"), (300, "5m"), (600, "10m"), (900, "15m")].map(
-                                |(secs, label)| {
+                    Button::new("smart-failover-enable-probes")
+                        .label(tr(lang, "settings.automation.failover.enable_probes"))
+                        .small()
+                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                        .outline()
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dispatch(
+                                UiAction::Optimization(OptCommand::SetActiveProbes {
+                                    enabled: true,
+                                }),
+                                cx,
+                            );
+                        })),
+                )
+        })
+        .row(
+            field()
+                .label(tr(lang, "settings.automation.failover.threshold"))
+                .description(tr(lang, "settings.automation.failover.threshold_desc"))
+                .keywords(&["failover", "threshold", "阈值"])
+                .child(
+                    segmented_group(cx).children([2u8, 3u8, 5u8].map(|threshold| {
+                        let mut next = policy.clone();
+                        next.failure_threshold = threshold;
+                        segmented_option(
+                            format!("failover-threshold-{threshold}"),
+                            format!("{threshold}x"),
+                            policy.failure_threshold == threshold,
+                            cx,
+                        )
+                        .disabled(busy)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.dispatch(
+                                UiAction::Optimization(OptCommand::ConfigureFailover {
+                                    policy: next.clone(),
+                                }),
+                                cx,
+                            );
+                        }))
+                    })),
+                ),
+        )
+        .row(
+            field()
+                .label(tr(lang, "settings.automation.failover.cooldown"))
+                .description(tr(lang, "settings.automation.failover.cooldown_desc"))
+                .keywords(&["failover", "cooldown", "冷却"])
+                .child(segmented_group(cx).children(
+                    [(60u64, "1m"), (300, "5m"), (600, "10m"), (900, "15m")].map(
+                        |(secs, label)| {
+                            let mut next = policy.clone();
+                            next.cooldown_secs = secs;
+                            segmented_option(
+                                format!("failover-cooldown-{secs}"),
+                                label,
+                                policy.cooldown_secs == secs,
+                                cx,
+                            )
+                            .disabled(busy)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.dispatch(
+                                        UiAction::Optimization(OptCommand::ConfigureFailover {
+                                            policy: next.clone(),
+                                        }),
+                                        cx,
+                                    );
+                                },
+                            ))
+                        },
+                    ),
+                )),
+        )
+        .row(
+            field()
+                .label(tr(lang, "settings.automation.failover.groups"))
+                .description(tr(lang, "settings.automation.failover.groups_desc"))
+                .keywords(&["failover", "group", "selector", "代理组"])
+                .child(
+                    div()
+                        .id("failover-groups-scroll")
+                        .max_h(px(120.))
+                        .overflow_y_scrollbar()
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .flex_wrap()
+                                .justify_end()
+                                .child({
                                     let mut next = policy.clone();
-                                    next.cooldown_secs = secs;
-                                    Button::new(format!("failover-cooldown-{secs}"))
-                                        .label(label)
+                                    next.target_groups.clear();
+                                    Button::new("failover-group-auto")
+                                        .label(tr(lang, "settings.automation.failover.auto_group"))
                                         .small()
-                                        .h(px(metrics::COMPACT_CONTROL))
+                                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                         .outline()
                                         .disabled(busy)
-                                        .selected(policy.cooldown_secs == secs)
+                                        .selected(policy.target_groups.is_empty())
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.dispatch(
                                                 UiAction::Optimization(
@@ -258,131 +303,81 @@ pub(super) fn render(
                                                 cx,
                                             );
                                         }))
-                                },
-                            ),
-                        )),
-                )
-                .child(
-                    field()
-                        .label(tr(lang, "settings.automation.failover.groups"))
-                        .description(tr(lang, "settings.automation.failover.groups_desc"))
-                        .child(
-                            div()
-                                .id("failover-groups-scroll")
-                                .max_h(px(120.))
-                                .overflow_y_scrollbar()
-                                .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .flex_wrap()
-                                        .justify_end()
-                                        .child({
-                                            let mut next = policy.clone();
-                                            next.target_groups.clear();
-                                            Button::new("failover-group-auto")
-                                                .label(tr(
-                                                    lang,
-                                                    "settings.automation.failover.auto_group",
-                                                ))
-                                                .small()
-                                                .h(px(metrics::COMPACT_CONTROL))
-                                                .outline()
-                                                .disabled(busy)
-                                                .selected(policy.target_groups.is_empty())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.dispatch(
-                                                        UiAction::Optimization(
-                                                            OptCommand::ConfigureFailover {
-                                                                policy: next.clone(),
-                                                            },
-                                                        ),
-                                                        cx,
-                                                    );
-                                                }))
-                                        })
-                                        .children(selector_groups.into_iter().map(|group_name| {
-                                            let selected = policy
-                                                .target_groups
-                                                .iter()
-                                                .any(|g| g == &group_name);
-                                            let mut next = policy.clone();
-                                            if selected {
-                                                next.target_groups.retain(|g| g != &group_name);
-                                            } else {
-                                                next.target_groups.push(group_name.clone());
-                                            }
-                                            Button::new(SharedString::from(format!(
-                                                "failover-group-{group_name}"
-                                            )))
-                                            .label(group_name)
-                                            .small()
-                                            .h(px(metrics::COMPACT_CONTROL))
-                                            .outline()
-                                            .disabled(busy)
-                                            .selected(selected)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.dispatch(
-                                                    UiAction::Optimization(
-                                                        OptCommand::ConfigureFailover {
-                                                            policy: next.clone(),
-                                                        },
-                                                    ),
-                                                    cx,
-                                                );
-                                            }))
-                                        })),
-                                ),
-                        ),
-                )
-                .when_some(opt.error.as_ref(), |form, err_code| {
-                    form.child(
-                        div()
-                            .py_2()
-                            .text_xs()
-                            .text_color(cx.theme().danger)
-                            .whitespace_normal()
-                            .child(crate::pages::home::optimization::message(lang, err_code)),
-                    )
-                })
-                .when(!opt.failover_history.is_empty(), |form| {
-                    form.children(opt.failover_history.iter().take(5).map(|event| {
-                        let event_id = event.id.clone();
-                        let label =
-                            format!("{}: {} → {}", event.group, event.previous, event.selected);
-                        field()
-                            .label(label)
-                            .description(event.reason.clone())
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "failover-revert-{}",
-                                    event.id
-                                )))
-                                .label(tr(
-                                    lang,
-                                    if event.reverted {
-                                        "settings.automation.failover.reverted"
+                                })
+                                .children(selector_groups.into_iter().map(|group_name| {
+                                    let selected =
+                                        policy.target_groups.iter().any(|g| g == &group_name);
+                                    let mut next = policy.clone();
+                                    if selected {
+                                        next.target_groups.retain(|g| g != &group_name);
                                     } else {
-                                        "settings.automation.failover.revert"
-                                    },
-                                ))
-                                .small()
-                                .h(px(metrics::COMPACT_CONTROL))
-                                .outline()
-                                .disabled(busy || event.reverted)
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
+                                        next.target_groups.push(group_name.clone());
+                                    }
+                                    Button::new(SharedString::from(format!(
+                                        "failover-group-{group_name}"
+                                    )))
+                                    .label(group_name)
+                                    .small()
+                                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                    .outline()
+                                    .disabled(busy)
+                                    .selected(selected)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                         this.dispatch(
-                                            UiAction::Optimization(OptCommand::RevertFailover {
-                                                event_id: event_id.clone(),
+                                            UiAction::Optimization(OptCommand::ConfigureFailover {
+                                                policy: next.clone(),
                                             }),
                                             cx,
                                         );
-                                    },
-                                )),
-                            )
-                    }))
-                }),
+                                    }))
+                                })),
+                        ),
+                ),
         );
+    if let Some(err_code) = opt.error.as_ref() {
+        failover_section = failover_section.persistent_notice(
+            div()
+                .debug_selector(|| "settings-failover-error".into())
+                .text_xs()
+                .text_color(cx.theme().danger)
+                .whitespace_normal()
+                .child(crate::pages::home::optimization::message(lang, err_code)),
+        );
+    }
+    if !opt.failover_history.is_empty() {
+        failover_section =
+            failover_section.rows(opt.failover_history.iter().take(5).map(|event| {
+                let event_id = event.id.clone();
+                let label = format!("{}: {} → {}", event.group, event.previous, event.selected);
+                field()
+                    .label(label)
+                    .description(event.reason.clone())
+                    .keywords(&["failover", "history", "revert"])
+                    .child(
+                        Button::new(SharedString::from(format!("failover-revert-{}", event.id)))
+                            .label(tr(
+                                lang,
+                                if event.reverted {
+                                    "settings.automation.failover.reverted"
+                                } else {
+                                    "settings.automation.failover.revert"
+                                },
+                            ))
+                            .small()
+                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .outline()
+                            .disabled(busy || event.reverted)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.dispatch(
+                                    UiAction::Optimization(OptCommand::RevertFailover {
+                                        event_id: event_id.clone(),
+                                    }),
+                                    cx,
+                                );
+                            })),
+                    )
+            }));
+    }
 
     let context_label = {
         let text = scene_status.context.display_label();
@@ -401,120 +396,113 @@ pub(super) fn render(
         None => tr(lang, "settings.automation.scenes.no_match").to_owned(),
     };
 
-    let scenes_section =
-        SettingsSection::new()
-            .id("settings-automation-scenes")
-            .title(tr(lang, "settings.automation.scenes.title"))
-            .child(
-                v_form()
-                    .child(
-                        field()
-                            .label(tr(lang, "settings.automation.scenes.current"))
-                            .description(matched_desc)
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_family(cx.theme().mono_font_family.clone())
-                                            .text_color(cx.theme().foreground)
-                                            .child(context_label),
-                                    )
-                                    .child(
-                                        Button::new("settings-add-scene")
-                                            .debug_selector(|| "settings-add-scene".into())
-                                            .icon(IconName::Plus)
-                                            .label(tr(lang, "settings.automation.scenes.add"))
-                                            .small()
-                                            .h(px(metrics::COMPACT_CONTROL))
-                                            .outline()
-                                            .disabled(scenes_busy)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_add_scene_dialog(window, cx);
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .when_some(scene_status.last_error.as_ref(), |form, err_text| {
-                        form.child(
+    let mut scenes_section = SettingsSection::new()
+        .id("settings-automation-scenes")
+        .category(tr(lang, "settings.group.automation"))
+        .title(tr(lang, "settings.automation.scenes.title"))
+        .subtitle(tr(lang, "settings.automation.scenes.subtitle"))
+        .row(
+            field()
+                .label(tr(lang, "settings.automation.scenes.current"))
+                .description(matched_desc)
+                .keywords(&["scene", "wifi", "ssid", "network", "场景"])
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
                             div()
-                                .py_2()
                                 .text_xs()
-                                .text_color(cx.theme().danger)
-                                .whitespace_normal()
-                                .child(err_text.clone()),
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_color(cx.theme().foreground)
+                                .child(context_label),
                         )
-                    })
-                    .when(settings.network_scenes.is_empty(), |form| {
-                        form.child(
-                            div()
-                                .py_3()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(tr(lang, "settings.automation.scenes.empty")),
-                        )
-                    })
-                    .children(
-                        settings
-                            .network_scenes
-                            .iter()
-                            .enumerate()
-                            .map(|(ix, rule)| {
-                                let mut toggled = settings.network_scenes.clone();
-                                toggled[ix].enabled = !rule.enabled;
-                                let mut removed = settings.network_scenes.clone();
-                                removed.remove(ix);
-                                let desc = format!(
-                                    "{} · {}",
-                                    matcher_summary(lang, &rule.matcher),
-                                    action_summary(lang, &rule.action)
-                                );
-                                field().label(rule.name.clone()).description(desc).child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(
-                                            Switch::new(SharedString::from(format!(
-                                                "scene-toggle-{}",
-                                                rule.id
-                                            )))
-                                            .checked(rule.enabled)
-                                            .disabled(scenes_busy)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.dispatch(
-                                                    UiAction::UpdateNetworkScenes(toggled.clone()),
-                                                    cx,
-                                                );
-                                            })),
-                                        )
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "scene-delete-{}",
-                                                rule.id
-                                            )))
-                                            .icon(IconName::Close)
-                                            .xsmall()
-                                            .ghost()
-                                            .disabled(scenes_busy)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.dispatch(
-                                                    UiAction::UpdateNetworkScenes(removed.clone()),
-                                                    cx,
-                                                );
-                                            })),
-                                        ),
-                                )
-                            }),
-                    ),
+                        .child(
+                            Button::new("settings-add-scene")
+                                .debug_selector(|| "settings-add-scene".into())
+                                .icon(IconName::Plus)
+                                .label(tr(lang, "settings.automation.scenes.add"))
+                                .small()
+                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                .outline()
+                                .disabled(scenes_busy)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_add_scene_dialog(window, cx);
+                                })),
+                        ),
+                ),
+        );
+    if let Some(err_text) = scene_status.last_error.as_ref() {
+        scenes_section = scenes_section.persistent_notice(
+            div()
+                .debug_selector(|| "settings-scenes-error".into())
+                .text_xs()
+                .text_color(cx.theme().danger)
+                .whitespace_normal()
+                .child(err_text.clone()),
+        );
+    }
+    if settings.network_scenes.is_empty() {
+        scenes_section = scenes_section.notice(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(tr(lang, "settings.automation.scenes.empty")),
+        );
+    }
+    scenes_section = scenes_section.rows(settings.network_scenes.iter().enumerate().map(
+        |(ix, rule)| {
+            let mut toggled = settings.network_scenes.clone();
+            toggled[ix].enabled = !rule.enabled;
+            let mut removed = settings.network_scenes.clone();
+            removed.remove(ix);
+            let desc = format!(
+                "{} · {}",
+                matcher_summary(lang, &rule.matcher),
+                action_summary(lang, &rule.action)
             );
+            field()
+                .label(rule.name.clone())
+                .description(desc)
+                .keywords(&["scene", "wifi", "ssid", "场景"])
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Switch::new(SharedString::from(format!("scene-toggle-{}", rule.id)))
+                                .accessibility_label(rule.name.clone())
+                                .checked(rule.enabled)
+                                .disabled(scenes_busy)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.dispatch(
+                                        UiAction::UpdateNetworkScenes(toggled.clone()),
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("scene-delete-{}", rule.id)))
+                                .icon(IconName::Close)
+                                .accessibility_label(tr(lang, "common.delete"))
+                                .tooltip(tr(lang, "common.delete"))
+                                .small()
+                                .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                .ghost()
+                                .disabled(scenes_busy)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.dispatch(
+                                        UiAction::UpdateNetworkScenes(removed.clone()),
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+        },
+    ));
 
-    v_flex()
-        .gap_4()
-        .child(failover_section)
-        .child(scenes_section)
-        .into_any_element()
+    vec![failover_section, scenes_section]
 }
 
 impl MainView {
