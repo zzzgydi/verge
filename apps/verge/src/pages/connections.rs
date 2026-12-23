@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::appearance::{self, metrics};
-use crate::domain::{Connection, ConnectionSnapshot};
+use crate::domain::{Connection, ConnectionPinCandidates, ConnectionSnapshot, ProxySnapshot};
 use crate::ui::UiAction;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
@@ -15,6 +15,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     dialog::DialogButtonProps,
     h_flex,
+    input::Input,
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     scroll::ScrollableElement as _,
     table::{Column, ColumnSort, DataTable, TableDelegate, TableState},
@@ -30,16 +31,18 @@ use crate::{
 };
 
 use super::components::{PageHeader, status_pill, tag_pill};
-use super::filters::{self, Choice, ConnectionFilter};
-use super::muted;
+use super::filters::{self, Choice, ConnectionFilter, ConnectionOutboundFilter};
 use crate::ui::Page;
 
 mod cards;
+mod inspector;
 mod pin;
+
 use cards::{
     CardListItem, card_sizes, chain_pill, connection_chain_label, connection_rule,
-    connection_target, is_direct_chain, live_rate_group, render_cards,
+    connection_target, outbound_kind, render_cards,
 };
+pub use inspector::InspectorPanelState;
 
 const MAX_CLOSED_CONNECTIONS: usize = 200;
 
@@ -66,8 +69,17 @@ pub enum ConnectionTab {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ConnectionLayout {
     #[default]
-    Cards,
+    Radar,
+    Stream,
     Table,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RadarGroupBy {
+    #[default]
+    Host,
+    Chain,
+    Process,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -76,12 +88,32 @@ pub enum ConnectionGroupBy {
     None,
     Host,
     Chain,
+    Process,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConnectionOutboundKind {
+    #[default]
+    Proxy,
+    Direct,
+    Tailscale,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectionSelection {
+    Group(String),
+    Connection(String),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ConnectionSortKey {
     #[default]
     Default,
+    LiveRate,
+    TotalTraffic,
+    Process,
+    Rule,
+    Chains,
     DownloadRate,
     UploadRate,
     Download,
@@ -91,19 +123,29 @@ pub enum ConnectionSortKey {
 }
 
 impl ConnectionSortKey {
-    const ALL: [Self; 7] = [
-        Self::Default,
+    const ALL: [Self; 12] = [
+        Self::LiveRate,
+        Self::TotalTraffic,
+        Self::Target,
+        Self::Process,
+        Self::Rule,
+        Self::Chains,
         Self::DownloadRate,
         Self::UploadRate,
         Self::Download,
         Self::Upload,
         Self::Start,
-        Self::Target,
+        Self::Default,
     ];
 
     fn label_key(self) -> &'static str {
         match self {
             Self::Default => "connections.sort.default",
+            Self::LiveRate => "connections.sort.live_rate",
+            Self::TotalTraffic => "connections.sort.total_traffic",
+            Self::Process => "connections.col.process",
+            Self::Rule => "connections.col.rule",
+            Self::Chains => "connections.col.chains",
             Self::DownloadRate => "connections.sort.download_rate",
             Self::UploadRate => "connections.sort.upload_rate",
             Self::Download => "connections.sort.download",
@@ -115,18 +157,24 @@ impl ConnectionSortKey {
 
     fn table_column(self) -> Option<usize> {
         match self {
+            Self::Process => Some(0),
             Self::Target => Some(1),
+            Self::Rule => Some(2),
+            Self::Chains => Some(3),
             Self::Upload => Some(4),
             Self::Download => Some(5),
             Self::UploadRate => Some(6),
             Self::DownloadRate => Some(7),
-            Self::Default | Self::Start => None,
+            Self::Default | Self::LiveRate | Self::TotalTraffic | Self::Start => None,
         }
     }
 
     fn from_table_column(col: usize) -> Option<Self> {
         match col {
+            0 => Some(Self::Process),
             1 => Some(Self::Target),
+            2 => Some(Self::Rule),
+            3 => Some(Self::Chains),
             4 => Some(Self::Upload),
             5 => Some(Self::Download),
             6 => Some(Self::UploadRate),
@@ -147,27 +195,46 @@ pub struct ConnectionGroup {
     pub key: String,
     pub title: String,
     pub subtitle: String,
+    pub outbound: ConnectionOutboundKind,
+    pub processes: Vec<String>,
+    pub chains: Vec<String>,
+    pub rules: Vec<String>,
+    pub representative_entry: Option<usize>,
+    pub can_pin: bool,
     pub active_ids: Vec<String>,
     pub items: Vec<usize>,
     pub upload: u64,
     pub download: u64,
     pub upload_rate: u64,
     pub download_rate: u64,
+    pub share_ratio: f32,
+}
+
+pub(crate) fn available_content_width(view: &MainView, window: &Window) -> f32 {
+    let sidebar = if view.sidebar_collapsed() {
+        metrics::SIDEBAR_COLLAPSED_WIDTH
+    } else {
+        metrics::SIDEBAR_EXPANDED_WIDTH
+    };
+    (f32::from(window.viewport_size().width) - sidebar - metrics::WINDOW_INSET).max(320.0)
 }
 
 /// 连接表共享不可变快照；按钮通过弱实体句柄即时派发 typed action。
 pub struct ConnectionsDelegate {
     pub snapshot: Option<Arc<ConnectionSnapshot>>,
     pending_snapshot: Option<Option<Arc<ConnectionSnapshot>>>,
+    pub proxies: Arc<ProxySnapshot>,
     pub closed: Vec<ClosedConnection>,
     pub filter: ConnectionFilter,
     pub tab: ConnectionTab,
     pub layout: ConnectionLayout,
-    pub group_by: ConnectionGroupBy,
+    pub radar_group_by: RadarGroupBy,
+    pub stream_group_by: ConnectionGroupBy,
     pub paused: bool,
     pub sort_key: ConnectionSortKey,
     pub sort_desc: bool,
     pub rows: Vec<usize>,
+    pub selected: Option<ConnectionSelection>,
     pub(crate) card_groups: Vec<ConnectionGroup>,
     pub(crate) card_items: Rc<Vec<CardListItem>>,
     pub(crate) card_sizes: Rc<Vec<Size<Pixels>>>,
@@ -190,15 +257,18 @@ impl ConnectionsDelegate {
         Self {
             snapshot: None,
             pending_snapshot: None,
+            proxies: Arc::default(),
             closed: Vec::new(),
             filter: Default::default(),
             tab: ConnectionTab::Active,
-            layout: ConnectionLayout::Cards,
-            group_by: ConnectionGroupBy::None,
+            layout: ConnectionLayout::Radar,
+            radar_group_by: RadarGroupBy::Host,
+            stream_group_by: ConnectionGroupBy::None,
             paused: false,
             sort_key: ConnectionSortKey::Default,
             sort_desc: true,
             rows: Vec::new(),
+            selected: None,
             card_groups: Vec::new(),
             card_items: Rc::new(Vec::new()),
             card_sizes: Rc::new(Vec::new()),
@@ -246,36 +316,55 @@ impl ConnectionsDelegate {
         }
     }
 
+    pub fn effective_group_by(&self) -> ConnectionGroupBy {
+        match self.layout {
+            ConnectionLayout::Radar => match self.radar_group_by {
+                RadarGroupBy::Host => ConnectionGroupBy::Host,
+                RadarGroupBy::Chain => ConnectionGroupBy::Chain,
+                RadarGroupBy::Process => ConnectionGroupBy::Process,
+            },
+            ConnectionLayout::Stream => self.stream_group_by,
+            ConnectionLayout::Table => ConnectionGroupBy::None,
+        }
+    }
+
     pub fn sync(
         &mut self,
         snapshot: Option<Arc<ConnectionSnapshot>>,
+        proxies: Arc<ProxySnapshot>,
         filter: ConnectionFilter,
     ) -> bool {
-        self.sync_at(snapshot, filter, Instant::now())
+        self.sync_at(snapshot, proxies, filter, Instant::now())
     }
 
     fn sync_at(
         &mut self,
         snapshot: Option<Arc<ConnectionSnapshot>>,
+        proxies: Arc<ProxySnapshot>,
         filter: ConnectionFilter,
         now: Instant,
     ) -> bool {
+        let proxies_changed = !Arc::ptr_eq(&self.proxies, &proxies);
+        if proxies_changed {
+            self.proxies = proxies;
+        }
         if self.paused {
             self.pending_snapshot = Some(snapshot);
-            if self.filter == filter {
+            if self.filter == filter && !proxies_changed {
                 return false;
             }
             self.filter = filter;
             self.rebuild_rows();
             return true;
         }
-        self.apply_snapshot(snapshot, filter, now)
+        self.apply_snapshot(snapshot, filter, proxies_changed, now)
     }
 
     fn apply_snapshot(
         &mut self,
         snapshot: Option<Arc<ConnectionSnapshot>>,
         filter: ConnectionFilter,
+        proxies_changed: bool,
         now: Instant,
     ) -> bool {
         let same = match (&self.snapshot, &snapshot) {
@@ -283,7 +372,7 @@ impl ConnectionsDelegate {
             (None, None) => true,
             _ => false,
         };
-        if same && self.filter == filter {
+        if same && self.filter == filter && !proxies_changed {
             return false;
         }
         if !same {
@@ -378,7 +467,7 @@ impl ConnectionsDelegate {
     }
 
     fn rebuild_rows(&mut self) {
-        let prepared = self.filter.prepare();
+        let prepared = self.filter.prepare_with_proxies(Some(&self.proxies));
         self.rows = match self.tab {
             ConnectionTab::Active => self.snapshot.as_ref().map_or_else(Vec::new, |s| {
                 s.connections
@@ -403,79 +492,221 @@ impl ConnectionsDelegate {
     fn rebuild_card_items(&mut self) {
         self.card_groups.clear();
         let mut items = Vec::new();
-        match self.group_by {
+        let group_by = self.effective_group_by();
+        let is_radar = self.layout == ConnectionLayout::Radar;
+        match group_by {
             ConnectionGroupBy::None => {
                 items.reserve(self.rows.len());
                 for (list_ix, &entry_ix) in self.rows.iter().enumerate() {
                     items.push(CardListItem::Single { list_ix, entry_ix });
                 }
             }
-            ConnectionGroupBy::Host | ConnectionGroupBy::Chain => {
-                let mut groups: Vec<ConnectionGroup> = Vec::new();
+            ConnectionGroupBy::Host | ConnectionGroupBy::Chain | ConnectionGroupBy::Process => {
+                struct GroupAccum {
+                    group: ConnectionGroup,
+                    proxy_count: usize,
+                    direct_count: usize,
+                    tailscale_count: usize,
+                    processes: HashSet<String>,
+                    chains: HashSet<String>,
+                    hosts: HashSet<String>,
+                    rules: HashSet<String>,
+                }
+                let mut accums: Vec<GroupAccum> = Vec::new();
                 let mut index_by_key: HashMap<String, usize> = HashMap::new();
-                let mut distinct_subtitles: Vec<HashSet<String>> = Vec::new();
                 for &entry_ix in &self.rows {
                     let Some((conn, (up_rate, down_rate), _)) = self.entry(entry_ix) else {
                         continue;
                     };
-                    let (key, title, sub_part) = match self.group_by {
-                        ConnectionGroupBy::Host => {
-                            let host = connection_target(conn);
-                            let chain = connection_chain_label(self.language, conn);
-                            (host.clone(), host, chain)
-                        }
-                        ConnectionGroupBy::Chain => {
-                            let chain = connection_chain_label(self.language, conn);
-                            let host = connection_target(conn);
-                            (chain.clone(), chain, host)
+                    let host = connection_target(conn);
+                    let chain = connection_chain_label(self.language, conn);
+                    let process_display = if conn.process.is_empty() {
+                        tr(self.language, "connections.unknown_process").to_owned()
+                    } else {
+                        conn.process.clone()
+                    };
+                    let (key, title) = match group_by {
+                        ConnectionGroupBy::Host => (host.clone(), host.clone()),
+                        ConnectionGroupBy::Chain => (chain.clone(), chain.clone()),
+                        ConnectionGroupBy::Process => {
+                            let key = if conn.process.is_empty() {
+                                "__unknown__".to_owned()
+                            } else {
+                                conn.process.clone()
+                            };
+                            (key, process_display)
                         }
                         ConnectionGroupBy::None => unreachable!(),
                     };
                     let group_ix = if let Some(&existing) = index_by_key.get(&key) {
                         existing
                     } else {
-                        let next_ix = groups.len();
+                        let next_ix = accums.len();
                         index_by_key.insert(key.clone(), next_ix);
-                        groups.push(ConnectionGroup {
-                            key,
-                            title,
-                            subtitle: String::new(),
-                            active_ids: Vec::new(),
-                            items: Vec::new(),
-                            upload: 0,
-                            download: 0,
-                            upload_rate: 0,
-                            download_rate: 0,
+                        accums.push(GroupAccum {
+                            group: ConnectionGroup {
+                                key,
+                                title,
+                                subtitle: String::new(),
+                                outbound: ConnectionOutboundKind::Proxy,
+                                processes: Vec::new(),
+                                chains: Vec::new(),
+                                rules: Vec::new(),
+                                representative_entry: None,
+                                can_pin: false,
+                                active_ids: Vec::new(),
+                                items: Vec::new(),
+                                upload: 0,
+                                download: 0,
+                                upload_rate: 0,
+                                download_rate: 0,
+                                share_ratio: 0.0,
+                            },
+                            proxy_count: 0,
+                            direct_count: 0,
+                            tailscale_count: 0,
+                            processes: HashSet::new(),
+                            chains: HashSet::new(),
+                            hosts: HashSet::new(),
+                            rules: HashSet::new(),
                         });
-                        distinct_subtitles.push(HashSet::new());
                         next_ix
                     };
-                    let group = &mut groups[group_ix];
-                    group.items.push(entry_ix);
+                    let acc = &mut accums[group_ix];
+                    acc.group.items.push(entry_ix);
                     if self.tab == ConnectionTab::Active {
-                        group.active_ids.push(conn.id.clone());
+                        acc.group.active_ids.push(conn.id.clone());
                     }
-                    group.upload = group.upload.saturating_add(conn.upload);
-                    group.download = group.download.saturating_add(conn.download);
-                    group.upload_rate = group.upload_rate.saturating_add(up_rate);
-                    group.download_rate = group.download_rate.saturating_add(down_rate);
-                    if !sub_part.is_empty() {
-                        distinct_subtitles[group_ix].insert(sub_part);
+                    acc.group.upload = acc.group.upload.saturating_add(conn.upload);
+                    acc.group.download = acc.group.download.saturating_add(conn.download);
+                    acc.group.upload_rate = acc.group.upload_rate.saturating_add(up_rate);
+                    acc.group.download_rate = acc.group.download_rate.saturating_add(down_rate);
+                    match outbound_kind(conn, Some(&self.proxies)) {
+                        ConnectionOutboundKind::Proxy => acc.proxy_count += 1,
+                        ConnectionOutboundKind::Direct => acc.direct_count += 1,
+                        ConnectionOutboundKind::Tailscale => acc.tailscale_count += 1,
+                    }
+                    if !conn.process.is_empty() {
+                        acc.processes.insert(conn.process.clone());
+                    }
+                    if !chain.is_empty() {
+                        acc.chains.insert(chain);
+                    }
+                    if !host.is_empty() {
+                        acc.hosts.insert(host);
+                    }
+                    let rule = connection_rule(conn);
+                    if !rule.is_empty() {
+                        acc.rules.insert(rule);
+                    }
+                    let conn_can_pin = !ConnectionPinCandidates::from_connection(conn).is_empty();
+                    if conn_can_pin && !acc.group.can_pin {
+                        acc.group.representative_entry = Some(entry_ix);
+                        acc.group.can_pin = true;
+                    } else if acc.group.representative_entry.is_none() {
+                        acc.group.representative_entry = Some(entry_ix);
                     }
                 }
-                for (group, subs) in groups.iter_mut().zip(distinct_subtitles) {
-                    let mut list: Vec<String> = subs.into_iter().collect();
-                    list.sort();
-                    group.subtitle = match list.len() {
-                        0 => String::new(),
-                        1 => list.swap_remove(0),
-                        n => format!("{} +{}", list[0], n - 1),
-                    };
-                }
-                self.card_groups = groups;
+                let total_live_rate: u64 = accums.iter().fold(0u64, |sum, acc| {
+                    sum.saturating_add(acc.group.upload_rate)
+                        .saturating_add(acc.group.download_rate)
+                });
+                let total_bytes: u64 = accums.iter().fold(0u64, |sum, acc| {
+                    sum.saturating_add(acc.group.upload)
+                        .saturating_add(acc.group.download)
+                });
+                let mut groups: Vec<ConnectionGroup> = accums
+                    .into_iter()
+                    .map(|mut acc| {
+                        acc.group.outbound = if acc.tailscale_count >= acc.proxy_count
+                            && acc.tailscale_count >= acc.direct_count
+                            && acc.tailscale_count > 0
+                        {
+                            ConnectionOutboundKind::Tailscale
+                        } else if acc.proxy_count >= acc.direct_count && acc.proxy_count > 0 {
+                            ConnectionOutboundKind::Proxy
+                        } else {
+                            ConnectionOutboundKind::Direct
+                        };
+                        let mut processes: Vec<String> = acc.processes.into_iter().collect();
+                        processes.sort_unstable();
+                        let mut chains: Vec<String> = acc.chains.into_iter().collect();
+                        chains.sort_unstable();
+                        let mut hosts: Vec<String> = acc.hosts.into_iter().collect();
+                        hosts.sort_unstable();
+                        let mut rules: Vec<String> = acc.rules.into_iter().collect();
+                        rules.sort_unstable();
+                        rules.truncate(8);
+
+                        let summary_list = |list: &[String]| -> String {
+                            match list.len() {
+                                0 => String::new(),
+                                1 => list[0].clone(),
+                                n => format!("{} +{}", list[0], n - 1),
+                            }
+                        };
+                        let mut sub_parts: Vec<String> = Vec::new();
+                        match group_by {
+                            ConnectionGroupBy::Host => {
+                                let c = summary_list(&chains);
+                                if !c.is_empty() {
+                                    sub_parts.push(c);
+                                }
+                                let p = summary_list(&processes);
+                                if !p.is_empty() {
+                                    sub_parts.push(p);
+                                }
+                            }
+                            ConnectionGroupBy::Chain => {
+                                let h = summary_list(&hosts);
+                                if !h.is_empty() {
+                                    sub_parts.push(h);
+                                }
+                                let p = summary_list(&processes);
+                                if !p.is_empty() {
+                                    sub_parts.push(p);
+                                }
+                            }
+                            ConnectionGroupBy::Process => {
+                                let c = summary_list(&chains);
+                                if !c.is_empty() {
+                                    sub_parts.push(c);
+                                }
+                                let h = summary_list(&hosts);
+                                if !h.is_empty() {
+                                    sub_parts.push(h);
+                                }
+                            }
+                            ConnectionGroupBy::None => {}
+                        }
+                        acc.group.subtitle = sub_parts.join(" · ");
+                        acc.group.processes = processes;
+                        acc.group.chains = chains;
+                        acc.group.rules = rules;
+                        acc.group.share_ratio = if total_live_rate > 0 {
+                            (acc.group
+                                .upload_rate
+                                .saturating_add(acc.group.download_rate)
+                                as f32
+                                / total_live_rate as f32)
+                                .clamp(0.0, 1.0)
+                        } else if total_bytes > 0 {
+                            (acc.group.upload.saturating_add(acc.group.download) as f32
+                                / total_bytes as f32)
+                                .clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        acc.group
+                    })
+                    .collect();
+                self.card_groups = std::mem::take(&mut groups);
                 self.sort_groups();
                 for (group_ix, group) in self.card_groups.iter().enumerate() {
-                    items.push(CardListItem::GroupHeader(group_ix));
+                    items.push(CardListItem::GroupHeader {
+                        group_ix,
+                        radar: is_radar,
+                    });
                     if self.expanded_groups.contains(&group.key) {
                         for &entry_ix in &group.items {
                             items.push(CardListItem::GroupChild { entry_ix });
@@ -486,11 +717,136 @@ impl ConnectionsDelegate {
         }
         self.card_sizes = card_sizes(&items);
         self.card_items = Rc::new(items);
+        self.sync_selection();
+    }
+
+    fn sync_selection(&mut self) {
+        if self.rows.is_empty() {
+            self.selected = None;
+            return;
+        }
+        let has_groups = self.effective_group_by() != ConnectionGroupBy::None;
+        let valid = match self.selected.as_ref() {
+            Some(ConnectionSelection::Group(key)) => {
+                has_groups && self.card_groups.iter().any(|g| &g.key == key)
+            }
+            Some(ConnectionSelection::Connection(id)) => self.find_visible_connection(id).is_some(),
+            None => false,
+        };
+        if valid {
+            return;
+        }
+        self.selected = if has_groups {
+            self.card_groups
+                .first()
+                .map(|g| ConnectionSelection::Group(g.key.clone()))
+        } else {
+            self.rows
+                .first()
+                .and_then(|&ix| self.entry(ix))
+                .map(|(conn, _, _)| ConnectionSelection::Connection(conn.id.clone()))
+        };
+    }
+
+    pub(crate) fn find_visible_connection(
+        &self,
+        id: &str,
+    ) -> Option<(&Connection, (u64, u64), Option<i64>)> {
+        for &entry_ix in &self.rows {
+            if let Some((conn, rate, closed_at)) = self.entry(entry_ix)
+                && conn.id == id
+            {
+                return Some((conn, rate, closed_at));
+            }
+        }
+        None
+    }
+
+    pub fn select_connection(&mut self, id: &str) -> bool {
+        if self.find_visible_connection(id).is_none() {
+            return false;
+        }
+        let next = Some(ConnectionSelection::Connection(id.to_owned()));
+        if self.selected == next {
+            return false;
+        }
+        self.selected = next;
+        true
+    }
+
+    pub fn select_group(&mut self, key: &str) -> bool {
+        if !self.card_groups.iter().any(|g| g.key == key) {
+            return false;
+        }
+        let next = Some(ConnectionSelection::Group(key.to_owned()));
+        if self.selected == next {
+            return false;
+        }
+        self.selected = next;
+        true
+    }
+
+    pub fn select_table_row(&mut self, row_ix: usize) -> bool {
+        let Some(&entry_ix) = self.rows.get(row_ix) else {
+            return false;
+        };
+        let Some((conn, _, _)) = self.entry(entry_ix) else {
+            return false;
+        };
+        let id = conn.id.clone();
+        self.select_connection(&id)
+    }
+
+    pub fn selected_table_row(&self) -> Option<usize> {
+        let Some(ConnectionSelection::Connection(id)) = self.selected.as_ref() else {
+            return None;
+        };
+        self.rows.iter().position(|&entry_ix| {
+            self.entry(entry_ix)
+                .is_some_and(|(conn, _, _)| conn.id == *id)
+        })
+    }
+
+    pub fn table_row_connection(&self, row_ix: usize) -> Option<(Connection, bool, Option<i64>)> {
+        let &entry_ix = self.rows.get(row_ix)?;
+        let (conn, _, closed_at) = self.entry(entry_ix)?;
+        Some((conn.clone(), self.tab == ConnectionTab::Active, closed_at))
+    }
+
+    pub fn selected_connection_for_sheet(&self) -> Option<(Connection, bool, Option<i64>)> {
+        let is_active = self.tab == ConnectionTab::Active;
+        match self.selected.as_ref() {
+            Some(ConnectionSelection::Connection(id)) => self
+                .find_visible_connection(id)
+                .map(|(conn, _, closed_at)| (conn.clone(), is_active, closed_at)),
+            Some(ConnectionSelection::Group(key)) => self
+                .card_groups
+                .iter()
+                .find(|g| &g.key == key)
+                .and_then(|g| g.representative_entry)
+                .and_then(|ix| self.entry(ix))
+                .map(|(conn, _, closed_at)| (conn.clone(), is_active, closed_at)),
+            None => self
+                .rows
+                .first()
+                .and_then(|&ix| self.entry(ix))
+                .map(|(conn, _, closed_at)| (conn.clone(), is_active, closed_at)),
+        }
     }
 
     fn sort_groups(&mut self) {
         let desc = self.sort_desc;
         match self.sort_key {
+            ConnectionSortKey::LiveRate => self.card_groups.sort_by(|a, b| {
+                let ord = (a.upload_rate + a.download_rate).cmp(&(b.upload_rate + b.download_rate));
+                (if desc { ord.reverse() } else { ord })
+                    .then((b.upload + b.download).cmp(&(a.upload + a.download)))
+                    .then(a.title.cmp(&b.title))
+            }),
+            ConnectionSortKey::TotalTraffic => self.card_groups.sort_by(|a, b| {
+                let ord = (a.upload + a.download).cmp(&(b.upload + b.download));
+                (if desc { ord.reverse() } else { ord }).then(a.title.cmp(&b.title))
+            }),
             ConnectionSortKey::DownloadRate => self.card_groups.sort_by(|a, b| {
                 let ord = a.download_rate.cmp(&b.download_rate);
                 (if desc { ord.reverse() } else { ord }).then(a.title.cmp(&b.title))
@@ -510,6 +866,18 @@ impl ConnectionsDelegate {
             ConnectionSortKey::Target => self.card_groups.sort_by(|a, b| {
                 let ord = a.title.cmp(&b.title);
                 if desc { ord.reverse() } else { ord }
+            }),
+            ConnectionSortKey::Process => self.card_groups.sort_by(|a, b| {
+                let ord = a.processes.first().cmp(&b.processes.first());
+                (if desc { ord.reverse() } else { ord }).then(a.title.cmp(&b.title))
+            }),
+            ConnectionSortKey::Rule => self.card_groups.sort_by(|a, b| {
+                let ord = a.rules.first().cmp(&b.rules.first());
+                (if desc { ord.reverse() } else { ord }).then(a.title.cmp(&b.title))
+            }),
+            ConnectionSortKey::Chains => self.card_groups.sort_by(|a, b| {
+                let ord = a.chains.first().cmp(&b.chains.first());
+                (if desc { ord.reverse() } else { ord }).then(a.title.cmp(&b.title))
             }),
             ConnectionSortKey::Default | ConnectionSortKey::Start => {
                 self.card_groups.sort_by(|a, b| {
@@ -550,6 +918,48 @@ impl ConnectionsDelegate {
         })
     }
 
+    pub fn outbound_counts(&self) -> (usize, usize, usize) {
+        let mut proxy = 0usize;
+        let mut direct = 0usize;
+        let mut tailscale = 0usize;
+        let proxies = Some(self.proxies.as_ref());
+        let mut tally = |conn: &Connection| match outbound_kind(conn, proxies) {
+            ConnectionOutboundKind::Proxy => proxy += 1,
+            ConnectionOutboundKind::Direct => direct += 1,
+            ConnectionOutboundKind::Tailscale => tailscale += 1,
+        };
+        match self.tab {
+            ConnectionTab::Active => {
+                if let Some(snapshot) = self.snapshot.as_ref() {
+                    for conn in &snapshot.connections {
+                        tally(conn);
+                    }
+                }
+            }
+            ConnectionTab::Closed => {
+                for item in &self.closed {
+                    tally(&item.connection);
+                }
+            }
+        }
+        (proxy, direct, tailscale)
+    }
+
+    pub fn total_traffic_for_tab(&self) -> (u64, u64) {
+        match self.tab {
+            ConnectionTab::Active => self
+                .snapshot
+                .as_ref()
+                .map_or((0, 0), |s| (s.upload_total, s.download_total)),
+            ConnectionTab::Closed => self.closed.iter().fold((0u64, 0u64), |acc, item| {
+                (
+                    acc.0.saturating_add(item.connection.upload),
+                    acc.1.saturating_add(item.connection.download),
+                )
+            }),
+        }
+    }
+
     pub fn set_tab(&mut self, tab: ConnectionTab) -> bool {
         if self.tab == tab {
             return false;
@@ -565,16 +975,55 @@ impl ConnectionsDelegate {
             return false;
         }
         self.layout = layout;
+        self.rebuild_card_items();
+        true
+    }
+
+    pub fn set_radar_group_by(&mut self, group_by: RadarGroupBy) -> bool {
+        if self.radar_group_by == group_by && self.layout == ConnectionLayout::Radar {
+            return false;
+        }
+        self.radar_group_by = group_by;
+        self.layout = ConnectionLayout::Radar;
+        self.expanded_groups.clear();
+        self.rebuild_card_items();
         true
     }
 
     pub fn set_group_by(&mut self, group_by: ConnectionGroupBy) -> bool {
-        if self.group_by == group_by {
-            return false;
+        match group_by {
+            ConnectionGroupBy::None => {
+                let changed = self.layout != ConnectionLayout::Stream
+                    || self.stream_group_by != ConnectionGroupBy::None;
+                if !changed {
+                    return false;
+                }
+                self.layout = ConnectionLayout::Stream;
+                self.stream_group_by = ConnectionGroupBy::None;
+                self.rebuild_card_items();
+                true
+            }
+            ConnectionGroupBy::Process => self.set_radar_group_by(RadarGroupBy::Process),
+            ConnectionGroupBy::Host | ConnectionGroupBy::Chain => {
+                if self.layout == ConnectionLayout::Radar {
+                    let target = if group_by == ConnectionGroupBy::Host {
+                        RadarGroupBy::Host
+                    } else {
+                        RadarGroupBy::Chain
+                    };
+                    self.set_radar_group_by(target)
+                } else {
+                    if self.stream_group_by == group_by && self.layout == ConnectionLayout::Stream {
+                        return false;
+                    }
+                    self.layout = ConnectionLayout::Stream;
+                    self.stream_group_by = group_by;
+                    self.expanded_groups.clear();
+                    self.rebuild_card_items();
+                    true
+                }
+            }
         }
-        self.group_by = group_by;
-        self.rebuild_card_items();
-        true
     }
 
     pub fn toggle_pause(&mut self) {
@@ -583,7 +1032,7 @@ impl ConnectionsDelegate {
             && let Some(pending) = self.pending_snapshot.take()
         {
             let filter = self.filter.clone();
-            self.apply_snapshot(pending, filter, Instant::now());
+            self.apply_snapshot(pending, filter, false, Instant::now());
         }
     }
 
@@ -736,6 +1185,24 @@ impl ConnectionsDelegate {
                 (ord, direction == ColumnSort::Descending)
             } else {
                 let ord = match sort_key {
+                    ConnectionSortKey::LiveRate => {
+                        let ra = rate_at(a);
+                        let rb = rate_at(b);
+                        (ra.0.saturating_add(ra.1))
+                            .cmp(&(rb.0.saturating_add(rb.1)))
+                            .then(
+                                (ca.upload.saturating_add(ca.download))
+                                    .cmp(&(cb.upload.saturating_add(cb.download))),
+                            )
+                    }
+                    ConnectionSortKey::TotalTraffic => (ca.upload.saturating_add(ca.download))
+                        .cmp(&(cb.upload.saturating_add(cb.download))),
+                    ConnectionSortKey::Process => ca.process.cmp(&cb.process),
+                    ConnectionSortKey::Rule => ca
+                        .rule
+                        .cmp(&cb.rule)
+                        .then(ca.rule_payload.cmp(&cb.rule_payload)),
+                    ConnectionSortKey::Chains => ca.chains.cmp(&cb.chains),
                     ConnectionSortKey::Start => ca.start.cmp(&cb.start),
                     ConnectionSortKey::Target => connection_target(ca).cmp(&connection_target(cb)),
                     ConnectionSortKey::Upload => ca.upload.cmp(&cb.upload),
@@ -815,6 +1282,14 @@ impl TableDelegate for ConnectionsDelegate {
         self.rows.sort_unstable();
         self.sort_rows();
         self.rebuild_card_items();
+        let actions = self.actions.clone();
+        let table_handle = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = table_handle.update(cx, |table, cx| {
+                sync_table_selected_row(table, cx);
+            });
+            let _ = actions.update(cx, |_, cx| cx.notify());
+        });
         cx.notify();
     }
 
@@ -848,7 +1323,8 @@ impl TableDelegate for ConnectionsDelegate {
             }),
             1 => {
                 let target = connection_target(connection);
-                // 截断的目标悬停可见完整内容。
+                let select_id = connection.id.clone();
+                // 截断的目标悬停可见完整内容；点击同步右侧检视栏，窄窗或收起检视栏时打开详情抽屉。
                 div()
                     .id(SharedString::from(format!("conn-target-{}", connection.id)))
                     .text_sm()
@@ -863,13 +1339,18 @@ impl TableDelegate for ConnectionsDelegate {
                         let connection = connection.clone();
                         move |_, window, cx| {
                             let _ = actions.update(cx, |view, cx| {
-                                view.open_connection_details_with_status(
-                                    connection.clone(),
-                                    is_active,
-                                    closed_at,
-                                    window,
-                                    cx,
-                                )
+                                view.select_connection(&select_id, cx);
+                                let narrow = available_content_width(view, window)
+                                    < metrics::CONNECTIONS_NARROW_BREAKPOINT;
+                                if narrow || !view.connections_inspector.is_effectively_open() {
+                                    view.open_connection_details_with_status(
+                                        connection.clone(),
+                                        is_active,
+                                        closed_at,
+                                        window,
+                                        cx,
+                                    );
+                                }
                             });
                         }
                     })
@@ -923,6 +1404,9 @@ impl TableDelegate for ConnectionsDelegate {
                 let actions = self.actions.clone();
                 div()
                     .debug_selector(move || format!("close-connection-{row_ix}"))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .child(
                         Button::new(SharedString::from(format!("close-conn-{}", connection.id)))
                             .label(tr(self.language, "connections.close"))
@@ -961,8 +1445,7 @@ impl TableDelegate for ConnectionsDelegate {
         let target = connection_target(connection);
         let pin_conn = connection.clone();
         let pin_actions = self.actions.clone();
-        let can_pin =
-            !crate::domain::ConnectionPinCandidates::from_connection(connection).is_empty();
+        let can_pin = !ConnectionPinCandidates::from_connection(connection).is_empty();
         let menu = menu
             .item(
                 PopupMenuItem::new(tr(self.language, "connections.details")).on_click(
@@ -1015,12 +1498,24 @@ impl TableDelegate for ConnectionsDelegate {
     }
 }
 
-pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
+pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) -> AnyElement {
     let lang = view.lang();
+    let hairline = cx.theme().border;
+    let content_width = available_content_width(view, window);
+    let narrow = content_width < metrics::CONNECTIONS_NARROW_BREAKPOINT;
+    let compact_topbar = content_width < 1040.0;
+    let inspector_progress = if narrow {
+        0.0
+    } else {
+        view.connections_inspector.progress()
+    };
+    let inspector_open = !narrow && view.connections_inspector.is_effectively_open();
+
     let (
         tab,
         layout,
-        group_by,
+        radar_group_by,
+        stream_group_by,
         paused,
         sort_key,
         sort_desc,
@@ -1029,44 +1524,20 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
         filtered_count,
         total_for_tab,
         agg_rates,
+        total_traffic,
+        outbound_counts,
         all_expanded,
         has_groups,
-        summary,
         waiting_active,
+        network_options,
     ) = {
         let table = view.connections_table.read(cx);
         let d = table.delegate();
-        let summary = match d.tab {
-            ConnectionTab::Active => d.snapshot.as_ref().map_or_else(
-                || tr(lang, "connections.waiting").to_owned(),
-                |connections| {
-                    i18n::fmt_connections_summary(
-                        lang,
-                        connections.connection_count,
-                        &format::bytes(connections.upload_total),
-                        &format::bytes(connections.download_total),
-                    )
-                },
-            ),
-            ConnectionTab::Closed => {
-                let (up, down) = d.closed.iter().fold((0u64, 0u64), |acc, item| {
-                    (
-                        acc.0.saturating_add(item.connection.upload),
-                        acc.1.saturating_add(item.connection.download),
-                    )
-                });
-                i18n::fmt_connections_summary(
-                    lang,
-                    d.closed.len(),
-                    &format::bytes(up),
-                    &format::bytes(down),
-                )
-            }
-        };
         (
             d.tab,
             d.layout,
-            d.group_by,
+            d.radar_group_by,
+            d.stream_group_by,
             d.paused,
             d.sort_key,
             d.sort_desc,
@@ -1075,17 +1546,21 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
             d.rows.len(),
             d.total_count_for_tab(),
             d.aggregate_rates(),
+            d.total_traffic_for_tab(),
+            d.outbound_counts(),
             d.all_groups_expanded(),
             !d.card_groups.is_empty(),
-            summary,
             d.snapshot.is_none(),
+            d.network_choices.clone(),
         )
     };
 
     let header_action = if tab == ConnectionTab::Active {
         Button::new("close-all-connections")
+            .debug_selector(|| "close-all-connections".into())
             .label(tr(lang, "connections.close_all"))
             .small()
+            .h(px(metrics::COMPACT_CONTROL))
             .outline()
             .text_color(cx.theme().danger)
             .disabled(
@@ -1102,6 +1577,7 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
             Button::new("clear-closed-connections")
                 .debug_selector(|| "clear-closed-connections".into())
                 .small()
+                .h(px(metrics::COMPACT_CONTROL))
                 .outline()
                 .on_click(cx.listener(|view, _, _, cx| view.clear_closed_connections(cx))),
             view.kubai_icons.clone(),
@@ -1117,90 +1593,118 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
         .into_any_element()
     };
 
-    v_flex()
-        .flex_1()
-        .min_h_0()
-        .gap_3()
+    let search_width = if narrow {
+        132.
+    } else if compact_topbar {
+        168.
+    } else {
+        210.
+    };
+    let title_suffix = h_flex()
+        .min_w_0()
+        .items_center()
+        .gap_2()
+        .child(tab_switcher(tab, active_count, closed_count, lang, cx))
+        .child(
+            div()
+                .debug_selector(|| "connections-search".into())
+                .w(px(search_width))
+                .min_w(px(110.))
+                .flex_shrink(1.)
+                .child(
+                    Input::new(&view.filters.connection_search)
+                        .small()
+                        .cleanable(true)
+                        .prefix(Icon::new(IconName::Search).size(px(13.))),
+                ),
+        );
+
+    let topbar = div()
+        .debug_selector(|| "connections-topbar".into())
+        .w_full()
+        .flex_shrink_0()
+        .px(px(20.))
+        .py(px(12.))
+        .border_b_1()
+        .border_color(hairline)
         .child(
             PageHeader::new(tr(lang, "connections.title"))
-                .child(tab_switcher(tab, active_count, closed_count, lang, cx))
-                .child(pause_button(view.kubai_icons.clone(), paused, lang, cx))
-                .child(layout_switcher(view.kubai_icons.clone(), layout, lang, cx))
+                .title_suffix(title_suffix)
+                .child(layout_switcher(
+                    view.kubai_icons.clone(),
+                    layout,
+                    compact_topbar,
+                    lang,
+                    cx,
+                ))
+                .child(pause_button(
+                    view.kubai_icons.clone(),
+                    paused,
+                    compact_topbar,
+                    lang,
+                    cx,
+                ))
                 .child(header_action),
-        )
-        .child(
-            h_flex()
-                .justify_between()
-                .gap_3()
-                .items_center()
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            muted(summary, cx)
-                                .truncate()
-                                .font_features(appearance::tabular_nums()),
-                        )
-                        .when(
-                            tab == ConnectionTab::Active && (agg_rates.0 > 0 || agg_rates.1 > 0),
-                            |el| el.child(live_rate_group(agg_rates.0, agg_rates.1, cx)),
-                        )
-                        .when(paused, |el| {
-                            el.child(status_pill(
-                                cx.theme().warning,
-                                tr(lang, "connections.paused"),
-                                cx,
-                            ))
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .gap_2()
-                        .items_center()
-                        .when(layout == ConnectionLayout::Cards, |el| {
-                            el.child(group_switcher(group_by, lang, cx)).when(
-                                group_by != ConnectionGroupBy::None && has_groups,
-                                |el| {
-                                    el.child(expand_all_button(
-                                        view.kubai_icons.clone(),
-                                        all_expanded,
-                                        lang,
-                                        cx,
-                                    ))
-                                },
-                            )
-                        })
-                        .child(sort_controls(
-                            view.kubai_icons.clone(),
-                            sort_key,
-                            sort_desc,
-                            lang,
-                            cx,
-                        ))
-                        .child(filters::count(filtered_count, total_for_tab, cx)),
-                ),
-        )
-        .child(toolbar(view, cx))
-        .when_some(
-            pin::render_pinned_rule_banner(view, lang, cx),
-            |el, banner| el.child(banner),
-        )
-        .child(if tab == ConnectionTab::Active && waiting_active {
-            super::skeleton_rows(6).into_any_element()
-        } else if filtered_count == 0 && view.filters.active(Page::Connections) {
-            super::EmptyState::new(
-                gpui_kit::component::IconName::Search,
+        );
+
+    let summary_band = render_summary_strip(
+        tab,
+        paused,
+        total_for_tab,
+        agg_rates,
+        total_traffic,
+        outbound_counts,
+        narrow,
+        lang,
+        hairline,
+        cx,
+    );
+
+    let secondary_band = render_secondary_toolbar(
+        view,
+        layout,
+        radar_group_by,
+        stream_group_by,
+        sort_key,
+        sort_desc,
+        filtered_count,
+        total_for_tab,
+        all_expanded,
+        has_groups,
+        network_options,
+        inspector_open,
+        narrow,
+        lang,
+        hairline,
+        cx,
+    );
+
+    let main_list = if tab == ConnectionTab::Active && waiting_active {
+        div()
+            .flex_1()
+            .min_h_0()
+            .p(px(20.))
+            .child(super::skeleton_rows(6))
+            .into_any_element()
+    } else if filtered_count == 0 && view.filters.active(Page::Connections) {
+        v_flex()
+            .flex_1()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .child(super::EmptyState::new(
+                IconName::Search,
                 tr(lang, "filters.empty"),
                 tr(lang, "filters.empty.desc"),
-            )
+            ))
             .into_any_element()
-        } else if filtered_count == 0 {
-            super::EmptyState::new(
+    } else if filtered_count == 0 {
+        v_flex()
+            .flex_1()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .child(super::EmptyState::new(
                 IconName::Network,
                 tr(
                     lang,
@@ -1218,29 +1722,453 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                         "connections.closed_empty.desc"
                     },
                 ),
+            ))
+            .into_any_element()
+    } else if layout == ConnectionLayout::Table {
+        div()
+            .debug_selector(|| "connections-table-view".into())
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .bg(cx.theme().background)
+            .child(
+                DataTable::new(&view.connections_table)
+                    .small()
+                    .bordered(false)
+                    .stripe(true),
             )
             .into_any_element()
-        } else if layout == ConnectionLayout::Cards {
-            render_cards(view, cx)
-        } else {
-            div()
+    } else {
+        render_cards(view, narrow, cx)
+    };
+
+    let inspector = inspector::render_inspector(view, inspector_progress, cx);
+
+    v_flex()
+        .debug_selector(|| "connections-page".into())
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .bg(cx.theme().background)
+        .child(topbar)
+        .when_some(
+            pin::render_pinned_rule_banner(view, lang, cx),
+            |el, banner| el.child(banner),
+        )
+        .child(summary_band)
+        .child(secondary_band)
+        .child(
+            h_flex()
                 .flex_1()
                 .min_h_0()
-                .bg(cx.theme().group_box)
-                .border_1()
-                .border_color(cx.theme().border)
-                .rounded(px(metrics::PANEL_RADIUS))
-                .shadow(appearance::panel_shadows(cx))
-                .overflow_hidden()
+                .w_full()
                 .child(
-                    DataTable::new(&view.connections_table)
-                        .small()
-                        .bordered(false)
-                        .stripe(true),
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .min_h_0()
+                        .child(main_list),
                 )
-                .into_any_element()
-        })
+                .when_some(inspector, |row, panel| row.child(panel)),
+        )
         .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_summary_strip(
+    tab: ConnectionTab,
+    paused: bool,
+    total_for_tab: usize,
+    agg_rates: (u64, u64),
+    total_traffic: (u64, u64),
+    outbound_counts: (usize, usize, usize),
+    narrow: bool,
+    lang: Lang,
+    hairline: Hsla,
+    cx: &App,
+) -> Div {
+    let is_active = tab == ConnectionTab::Active;
+    let (up_rate, down_rate) = agg_rates;
+    let (up_total, down_total) = total_traffic;
+    let (proxy_count, direct_count, tailscale_count) = outbound_counts;
+    let total_tip = i18n::fmt_connections_summary(
+        lang,
+        total_for_tab,
+        &format::bytes(up_total),
+        &format::bytes(down_total),
+    );
+
+    h_flex()
+        .debug_selector(|| "connections-summary-strip".into())
+        .w_full()
+        .h(px(48.))
+        .flex_shrink_0()
+        .border_b_1()
+        .border_color(hairline)
+        .child(
+            v_flex()
+                .id("connections-summary-total")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .justify_center()
+                .px(px(16.))
+                .border_r_1()
+                .border_color(hairline)
+                .tooltip(move |window, cx| Tooltip::new(total_tip.clone()).build(window, cx))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(tr(lang, "connections.summary.download")),
+                        )
+                        .when(paused, |row| {
+                            row.child(status_pill(
+                                cx.theme().warning,
+                                tr(lang, "connections.paused"),
+                                cx,
+                            ))
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(14.5))
+                        .font_semibold()
+                        .font_features(appearance::tabular_nums())
+                        .text_color(if is_active && down_rate > 0 {
+                            cx.theme().chart_1
+                        } else {
+                            cx.theme().foreground
+                        })
+                        .truncate()
+                        .child(if is_active {
+                            format!("↓ {}", format::rate(down_rate))
+                        } else {
+                            "—".into()
+                        }),
+                ),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .justify_center()
+                .px(px(16.))
+                .border_r_1()
+                .border_color(hairline)
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr(lang, "connections.summary.upload")),
+                )
+                .child(
+                    div()
+                        .text_size(px(14.5))
+                        .font_semibold()
+                        .font_features(appearance::tabular_nums())
+                        .text_color(if is_active && up_rate > 0 {
+                            cx.theme().chart_2
+                        } else {
+                            cx.theme().foreground
+                        })
+                        .truncate()
+                        .child(if is_active {
+                            format!("↑ {}", format::rate(up_rate))
+                        } else {
+                            "—".into()
+                        }),
+                ),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .justify_center()
+                .px(px(16.))
+                .border_r_1()
+                .border_color(hairline)
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr(lang, "connections.summary.total")),
+                )
+                .child(
+                    h_flex()
+                        .items_baseline()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(14.5))
+                                .font_semibold()
+                                .font_features(appearance::tabular_nums())
+                                .text_color(cx.theme().foreground)
+                                .truncate()
+                                .child(format::bytes(up_total.saturating_add(down_total))),
+                        )
+                        .when(!narrow, |row| {
+                            row.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_features(appearance::tabular_nums())
+                                    .text_color(cx.theme().muted_foreground)
+                                    .truncate()
+                                    .child(format!(
+                                        "↓ {} · ↑ {}",
+                                        format::bytes(down_total),
+                                        format::bytes(up_total)
+                                    )),
+                            )
+                        }),
+                ),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .justify_center()
+                .px(px(16.))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr(lang, "connections.summary.outbound")),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2p5()
+                        .overflow_hidden()
+                        .font_features(appearance::tabular_nums())
+                        .child(outbound_split_chip(
+                            cx.theme().primary,
+                            tr(lang, "connections.outbound.proxy"),
+                            proxy_count,
+                            cx,
+                        ))
+                        .child(outbound_split_chip(
+                            cx.theme().chart_2,
+                            tr(lang, "connections.outbound.direct"),
+                            direct_count,
+                            cx,
+                        ))
+                        .child(outbound_split_chip(
+                            cx.theme().success,
+                            if narrow {
+                                "TS"
+                            } else {
+                                tr(lang, "connections.outbound.tailscale")
+                            },
+                            tailscale_count,
+                            cx,
+                        )),
+                ),
+        )
+}
+
+fn outbound_split_chip(color: Hsla, label: &str, count: usize, cx: &App) -> Div {
+    h_flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_1()
+        .text_xs()
+        .child(div().size(px(6.)).rounded_full().bg(color))
+        .child(
+            div()
+                .text_color(cx.theme().muted_foreground)
+                .child(label.to_owned()),
+        )
+        .child(
+            div()
+                .font_semibold()
+                .text_color(cx.theme().foreground)
+                .child(count.to_string()),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_secondary_toolbar(
+    view: &MainView,
+    layout: ConnectionLayout,
+    radar_group_by: RadarGroupBy,
+    stream_group_by: ConnectionGroupBy,
+    sort_key: ConnectionSortKey,
+    sort_desc: bool,
+    filtered_count: usize,
+    total_for_tab: usize,
+    all_expanded: bool,
+    has_groups: bool,
+    network_options: Vec<(String, String)>,
+    inspector_open: bool,
+    narrow: bool,
+    lang: Lang,
+    hairline: Hsla,
+    cx: &mut Context<MainView>,
+) -> Div {
+    let filter = &view.filters.connections;
+    let show_expand = match layout {
+        ConnectionLayout::Radar => has_groups,
+        ConnectionLayout::Stream => stream_group_by != ConnectionGroupBy::None && has_groups,
+        ConnectionLayout::Table => false,
+    };
+    let filters_active = view.filters.active(Page::Connections);
+
+    h_flex()
+        .debug_selector(|| "connections-filters".into())
+        .w_full()
+        .h(px(40.))
+        .flex_shrink_0()
+        .px(px(16.))
+        .gap_2()
+        .items_center()
+        .justify_between()
+        .border_b_1()
+        .border_color(hairline)
+        .child(
+            h_flex()
+                .min_w_0()
+                .gap_1p5()
+                .items_center()
+                .child(outbound_filter_pills(filter.outbound, lang, cx))
+                .child(filters::choice(
+                    view,
+                    Choice {
+                        id: "connections-network",
+                        label: "connections.network",
+                        page: Page::Connections,
+                        selected: filter.network.clone(),
+                        options: network_options,
+                        set: |v, value| v.filters.connections.network = value,
+                    },
+                    cx,
+                ))
+                .when(filters_active, |row| {
+                    row.child(filters::clear_button(view, Page::Connections, cx))
+                }),
+        )
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .gap_1p5()
+                .items_center()
+                .when(layout == ConnectionLayout::Radar, |el| {
+                    el.child(radar_group_switcher(radar_group_by, lang, cx))
+                })
+                .when(layout == ConnectionLayout::Stream, |el| {
+                    el.child(stream_group_switcher(stream_group_by, lang, cx))
+                })
+                .when(show_expand, |el| {
+                    el.child(expand_all_button(
+                        view.kubai_icons.clone(),
+                        all_expanded,
+                        lang,
+                        cx,
+                    ))
+                })
+                .child(sort_controls(
+                    view.kubai_icons.clone(),
+                    sort_key,
+                    sort_desc,
+                    lang,
+                    cx,
+                ))
+                .when(!narrow, |el| {
+                    el.child(filters::count(filtered_count, total_for_tab, cx))
+                })
+                .child(inspector_toggle_button(
+                    view.kubai_icons.clone(),
+                    inspector_open,
+                    narrow,
+                    filtered_count == 0,
+                    lang,
+                    cx,
+                )),
+        )
+}
+
+fn outbound_filter_pills(
+    current: ConnectionOutboundFilter,
+    lang: Lang,
+    cx: &mut Context<MainView>,
+) -> impl IntoElement {
+    const OPTIONS: [ConnectionOutboundFilter; 4] = [
+        ConnectionOutboundFilter::All,
+        ConnectionOutboundFilter::Proxy,
+        ConnectionOutboundFilter::Direct,
+        ConnectionOutboundFilter::Tailscale,
+    ];
+    h_flex()
+        .id("connections-outbound-filter")
+        .h(px(26.))
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded(px(7.))
+        .bg(cx.theme().muted)
+        .border_1()
+        .border_color(cx.theme().border)
+        .children(OPTIONS.map(|option| {
+            let active = current == option;
+            let (id, label_key, dot_color) = match option {
+                ConnectionOutboundFilter::All => {
+                    ("connections-outbound-all", "connections.outbound.all", None)
+                }
+                ConnectionOutboundFilter::Proxy => (
+                    "connections-outbound-proxy",
+                    "connections.outbound.proxy",
+                    Some(cx.theme().primary),
+                ),
+                ConnectionOutboundFilter::Direct => (
+                    "connections-outbound-direct",
+                    "connections.outbound.direct",
+                    Some(cx.theme().chart_2),
+                ),
+                ConnectionOutboundFilter::Tailscale => (
+                    "connections-outbound-tailscale",
+                    "connections.outbound.tailscale",
+                    Some(cx.theme().success),
+                ),
+            };
+            Button::new(id)
+                .debug_selector(move || id.into())
+                .ghost()
+                .xsmall()
+                .h_full()
+                .px_2()
+                .rounded(px(5.))
+                .border_1()
+                .border_color(gpui_kit::transparent_black())
+                .selected(active)
+                .when(active, |button| {
+                    button
+                        .bg(cx.theme().group_box)
+                        .text_color(cx.theme().accent_foreground)
+                        .border_color(cx.theme().list_active_border.opacity(0.75))
+                        .shadow(appearance::elevated_pill_shadows(cx))
+                        .font_medium()
+                })
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .when_some(dot_color, |row, color| {
+                            row.child(div().size(px(5.)).rounded_full().bg(color))
+                        })
+                        .child(tr(lang, label_key)),
+                )
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.set_connections_outbound_filter(option, cx);
+                }))
+        }))
 }
 
 fn tab_switcher(
@@ -1282,6 +2210,7 @@ fn tab_switcher(
                 .rounded(px(6.))
                 .border_1()
                 .border_color(gpui_kit::transparent_black())
+                .font_features(appearance::tabular_nums())
                 .selected(active)
                 .when(active, |button| {
                     button
@@ -1300,6 +2229,7 @@ fn tab_switcher(
 fn pause_button(
     icons: Entity<crate::kubai_icons::KubaiIcons>,
     paused: bool,
+    compact: bool,
     lang: Lang,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
@@ -1329,6 +2259,9 @@ fn pause_button(
             .debug_selector(|| "connections-pause-toggle".into())
             .small()
             .h(px(metrics::COMPACT_CONTROL))
+            .when(compact, |btn| btn.w(px(metrics::COMPACT_CONTROL)))
+            .tooltip(label)
+            .accessibility_label(label)
             .outline()
             .when(paused, |btn| btn.text_color(cx.theme().warning))
             .on_click(cx.listener(move |view, _, _, cx| {
@@ -1341,7 +2274,7 @@ fn pause_button(
         slot,
         icon,
         px(14.),
-        Some(label.into()),
+        (!compact).then(|| label.into()),
         false,
         false,
     )
@@ -1350,10 +2283,15 @@ fn pause_button(
 fn layout_switcher(
     icons: Entity<crate::kubai_icons::KubaiIcons>,
     current: ConnectionLayout,
+    compact: bool,
     lang: Lang,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
-    const LAYOUTS: [ConnectionLayout; 2] = [ConnectionLayout::Cards, ConnectionLayout::Table];
+    const LAYOUTS: [ConnectionLayout; 3] = [
+        ConnectionLayout::Radar,
+        ConnectionLayout::Stream,
+        ConnectionLayout::Table,
+    ];
     h_flex()
         .id("connections-layout-group")
         .h(px(metrics::COMPACT_CONTROL))
@@ -1365,14 +2303,22 @@ fn layout_switcher(
         .border_color(cx.theme().border)
         .children(LAYOUTS.map(|layout| {
             let active = current == layout;
-            let (id, slot, icon, tip) = match layout {
-                ConnectionLayout::Cards => (
-                    "connections-view-cards",
+            let (id, slot, icon, label) = match layout {
+                ConnectionLayout::Radar => (
+                    "connections-view-radar",
+                    crate::kubai_icons::KubaiIconSlot::Toolbar(
+                        crate::kubai_icons::ToolbarIconSlot::ConnectionsViewRadar,
+                    ),
+                    crate::kubai_icons::KubaiLineIcon::Layers,
+                    tr(lang, "connections.view.radar"),
+                ),
+                ConnectionLayout::Stream => (
+                    "connections-view-stream",
                     crate::kubai_icons::KubaiIconSlot::Toolbar(
                         crate::kubai_icons::ToolbarIconSlot::ConnectionsViewCards,
                     ),
                     crate::kubai_icons::KubaiLineIcon::LayoutList,
-                    tr(lang, "connections.view.cards"),
+                    tr(lang, "connections.view.stream"),
                 ),
                 ConnectionLayout::Table => (
                     "connections-view-table",
@@ -1388,10 +2334,11 @@ fn layout_switcher(
                     .debug_selector(move || id.into())
                     .ghost()
                     .xsmall()
-                    .tooltip(tip)
-                    .accessibility_label(tip)
+                    .tooltip(label)
+                    .accessibility_label(label)
                     .h_full()
-                    .w(px(28.))
+                    .when(compact, |btn| btn.w(px(28.)))
+                    .when(!compact, |btn| btn.px_2())
                     .rounded(px(6.))
                     .border_1()
                     .border_color(gpui_kit::transparent_black())
@@ -1402,6 +2349,7 @@ fn layout_switcher(
                             .text_color(cx.theme().accent_foreground)
                             .border_color(cx.theme().list_active_border.opacity(0.75))
                             .shadow(appearance::elevated_pill_shadows(cx))
+                            .font_medium()
                     })
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.set_connections_layout(layout, cx);
@@ -1410,7 +2358,7 @@ fn layout_switcher(
                 slot,
                 icon,
                 px(12.),
-                None,
+                (!compact).then(|| label.into()),
                 false,
                 false,
             )
@@ -1418,7 +2366,58 @@ fn layout_switcher(
         }))
 }
 
-fn group_switcher(
+fn radar_group_switcher(
+    current: RadarGroupBy,
+    lang: Lang,
+    cx: &mut Context<MainView>,
+) -> impl IntoElement {
+    const GROUPS: [RadarGroupBy; 3] = [
+        RadarGroupBy::Host,
+        RadarGroupBy::Chain,
+        RadarGroupBy::Process,
+    ];
+    h_flex()
+        .id("connections-radar-group-switcher")
+        .h(px(26.))
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded(px(7.))
+        .bg(cx.theme().muted)
+        .border_1()
+        .border_color(cx.theme().border)
+        .children(GROUPS.map(|mode| {
+            let active = current == mode;
+            let (id, label_key) = match mode {
+                RadarGroupBy::Host => ("connections-radar-host", "connections.group.host"),
+                RadarGroupBy::Chain => ("connections-radar-chain", "connections.group.chain"),
+                RadarGroupBy::Process => ("connections-radar-process", "connections.group.process"),
+            };
+            Button::new(id)
+                .debug_selector(move || id.into())
+                .ghost()
+                .xsmall()
+                .label(tr(lang, label_key))
+                .h_full()
+                .px_2()
+                .rounded(px(5.))
+                .border_1()
+                .border_color(gpui_kit::transparent_black())
+                .selected(active)
+                .when(active, |button| {
+                    button
+                        .bg(cx.theme().group_box)
+                        .text_color(cx.theme().accent_foreground)
+                        .border_color(cx.theme().list_active_border.opacity(0.75))
+                        .shadow(appearance::elevated_pill_shadows(cx))
+                        .font_medium()
+                })
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.set_connections_radar_group_by(mode, cx);
+                }))
+        }))
+}
+
+fn stream_group_switcher(
     current: ConnectionGroupBy,
     lang: Lang,
     cx: &mut Context<MainView>,
@@ -1443,6 +2442,9 @@ fn group_switcher(
                 ConnectionGroupBy::None => ("connections-group-none", "connections.group.none"),
                 ConnectionGroupBy::Host => ("connections-group-host", "connections.group.host"),
                 ConnectionGroupBy::Chain => ("connections-group-chain", "connections.group.chain"),
+                ConnectionGroupBy::Process => {
+                    ("connections-group-process", "connections.group.process")
+                }
             };
             Button::new(id)
                 .debug_selector(move || id.into())
@@ -1467,6 +2469,66 @@ fn group_switcher(
                     view.set_connections_group_by(mode, cx);
                 }))
         }))
+}
+
+fn inspector_toggle_button(
+    icons: Entity<crate::kubai_icons::KubaiIcons>,
+    open: bool,
+    narrow: bool,
+    empty: bool,
+    lang: Lang,
+    cx: &mut Context<MainView>,
+) -> impl IntoElement {
+    let slot = crate::kubai_icons::KubaiIconSlot::Toolbar(
+        crate::kubai_icons::ToolbarIconSlot::ConnectionsInspectorToggle,
+    );
+    let icon = if open {
+        crate::kubai_icons::KubaiLineIcon::PanelRightClose
+    } else {
+        crate::kubai_icons::KubaiLineIcon::PanelRightOpen
+    };
+    let next_icon = if open {
+        crate::kubai_icons::KubaiLineIcon::PanelRightOpen
+    } else {
+        crate::kubai_icons::KubaiLineIcon::PanelRightClose
+    };
+    let tip = if narrow {
+        tr(lang, "connections.details")
+    } else if open {
+        tr(lang, "connections.inspector.hide")
+    } else {
+        tr(lang, "connections.inspector.show")
+    };
+    let disabled = narrow && empty;
+    crate::kubai_icons::attach_kubai_button_icon(
+        Button::new("connections-inspector-toggle")
+            .debug_selector(|| "connections-inspector-toggle".into())
+            .xsmall()
+            .h(px(26.))
+            .when(narrow, |btn| btn.w(px(26.)))
+            .outline()
+            .selected(open)
+            .when(open, |btn| {
+                btn.bg(cx.theme().accent)
+                    .text_color(cx.theme().accent_foreground)
+                    .border_color(cx.theme().list_active_border.opacity(0.75))
+            })
+            .tooltip(tip)
+            .accessibility_label(tip)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.kubai_icons.update(cx, |state, cx| {
+                    state.trigger_play(slot, next_icon, cx);
+                });
+                view.toggle_connections_inspector(window, cx);
+            })),
+        icons,
+        slot,
+        icon,
+        px(12.),
+        (!narrow).then(|| tr(lang, "connections.inspector.toggle").into()),
+        disabled,
+        false,
+    )
 }
 
 fn expand_all_button(
@@ -1592,62 +2654,18 @@ fn sort_controls(
         })
 }
 
-fn toolbar(view: &MainView, cx: &mut Context<MainView>) -> impl IntoElement {
-    let filter = &view.filters.connections;
-    let delegate = view.connections_table.read(cx).delegate();
-    let network_options = delegate.network_choices.clone();
-    let mut processes = delegate.process_choices.clone();
-    let chain_options = delegate.chain_choices.clone();
-    for (value, label) in &mut processes {
-        if value.is_empty() {
-            *label = tr(view.lang(), "connections.unknown_process").into();
-        }
+pub(crate) fn sync_table_selected_row(
+    table: &mut TableState<ConnectionsDelegate>,
+    cx: &mut Context<TableState<ConnectionsDelegate>>,
+) {
+    let desired = table.delegate().selected_table_row();
+    if table.selected_row() == desired {
+        return;
     }
-    h_flex()
-        .debug_selector(|| "connections-filters".into())
-        .gap_2()
-        .h_8()
-        .child(filters::search(
-            &view.filters.connection_search,
-            "connections-search",
-        ))
-        .child(filters::choice(
-            view,
-            Choice {
-                id: "connections-network",
-                label: "connections.network",
-                page: Page::Connections,
-                selected: filter.network.clone(),
-                options: network_options,
-                set: |v, value| v.filters.connections.network = value,
-            },
-            cx,
-        ))
-        .child(filters::choice(
-            view,
-            Choice {
-                id: "connections-process",
-                label: "connections.col.process",
-                page: Page::Connections,
-                selected: filter.process.clone(),
-                options: processes,
-                set: |v, value| v.filters.connections.process = value,
-            },
-            cx,
-        ))
-        .child(filters::choice(
-            view,
-            Choice {
-                id: "connections-chain",
-                label: "connections.col.chains",
-                page: Page::Connections,
-                selected: filter.chain.clone(),
-                options: chain_options,
-                set: |v, value| v.filters.connections.chain = value,
-            },
-            cx,
-        ))
-        .child(filters::clear_button(view, Page::Connections, cx))
+    match desired {
+        Some(row_ix) => table.set_selected_row(row_ix, cx),
+        None => table.clear_selection(cx),
+    }
 }
 
 impl MainView {
@@ -1655,6 +2673,7 @@ impl MainView {
         let changed = self.connections_table.update(cx, |table, cx| {
             let changed = table.delegate_mut().set_tab(tab);
             if changed {
+                sync_table_selected_row(table, cx);
                 table.scroll_to_row(0, cx);
                 cx.notify();
             }
@@ -1671,11 +2690,33 @@ impl MainView {
         let changed = self.connections_table.update(cx, |table, cx| {
             let changed = table.delegate_mut().set_layout(layout);
             if changed {
+                sync_table_selected_row(table, cx);
                 cx.notify();
             }
             changed
         });
         if changed {
+            self.connections_scroll
+                .scroll_to_item(0, ScrollStrategy::Top);
+            cx.notify();
+        }
+    }
+
+    pub fn set_connections_radar_group_by(
+        &mut self,
+        group_by: RadarGroupBy,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self.connections_table.update(cx, |table, cx| {
+            let changed = table.delegate_mut().set_radar_group_by(group_by);
+            if changed {
+                cx.notify();
+            }
+            changed
+        });
+        if changed {
+            self.connections_scroll
+                .scroll_to_item(0, ScrollStrategy::Top);
             cx.notify();
         }
     }
@@ -1699,9 +2740,64 @@ impl MainView {
         }
     }
 
+    pub fn set_connections_outbound_filter(
+        &mut self,
+        outbound: ConnectionOutboundFilter,
+        cx: &mut Context<Self>,
+    ) {
+        if self.filters.connections.outbound == outbound {
+            return;
+        }
+        self.filters.connections.outbound = outbound;
+        self.sync_connections(cx);
+        cx.notify();
+    }
+
+    pub fn select_connection(&mut self, id: &str, cx: &mut Context<Self>) {
+        let changed = self.connections_table.update(cx, |table, cx| {
+            let changed = table.delegate_mut().select_connection(id);
+            sync_table_selected_row(table, cx);
+            if changed {
+                cx.notify();
+            }
+            changed
+        });
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub fn select_and_toggle_connection_group(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.connections_table.update(cx, |table, cx| {
+            table.delegate_mut().select_group(key);
+            table.delegate_mut().toggle_group(key);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    pub fn toggle_connections_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let narrow = available_content_width(self, window) < metrics::CONNECTIONS_NARROW_BREAKPOINT;
+        if narrow {
+            let selected = self
+                .connections_table
+                .read(cx)
+                .delegate()
+                .selected_connection_for_sheet();
+            if let Some((conn, is_active, closed_at)) = selected {
+                self.open_connection_details_with_status(conn, is_active, closed_at, window, cx);
+            }
+            return;
+        }
+        let reduce_motion = cx.reduce_motion();
+        self.connections_inspector.toggle(narrow, reduce_motion);
+        cx.notify();
+    }
+
     pub fn toggle_connections_pause(&mut self, cx: &mut Context<Self>) {
         self.connections_table.update(cx, |table, cx| {
             table.delegate_mut().toggle_pause();
+            sync_table_selected_row(table, cx);
             cx.notify();
         });
         cx.notify();
@@ -1710,14 +2806,7 @@ impl MainView {
     pub fn clear_closed_connections(&mut self, cx: &mut Context<Self>) {
         self.connections_table.update(cx, |table, cx| {
             table.delegate_mut().clear_closed();
-            cx.notify();
-        });
-        cx.notify();
-    }
-
-    pub fn toggle_connection_group(&mut self, key: &str, cx: &mut Context<Self>) {
-        self.connections_table.update(cx, |table, cx| {
-            table.delegate_mut().toggle_group(key);
+            sync_table_selected_row(table, cx);
             cx.notify();
         });
         cx.notify();
@@ -1734,6 +2823,8 @@ impl MainView {
     pub fn set_connections_sort(&mut self, key: ConnectionSortKey, cx: &mut Context<Self>) {
         self.connections_table.update(cx, |table, cx| {
             table.delegate_mut().set_sort_key(key);
+            table.refresh(cx);
+            sync_table_selected_row(table, cx);
             cx.notify();
         });
         cx.notify();
@@ -1742,6 +2833,8 @@ impl MainView {
     pub fn toggle_connections_sort_direction(&mut self, cx: &mut Context<Self>) {
         self.connections_table.update(cx, |table, cx| {
             table.delegate_mut().toggle_sort_direction();
+            table.refresh(cx);
+            sync_table_selected_row(table, cx);
             cx.notify();
         });
         cx.notify();
@@ -1770,8 +2863,7 @@ impl MainView {
         let rule_copy = connection_rule(&connection);
         let close_id = connection.id.clone();
         let pin_connection = connection.clone();
-        let can_pin =
-            !crate::domain::ConnectionPinCandidates::from_connection(&connection).is_empty();
+        let can_pin = !ConnectionPinCandidates::from_connection(&connection).is_empty();
         let view_entity = cx.entity();
         let duration = match closed_at {
             Some(end) => format::elapsed_between(&connection.start, end),
@@ -1782,7 +2874,7 @@ impl MainView {
         } else {
             connection.chains.iter().rev().cloned().collect()
         };
-        let direct = is_direct_chain(&connection);
+        let outbound = outbound_kind(&connection, Some(self.state.proxies.as_ref()));
 
         // Capture the selected row: live snapshots must not change the detail being inspected.
         let rows = vec![
@@ -1995,7 +3087,7 @@ impl MainView {
                                                             "detail-route-{ix}"
                                                         )),
                                                         node.clone(),
-                                                        direct,
+                                                        outbound,
                                                         cx,
                                                     )
                                                     .into_any_element()
@@ -2051,6 +3143,7 @@ impl MainView {
                 )
                 .on_ok(move |_, _, cx| {
                     view.update(cx, |view, cx| {
+                        view.clear_pending_close_connections();
                         view.dispatch_confirmed(UiAction::CloseAllConnections, cx)
                     });
                     true

@@ -45,11 +45,13 @@ fn connection_rates_sort_and_widths_survive_live_updates(cx: &mut TestAppContext
             let data = table.delegate_mut();
             data.sync_at(
                 Some(snapshot((100, 500), (200, 700))),
+                Arc::default(),
                 Default::default(),
                 now,
             );
             data.sync_at(
                 Some(snapshot((300, 900), (1000, 900))),
+                Arc::default(),
                 Default::default(),
                 now + Duration::from_secs(2),
             );
@@ -60,6 +62,7 @@ fn connection_rates_sort_and_widths_survive_live_updates(cx: &mut TestAppContext
             let same = data.snapshot.clone();
             data.sync_at(
                 same,
+                Arc::default(),
                 ConnectionFilter {
                     query: "a.test".into(),
                     ..Default::default()
@@ -70,6 +73,7 @@ fn connection_rates_sort_and_widths_survive_live_updates(cx: &mut TestAppContext
             assert_eq!(data.rate_of("a"), (100, 200));
             data.sync_at(
                 Some(snapshot((2000, 1100), (1200, 1000))),
+                Arc::default(),
                 Default::default(),
                 now + Duration::from_secs(4),
             );
@@ -77,12 +81,14 @@ fn connection_rates_sort_and_widths_survive_live_updates(cx: &mut TestAppContext
             assert_eq!(data.rows, [0, 1]);
             data.sync_at(
                 Some(snapshot((1, 2), (1, 2))),
+                Arc::default(),
                 Default::default(),
                 now + Duration::from_secs(5),
             );
             assert_eq!(data.rate_of("a"), (0, 0));
             data.sync_at(
                 Some(snapshot((2000, 1100), (1200, 1000))),
+                Arc::default(),
                 Default::default(),
                 now + Duration::from_secs(20),
             );
@@ -230,7 +236,7 @@ fn pause_closed_history_and_grouped_cards_work_end_to_end(cx: &mut TestAppContex
     cx.update(|_, cx| {
         let table = view.read(cx).connections_table.read(cx);
         let d = table.delegate();
-        assert_eq!(d.layout, ConnectionLayout::Cards);
+        assert_eq!(d.layout, ConnectionLayout::Radar);
         assert_eq!(d.card_groups.len(), 2);
         let chatgpt = d
             .card_groups
@@ -501,6 +507,10 @@ fn pin_route_works_from_active_closed_and_details_and_dispatches_undo(cx: &mut T
         cx.debug_bounds("pin-connection-0").is_some(),
         "closed card must also expose pin route button"
     );
+    assert!(
+        cx.debug_bounds("connections-inspector-pin").is_some(),
+        "right live inspector must expose pin route action on closed tab too"
+    );
 
     // 4) Without PIN_ROUTE capability, dispatching PinConnectionRule or UndoLastPinnedRule fails locally.
     cx.update(|_, cx| {
@@ -511,4 +521,1033 @@ fn pin_route_works_from_active_closed_and_details_and_dispatches_undo(cx: &mut T
         });
     });
     assert!(rx.try_recv().is_err());
+}
+
+#[gpui_kit::test]
+fn three_views_aggregate_dimensions_and_outbound_quick_filters(cx: &mut TestAppContext) {
+    use gpui_kit::component::Root;
+    use std::{cell::RefCell, rc::Rc};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder: Rc<RefCell<Option<Entity<MainView>>>> = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1280.), px(800.)));
+    cx.update(|window, _| window.activate_window());
+
+    let snap = Arc::new(ConnectionSnapshot {
+        connections: vec![
+            Connection {
+                id: "p1".into(),
+                host: "api.openai.com".into(),
+                destination: "104.18.0.1:443".into(),
+                network: "tcp".into(),
+                process: "Arc".into(),
+                chains: vec!["JP-01".into(), "Proxy".into()],
+                rule: "DomainSuffix".into(),
+                rule_payload: "openai.com".into(),
+                upload: 1_000,
+                download: 9_000,
+                start: "2026-12-23T00:00:00Z".into(),
+                ..Default::default()
+            },
+            Connection {
+                id: "p2".into(),
+                host: "api.openai.com".into(),
+                destination: "104.18.0.2:443".into(),
+                network: "tcp".into(),
+                process: "Codex".into(),
+                chains: vec!["JP-01".into(), "Proxy".into()],
+                rule: "DomainSuffix".into(),
+                rule_payload: "openai.com".into(),
+                upload: 500,
+                download: 2_500,
+                start: "2026-12-23T00:00:01Z".into(),
+                ..Default::default()
+            },
+            Connection {
+                id: "d1".into(),
+                host: "cdn.local.test".into(),
+                destination: "192.168.1.5:80".into(),
+                network: "tcp".into(),
+                process: "Arc".into(),
+                chains: vec!["DIRECT".into()],
+                rule: "DomainSuffix".into(),
+                rule_payload: "local.test".into(),
+                upload: 200,
+                download: 800,
+                start: "2026-12-23T00:00:02Z".into(),
+                ..Default::default()
+            },
+            Connection {
+                id: "t1".into(),
+                host: "mac-studio.tail.ts.net".into(),
+                destination: "100.64.0.10:7443".into(),
+                network: "udp".into(),
+                process: "Safari".into(),
+                chains: vec!["Verge-Tailscale".into()],
+                rule: "DomainSuffix".into(),
+                rule_payload: "ts.net".into(),
+                upload: 400,
+                download: 1_600,
+                start: "2026-12-23T00:00:03Z".into(),
+                ..Default::default()
+            },
+        ],
+        connection_count: 4,
+        upload_total: 2_100,
+        download_total: 13_900,
+    });
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Connections;
+            v.state.connections = Some(snap.clone());
+            v.sync_connections(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // 1) Default Radar (By domain) aggregates 4 connections into 3 domain groups and reports accurate outbound counts.
+    cx.update(|_, cx| {
+        let table = view.read(cx).connections_table.read(cx);
+        let d = table.delegate();
+        assert_eq!(d.layout, ConnectionLayout::Radar);
+        assert_eq!(d.radar_group_by, RadarGroupBy::Host);
+        assert_eq!(d.outbound_counts(), (2, 1, 1));
+        assert_eq!(d.card_groups.len(), 3);
+        let share_sum: f32 = d.card_groups.iter().map(|g| g.share_ratio).sum();
+        assert!((share_sum - 1.0).abs() < 0.01);
+        let ts = d
+            .card_groups
+            .iter()
+            .find(|g| g.title == "mac-studio.tail.ts.net")
+            .unwrap();
+        assert_eq!(ts.outbound, ConnectionOutboundKind::Tailscale);
+    });
+
+    // 2) Switch Radar dimensions: By chain -> By process -> By domain.
+    let chain_btn = cx.debug_bounds("connections-radar-chain").unwrap();
+    cx.simulate_click(chain_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let d = view.read(cx).connections_table.read(cx).delegate();
+        assert_eq!(d.radar_group_by, RadarGroupBy::Chain);
+        assert_eq!(d.card_groups.len(), 3);
+    });
+
+    let proc_btn = cx.debug_bounds("connections-radar-process").unwrap();
+    cx.simulate_click(proc_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let d = view.read(cx).connections_table.read(cx).delegate();
+        assert_eq!(d.radar_group_by, RadarGroupBy::Process);
+        assert_eq!(d.card_groups.len(), 3);
+        let arc_group = d.card_groups.iter().find(|g| g.title == "Arc").unwrap();
+        assert_eq!(arc_group.items.len(), 2);
+    });
+
+    // 3) Outbound quick filters: Proxy / Direct / Tailscale / All.
+    for (selector, expected_rows, expected_outbound) in [
+        (
+            "connections-outbound-proxy",
+            2usize,
+            ConnectionOutboundFilter::Proxy,
+        ),
+        (
+            "connections-outbound-direct",
+            1usize,
+            ConnectionOutboundFilter::Direct,
+        ),
+        (
+            "connections-outbound-tailscale",
+            1usize,
+            ConnectionOutboundFilter::Tailscale,
+        ),
+        (
+            "connections-outbound-all",
+            4usize,
+            ConnectionOutboundFilter::All,
+        ),
+    ] {
+        let pill = cx.debug_bounds(selector).unwrap();
+        cx.simulate_click(pill.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert_eq!(v.filters.connections.outbound, expected_outbound);
+            assert_eq!(
+                v.connections_table.read(cx).delegate().rows.len(),
+                expected_rows,
+                "quick filter {selector}"
+            );
+        });
+    }
+
+    // 4) Three-view switching: Stream -> Table -> Radar.
+    let stream_btn = cx.debug_bounds("connections-view-stream").unwrap();
+    cx.simulate_click(stream_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let d = view.read(cx).connections_table.read(cx).delegate();
+        assert_eq!(d.layout, ConnectionLayout::Stream);
+        assert_eq!(d.stream_group_by, ConnectionGroupBy::None);
+        assert_eq!(d.card_items.len(), 4);
+    });
+    assert!(cx.debug_bounds("connections-group-host").is_some());
+    assert!(cx.debug_bounds("connections-group-chain").is_some());
+
+    let table_btn = cx.debug_bounds("connections-view-table").unwrap();
+    cx.simulate_click(table_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let d = view.read(cx).connections_table.read(cx).delegate();
+        assert_eq!(d.layout, ConnectionLayout::Table);
+    });
+    assert!(cx.debug_bounds("connections-table-view").is_some());
+
+    let radar_btn = cx.debug_bounds("connections-view-radar").unwrap();
+    cx.simulate_click(radar_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let d = view.read(cx).connections_table.read(cx).delegate();
+        assert_eq!(d.layout, ConnectionLayout::Radar);
+        assert_eq!(d.radar_group_by, RadarGroupBy::Process);
+    });
+}
+
+#[gpui_kit::test]
+fn inspector_switches_states_handles_vanished_selection_and_animates_with_zero_idle_frames(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::RuntimeCommand;
+    use crate::ui::UiRequest;
+    use gpui_kit::component::Root;
+    use std::{cell::RefCell, rc::Rc};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(false);
+    });
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder: Rc<RefCell<Option<Entity<MainView>>>> = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1280.), px(800.)));
+
+    let c1 = Connection {
+        id: "c1".into(),
+        host: "api.github.com".into(),
+        destination: "140.82.113.6:443".into(),
+        network: "tcp".into(),
+        process: "git".into(),
+        chains: vec!["HK-01".into(), "Proxy".into()],
+        rule: "DomainSuffix".into(),
+        rule_payload: "github.com".into(),
+        upload: 300,
+        download: 1200,
+        start: "2026-12-23T00:00:00Z".into(),
+        ..Default::default()
+    };
+    let c2 = Connection {
+        id: "c2".into(),
+        host: "api.github.com".into(),
+        destination: "140.82.113.7:443".into(),
+        network: "tcp".into(),
+        process: "curl".into(),
+        chains: vec!["HK-01".into(), "Proxy".into()],
+        rule: "DomainSuffix".into(),
+        rule_payload: "github.com".into(),
+        upload: 100,
+        download: 400,
+        start: "2026-12-23T00:00:02Z".into(),
+        ..Default::default()
+    };
+
+    cx.update(|window, _| window.activate_window());
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Connections;
+            v.state.connections = Some(Arc::new(ConnectionSnapshot {
+                connections: vec![c1.clone(), c2.clone()],
+                connection_count: 2,
+                upload_total: 400,
+                download_total: 1600,
+            }));
+            v.sync_connections(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // 1) Radar auto-selects first group and renders Group Aggregate inspector state.
+    assert!(cx.debug_bounds("connections-inspector").is_some());
+    assert!(cx.debug_bounds("connections-inspector-group").is_some());
+    assert!(cx.debug_bounds("connections-inspector-pin").is_some());
+    assert!(
+        cx.debug_bounds("connections-inspector-close-group")
+            .is_some()
+    );
+
+    // Click group row to expand it, then click child c2 -> switches inspector to Single Connection state.
+    let group_row = cx.debug_bounds("connection-group-0").unwrap();
+    cx.simulate_click(group_row.center(), Modifiers::default());
+    cx.run_until_parked();
+    let child_c2 = cx
+        .debug_bounds("connection-child-c2")
+        .expect("expanded radar group must render child c2");
+    cx.simulate_click(child_c2.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("connections-inspector-connection")
+            .is_some(),
+        "clicking child connection switches inspector to single connection view"
+    );
+    let close_one = cx
+        .debug_bounds("connections-inspector-close")
+        .expect("single connection inspector exposes close button");
+    cx.simulate_click(close_one.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(rx.try_iter().any(|env| matches!(
+        env.request,
+        UiRequest::Runtime(RuntimeCommand::CloseConnection { id }) if id == "c2"
+    )));
+
+    // 2) Safe fallback when selected connection disappears, and clean empty inspector when list empties.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.connections = Some(Arc::new(ConnectionSnapshot {
+                connections: vec![c1.clone()],
+                connection_count: 1,
+                upload_total: 300,
+                download_total: 1200,
+            }));
+            v.sync_connections(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("connections-inspector-group").is_some(),
+        "disappeared child selection safely falls back to first visible radar group"
+    );
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.connections = Some(Arc::new(ConnectionSnapshot {
+                connections: Vec::new(),
+                connection_count: 0,
+                upload_total: 0,
+                download_total: 0,
+            }));
+            v.sync_connections(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("connections-inspector-empty").is_some());
+    assert!(cx.debug_bounds("connections-inspector-pin").is_none());
+    assert!(cx.debug_bounds("connections-inspector-close").is_none());
+
+    // 3) Smooth collapsible animation converges cleanly to 0 idle frames & supports mid-flight interruption.
+    let toggle = cx.debug_bounds("connections-inspector-toggle").unwrap();
+    cx.simulate_click(toggle.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let insp = &view.read(cx).connections_inspector;
+        assert!(
+            insp.is_animating(),
+            "expected animating: active={} reduce_motion={} eff_open={} progress={} toggle={toggle:?} viewport={:?}",
+            window.is_window_active(),
+            cx.reduce_motion(),
+            insp.is_effectively_open(),
+            insp.progress(),
+            window.viewport_size(),
+        );
+        assert!(insp.frames_requested() >= 1);
+    });
+    // Advance halfway and interrupt by toggling back open.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.connections_inspector.advance_test_time_ms(70.0);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let mid_progress = cx.update(|_, cx| view.read(cx).connections_inspector.progress());
+    assert!(mid_progress > 0.05 && mid_progress < 0.95);
+
+    // Interrupt mid-close by toggling back open, then advance past duration to settle at 1.0.
+    let toggle = cx.debug_bounds("connections-inspector-toggle").unwrap();
+    cx.simulate_click(toggle.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.connections_inspector.advance_test_time_ms(260.0);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |v, _| {
+            assert!(!v.connections_inspector.is_animating());
+            assert_eq!(v.connections_inspector.progress(), 1.0);
+            v.connections_inspector.reset_frames_requested();
+        });
+    });
+    cx.update(|_, cx| view.update(cx, |_, cx| cx.notify()));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).connections_inspector.frames_requested(),
+            0,
+            "settled inspector must schedule zero idle animation frames"
+        );
+    });
+
+    // 4) Navigating away from Connections settles any in-flight animation immediately.
+    let toggle = cx.debug_bounds("connections-inspector-toggle").unwrap();
+    cx.simulate_click(toggle.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| assert!(view.read(cx).connections_inspector.is_animating()));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.navigate(Page::Home, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let insp = &view.read(cx).connections_inspector;
+        assert!(!insp.is_animating());
+        assert_eq!(insp.progress(), 0.0);
+    });
+
+    // 5) Reduce motion snaps instantaneously with zero animation frames.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.navigate(Page::Connections, cx);
+            v.connections_inspector.reset_frames_requested();
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    let toggle = cx.debug_bounds("connections-inspector-toggle").unwrap();
+    cx.simulate_click(toggle.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let insp = &view.read(cx).connections_inspector;
+        assert!(!insp.is_animating());
+        assert_eq!(insp.progress(), 1.0);
+        assert_eq!(insp.frames_requested(), 0);
+    });
+    assert!(cx.debug_bounds("connections-inspector").is_some());
+}
+
+#[gpui_kit::test]
+fn narrow_960x640_auto_collapses_inspector_and_falls_back_to_sheet(cx: &mut TestAppContext) {
+    use gpui_kit::component::Root;
+    use std::{cell::RefCell, rc::Rc};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder: Rc<RefCell<Option<Entity<MainView>>>> = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Connections;
+            v.state.connections = Some(Arc::new(ConnectionSnapshot {
+                connections: vec![Connection {
+                    id: "narrow-1".into(),
+                    host: "example.com".into(),
+                    destination: "93.184.216.34:443".into(),
+                    network: "tcp".into(),
+                    process: "Safari".into(),
+                    chains: vec!["DIRECT".into()],
+                    ..Default::default()
+                }],
+                connection_count: 1,
+                upload_total: 100,
+                download_total: 200,
+            }));
+            v.sync_connections(cx);
+            v.set_connections_layout(ConnectionLayout::Stream, cx);
+            cx.notify();
+        });
+    });
+
+    // Wide desktop shows docked inspector.
+    cx.simulate_resize(size(px(1280.), px(800.)));
+    cx.run_until_parked();
+    let insp_bounds = cx
+        .debug_bounds("connections-inspector")
+        .expect("desktop wide viewport docks right live inspector");
+    assert!((insp_bounds.size.width - px(metrics::CONNECTIONS_INSPECTOR_WIDTH)).abs() <= px(1.));
+
+    // Narrow 960x640 with expanded sidebar (content width 748px < 840px) auto-collapses inspector
+    // and opens the details Sheet when clicking a connection row.
+    cx.simulate_resize(size(px(960.), px(640.)));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("connections-inspector").is_none(),
+        "narrow 960x640 must auto-collapse docked inspector"
+    );
+    let row = cx.debug_bounds("connection-row-0").unwrap();
+    cx.simulate_click(row.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(
+            window.has_active_sheet(cx),
+            "clicking a connection row on narrow viewport opens details sheet"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn table_row_highlight_tracks_selected_connection_id_across_reordering_and_disappearance(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::Root;
+    use std::{cell::RefCell, rc::Rc};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder: Rc<RefCell<Option<Entity<MainView>>>> = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1280.), px(800.)));
+
+    let mk = |id: &str, host: &str, download: u64| Connection {
+        id: id.into(),
+        host: host.into(),
+        download,
+        ..Default::default()
+    };
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Connections;
+            v.set_connections_layout(ConnectionLayout::Table, cx);
+            v.set_connections_sort(ConnectionSortKey::Download, cx);
+            v.state.connections = Some(Arc::new(ConnectionSnapshot {
+                connections: vec![
+                    mk("c1", "alpha.test", 300),
+                    mk("c2", "beta.test", 200),
+                    mk("c3", "gamma.test", 100),
+                ],
+                connection_count: 3,
+                upload_total: 0,
+                download_total: 600,
+            }));
+            v.sync_connections(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // Select row 2 ("c3") in TableState -> inspector tracks "c3".
+    let table = cx.update(|_, cx| view.read(cx).connections_table.clone());
+    cx.update(|_, cx| {
+        table.update(cx, |t, cx| t.set_selected_row(2, cx));
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let t = table.read(cx);
+        assert_eq!(t.selected_row(), Some(2));
+        assert_eq!(
+            t.delegate().selected,
+            Some(ConnectionSelection::Connection("c3".into()))
+        );
+    });
+
+    // Live snapshot spikes "c3" download so "c3" jumps from row 2 to row 0.
+    // TableState highlight MUST move to row 0 to stay locked with inspector ID "c3".
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.connections = Some(Arc::new(ConnectionSnapshot {
+                connections: vec![
+                    mk("c1", "alpha.test", 300),
+                    mk("c2", "beta.test", 200),
+                    mk("c3", "gamma.test", 9_000),
+                ],
+                connection_count: 3,
+                upload_total: 0,
+                download_total: 9_500,
+            }));
+            v.sync_connections(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let t = table.read(cx);
+        assert_eq!(
+            t.delegate().selected,
+            Some(ConnectionSelection::Connection("c3".into()))
+        );
+        assert_eq!(
+            t.selected_row(),
+            Some(0),
+            "table highlight must follow selected connection ID after live reorder"
+        );
+    });
+
+    // When "c3" disappears, fallback selects row 0 ("c1") and keeps TableState highlight in sync.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.connections = Some(Arc::new(ConnectionSnapshot {
+                connections: vec![mk("c1", "alpha.test", 300), mk("c2", "beta.test", 200)],
+                connection_count: 2,
+                upload_total: 0,
+                download_total: 500,
+            }));
+            v.sync_connections(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let t = table.read(cx);
+        assert_eq!(
+            t.delegate().selected,
+            Some(ConnectionSelection::Connection("c1".into()))
+        );
+        assert_eq!(t.selected_row(), Some(0));
+    });
+
+    // When snapshot becomes empty, TableState clears row selection too.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.connections = Some(Arc::new(ConnectionSnapshot {
+                connections: Vec::new(),
+                connection_count: 0,
+                upload_total: 0,
+                download_total: 0,
+            }));
+            v.sync_connections(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let t = table.read(cx);
+        assert_eq!(t.delegate().selected, None);
+        assert_eq!(t.selected_row(), None);
+    });
+}
+
+#[gpui_kit::test]
+fn toolbar_sort_and_table_header_sort_stay_unified_across_all_columns(cx: &mut TestAppContext) {
+    use gpui_kit::component::Root;
+    use std::{cell::RefCell, rc::Rc};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder: Rc<RefCell<Option<Entity<MainView>>>> = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1280.), px(800.)));
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Connections;
+            v.set_connections_layout(ConnectionLayout::Table, cx);
+            v.state.connections = Some(Arc::new(ConnectionSnapshot {
+                connections: vec![
+                    Connection {
+                        id: "c1".into(),
+                        process: "Safari".into(),
+                        host: "b.test".into(),
+                        rule: "Match".into(),
+                        chains: vec!["US-01".into()],
+                        upload: 100,
+                        download: 500,
+                        ..Default::default()
+                    },
+                    Connection {
+                        id: "c2".into(),
+                        process: "Arc".into(),
+                        host: "a.test".into(),
+                        rule: "DomainSuffix".into(),
+                        chains: vec!["DIRECT".into()],
+                        upload: 400,
+                        download: 200,
+                        ..Default::default()
+                    },
+                ],
+                connection_count: 2,
+                upload_total: 500,
+                download_total: 700,
+            }));
+            v.sync_connections(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let table = cx.update(|_, cx| view.read(cx).connections_table.clone());
+
+    // 1) All 8 sortable columns map cleanly between table header sort and ConnectionSortKey.
+    for (col_ix, expected_key) in [
+        (0usize, ConnectionSortKey::Process),
+        (1, ConnectionSortKey::Target),
+        (2, ConnectionSortKey::Rule),
+        (3, ConnectionSortKey::Chains),
+        (4, ConnectionSortKey::Upload),
+        (5, ConnectionSortKey::Download),
+        (6, ConnectionSortKey::UploadRate),
+        (7, ConnectionSortKey::DownloadRate),
+    ] {
+        assert_eq!(
+            ConnectionSortKey::from_table_column(col_ix),
+            Some(expected_key)
+        );
+        assert_eq!(expected_key.table_column(), Some(col_ix));
+        cx.update(|window, cx| {
+            table.update(cx, |t, cx| {
+                t.delegate_mut()
+                    .perform_sort(col_ix, ColumnSort::Ascending, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let d = table.read(cx).delegate();
+            assert_eq!(d.sort_key, expected_key);
+            assert!(!d.sort_desc);
+            assert_eq!(d.columns[col_ix].sort, Some(ColumnSort::Ascending));
+            for other in 0..8 {
+                if other != col_ix {
+                    assert_eq!(d.columns[other].sort, Some(ColumnSort::Default));
+                }
+            }
+        });
+    }
+
+    // 2) Switching sort via toolbar updates delegate columns AND refreshes cached TableState headers.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_connections_sort(ConnectionSortKey::Process, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let d = table.read(cx).delegate();
+        assert_eq!(d.sort_key, ConnectionSortKey::Process);
+        assert_eq!(d.columns[0].sort, Some(ColumnSort::Ascending));
+        assert_eq!(d.columns[7].sort, Some(ColumnSort::Default));
+        assert_eq!(d.rows, vec![1, 0]);
+    });
+
+    // Toggling sort direction flips Process to Descending and reverses row order.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.toggle_connections_sort_direction(cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let d = table.read(cx).delegate();
+        assert_eq!(d.columns[0].sort, Some(ColumnSort::Descending));
+        assert_eq!(d.rows, vec![0, 1]);
+    });
+
+    // Selecting a non-column sort (LiveRate) clears all column header sort indicators.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_connections_sort(ConnectionSortKey::LiveRate, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let d = table.read(cx).delegate();
+        assert_eq!(d.sort_key, ConnectionSortKey::LiveRate);
+        for col in 0..8 {
+            assert_eq!(d.columns[col].sort, Some(ColumnSort::Default));
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn tailscale_outbound_uses_proxy_snapshot_kind_without_substring_false_positives(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::{ProxyDetails, ProxySnapshot};
+    use gpui_kit::component::Root;
+    use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder: Rc<RefCell<Option<Entity<MainView>>>> = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1280.), px(800.)));
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Connections;
+            v.state.proxies = Arc::new(ProxySnapshot {
+                groups: Vec::new(),
+                proxies: BTreeMap::from([
+                    (
+                        "HK-01".into(),
+                        ProxyDetails {
+                            kind: "Shadowsocks".into(),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "My-Tailscale-Proxy".into(),
+                        ProxyDetails {
+                            kind: "Selector".into(),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "Office-Mesh".into(),
+                        ProxyDetails {
+                            kind: "Tailscale".into(),
+                            ..Default::default()
+                        },
+                    ),
+                ]),
+            });
+            v.state.connections = Some(Arc::new(ConnectionSnapshot {
+                connections: vec![
+                    Connection {
+                        id: "fake-ts".into(),
+                        host: "proxy.example.com".into(),
+                        chains: vec!["HK-01".into(), "My-Tailscale-Proxy".into()],
+                        upload: 100,
+                        download: 200,
+                        ..Default::default()
+                    },
+                    Connection {
+                        id: "custom-ts".into(),
+                        host: "nas.internal".into(),
+                        chains: vec!["Office-Mesh".into(), "Corp".into()],
+                        upload: 150,
+                        download: 350,
+                        ..Default::default()
+                    },
+                    Connection {
+                        id: "direct-1".into(),
+                        host: "lan.local".into(),
+                        chains: vec!["DIRECT".into()],
+                        upload: 50,
+                        download: 50,
+                        ..Default::default()
+                    },
+                ],
+                connection_count: 3,
+                upload_total: 300,
+                download_total: 600,
+            }));
+            v.sync_connections(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    cx.update(|_, cx| {
+        let d = view.read(cx).connections_table.read(cx).delegate();
+        assert_eq!(d.outbound_counts(), (1, 1, 1));
+        let fake_group = d
+            .card_groups
+            .iter()
+            .find(|g| g.title == "proxy.example.com")
+            .unwrap();
+        assert_eq!(fake_group.outbound, ConnectionOutboundKind::Proxy);
+        let real_ts_group = d
+            .card_groups
+            .iter()
+            .find(|g| g.title == "nas.internal")
+            .unwrap();
+        assert_eq!(real_ts_group.outbound, ConnectionOutboundKind::Tailscale);
+    });
+
+    // Tailscale quick filter matches ONLY custom-ts (kind: Tailscale), not My-Tailscale-Proxy.
+    let ts_pill = cx.debug_bounds("connections-outbound-tailscale").unwrap();
+    cx.simulate_click(ts_pill.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let d = view.read(cx).connections_table.read(cx).delegate();
+        assert_eq!(d.rows.len(), 1);
+        let (conn, _, _) = d.entry(d.rows[0]).unwrap();
+        assert_eq!(conn.id, "custom-ts");
+    });
+
+    // Proxy quick filter matches ONLY fake-ts.
+    let proxy_pill = cx.debug_bounds("connections-outbound-proxy").unwrap();
+    cx.simulate_click(proxy_pill.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let d = view.read(cx).connections_table.read(cx).delegate();
+        assert_eq!(d.rows.len(), 1);
+        let (conn, _, _) = d.entry(d.rows[0]).unwrap();
+        assert_eq!(conn.id, "fake-ts");
+    });
+}
+
+#[gpui_kit::test]
+fn group_close_over_32_connections_drains_via_bounded_queue_without_dropping_requests(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::{RuntimeCommand, RuntimeCommandOutput, RuntimeCommandResult};
+    use crate::ui::{UiRequest, UiResponse, UiResponseEnvelope};
+    use gpui_kit::component::Root;
+    use std::{cell::RefCell, collections::HashSet, rc::Rc};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder: Rc<RefCell<Option<Entity<MainView>>>> = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1280.), px(800.)));
+
+    const GROUP_SIZE: usize = 42;
+    let connections: Vec<Connection> = (0..GROUP_SIZE)
+        .map(|ix| Connection {
+            id: format!("conn-{ix:02}"),
+            host: "heavy.example.com".into(),
+            chains: vec!["HK-01".into(), "Proxy".into()],
+            upload: 10,
+            download: 20,
+            ..Default::default()
+        })
+        .collect();
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Connections;
+            v.state.connections = Some(Arc::new(ConnectionSnapshot {
+                connection_count: connections.len(),
+                upload_total: 420,
+                download_total: 840,
+                connections,
+            }));
+            v.sync_connections(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // Click close-group on a 42-connection group (> MAX_PENDING=32).
+    let close_group = cx.debug_bounds("close-connection-group-0").unwrap();
+    cx.simulate_click(close_group.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(
+            v.state.last_error.is_none(),
+            "bounded group close must never trigger connection.busy"
+        );
+        assert!(
+            v.state.pending_request_count() <= 32,
+            "in-flight close requests must stay within MAX_PENDING"
+        );
+    });
+
+    // Drain every dispatched CloseConnection and feed back responses so the queue pumps all 42.
+    let mut closed_ids: HashSet<String> = HashSet::new();
+    for _ in 0..100 {
+        let batch: Vec<_> = rx.try_iter().collect();
+        if batch.is_empty() {
+            break;
+        }
+        for env in batch {
+            let UiRequest::Runtime(RuntimeCommand::CloseConnection { ref id }) = env.request else {
+                continue;
+            };
+            let id = id.clone();
+            assert!(
+                closed_ids.insert(id.clone()),
+                "duplicate close request for {id}"
+            );
+            let resp = UiResponseEnvelope::for_request(
+                &env,
+                UiResponse::Runtime {
+                    request: RuntimeCommand::CloseConnection { id },
+                    result: Ok(RuntimeCommandResult {
+                        output: RuntimeCommandOutput::None,
+                        summary: String::new(),
+                    }),
+                },
+            );
+            cx.update(|_, cx| {
+                view.update(cx, |v, cx| {
+                    let req_id = resp.request_id;
+                    v.state.apply_response_envelope(resp);
+                    v.pump_close_connections_after_response(req_id, cx);
+                });
+            });
+        }
+        cx.run_until_parked();
+    }
+
+    assert_eq!(
+        closed_ids.len(),
+        GROUP_SIZE,
+        "every single active connection in a 42-connection group must be dispatched"
+    );
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.state.last_error.is_none());
+        assert_eq!(v.state.pending_request_count(), 0);
+    });
 }

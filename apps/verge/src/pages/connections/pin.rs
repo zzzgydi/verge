@@ -1,5 +1,5 @@
 use crate::{
-    appearance::{self, metrics},
+    appearance,
     domain::{Connection, ConnectionPinCandidates, PinMatchKind, PinRuleRequest},
     i18n::{self, Lang, tr},
     ui::UiAction,
@@ -55,19 +55,20 @@ pub(super) fn render_pinned_rule_banner(
 ) -> Option<AnyElement> {
     let rule = view.state.last_pinned_rule.as_ref()?;
     let pending = view.is_pending(&["profile_write"]) || view.state.connection_notice.is_some();
+    let dark = cx.theme().is_dark();
     Some(
         h_flex()
             .debug_selector(|| "connections-pin-banner".into())
             .w_full()
-            .px_3()
-            .py_2()
+            .flex_shrink_0()
+            .px(px(20.))
+            .py(px(8.))
             .gap_2()
             .items_center()
             .justify_between()
-            .rounded(px(metrics::PANEL_RADIUS))
-            .bg(appearance::well_background(cx))
-            .border_1()
-            .border_color(cx.theme().primary.opacity(0.35))
+            .bg(cx.theme().primary.opacity(if dark { 0.1 } else { 0.06 }))
+            .border_b_1()
+            .border_color(cx.theme().border)
             .child(
                 h_flex().flex_1().min_w_0().gap_2().items_center().child(
                     div()
@@ -132,7 +133,8 @@ impl MainView {
         let lang = self.lang();
         let targets = collect_pin_targets(self);
         // Prefer flipping away from current chain: if currently DIRECT, default to first proxy group when available.
-        let currently_direct = super::cards::is_direct_chain(&connection);
+        let currently_direct =
+            super::cards::is_direct_chain(&connection, Some(self.state.proxies.as_ref()));
         let default_target = if currently_direct {
             targets
                 .iter()

@@ -59,6 +59,7 @@ fn connections_match_protocol_process_chain_and_hidden_fields() {
         network: Some("TCP".into()),
         process: Some("Safari".into()),
         chain: Some("自动选择".into()),
+        ..Default::default()
     };
     assert!(filter.matches(&row));
     filter.network = Some("UDP".into());
@@ -71,6 +72,84 @@ fn connections_match_protocol_process_chain_and_hidden_fields() {
     };
     assert!(filter.matches(&unknown));
     assert!(!filter.matches(&row));
+}
+
+#[test]
+fn tailscale_outbound_filter_uses_proxy_kind_not_name_substring() {
+    use crate::domain::{ProxyDetails, ProxySnapshot, TAILSCALE_PROXY};
+    use std::collections::BTreeMap;
+
+    let proxies = ProxySnapshot {
+        groups: Vec::new(),
+        proxies: BTreeMap::from([
+            (
+                "HK-01".into(),
+                ProxyDetails {
+                    kind: "Shadowsocks".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "My-Tailscale-Proxy".into(),
+                ProxyDetails {
+                    kind: "Selector".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "Office-Mesh".into(),
+                ProxyDetails {
+                    kind: "Tailscale".into(),
+                    ..Default::default()
+                },
+            ),
+        ]),
+    };
+    let named_like_tailscale = Connection {
+        id: "fake-ts".into(),
+        chains: vec!["HK-01".into(), "My-Tailscale-Proxy".into()],
+        ..Default::default()
+    };
+    let direct_named_group = Connection {
+        id: "fake-ts-2".into(),
+        chains: vec!["My-Tailscale-Proxy".into()],
+        ..Default::default()
+    };
+    let custom_tailscale = Connection {
+        id: "real-custom-ts".into(),
+        chains: vec!["Office-Mesh".into(), "Corporate".into()],
+        ..Default::default()
+    };
+    let builtin_tailscale = Connection {
+        id: "builtin-ts".into(),
+        chains: vec![TAILSCALE_PROXY.into()],
+        ..Default::default()
+    };
+
+    let ts_filter = ConnectionFilter {
+        outbound: super::ConnectionOutboundFilter::Tailscale,
+        ..Default::default()
+    };
+    let proxy_filter = ConnectionFilter {
+        outbound: super::ConnectionOutboundFilter::Proxy,
+        ..Default::default()
+    };
+    let prepared_ts = ts_filter.prepare_with_proxies(Some(&proxies));
+    let prepared_proxy = proxy_filter.prepare_with_proxies(Some(&proxies));
+
+    assert!(!prepared_ts.matches(&named_like_tailscale));
+    assert!(prepared_proxy.matches(&named_like_tailscale));
+    assert!(!prepared_ts.matches(&direct_named_group));
+    assert!(prepared_proxy.matches(&direct_named_group));
+    assert!(prepared_ts.matches(&custom_tailscale));
+    assert!(!prepared_proxy.matches(&custom_tailscale));
+    assert!(prepared_ts.matches(&builtin_tailscale));
+
+    // Without ProxySnapshot, only built-in TAILSCALE_PROXY falls back to Tailscale.
+    let prepared_no_snap = ts_filter.prepare_with_proxies(None);
+    assert!(!prepared_no_snap.matches(&named_like_tailscale));
+    assert!(!prepared_no_snap.matches(&direct_named_group));
+    assert!(prepared_no_snap.matches(&builtin_tailscale));
 }
 
 #[test]
@@ -312,9 +391,18 @@ fn case_insensitive_helpers_match_ascii_and_unicode_and_normalize_levels() {
     assert_eq!(super::cmp_ignore_case("alpha", "ALPHA"), Ordering::Equal);
     assert_eq!(super::cmp_ignore_case("Über", "über"), Ordering::Equal);
 
-    assert!(matches!(super::normalized_level("WARN"), Cow::Borrowed("warning")));
-    assert!(matches!(super::normalized_level("Error"), Cow::Borrowed("error")));
-    assert!(matches!(super::normalized_level("custom"), Cow::Borrowed("custom")));
+    assert!(matches!(
+        super::normalized_level("WARN"),
+        Cow::Borrowed("warning")
+    ));
+    assert!(matches!(
+        super::normalized_level("Error"),
+        Cow::Borrowed("error")
+    ));
+    assert!(matches!(
+        super::normalized_level("custom"),
+        Cow::Borrowed("custom")
+    ));
     assert_eq!(super::normalized_level("CUSTOM"), "custom");
 
     let options = super::choices([
@@ -324,9 +412,6 @@ fn case_insensitive_helpers_match_ascii_and_unicode_and_normalize_levels() {
     ]);
     assert_eq!(
         options,
-        vec![
-            ("TCP".into(), "TCP".into()),
-            ("UDP".into(), "UDP".into()),
-        ]
+        vec![("TCP".into(), "TCP".into()), ("UDP".into(), "UDP".into()),]
     );
 }

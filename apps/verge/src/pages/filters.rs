@@ -9,8 +9,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
+#[cfg(test)]
+use crate::domain::ProviderSummary;
 use crate::{
-    domain::{Connection, LogEvent, ProviderSummary, RuleEntry},
+    domain::{Connection, LogEvent, ProxySnapshot, RuleEntry},
     i18n::{Lang, tr},
     ui::Page,
     view::MainView,
@@ -126,6 +128,7 @@ impl PreparedRuleFilter<'_> {
             && self.filter.target.as_ref().is_none_or(|v| v == &rule.proxy)
             && self.terms.all_in(&[&rule.kind, &rule.payload, &rule.proxy])
     }
+    #[cfg(test)]
     pub fn matches_provider(&self, provider: &ProviderSummary) -> bool {
         self.filter.kind.is_none()
             && self.filter.target.is_none()
@@ -133,26 +136,60 @@ impl PreparedRuleFilter<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConnectionOutboundFilter {
+    #[default]
+    All,
+    Proxy,
+    Direct,
+    Tailscale,
+}
+
+pub fn is_tailscale_connection(row: &Connection, proxies: Option<&ProxySnapshot>) -> bool {
+    let Some(outbound) = row.chains.first() else {
+        return false;
+    };
+    if let Some(detail) = proxies.and_then(|snapshot| snapshot.proxies.get(outbound)) {
+        return crate::domain::is_tailscale_proxy_kind(&detail.kind);
+    }
+    outbound.eq_ignore_ascii_case(crate::domain::TAILSCALE_PROXY)
+}
+
+pub fn is_direct_connection(row: &Connection, proxies: Option<&ProxySnapshot>) -> bool {
+    !is_tailscale_connection(row, proxies)
+        && (row.chains.is_empty()
+            || row
+                .chains
+                .first()
+                .is_some_and(|chain| chain.eq_ignore_ascii_case("direct")))
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConnectionFilter {
     pub query: String,
+    pub outbound: ConnectionOutboundFilter,
     pub network: Option<String>,
     pub process: Option<String>,
     pub chain: Option<String>,
 }
 impl ConnectionFilter {
-    pub fn prepare(&self) -> PreparedConnectionFilter<'_> {
+    pub fn prepare_with_proxies<'a>(
+        &'a self,
+        proxies: Option<&'a ProxySnapshot>,
+    ) -> PreparedConnectionFilter<'a> {
         PreparedConnectionFilter {
             filter: self,
+            proxies,
             terms: QueryTerms::new(&self.query),
         }
     }
     #[cfg(test)]
     pub fn matches(&self, row: &Connection) -> bool {
-        self.prepare().matches(row)
+        self.prepare_with_proxies(None).matches(row)
     }
     fn active(&self) -> bool {
         !self.query.trim().is_empty()
+            || self.outbound != ConnectionOutboundFilter::All
             || self.network.is_some()
             || self.process.is_some()
             || self.chain.is_some()
@@ -161,10 +198,23 @@ impl ConnectionFilter {
 
 pub struct PreparedConnectionFilter<'a> {
     filter: &'a ConnectionFilter,
+    proxies: Option<&'a ProxySnapshot>,
     terms: QueryTerms,
 }
 impl PreparedConnectionFilter<'_> {
     pub fn matches(&self, row: &Connection) -> bool {
+        let outbound_ok = match self.filter.outbound {
+            ConnectionOutboundFilter::All => true,
+            ConnectionOutboundFilter::Tailscale => is_tailscale_connection(row, self.proxies),
+            ConnectionOutboundFilter::Direct => is_direct_connection(row, self.proxies),
+            ConnectionOutboundFilter::Proxy => {
+                !is_tailscale_connection(row, self.proxies)
+                    && !is_direct_connection(row, self.proxies)
+            }
+        };
+        if !outbound_ok {
+            return false;
+        }
         self.filter
             .network
             .as_ref()

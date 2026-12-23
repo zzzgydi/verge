@@ -11,36 +11,133 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use crate::{
-    appearance::{self, metrics},
-    domain::Connection,
+    appearance,
+    domain::{Connection, ConnectionPinCandidates, ProxySnapshot},
     format,
     i18n::{Lang, tr},
     pages::components::tag_pill,
+    pages::filters::{is_direct_connection, is_tailscale_connection},
     ui::UiAction,
     view::MainView,
 };
 
-use super::{ConnectionGroup, ConnectionTab};
+use super::{
+    ConnectionGroup, ConnectionLayout, ConnectionOutboundKind, ConnectionSelection, ConnectionTab,
+};
 
-pub const CARD_ROW_HEIGHT: f32 = 68.;
-pub const GROUP_HEADER_HEIGHT: f32 = 54.;
-pub const GROUP_CHILD_HEIGHT: f32 = 64.;
+pub const STREAM_ROW_HEIGHT: f32 = 60.;
+pub const RADAR_GROUP_HEIGHT: f32 = 62.;
+pub const STREAM_GROUP_HEIGHT: f32 = 46.;
+pub const GROUP_CHILD_HEIGHT: f32 = 54.;
 
 #[derive(Clone, Debug)]
 pub enum CardListItem {
     Single { list_ix: usize, entry_ix: usize },
-    GroupHeader(usize),
+    GroupHeader { group_ix: usize, radar: bool },
     GroupChild { entry_ix: usize },
 }
 
 impl CardListItem {
     pub fn height(&self) -> Pixels {
         px(match self {
-            Self::Single { .. } => CARD_ROW_HEIGHT,
-            Self::GroupHeader(_) => GROUP_HEADER_HEIGHT,
+            Self::Single { .. } => STREAM_ROW_HEIGHT,
+            Self::GroupHeader { radar: true, .. } => RADAR_GROUP_HEIGHT,
+            Self::GroupHeader { radar: false, .. } => STREAM_GROUP_HEIGHT,
             Self::GroupChild { .. } => GROUP_CHILD_HEIGHT,
         })
     }
+}
+
+pub fn outbound_kind(
+    connection: &Connection,
+    proxies: Option<&ProxySnapshot>,
+) -> ConnectionOutboundKind {
+    if is_tailscale_connection(connection, proxies) {
+        ConnectionOutboundKind::Tailscale
+    } else if is_direct_connection(connection, proxies) {
+        ConnectionOutboundKind::Direct
+    } else {
+        ConnectionOutboundKind::Proxy
+    }
+}
+
+pub fn outbound_color(kind: ConnectionOutboundKind, cx: &App) -> Hsla {
+    match kind {
+        ConnectionOutboundKind::Proxy => cx.theme().primary,
+        ConnectionOutboundKind::Direct => cx.theme().chart_2,
+        ConnectionOutboundKind::Tailscale => cx.theme().success,
+    }
+}
+
+pub fn outbound_label(lang: Lang, kind: ConnectionOutboundKind) -> &'static str {
+    match kind {
+        ConnectionOutboundKind::Proxy => tr(lang, "connections.outbound.proxy"),
+        ConnectionOutboundKind::Direct => tr(lang, "connections.outbound.direct"),
+        ConnectionOutboundKind::Tailscale => tr(lang, "connections.outbound.tailscale"),
+    }
+}
+
+pub fn outbound_badge(kind: ConnectionOutboundKind, lang: Lang, cx: &App) -> Div {
+    let dark = cx.theme().is_dark();
+    let color = outbound_color(kind, cx);
+    div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(px(4.))
+        .text_size(px(10.5))
+        .line_height(px(15.))
+        .font_medium()
+        .bg(color.opacity(if dark { 0.16 } else { 0.09 }))
+        .border_1()
+        .border_color(color.opacity(if dark { 0.34 } else { 0.24 }))
+        .text_color(color)
+        .child(outbound_label(lang, kind))
+}
+
+pub fn bandwidth_share_bar(
+    share_ratio: f32,
+    fill_color: Hsla,
+    fixed_width: Option<f32>,
+    cx: &App,
+) -> Div {
+    const BAR_HEIGHT: f32 = 5.0;
+    const BAR_RADIUS: f32 = BAR_HEIGHT / 2.0;
+    let ratio = share_ratio.clamp(0.0, 1.0);
+    div()
+        .when_some(fixed_width, |bar, width| bar.w(px(width)))
+        .when(fixed_width.is_none(), |bar| bar.w_full())
+        .h(px(BAR_HEIGHT))
+        .rounded(px(BAR_RADIUS))
+        .bg(cx.theme().muted)
+        .when(ratio > 0.001, |bar| {
+            bar.child(
+                div()
+                    .h_full()
+                    .w(relative(ratio))
+                    .min_w(px(BAR_HEIGHT))
+                    .rounded(px(BAR_RADIUS))
+                    .bg(fill_color),
+            )
+        })
+}
+
+pub fn connection_host_port(connection: &Connection) -> String {
+    if connection.host.is_empty() {
+        if connection.destination.is_empty() {
+            return "—".to_owned();
+        }
+        return connection.destination.clone();
+    }
+    if let Some((_, port)) = connection.destination.rsplit_once(':')
+        && !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && !connection.host.ends_with(&format!(":{port}"))
+    {
+        return format!("{}:{port}", connection.host);
+    }
+    connection.host.clone()
 }
 
 pub fn connection_target(connection: &Connection) -> String {
@@ -67,23 +164,20 @@ pub fn connection_chain_label(lang: Lang, connection: &Connection) -> String {
     }
 }
 
-pub fn is_direct_chain(connection: &Connection) -> bool {
-    connection.chains.is_empty()
-        || connection
-            .chains
-            .first()
-            .is_some_and(|chain| chain.eq_ignore_ascii_case("direct"))
+pub fn is_direct_chain(connection: &Connection, proxies: Option<&ProxySnapshot>) -> bool {
+    is_direct_connection(connection, proxies)
 }
 
-pub fn render_cards(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
+pub fn render_cards(view: &MainView, narrow: bool, cx: &mut Context<MainView>) -> AnyElement {
     let lang = view.lang();
-    let (items, sizes, tab) = {
+    let (items, sizes, tab, layout) = {
         let table = view.connections_table.read(cx);
         let delegate = table.delegate();
         (
             delegate.card_items.clone(),
             delegate.card_sizes.clone(),
             delegate.tab,
+            delegate.layout,
         )
     };
     let list = v_virtual_list(
@@ -97,53 +191,86 @@ pub fn render_cards(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                     rate: (u64, u64),
                     closed_at: Option<i64>,
                     list_ix: usize,
+                    selected: bool,
                 },
                 GroupHeader {
-                    group: ConnectionGroup,
+                    group: Box<ConnectionGroup>,
+                    rep_connection: Option<Connection>,
                     group_ix: usize,
                     expanded: bool,
+                    selected: bool,
+                    radar: bool,
                 },
                 GroupChild {
                     connection: Connection,
                     rate: (u64, u64),
                     closed_at: Option<i64>,
+                    selected: bool,
                 },
                 Blank(Pixels),
             }
             let visible: Vec<VisibleRow> = {
                 let table = this.connections_table.read(cx);
                 let delegate = table.delegate();
+                let selection = delegate.selected.as_ref();
                 range
                     .map(|ix| match &items[ix] {
                         CardListItem::Single { list_ix, entry_ix } => {
                             if let Some((connection, rate, closed_at)) = delegate.entry(*entry_ix) {
+                                let selected = matches!(
+                                    selection,
+                                    Some(ConnectionSelection::Connection(id))
+                                        if id == &connection.id
+                                );
                                 VisibleRow::Single {
                                     connection: connection.clone(),
                                     rate,
                                     closed_at,
                                     list_ix: *list_ix,
+                                    selected,
                                 }
                             } else {
-                                VisibleRow::Blank(px(CARD_ROW_HEIGHT))
+                                VisibleRow::Blank(px(STREAM_ROW_HEIGHT))
                             }
                         }
-                        CardListItem::GroupHeader(group_ix) => {
+                        CardListItem::GroupHeader { group_ix, radar } => {
                             if let Some(group) = delegate.card_groups.get(*group_ix) {
+                                let rep_connection = group
+                                    .representative_entry
+                                    .and_then(|ix| delegate.entry(ix))
+                                    .map(|(conn, _, _)| conn.clone());
+                                let selected = matches!(
+                                    selection,
+                                    Some(ConnectionSelection::Group(key)) if key == &group.key
+                                );
                                 VisibleRow::GroupHeader {
                                     expanded: delegate.expanded_groups.contains(&group.key),
-                                    group: group.clone(),
+                                    group: Box::new(group.clone()),
+                                    rep_connection,
                                     group_ix: *group_ix,
+                                    selected,
+                                    radar: *radar,
                                 }
                             } else {
-                                VisibleRow::Blank(px(GROUP_HEADER_HEIGHT))
+                                VisibleRow::Blank(px(if *radar {
+                                    RADAR_GROUP_HEIGHT
+                                } else {
+                                    STREAM_GROUP_HEIGHT
+                                }))
                             }
                         }
                         CardListItem::GroupChild { entry_ix } => {
                             if let Some((connection, rate, closed_at)) = delegate.entry(*entry_ix) {
+                                let selected = matches!(
+                                    selection,
+                                    Some(ConnectionSelection::Connection(id))
+                                        if id == &connection.id
+                                );
                                 VisibleRow::GroupChild {
                                     connection: connection.clone(),
                                     rate,
                                     closed_at,
+                                    selected,
                                 }
                             } else {
                                 VisibleRow::Blank(px(GROUP_CHILD_HEIGHT))
@@ -160,32 +287,54 @@ pub fn render_cards(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                         rate,
                         closed_at,
                         list_ix,
-                    } => render_connection_card(
+                        selected,
+                    } => render_connection_row(
+                        this,
                         &connection,
                         rate,
                         closed_at,
                         tab,
                         Some(list_ix),
                         false,
+                        selected,
+                        narrow,
                         lang,
                         cx,
                     ),
                     VisibleRow::GroupHeader {
                         group,
+                        rep_connection,
                         group_ix,
                         expanded,
-                    } => render_group_header(&group, group_ix, expanded, tab, lang, cx),
+                        selected,
+                        radar,
+                    } => render_group_header(
+                        &group,
+                        rep_connection,
+                        group_ix,
+                        expanded,
+                        selected,
+                        radar,
+                        layout == ConnectionLayout::Radar,
+                        tab,
+                        lang,
+                        cx,
+                    ),
                     VisibleRow::GroupChild {
                         connection,
                         rate,
                         closed_at,
-                    } => render_connection_card(
+                        selected,
+                    } => render_connection_row(
+                        this,
                         &connection,
                         rate,
                         closed_at,
                         tab,
                         None,
                         true,
+                        selected,
+                        narrow,
                         lang,
                         cx,
                     ),
@@ -202,36 +351,36 @@ pub fn render_cards(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
         .flex_1()
         .min_h_0()
         .overflow_hidden()
-        .bg(cx.theme().group_box)
-        .border_1()
-        .border_color(cx.theme().border)
-        .rounded(px(metrics::PANEL_RADIUS))
-        .shadow(appearance::panel_shadows(cx))
+        .bg(cx.theme().background)
         .child(list)
         .child(Scrollbar::vertical(&view.connections_scroll))
         .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_connection_card(
+fn render_connection_row(
+    view: &MainView,
     connection: &Connection,
     rate: (u64, u64),
     closed_at: Option<i64>,
     tab: ConnectionTab,
     close_selector_ix: Option<usize>,
     nested: bool,
+    selected: bool,
+    narrow: bool,
     lang: Lang,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
-    let target = connection_target(connection);
+    let host_port = connection_host_port(connection);
     let target_tooltip = if !connection.host.is_empty() && !connection.destination.is_empty() {
         format!("{} ({})", connection.host, connection.destination)
     } else {
-        target.clone()
+        host_port.clone()
     };
     let rule = connection_rule(connection);
     let chain_label = connection_chain_label(lang, connection);
-    let direct = is_direct_chain(connection);
+    let outbound = outbound_kind(connection, Some(view.state.proxies.as_ref()));
+    let accent = outbound_color(outbound, cx);
     let protocol = if connection.network.is_empty() {
         "TCP".to_owned()
     } else {
@@ -245,14 +394,16 @@ fn render_connection_card(
     let (up_rate, down_rate) = rate;
     let has_rate = tab == ConnectionTab::Active && (up_rate > 0 || down_rate > 0);
     let detail_conn = connection.clone();
+    let select_id = connection.id.clone();
     let pin_conn = connection.clone();
-    let can_pin = !crate::domain::ConnectionPinCandidates::from_connection(connection).is_empty();
+    let can_pin = !ConnectionPinCandidates::from_connection(connection).is_empty();
     let close_id = connection.id.clone();
     let row_id = SharedString::from(format!(
         "conn-card-{}-{}",
         if nested { "c" } else { "s" },
         connection.id
     ));
+    let child_selector_id = connection.id.clone();
     let target_id = SharedString::from(format!(
         "conn-card-target-{}-{}",
         if nested { "c" } else { "s" },
@@ -271,32 +422,51 @@ fn render_connection_card(
     let height = if nested {
         px(GROUP_CHILD_HEIGHT)
     } else {
-        px(CARD_ROW_HEIGHT)
+        px(STREAM_ROW_HEIGHT)
     };
 
-    let row = v_flex()
+    let mut row = v_flex()
         .id(row_id)
         .h(height)
         .w_full()
         .justify_center()
-        .gap_1p5()
-        .px_3p5()
-        .when(nested, |el| {
-            el.pl_7().bg(appearance::well_background(cx).opacity(0.45))
+        .gap_1()
+        .pl(px(if nested { 30. } else { 16. }))
+        .pr(px(16.))
+        .when(selected, |el| el.bg(cx.theme().list_active))
+        .when(!selected && nested, |el| {
+            el.bg(appearance::well_background(cx).opacity(0.4))
         })
         .border_b_1()
-        .border_color(cx.theme().border.opacity(0.45))
-        .hover(|style| style.bg(cx.theme().list_hover))
+        .border_color(cx.theme().border)
+        .hover(|style| {
+            if selected {
+                style.bg(cx.theme().list_active)
+            } else {
+                style.bg(cx.theme().list_hover)
+            }
+        })
         .cursor_pointer()
         .on_click(cx.listener(move |view, _, window, cx| {
-            view.open_connection_details_with_status(
-                detail_conn.clone(),
-                tab == ConnectionTab::Active,
-                closed_at,
-                window,
-                cx,
-            );
-        }))
+            view.select_connection(&select_id, cx);
+            if narrow {
+                view.open_connection_details_with_status(
+                    detail_conn.clone(),
+                    tab == ConnectionTab::Active,
+                    closed_at,
+                    window,
+                    cx,
+                );
+            }
+        }));
+
+    if let Some(ix) = close_selector_ix {
+        row = row.debug_selector(move || format!("connection-row-{ix}"));
+    } else if nested {
+        row = row.debug_selector(move || format!("connection-child-{child_selector_id}"));
+    }
+
+    let row = row
         .child(
             h_flex()
                 .w_full()
@@ -308,7 +478,7 @@ fn render_connection_card(
                     h_flex()
                         .flex_1()
                         .min_w_0()
-                        .gap_2()
+                        .gap_1p5()
                         .items_center()
                         .child(protocol_badge(&protocol, is_udp, cx))
                         .child(
@@ -320,16 +490,20 @@ fn render_connection_card(
                                 .text_sm()
                                 .font_medium()
                                 .text_color(cx.theme().foreground)
-                                .child(target)
+                                .child(host_port)
                                 .tooltip(move |window, cx| {
                                     Tooltip::new(target_tooltip.clone()).build(window, cx)
                                 }),
-                        ),
+                        )
+                        .when(!nested, |el| el.child(outbound_badge(outbound, lang, cx)))
+                        .when(!connection.process.is_empty(), |el| {
+                            el.child(tag_pill(connection.process.clone(), false, cx))
+                        }),
                 )
                 .child(
                     h_flex()
                         .flex_shrink_0()
-                        .gap_2()
+                        .gap_1p5()
                         .items_center()
                         .when(has_rate, |el| {
                             el.child(live_rate_group(up_rate, down_rate, cx))
@@ -361,8 +535,8 @@ fn render_connection_card(
                                     .accessibility_label(tr(lang, "connections.pin_route"))
                                     .xsmall()
                                     .ghost()
-                                    .w(px(24.))
-                                    .h(px(24.))
+                                    .w(px(22.))
+                                    .h(px(22.))
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         view.open_pin_route_dialog(pin_conn.clone(), window, cx);
                                     })),
@@ -388,8 +562,8 @@ fn render_connection_card(
                                     .accessibility_label(tr(lang, "connections.close_menu"))
                                     .xsmall()
                                     .ghost()
-                                    .w(px(24.))
-                                    .h(px(24.))
+                                    .w(px(22.))
+                                    .h(px(22.))
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         view.dispatch(
                                             UiAction::CloseConnection(close_id.clone()),
@@ -415,7 +589,7 @@ fn render_connection_card(
                         .gap_2()
                         .items_center()
                         .overflow_hidden()
-                        .child(chain_pill(chain_id, chain_label, direct, cx))
+                        .child(chain_pill(chain_id, chain_label, outbound, cx))
                         .when(!rule.is_empty(), |el| {
                             let rule_tip = rule.clone();
                             el.child(
@@ -430,9 +604,6 @@ fn render_connection_card(
                                         Tooltip::new(rule_tip.clone()).build(window, cx)
                                     }),
                             )
-                        })
-                        .when(!connection.process.is_empty(), |el| {
-                            el.child(tag_pill(connection.process.clone(), false, cx))
                         }),
                 )
                 .child(
@@ -442,66 +613,110 @@ fn render_connection_card(
                         .font_features(appearance::tabular_nums())
                         .text_color(cx.theme().muted_foreground)
                         .child(format!(
-                            "↑ {} · ↓ {}",
-                            format::bytes(connection.upload),
-                            format::bytes(connection.download)
+                            "↓ {} · ↑ {}",
+                            format::bytes(connection.download),
+                            format::bytes(connection.upload)
                         )),
                 ),
         );
 
-    if nested {
-        div()
-            .relative()
-            .w_full()
-            .h(height)
-            .child(row)
-            .child(
+    div()
+        .relative()
+        .w_full()
+        .h(height)
+        .child(row)
+        .when(!nested, |el| {
+            el.child(
                 div()
                     .absolute()
-                    .left(px(18.))
+                    .left(px(0.))
                     .top(px(0.))
                     .bottom(px(0.))
-                    .w(px(2.))
-                    .bg(cx.theme().border.opacity(0.75)),
+                    .w(px(2.5))
+                    .bg(accent),
             )
-            .into_any_element()
-    } else {
-        row.into_any_element()
-    }
+        })
+        .when(nested, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .left(px(17.))
+                    .top(px(0.))
+                    .bottom(px(0.))
+                    .w(px(1.))
+                    .bg(cx.theme().border),
+            )
+            .when(selected, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(0.))
+                        .bottom(px(0.))
+                        .w(px(2.5))
+                        .bg(accent),
+                )
+            })
+        })
+        .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_group_header(
     group: &ConnectionGroup,
+    rep_connection: Option<Connection>,
     group_ix: usize,
     expanded: bool,
+    selected: bool,
+    radar: bool,
+    expose_row_selectors: bool,
     tab: ConnectionTab,
     lang: Lang,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
     let group_key = group.key.clone();
     let title = group.title.clone();
+    let title_tip = title.clone();
     let subtitle = group.subtitle.clone();
     let count = group.items.len();
     let active_ids = group.active_ids.clone();
+    let outbound = group.outbound;
+    let accent = outbound_color(outbound, cx);
     let has_rate =
         tab == ConnectionTab::Active && (group.upload_rate > 0 || group.download_rate > 0);
+    let can_pin = group.can_pin && rep_connection.is_some();
+    let height = px(if radar {
+        RADAR_GROUP_HEIGHT
+    } else {
+        STREAM_GROUP_HEIGHT
+    });
 
-    h_flex()
+    let row = h_flex()
         .id(SharedString::from(format!("conn-group-{group_ix}")))
         .debug_selector(move || format!("connection-group-{group_ix}"))
-        .h(px(GROUP_HEADER_HEIGHT))
+        .h(height)
         .w_full()
-        .px_3p5()
-        .gap_2()
+        .pl(px(14.))
+        .pr(px(16.))
+        .gap_2p5()
         .items_center()
         .justify_between()
-        .when(expanded, |el| el.bg(appearance::well_background(cx)))
+        .when(selected, |el| el.bg(cx.theme().list_active))
+        .when(!selected && expanded, |el| {
+            el.bg(appearance::well_background(cx).opacity(0.65))
+        })
         .border_b_1()
-        .border_color(cx.theme().border.opacity(0.55))
-        .hover(|style| style.bg(cx.theme().list_hover))
+        .border_color(cx.theme().border)
+        .hover(|style| {
+            if selected {
+                style.bg(cx.theme().list_active)
+            } else {
+                style.bg(cx.theme().list_hover)
+            }
+        })
         .cursor_pointer()
         .on_click(cx.listener(move |view, _, _, cx| {
-            view.toggle_connection_group(&group_key, cx);
+            view.select_and_toggle_connection_group(&group_key, cx);
         }))
         .child(
             h_flex()
@@ -515,61 +730,145 @@ fn render_group_header(
                     } else {
                         IconName::ChevronRight
                     })
-                    .size(px(14.))
+                    .size(px(13.))
                     .text_color(cx.theme().muted_foreground),
                 )
                 .child(
-                    div()
+                    v_flex()
+                        .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .text_sm()
-                        .font_semibold()
-                        .text_color(cx.theme().foreground)
-                        .child(title),
-                )
-                .child(tag_pill(count.to_string(), true, cx))
-                .when(!subtitle.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(subtitle),
-                    )
-                }),
+                        .gap(px(if radar { 3. } else { 0. }))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "conn-group-title-{group_ix}"
+                                        )))
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .text_color(cx.theme().foreground)
+                                        .child(title)
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(title_tip.clone()).build(window, cx)
+                                        }),
+                                )
+                                .child(outbound_badge(outbound, lang, cx))
+                                .child(tag_pill(count.to_string(), true, cx))
+                                .when(!radar && !subtitle.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(subtitle.clone()),
+                                    )
+                                }),
+                        )
+                        .when(radar && !subtitle.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(subtitle),
+                            )
+                        }),
+                ),
         )
         .child(
             h_flex()
                 .flex_shrink_0()
-                .gap_2p5()
+                .gap_2()
                 .items_center()
-                .when(has_rate, |el| {
-                    el.child(live_rate_group(group.upload_rate, group.download_rate, cx))
+                .when(radar, |el| {
+                    let pct = (group.share_ratio * 100.0).round() as u32;
+                    el.child(
+                        v_flex()
+                            .w(px(88.))
+                            .gap_1()
+                            .items_end()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_features(appearance::tabular_nums())
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("{pct}%")),
+                            )
+                            .child(bandwidth_share_bar(
+                                group.share_ratio,
+                                accent,
+                                Some(88.),
+                                cx,
+                            )),
+                    )
                 })
                 .child(
-                    div()
-                        .text_xs()
-                        .font_features(appearance::tabular_nums())
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!(
-                            "↑ {} · ↓ {}",
-                            format::bytes(group.upload),
-                            format::bytes(group.download)
-                        )),
+                    v_flex()
+                        .items_end()
+                        .gap_0p5()
+                        .when(has_rate, |col| {
+                            col.child(live_rate_group(group.upload_rate, group.download_rate, cx))
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_features(appearance::tabular_nums())
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(
+                                    "↓ {} · ↑ {}",
+                                    format::bytes(group.download),
+                                    format::bytes(group.upload)
+                                )),
+                        ),
                 )
+                .when(can_pin, |el| {
+                    let conn = rep_connection.clone().unwrap();
+                    let mut wrap = div().on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    });
+                    if expose_row_selectors {
+                        wrap = wrap.debug_selector(move || format!("pin-connection-{group_ix}"));
+                    }
+                    el.child(
+                        wrap.child(
+                            Button::new(SharedString::from(format!("pin-group-{group_ix}")))
+                                .debug_selector(move || format!("pin-connection-group-{group_ix}"))
+                                .icon(IconName::Plus)
+                                .tooltip(tr(lang, "connections.pin_route"))
+                                .accessibility_label(tr(lang, "connections.pin_route"))
+                                .xsmall()
+                                .ghost()
+                                .w(px(22.))
+                                .h(px(22.))
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.open_pin_route_dialog(conn.clone(), window, cx);
+                                })),
+                        ),
+                    )
+                })
                 .when(
                     tab == ConnectionTab::Active && !active_ids.is_empty(),
                     |el| {
+                        let mut wrap = div().on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        });
+                        if expose_row_selectors {
+                            wrap =
+                                wrap.debug_selector(move || format!("close-connection-{group_ix}"));
+                        }
                         el.child(
-                            div()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "close-group-{group_ix}"
-                                    )))
+                            wrap.child(
+                                Button::new(SharedString::from(format!("close-group-{group_ix}")))
                                     .debug_selector(move || {
                                         format!("close-connection-group-{group_ix}")
                                     })
@@ -578,25 +877,35 @@ fn render_group_header(
                                     .accessibility_label(tr(lang, "connections.close_group"))
                                     .xsmall()
                                     .ghost()
-                                    .w(px(24.))
-                                    .h(px(24.))
+                                    .w(px(22.))
+                                    .h(px(22.))
                                     .on_click(cx.listener(move |view, _, _, cx| {
-                                        for id in &active_ids {
-                                            view.dispatch(
-                                                UiAction::CloseConnection(id.clone()),
-                                                cx,
-                                            );
-                                        }
+                                        view.close_connection_group(&active_ids, cx);
                                     })),
-                                ),
+                            ),
                         )
                     },
                 ),
+        );
+
+    div()
+        .relative()
+        .w_full()
+        .h(height)
+        .child(row)
+        .child(
+            div()
+                .absolute()
+                .left(px(0.))
+                .top(px(0.))
+                .bottom(px(0.))
+                .w(px(2.5))
+                .bg(accent),
         )
         .into_any_element()
 }
 
-fn protocol_badge(label: &str, is_udp: bool, cx: &App) -> Div {
+pub fn protocol_badge(label: &str, is_udp: bool, cx: &App) -> Div {
     let dark = cx.theme().is_dark();
     div()
         .flex_shrink_0()
@@ -621,8 +930,15 @@ fn protocol_badge(label: &str, is_udp: bool, cx: &App) -> Div {
         .child(label.to_owned())
 }
 
-pub fn chain_pill(id: SharedString, label: String, direct: bool, cx: &App) -> Stateful<Div> {
+pub fn chain_pill(
+    id: SharedString,
+    label: String,
+    outbound: ConnectionOutboundKind,
+    cx: &App,
+) -> Stateful<Div> {
     let dark = cx.theme().is_dark();
+    let tailscale = outbound == ConnectionOutboundKind::Tailscale;
+    let direct = outbound == ConnectionOutboundKind::Direct;
     let tip = label.clone();
     div()
         .id(id)
@@ -636,7 +952,17 @@ pub fn chain_pill(id: SharedString, label: String, direct: bool, cx: &App) -> St
         .line_height(px(16.))
         .font_medium()
         .border_1()
-        .when(!direct, |el| {
+        .when(tailscale, |el| {
+            el.bg(cx.theme().success.opacity(if dark { 0.16 } else { 0.09 }))
+                .border_color(cx.theme().success.opacity(if dark { 0.34 } else { 0.24 }))
+                .text_color(cx.theme().success)
+        })
+        .when(!tailscale && direct, |el| {
+            el.bg(cx.theme().chart_2.opacity(if dark { 0.16 } else { 0.09 }))
+                .border_color(cx.theme().chart_2.opacity(if dark { 0.34 } else { 0.24 }))
+                .text_color(cx.theme().chart_2)
+        })
+        .when(!tailscale && !direct, |el| {
             el.bg(cx.theme().accent)
                 .border_color(
                     cx.theme()
@@ -644,11 +970,6 @@ pub fn chain_pill(id: SharedString, label: String, direct: bool, cx: &App) -> St
                         .opacity(if dark { 0.55 } else { 0.75 }),
                 )
                 .text_color(cx.theme().accent_foreground)
-        })
-        .when(direct, |el| {
-            el.bg(cx.theme().success.opacity(if dark { 0.14 } else { 0.08 }))
-                .border_color(cx.theme().success.opacity(if dark { 0.32 } else { 0.22 }))
-                .text_color(cx.theme().success)
         })
         .child(label)
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
@@ -661,18 +982,18 @@ pub fn live_rate_group(up_rate: u64, down_rate: u64, cx: &App) -> Div {
         .text_xs()
         .font_medium()
         .font_features(appearance::tabular_nums())
-        .when(up_rate > 0, |el| {
-            el.child(
-                div()
-                    .text_color(cx.theme().chart_2)
-                    .child(format!("↑ {}", format::rate(up_rate))),
-            )
-        })
         .when(down_rate > 0, |el| {
             el.child(
                 div()
                     .text_color(cx.theme().chart_1)
                     .child(format!("↓ {}", format::rate(down_rate))),
+            )
+        })
+        .when(up_rate > 0, |el| {
+            el.child(
+                div()
+                    .text_color(cx.theme().chart_2)
+                    .child(format!("↑ {}", format::rate(up_rate))),
             )
         })
 }
