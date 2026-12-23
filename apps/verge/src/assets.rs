@@ -188,6 +188,7 @@ mod tests {
             IconName::TriangleAlert,
             IconName::Undo2,
             IconName::User,
+            IconName::WholeWord,
             IconName::WindowClose,
             IconName::WindowMaximize,
             IconName::WindowMinimize,

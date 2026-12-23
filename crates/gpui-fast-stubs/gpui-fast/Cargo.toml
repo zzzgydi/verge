@@ -1,0 +1,12 @@
+[package]
+name = "gpui-fast"
+version = "0.1.24"
+edition = "2024"
+publish = false
+
+[features]
+default = []
+hot-reload = []
+inspector = []
+profiler = []
+test-support = []

@@ -5,3 +5,16 @@ members = [
     "apps/verge-helper",
     "crates/verge-helper-protocol",
 ]
+exclude = ["crates/gpui-fast-stubs/*"]
+
+[workspace.package]
+rust-version = "1.100"
+
+# Work around Cargo resolving disabled optional gpui-fast deps (icu_properties ^2.4)
+# against boa_engine 0.22 (icu_properties ~2.3) while verge uses the default official
+# gpui 0.3.0 backend. Remove these patches and crates/gpui-fast-stubs/ once boa_engine
+# updates past icu_properties ~2.3.
+[patch.crates-io]
+gpui-fast = { path = "crates/gpui-fast-stubs/gpui-fast" }
+gpui-fast-platform = { path = "crates/gpui-fast-stubs/gpui-fast-platform" }
+gpui-fast-web = { path = "crates/gpui-fast-stubs/gpui-fast-web" }

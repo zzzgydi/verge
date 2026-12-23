@@ -408,26 +408,37 @@ pub(crate) const fn icon_for_page(page: Page) -> KubaiLineIcon {
 }
 
 pub(crate) fn key_bindings(modifier: &str) -> Vec<KeyBinding> {
-    let page_bindings = ENTRIES.iter().enumerate().map(|(index, (page, _, _))| {
-        let key = format!("{modifier}-{}", index + 1);
-        match page {
-            Page::Home => KeyBinding::new(&key, GoToHome, Some("Verge")),
-            Page::Proxies => KeyBinding::new(&key, GoToProxies, Some("Verge")),
-            Page::Profiles => KeyBinding::new(&key, GoToProfiles, Some("Verge")),
-            Page::Rules => KeyBinding::new(&key, GoToRules, Some("Verge")),
-            Page::Connections => KeyBinding::new(&key, GoToConnections, Some("Verge")),
-            Page::Logs => KeyBinding::new(&key, GoToLogs, Some("Verge")),
-            Page::Settings => KeyBinding::new(&key, GoToSettings, Some("Verge")),
-        }
-    });
+    let (settings_key, page_keys): (&'static str, [&'static str; 7]) = match modifier {
+        "cmd" => (
+            "cmd-,",
+            [
+                "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7",
+            ],
+        ),
+        "ctrl" => (
+            "ctrl-,",
+            [
+                "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7",
+            ],
+        ),
+        other => panic!("unsupported navigation key modifier: {other}"),
+    };
+    let page_bindings = ENTRIES
+        .iter()
+        .zip(page_keys)
+        .map(|((page, _, _), key)| match page {
+            Page::Home => KeyBinding::new(key, GoToHome, Some("Verge")),
+            Page::Proxies => KeyBinding::new(key, GoToProxies, Some("Verge")),
+            Page::Profiles => KeyBinding::new(key, GoToProfiles, Some("Verge")),
+            Page::Rules => KeyBinding::new(key, GoToRules, Some("Verge")),
+            Page::Connections => KeyBinding::new(key, GoToConnections, Some("Verge")),
+            Page::Logs => KeyBinding::new(key, GoToLogs, Some("Verge")),
+            Page::Settings => KeyBinding::new(key, GoToSettings, Some("Verge")),
+        });
     // AppKit displays the first binding for an action; keep the standard shortcut first.
-    std::iter::once(KeyBinding::new(
-        &format!("{modifier}-,"),
-        GoToSettings,
-        Some("Verge"),
-    ))
-    .chain(page_bindings)
-    .collect()
+    std::iter::once(KeyBinding::new(settings_key, GoToSettings, Some("Verge")))
+        .chain(page_bindings)
+        .collect()
 }
 
 // Critically damped: responsive without overshoot. Stable IDs preserve position

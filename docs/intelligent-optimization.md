@@ -121,7 +121,7 @@ using closed loopback proxy endpoints without altering system networking:
 
 ```sh
 MIHOMO_BIN=/path/to/pinned/mihomo MACOSX_DEPLOYMENT_TARGET=15.0 \
-  cargo +1.98.0 test -p verge optimization_failed_probe_restores_selection_on_pinned_mihomo --locked -- --ignored
+  cargo test -p verge optimization_failed_probe_restores_selection_on_pinned_mihomo --locked -- --ignored
 ```
 
 Still future work: per-group unattended delegation, latency hysteresis and cooldown

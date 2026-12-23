@@ -456,7 +456,7 @@ fn floating_card_margins_dismiss_paths_and_motion_settle_cleanly(cx: &mut TestAp
 fn floating_overlay_blocks_backdrop_scroll_traps_tab_focus_and_restores_focus_on_esc(
     cx: &mut TestAppContext,
 ) {
-    use gpui_kit::{MouseButton, ScrollDelta, ScrollWheelEvent, TouchPhase, point};
+    use gpui_kit::{MouseButton, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point};
 
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -480,11 +480,12 @@ fn floating_overlay_blocks_backdrop_scroll_traps_tab_focus_and_restores_focus_on
     let scroll_point = point(home_body.left() + px(80.), home_body.top() + px(80.));
 
     // Baseline: scrolling over Home moves its content vertically.
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position: scroll_point,
         delta: ScrollDelta::Pixels(point(px(0.), px(-120.))),
         modifiers: Modifiers::default(),
         touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
     });
     cx.run_until_parked();
     let kpi_after_baseline_scroll = cx.debug_bounds("home-kpi-strip").unwrap().top();
@@ -509,11 +510,12 @@ fn floating_overlay_blocks_backdrop_scroll_traps_tab_focus_and_restores_focus_on
     );
 
     // Scrolling on the backdrop must NOT scroll Home underneath.
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position: scroll_point,
         delta: ScrollDelta::Pixels(point(px(0.), px(-180.))),
         modifiers: Modifiers::default(),
         touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
     });
     cx.run_until_parked();
     let kpi_after_backdrop_scroll = cx.debug_bounds("home-kpi-strip").unwrap().top();

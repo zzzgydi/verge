@@ -29,10 +29,15 @@ if [ "$actual" != "$expected" ]; then
     exit 1
 fi
 
-VERGE_BUILD_CHANNEL=stable cargo +1.98.0 build --manifest-path "$repo_dir/Cargo.toml" -p verge --bin verge-gpui --release --locked
-cargo +1.98.0 build --manifest-path "$repo_dir/Cargo.toml" -p verge-helper --release --locked
+rust_toolchain=$("$repo_dir/scripts/rust-toolchain.sh")
+if [ -n "$rust_toolchain" ]; then
+    export RUSTUP_TOOLCHAIN="$rust_toolchain"
+fi
+
+VERGE_BUILD_CHANNEL=stable cargo build --manifest-path "$repo_dir/Cargo.toml" -p verge --bin verge-gpui --release --locked
+cargo build --manifest-path "$repo_dir/Cargo.toml" -p verge-helper --release --locked
 # Resolve Cargo's actual output directory, including CARGO_TARGET_DIR overrides.
-target_dir=$(cargo +1.98.0 metadata --manifest-path "$repo_dir/Cargo.toml" --no-deps --format-version 1 | jq -r '.target_directory')
+target_dir=$(cargo metadata --manifest-path "$repo_dir/Cargo.toml" --no-deps --format-version 1 | jq -r '.target_directory')
 
 bundle="$dist_dir/Verge.app"
 contents="$bundle/Contents"

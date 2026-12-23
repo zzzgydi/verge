@@ -768,11 +768,12 @@ fn overview_prioritizes_traffic_and_keeps_controls_inside_configuration(cx: &mut
                 assert!(kpi_lat.top() >= kpi_dl.bottom());
                 assert_eq!(kpi_lat.top(), kpi_conn.top());
                 let header = cx.debug_bounds("page-header").unwrap();
-                cx.simulate_event(gpui_kit::ScrollWheelEvent {
+                cx.simulate_event(gpui_kit::ScrollEvent {
                     position: gpui_kit::point(config.center().x, header.bottom() + px(40.)),
                     delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-600.))),
                     modifiers: Default::default(),
                     touch_phase: gpui_kit::TouchPhase::Moved,
+                    source: gpui_kit::ScrollSource::Pointer,
                 });
                 cx.run_until_parked();
                 assert_eq!(cx.debug_bounds("page-header").unwrap(), header);
@@ -785,11 +786,12 @@ fn overview_prioritizes_traffic_and_keeps_controls_inside_configuration(cx: &mut
                     scrolled_mode.bottom() <= px(height),
                     "bottom pipeline band remains reachable by scrolling"
                 );
-                cx.simulate_event(gpui_kit::ScrollWheelEvent {
+                cx.simulate_event(gpui_kit::ScrollEvent {
                     position: gpui_kit::point(config.center().x, header.bottom() + px(40.)),
                     delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(600.))),
                     modifiers: Default::default(),
                     touch_phase: gpui_kit::TouchPhase::Moved,
+                    source: gpui_kit::ScrollSource::Pointer,
                 });
                 cx.run_until_parked();
             } else {
@@ -848,11 +850,12 @@ fn overview_limits_routes_and_view_all_opens_proxies(cx: &mut TestAppContext) {
             assert!(pillar.bottom() <= rail.bottom());
             let more = cx.debug_bounds("home-view-routes").unwrap();
             if more.bottom() > px(height - 24.) {
-                cx.simulate_event(gpui_kit::ScrollWheelEvent {
+                cx.simulate_event(gpui_kit::ScrollEvent {
                     position: gpui_kit::point(traffic.left() + px(30.), px(height - 80.)),
                     delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-600.))),
                     modifiers: Default::default(),
                     touch_phase: gpui_kit::TouchPhase::Moved,
+                    source: gpui_kit::ScrollSource::Pointer,
                 });
                 cx.run_until_parked();
             }
@@ -956,11 +959,12 @@ fn overview_report_stays_named_and_reachable_with_large_counts(cx: &mut TestAppC
                     "{language} at {width}: {name} {btn:?} overlaps mode selector {mode:?}"
                 );
             }
-            cx.simulate_event(gpui_kit::ScrollWheelEvent {
+            cx.simulate_event(gpui_kit::ScrollEvent {
                 position: gpui_kit::point(rail.center().x, px(height - 80.)),
                 delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-1000.))),
                 modifiers: Default::default(),
                 touch_phase: gpui_kit::TouchPhase::Moved,
+                source: gpui_kit::ScrollSource::Pointer,
             });
             cx.run_until_parked();
             assert!(cx.debug_bounds("home-health-report").is_none());
@@ -1277,11 +1281,12 @@ fn overview_fits_single_screen_without_scroll_at_standard_desktop_size(cx: &mut 
         e2_540.bottom() > pane_540.bottom() - px(1.),
         "scrolling activates once middle band hits its safe floor"
     );
-    cx.simulate_event(gpui_kit::ScrollWheelEvent {
+    cx.simulate_event(gpui_kit::ScrollEvent {
         position: gpui_kit::point(pipe_540.center().x, header_540.bottom() + px(40.)),
         delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-200.))),
         modifiers: Default::default(),
         touch_phase: gpui_kit::TouchPhase::Moved,
+        source: gpui_kit::ScrollSource::Pointer,
     });
     cx.run_until_parked();
     let scrolled_pipe_540 = cx.debug_bounds("home-configuration").unwrap();
@@ -1289,11 +1294,12 @@ fn overview_fits_single_screen_without_scroll_at_standard_desktop_size(cx: &mut 
         scrolled_pipe_540.bottom() <= pane_540.bottom() - px(1.),
         "scrolling brings bottom pipeline cleanly into view when window is shorter than safe floor: {scrolled_pipe_540:?} vs {pane_540:?}"
     );
-    cx.simulate_event(gpui_kit::ScrollWheelEvent {
+    cx.simulate_event(gpui_kit::ScrollEvent {
         position: gpui_kit::point(pipe_540.center().x, header_540.bottom() + px(40.)),
         delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(200.))),
         modifiers: Default::default(),
         touch_phase: gpui_kit::TouchPhase::Moved,
+        source: gpui_kit::ScrollSource::Pointer,
     });
     cx.run_until_parked();
 
@@ -3845,7 +3851,7 @@ fn populated_proxy_and_rule_lists_scroll_inside_viewport(cx: &mut TestAppContext
             bounds.size.height > gpui_kit::px(100.) && bounds.size.height < gpui_kit::px(550.),
             "{id}: {bounds:?}"
         );
-        cx.simulate_event(gpui_kit::ScrollWheelEvent {
+        cx.simulate_event(gpui_kit::ScrollEvent {
             position: bounds.center(),
             delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
                 gpui_kit::px(0.),
@@ -3853,6 +3859,7 @@ fn populated_proxy_and_rule_lists_scroll_inside_viewport(cx: &mut TestAppContext
             )),
             modifiers: Default::default(),
             touch_phase: gpui_kit::TouchPhase::Moved,
+            source: gpui_kit::ScrollSource::Pointer,
         });
         cx.run_until_parked();
         cx.update(|_, cx| {
@@ -4297,7 +4304,7 @@ fn system_proxy_dialog_keeps_draft_until_success_and_fits_small_window(cx: &mut 
     }
     let bounds = cx.debug_bounds("system-proxy-dialog-scroll").unwrap();
     let before = cx.debug_bounds("proxy-bypass-editor").unwrap();
-    cx.simulate_event(gpui_kit::ScrollWheelEvent {
+    cx.simulate_event(gpui_kit::ScrollEvent {
         position: bounds.center(),
         delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
             gpui_kit::px(0.),
@@ -4305,6 +4312,7 @@ fn system_proxy_dialog_keeps_draft_until_success_and_fits_small_window(cx: &mut 
         )),
         modifiers: Default::default(),
         touch_phase: gpui_kit::TouchPhase::Moved,
+        source: gpui_kit::ScrollSource::Pointer,
     });
     cx.run_until_parked();
     let after = cx.debug_bounds("proxy-bypass-editor").unwrap();
@@ -4316,11 +4324,12 @@ fn system_proxy_dialog_keeps_draft_until_success_and_fits_small_window(cx: &mut 
         after.bottom() <= bounds.bottom(),
         "custom bypass editor must be reachable"
     );
-    cx.simulate_event(gpui_kit::ScrollWheelEvent {
+    cx.simulate_event(gpui_kit::ScrollEvent {
         position: bounds.center(),
         delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(500.))),
         modifiers: Default::default(),
         touch_phase: gpui_kit::TouchPhase::Moved,
+        source: gpui_kit::ScrollSource::Pointer,
     });
     cx.run_until_parked();
     let toggle = cx.debug_bounds("proxy-pac-mode").unwrap();
@@ -4643,7 +4652,7 @@ fn page_headers_stay_visible_and_scroll_offsets_are_isolated(cx: &mut TestAppCon
         ApplicationSettings, ApplicationSettingsSnapshot, Profile, ProfileId, ProfileSource,
         UpdatePolicy,
     };
-    use gpui_kit::{ScrollDelta, ScrollWheelEvent, TouchPhase, point, px, size};
+    use gpui_kit::{ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point, px, size};
     let (_, holder, cx) = setup(cx);
     let view = holder.borrow().clone().unwrap();
     cx.simulate_resize(size(px(960.), px(640.)));
@@ -4684,11 +4693,12 @@ fn page_headers_stay_visible_and_scroll_offsets_are_isolated(cx: &mut TestAppCon
         });
         cx.run_until_parked();
         let header = cx.debug_bounds("page-header").unwrap();
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: point(px(800.), px(480.)),
             delta: ScrollDelta::Pixels(point(px(0.), px(-600.))),
             modifiers: Default::default(),
             touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
         });
         cx.run_until_parked();
         assert_eq!(cx.debug_bounds("page-header").unwrap(), header);
@@ -4860,7 +4870,10 @@ fn settings_menu_and_standard_shortcut_preserve_modal_context(cx: &mut TestAppCo
             .iter()
             .find(|binding| binding.action().as_any().is::<GoToSettings>())
             .unwrap();
-        assert_eq!(settings.keystrokes()[0].unparse(), "cmd-,");
+        assert_eq!(
+            settings.keystrokes()[0].unparse(gpui_kit::OperatingSystem::Mac),
+            "cmd-,"
+        );
         cx.bind_keys(bindings);
         crate::gui::set_app_menus(Lang::En, cx);
         let menus = cx.get_menus().unwrap();
@@ -5867,7 +5880,9 @@ fn settings_s1_review_regressions(cx: &mut TestAppContext) {
     };
     use crate::pages::settings::SettingsCategory;
     use crate::ui::Page;
-    use gpui_kit::{Modifiers, ScrollDelta, ScrollWheelEvent, TouchPhase, point, px, size};
+    use gpui_kit::{
+        Modifiers, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point, px, size,
+    };
 
     let (_, holder, cx) = setup(cx);
     let view = holder.borrow().clone().unwrap();
@@ -5913,11 +5928,12 @@ fn settings_s1_review_regressions(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let pane_bounds = cx.debug_bounds("settings-scroll-pane").unwrap();
     let initial_proxy_top = cx.debug_bounds("settings-system-proxy").unwrap().top();
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position: pane_bounds.center(),
         delta: ScrollDelta::Pixels(point(px(0.), px(-240.))),
         modifiers: Default::default(),
         touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
     });
     cx.run_until_parked();
     let scrolled_proxy_top = cx.debug_bounds("settings-system-proxy").unwrap().top();
@@ -6022,7 +6038,7 @@ fn settings_wide_nav_rail_supports_keyboard_tab_and_enter_space_activation(
     use crate::ui::Page;
     use gpui_kit::{KeyDownEvent, KeyUpEvent, Keystroke, px, size};
 
-    fn press_key(cx: &mut gpui_kit::VisualTestContext, key: &str) {
+    fn press_key(cx: &mut gpui_kit::VisualTestContext, key: &'static str) {
         let keystroke = Keystroke::parse(key).unwrap();
         cx.simulate_event(KeyDownEvent {
             keystroke: keystroke.clone(),

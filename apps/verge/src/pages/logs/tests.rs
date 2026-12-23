@@ -77,20 +77,22 @@ fn multiline_logs_fit_and_longest_log_scrolls_both_axes(cx: &mut TestAppContext)
     );
     assert!(scroll.content_size().width > viewport.size.width * 4.);
     let before = cx.debug_bounds("log-row-0").unwrap();
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position: viewport.center(),
         delta: ScrollDelta::Pixels(point(px(-320.), px(0.))),
         modifiers: Default::default(),
         touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
     });
     cx.run_until_parked();
     assert!(scroll.offset().x < px(-100.));
     assert!(cx.debug_bounds("log-row-0").unwrap().left() < before.left() - px(100.));
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position: viewport.center(),
         delta: ScrollDelta::Pixels(point(px(0.), px(-350.))),
         modifiers: Default::default(),
         touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
     });
     cx.run_until_parked();
     assert!(scroll.offset().y < px(-100.));

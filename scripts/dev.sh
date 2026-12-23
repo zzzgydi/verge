@@ -25,9 +25,13 @@ export VERGE_BUILD_CHANNEL=dev
 export MACOSX_DEPLOYMENT_TARGET=15.0
 python3 "$script_dir/mihomo-release.py" check
 mihomo_bin=$("$script_dir/ensure-mihomo.sh")
+rust_toolchain=$("$script_dir/rust-toolchain.sh")
+if [ -n "$rust_toolchain" ]; then
+    export RUSTUP_TOOLCHAIN="$rust_toolchain"
+fi
 cd "$repo_dir"
-cargo +1.98.0 build --manifest-path "$repo_dir/Cargo.toml" -p verge --bin verge-gpui --profile "$profile" --locked
-target_dir=$(cargo +1.98.0 metadata --manifest-path "$repo_dir/Cargo.toml" --no-deps --format-version 1 | jq -r '.target_directory')
+cargo build --manifest-path "$repo_dir/Cargo.toml" -p verge --bin verge-gpui --profile "$profile" --locked
+target_dir=$(cargo metadata --manifest-path "$repo_dir/Cargo.toml" --no-deps --format-version 1 | jq -r '.target_directory')
 
 # Assemble and verify the replacement before asking the old Dev daemon to quit.
 mkdir -p "$repo_dir/dist"

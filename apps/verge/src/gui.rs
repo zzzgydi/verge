@@ -193,11 +193,16 @@ pub fn run() {
         } else {
             "ctrl"
         };
+        let refresh_key = if cfg!(target_os = "macos") {
+            "cmd-r"
+        } else {
+            "ctrl-r"
+        };
         cx.bind_keys(crate::view::navigation::key_bindings(modifier));
-        cx.bind_keys([KeyBinding::new(&format!("{modifier}-r"), RefreshPage, Some("Verge"))]);
+        cx.bind_keys([KeyBinding::new(refresh_key, RefreshPage, Some("Verge"))]);
         let mut notifier = MacNotifier::new(ProcessRunner);
         let window_options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(size(px(1100.), px(720.)), cx)),
+            window_bounds: Some(WindowBounds::centered(None, size(px(1100.), px(720.)), cx)),
             window_min_size: Some(size(px(960.), px(640.))),
             titlebar: Some(TitlebarOptions {
                 title: None,
@@ -210,18 +215,25 @@ pub fn run() {
             app_owns_titlebar_drag: true,
             ..Default::default()
         };
-        gpui_kit::open_window(window_options, cx, |window, cx| {
+        let open_window = gpui_kit::open_window(window_options, cx, |window, cx| {
             window.set_window_title(crate::identity::AppChannel::current().name());
             let view = cx.new(|cx| MainView::new(request_tx, window, cx));
             view.update(cx, |view, cx| {
                 // 启动时先按系统外观设置一次主题。
                 view.sync_theme(window, cx);
             });
-            let weak_view = view.downgrade();
+            view
+        });
+        cx.spawn(async move |cx| {
+            let weak_view = {
+                let (handle, view) = open_window.await.expect("failed to open Verge window");
+                // Activate after AppKit has finished creating and registering the window.
+                let _ = handle.update(cx, |_, window, cx| foreground_window(window, cx));
+                view.downgrade()
+            };
             // IPC 事件驱动消费：Welcome / Response / RealtimeBatch / 窗口控制。
             // 窗口句柄通过 weak_view.update_in 获取，协程不持有 WindowHandle。
-            cx.spawn(async move |cx| {
-                loop {
+            loop {
                 while let Some(event) = events.next().await {
                     match event {
                         ClientEvent::Welcome {
@@ -431,18 +443,9 @@ pub fn run() {
                     }
                     delay = (delay * 2).min(Duration::from_secs(5));
                 }
-                }
-            })
-            .detach();
-            view
-        })
-        .expect("failed to open Verge window");
-        // Activate after AppKit has finished creating and registering the window.
-        cx.defer(|cx| {
-            for handle in cx.windows() {
-                let _ = handle.update(cx, |_, window, cx| foreground_window(window, cx));
             }
-        });
+        })
+        .detach();
     });
 }
 

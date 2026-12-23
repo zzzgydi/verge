@@ -16,7 +16,11 @@ if [ ! -d "$bundle" ] || [ ! -f "$archive" ]; then
     exit 1
 fi
 
-target_dir=$(cargo +1.98.0 metadata --manifest-path "$repo_dir/Cargo.toml" --no-deps --format-version 1 | jq -r '.target_directory')
+rust_toolchain=$("$script_dir/rust-toolchain.sh")
+if [ -n "$rust_toolchain" ]; then
+    export RUSTUP_TOOLCHAIN="$rust_toolchain"
+fi
+target_dir=$(cargo metadata --manifest-path "$repo_dir/Cargo.toml" --no-deps --format-version 1 | jq -r '.target_directory')
 file_size() {
     if [ -f "$2" ]; then
         bytes=$(/usr/bin/stat -f '%z' "$2")

@@ -323,7 +323,7 @@ pub(crate) fn render_overlay(
                 .inset_0()
                 .occlude()
                 .bg(Hsla::black().opacity(scrim_alpha))
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     if event.button == MouseButton::Left {
@@ -351,7 +351,7 @@ pub(crate) fn render_overlay(
                 .border_color(cx.theme().border)
                 .shadow(floating_card_shadows(cx))
                 .overflow_hidden()
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
                 .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())

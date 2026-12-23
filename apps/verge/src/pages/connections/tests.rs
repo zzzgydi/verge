@@ -1254,9 +1254,9 @@ fn toolbar_sort_and_table_header_sort_stay_unified_across_all_columns(cx: &mut T
             assert_eq!(d.sort_key, expected_key);
             assert!(!d.sort_desc);
             assert_eq!(d.columns[col_ix].sort, Some(ColumnSort::Ascending));
-            for other in 0..8 {
+            for (other, column) in d.columns.iter().enumerate().take(8) {
                 if other != col_ix {
-                    assert_eq!(d.columns[other].sort, Some(ColumnSort::Default));
+                    assert_eq!(column.sort, Some(ColumnSort::Default));
                 }
             }
         });
@@ -1300,8 +1300,8 @@ fn toolbar_sort_and_table_header_sort_stay_unified_across_all_columns(cx: &mut T
     cx.update(|_, cx| {
         let d = table.read(cx).delegate();
         assert_eq!(d.sort_key, ConnectionSortKey::LiveRate);
-        for col in 0..8 {
-            assert_eq!(d.columns[col].sort, Some(ColumnSort::Default));
+        for column in d.columns.iter().take(8) {
+            assert_eq!(column.sort, Some(ColumnSort::Default));
         }
     });
 }

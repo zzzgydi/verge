@@ -1,0 +1,15 @@
+[package]
+name = "gpui-fast-platform"
+version = "0.1.24"
+edition = "2024"
+publish = false
+
+[features]
+default = []
+font-kit = []
+multithreaded = []
+runtime_shaders = []
+test-support = []
+wayland = []
+windows-manifest-provided-by-host = []
+x11 = []

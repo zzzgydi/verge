@@ -1,10 +1,11 @@
 # GPUI Kit integration
 
-Verge uses the stable `gpui-kit 0.7.1` release.
-`Cargo.lock` resolves its GPUI implementation to the matching `gpui-pre 0.3.8`
-family. Use the [official documentation](https://gpui-kit.com/docs/) together
-with the source of the locked release when checking signatures; website examples
-may include changes newer than the release.
+Verge uses the stable `gpui-kit 1.1.0` release.
+`Cargo.lock` resolves its default GPUI backend to the official `gpui 0.3.0`
+family (without enabling the optional `gpui-fast` backend). Use the
+[official documentation](https://gpui-kit.com/docs/) together with the source
+of the locked release when checking signatures; website examples may include
+changes newer than the release.
 
 ## Dependencies and imports
 
@@ -12,10 +13,10 @@ The application has one UI dependency:
 
 ```toml
 [dependencies]
-gpui-kit = { version = "0.7.1", features = ["tree-sitter-yaml", "tree-sitter-javascript"] }
+gpui-kit = { version = "1.1.0", features = ["tree-sitter-yaml", "tree-sitter-javascript"] }
 
 [dev-dependencies]
-gpui-kit = { version = "0.7.1", features = ["test-support"] }
+gpui-kit = { version = "1.1.0", features = ["test-support"] }
 ```
 
 Use the facade throughout application code:
@@ -28,13 +29,18 @@ Use the facade throughout application code:
 | Default component icon assets | `gpui_kit::assets::Assets` |
 | Platform APIs | `gpui_kit::platform::{...}` |
 | Bootstrap | `gpui_kit::application()` and `gpui_kit::init(cx)` |
-| Window creation | `gpui_kit::open_window(options, cx, build)`; the builder returns the application view |
+| Window creation | `gpui_kit::open_window(options, cx, build).await` inside `cx.spawn`; returns `(AnyWindowHandle, Entity<V>)` |
 | UI tests | `#[gpui_kit::test]` and explicit test type imports |
 
 Do not add a separate Zed Git GPUI dependency or alias an old component package.
 The Kit dependency selects compatible GPUI types. The lockfile still contains
 `gpui-component` and `gpui-component-macros`: these are the styled layer and its
-macros inside GPUI Kit, both at 0.7.1, not leftover application dependencies.
+macros inside GPUI Kit, both at 1.1.0, not leftover application dependencies.
+Because Cargo still resolves disabled optional dependencies, the root
+`Cargo.toml` temporarily patches unused optional `gpui-fast*` crates to
+compile-guarded stubs under `crates/gpui-fast-stubs/` to avoid an
+`icu_properties` version conflict (`^2.4` vs `~2.3`) with `boa_engine =0.22.0`;
+those stubs are never compiled into `verge`.
 
 Default features include components and the standard icon assets. Verge's custom
 asset source adds its logo and the selected `RefreshCw` icon, then falls back to `gpui_kit::assets::Assets`; it does
@@ -73,10 +79,14 @@ an ordinary Rust test harness uses worker threads. Use production views and asse
 and keep screenshot checks separate from event/state assertions.
 
 The current [installation guide](https://gpui-kit.com/docs/installation) specifies
-macOS 15+ for development. The application bundle also requires macOS 15.0;
-both build scripts set `MACOSX_DEPLOYMENT_TARGET=15.0`. This migration was built
-and tested on macOS 15.7.9 Apple Silicon. The prebuilt Mihomo executable may
-carry an older Mach-O minimum; the application bundle requires macOS 15.0.
+macOS 15+ for development, and `gpui 0.3.0` / `gpui-macros 0.3.0` require Rust
+`1.100.1` (`>= 1.100` for `DropGuard` and `str::trim_prefix`). The repository's
+`rust-toolchain.toml` pins bare `cargo` invocations to `stable`, and workspace
+scripts resolve installed `1.100.1` or `stable` (`>= 1.100`) via
+`scripts/rust-toolchain.sh`. The application bundle also requires macOS 15.0;
+both build scripts set `MACOSX_DEPLOYMENT_TARGET=15.0`. The prebuilt Mihomo
+executable may carry an older Mach-O minimum; the application bundle requires
+macOS 15.0.
 
 References: [setup](https://gpui-kit.com/docs/getting-started),
 [assets](https://gpui-kit.com/docs/assets),

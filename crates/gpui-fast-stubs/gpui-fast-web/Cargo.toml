@@ -1,0 +1,9 @@
+[package]
+name = "gpui-fast-web"
+version = "0.1.24"
+edition = "2024"
+publish = false
+
+[features]
+default = []
+multithreaded = []

@@ -618,14 +618,6 @@ struct KubaiSlotSuspendElement {
     icon: KubaiLineIcon,
 }
 
-impl IntoElement for KubaiSlotSuspendElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for KubaiSlotSuspendElement {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -732,14 +724,6 @@ impl KubaiIconElement {
 
     pub fn interactive(mut self, interactive: bool) -> Self {
         self.interactive = interactive;
-        self
-    }
-}
-
-impl IntoElement for KubaiIconElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
         self
     }
 }
