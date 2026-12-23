@@ -75,7 +75,10 @@ impl LogLayout {
                     extra.insert(level);
                 }
             }
-            self.extra_levels = extra.into_iter().map(std::borrow::Cow::into_owned).collect();
+            self.extra_levels = extra
+                .into_iter()
+                .map(std::borrow::Cow::into_owned)
+                .collect();
             self.levels_key = Some(levels_key);
         }
     }

@@ -115,7 +115,8 @@ fn multiline_logs_fit_and_longest_log_scrolls_both_axes(cx: &mut TestAppContext)
     });
     cx.run_until_parked();
     assert_eq!(scroll.offset(), point(px(0.), px(0.)));
-    assert!(scroll.content_size().width < viewport.size.width);
+    assert!(scroll.content_size().width <= viewport.size.width);
+    assert_eq!(scroll.max_offset().x, px(0.));
     assert!(cx.debug_bounds("log-row-1").is_some());
     // Buffer eviction must discard cached widths instead of keeping an old outlier.
     cx.update(|_, cx| {
@@ -131,7 +132,8 @@ fn multiline_logs_fit_and_longest_log_scrolls_both_axes(cx: &mut TestAppContext)
         })
     });
     cx.run_until_parked();
-    assert!(scroll.content_size().width < viewport.size.width);
+    assert!(scroll.content_size().width <= viewport.size.width);
+    assert_eq!(scroll.max_offset().x, px(0.));
     assert_eq!(cx.debug_bounds("log-row-0").unwrap().size.height, px(24.));
 }
 
@@ -192,4 +194,23 @@ fn log_level_pruning_invalidates_cached_dimensions(cx: &mut TestAppContext) {
         multiline.bottom(),
         cx.debug_bounds("log-row-2").unwrap().top()
     );
+}
+
+#[test]
+fn selected_log_recomputes_live_line_number_after_front_eviction() {
+    let selected = super::SelectedLog {
+        seq_id: 12,
+        epoch: 3,
+        line_number: 13,
+        event: LogEvent {
+            level: "info".into(),
+            payload: "retained event".into(),
+        },
+    };
+    assert_eq!(selected.current_line_number(0, 3), 13);
+    assert_eq!(selected.current_line_number(5, 3), 8);
+    assert_eq!(selected.current_line_number(12, 3), 1);
+    // Evicted past seq_id or epoch changed falls back cleanly to snapshot line number.
+    assert_eq!(selected.current_line_number(15, 3), 13);
+    assert_eq!(selected.current_line_number(5, 4), 13);
 }
