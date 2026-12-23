@@ -1,108 +1,137 @@
-use crate::domain::{ProxySnapshot, RunMode};
-use std::collections::HashSet;
+use crate::{
+    appearance::metrics,
+    domain::{ProxySnapshot, RunMode},
+    pages::filters::contains_ignore_case,
+};
 
-use crate::{appearance::metrics, pages::filters::contains_ignore_case};
+pub const NODE_ROW_HEIGHT: f32 = metrics::PROXY_ITEM;
 
-pub const GROUP_HEIGHT: f32 = metrics::PROXY_ITEM + metrics::ITEM_GAP;
-pub const NODES_HEIGHT: f32 = metrics::PROXY_ITEM + metrics::ITEM_GAP;
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Row {
-    Group(usize),
-    Toolbar(usize),
-    Nodes { group: usize, members: Vec<usize> },
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeRow {
+    pub group: usize,
+    pub members: Vec<usize>,
 }
-impl Row {
+
+impl NodeRow {
     pub fn height(&self) -> f32 {
-        match self {
-            Self::Group(_) => GROUP_HEIGHT,
-            Self::Toolbar(_) => metrics::PROXY_TOOLBAR,
-            Self::Nodes { .. } => NODES_HEIGHT,
-        }
+        NODE_ROW_HEIGHT
     }
 }
 
-pub fn rows(
-    snapshot: &ProxySnapshot,
-    mode: Option<RunMode>,
-    expanded: &HashSet<String>,
-    query: &str,
-    filter_collapsed: &HashSet<String>,
-    columns: usize,
-) -> Vec<Row> {
-    let query = query.trim().to_lowercase();
-    let mut rows = Vec::new();
-    for (index, group) in snapshot.groups.iter().enumerate() {
-        let global = mode == Some(RunMode::Global);
-        if mode == Some(RunMode::Direct) || (global != (group.name == "GLOBAL")) {
-            continue;
-        }
-        if !global && snapshot.proxies.get(&group.name).is_some_and(|p| p.hidden) {
-            continue;
-        }
-        if !global && query.is_empty() && !expanded.contains(&group.name) {
-            rows.push(Row::Group(index));
-            continue;
-        }
-        let group_matches = !global && contains_ignore_case(&group.name, &query);
-        let members: Vec<_> = group
-            .members
-            .iter()
-            .enumerate()
-            .filter_map(|(ix, name)| {
-                let matches = query.is_empty()
-                    || group_matches
-                    || contains_ignore_case(name, &query)
-                    || snapshot
-                        .proxies
-                        .get(name)
-                        .is_some_and(|p| contains_ignore_case(&p.kind, &query));
-                matches.then_some(ix)
-            })
-            .collect();
-        if !query.is_empty() && members.is_empty() && !group_matches {
-            continue;
-        }
-        if !global {
-            rows.push(Row::Group(index));
-        }
-        if global
-            || (if query.is_empty() {
-                expanded.contains(&group.name)
-            } else {
-                !filter_collapsed.contains(&group.name)
-            })
-        {
-            if !global {
-                rows.push(Row::Toolbar(index));
+pub fn columns_for_matrix_width(width: f32) -> usize {
+    if width >= 800.0 {
+        3
+    } else if width >= 480.0 {
+        2
+    } else {
+        1
+    }
+}
+
+pub fn visible_rule_groups(snapshot: &ProxySnapshot) -> Vec<usize> {
+    snapshot
+        .groups
+        .iter()
+        .enumerate()
+        .filter_map(|(index, group)| {
+            (group.name != "GLOBAL"
+                && !snapshot
+                    .proxies
+                    .get(&group.name)
+                    .is_some_and(|detail| detail.hidden))
+            .then_some(index)
+        })
+        .collect()
+}
+
+pub fn matching_rule_groups(snapshot: &ProxySnapshot, query: &str) -> Vec<(usize, usize)> {
+    let trimmed = query.trim();
+    visible_rule_groups(snapshot)
+        .into_iter()
+        .filter_map(|index| {
+            let group = &snapshot.groups[index];
+            if trimmed.is_empty() {
+                return Some((index, group.members.len()));
             }
-            rows.extend(members.chunks(columns.max(1)).map(|chunk| Row::Nodes {
-                group: index,
-                members: chunk.to_vec(),
-            }));
-        }
-    }
-    rows
+            if contains_ignore_case(&group.name, trimmed) {
+                return Some((index, group.members.len()));
+            }
+            let matches = group
+                .members
+                .iter()
+                .filter(|name| {
+                    contains_ignore_case(name, trimmed)
+                        || snapshot
+                            .proxies
+                            .get(name.as_str())
+                            .is_some_and(|detail| contains_ignore_case(&detail.kind, trimmed))
+                })
+                .count();
+            (matches > 0).then_some((index, matches))
+        })
+        .collect()
 }
 
-pub fn selected_row(snapshot: &ProxySnapshot, rows: &[Row], group: usize) -> Option<usize> {
+pub fn group_members_for_global_query(
+    snapshot: &ProxySnapshot,
+    group_index: usize,
+    mode: Option<RunMode>,
+    query: &str,
+) -> Vec<usize> {
+    let Some(group) = snapshot.groups.get(group_index) else {
+        return Vec::new();
+    };
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return (0..group.members.len()).collect();
+    }
+    let global = mode == Some(RunMode::Global);
+    if !global && contains_ignore_case(&group.name, trimmed) {
+        return (0..group.members.len()).collect();
+    }
+    group
+        .members
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, name)| {
+            let matches = contains_ignore_case(name, trimmed)
+                || snapshot
+                    .proxies
+                    .get(name)
+                    .is_some_and(|detail| contains_ignore_case(&detail.kind, trimmed));
+            matches.then_some(ix)
+        })
+        .collect()
+}
+
+pub fn chunk_members(group: usize, members: &[usize], columns: usize) -> Vec<NodeRow> {
+    let cols = columns.max(1);
+    members
+        .chunks(cols)
+        .map(|chunk| NodeRow {
+            group,
+            members: chunk.to_vec(),
+        })
+        .collect()
+}
+
+pub fn selected_row(snapshot: &ProxySnapshot, rows: &[NodeRow], group: usize) -> Option<usize> {
     let selected = snapshot.groups.get(group)?.selected.as_ref()?;
-    rows.iter().position(|row| match row {
-        Row::Nodes {
-            group: index,
-            members,
-        } if *index == group => members
-            .iter()
-            .any(|&m| &snapshot.groups[group].members[m] == selected),
-        _ => false,
+    rows.iter().position(|row| {
+        row.group == group
+            && row
+                .members
+                .iter()
+                .any(|&member| &snapshot.groups[group].members[member] == selected)
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::ProxyGroup;
-    fn snapshot() -> ProxySnapshot {
+    use crate::domain::{ProxyDetails, ProxyGroup};
+
+    fn sample_snapshot() -> ProxySnapshot {
         ProxySnapshot {
             groups: vec![
                 ProxyGroup {
@@ -110,6 +139,12 @@ mod tests {
                     kind: "Selector".into(),
                     selected: Some("Japan".into()),
                     members: vec!["Hong Kong".into(), "Japan".into()],
+                },
+                ProxyGroup {
+                    name: "Media".into(),
+                    kind: "Selector".into(),
+                    selected: Some("US".into()),
+                    members: vec!["US".into(), "Singapore".into()],
                 },
                 ProxyGroup {
                     name: "GLOBAL".into(),
@@ -123,69 +158,51 @@ mod tests {
                     ],
                 },
             ],
-            ..Default::default()
+            proxies: [
+                (
+                    "Japan".into(),
+                    ProxyDetails {
+                        kind: "VLESS".into(),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "Singapore".into(),
+                    ProxyDetails {
+                        kind: "Trojan".into(),
+                        ..Default::default()
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
         }
     }
+
     #[test]
-    fn rules_start_collapsed_global_is_flat_and_direct_is_empty() {
-        let s = snapshot();
-        let closed = HashSet::new();
+    fn matching_groups_and_chunking_follow_p1_breakpoints() {
+        let snap = sample_snapshot();
+        assert_eq!(visible_rule_groups(&snap), vec![0, 1]);
+        assert_eq!(matching_rule_groups(&snap, ""), vec![(0, 2), (1, 2)]);
+        assert_eq!(matching_rule_groups(&snap, "JAPAN"), vec![(0, 1)]);
+        assert_eq!(matching_rule_groups(&snap, "trojan"), vec![(1, 1)]);
+        assert_eq!(matching_rule_groups(&snap, "media"), vec![(1, 2)]);
+        assert!(matching_rule_groups(&snap, "missing").is_empty());
+
+        assert_eq!(columns_for_matrix_width(479.0), 1);
+        assert_eq!(columns_for_matrix_width(480.0), 2);
+        assert_eq!(columns_for_matrix_width(799.0), 2);
+        assert_eq!(columns_for_matrix_width(800.0), 3);
+
+        let members = group_members_for_global_query(&snap, 0, Some(RunMode::Rule), "japan");
+        let rows = chunk_members(0, &members, 2);
         assert_eq!(
-            rows(&s, Some(RunMode::Rule), &closed, "", &HashSet::new(), 2),
-            [Row::Group(0)]
+            rows,
+            vec![NodeRow {
+                group: 0,
+                members: vec![1]
+            }]
         );
-        let global = rows(&s, Some(RunMode::Global), &closed, "", &HashSet::new(), 2);
-        assert_eq!(global.len(), 2);
-        assert!(
-            global
-                .iter()
-                .all(|r| matches!(r, Row::Nodes { group: 1, .. } | Row::Toolbar(1)))
-        );
-        assert!(rows(&s, Some(RunMode::Direct), &closed, "", &HashSet::new(), 2).is_empty());
-    }
-    #[test]
-    fn search_reveals_matches_without_changing_expansion_and_locate_uses_visible_rows() {
-        let s = snapshot();
-        let mut expanded = HashSet::new();
-        let filtered = rows(
-            &s,
-            Some(RunMode::Rule),
-            &expanded,
-            "JAPAN",
-            &HashSet::new(),
-            2,
-        );
-        assert_eq!(
-            filtered,
-            [
-                Row::Group(0),
-                Row::Toolbar(0),
-                Row::Nodes {
-                    group: 0,
-                    members: vec![1]
-                }
-            ]
-        );
-        assert_eq!(selected_row(&s, &filtered, 0), Some(2));
-        assert_eq!(
-            rows(&s, Some(RunMode::Rule), &expanded, "", &HashSet::new(), 2),
-            [Row::Group(0)]
-        );
-        expanded.insert("Route".into());
-        assert_eq!(
-            rows(&s, Some(RunMode::Rule), &expanded, "", &HashSet::new(), 1).len(),
-            4
-        );
-        assert!(
-            rows(
-                &s,
-                Some(RunMode::Rule),
-                &expanded,
-                "missing",
-                &HashSet::new(),
-                2
-            )
-            .is_empty()
-        );
+        assert_eq!(selected_row(&snap, &rows, 0), Some(0));
     }
 }

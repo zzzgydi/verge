@@ -1,12 +1,13 @@
 mod model;
+pub(crate) mod rail;
 mod rows;
 #[cfg(test)]
 mod tests;
 mod tools;
 
-use super::components::{PageHeader, mode_selector, panel};
+use super::components::{PageHeader, mode_selector};
 use crate::{
-    appearance::{self, metrics},
+    appearance::metrics,
     domain::{
         AppError, ProfileId, ProxySnapshot, RunMode, TailscaleOutboundMode, TailscaleSettings,
         TailscaleStatus, tailscale_outbound_mode,
@@ -16,16 +17,15 @@ use crate::{
     view::MainView,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, VirtualListScrollHandle,
+    ActiveTheme as _, Icon, IconName, Sizable as _, VirtualListScrollHandle,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
-    scroll::Scrollbar,
-    tooltip::Tooltip,
+    scroll::{ScrollableElement as _, Scrollbar},
     v_flex, v_virtual_list,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
-use model::Row;
+use model::NodeRow;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
@@ -57,6 +57,33 @@ fn resolve_leaf_in<'a>(snapshot: &'a ProxySnapshot, start: &'a str) -> &'a str {
         current = next;
     }
     current
+}
+
+pub(super) fn resolve_chain_in<'a>(snapshot: &'a ProxySnapshot, start: &'a str) -> Vec<&'a str> {
+    let mut chain = Vec::with_capacity(8);
+    let mut current = start;
+    for _ in 0..8 {
+        chain.push(current);
+        let next = snapshot
+            .groups
+            .iter()
+            .find(|group| group.name == current)
+            .and_then(|group| group.selected.as_deref())
+            .or_else(|| {
+                snapshot
+                    .proxies
+                    .get(current)
+                    .and_then(|detail| detail.selected.as_deref())
+            });
+        let Some(next) = next else {
+            break;
+        };
+        if chain.contains(&next) {
+            break;
+        }
+        current = next;
+    }
+    chain
 }
 
 pub(super) struct ResolvedRoute<'a> {
@@ -97,14 +124,18 @@ pub struct ProxyPage {
     disconnected: bool,
     loading: bool,
     lang: Lang,
-    expanded: HashSet<String>,
+    selected_group: Option<String>,
+    pre_search_group: Option<String>,
+    pub(super) located_node: Option<(String, String)>,
+    located_task: Option<Task<()>>,
     pub search: Entity<InputState>,
     query: String,
-    filter_collapsed: HashSet<String>,
     pub scroll: VirtualListScrollHandle,
-    rows: Rc<Vec<Row>>,
+    rows: Rc<Vec<NodeRow>>,
     sizes: Rc<Vec<Size<Pixels>>>,
+    content_width: f32,
     columns: usize,
+    pub(crate) rail_overlay: rail::ProxyRailOverlay,
     node_focus: FocusHandle,
     cursor: Option<(usize, usize)>,
     delays: HashMap<String, u32>,
@@ -116,8 +147,6 @@ pub struct ProxyPage {
     group_searches: HashMap<String, Entity<InputState>>,
     group_subscriptions: HashMap<String, Subscription>,
     search_lang: Lang,
-    animation: HashMap<String, f32>,
-    animation_task: Option<Task<()>>,
     prepare_task: Option<Task<()>>,
     test_queue: VecDeque<String>,
     test_queued: HashSet<String>,
@@ -133,25 +162,27 @@ impl ProxyPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search =
-            cx.new(|cx| InputState::new(window, cx).placeholder(tr(Lang::En, "proxies.search")));
+        let search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(Lang::En, "proxies.search_global"))
+        });
         let subscription = cx.subscribe(&search, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
-                this.query = input.read(cx).value().to_string();
-                this.filter_collapsed.clear();
-                this.rebuild();
-                this.scroll.set_offset(point(px(0.), px(0.)));
+                let next = input.read(cx).value().to_string();
+                this.apply_global_query(next);
                 cx.notify();
             }
         });
         let bounds = cx.observe_window_bounds(window, |this, window, cx| {
-            let columns = Self::columns(window);
-            if columns != this.columns {
-                this.columns = columns;
+            let est_content = Self::estimate_content_width(window);
+            let est_cols = Self::estimate_columns(est_content, this.mode);
+            if (est_content - this.content_width).abs() > 1.0 || est_cols != this.columns {
+                this.content_width = est_content;
+                this.columns = est_cols;
                 this.rebuild();
                 cx.notify();
             }
         });
+        let initial_content = Self::estimate_content_width(window);
         Self {
             actions,
             kubai_icons,
@@ -163,14 +194,18 @@ impl ProxyPage {
             disconnected: false,
             loading: false,
             lang: Lang::En,
-            expanded: HashSet::new(),
+            selected_group: None,
+            pre_search_group: None,
+            located_node: None,
+            located_task: None,
             search,
             query: String::new(),
-            filter_collapsed: HashSet::new(),
             scroll: VirtualListScrollHandle::new(),
             rows: Rc::default(),
             sizes: Rc::default(),
-            columns: Self::columns(window),
+            content_width: initial_content,
+            columns: Self::estimate_columns(initial_content, None),
+            rail_overlay: rail::ProxyRailOverlay::default(),
             node_focus: cx.focus_handle(),
             cursor: None,
             delays: HashMap::new(),
@@ -182,8 +217,6 @@ impl ProxyPage {
             group_searches: HashMap::new(),
             group_subscriptions: HashMap::new(),
             search_lang: Lang::En,
-            animation: HashMap::new(),
-            animation_task: None,
             prepare_task: None,
             test_queue: VecDeque::new(),
             test_queued: HashSet::new(),
@@ -193,19 +226,161 @@ impl ProxyPage {
         }
     }
 
+    fn estimate_content_width(window: &Window) -> f32 {
+        (f32::from(window.viewport_size().width)
+            - metrics::SIDEBAR_EXPANDED_WIDTH
+            - metrics::WINDOW_INSET)
+            .max(320.0)
+    }
+
+    fn estimate_columns(content_width: f32, mode: Option<RunMode>) -> usize {
+        let nav_width = if mode == Some(RunMode::Global)
+            || content_width < metrics::PROXIES_NARROW_BREAKPOINT
+        {
+            0.0
+        } else if content_width < metrics::PROXIES_COMPACT_BREAKPOINT {
+            metrics::PROXIES_GROUP_RAIL_COMPACT_WIDTH
+        } else {
+            metrics::PROXIES_GROUP_RAIL_WIDTH
+        };
+        let matrix_width =
+            (content_width - nav_width - metrics::PROXIES_HEALTH_RAIL_WIDTH).max(0.0);
+        model::columns_for_matrix_width(matrix_width)
+    }
+
+    pub fn has_active_overlay(&self) -> bool {
+        self.rail_overlay.is_active()
+    }
+
+    pub fn dismiss_overlay(&mut self) -> bool {
+        self.rail_overlay.dismiss()
+    }
+
+    pub(super) fn is_located(&self, group: &str, proxy: &str) -> bool {
+        self.located_node
+            .as_ref()
+            .is_some_and(|(g, p)| g == group && p == proxy)
+    }
+
+    fn apply_global_query(&mut self, next: String) {
+        let was_empty = self.query.trim().is_empty();
+        let now_empty = next.trim().is_empty();
+        if was_empty && !now_empty && self.pre_search_group.is_none() {
+            self.pre_search_group = self.selected_group.clone().or_else(|| {
+                self.visible_rule_groups()
+                    .first()
+                    .map(|&ix| self.snapshot.groups[ix].name.clone())
+            });
+        }
+        self.query = next;
+        if !was_empty
+            && now_empty
+            && let Some(previous) = self.pre_search_group.take()
+        {
+            self.selected_group = Some(previous);
+        }
+        self.sync_selected_group();
+        self.rebuild();
+        self.scroll.set_offset(point(px(0.), px(0.)));
+    }
+
+    fn sync_selected_group(&mut self) {
+        if self.mode == Some(RunMode::Direct) || self.mode == Some(RunMode::Global) {
+            return;
+        }
+        if self.query.trim().is_empty() {
+            let visible = self.visible_rule_groups();
+            let valid = self.selected_group.as_deref().is_some_and(|name| {
+                visible
+                    .iter()
+                    .any(|&ix| self.snapshot.groups[ix].name == name)
+            });
+            if !valid {
+                self.selected_group = visible
+                    .first()
+                    .map(|&ix| self.snapshot.groups[ix].name.clone());
+            }
+        } else {
+            let matches = model::matching_rule_groups(&self.snapshot, &self.query);
+            let valid = self.selected_group.as_deref().is_some_and(|name| {
+                matches
+                    .iter()
+                    .any(|&(ix, _)| self.snapshot.groups[ix].name == name)
+            });
+            if !valid {
+                self.selected_group = matches
+                    .first()
+                    .map(|&(ix, _)| self.snapshot.groups[ix].name.clone());
+            }
+        }
+    }
+
+    pub(super) fn active_group_index(&self) -> Option<usize> {
+        match self.mode {
+            Some(RunMode::Direct) => None,
+            Some(RunMode::Global) => self
+                .snapshot
+                .groups
+                .iter()
+                .position(|group| group.name == "GLOBAL"),
+            _ => {
+                if self.query.trim().is_empty() {
+                    let visible = self.visible_rule_groups();
+                    self.selected_group
+                        .as_deref()
+                        .and_then(|name| {
+                            visible
+                                .iter()
+                                .copied()
+                                .find(|&ix| self.snapshot.groups[ix].name == name)
+                        })
+                        .or_else(|| visible.first().copied())
+                } else {
+                    let matches = model::matching_rule_groups(&self.snapshot, &self.query);
+                    self.selected_group
+                        .as_deref()
+                        .and_then(|name| {
+                            matches
+                                .iter()
+                                .map(|&(ix, _)| ix)
+                                .find(|&ix| self.snapshot.groups[ix].name == name)
+                        })
+                        .or_else(|| matches.first().map(|&(ix, _)| ix))
+                }
+            }
+        }
+    }
+
+    pub(super) fn select_group(&mut self, group_index: usize, cx: &mut Context<Self>) {
+        let Some(group) = self.snapshot.groups.get(group_index) else {
+            return;
+        };
+        self.selected_group = Some(group.name.clone());
+        self.pre_search_group = None;
+        self.cursor = None;
+        self.located_node = None;
+        self.located_task = None;
+        self.rebuild();
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
     fn keyboard_nodes(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
         self.rows.iter().enumerate().flat_map(move |(row, entry)| {
-            let (group, members) = match entry {
-                Row::Nodes { group, members } => (*group, members.as_slice()),
-                _ => (0, [].as_slice()),
-            };
-            members
+            let group = entry.group;
+            entry
+                .members
                 .iter()
                 .copied()
                 .filter(move |&member| {
-                    let entry = &self.snapshot.groups[group];
-                    matches!(entry.kind.as_str(), "Selector" | "URLTest" | "Fallback")
-                        && self.snapshot.proxies.contains_key(&entry.members[member])
+                    let group_entry = &self.snapshot.groups[group];
+                    matches!(
+                        group_entry.kind.as_str(),
+                        "Selector" | "URLTest" | "Fallback"
+                    ) && self
+                        .snapshot
+                        .proxies
+                        .contains_key(&group_entry.members[member])
                 })
                 .map(move |member| (row, group, member))
         })
@@ -282,14 +457,6 @@ impl ProxyPage {
         cx.notify();
     }
 
-    fn columns(window: &Window) -> usize {
-        if window.viewport_size().width >= px(1080.) {
-            2
-        } else {
-            1
-        }
-    }
-
     pub fn sync(&mut self, state: &UiState, lang: Lang, cx: &mut Context<Self>) {
         let layout_changed = !Arc::ptr_eq(&self.snapshot, &state.proxies)
             || self.mode != state.mode
@@ -314,11 +481,14 @@ impl ProxyPage {
             self.cursor = None;
         }
         if self.profile != state.selected_profile {
-            self.expanded.clear();
+            self.selected_group = None;
+            self.pre_search_group = None;
+            self.located_node = None;
+            self.located_task = None;
+            self.rail_overlay.dismiss();
             self.group_filters.clear();
             self.group_searches.clear();
             self.group_subscriptions.clear();
-            self.animation.clear();
             self.test_queue.clear();
             self.test_queued.clear();
             self.batch_targets.clear();
@@ -326,9 +496,13 @@ impl ProxyPage {
         if self.mode != state.mode || self.profile != state.selected_profile {
             self.scroll.set_offset(point(px(0.), px(0.)));
         }
+        if self.mode != state.mode {
+            self.columns = Self::estimate_columns(self.content_width, state.mode);
+        }
         if self.mode != state.mode || disconnected {
-            self.animation.clear();
-            self.animation_task = None;
+            self.located_node = None;
+            self.located_task = None;
+            self.rail_overlay.dismiss();
             self.test_queue.clear();
             self.test_queued.clear();
             self.batch_targets.clear();
@@ -383,8 +557,7 @@ impl ProxyPage {
         self.pending.clone_from(&state.delay_pending);
         self.pending.extend(self.test_reserved.iter().cloned());
         self.prune_finished_batch();
-        self.expanded
-            .retain(|name| self.snapshot.groups.iter().any(|g| &g.name == name));
+        self.sync_selected_group();
         if layout_changed || !self.group_filters.is_empty() {
             self.rebuild();
         }
@@ -418,23 +591,19 @@ impl ProxyPage {
     }
 
     fn rebuild(&mut self) {
-        let mut visible = self.expanded.clone();
-        visible.extend(self.animation.keys().cloned());
-        let collapsed = self
-            .filter_collapsed
-            .iter()
-            .filter(|name| !self.animation.contains_key(*name))
-            .cloned()
-            .collect();
-        let rows = model::rows(
+        let Some(group_index) = self.active_group_index() else {
+            self.rows = Rc::default();
+            self.sizes = Rc::default();
+            return;
+        };
+        let members = model::group_members_for_global_query(
             &self.snapshot,
+            group_index,
             self.mode,
-            &visible,
             &self.query,
-            &collapsed,
-            self.columns,
         );
-        let rows = self.filter_rows(rows);
+        let filtered = self.filter_members_for_group(group_index, members);
+        let rows = model::chunk_members(group_index, &filtered, self.columns);
         self.rows = Rc::new(rows);
         self.rebuild_sizes();
     }
@@ -443,99 +612,25 @@ impl ProxyPage {
         self.sizes = Rc::new(
             self.rows
                 .iter()
-                .map(|row| size(px(0.), px(self.row_height(row))))
+                .map(|row| size(px(0.), px(row.height())))
                 .collect(),
         );
     }
 
-    fn is_expanded(&self, name: &str) -> bool {
-        if self.query.trim().is_empty() {
-            self.expanded.contains(name)
-        } else {
-            !self.filter_collapsed.contains(name)
-        }
-    }
-
-    fn row_height(&self, row: &Row) -> f32 {
-        let group = match row {
-            Row::Group(_) => return row.height(),
-            Row::Toolbar(g) | Row::Nodes { group: g, .. } => *g,
-        };
-        row.height()
-            * self
-                .animation
-                .get(&self.snapshot.groups[group].name)
-                .copied()
-                .unwrap_or(1.)
-    }
-
-    fn toggle(&mut self, group: usize, cx: &mut Context<Self>) {
-        let name = self.snapshot.groups[group].name.clone();
-        let was_open = self.is_expanded(&name);
-        if !self.query.trim().is_empty() {
-            if !self.filter_collapsed.remove(&name) {
-                self.filter_collapsed.insert(name.clone());
-            }
-        } else if !self.expanded.remove(&name) {
-            self.expanded.insert(name.clone());
-        }
-        if !cx.reduce_motion() {
-            self.animation
-                .entry(name)
-                .or_insert(if was_open { 1. } else { 0.01 });
-            self.animate(cx);
-        }
-        self.rebuild();
-        cx.notify();
-    }
-
-    fn animate(&mut self, cx: &mut Context<Self>) {
-        self.animation_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(16))
-                    .await;
-                let Ok(active) = this.update(cx, |this, cx| {
-                    let query_empty = this.query.trim().is_empty();
-                    let mut finished = false;
-                    this.animation.retain(|name, progress| {
-                        let open = if query_empty {
-                            this.expanded.contains(name)
-                        } else {
-                            !this.filter_collapsed.contains(name)
-                        };
-                        let target = if open { 1. } else { 0. };
-                        *progress += (target - *progress).clamp(-0.1, 0.1);
-                        if (*progress - target).abs() < 0.001 {
-                            finished = true;
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                    if finished {
-                        this.rebuild();
-                    } else {
-                        this.rebuild_sizes();
-                    }
-                    cx.notify();
-                    !this.animation.is_empty()
-                }) else {
-                    break;
-                };
-                if !active {
-                    break;
-                }
-            }
-        }));
-    }
-
     fn locate(&mut self, group: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.snapshot.groups[group].selected.is_none() {
+        let Some(selected) = self
+            .snapshot
+            .groups
+            .get(group)
+            .and_then(|g| g.selected.clone())
+        else {
             return;
-        }
-        self.animation.clear();
+        };
         let name = self.snapshot.groups[group].name.clone();
+        if self.mode != Some(RunMode::Global) {
+            self.selected_group = Some(name.clone());
+            self.pre_search_group = None;
+        }
         self.group_filters.remove(&name);
         if let Some(input) = self.group_searches.get(&name) {
             input.update(cx, |input, cx| input.set_value("", window, cx));
@@ -543,12 +638,49 @@ impl ProxyPage {
         self.query.clear();
         self.search
             .update(cx, |input, cx| input.set_value("", window, cx));
-        self.expanded
-            .insert(self.snapshot.groups[group].name.clone());
         self.rebuild();
         if let Some(ix) = model::selected_row(&self.snapshot, &self.rows, group) {
             self.scroll.scroll_to_item(ix, ScrollStrategy::Center);
         }
+        self.located_node = Some((name.clone(), selected.clone()));
+        if cx.reduce_motion() {
+            self.located_task = None;
+        } else {
+            self.located_task = Some(cx.spawn(async move |page, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(1200))
+                    .await;
+                let _ = page.update(cx, |this, cx| {
+                    if this
+                        .located_node
+                        .as_ref()
+                        .is_some_and(|(g, p)| g == &name && p == &selected)
+                    {
+                        this.located_node = None;
+                        this.located_task = None;
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+        cx.notify();
+    }
+
+    fn clear_active_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(group_index) = self.active_group_index() {
+            let name = self.snapshot.groups[group_index].name.clone();
+            self.group_filters.remove(&name);
+            if let Some(input) = self.group_searches.get(&name) {
+                input.update(cx, |input, cx| input.set_value("", window, cx));
+            }
+        }
+        self.rebuild();
+        if self.rows.is_empty() && !self.query.trim().is_empty() {
+            self.apply_global_query(String::new());
+            self.search
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
     }
 
@@ -635,20 +767,7 @@ impl ProxyPage {
     }
 
     pub(super) fn visible_rule_groups(&self) -> Vec<usize> {
-        self.snapshot
-            .groups
-            .iter()
-            .enumerate()
-            .filter_map(|(index, group)| {
-                (group.name != "GLOBAL"
-                    && !self
-                        .snapshot
-                        .proxies
-                        .get(&group.name)
-                        .is_some_and(|p| p.hidden))
-                .then_some(index)
-            })
-            .collect()
+        model::visible_rule_groups(&self.snapshot)
     }
 
     pub(super) fn group_index_by_name(&self, name: &str) -> Option<usize> {
@@ -667,58 +786,25 @@ impl ProxyPage {
             })
     }
 
-    pub(super) fn expand_all(&mut self, cx: &mut Context<Self>) {
-        self.animation.clear();
-        self.animation_task = None;
-        self.filter_collapsed.clear();
-        for index in self.visible_rule_groups() {
-            self.expanded
-                .insert(self.snapshot.groups[index].name.clone());
-        }
-        self.rebuild();
-        cx.notify();
-    }
-
-    pub(super) fn collapse_all(&mut self, cx: &mut Context<Self>) {
-        let opened: Vec<_> = self
-            .snapshot
-            .groups
-            .iter()
-            .filter(|g| self.is_expanded(&g.name))
-            .map(|g| g.name.clone())
-            .collect();
-        if !cx.reduce_motion() {
-            for name in opened {
-                self.animation.entry(name).or_insert(1.);
-            }
-            self.animate(cx);
-        }
-        self.expanded.clear();
-        self.filter_collapsed
-            .extend(self.snapshot.groups.iter().map(|g| g.name.clone()));
-        self.rebuild();
-        self.scroll.set_offset(point(px(0.), px(0.)));
-        cx.notify();
-    }
-
-    pub(super) fn jump_to_group(&mut self, group_index: usize, cx: &mut Context<Self>) {
-        let Some(group) = self.snapshot.groups.get(group_index) else {
+    pub(super) fn jump_to_group(
+        &mut self,
+        group_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.mode, Some(RunMode::Global | RunMode::Direct)) {
             return;
-        };
-        let name = group.name.clone();
-        self.animation.clear();
-        self.animation_task = None;
-        self.filter_collapsed.remove(&name);
-        self.expanded.insert(name);
-        self.rebuild();
-        if let Some(row_ix) = self
-            .rows
-            .iter()
-            .position(|row| matches!(row, Row::Group(index) if *index == group_index))
-        {
-            self.scroll.scroll_to_item(row_ix, ScrollStrategy::Top);
         }
-        cx.notify();
+        if !self.query.trim().is_empty() {
+            let matches = model::matching_rule_groups(&self.snapshot, &self.query);
+            if !matches.iter().any(|&(ix, _)| ix == group_index) {
+                self.query.clear();
+                self.pre_search_group = None;
+                self.search
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+            }
+        }
+        self.select_group(group_index, cx);
     }
 
     pub(super) fn test_all_visible_groups(&mut self, cx: &mut Context<Self>) {
@@ -726,7 +812,16 @@ impl ProxyPage {
             return;
         }
         self.prune_finished_batch();
-        let groups = self.visible_rule_groups();
+        let groups = if self.mode == Some(RunMode::Global) {
+            self.snapshot
+                .groups
+                .iter()
+                .position(|group| group.name == "GLOBAL")
+                .into_iter()
+                .collect()
+        } else {
+            self.visible_rule_groups()
+        };
         for group in groups {
             for name in &self.snapshot.groups[group].members {
                 if self.is_delay_testable(name)
@@ -832,18 +927,58 @@ impl ProxyPage {
 }
 
 impl Render for ProxyPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let entity = cx.entity().downgrade();
-        let current_columns = self.columns;
-        let measure_width = canvas(
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let global = self.mode == Some(RunMode::Global);
+        let direct = self.mode == Some(RunMode::Direct);
+        let active_group = self.active_group_index();
+
+        if direct
+            || active_group.is_none()
+            || !window.is_window_active()
+            || gpui_kit::component::WindowExt::has_active_sheet(window, cx)
+        {
+            self.rail_overlay.dismiss();
+        } else {
+            self.rail_overlay.begin_frame(window, cx);
+        }
+
+        let entity_for_content = cx.entity().downgrade();
+        let current_content_width = self.content_width;
+        let measure_content = canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
-                let width = bounds.size.width;
-                let columns = if width >= px(780.) { 2 } else { 1 };
+                let width = f32::from(bounds.size.width);
+                if width <= 1.0 || (width - current_content_width).abs() < 2.0 {
+                    return;
+                }
+                let entity = entity_for_content.clone();
+                window.on_next_frame(move |_, cx| {
+                    let _ = entity.update(cx, |page, cx| {
+                        if (page.content_width - width).abs() >= 2.0 {
+                            page.content_width = width;
+                            cx.notify();
+                        }
+                    });
+                });
+            },
+        )
+        .absolute()
+        .size_full();
+
+        let entity_for_matrix = cx.entity().downgrade();
+        let current_columns = self.columns;
+        let measure_matrix = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let width = f32::from(bounds.size.width);
+                if width <= 1.0 {
+                    return;
+                }
+                let columns = model::columns_for_matrix_width(width);
                 if current_columns == columns {
                     return;
                 }
-                let entity = entity.clone();
+                let entity = entity_for_matrix.clone();
                 window.on_next_frame(move |_, cx| {
                     let _ = entity.update(cx, |page, cx| {
                         if page.columns != columns {
@@ -857,614 +992,13 @@ impl Render for ProxyPage {
         )
         .absolute()
         .size_full();
-        let global = self.mode == Some(RunMode::Global);
-        let direct = self.mode == Some(RunMode::Direct);
-        let global_index = self
-            .snapshot
-            .groups
-            .iter()
-            .position(|group| group.name == "GLOBAL");
-        let visible_groups = if !global && !direct {
-            self.visible_rule_groups()
-        } else {
-            Vec::new()
-        };
-        let queued_total = self.test_queue.len();
-        let batch_progress = self.batch_progress();
-        let any_collapsed = visible_groups
-            .iter()
-            .any(|&ix| !self.is_expanded(&self.snapshot.groups[ix].name));
-        let toolbar = h_flex()
-            .gap_2()
-            .items_center()
-            .flex_shrink_0()
-            .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&self.search)
-                        .cleanable(true)
-                        .prefix(Icon::new(IconName::Search).size_4()),
-                ),
-            )
-            .when(
-                batch_progress.is_some() || (!global && !direct && !visible_groups.is_empty()),
-                |this| {
-                    let lang = self.lang;
-                    let icons = self.kubai_icons.clone();
-                    let test_all_slot = crate::kubai_icons::KubaiIconSlot::Toolbar(
-                        crate::kubai_icons::ToolbarIconSlot::ProxiesTestAll,
-                    );
-                    this.child(if let Some((done, total)) = batch_progress {
-                        if queued_total > 0 {
-                            crate::kubai_icons::attach_kubai_button_icon(
-                                Button::new("stop-all-tests")
-                                    .debug_selector(|| "stop-all-tests".into())
-                                    .small()
-                                    .h(px(metrics::CONTROL))
-                                    .danger()
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.cancel_all_tests(cx)),
-                                    ),
-                                icons.clone(),
-                                test_all_slot,
-                                crate::kubai_icons::KubaiLineIcon::CircleStop,
-                                px(14.),
-                                Some(
-                                    fmt(
-                                        lang,
-                                        "proxies.testing_progress",
-                                        &[
-                                            ("done", &done.to_string()),
-                                            ("total", &total.to_string()),
-                                        ],
-                                    )
-                                    .into(),
-                                ),
-                                false,
-                                false,
-                            )
-                        } else {
-                            crate::kubai_icons::attach_kubai_button_icon(
-                                Button::new("batch-finishing")
-                                    .debug_selector(|| "batch-finishing".into())
-                                    .small()
-                                    .h(px(metrics::CONTROL))
-                                    .outline(),
-                                icons.clone(),
-                                test_all_slot,
-                                crate::kubai_icons::KubaiLineIcon::Gauge,
-                                px(14.),
-                                Some(format!("{done}/{total}").into()),
-                                true,
-                                false,
-                            )
-                        }
-                    } else {
-                        crate::kubai_icons::attach_kubai_button_icon(
-                            Button::new("test-all-groups")
-                                .debug_selector(|| "test-all-groups".into())
-                                .small()
-                                .h(px(metrics::CONTROL))
-                                .outline()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.test_all_visible_groups(cx);
-                                })),
-                            icons.clone(),
-                            test_all_slot,
-                            crate::kubai_icons::KubaiLineIcon::Gauge,
-                            px(14.),
-                            Some(tr(lang, "proxies.test_all_groups").into()),
-                            self.tests_blocked(),
-                            false,
-                        )
-                    })
-                },
-            )
-            .when(!global && !direct && !visible_groups.is_empty(), |this| {
-                let lang = self.lang;
-                let icons = self.kubai_icons.clone();
-                this.child(
-                    h_flex()
-                        .h(px(metrics::CONTROL))
-                        .p(px(2.))
-                        .gap(px(2.))
-                        .rounded(px(8.))
-                        .bg(cx.theme().muted)
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .child(
-                            crate::kubai_icons::attach_kubai_button_icon(
-                                Button::new("expand-proxies")
-                                    .small()
-                                    .debug_selector(|| "expand-proxies".into())
-                                    .accessibility_label(tr(lang, "proxies.expand_all"))
-                                    .tooltip(tr(lang, "proxies.expand_all"))
-                                    .w(px(28.))
-                                    .h_full()
-                                    .rounded(px(6.))
-                                    .ghost()
-                                    .on_click(cx.listener(|this, _, _, cx| this.expand_all(cx))),
-                                icons.clone(),
-                                crate::kubai_icons::KubaiIconSlot::Toolbar(
-                                    crate::kubai_icons::ToolbarIconSlot::ProxiesExpandAll,
-                                ),
-                                crate::kubai_icons::KubaiLineIcon::ChevronsUpDown,
-                                px(14.),
-                                None,
-                                !any_collapsed,
-                                false,
-                            )
-                            .h_full(),
-                        )
-                        .child(
-                            div()
-                                .w(px(1.))
-                                .h(px(14.))
-                                .bg(cx.theme().border.opacity(0.75)),
-                        )
-                        .child(
-                            crate::kubai_icons::attach_kubai_button_icon(
-                                Button::new("collapse-proxies")
-                                    .small()
-                                    .debug_selector(|| "collapse-proxies".into())
-                                    .h_full()
-                                    .rounded(px(6.))
-                                    .ghost()
-                                    .on_click(cx.listener(|this, _, _, cx| this.collapse_all(cx))),
-                                icons,
-                                crate::kubai_icons::KubaiIconSlot::Toolbar(
-                                    crate::kubai_icons::ToolbarIconSlot::ProxiesCollapseAll,
-                                ),
-                                crate::kubai_icons::KubaiLineIcon::ChevronsDownUp,
-                                px(14.),
-                                Some(tr(lang, "proxies.collapse_all").into()),
-                                false,
-                                false,
-                            )
-                            .h_full(),
-                        ),
-                )
-            });
-        let global_banner = global_index.filter(|_| global).map(|index| {
-            let group = &self.snapshot.groups[index];
-            let stats = self.group_stats(index);
-            let route = group
-                .selected
-                .as_deref()
-                .map(|selected| self.resolve_route(selected));
-            let selected_detail = route
-                .as_ref()
-                .and_then(|r| self.snapshot.proxies.get(&r.leaf));
-            let dot_color = match route.as_ref() {
-                Some(route) if route.tailscale_mode == TailscaleOutboundMode::TailnetOnly => {
-                    rows::tailnet_status_presentation(
-                        &route.leaf,
-                        &self.tailscale_status,
-                        self.lang,
-                        cx,
-                    )
-                    .dot_color
-                }
-                Some(route) if route.error.is_some() || route.delay == Some(0) => cx.theme().danger,
-                Some(route) => match route.delay {
-                    Some(ms) => appearance::delay_color(ms, cx),
-                    None => cx.theme().muted_foreground.opacity(0.45),
-                },
-                None => cx.theme().muted_foreground.opacity(0.45),
-            };
-            let delay_chip = route.as_ref().map(|route| {
-                if route.tailscale_mode == TailscaleOutboundMode::TailnetOnly {
-                    let status = rows::tailnet_status_presentation(
-                        &route.leaf,
-                        &self.tailscale_status,
-                        self.lang,
-                        cx,
-                    );
-                    let tooltip = status.tooltip.clone();
-                    return h_flex()
-                        .id("global-exit-delay")
-                        .debug_selector(|| "global-exit-delay".into())
-                        .flex_shrink_0()
-                        .h(px(26.))
-                        .px_2()
-                        .gap_1p5()
-                        .items_center()
-                        .rounded(px(6.))
-                        .bg(appearance::well_background(cx))
-                        .border_1()
-                        .border_color(cx.theme().border.opacity(0.8))
-                        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-                        .child(
-                            div()
-                                .size(px(6.))
-                                .rounded_full()
-                                .flex_shrink_0()
-                                .bg(status.dot_color),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .font_medium()
-                                .whitespace_nowrap()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(status.label),
-                        );
-                }
-                let target = self
-                    .snapshot
-                    .proxies
-                    .contains_key(&route.leaf)
-                    .then(|| route.leaf.clone());
-                let failure_tooltip = rows::delay_failure_tooltip(
-                    route.tailscale_mode,
-                    route.error,
-                    route.delay,
-                    self.lang,
-                );
-                let (label, color) = if route.pending {
-                    (
-                        tr(self.lang, "proxies.testing").to_owned(),
-                        appearance::delay_neutral(cx),
-                    )
-                } else if route.error.is_some() || route.delay == Some(0) {
-                    (
-                        tr(self.lang, "proxies.timeout").to_owned(),
-                        cx.theme().danger,
-                    )
-                } else if let Some(ms) = route.delay {
-                    (format!("{ms} ms"), appearance::delay_color(ms, cx))
-                } else {
-                    (
-                        tr(self.lang, "proxies.test_delay").to_owned(),
-                        appearance::delay_neutral(cx),
-                    )
-                };
-                let icon = if route.pending {
-                    None
-                } else if route.error.is_some() || route.delay == Some(0) {
-                    Some(gpui_kit::assets::IconName::CircleAlert)
-                } else if let Some(ms) = route.delay {
-                    Some(if ms < 200 {
-                        gpui_kit::assets::IconName::SignalHigh
-                    } else if ms < 500 {
-                        gpui_kit::assets::IconName::SignalMedium
-                    } else {
-                        gpui_kit::assets::IconName::SignalLow
-                    })
-                } else {
-                    Some(gpui_kit::assets::IconName::Gauge)
-                };
-                let pending = route.pending;
-                let dark = cx.theme().is_dark();
-                h_flex()
-                    .id("global-exit-delay")
-                    .flex_shrink_0()
-                    .h(px(26.))
-                    .px_2()
-                    .gap_1()
-                    .items_center()
-                    .rounded(px(6.))
-                    .bg(color.opacity(if dark { 0.1 } else { 0.05 }))
-                    .border_1()
-                    .border_color(color.opacity(0.24))
-                    .when_some(failure_tooltip, |chip, tip| {
-                        chip.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    })
-                    .when(target.is_some(), |chip| {
-                        chip.cursor_pointer()
-                            .hover(|s| s.bg(color.opacity(if dark { 0.16 } else { 0.1 })))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(proxy) = &target {
-                                    this.dispatch(
-                                        UiAction::TestDelay {
-                                            proxy: proxy.clone(),
-                                            url: "https://www.gstatic.com/generate_204".into(),
-                                            timeout_ms: 5_000,
-                                        },
-                                        cx,
-                                    );
-                                }
-                            }))
-                    })
-                    .when_some(icon.filter(|_| !pending), |chip, icon| {
-                        chip.child(Icon::new(icon).size(px(12.)).text_color(color))
-                    })
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_semibold()
-                            .font_features(appearance::tabular_nums())
-                            .text_color(color)
-                            .child(label),
-                    )
-            });
-            let healthy = stats.fast + stats.medium + stats.slow;
-            h_flex()
-                .relative()
-                .overflow_hidden()
-                .flex_shrink_0()
-                .h(px(40.))
-                .px_3()
-                .gap_2p5()
-                .items_center()
-                .rounded(px(10.))
-                .bg(cx.theme().group_box)
-                .border_1()
-                .border_color(cx.theme().border)
-                .shadow(appearance::panel_shadows(cx))
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(0.))
-                        .top(px(8.))
-                        .bottom(px(8.))
-                        .w(px(3.))
-                        .rounded_r_full()
-                        .bg(cx.theme().primary),
-                )
-                .child(
-                    div()
-                        .size(px(7.))
-                        .rounded_full()
-                        .flex_shrink_0()
-                        .bg(dot_color),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .font_medium()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(tr(self.lang, "proxies.global_exit")),
-                )
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1p5()
-                        .items_center()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_sm()
-                                .font_semibold()
-                                .child(group.selected.clone().unwrap_or_else(|| "—".into())),
-                        )
-                        .when_some(route.as_ref().filter(|r| r.chained), |row, route| {
-                            row.child(
-                                Icon::new(gpui_kit::assets::IconName::ArrowRight)
-                                    .size(px(12.))
-                                    .flex_shrink_0()
-                                    .text_color(cx.theme().muted_foreground),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(route.leaf.clone()),
-                            )
-                        })
-                        .when_some(selected_detail, |row, detail| {
-                            row.child(super::components::tag_pill(detail.kind.clone(), false, cx))
-                        }),
-                )
-                .when(healthy > 0 || stats.failed > 0, |row| {
-                    row.child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .gap_2()
-                            .items_center()
-                            .text_xs()
-                            .font_features(appearance::tabular_nums())
-                            .when(healthy > 0, |bar| {
-                                bar.child(
-                                    h_flex()
-                                        .gap_1()
-                                        .items_center()
-                                        .text_color(cx.theme().success)
-                                        .child(
-                                            div()
-                                                .size(px(5.))
-                                                .rounded_full()
-                                                .bg(cx.theme().success),
-                                        )
-                                        .child(fmt(
-                                            self.lang,
-                                            "proxies.healthy_count",
-                                            &[("ok", &healthy.to_string())],
-                                        )),
-                                )
-                            })
-                            .when(stats.failed > 0, |bar| {
-                                bar.child(
-                                    h_flex()
-                                        .gap_1()
-                                        .items_center()
-                                        .text_color(cx.theme().danger)
-                                        .child(
-                                            div().size(px(5.)).rounded_full().bg(cx.theme().danger),
-                                        )
-                                        .child(fmt(
-                                            self.lang,
-                                            "proxies.failed_count",
-                                            &[("failed", &stats.failed.to_string())],
-                                        )),
-                                )
-                            }),
-                    )
-                })
-                .when_some(delay_chip, |row, chip| row.child(chip))
-        });
-        let toolbar = if let Some(index) = global_index.filter(|_| global) {
-            tools::render(index, self, cx)
-        } else {
-            toolbar.into_any_element()
-        };
-        let jump_strip = (!global && !direct && visible_groups.len() >= 2).then(|| {
-            let unique_nodes: HashSet<&str> = visible_groups
-                .iter()
-                .flat_map(|&ix| self.snapshot.groups[ix].members.iter().map(String::as_str))
-                .filter(|name| self.is_delay_testable(name))
-                .collect();
-            let mut healthy_nodes = 0usize;
-            let mut failed_nodes = 0usize;
-            for &name in &unique_nodes {
-                let delay = self.effective_delay(name);
-                if self.delay_errors.contains_key(name) || delay == Some(0) {
-                    failed_nodes += 1;
-                } else if delay.is_some() {
-                    healthy_nodes += 1;
-                }
-            }
-            let summary_text = fmt(
-                self.lang,
-                "proxies.summary_groups",
-                &[
-                    ("groups", &visible_groups.len().to_string()),
-                    ("nodes", &unique_nodes.len().to_string()),
-                ],
-            );
-            let dark = cx.theme().is_dark();
-            let pills = h_flex()
-                .id("proxy-group-pills")
-                .flex_1()
-                .min_w_0()
-                .gap_1p5()
-                .overflow_x_scroll()
-                .children(visible_groups.iter().copied().map(|ix| {
-                    let group = &self.snapshot.groups[ix];
-                    let expanded = self.is_expanded(&group.name);
-                    let route = group
-                        .selected
-                        .as_deref()
-                        .map(|selected| self.resolve_route(selected));
-                    let (dot_color, ms_label) = match route.as_ref() {
-                        Some(route)
-                            if route.tailscale_mode == TailscaleOutboundMode::TailnetOnly =>
-                        {
-                            (
-                                rows::tailnet_status_presentation(
-                                    &route.leaf,
-                                    &self.tailscale_status,
-                                    self.lang,
-                                    cx,
-                                )
-                                .dot_color,
-                                None,
-                            )
-                        }
-                        Some(route) if route.error.is_some() || route.delay == Some(0) => {
-                            (cx.theme().danger, None)
-                        }
-                        Some(route) => match route.delay {
-                            Some(ms) => (appearance::delay_color(ms, cx), Some(format!("{ms}ms"))),
-                            None => (cx.theme().muted_foreground.opacity(0.45), None),
-                        },
-                        None => (cx.theme().muted_foreground.opacity(0.45), None),
-                    };
-                    h_flex()
-                        .id(SharedString::from(format!("jump-group-{ix}")))
-                        .flex_shrink_0()
-                        .h(px(26.))
-                        .px_2()
-                        .gap_1p5()
-                        .items_center()
-                        .rounded(px(6.))
-                        .border_1()
-                        .cursor_pointer()
-                        .when(expanded, |pill| {
-                            pill.bg(cx.theme().accent)
-                                .border_color(cx.theme().list_active_border.opacity(if dark {
-                                    0.7
-                                } else {
-                                    0.85
-                                }))
-                                .text_color(cx.theme().accent_foreground)
-                        })
-                        .when(!expanded, |pill| {
-                            pill.bg(appearance::well_background(cx))
-                                .border_color(cx.theme().border.opacity(0.75))
-                                .text_color(cx.theme().foreground.opacity(0.85))
-                                .hover(|s| {
-                                    s.bg(cx.theme().list_hover).border_color(cx.theme().border)
-                                })
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| this.jump_to_group(ix, cx)))
-                        .child(
-                            div()
-                                .size(px(6.))
-                                .rounded_full()
-                                .flex_shrink_0()
-                                .bg(dot_color),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_medium()
-                                .whitespace_nowrap()
-                                .child(group.name.clone()),
-                        )
-                        .when_some(ms_label, |pill, ms| {
-                            pill.child(
-                                div()
-                                    .text_size(px(11.))
-                                    .font_semibold()
-                                    .font_features(appearance::tabular_nums())
-                                    .text_color(dot_color)
-                                    .whitespace_nowrap()
-                                    .child(ms),
-                            )
-                        })
-                }));
-            h_flex()
-                .flex_shrink_0()
-                .gap_3()
-                .items_center()
-                .min_w_0()
-                .child(pills)
-                .child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .gap_2()
-                        .items_center()
-                        .text_xs()
-                        .font_features(appearance::tabular_nums())
-                        .text_color(cx.theme().muted_foreground)
-                        .child(summary_text)
-                        .when(healthy_nodes > 0, |bar| {
-                            bar.child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .text_color(cx.theme().success)
-                                    .child(div().size(px(5.)).rounded_full().bg(cx.theme().success))
-                                    .child(fmt(
-                                        self.lang,
-                                        "proxies.healthy_count",
-                                        &[("ok", &healthy_nodes.to_string())],
-                                    )),
-                            )
-                        })
-                        .when(failed_nodes > 0, |bar| {
-                            bar.child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .text_color(cx.theme().danger)
-                                    .child(div().size(px(5.)).rounded_full().bg(cx.theme().danger))
-                                    .child(fmt(
-                                        self.lang,
-                                        "proxies.failed_count",
-                                        &[("failed", &failed_nodes.to_string())],
-                                    )),
-                            )
-                        }),
-                )
-        });
+
+        let hairline = cx.theme().border;
         let body = if direct {
-            panel(cx)
+            v_flex()
+                .debug_selector(|| "proxies-direct-empty".into())
+                .flex_1()
+                .size_full()
                 .items_center()
                 .justify_center()
                 .py_8()
@@ -1476,6 +1010,7 @@ impl Render for ProxyPage {
                 ))
                 .child(
                     Button::new("direct-switch-rule")
+                        .debug_selector(|| "direct-switch-rule".into())
                         .small()
                         .primary()
                         .label(tr(self.lang, "proxies.switch_to_rule"))
@@ -1484,7 +1019,10 @@ impl Render for ProxyPage {
                         })),
                 )
                 .into_any_element()
-        } else if self.snapshot.groups.is_empty() {
+        } else if self.snapshot.groups.is_empty()
+            || (!global && self.visible_rule_groups().is_empty())
+            || (global && active_group.is_none())
+        {
             let (title, description) = if self.profile.is_none() {
                 ("proxies.empty.title", "proxies.empty.desc")
             } else if self.core_status == crate::ui::CoreStatus::Offline {
@@ -1495,6 +1033,10 @@ impl Render for ProxyPage {
                 ("proxies.empty.title", "proxies.empty.active_desc")
             };
             v_flex()
+                .flex_1()
+                .size_full()
+                .items_center()
+                .justify_center()
                 .gap_3()
                 .child(super::EmptyState::new(
                     IconName::Globe,
@@ -1511,90 +1053,356 @@ impl Render for ProxyPage {
                     )
                 })
                 .into_any_element()
-        } else if self.rows.is_empty() {
-            super::EmptyState::new(
-                IconName::Search,
-                tr(self.lang, "proxies.no_match"),
-                tr(self.lang, "proxies.no_match.desc"),
-            )
-            .into_any_element()
         } else {
-            let rows = self.rows.clone();
-            div()
-                .debug_selector(|| "proxy-list".into())
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .overflow_hidden()
-                .child(
-                    v_virtual_list(
-                        cx.entity(),
-                        "proxy-list",
-                        self.sizes.clone(),
-                        move |this, range, _, cx| {
-                            range
-                                .filter_map(|ix| rows.get(ix))
-                                .map(|row| {
-                                    div()
-                                        .h(px(this.row_height(row)))
-                                        .overflow_hidden()
-                                        .child(rows::render(row, this, cx))
-                                        .into_any_element()
-                                })
-                                .collect()
-                        },
+            let has_global_query = !self.query.trim().is_empty();
+            let nav_entries = if !global {
+                model::matching_rule_groups(&self.snapshot, &self.query)
+            } else {
+                Vec::new()
+            };
+            let narrow_nav = !global && self.content_width < metrics::PROXIES_NARROW_BREAKPOINT;
+            let compact_nav = !global && self.content_width < metrics::PROXIES_COMPACT_BREAKPOINT;
+
+            let middle_pane = if let Some(group_index) = active_group {
+                let command_band = tools::render(group_index, self, hairline, cx);
+                let matrix_body = if self.rows.is_empty() {
+                    v_flex()
+                        .debug_selector(|| "proxies-empty-filtered".into())
+                        .flex_1()
+                        .size_full()
+                        .items_center()
+                        .justify_center()
+                        .py_8()
+                        .gap_3()
+                        .child(super::EmptyState::new(
+                            IconName::Search,
+                            tr(self.lang, "proxies.no_node_match"),
+                            tr(self.lang, "proxies.no_node_match_desc"),
+                        ))
+                        .child(
+                            Button::new("proxies-clear-filters")
+                                .debug_selector(|| "proxies-clear-filters".into())
+                                .small()
+                                .outline()
+                                .label(tr(self.lang, "proxies.clear_filters"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.clear_active_filters(window, cx);
+                                })),
+                        )
+                        .into_any_element()
+                } else {
+                    let rows = self.rows.clone();
+                    div()
+                        .debug_selector(|| "proxy-list".into())
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(
+                            v_virtual_list(
+                                cx.entity(),
+                                "proxy-list",
+                                self.sizes.clone(),
+                                move |this, range, _, cx| {
+                                    let hairline = cx.theme().border;
+                                    range
+                                        .filter_map(|ix| rows.get(ix))
+                                        .map(|row| rows::render_node_row(row, this, hairline, cx))
+                                        .collect()
+                                },
+                            )
+                            .track_scroll(&self.scroll),
+                        )
+                        .child(Scrollbar::vertical(&self.scroll))
+                        .into_any_element()
+                };
+                v_flex()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .min_h_0()
+                    .child(measure_matrix)
+                    .child(command_band)
+                    .child(matrix_body)
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .debug_selector(|| "proxies-no-group-match".into())
+                    .flex_1()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .py_8()
+                    .gap_3()
+                    .child(super::EmptyState::new(
+                        IconName::Search,
+                        tr(self.lang, "proxies.no_group_match"),
+                        tr(self.lang, "proxies.no_match.desc"),
+                    ))
+                    .child(
+                        Button::new("proxies-clear-filters")
+                            .debug_selector(|| "proxies-clear-filters".into())
+                            .small()
+                            .outline()
+                            .label(tr(self.lang, "proxies.clear_filters"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.clear_active_filters(window, cx);
+                            })),
                     )
-                    .track_scroll(&self.scroll),
-                )
-                .child(Scrollbar::vertical(&self.scroll))
-                .into_any_element()
+                    .into_any_element()
+            };
+
+            let right_rail =
+                active_group.map(|group_index| rail::render(group_index, self, hairline, cx));
+
+            if global {
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(middle_pane)
+                    .when_some(right_rail, |row, rail| row.child(rail))
+                    .into_any_element()
+            } else if narrow_nav {
+                let strip = h_flex()
+                    .id("proxy-group-strip")
+                    .debug_selector(|| "proxy-group-strip".into())
+                    .flex_shrink_0()
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .gap_1p5()
+                    .border_b_1()
+                    .border_color(hairline)
+                    .overflow_x_scroll()
+                    .children(nav_entries.iter().map(|&(ix, matched)| {
+                        let active = active_group == Some(ix);
+                        rows::render_group_strip_pill(
+                            ix,
+                            active,
+                            has_global_query.then_some(matched),
+                            self,
+                            cx,
+                        )
+                    }));
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(strip)
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(middle_pane)
+                            .when_some(right_rail, |row, rail| row.child(rail)),
+                    )
+                    .into_any_element()
+            } else {
+                let nav_width = if compact_nav {
+                    metrics::PROXIES_GROUP_RAIL_COMPACT_WIDTH
+                } else {
+                    metrics::PROXIES_GROUP_RAIL_WIDTH
+                };
+                let left_nav = div()
+                    .debug_selector(|| "proxy-group-nav".into())
+                    .w(px(nav_width))
+                    .flex_shrink_0()
+                    .h_full()
+                    .min_h_0()
+                    .border_r_1()
+                    .border_color(hairline)
+                    .child(
+                        v_flex()
+                            .id("proxy-group-nav-scroll")
+                            .size_full()
+                            .overflow_y_scrollbar()
+                            .children(nav_entries.iter().map(|&(ix, matched)| {
+                                let active = active_group == Some(ix);
+                                rows::render_group_nav_row(
+                                    ix,
+                                    active,
+                                    has_global_query.then_some(matched),
+                                    compact_nav,
+                                    self,
+                                    hairline,
+                                    cx,
+                                )
+                            })),
+                    );
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(left_nav)
+                    .child(middle_pane)
+                    .when_some(right_rail, |row, rail| row.child(rail))
+                    .into_any_element()
+            }
         };
+
         v_flex()
             .relative()
+            .flex_1()
             .size_full()
             .min_h_0()
-            .gap_3()
-            .child(measure_width)
-            .when_some(global_banner, |page, banner| page.child(banner))
-            .child(toolbar)
-            .when_some(jump_strip, |page, strip| page.child(strip))
+            .child(measure_content)
             .child(body)
     }
 }
 
 pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     let lang = view.lang();
+    let hairline = cx.theme().border;
+    let direct = view.state.mode == Some(RunMode::Direct);
+    let global = view.state.mode == Some(RunMode::Global);
+    let page = view.proxy_page.read(cx);
+    let search = page.search.clone();
+    let batch_progress = page.batch_progress();
+    let queued_total = page.queued_test_count();
+    let tests_blocked = page.tests_blocked();
+    let has_testable_groups = if global {
+        page.snapshot.groups.iter().any(|g| g.name == "GLOBAL")
+    } else {
+        !page.visible_rule_groups().is_empty()
+    };
+    let compact_search = page.content_width < metrics::PROXIES_COMPACT_BREAKPOINT;
+    let show_batch_btn = batch_progress.is_some() || (!direct && has_testable_groups);
+
+    let test_all_slot = crate::kubai_icons::KubaiIconSlot::Toolbar(
+        crate::kubai_icons::ToolbarIconSlot::ProxiesTestAll,
+    );
+    let batch_action = show_batch_btn.then(|| {
+        if let Some((done, total)) = batch_progress {
+            if queued_total > 0 {
+                crate::kubai_icons::attach_kubai_button_icon(
+                    Button::new("stop-all-tests")
+                        .debug_selector(|| "stop-all-tests".into())
+                        .small()
+                        .h(px(metrics::CONTROL))
+                        .danger()
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_all_node_tests(cx))),
+                    view.kubai_icons.clone(),
+                    test_all_slot,
+                    crate::kubai_icons::KubaiLineIcon::CircleStop,
+                    px(14.),
+                    Some(
+                        fmt(
+                            lang,
+                            "proxies.testing_progress",
+                            &[("done", &done.to_string()), ("total", &total.to_string())],
+                        )
+                        .into(),
+                    ),
+                    false,
+                    false,
+                )
+                .into_any_element()
+            } else {
+                crate::kubai_icons::attach_kubai_button_icon(
+                    Button::new("batch-finishing")
+                        .debug_selector(|| "batch-finishing".into())
+                        .small()
+                        .h(px(metrics::CONTROL))
+                        .outline(),
+                    view.kubai_icons.clone(),
+                    test_all_slot,
+                    crate::kubai_icons::KubaiLineIcon::Gauge,
+                    px(14.),
+                    Some(format!("{done}/{total}").into()),
+                    true,
+                    false,
+                )
+                .into_any_element()
+            }
+        } else {
+            crate::kubai_icons::attach_kubai_button_icon(
+                Button::new("test-all-groups")
+                    .debug_selector(|| "test-all-groups".into())
+                    .small()
+                    .h(px(metrics::CONTROL))
+                    .outline()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.proxy_page
+                            .update(cx, |page, cx| page.test_all_visible_groups(cx));
+                        cx.notify();
+                    })),
+                view.kubai_icons.clone(),
+                test_all_slot,
+                crate::kubai_icons::KubaiLineIcon::Gauge,
+                px(14.),
+                Some(tr(lang, "proxies.test_all_groups").into()),
+                tests_blocked,
+                false,
+            )
+            .into_any_element()
+        }
+    });
+
+    let title_suffix = h_flex()
+        .min_w_0()
+        .items_center()
+        .gap_2p5()
+        .child(mode_selector(view, cx))
+        .when(!direct, |bar| {
+            bar.child(
+                div()
+                    .debug_selector(|| "proxies-global-search".into())
+                    .w(px(if compact_search { 156. } else { 216. }))
+                    .min_w(px(120.))
+                    .flex_shrink(1.)
+                    .child(
+                        Input::new(&search)
+                            .small()
+                            .cleanable(true)
+                            .prefix(Icon::new(IconName::Search).size(px(14.))),
+                    ),
+            )
+        });
+    let mut header = PageHeader::new(tr(lang, "proxies.title")).title_suffix(title_suffix);
+    if let Some(btn) = batch_action {
+        header = header.child(btn);
+    }
+    header = header.child(crate::kubai_icons::attach_kubai_button_icon(
+        Button::new("refresh-proxies")
+            .debug_selector(|| "refresh-proxies".into())
+            .small()
+            .w(px(metrics::COMPACT_CONTROL))
+            .h(px(metrics::COMPACT_CONTROL))
+            .accessibility_label(tr(lang, "common.refresh"))
+            .tooltip(tr(lang, "common.refresh"))
+            .ghost()
+            .on_click(cx.listener(|this, _, _, cx| this.dispatch(UiAction::RefreshProxies, cx))),
+        view.kubai_icons.clone(),
+        crate::kubai_icons::KubaiIconSlot::Toolbar(
+            crate::kubai_icons::ToolbarIconSlot::ProxiesRefresh,
+        ),
+        crate::kubai_icons::KubaiLineIcon::RotateCw,
+        px(14.),
+        None,
+        false,
+        view.is_pending(&["proxy_groups"]),
+    ));
+
+    let topbar = div()
+        .debug_selector(|| "proxies-topbar".into())
+        .w_full()
+        .flex_shrink_0()
+        .px(px(20.))
+        .py(px(12.))
+        .border_b_1()
+        .border_color(hairline)
+        .child(header);
+
     v_flex()
         .flex_1()
         .min_h_0()
-        .gap_4()
-        .child(
-            PageHeader::new(tr(lang, "proxies.title")).child(
-                h_flex().gap_3().child(mode_selector(view, cx)).child(
-                    crate::kubai_icons::attach_kubai_button_icon(
-                        Button::new("refresh-proxies")
-                            .small()
-                            .w(px(crate::appearance::metrics::COMPACT_CONTROL))
-                            .h(px(crate::appearance::metrics::COMPACT_CONTROL))
-                            .accessibility_label(tr(lang, "common.refresh"))
-                            .tooltip(tr(lang, "common.refresh"))
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dispatch(UiAction::RefreshProxies, cx)
-                            })),
-                        view.kubai_icons.clone(),
-                        crate::kubai_icons::KubaiIconSlot::Toolbar(
-                            crate::kubai_icons::ToolbarIconSlot::ProxiesRefresh,
-                        ),
-                        crate::kubai_icons::KubaiLineIcon::RotateCw,
-                        px(14.),
-                        None,
-                        false,
-                        view.is_pending(&["proxy_groups"]),
-                    ),
-                ),
-            ),
-        )
+        .w_full()
+        .bg(cx.theme().background)
+        .child(topbar)
         .child(view.proxy_page.clone())
         .into_any_element()
 }
