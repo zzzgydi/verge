@@ -1551,3 +1551,113 @@ fn group_close_over_32_connections_drains_via_bounded_queue_without_dropping_req
         assert_eq!(v.state.pending_request_count(), 0);
     });
 }
+
+#[gpui_kit::test]
+fn topbar_search_width_and_summary_strip_fit_without_clipping(cx: &mut TestAppContext) {
+    use gpui_kit::component::Root;
+    use std::{cell::RefCell, rc::Rc};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder: Rc<RefCell<Option<Entity<MainView>>>> = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Connections;
+            v.state.connections = Some(Arc::new(ConnectionSnapshot {
+                connections: vec![
+                    Connection {
+                        id: "fit-1".into(),
+                        host: "example.com".into(),
+                        destination: "93.184.216.34:443".into(),
+                        network: "tcp".into(),
+                        process: "Safari".into(),
+                        chains: vec!["Proxy".into()],
+                        upload: 12_000,
+                        download: 98_000,
+                        ..Default::default()
+                    },
+                    Connection {
+                        id: "fit-2".into(),
+                        host: "direct.test".into(),
+                        destination: "1.1.1.1:443".into(),
+                        network: "tcp".into(),
+                        process: "curl".into(),
+                        chains: vec!["DIRECT".into()],
+                        upload: 4_000,
+                        download: 16_000,
+                        ..Default::default()
+                    },
+                ],
+                connection_count: 2,
+                upload_total: 16_000,
+                download_total: 114_000,
+            }));
+            v.sync_connections(cx);
+            cx.notify();
+        });
+    });
+
+    for (width, height, min_search_width) in
+        [(960., 640., 120.), (1100., 720., 240.), (1280., 800., 260.)]
+    {
+        cx.simulate_resize(size(px(width), px(height)));
+        cx.run_until_parked();
+
+        let topbar = cx.debug_bounds("connections-topbar").unwrap();
+        let search = cx.debug_bounds("connections-search").unwrap();
+        let close_all = cx.debug_bounds("close-all-connections").unwrap();
+        let pause = cx.debug_bounds("connections-pause-toggle").unwrap();
+        assert!(
+            (search.size.height - px(metrics::TOOLBAR_CONTROL_HEIGHT)).abs() <= px(1.),
+            "connections search input must keep 28px toolbar height at {width}x{height}"
+        );
+        assert!(
+            search.size.width >= px(min_search_width),
+            "connections search width {:?} below expected {min_search_width}px at {width}x{height}",
+            search.size.width
+        );
+        assert!(
+            pause.right() <= close_all.left() && close_all.right() <= topbar.right(),
+            "right-side topbar actions must stay inside topbar at {width}x{height}"
+        );
+
+        let strip = cx.debug_bounds("connections-summary-strip").unwrap();
+        let total = cx.debug_bounds("connections-summary-total").unwrap();
+        let outbound = cx.debug_bounds("connections-summary-outbound").unwrap();
+        let proxy_chip = cx
+            .debug_bounds("connections-summary-outbound-proxy")
+            .unwrap();
+        let direct_chip = cx
+            .debug_bounds("connections-summary-outbound-direct")
+            .unwrap();
+        let tailscale_chip = cx
+            .debug_bounds("connections-summary-outbound-tailscale")
+            .unwrap();
+        assert!(
+            strip.size.height >= px(58.),
+            "summary strip height {:?} should have comfortable vertical breathing room at {width}x{height}",
+            strip.size.height
+        );
+        assert!(
+            total.right() <= outbound.left() + px(1.),
+            "summary strip keeps total traffic on left and outbound split on right"
+        );
+        assert!(
+            proxy_chip.right() <= direct_chip.left()
+                && direct_chip.right() <= tailscale_chip.left()
+                && tailscale_chip.right() <= strip.right(),
+            "all outbound chips including Tailscale must fit on one line without clipping at {width}x{height}"
+        );
+    }
+}

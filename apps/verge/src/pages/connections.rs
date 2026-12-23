@@ -912,12 +912,6 @@ impl ConnectionsDelegate {
         }
     }
 
-    pub fn aggregate_rates(&self) -> (u64, u64) {
-        self.rates.iter().fold((0u64, 0u64), |acc, &(up, down)| {
-            (acc.0.saturating_add(up), acc.1.saturating_add(down))
-        })
-    }
-
     pub fn outbound_counts(&self) -> (usize, usize, usize) {
         let mut proxy = 0usize;
         let mut direct = 0usize;
@@ -1523,7 +1517,6 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
         closed_count,
         filtered_count,
         total_for_tab,
-        agg_rates,
         total_traffic,
         outbound_counts,
         all_expanded,
@@ -1545,7 +1538,6 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
             d.closed.len(),
             d.rows.len(),
             d.total_count_for_tab(),
-            d.aggregate_rates(),
             d.total_traffic_for_tab(),
             d.outbound_counts(),
             d.all_groups_expanded(),
@@ -1594,11 +1586,11 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
     };
 
     let search_width = if narrow {
-        132.
+        220.
     } else if compact_topbar {
-        168.
+        252.
     } else {
-        210.
+        268.
     };
     let title_suffix = h_flex()
         .min_w_0()
@@ -1609,7 +1601,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
             div()
                 .debug_selector(|| "connections-search".into())
                 .w(px(search_width))
-                .min_w(px(110.))
+                .min_w(px(120.))
                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                 .flex_shrink(1.)
                 .child(gpui_kit::Styled::h(
@@ -1642,13 +1634,10 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
     );
 
     let summary_band = render_summary_strip(
-        tab,
         paused,
         total_for_tab,
-        agg_rates,
         total_traffic,
         outbound_counts,
-        narrow,
         lang,
         hairline,
         cx,
@@ -1770,21 +1759,15 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_summary_strip(
-    tab: ConnectionTab,
     paused: bool,
     total_for_tab: usize,
-    agg_rates: (u64, u64),
     total_traffic: (u64, u64),
     outbound_counts: (usize, usize, usize),
-    narrow: bool,
     lang: Lang,
     hairline: Hsla,
     cx: &App,
 ) -> Div {
-    let is_active = tab == ConnectionTab::Active;
-    let (up_rate, down_rate) = agg_rates;
     let (up_total, down_total) = total_traffic;
     let (proxy_count, direct_count, tailscale_count) = outbound_counts;
     let total_tip = i18n::fmt_connections_summary(
@@ -1797,18 +1780,21 @@ fn render_summary_strip(
     h_flex()
         .debug_selector(|| "connections-summary-strip".into())
         .w_full()
-        .h(px(48.))
+        .min_h(px(60.))
+        .items_stretch()
         .flex_shrink_0()
         .border_b_1()
         .border_color(hairline)
         .child(
             v_flex()
                 .id("connections-summary-total")
+                .debug_selector(|| "connections-summary-total".into())
                 .flex_1()
                 .min_w_0()
-                .h_full()
                 .justify_center()
+                .gap_1()
                 .px(px(16.))
+                .py(px(10.))
                 .border_r_1()
                 .border_color(hairline)
                 .tooltip(move |window, cx| Tooltip::new(total_tip.clone()).build(window, cx))
@@ -1820,7 +1806,7 @@ fn render_summary_strip(
                             div()
                                 .text_size(px(11.))
                                 .text_color(cx.theme().muted_foreground)
-                                .child(tr(lang, "connections.summary.download")),
+                                .child(tr(lang, "connections.summary.total")),
                         )
                         .when(paused, |row| {
                             row.child(status_pill(
@@ -1831,107 +1817,43 @@ fn render_summary_strip(
                         }),
                 )
                 .child(
-                    div()
-                        .text_size(px(14.5))
-                        .font_semibold()
-                        .font_features(appearance::tabular_nums())
-                        .text_color(if is_active && down_rate > 0 {
-                            cx.theme().chart_1
-                        } else {
-                            cx.theme().foreground
-                        })
-                        .truncate()
-                        .child(if is_active {
-                            format!("↓ {}", format::rate(down_rate))
-                        } else {
-                            "—".into()
-                        }),
-                ),
-        )
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .justify_center()
-                .px(px(16.))
-                .border_r_1()
-                .border_color(hairline)
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(tr(lang, "connections.summary.upload")),
-                )
-                .child(
-                    div()
-                        .text_size(px(14.5))
-                        .font_semibold()
-                        .font_features(appearance::tabular_nums())
-                        .text_color(if is_active && up_rate > 0 {
-                            cx.theme().chart_2
-                        } else {
-                            cx.theme().foreground
-                        })
-                        .truncate()
-                        .child(if is_active {
-                            format!("↑ {}", format::rate(up_rate))
-                        } else {
-                            "—".into()
-                        }),
-                ),
-        )
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .justify_center()
-                .px(px(16.))
-                .border_r_1()
-                .border_color(hairline)
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(tr(lang, "connections.summary.total")),
-                )
-                .child(
                     h_flex()
+                        .min_w_0()
                         .items_baseline()
-                        .gap_2()
+                        .gap_2p5()
                         .child(
                             div()
-                                .text_size(px(14.5))
+                                .flex_shrink_0()
+                                .text_size(px(15.))
                                 .font_semibold()
                                 .font_features(appearance::tabular_nums())
                                 .text_color(cx.theme().foreground)
-                                .truncate()
                                 .child(format::bytes(up_total.saturating_add(down_total))),
                         )
-                        .when(!narrow, |row| {
-                            row.child(
-                                div()
-                                    .text_size(px(11.))
-                                    .font_features(appearance::tabular_nums())
-                                    .text_color(cx.theme().muted_foreground)
-                                    .truncate()
-                                    .child(format!(
-                                        "↓ {} · ↑ {}",
-                                        format::bytes(down_total),
-                                        format::bytes(up_total)
-                                    )),
-                            )
-                        }),
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(11.5))
+                                .font_features(appearance::tabular_nums())
+                                .text_color(cx.theme().muted_foreground)
+                                .truncate()
+                                .child(format!(
+                                    "↓ {} · ↑ {}",
+                                    format::bytes(down_total),
+                                    format::bytes(up_total)
+                                )),
+                        ),
                 ),
         )
         .child(
             v_flex()
+                .debug_selector(|| "connections-summary-outbound".into())
                 .flex_1()
                 .min_w_0()
-                .h_full()
                 .justify_center()
+                .gap_1()
                 .px(px(16.))
+                .py(px(10.))
                 .child(
                     div()
                         .text_size(px(11.))
@@ -1941,28 +1863,28 @@ fn render_summary_strip(
                 .child(
                     h_flex()
                         .items_center()
-                        .gap_2p5()
-                        .overflow_hidden()
+                        .flex_wrap()
+                        .gap_x(px(14.))
+                        .gap_y(px(4.))
                         .font_features(appearance::tabular_nums())
                         .child(outbound_split_chip(
+                            "connections-summary-outbound-proxy",
                             cx.theme().primary,
                             tr(lang, "connections.outbound.proxy"),
                             proxy_count,
                             cx,
                         ))
                         .child(outbound_split_chip(
+                            "connections-summary-outbound-direct",
                             cx.theme().chart_2,
                             tr(lang, "connections.outbound.direct"),
                             direct_count,
                             cx,
                         ))
                         .child(outbound_split_chip(
+                            "connections-summary-outbound-tailscale",
                             cx.theme().success,
-                            if narrow {
-                                "TS"
-                            } else {
-                                tr(lang, "connections.outbound.tailscale")
-                            },
+                            tr(lang, "connections.outbound.tailscale"),
                             tailscale_count,
                             cx,
                         )),
@@ -1970,12 +1892,19 @@ fn render_summary_strip(
         )
 }
 
-fn outbound_split_chip(color: Hsla, label: &str, count: usize, cx: &App) -> Div {
+fn outbound_split_chip(
+    debug_id: &'static str,
+    color: Hsla,
+    label: &str,
+    count: usize,
+    cx: &App,
+) -> Div {
     h_flex()
+        .debug_selector(move || debug_id.into())
         .flex_shrink_0()
         .items_center()
-        .gap_1()
-        .text_xs()
+        .gap_1p5()
+        .text_size(px(12.5))
         .child(div().size(px(6.)).rounded_full().bg(color))
         .child(
             div()
@@ -2175,6 +2104,7 @@ fn tab_switcher(
     const TABS: [ConnectionTab; 2] = [ConnectionTab::Active, ConnectionTab::Closed];
     h_flex()
         .id("connections-tab-group")
+        .flex_shrink_0()
         .h(px(metrics::COMPACT_CONTROL))
         .p(px(2.))
         .gap(px(2.))
