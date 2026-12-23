@@ -91,7 +91,7 @@ pub(super) fn tailnet_ipv4(name: &str, status: &TailscaleStatus) -> Option<Strin
     }
 }
 
-pub(super) fn group_type_label(kind: &str, lang: Lang) -> SharedString {
+fn group_type_label(kind: &str, lang: Lang) -> SharedString {
     match kind {
         "Selector" => tr(lang, "proxies.type.selector").into(),
         "URLTest" => tr(lang, "proxies.type.url_test").into(),
@@ -309,7 +309,7 @@ pub(super) fn render_group_nav_row(
         .border_b_1()
         .border_color(hairline)
         .cursor_pointer()
-        .when(active, |row| row.bg(cx.theme().group_box))
+        .when(active, |row| row.bg(cx.theme().list_active))
         .when(!active, |row| row.hover(|s| s.bg(cx.theme().list_hover)))
         .on_click(cx.listener(move |this, _, _, cx| this.select_group(ix, cx)))
         .when(active, |row| {
@@ -344,7 +344,11 @@ pub(super) fn render_group_nav_row(
                                 .line_height(px(18.))
                                 .when(active, |t| t.font_semibold())
                                 .when(!active, |t| t.font_medium())
-                                .text_color(cx.theme().foreground)
+                                .text_color(if active {
+                                    cx.theme().accent_foreground
+                                } else {
+                                    cx.theme().foreground
+                                })
                                 .tooltip(move |window, cx| {
                                     Tooltip::new(group_name_tip.clone()).build(window, cx)
                                 })
@@ -356,10 +360,18 @@ pub(super) fn render_group_nav_row(
                                 .px(px(5.))
                                 .py(px(1.))
                                 .rounded(px(4.))
-                                .bg(cx.theme().muted.opacity(0.8))
+                                .bg(if active {
+                                    cx.theme().primary.opacity(if dark { 0.2 } else { 0.12 })
+                                } else {
+                                    cx.theme().muted.opacity(0.8)
+                                })
                                 .text_size(px(10.5))
                                 .line_height(px(14.))
-                                .text_color(cx.theme().muted_foreground)
+                                .text_color(if active {
+                                    cx.theme().accent_foreground
+                                } else {
+                                    cx.theme().muted_foreground
+                                })
                                 .child(group_type_label(&group.kind, page.lang)),
                         )
                         .child(
@@ -443,7 +455,7 @@ pub(super) fn render_group_strip_pill(
         .border_1()
         .cursor_pointer()
         .when(active, |pill| {
-            pill.bg(cx.theme().accent)
+            pill.bg(cx.theme().list_active)
                 .border_color(cx.theme().list_active_border)
                 .text_color(cx.theme().accent_foreground)
         })

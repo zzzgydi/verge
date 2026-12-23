@@ -451,7 +451,7 @@ fn render_master_pane(
                     .border_b_1()
                     .border_color(hairline.opacity(0.55))
                     .cursor_pointer()
-                    .when(is_inspected, |row| row.bg(cx.theme().group_box))
+                    .when(is_inspected, |row| row.bg(cx.theme().list_active))
                     .when(!is_inspected, |row| {
                         row.hover(|style| style.bg(cx.theme().list_hover))
                     })
@@ -486,10 +486,11 @@ fn render_master_pane(
                                             .flex_1()
                                             .min_w_0()
                                             .text_sm()
-                                            .font_medium()
+                                            .when(is_inspected, |title| title.font_semibold())
+                                            .when(!is_inspected, |title| title.font_medium())
                                             .truncate()
                                             .text_color(if is_inspected {
-                                                cx.theme().foreground
+                                                cx.theme().accent_foreground
                                             } else {
                                                 cx.theme().foreground.opacity(0.9)
                                             })
@@ -660,7 +661,7 @@ fn global_nav_row(
         .border_t_1()
         .border_color(hairline.opacity(0.45))
         .cursor_pointer()
-        .when(selected, |row| row.bg(cx.theme().group_box))
+        .when(selected, |row| row.bg(cx.theme().list_active))
         .when(!selected, |row| {
             row.hover(|style| style.bg(cx.theme().list_hover))
         })
@@ -695,7 +696,19 @@ fn global_nav_row(
                                 cx.theme().muted_foreground
                             },
                         ))
-                        .child(div().text_sm().font_medium().truncate().child(label)),
+                        .child(
+                            div()
+                                .text_sm()
+                                .when(selected, |title| title.font_semibold())
+                                .when(!selected, |title| title.font_medium())
+                                .text_color(if selected {
+                                    cx.theme().accent_foreground
+                                } else {
+                                    cx.theme().foreground.opacity(0.9)
+                                })
+                                .truncate()
+                                .child(label),
+                        ),
                 )
                 .child(
                     div()
@@ -810,7 +823,7 @@ fn narrow_chip(
         .cursor_pointer()
         .text_xs()
         .when(selected, |chip| {
-            chip.bg(cx.theme().accent)
+            chip.bg(cx.theme().list_active)
                 .border_color(cx.theme().list_active_border)
                 .text_color(cx.theme().accent_foreground)
                 .font_medium()

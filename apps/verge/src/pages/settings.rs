@@ -261,7 +261,14 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
             .min_h_0()
             .w_full()
             .items_stretch()
-            .child(render_nav_rail(view, search_active, hairline, lang, cx))
+            .child(render_nav_rail(
+                view,
+                search_active,
+                hairline,
+                lang,
+                window,
+                cx,
+            ))
             .child(scroll_pane)
             .into_any_element()
     };
@@ -302,9 +309,9 @@ fn render_nav_rail(
     search_active: bool,
     hairline: Hsla,
     lang: Lang,
+    window: &mut Window,
     cx: &mut Context<MainView>,
 ) -> Div {
-    let dark = cx.theme().is_dark();
     v_flex()
         .debug_selector(|| "settings-nav-rail".into())
         .w(px(SETTINGS_NAV_WIDTH))
@@ -312,8 +319,6 @@ fn render_nav_rail(
         .h_full()
         .border_r_1()
         .border_color(hairline)
-        .p(px(10.))
-        .gap(px(2.))
         .children(CATEGORIES.map(|(category, selector_key, label_key, icon)| {
             let active = !search_active && view.settings_category == category;
             let slot = KubaiIconSlot::SettingsTab(category);
@@ -325,31 +330,76 @@ fn render_nav_rail(
             } else {
                 cx.theme().muted_foreground
             };
+            let label_color = if active {
+                cx.theme().accent_foreground
+            } else if hovered {
+                cx.theme().foreground
+            } else {
+                cx.theme().muted_foreground
+            };
             let icons_for_hover = view.kubai_icons.clone();
             let accessible_name = tr(lang, label_key);
-            let button = Button::new(format!("settings-category-{selector_key}"))
+            let row_id = SharedString::from(format!("settings-category-{selector_key}"));
+            let focus_handle = window
+                .use_keyed_state(row_id.clone(), cx, |_, cx| cx.focus_handle())
+                .read(cx)
+                .clone()
+                .tab_index(0)
+                .tab_stop(true);
+            div()
+                .id(row_id)
                 .debug_selector(move || format!("settings-category-{selector_key}"))
-                .accessibility_label(accessible_name)
-                .ghost()
-                .w_full()
-                .h(px(metrics::NAV_ROW))
-                .px(px(12.))
-                .rounded(px(7.))
-                .border_1()
-                .border_color(gpui_kit::transparent_black())
-                .text_color(if active {
-                    cx.theme().accent_foreground
-                } else if hovered {
-                    cx.theme().foreground
-                } else {
-                    cx.theme().muted_foreground
+                .role(Role::Tab)
+                .aria_label(accessible_name)
+                .aria_selected(active)
+                .track_focus(&focus_handle)
+                .focus_visible(|style| {
+                    style.shadow(vec![BoxShadow {
+                        color: cx.theme().ring,
+                        offset: point(px(0.), px(0.)),
+                        blur_radius: px(0.),
+                        spread_radius: px(2.),
+                        inset: true,
+                    }])
                 })
-                .selected(active)
-                .when(active, |button| {
-                    button
-                        .bg(cx.theme().group_box)
-                        .border_color(cx.theme().border.opacity(if dark { 0.65 } else { 0.85 }))
-                        .font_medium()
+                .relative()
+                .w_full()
+                .px(px(16.))
+                .py(px(12.))
+                .border_b_1()
+                .border_color(hairline)
+                .cursor_pointer()
+                .when(active, |row| row.bg(cx.theme().list_active))
+                .when(!active, |row| {
+                    row.hover(|style| style.bg(cx.theme().list_hover))
+                })
+                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                    window.prevent_default();
+                })
+                .on_hover(move |is_hovered, window, cx| {
+                    let window_active = window.is_window_active();
+                    icons_for_hover.update(cx, |icons, cx| {
+                        icons.set_hovered(slot, icon, *is_hovered, window_active, cx);
+                    });
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.settings_category = category;
+                    this.clear_settings_search(window, cx);
+                    this.kubai_icons.update(cx, |icons, cx| {
+                        icons.trigger_play(slot, icon, cx);
+                    });
+                    cx.notify();
+                }))
+                .when(active, |row| {
+                    row.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(3.))
+                            .bg(cx.theme().primary),
+                    )
                 })
                 .child(
                     h_flex()
@@ -371,42 +421,13 @@ fn render_nav_rail(
                                 .truncate()
                                 .whitespace_nowrap()
                                 .text_size(px(13.5))
+                                .line_height(px(18.))
+                                .when(active, |title| title.font_semibold())
+                                .when(!active, |title| title.font_medium())
+                                .text_color(label_color)
                                 .child(tr(lang, label_key)),
                         ),
                 )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.settings_category = category;
-                    this.clear_settings_search(window, cx);
-                    this.kubai_icons.update(cx, |icons, cx| {
-                        icons.trigger_play(slot, icon, cx);
-                    });
-                    cx.notify();
-                }));
-            div()
-                .id(SharedString::from(format!(
-                    "settings-nav-row-{selector_key}"
-                )))
-                .relative()
-                .w_full()
-                .on_hover(move |is_hovered, window, cx| {
-                    let window_active = window.is_window_active();
-                    icons_for_hover.update(cx, |icons, cx| {
-                        icons.set_hovered(slot, icon, *is_hovered, window_active, cx);
-                    });
-                })
-                .child(button)
-                .when(active, |row| {
-                    row.child(
-                        div()
-                            .absolute()
-                            .left(px(0.))
-                            .top(px(8.))
-                            .bottom(px(8.))
-                            .w(px(3.))
-                            .rounded_full()
-                            .bg(cx.theme().primary),
-                    )
-                })
         }))
 }
 
@@ -463,8 +484,12 @@ fn render_nav_strip(
                 .selected(active)
                 .when(active, |button| {
                     button
-                        .bg(cx.theme().group_box)
-                        .border_color(cx.theme().border.opacity(if dark { 0.65 } else { 0.85 }))
+                        .bg(cx.theme().list_active)
+                        .border_color(cx.theme().list_active_border.opacity(if dark {
+                            0.55
+                        } else {
+                            0.75
+                        }))
                         .font_medium()
                 })
                 .child(

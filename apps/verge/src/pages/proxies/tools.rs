@@ -1,9 +1,8 @@
-use super::{ProxyPage, resolve_chain_in, rows};
+use super::{ProxyPage, rows};
 use crate::{
     appearance::{self, metrics},
     domain::TailscaleOutboundMode,
     i18n::{fmt, tr},
-    pages::components::tag_pill,
     pages::filters::{cmp_ignore_case, contains_ignore_case},
     ui::UiAction,
 };
@@ -245,29 +244,10 @@ pub(super) fn render(
         .sum();
     let total_count = entry.members.len();
 
-    let chain = resolve_chain_in(&page.snapshot, &entry.name);
-    let chain_hops: Vec<String> = chain.iter().skip(1).map(|s| (*s).to_owned()).collect();
     let route = entry
         .selected
         .as_deref()
         .map(|selected| page.resolve_route(selected));
-    let leaf_detail = route
-        .as_ref()
-        .and_then(|r| page.snapshot.proxies.get(&r.leaf));
-    let leaf_protocol = leaf_detail.map(|d| d.kind.clone());
-    let leaf_udp = leaf_detail.is_some_and(|d| d.udp == Some(true));
-    let chain_full = chain.join(" → ");
-    let chain_tooltip = match (&leaf_protocol, leaf_udp) {
-        (Some(proto), true) => format!(
-            "{} ({proto} · UDP)",
-            fmt(lang, "proxies.chain_tooltip", &[("chain", &chain_full)])
-        ),
-        (Some(proto), false) => format!(
-            "{} ({proto})",
-            fmt(lang, "proxies.chain_tooltip", &[("chain", &chain_full)])
-        ),
-        (None, _) => fmt(lang, "proxies.chain_tooltip", &[("chain", &chain_full)]),
-    };
 
     let active_route_chip = route.as_ref().map(|route| {
         if route.tailscale_mode == TailscaleOutboundMode::TailnetOnly {
@@ -323,6 +303,7 @@ pub(super) fn render(
     });
 
     let entity = cx.entity().downgrade();
+    let title_tip = name.clone();
     let sort_name = name.clone();
     let udp_name = name.clone();
     let avail_name = name.clone();
@@ -336,61 +317,18 @@ pub(super) fn render(
         .justify_between()
         .gap_2p5()
         .child(
-            h_flex()
-                .id(SharedString::from(format!("proxy-chain-{group}")))
-                .debug_selector(move || format!("proxy-chain-{group}"))
+            div()
+                .id(SharedString::from(format!("proxy-group-title-{group}")))
+                .debug_selector(move || format!("proxy-group-title-{group}"))
                 .flex_1()
                 .min_w_0()
-                .items_center()
-                .gap_1p5()
-                .overflow_hidden()
-                .tooltip(move |window, cx| Tooltip::new(chain_tooltip.clone()).build(window, cx))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .max_w(px(164.))
-                        .truncate()
-                        .text_size(px(14.))
-                        .line_height(px(20.))
-                        .font_semibold()
-                        .text_color(cx.theme().foreground)
-                        .child(entry.name.clone()),
-                )
-                .child(tag_pill(
-                    rows::group_type_label(&entry.kind, lang),
-                    is_selector,
-                    cx,
-                ))
-                .children(chain_hops.iter().enumerate().map(|(hop_idx, hop)| {
-                    let is_leaf = hop_idx + 1 == chain_hops.len();
-                    h_flex()
-                        .min_w_0()
-                        .items_center()
-                        .gap_1()
-                        .when(!is_leaf, |el| el.flex_shrink_0().max_w(px(108.)))
-                        .when(is_leaf, |el| el.flex_1().min_w(px(36.)))
-                        .child(
-                            Icon::new(IconName::ChevronRight)
-                                .size(px(11.))
-                                .flex_shrink_0()
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(12.5))
-                                .when(is_leaf, |t| {
-                                    t.font_medium().text_color(cx.theme().foreground)
-                                })
-                                .when(!is_leaf, |t| t.text_color(cx.theme().muted_foreground))
-                                .child(hop.clone()),
-                        )
-                }))
-                .when_some(leaf_protocol, |row, proto| {
-                    row.child(tag_pill(proto, false, cx))
-                })
-                .when(leaf_udp, |row| row.child(tag_pill("UDP", false, cx))),
+                .truncate()
+                .text_size(px(14.))
+                .line_height(px(20.))
+                .font_semibold()
+                .text_color(cx.theme().foreground)
+                .tooltip(move |window, cx| Tooltip::new(title_tip.clone()).build(window, cx))
+                .child(name.clone()),
         )
         .child(
             h_flex()
@@ -512,6 +450,7 @@ pub(super) fn render(
 
     let filter_row = h_flex()
         .w_full()
+        .min_w_0()
         .flex_wrap()
         .items_center()
         .gap_1p5()
@@ -520,8 +459,7 @@ pub(super) fn render(
                 .debug_selector(move || format!("group-search-{group}"))
                 .flex_1()
                 .min_w(px(150.))
-                .max_w(px(280.))
-                .h(px(metrics::COMPACT_CONTROL))
+                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                 .when_some(page.group_searches.get(&name), |slot, search| {
                     slot.child(Styled::h(
                         Input::new(search)
@@ -529,7 +467,7 @@ pub(super) fn render(
                             .rounded(px(6.))
                             .cleanable(true)
                             .prefix(Icon::new(IconName::Settings2).size(px(13.))),
-                        px(metrics::COMPACT_CONTROL),
+                        px(metrics::TOOLBAR_CONTROL_HEIGHT),
                     ))
                 }),
         )
@@ -556,7 +494,7 @@ pub(super) fn render(
                 Button::new(("node-sort", group))
                     .debug_selector(move || format!("node-sort-{group}"))
                     .small()
-                    .h(px(metrics::COMPACT_CONTROL))
+                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                     .flex_shrink_0()
                     .rounded(px(6.))
                     .outline(),
@@ -619,7 +557,7 @@ pub(super) fn render(
             Button::new(("udp-only", group))
                 .debug_selector(move || format!("udp-only-{group}"))
                 .small()
-                .h(px(metrics::COMPACT_CONTROL))
+                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                 .flex_shrink_0()
                 .rounded(px(6.))
                 .outline()
@@ -648,7 +586,7 @@ pub(super) fn render(
             Button::new(("hide-unavailable", group))
                 .debug_selector(move || format!("hide-unavailable-{group}"))
                 .small()
-                .h(px(metrics::COMPACT_CONTROL))
+                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                 .flex_shrink_0()
                 .rounded(px(6.))
                 .outline()
@@ -686,7 +624,7 @@ pub(super) fn render(
                 Button::new(("clear-group-filter", group))
                     .debug_selector(move || format!("clear-group-filter-{group}"))
                     .small()
-                    .h(px(metrics::COMPACT_CONTROL))
+                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                     .flex_shrink_0()
                     .rounded(px(6.))
                     .ghost()

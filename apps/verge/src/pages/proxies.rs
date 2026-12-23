@@ -59,33 +59,6 @@ fn resolve_leaf_in<'a>(snapshot: &'a ProxySnapshot, start: &'a str) -> &'a str {
     current
 }
 
-pub(super) fn resolve_chain_in<'a>(snapshot: &'a ProxySnapshot, start: &'a str) -> Vec<&'a str> {
-    let mut chain = Vec::with_capacity(8);
-    let mut current = start;
-    for _ in 0..8 {
-        chain.push(current);
-        let next = snapshot
-            .groups
-            .iter()
-            .find(|group| group.name == current)
-            .and_then(|group| group.selected.as_deref())
-            .or_else(|| {
-                snapshot
-                    .proxies
-                    .get(current)
-                    .and_then(|detail| detail.selected.as_deref())
-            });
-        let Some(next) = next else {
-            break;
-        };
-        if chain.contains(&next) {
-            break;
-        }
-        current = next;
-    }
-    chain
-}
-
 pub(super) struct ResolvedRoute<'a> {
     pub(super) leaf: String,
     pub(super) chained: bool,

@@ -574,10 +574,6 @@ fn workbench_chain_resolution_pick_fastest_udp_filter_and_cancel(cx: &mut TestAp
         assert_eq!(route.leaf, "HK-01");
         assert!(route.chained);
         assert_eq!(route.delay, Some(120));
-        assert_eq!(
-            super::resolve_chain_in(&page.snapshot, "Proxy"),
-            vec!["Proxy", "Auto", "HK-01"]
-        );
         let stats = page.group_stats(0);
         assert_eq!(stats.fastest, Some(("SG-01".into(), 38)));
         assert_eq!(stats.fast, 2);
@@ -1575,6 +1571,20 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
             bounds.size.height
         );
     }
+    assert!(
+        cx.debug_bounds("proxy-chain-0").is_none(),
+        "redundant chain breadcrumb next to group title must be removed"
+    );
+    assert!(
+        cx.debug_bounds("proxy-group-title-0").is_some(),
+        "clean group title must render in identity row"
+    );
+    let test_group = cx.debug_bounds("test-group-0").unwrap();
+    let hide_unavailable = cx.debug_bounds("hide-unavailable-0").unwrap();
+    assert!(
+        (hide_unavailable.right() - test_group.right()).abs() <= px(1.),
+        "second-row filter controls must flush-align right with top-row actions"
+    );
 
     // 2. Idle concentric horizontal spectrum geometry (6px inner bar in 10px capsule) and 0 idle frames.
     let idle_capsule = cx.debug_bounds("proxies-latency-capsule").unwrap();
