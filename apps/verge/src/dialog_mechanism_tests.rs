@@ -644,50 +644,46 @@ fn all_pages_render_at_minimum_window_size(cx: &mut TestAppContext) {
             gpui_kit::px(952.),
             "shared rounded content pane on {page:?}"
         );
-        if matches!(
-            page,
-            crate::ui::Page::Home
-                | crate::ui::Page::Proxies
-                | crate::ui::Page::Connections
-                | crate::ui::Page::Profiles
-                | crate::ui::Page::Rules
-                | crate::ui::Page::Logs
-        ) {
-            let topbar_sel = match page {
-                crate::ui::Page::Home => "home-topbar",
-                crate::ui::Page::Proxies => "proxies-topbar",
-                crate::ui::Page::Connections => "connections-topbar",
-                crate::ui::Page::Profiles => "profiles-topbar",
-                crate::ui::Page::Rules => "rules-topbar",
-                crate::ui::Page::Logs => "logs-topbar",
-                _ => unreachable!(),
-            };
-            let page_content = cx.debug_bounds("page-content").unwrap();
-            let topbar = cx
-                .debug_bounds(topbar_sel)
-                .expect("full-bleed pages render a flush topbar");
-            assert!(
-                (topbar.left() - page_content.left()).abs() <= gpui_kit::px(1.),
-                "full-bleed topbar sits flush to pane left on {page:?}"
-            );
-            assert!(
-                (topbar.right() - page_content.right()).abs() <= gpui_kit::px(1.),
-                "full-bleed topbar sits flush to pane right on {page:?}"
-            );
-            assert!(
-                (page_content.left() - pane.left()).abs() <= gpui_kit::px(2.),
-                "full-bleed page-content sits flush inside content-pane on {page:?}"
-            );
-        } else {
-            assert!(
-                header.left() >= pane.left() + gpui_kit::px(crate::appearance::metrics::PAGE_INSET),
-                "non-full-bleed pages retain PAGE_INSET on {page:?}"
-            );
-            assert!(
-                header.top() >= pane.top() + gpui_kit::px(crate::appearance::metrics::PAGE_INSET),
-                "non-full-bleed pages retain top PAGE_INSET on {page:?}"
-            );
-        }
+        let topbar_sel = match page {
+            crate::ui::Page::Home => "home-topbar",
+            crate::ui::Page::Proxies => "proxies-topbar",
+            crate::ui::Page::Connections => "connections-topbar",
+            crate::ui::Page::Profiles => "profiles-topbar",
+            crate::ui::Page::Rules => "rules-topbar",
+            crate::ui::Page::Logs => "logs-topbar",
+            crate::ui::Page::Settings => "settings-topbar",
+        };
+        let page_content = cx.debug_bounds("page-content").unwrap();
+        let topbar = cx
+            .debug_bounds(topbar_sel)
+            .expect("every full-bleed page renders a flush topbar");
+        assert!(
+            (topbar.left() - page_content.left()).abs() <= gpui_kit::px(1.),
+            "full-bleed topbar sits flush to pane left on {page:?}"
+        );
+        assert!(
+            (topbar.right() - page_content.right()).abs() <= gpui_kit::px(1.),
+            "full-bleed topbar sits flush to pane right on {page:?}"
+        );
+        assert!(
+            (page_content.left() - pane.left()).abs() <= gpui_kit::px(2.),
+            "full-bleed page-content sits flush inside content-pane on {page:?}"
+        );
+        assert_eq!(
+            topbar.size.height,
+            gpui_kit::px(crate::appearance::metrics::FULL_BLEED_HEADER_HEIGHT),
+            "full-bleed topbar height on {page:?} must be exactly 56px"
+        );
+        let corner_mask = cx
+            .debug_bounds("content-pane-corner-mask")
+            .expect("content-pane renders four-corner mask on all 7 pages");
+        assert!(
+            (corner_mask.left() - pane.left()).abs() <= gpui_kit::px(2.)
+                && (corner_mask.right() - pane.right()).abs() <= gpui_kit::px(2.)
+                && (corner_mask.top() - pane.top()).abs() <= gpui_kit::px(2.)
+                && (corner_mask.bottom() - pane.bottom()).abs() <= gpui_kit::px(2.),
+            "corner mask covers content-pane corners without leak on {page:?}"
+        );
     }
 }
 
@@ -4672,7 +4668,7 @@ fn page_headers_stay_visible_and_scroll_offsets_are_isolated(cx: &mut TestAppCon
         })
     });
     cx.run_until_parked();
-    let header = cx.debug_bounds("page-header").unwrap();
+    let mut last_header = None;
     for page in [crate::ui::Page::Profiles, crate::ui::Page::Settings] {
         cx.update(|_, cx| {
             view.update(cx, |view, cx| {
@@ -4681,6 +4677,7 @@ fn page_headers_stay_visible_and_scroll_offsets_are_isolated(cx: &mut TestAppCon
             })
         });
         cx.run_until_parked();
+        let header = cx.debug_bounds("page-header").unwrap();
         cx.simulate_event(ScrollWheelEvent {
             position: point(px(800.), px(480.)),
             delta: ScrollDelta::Pixels(point(px(0.), px(-600.))),
@@ -4689,7 +4686,9 @@ fn page_headers_stay_visible_and_scroll_offsets_are_isolated(cx: &mut TestAppCon
         });
         cx.run_until_parked();
         assert_eq!(cx.debug_bounds("page-header").unwrap(), header);
+        last_header = Some(header);
     }
+    let settings_header = last_header.unwrap();
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
             view.settings_category = crate::pages::settings::SettingsCategory::Updates;
@@ -4700,7 +4699,7 @@ fn page_headers_stay_visible_and_scroll_offsets_are_isolated(cx: &mut TestAppCon
     let core = cx
         .debug_bounds("settings-category-settings.group.app_update")
         .unwrap();
-    assert!(core.top() >= header.bottom());
+    assert!(core.top() >= settings_header.bottom());
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
             view.state.page = crate::ui::Page::Home;
@@ -4708,7 +4707,8 @@ fn page_headers_stay_visible_and_scroll_offsets_are_isolated(cx: &mut TestAppCon
         })
     });
     cx.run_until_parked();
-    assert!(cx.debug_bounds("home-profile-name").unwrap().top() >= header.bottom());
+    let home_header = cx.debug_bounds("page-header").unwrap();
+    assert!(cx.debug_bounds("home-profile-name").unwrap().top() >= home_header.bottom());
 }
 
 #[gpui_kit::test]
@@ -5222,6 +5222,43 @@ fn rules_r2_switcher_and_r3_spectrum_filter_toggle(cx: &mut TestAppContext) {
     cx.simulate_click(providers_tab.center(), Modifiers::default());
     cx.run_until_parked();
     assert!(cx.debug_bounds("rules-spectrum-band").is_none());
+    let providers_search = cx
+        .debug_bounds("rules-search")
+        .expect("Providers tab must retain search input");
+    let providers_clear = cx
+        .debug_bounds("clear-rules-filter")
+        .expect("Providers tab must retain clear button");
+    assert!(
+        (providers_search.size.height - px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
+            .abs()
+            <= px(0.5),
+        "Providers tab search input must match TOOLBAR_CONTROL_HEIGHT"
+    );
+    assert!(
+        (providers_clear.size.height - px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
+            .abs()
+            <= px(0.5),
+        "Providers tab clear button must match TOOLBAR_CONTROL_HEIGHT"
+    );
+    assert!(cx.debug_bounds("provider-row-0").is_some());
+    assert!(cx.debug_bounds("provider-row-1").is_some());
+    // Filtering providers via shared search query remains visible and clearable on Providers tab.
+    cx.update(|window, cx| {
+        let input = view.read(cx).filters.rule_search.clone();
+        input.update(cx, |state, cx| state.set_value("JP-Nodes", window, cx));
+        view.update(cx, |v, cx| {
+            v.filters.rules.query = "JP-Nodes".into();
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("provider-row-0").is_none());
+    assert!(cx.debug_bounds("provider-row-1").is_some());
+    let clear_providers = cx
+        .debug_bounds("clear-rules-filter")
+        .expect("clear button must stay clickable on Providers tab");
+    cx.simulate_click(clear_providers.center(), Modifiers::default());
+    cx.run_until_parked();
     assert!(cx.debug_bounds("provider-row-0").is_some());
     assert!(cx.debug_bounds("provider-row-1").is_some());
     while rx.try_recv().is_ok() {}
@@ -5613,4 +5650,352 @@ fn rules_update_all_disables_when_core_offline_and_queues_batches_without_drops(
         "bounded queue must update every single provider without silent drops"
     );
     assert!(!cx.read_entity(&view, |v, _| v.has_pending_provider_updates()));
+}
+
+#[gpui_kit::test]
+fn settings_s1_full_bleed_rail_search_narrow_and_corner_mask(cx: &mut TestAppContext) {
+    use crate::domain::{
+        ApplicationSettings, ApplicationSettingsSnapshot, CoreNetworkSettings, HelperStatus,
+        NetworkSettings, ProxyEndpoint, RuntimeSettings,
+    };
+    use crate::pages::settings::SettingsCategory;
+    use crate::ui::Page;
+    use gpui_kit::{Modifiers, px, size};
+
+    let (_, holder, cx) = setup(cx);
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1280.), px(800.)));
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Settings;
+            v.settings_category = SettingsCategory::General;
+            v.state.application_settings = Some(ApplicationSettingsSnapshot {
+                settings: ApplicationSettings {
+                    language: "en".into(),
+                    ..ApplicationSettings::default()
+                },
+                data_directory: "/tmp/verge-data".into(),
+                app_version: Some("0.1.0".into()),
+                network_scene_status: Default::default(),
+            });
+            v.state.core_network_settings = Some(CoreNetworkSettings::default());
+            v.state.network_settings = Some(NetworkSettings::default());
+            v.state.runtime_settings = Some(RuntimeSettings {
+                system_proxy_services: vec!["Wi-Fi".into()],
+                system_proxy_endpoint: ProxyEndpoint {
+                    host: "127.0.0.1".into(),
+                    port: 7897,
+                },
+                system_proxy_socks_endpoint: Some(ProxyEndpoint {
+                    host: "127.0.0.1".into(),
+                    port: 7897,
+                }),
+                system_proxy_unified: true,
+            });
+            v.state.helper_status = Some(HelperStatus::Ready {
+                protocol_version: 2,
+            });
+            v.state.mihomo_version = Some("v1.19.0".into());
+            v.sync_form_inputs(window, cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // 1) Topbar exact 56px, search input exact 28px, and four-corner mask covers content-pane.
+    let pane = cx.debug_bounds("content-pane").unwrap();
+    let topbar = cx.debug_bounds("settings-topbar").unwrap();
+    let search_box = cx.debug_bounds("settings-search").unwrap();
+    let corner_mask = cx.debug_bounds("content-pane-corner-mask").unwrap();
+    assert_eq!(
+        topbar.size.height,
+        px(crate::appearance::metrics::FULL_BLEED_HEADER_HEIGHT)
+    );
+    assert!(
+        (search_box.size.height - px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT)).abs()
+            <= px(0.5)
+    );
+    assert!((corner_mask.left() - pane.left()).abs() <= px(2.));
+    assert!((corner_mask.right() - pane.right()).abs() <= px(2.));
+    assert!((corner_mask.top() - pane.top()).abs() <= px(2.));
+    assert!((corner_mask.bottom() - pane.bottom()).abs() <= px(2.));
+
+    // 2) Left navigation rail renders 6 pure entries with no secondary group headers or badges.
+    let rail = cx
+        .debug_bounds("settings-nav-rail")
+        .expect("desktop settings shows left navigation rail");
+    assert!(cx.debug_bounds("settings-nav-strip").is_none());
+    assert_eq!(rail.size.width, px(192.));
+    let category_selectors = [
+        "settings-category-settings.group.general",
+        "settings-category-settings.group.network",
+        "settings-category-ts.title",
+        "settings-category-settings.group.automation",
+        "settings-category-settings.group.app_update",
+        "settings-category-settings.group.system",
+    ];
+    let category_bounds: Vec<_> = category_selectors
+        .iter()
+        .map(|sel| {
+            cx.debug_bounds(sel)
+                .unwrap_or_else(|| panic!("missing left rail entry {sel}"))
+        })
+        .collect();
+    for pair in category_bounds.windows(2) {
+        let vertical_gap = pair[1].top() - pair[0].bottom();
+        assert!(
+            vertical_gap >= px(0.) && vertical_gap <= px(4.),
+            "no secondary group header inserted between rail entries, got gap {vertical_gap:?}"
+        );
+    }
+    assert!(cx.debug_bounds("settings-general").is_some());
+    assert!(cx.debug_bounds("settings-general-category-badge").is_none());
+    assert!(cx.debug_bounds("settings-network").is_none());
+
+    // 3) Cross-category search filters across Network + Tailscale and renders highlight & category badges.
+    cx.update(|window, cx| {
+        let input = view.read(cx).settings_search.clone();
+        input.update(cx, |state, cx| state.set_value("DNS", window, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-general").is_none());
+    assert!(cx.debug_bounds("settings-network").is_some());
+    assert!(cx.debug_bounds("settings-network-category-badge").is_some());
+    assert!(cx.debug_bounds("settings-tailscale").is_some());
+    assert!(
+        cx.debug_bounds("settings-tailscale-category-badge")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("settings-highlight-match").is_some(),
+        "active search highlights matching substrings"
+    );
+
+    // Unmatched query renders empty state with clear button, which restores default category.
+    cx.update(|window, cx| {
+        let input = view.read(cx).settings_search.clone();
+        input.update(cx, |state, cx| {
+            state.set_value("zz-unmatched-query-xyz", window, cx)
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-network").is_none());
+    let clear_btn = cx
+        .debug_bounds("settings-clear-search")
+        .expect("empty search renders clear action");
+    assert!(
+        (clear_btn.size.height - px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT)).abs()
+            <= px(0.5)
+    );
+    cx.simulate_click(clear_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_entity(&view, |v, cx| v
+            .settings_search
+            .read(cx)
+            .value()
+            .to_string()),
+        ""
+    );
+    assert!(cx.debug_bounds("settings-general").is_some());
+
+    // 4) Switching category clears active search and navigates cleanly.
+    cx.update(|window, cx| {
+        let input = view.read(cx).settings_search.clone();
+        input.update(cx, |state, cx| state.set_value("DNS", window, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-network").is_some());
+    let updates_tab = cx
+        .debug_bounds("settings-category-settings.group.app_update")
+        .unwrap();
+    cx.simulate_click(updates_tab.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_entity(&view, |v, cx| v
+            .settings_search
+            .read(cx)
+            .value()
+            .to_string()),
+        ""
+    );
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.settings_category),
+        SettingsCategory::Updates
+    );
+    assert!(cx.debug_bounds("settings-core").is_some());
+    assert!(cx.debug_bounds("settings-app-update").is_some());
+    assert!(cx.debug_bounds("settings-network").is_none());
+
+    // 5) Narrow viewport (< 760px content width) collapses rail into horizontal strip.
+    cx.simulate_resize(size(px(960.), px(640.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-nav-rail").is_none());
+    let strip = cx
+        .debug_bounds("settings-nav-strip")
+        .expect("narrow viewport renders horizontal category strip");
+    assert!(strip.top() >= cx.debug_bounds("settings-topbar").unwrap().bottom() - px(1.));
+    assert_eq!(
+        cx.debug_bounds("settings-topbar").unwrap().size.height,
+        px(crate::appearance::metrics::FULL_BLEED_HEADER_HEIGHT)
+    );
+    for sel in category_selectors {
+        assert!(
+            cx.debug_bounds(sel).is_some(),
+            "narrow strip retains category entry {sel}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn settings_s1_review_regressions(cx: &mut TestAppContext) {
+    use crate::domain::{
+        ApplicationSettings, ApplicationSettingsSnapshot, CoreNetworkSettings, NetworkSettings,
+    };
+    use crate::pages::settings::SettingsCategory;
+    use crate::ui::Page;
+    use gpui_kit::{Modifiers, ScrollDelta, ScrollWheelEvent, TouchPhase, point, px, size};
+
+    let (_, holder, cx) = setup(cx);
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1280.), px(460.)));
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Settings;
+            v.settings_category = SettingsCategory::General;
+            v.state.application_settings = Some(ApplicationSettingsSnapshot {
+                settings: ApplicationSettings {
+                    language: "en".into(),
+                    ..ApplicationSettings::default()
+                },
+                data_directory: "/tmp/verge-data".into(),
+                app_version: Some("0.1.0".into()),
+                network_scene_status: Default::default(),
+            });
+            v.state.core_network_settings = Some(CoreNetworkSettings::default());
+            v.state.network_settings = Some(NetworkSettings::default());
+            v.state.optimization.error = Some("failover_invalid".into());
+            v.sync_form_inputs(window, cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // 1) Log limit NumberInput height aligns to TOOLBAR_CONTROL_HEIGHT (28px).
+    let log_limit = cx
+        .debug_bounds("settings-log-limit")
+        .expect("General renders log limit NumberInput");
+    assert!(
+        (log_limit.size.height - px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT)).abs()
+            <= px(0.5),
+        "expected 28px NumberInput height, got {:?}",
+        log_limit.size.height
+    );
+
+    // 2) Switching category resets scroll position instead of reusing the prior scroll handle.
+    let network_tab = cx
+        .debug_bounds("settings-category-settings.group.network")
+        .unwrap();
+    cx.simulate_click(network_tab.center(), Modifiers::default());
+    cx.run_until_parked();
+    let pane_bounds = cx.debug_bounds("settings-scroll-pane").unwrap();
+    let initial_proxy_top = cx.debug_bounds("settings-system-proxy").unwrap().top();
+    cx.simulate_event(ScrollWheelEvent {
+        position: pane_bounds.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-240.))),
+        modifiers: Default::default(),
+        touch_phase: TouchPhase::Moved,
+    });
+    cx.run_until_parked();
+    let scrolled_proxy_top = cx.debug_bounds("settings-system-proxy").unwrap().top();
+    assert!(
+        scrolled_proxy_top < initial_proxy_top - px(20.),
+        "expected Network pane to scroll down: initial={initial_proxy_top:?}, scrolled={scrolled_proxy_top:?}"
+    );
+    let general_tab = cx
+        .debug_bounds("settings-category-settings.group.general")
+        .unwrap();
+    cx.simulate_click(general_tab.center(), Modifiers::default());
+    cx.run_until_parked();
+    let general_top = cx.debug_bounds("settings-general").unwrap().top();
+    assert!(
+        (general_top - pane_bounds.top()).abs() <= px(2.),
+        "switching category must reset scroll to top: general_top={general_top:?}, pane_top={:?}",
+        pane_bounds.top()
+    );
+
+    // 3) Searching editable Tailscale settings (e.g. MagicDNS) keeps the save/connect action row.
+    cx.update(|window, cx| {
+        let input = view.read(cx).settings_search.clone();
+        input.update(cx, |state, cx| state.set_value("MagicDNS", window, cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("ts-connect").is_some(),
+        "searching MagicDNS must retain Tailscale save/connect action"
+    );
+
+    // 4) Searching Failover rows retains inline error banner.
+    cx.update(|window, cx| {
+        let input = view.read(cx).settings_search.clone();
+        input.update(cx, |state, cx| state.set_value("Cooldown", window, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-automation-failover").is_some());
+    assert!(
+        cx.debug_bounds("settings-failover-error").is_some(),
+        "searching Cooldown must preserve Failover inline error banner"
+    );
+
+    // 5) Leaving Page::Settings clears search state so returning does not show stale filtered results.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| v.navigate(Page::Home, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_entity(&view, |v, cx| v
+            .settings_search
+            .read(cx)
+            .value()
+            .to_string()),
+        ""
+    );
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| v.navigate(Page::Settings, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-general").is_some());
+    assert!(cx.debug_bounds("settings-general-category-badge").is_none());
+
+    // 6) Deep-linking to a specific category clears active search and opens that category cleanly.
+    cx.update(|window, cx| {
+        let input = view.read(cx).settings_search.clone();
+        input.update(cx, |state, cx| state.set_value("MagicDNS", window, cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("settings-tailscale-category-badge")
+            .is_some()
+    );
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.navigate_to_settings_category(SettingsCategory::Network, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_entity(&view, |v, cx| v
+            .settings_search
+            .read(cx)
+            .value()
+            .to_string()),
+        ""
+    );
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.settings_category),
+        SettingsCategory::Network
+    );
+    assert!(cx.debug_bounds("settings-system-proxy").is_some());
+    assert!(cx.debug_bounds("settings-network").is_some());
+    assert!(cx.debug_bounds("settings-network-category-badge").is_none());
 }
