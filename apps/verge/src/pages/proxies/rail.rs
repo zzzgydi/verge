@@ -3,8 +3,7 @@ use crate::{
     appearance::{self, metrics},
     i18n::{fmt, tr},
     pages::home::nodes::{
-        NodeSummary, horizontal_segment_radii, lerp_hsla, pillar_geometry, scale_shadows,
-        tier_colors, vertical_segment_radii,
+        NodeSummary, horizontal_segment_radii, lerp_hsla, scale_shadows, tier_colors,
     },
 };
 use gpui_kit::component::{
@@ -25,12 +24,38 @@ use std::time::Instant;
 const HOVER_CLOSE_DELAY: Duration = Duration::from_millis(180);
 const POPOVER_ENTER_DURATION_MS: f64 = 180.0;
 const POPOVER_EXIT_DURATION_MS: f64 = 130.0;
-const POPOVER_ENTER_OFFSET_PX: f32 = 12.0;
-const POPOVER_EXIT_OFFSET_PX: f32 = 10.0;
-const PILLAR_HIGHLIGHT_ENTER_MS: f64 = 160.0;
-const PILLAR_HIGHLIGHT_EXIT_MS: f64 = 130.0;
+const POPOVER_ENTER_OFFSET_PX: f32 = -8.0;
+const POPOVER_EXIT_OFFSET_PX: f32 = -6.0;
+const SPECTRUM_HIGHLIGHT_ENTER_MS: f64 = 160.0;
+const SPECTRUM_HIGHLIGHT_EXIT_MS: f64 = 130.0;
+const SPECTRUM_HALO_HEIGHT: f32 = 16.0;
+const SPECTRUM_IDLE_HEIGHT: f32 = 10.0;
+const SPECTRUM_ACTIVE_HEIGHT: f32 = 12.0;
+const SPECTRUM_OUTER_INSET: f32 = 2.0;
 const GRADIENT_BAR_HEIGHT: f32 = 10.0;
 const TIER_TRACK_HEIGHT: f32 = 5.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SpectrumGeometry {
+    halo_height: f32,
+    halo_radius: f32,
+    capsule_height: f32,
+    capsule_radius: f32,
+    inner_radius: f32,
+}
+
+fn spectrum_geometry(highlight_t: f32) -> SpectrumGeometry {
+    let t = highlight_t.clamp(0.0, 1.0);
+    let capsule_height = SPECTRUM_IDLE_HEIGHT + (SPECTRUM_ACTIVE_HEIGHT - SPECTRUM_IDLE_HEIGHT) * t;
+    let inner_height = capsule_height - SPECTRUM_OUTER_INSET * 2.0;
+    SpectrumGeometry {
+        halo_height: SPECTRUM_HALO_HEIGHT,
+        halo_radius: SPECTRUM_HALO_HEIGHT / 2.0,
+        capsule_height,
+        capsule_radius: capsule_height / 2.0,
+        inner_radius: inner_height / 2.0,
+    }
+}
 
 fn ease_out_cubic(t: f32) -> f32 {
     let inv = 1.0 - t.clamp(0.0, 1.0);
@@ -46,15 +71,15 @@ fn ease_out_quad(t: f32) -> f32 {
 struct PopoverFrame {
     mounted: bool,
     opacity: f32,
-    slide_x_px: f32,
+    slide_y_px: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct PopoverTransition {
     opacity: f32,
-    slide_x_px: f32,
+    slide_y_px: f32,
     from_opacity: f32,
-    from_slide_x_px: f32,
+    from_slide_y_px: f32,
     target_open: bool,
     started_at_ms: f64,
     duration_ms: f64,
@@ -65,9 +90,9 @@ impl Default for PopoverTransition {
     fn default() -> Self {
         Self {
             opacity: 0.0,
-            slide_x_px: POPOVER_ENTER_OFFSET_PX,
+            slide_y_px: POPOVER_ENTER_OFFSET_PX,
             from_opacity: 0.0,
-            from_slide_x_px: POPOVER_ENTER_OFFSET_PX,
+            from_slide_y_px: POPOVER_ENTER_OFFSET_PX,
             target_open: false,
             started_at_ms: 0.0,
             duration_ms: 0.0,
@@ -85,7 +110,7 @@ impl PopoverTransition {
         PopoverFrame {
             mounted: self.is_mounted(),
             opacity: self.opacity.clamp(0.0, 1.0),
-            slide_x_px: self.slide_x_px,
+            slide_y_px: self.slide_y_px,
         }
     }
 
@@ -96,13 +121,13 @@ impl PopoverTransition {
             let next_slide = if open { 0.0 } else { POPOVER_ENTER_OFFSET_PX };
             let changed = self.target_open != open
                 || (self.opacity - next_opacity).abs() > 0.0001
-                || (self.slide_x_px - next_slide).abs() > 0.0001
+                || (self.slide_y_px - next_slide).abs() > 0.0001
                 || self.animating;
             self.target_open = open;
             self.opacity = next_opacity;
-            self.slide_x_px = next_slide;
+            self.slide_y_px = next_slide;
             self.from_opacity = next_opacity;
-            self.from_slide_x_px = next_slide;
+            self.from_slide_y_px = next_slide;
             self.duration_ms = 0.0;
             self.animating = false;
             return changed;
@@ -114,13 +139,13 @@ impl PopoverTransition {
         if open {
             if self.opacity <= 0.001 {
                 self.opacity = 0.0;
-                self.slide_x_px = POPOVER_ENTER_OFFSET_PX;
+                self.slide_y_px = POPOVER_ENTER_OFFSET_PX;
                 self.from_opacity = 0.0;
-                self.from_slide_x_px = POPOVER_ENTER_OFFSET_PX;
+                self.from_slide_y_px = POPOVER_ENTER_OFFSET_PX;
                 self.duration_ms = POPOVER_ENTER_DURATION_MS;
             } else {
                 self.from_opacity = self.opacity;
-                self.from_slide_x_px = self.slide_x_px;
+                self.from_slide_y_px = self.slide_y_px;
                 let remaining = (1.0 - self.opacity).clamp(0.0, 1.0) as f64;
                 self.duration_ms = (POPOVER_ENTER_DURATION_MS * remaining).max(16.0);
             }
@@ -128,14 +153,14 @@ impl PopoverTransition {
             self.animating = true;
         } else if self.opacity <= 0.001 {
             self.opacity = 0.0;
-            self.slide_x_px = POPOVER_ENTER_OFFSET_PX;
+            self.slide_y_px = POPOVER_ENTER_OFFSET_PX;
             self.from_opacity = 0.0;
-            self.from_slide_x_px = POPOVER_ENTER_OFFSET_PX;
+            self.from_slide_y_px = POPOVER_ENTER_OFFSET_PX;
             self.duration_ms = 0.0;
             self.animating = false;
         } else {
             self.from_opacity = self.opacity;
-            self.from_slide_x_px = self.slide_x_px;
+            self.from_slide_y_px = self.slide_y_px;
             let remaining = self.opacity.clamp(0.0, 1.0) as f64;
             self.duration_ms = (POPOVER_EXIT_DURATION_MS * remaining).max(16.0);
             self.started_at_ms = now_ms;
@@ -147,7 +172,7 @@ impl PopoverTransition {
     fn sample(&mut self, now_ms: f64, reduce_motion: bool) -> bool {
         if reduce_motion {
             self.opacity = if self.target_open { 1.0 } else { 0.0 };
-            self.slide_x_px = if self.target_open {
+            self.slide_y_px = if self.target_open {
                 0.0
             } else {
                 POPOVER_ENTER_OFFSET_PX
@@ -166,7 +191,7 @@ impl PopoverTransition {
         };
         if t >= 1.0 {
             self.opacity = if self.target_open { 1.0 } else { 0.0 };
-            self.slide_x_px = if self.target_open {
+            self.slide_y_px = if self.target_open {
                 0.0
             } else {
                 POPOVER_EXIT_OFFSET_PX
@@ -180,13 +205,13 @@ impl PopoverTransition {
             ease_out_quad(t)
         };
         let target_opacity = if self.target_open { 1.0 } else { 0.0 };
-        let target_slide_x = if self.target_open {
+        let target_slide_y = if self.target_open {
             0.0
         } else {
             POPOVER_EXIT_OFFSET_PX
         };
         self.opacity = self.from_opacity + (target_opacity - self.from_opacity) * eased;
-        self.slide_x_px = self.from_slide_x_px + (target_slide_x - self.from_slide_x_px) * eased;
+        self.slide_y_px = self.from_slide_y_px + (target_slide_y - self.from_slide_y_px) * eased;
         true
     }
 
@@ -235,9 +260,9 @@ impl ScalarTransition {
             return false;
         }
         let base_ms = if active {
-            PILLAR_HIGHLIGHT_ENTER_MS
+            SPECTRUM_HIGHLIGHT_ENTER_MS
         } else {
-            PILLAR_HIGHLIGHT_EXIT_MS
+            SPECTRUM_HIGHLIGHT_EXIT_MS
         };
         self.duration_ms = (base_ms * delta as f64).max(16.0);
         self.started_at_ms = now_ms;
@@ -291,7 +316,7 @@ pub struct ProxyRailOverlay {
     close_task: Option<Task<()>>,
     trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     popover: PopoverTransition,
-    pillar_highlight: ScalarTransition,
+    spectrum_highlight: ScalarTransition,
     #[cfg(test)]
     test_time_offset_ms: f64,
     #[cfg(test)]
@@ -310,7 +335,7 @@ impl Default for ProxyRailOverlay {
             close_task: None,
             trigger_bounds: Rc::new(Cell::new(None)),
             popover: PopoverTransition::default(),
-            pillar_highlight: ScalarTransition::default(),
+            spectrum_highlight: ScalarTransition::default(),
             #[cfg(test)]
             test_time_offset_ms: 0.0,
             #[cfg(test)]
@@ -339,8 +364,8 @@ impl ProxyRailOverlay {
             || self.close_task.is_some()
             || self.popover.is_mounted()
             || self.popover.animating
-            || self.pillar_highlight.value > 0.001
-            || self.pillar_highlight.animating
+            || self.spectrum_highlight.value > 0.001
+            || self.spectrum_highlight.animating
     }
 
     fn is_open(&self) -> bool {
@@ -349,11 +374,11 @@ impl ProxyRailOverlay {
 
     fn sync_targets_at(&mut self, now_ms: f64, reduce_motion: bool) -> bool {
         let open = self.is_open();
-        let pillar_active = open || self.trigger_hovered || self.popover_hovered;
+        let spectrum_active = open || self.trigger_hovered || self.popover_hovered;
         let c1 = self.popover.set_target(open, now_ms, reduce_motion);
         let c2 = self
-            .pillar_highlight
-            .set_target(pillar_active, now_ms, reduce_motion);
+            .spectrum_highlight
+            .set_target(spectrum_active, now_ms, reduce_motion);
         c1 || c2
     }
 
@@ -367,7 +392,7 @@ impl ProxyRailOverlay {
         let reduce_motion = cx.reduce_motion();
         self.sync_targets_at(now_ms, reduce_motion);
         let a1 = self.popover.sample(now_ms, reduce_motion);
-        let a2 = self.pillar_highlight.sample(now_ms, reduce_motion);
+        let a2 = self.spectrum_highlight.sample(now_ms, reduce_motion);
         if a1 || a2 {
             #[cfg(test)]
             {
@@ -389,7 +414,7 @@ impl ProxyRailOverlay {
         self.popover_hovered = false;
         self.close_task = None;
         let m1 = self.popover.snap_closed();
-        let m2 = self.pillar_highlight.snap_closed();
+        let m2 = self.spectrum_highlight.snap_closed();
         had_state || m1 || m2
     }
 
@@ -486,7 +511,7 @@ impl ProxyRailOverlay {
 
     #[cfg(test)]
     pub(crate) fn is_animating(&self) -> bool {
-        self.popover.animating || self.pillar_highlight.animating
+        self.popover.animating || self.spectrum_highlight.animating
     }
 
     #[cfg(test)]
@@ -497,12 +522,12 @@ impl ProxyRailOverlay {
     #[cfg(test)]
     pub(crate) fn popover_progress(&self) -> (f32, f32) {
         let frame = self.popover.frame();
-        (frame.opacity, frame.slide_x_px)
+        (frame.opacity, frame.slide_y_px)
     }
 
     #[cfg(test)]
-    pub(crate) fn pillar_highlight_progress(&self) -> f32 {
-        self.pillar_highlight.value.clamp(0.0, 1.0)
+    pub(crate) fn spectrum_highlight_progress(&self) -> f32 {
+        self.spectrum_highlight.value.clamp(0.0, 1.0)
     }
 }
 
@@ -596,27 +621,32 @@ pub(super) fn render(
         &[("count", &total.to_string())],
     );
 
-    v_flex()
-        .debug_selector(|| "proxies-health-rail".into())
-        .w(px(metrics::PROXIES_HEALTH_RAIL_WIDTH))
+    h_flex()
+        .debug_selector(|| "proxies-latency-strip".into())
         .flex_shrink_0()
-        .min_h_0()
-        .border_l_1()
-        .border_color(hairline)
-        .py(px(10.))
+        .w_full()
+        .px(px(14.))
+        .py(px(6.))
         .gap(px(10.))
         .items_center()
-        .child(render_top_test_button(group_index, page, &state, cx))
-        .child(render_pillar(group_index, page, &summary, &state, cx))
+        .border_b_1()
+        .border_color(hairline)
+        .child(
+            div()
+                .flex_shrink_0()
+                .max_w(px(160.))
+                .truncate()
+                .text_size(px(11.))
+                .font_medium()
+                .text_color(cx.theme().muted_foreground)
+                .child(tr(page.lang, "proxies.group_latency_gradient")),
+        )
+        .child(render_spectrum(group_index, page, &summary, &state, cx))
         .child(
             div()
                 .id("proxies-rail-total")
                 .debug_selector(|| "proxies-rail-total".into())
-                .w_full()
-                .h(px(22.))
-                .flex()
-                .items_center()
-                .justify_center()
+                .flex_shrink_0()
                 .text_size(px(11.))
                 .font_medium()
                 .font_features(appearance::tabular_nums())
@@ -627,127 +657,7 @@ pub(super) fn render(
         .into_any_element()
 }
 
-fn render_top_test_button(
-    group_index: usize,
-    page: &ProxyPage,
-    state: &GroupTestState,
-    cx: &mut Context<ProxyPage>,
-) -> impl IntoElement {
-    let lang = page.lang;
-    let dark = cx.theme().is_dark();
-    let slot = crate::kubai_icons::KubaiIconSlot::Toolbar(
-        crate::kubai_icons::ToolbarIconSlot::ProxiesRailTestGroup,
-    );
-    let border_color = cx.theme().border.opacity(if dark { 0.8 } else { 0.9 });
-
-    match state {
-        GroupTestState::RunningCancellable { done, total } => {
-            let tooltip = fmt(
-                lang,
-                "proxies.testing_progress",
-                &[("done", &done.to_string()), ("total", &total.to_string())],
-            );
-            crate::kubai_icons::attach_kubai_button_icon(
-                Button::new("proxies-rail-test-group")
-                    .debug_selector(|| "proxies-rail-test-group".into())
-                    .small()
-                    .danger()
-                    .size(px(30.))
-                    .rounded(px(8.))
-                    .accessibility_label(tooltip.clone())
-                    .tooltip(tooltip)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.cancel_group_tests(group_index, cx);
-                    })),
-                page.kubai_icons.clone(),
-                slot,
-                crate::kubai_icons::KubaiLineIcon::CircleStop,
-                px(15.),
-                None,
-                false,
-                false,
-            )
-        }
-        GroupTestState::RunningFinishing { done, total } => {
-            let tooltip = fmt(
-                lang,
-                "home.testing_finishing",
-                &[("done", &done.to_string()), ("total", &total.to_string())],
-            );
-            crate::kubai_icons::attach_kubai_button_icon(
-                Button::new("proxies-rail-test-group")
-                    .debug_selector(|| "proxies-rail-test-group".into())
-                    .small()
-                    .ghost()
-                    .size(px(30.))
-                    .rounded(px(8.))
-                    .bg(cx.theme().group_box)
-                    .border_1()
-                    .border_color(border_color)
-                    .accessibility_label(tooltip.clone())
-                    .tooltip(tooltip),
-                page.kubai_icons.clone(),
-                slot,
-                crate::kubai_icons::KubaiLineIcon::Zap,
-                px(15.),
-                None,
-                true,
-                true,
-            )
-        }
-        GroupTestState::Disabled { reason } => {
-            let tooltip = tr(lang, reason);
-            crate::kubai_icons::attach_kubai_button_icon(
-                Button::new("proxies-rail-test-group")
-                    .debug_selector(|| "proxies-rail-test-group".into())
-                    .small()
-                    .ghost()
-                    .size(px(30.))
-                    .rounded(px(8.))
-                    .bg(cx.theme().group_box)
-                    .border_1()
-                    .border_color(border_color)
-                    .accessibility_label(tr(lang, "proxies.test_group"))
-                    .tooltip(tooltip),
-                page.kubai_icons.clone(),
-                slot,
-                crate::kubai_icons::KubaiLineIcon::Zap,
-                px(15.),
-                None,
-                true,
-                false,
-            )
-        }
-        GroupTestState::Idle => {
-            let label = tr(lang, "proxies.test_group");
-            crate::kubai_icons::attach_kubai_button_icon(
-                Button::new("proxies-rail-test-group")
-                    .debug_selector(|| "proxies-rail-test-group".into())
-                    .small()
-                    .ghost()
-                    .size(px(30.))
-                    .rounded(px(8.))
-                    .bg(cx.theme().group_box)
-                    .border_1()
-                    .border_color(border_color)
-                    .accessibility_label(label)
-                    .tooltip(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.test_all(group_index, cx);
-                    })),
-                page.kubai_icons.clone(),
-                slot,
-                crate::kubai_icons::KubaiLineIcon::Zap,
-                px(15.),
-                None,
-                false,
-                false,
-            )
-        }
-    }
-}
-
-fn render_pillar(
+fn render_spectrum(
     group_index: usize,
     page: &ProxyPage,
     summary: &NodeSummary,
@@ -758,9 +668,9 @@ fn render_pillar(
     let dark = cx.theme().is_dark();
     let total = summary.total();
     let pinned = page.rail_overlay.pinned;
-    let highlight_t = page.rail_overlay.pillar_highlight.value.clamp(0.0, 1.0);
+    let highlight_t = page.rail_overlay.spectrum_highlight.value.clamp(0.0, 1.0);
     let popover_frame = page.rail_overlay.popover.frame();
-    let geom = pillar_geometry(highlight_t);
+    let geom = spectrum_geometry(highlight_t);
     let [low_color, slow_color, failed_color, untested_color] = tier_colors(cx);
     let active_segments: Vec<(usize, Hsla)> = [
         (summary.low, low_color),
@@ -786,10 +696,10 @@ fn render_pillar(
     .size_full();
 
     let capsule =
-        v_flex()
+        h_flex()
             .debug_selector(|| "proxies-latency-capsule".into())
-            .w(px(geom.capsule_width))
-            .h_full()
+            .w_full()
+            .h(px(geom.capsule_height))
             .p(px(1.))
             .rounded(px(geom.capsule_radius))
             .bg(cx.theme().muted)
@@ -799,7 +709,7 @@ fn render_pillar(
             .when(total > 0 && seg_count > 0, |bar| {
                 bar.children(active_segments.into_iter().enumerate().map(
                     |(index, (count, color))| {
-                        let radii = vertical_segment_radii(index, seg_count, geom.inner_radius);
+                        let radii = horizontal_segment_radii(index, seg_count, geom.inner_radius);
                         div()
                             .when(index == 0, |seg| {
                                 seg.debug_selector(|| "proxies-latency-segment-first".into())
@@ -807,20 +717,20 @@ fn render_pillar(
                             .when(index + 1 == seg_count && index > 0, |seg| {
                                 seg.debug_selector(|| "proxies-latency-segment-last".into())
                             })
-                            .w_full()
+                            .h_full()
                             .flex_grow(count as f32)
-                            .min_h(px(radii.min_extent))
-                            .rounded_t(px(radii.start))
-                            .rounded_b(px(radii.end))
+                            .min_w(px(radii.min_extent))
+                            .rounded_l(px(radii.start))
+                            .rounded_r(px(radii.end))
                             .bg(color)
                     },
                 ))
             });
 
     let halo = div()
-        .w(px(geom.halo_width))
-        .h_full()
-        .p(px(2.))
+        .w_full()
+        .h(px(geom.halo_height))
+        .px(px(2.))
         .rounded(px(geom.halo_radius))
         .flex()
         .items_center()
@@ -835,14 +745,13 @@ fn render_pillar(
         .child(capsule);
 
     div()
-        .id("proxies-latency-pillar")
-        .debug_selector(|| "proxies-latency-pillar".into())
+        .id("proxies-latency-spectrum")
+        .debug_selector(|| "proxies-latency-spectrum".into())
         .relative()
         .flex()
         .flex_1()
-        .min_h(px(72.))
-        .w_full()
-        .py(px(2.))
+        .min_w(px(100.))
+        .h(px(geom.halo_height))
         .items_center()
         .justify_center()
         .cursor_pointer()
@@ -860,11 +769,11 @@ fn render_pillar(
         .child(halo)
         .when(popover_frame.mounted, |slot| {
             slot.child(
-                div().absolute().top_0().left_0().size_0().child(
+                div().absolute().bottom_0().left_0().size_0().child(
                     deferred(
                         anchored()
-                            .anchor(Anchor::TopRight)
-                            .offset(point(px(4.), px(0.)))
+                            .anchor(Anchor::TopLeft)
+                            .offset(point(px(0.), px(-2.)))
                             .snap_to_window_with_margin(Edges::all(px(12.)))
                             .child(render_popover(
                                 group_index,
@@ -1028,7 +937,7 @@ fn render_popover(
 
     div()
         .id("proxies-latency-popover-bridge")
-        .pr(px(12.))
+        .pt(px(10.))
         .on_hover(cx.listener(|this, hovered, window, cx| {
             if window.is_window_active() {
                 this.rail_overlay.set_popover_hovered(*hovered, cx);
@@ -1053,9 +962,9 @@ fn render_popover(
                 .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .relative()
-                .left(px(popover_frame.slide_x_px))
+                .top(px(popover_frame.slide_y_px))
                 .opacity(popover_frame.opacity)
-                .w(px(308.))
+                .w(px(320.))
                 .p(px(14.))
                 .gap(px(10.))
                 .rounded(px(metrics::PANEL_RADIUS))
@@ -1131,6 +1040,7 @@ fn render_popover(
                                 Button::new("proxies-latency-close")
                                     .debug_selector(|| "proxies-latency-close".into())
                                     .small()
+                                    .h(px(metrics::COMPACT_CONTROL))
                                     .ghost()
                                     .label(tr(lang, "home.collapse"))
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1172,6 +1082,7 @@ fn render_popover_test_button(
                 Button::new("proxies-popover-test-group")
                     .debug_selector(|| "proxies-popover-test-group".into())
                     .small()
+                    .h(px(metrics::COMPACT_CONTROL))
                     .danger()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.cancel_group_tests(group_index, cx);
@@ -1195,6 +1106,7 @@ fn render_popover_test_button(
                 Button::new("proxies-popover-test-group")
                     .debug_selector(|| "proxies-popover-test-group".into())
                     .small()
+                    .h(px(metrics::COMPACT_CONTROL))
                     .outline(),
                 page.kubai_icons.clone(),
                 slot,
@@ -1209,6 +1121,7 @@ fn render_popover_test_button(
             Button::new("proxies-popover-test-group")
                 .debug_selector(|| "proxies-popover-test-group".into())
                 .small()
+                .h(px(metrics::COMPACT_CONTROL))
                 .primary()
                 .tooltip(tr(lang, reason)),
             page.kubai_icons.clone(),
@@ -1223,6 +1136,7 @@ fn render_popover_test_button(
             Button::new("proxies-popover-test-group")
                 .debug_selector(|| "proxies-popover-test-group".into())
                 .small()
+                .h(px(metrics::COMPACT_CONTROL))
                 .primary()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.test_all(group_index, cx);

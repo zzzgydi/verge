@@ -40,7 +40,6 @@ pub enum ToolbarIconSlot {
     HomeAiOptimize,
     ProxiesRefresh,
     ProxiesTestAll,
-    ProxiesRailTestGroup,
     ProxiesPopoverTestGroup,
     ProfilesRefresh,
     ProfilesImport,

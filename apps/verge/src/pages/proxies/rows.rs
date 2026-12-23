@@ -6,7 +6,6 @@ use crate::{
     appearance::{self, metrics},
     domain::{AppError, TAILSCALE_PROXY, TailscaleOutboundMode, TailscaleStatus},
     i18n::{Lang, fmt, tr},
-    pages::home::nodes::horizontal_segment_radii,
     ui::UiAction,
 };
 use gpui_kit::component::{
@@ -125,7 +124,7 @@ pub(super) fn render_tailnet_status_badge(
     h_flex()
         .id(id.into())
         .debug_selector(move || debug_id.clone())
-        .h(px(26.))
+        .h(px(metrics::COMPACT_CONTROL))
         .px_2()
         .gap_1p5()
         .items_center()
@@ -187,53 +186,6 @@ fn capability_badge(text: impl Into<SharedString>, cx: &App) -> impl IntoElement
         .child(text.into())
 }
 
-fn render_mini_health_bar(stats: &super::GroupStats, cx: &App) -> AnyElement {
-    let dark = cx.theme().is_dark();
-    let bar_h = 3.0_f32;
-    let bar_radius = bar_h / 2.0;
-    let tested = stats.tested();
-    let total = stats.testable.max(tested);
-    let slow = stats.medium + stats.slow;
-    let untested = total.saturating_sub(tested);
-    let untested_color = appearance::delay_neutral(cx).opacity(if dark { 0.42 } else { 0.34 });
-
-    let segments: Vec<(usize, Hsla)> = [
-        (stats.fast, cx.theme().success),
-        (slow, cx.theme().warning),
-        (stats.failed, cx.theme().danger),
-        (untested, untested_color),
-    ]
-    .into_iter()
-    .filter(|(count, _)| *count > 0)
-    .collect();
-    let seg_count = segments.len();
-
-    h_flex()
-        .w_full()
-        .h(px(bar_h))
-        .rounded(px(bar_radius))
-        .bg(cx.theme().muted)
-        .gap(px(1.))
-        .when(total > 0 && seg_count > 0, |bar| {
-            bar.children(
-                segments
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (count, color))| {
-                        let radii = horizontal_segment_radii(index, seg_count, bar_radius);
-                        div()
-                            .h_full()
-                            .flex_grow(count as f32)
-                            .min_w(px(radii.min_extent))
-                            .rounded_l(px(radii.start))
-                            .rounded_r(px(radii.end))
-                            .bg(color)
-                    }),
-            )
-        })
-        .into_any_element()
-}
-
 pub(super) fn render_group_nav_row(
     ix: usize,
     active: bool,
@@ -244,7 +196,6 @@ pub(super) fn render_group_nav_row(
     cx: &mut Context<ProxyPage>,
 ) -> AnyElement {
     let group = &page.snapshot.groups[ix];
-    let stats = page.group_stats(ix);
     let route = group
         .selected
         .as_deref()
@@ -352,7 +303,8 @@ pub(super) fn render_group_nav_row(
         .aria_selected(active)
         .relative()
         .w_full()
-        .px(px(if compact { 10. } else { 12. }))
+        .pl(px(if compact { 10. } else { 12. }))
+        .pr(px(if compact { 12. } else { 14. }))
         .py(px(10.))
         .border_b_1()
         .border_color(hairline)
@@ -445,8 +397,7 @@ pub(super) fn render_group_nav_row(
                                 .child(selected_label),
                         )
                         .child(right_pill),
-                )
-                .child(render_mini_health_bar(&stats, cx)),
+                ),
         )
         .into_any_element()
 }
@@ -762,12 +713,9 @@ fn card(group: usize, member: usize, page: &ProxyPage, cx: &mut Context<ProxyPag
         .min_w_0()
         .px(px(metrics::ITEM_INSET))
         .gap(px(metrics::ITEM_GAP))
-        .bg(if selected {
-            cx.theme().list_active
-        } else if located {
-            cx.theme().accent.opacity(0.65)
-        } else {
-            cx.theme().background
+        .when(selected, |this| this.bg(cx.theme().list_active))
+        .when(!selected && located, |this| {
+            this.bg(cx.theme().accent.opacity(0.65))
         })
         .when(located, |this| {
             this.border_1()

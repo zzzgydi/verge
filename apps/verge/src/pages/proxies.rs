@@ -5,9 +5,9 @@ mod rows;
 mod tests;
 mod tools;
 
-use super::components::{PageHeader, mode_selector};
+use super::components::{PageHeader, full_bleed_topbar, mode_selector};
 use crate::{
-    appearance::metrics,
+    appearance::{self, metrics},
     domain::{
         AppError, ProfileId, ProxySnapshot, RunMode, TailscaleOutboundMode, TailscaleSettings,
         TailscaleStatus, tailscale_outbound_mode,
@@ -17,7 +17,7 @@ use crate::{
     view::MainView,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, VirtualListScrollHandle,
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, VirtualListScrollHandle,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -98,18 +98,16 @@ pub(super) struct ResolvedRoute<'a> {
 #[derive(Default)]
 pub(super) struct GroupStats {
     pub(super) testable: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fast: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) medium: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) slow: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) failed: usize,
     pub(super) queued: usize,
     pub(super) fastest: Option<(String, u32)>,
-}
-
-impl GroupStats {
-    pub(super) fn tested(&self) -> usize {
-        self.fast + self.medium + self.slow + self.failed
-    }
 }
 
 /// Retained page state. Only visible cards are constructed by the virtual list.
@@ -243,8 +241,7 @@ impl ProxyPage {
         } else {
             metrics::PROXIES_GROUP_RAIL_WIDTH
         };
-        let matrix_width =
-            (content_width - nav_width - metrics::PROXIES_HEALTH_RAIL_WIDTH).max(0.0);
+        let matrix_width = (content_width - nav_width).max(0.0);
         model::columns_for_matrix_width(matrix_width)
     }
 
@@ -1065,6 +1062,7 @@ impl Render for ProxyPage {
 
             let middle_pane = if let Some(group_index) = active_group {
                 let command_band = tools::render(group_index, self, hairline, cx);
+                let spectrum_strip = rail::render(group_index, self, hairline, cx);
                 let matrix_body = if self.rows.is_empty() {
                     v_flex()
                         .debug_selector(|| "proxies-empty-filtered".into())
@@ -1112,6 +1110,8 @@ impl Render for ProxyPage {
                                         .collect()
                                 },
                             )
+                            .pb(px(12.))
+                            .pr(px(10.))
                             .track_scroll(&self.scroll),
                         )
                         .child(Scrollbar::vertical(&self.scroll))
@@ -1125,6 +1125,7 @@ impl Render for ProxyPage {
                     .min_h_0()
                     .child(measure_matrix)
                     .child(command_band)
+                    .child(spectrum_strip)
                     .child(matrix_body)
                     .into_any_element()
             } else {
@@ -1154,16 +1155,12 @@ impl Render for ProxyPage {
                     .into_any_element()
             };
 
-            let right_rail =
-                active_group.map(|group_index| rail::render(group_index, self, hairline, cx));
-
             if global {
                 h_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .child(middle_pane)
-                    .when_some(right_rail, |row, rail| row.child(rail))
                     .into_any_element()
             } else if narrow_nav {
                 let strip = h_flex()
@@ -1192,14 +1189,7 @@ impl Render for ProxyPage {
                     .min_h_0()
                     .w_full()
                     .child(strip)
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .child(middle_pane)
-                            .when_some(right_rail, |row, rail| row.child(rail)),
-                    )
+                    .child(h_flex().flex_1().min_h_0().w_full().child(middle_pane))
                     .into_any_element()
             } else {
                 let nav_width = if compact_nav {
@@ -1207,39 +1197,73 @@ impl Render for ProxyPage {
                 } else {
                     metrics::PROXIES_GROUP_RAIL_WIDTH
                 };
-                let left_nav = div()
-                    .debug_selector(|| "proxy-group-nav".into())
-                    .w(px(nav_width))
-                    .flex_shrink_0()
-                    .h_full()
-                    .min_h_0()
-                    .border_r_1()
-                    .border_color(hairline)
-                    .child(
-                        v_flex()
-                            .id("proxy-group-nav-scroll")
-                            .size_full()
-                            .overflow_y_scrollbar()
-                            .children(nav_entries.iter().map(|&(ix, matched)| {
-                                let active = active_group == Some(ix);
-                                rows::render_group_nav_row(
-                                    ix,
-                                    active,
-                                    has_global_query.then_some(matched),
-                                    compact_nav,
-                                    self,
-                                    hairline,
-                                    cx,
+                let left_nav =
+                    v_flex()
+                        .debug_selector(|| "proxy-group-nav".into())
+                        .w(px(nav_width))
+                        .flex_shrink_0()
+                        .h_full()
+                        .min_h_0()
+                        .border_r_1()
+                        .border_color(hairline)
+                        .child(
+                            h_flex()
+                                .debug_selector(|| "proxy-group-nav-header".into())
+                                .w_full()
+                                .flex_shrink_0()
+                                .px(px(if compact_nav { 10. } else { 14. }))
+                                .pt(px(10.))
+                                .pb(px(8.))
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .border_b_1()
+                                .border_color(hairline)
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_medium()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(tr(self.lang, "proxies.section.groups")),
                                 )
-                            })),
-                    );
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(11.))
+                                        .font_medium()
+                                        .font_features(appearance::tabular_nums())
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(nav_entries.len().to_string()),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .id("proxy-group-nav-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_y_scrollbar()
+                                .child(v_flex().w_full().pb(px(12.)).children(
+                                    nav_entries.iter().map(|&(ix, matched)| {
+                                        let active = active_group == Some(ix);
+                                        rows::render_group_nav_row(
+                                            ix,
+                                            active,
+                                            has_global_query.then_some(matched),
+                                            compact_nav,
+                                            self,
+                                            hairline,
+                                            cx,
+                                        )
+                                    }),
+                                )),
+                        );
                 h_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .child(left_nav)
                     .child(middle_pane)
-                    .when_some(right_rail, |row, rail| row.child(rail))
                     .into_any_element()
             }
         };
@@ -1282,7 +1306,7 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                     Button::new("stop-all-tests")
                         .debug_selector(|| "stop-all-tests".into())
                         .small()
-                        .h(px(metrics::CONTROL))
+                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                         .danger()
                         .on_click(cx.listener(|this, _, _, cx| this.cancel_all_node_tests(cx))),
                     view.kubai_icons.clone(),
@@ -1306,7 +1330,7 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                     Button::new("batch-finishing")
                         .debug_selector(|| "batch-finishing".into())
                         .small()
-                        .h(px(metrics::CONTROL))
+                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                         .outline(),
                     view.kubai_icons.clone(),
                     test_all_slot,
@@ -1323,7 +1347,7 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                 Button::new("test-all-groups")
                     .debug_selector(|| "test-all-groups".into())
                     .small()
-                    .h(px(metrics::CONTROL))
+                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                     .outline()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.proxy_page
@@ -1353,13 +1377,16 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                     .debug_selector(|| "proxies-global-search".into())
                     .w(px(if compact_search { 156. } else { 216. }))
                     .min_w(px(120.))
+                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                     .flex_shrink(1.)
-                    .child(
+                    .child(Styled::h(
                         Input::new(&search)
                             .small()
+                            .rounded(px(6.))
                             .cleanable(true)
                             .prefix(Icon::new(IconName::Search).size(px(14.))),
-                    ),
+                        px(metrics::TOOLBAR_CONTROL_HEIGHT),
+                    )),
             )
         });
     let mut header = PageHeader::new(tr(lang, "proxies.title")).title_suffix(title_suffix);
@@ -1370,8 +1397,8 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
         Button::new("refresh-proxies")
             .debug_selector(|| "refresh-proxies".into())
             .small()
-            .w(px(metrics::COMPACT_CONTROL))
-            .h(px(metrics::COMPACT_CONTROL))
+            .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
             .accessibility_label(tr(lang, "common.refresh"))
             .tooltip(tr(lang, "common.refresh"))
             .ghost()
@@ -1387,21 +1414,12 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
         view.is_pending(&["proxy_groups"]),
     ));
 
-    let topbar = div()
-        .debug_selector(|| "proxies-topbar".into())
-        .w_full()
-        .flex_shrink_0()
-        .px(px(20.))
-        .py(px(12.))
-        .border_b_1()
-        .border_color(hairline)
-        .child(header);
+    let topbar = full_bleed_topbar("proxies-topbar", hairline).child(header);
 
     v_flex()
         .flex_1()
         .min_h_0()
         .w_full()
-        .bg(cx.theme().background)
         .child(topbar)
         .child(view.proxy_page.clone())
         .into_any_element()

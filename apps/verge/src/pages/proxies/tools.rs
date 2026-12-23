@@ -334,7 +334,7 @@ pub(super) fn render(
         .min_w_0()
         .items_center()
         .justify_between()
-        .gap_2()
+        .gap_2p5()
         .child(
             h_flex()
                 .id(SharedString::from(format!("proxy-chain-{group}")))
@@ -348,7 +348,7 @@ pub(super) fn render(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .max_w(px(180.))
+                        .max_w(px(164.))
                         .truncate()
                         .text_size(px(14.))
                         .line_height(px(20.))
@@ -367,8 +367,8 @@ pub(super) fn render(
                         .min_w_0()
                         .items_center()
                         .gap_1()
-                        .when(!is_leaf, |el| el.flex_shrink_0().max_w(px(120.)))
-                        .when(is_leaf, |el| el.flex_1().min_w_0())
+                        .when(!is_leaf, |el| el.flex_shrink_0().max_w(px(108.)))
+                        .when(is_leaf, |el| el.flex_1().min_w(px(36.)))
                         .child(
                             Icon::new(IconName::ChevronRight)
                                 .size(px(11.))
@@ -404,8 +404,9 @@ pub(super) fn render(
                             .debug_selector(move || format!("pick-fastest-{group}"))
                             .small()
                             .h(px(metrics::COMPACT_CONTROL))
+                            .flex_shrink_0()
                             .rounded(px(6.))
-                            .ghost()
+                            .outline()
                             .tooltip(fastest_tooltip)
                             .when(fastest_actionable, |button| {
                                 button
@@ -439,8 +440,9 @@ pub(super) fn render(
                         .small()
                         .w(px(metrics::COMPACT_CONTROL))
                         .h(px(metrics::COMPACT_CONTROL))
+                        .flex_shrink_0()
                         .rounded(px(6.))
-                        .ghost()
+                        .outline()
                         .accessibility_label(tr(lang, "proxies.locate"))
                         .tooltip(tr(lang, "proxies.locate"))
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -464,6 +466,7 @@ pub(super) fn render(
                             .small()
                             .h(px(metrics::COMPACT_CONTROL))
                             .w(px(108.))
+                            .flex_shrink_0()
                             .rounded(px(6.))
                             .danger()
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -487,6 +490,7 @@ pub(super) fn render(
                             .small()
                             .h(px(metrics::COMPACT_CONTROL))
                             .w(px(108.))
+                            .flex_shrink_0()
                             .rounded(px(6.))
                             .outline()
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -515,23 +519,27 @@ pub(super) fn render(
             div()
                 .debug_selector(move || format!("group-search-{group}"))
                 .flex_1()
-                .min_w(px(140.))
+                .min_w(px(150.))
                 .max_w(px(280.))
+                .h(px(metrics::COMPACT_CONTROL))
                 .when_some(page.group_searches.get(&name), |slot, search| {
-                    slot.child(
+                    slot.child(Styled::h(
                         Input::new(search)
                             .small()
+                            .rounded(px(6.))
                             .cleanable(true)
                             .prefix(Icon::new(IconName::Settings2).size(px(13.))),
-                    )
+                        px(metrics::COMPACT_CONTROL),
+                    ))
                 }),
         )
         .when(shown_count != total_count, |bar| {
             bar.child(
-                div()
+                h_flex()
                     .flex_shrink_0()
+                    .h(px(22.))
                     .px_1p5()
-                    .py(px(2.))
+                    .items_center()
                     .rounded(px(5.))
                     .bg(cx.theme().accent)
                     .border_1()
@@ -549,6 +557,7 @@ pub(super) fn render(
                     .debug_selector(move || format!("node-sort-{group}"))
                     .small()
                     .h(px(metrics::COMPACT_CONTROL))
+                    .flex_shrink_0()
                     .rounded(px(6.))
                     .outline(),
                 page.kubai_icons.clone(),
@@ -611,8 +620,9 @@ pub(super) fn render(
                 .debug_selector(move || format!("udp-only-{group}"))
                 .small()
                 .h(px(metrics::COMPACT_CONTROL))
+                .flex_shrink_0()
                 .rounded(px(6.))
-                .ghost()
+                .outline()
                 .selected(udp_only)
                 .label(tr(lang, "proxies.udp_only"))
                 .tooltip(tr(lang, "proxies.udp_only_tooltip"))
@@ -621,7 +631,11 @@ pub(super) fn render(
                         .bg(cx.theme().accent)
                         .text_color(cx.theme().accent_foreground)
                         .border_1()
-                        .border_color(cx.theme().list_active_border.opacity(0.75))
+                        .border_color(cx.theme().list_active_border.opacity(if dark {
+                            0.65
+                        } else {
+                            0.8
+                        }))
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let filter = this.group_filters.entry(udp_name.clone()).or_default();
@@ -635,15 +649,20 @@ pub(super) fn render(
                 .debug_selector(move || format!("hide-unavailable-{group}"))
                 .small()
                 .h(px(metrics::COMPACT_CONTROL))
+                .flex_shrink_0()
                 .rounded(px(6.))
-                .ghost()
+                .outline()
                 .selected(available)
                 .when(available, |button| {
                     button
                         .bg(cx.theme().accent)
                         .text_color(cx.theme().accent_foreground)
                         .border_1()
-                        .border_color(cx.theme().list_active_border.opacity(0.75))
+                        .border_color(cx.theme().list_active_border.opacity(if dark {
+                            0.65
+                        } else {
+                            0.8
+                        }))
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let filter = this.group_filters.entry(avail_name.clone()).or_default();
@@ -668,6 +687,7 @@ pub(super) fn render(
                     .debug_selector(move || format!("clear-group-filter-{group}"))
                     .small()
                     .h(px(metrics::COMPACT_CONTROL))
+                    .flex_shrink_0()
                     .rounded(px(6.))
                     .ghost()
                     .label(tr(lang, "proxies.clear_filters"))
@@ -684,7 +704,6 @@ pub(super) fn render(
         .px(px(14.))
         .py(px(10.))
         .gap(px(8.))
-        .bg(cx.theme().background)
         .border_b_1()
         .border_color(hairline)
         .child(identity_row)

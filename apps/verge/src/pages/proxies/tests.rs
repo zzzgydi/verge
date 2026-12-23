@@ -117,6 +117,7 @@ fn group_filter_locate_selection_and_global_layout(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let page = cx.update(|_, cx| view.read(cx).proxy_page.clone());
     assert!(cx.debug_bounds("proxy-group-nav").is_some());
+    assert!(cx.debug_bounds("proxy-group-nav-header").is_some());
     assert!(cx.debug_bounds("proxy-group-0").is_some());
     assert!(cx.debug_bounds("proxy-group-1").is_none());
     let first = cx.debug_bounds("proxy-card-0-0").unwrap();
@@ -232,7 +233,8 @@ fn group_filter_locate_selection_and_global_layout(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(cx.debug_bounds("proxy-group-nav").is_none());
     assert!(cx.debug_bounds("proxy-group-0").is_none());
-    assert!(cx.debug_bounds("proxies-health-rail").is_some());
+    assert!(cx.debug_bounds("proxies-health-rail").is_none());
+    assert!(cx.debug_bounds("proxies-latency-strip").is_some());
     // At 1200px wide in Global mode, matrix width >= 800px -> 3 columns.
     cx.update(|_, cx| assert_eq!(page.read(cx).columns, 3));
     cx.simulate_resize(size(px(960.), px(640.)));
@@ -259,7 +261,7 @@ fn group_filter_locate_selection_and_global_layout(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(cx.debug_bounds("proxies-direct-empty").is_some());
     assert!(cx.debug_bounds("direct-switch-rule").is_some());
-    assert!(cx.debug_bounds("proxies-health-rail").is_none());
+    assert!(cx.debug_bounds("proxies-latency-strip").is_none());
     cx.update(|_, cx| assert!(page.read(cx).rows.is_empty()));
 }
 
@@ -1408,7 +1410,7 @@ fn p1_left_rail_switching_per_group_filters_and_global_search_coordination(
 }
 
 #[gpui_kit::test]
-fn p1_full_bleed_bounds_and_vertical_pillar_popover_motion_and_bridge(cx: &mut TestAppContext) {
+fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &mut TestAppContext) {
     use std::time::Duration;
 
     cx.update(|cx| {
@@ -1503,11 +1505,25 @@ fn p1_full_bleed_bounds_and_vertical_pillar_popover_motion_and_bridge(cx: &mut T
     });
     cx.run_until_parked();
 
-    // 1. Full-bleed bounds: zero 20px inset inside content-pane.
+    // 1. Full-bleed bounds: zero 20px inset inside content-pane, no right vertical rail,
+    //    horizontal latency spectrum sits flush across middle pane, and toolbars stay equal height.
     let content_pane = cx.debug_bounds("content-pane").unwrap();
     let page_content = cx.debug_bounds("page-content").unwrap();
     let topbar = cx.debug_bounds("proxies-topbar").unwrap();
-    let rail = cx.debug_bounds("proxies-health-rail").unwrap();
+    assert!(
+        cx.debug_bounds("proxies-health-rail").is_none(),
+        "old 42px vertical right health rail must be removed"
+    );
+    let nav_header = cx
+        .debug_bounds("proxy-group-nav-header")
+        .expect("left rail must render group section header");
+    let nav = cx.debug_bounds("proxy-group-nav").unwrap();
+    assert!((nav_header.top() - nav.top()).abs() <= px(1.));
+    let strip = cx
+        .debug_bounds("proxies-latency-strip")
+        .expect("horizontal latency spectrum strip must render in middle pane");
+    let tools = cx.debug_bounds("proxy-tools-0").unwrap();
+    let list = cx.debug_bounds("proxy-list").unwrap();
     assert!(
         (topbar.left() - page_content.left()).abs() <= px(1.),
         "topbar must sit flush to page-content left edge (no 20px inset)"
@@ -1521,19 +1537,56 @@ fn p1_full_bleed_bounds_and_vertical_pillar_popover_motion_and_bridge(cx: &mut T
         "page-content must sit flush inside content-pane"
     );
     assert!(
-        (rail.right() - page_content.right()).abs() <= px(1.),
-        "right vertical rail must sit flush to page-content right edge"
+        (strip.right() - page_content.right()).abs() <= px(1.),
+        "horizontal spectrum strip must span flush to page-content right edge"
     );
+    assert!(strip.top() >= tools.bottom() - px(1.));
+    assert!(list.top() >= strip.bottom() - px(1.));
 
-    // 2. Idle concentric vertical pillar geometry and 0 idle frames.
+    // Equal-height alignment across topbar and middle toolbar controls (TOOLBAR_CONTROL_HEIGHT = 28px).
+    for selector in [
+        "proxies-global-search",
+        "test-all-groups",
+        "refresh-proxies",
+    ] {
+        let bounds = cx.debug_bounds(selector).unwrap();
+        assert!(
+            (bounds.size.height - px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT)).abs()
+                <= px(0.5),
+            "topbar control {selector} must be {}px tall, got {:?}",
+            crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT,
+            bounds.size.height
+        );
+    }
+    for selector in [
+        "group-search-0",
+        "node-sort-0",
+        "udp-only-0",
+        "hide-unavailable-0",
+        "pick-fastest-0",
+        "locate-0",
+        "test-group-0",
+        "group-active-delay-0",
+    ] {
+        let bounds = cx.debug_bounds(selector).unwrap();
+        assert!(
+            (bounds.size.height - px(28.)).abs() <= px(0.5),
+            "middle toolbar control {selector} must be 28px tall, got {:?}",
+            bounds.size.height
+        );
+    }
+
+    // 2. Idle concentric horizontal spectrum geometry (6px inner bar in 10px capsule) and 0 idle frames.
     let idle_capsule = cx.debug_bounds("proxies-latency-capsule").unwrap();
-    assert!((f32::from(idle_capsule.size.width) - 12.0).abs() < 0.5);
+    assert!((f32::from(idle_capsule.size.height) - 10.0).abs() < 0.5);
     let first_seg = cx.debug_bounds("proxies-latency-segment-first").unwrap();
     let last_seg = cx.debug_bounds("proxies-latency-segment-last").unwrap();
-    assert!(first_seg.left() >= idle_capsule.left() + px(1.5));
-    assert!(first_seg.right() <= idle_capsule.right() - px(1.5));
-    assert!(first_seg.size.height >= px(8.0));
-    assert!(last_seg.size.height >= px(8.0));
+    assert!(first_seg.top() >= idle_capsule.top() + px(1.5));
+    assert!(first_seg.bottom() <= idle_capsule.bottom() - px(1.5));
+    assert!((f32::from(first_seg.size.height) - 6.0).abs() < 0.5);
+    assert!(first_seg.size.width >= px(6.0));
+    assert!(last_seg.size.width >= px(6.0));
+    assert!(first_seg.right() <= last_seg.left());
     assert_eq!(
         cx.update(|window, app| window.simulate_next_frame(app)),
         0,
@@ -1555,10 +1608,10 @@ fn p1_full_bleed_bounds_and_vertical_pillar_popover_motion_and_bridge(cx: &mut T
         frames
     };
 
-    // 3. Hover enter: leftward slide + fade-in + capsule widening, settling at ~8px gap and 0 frames.
-    let pillar = cx.debug_bounds("proxies-latency-pillar").unwrap();
+    // 3. Hover enter: downward slide + fade-in + capsule height expansion, settling at ~8px gap and 0 frames.
+    let spectrum = cx.debug_bounds("proxies-latency-spectrum").unwrap();
     let frames_before = cx.read_entity(&page, |p, _| p.rail_overlay.frames_requested());
-    cx.simulate_mouse_move(pillar.center(), None, Modifiers::default());
+    cx.simulate_mouse_move(spectrum.center(), None, Modifiers::default());
     cx.run_until_parked();
     let start_bounds = cx
         .debug_bounds("proxies-latency-popover")
@@ -1570,16 +1623,16 @@ fn p1_full_bleed_bounds_and_vertical_pillar_popover_motion_and_bridge(cx: &mut T
     assert!(mid_frames > 0);
     let (mid_opacity, mid_slide) = cx.read_entity(&page, |p, _| p.rail_overlay.popover_progress());
     assert!(mid_opacity > 0.0 && mid_opacity < 1.0);
-    assert!(mid_slide > 0.0 && mid_slide < 12.0);
+    assert!(mid_slide < 0.0 && mid_slide > -8.0);
     let mid_bounds = cx.debug_bounds("proxies-latency-popover").unwrap();
-    assert!(mid_bounds.left() < start_bounds.left());
-    let mid_highlight = cx.read_entity(&page, |p, _| p.rail_overlay.pillar_highlight_progress());
+    assert!(mid_bounds.top() > start_bounds.top());
+    let mid_highlight = cx.read_entity(&page, |p, _| p.rail_overlay.spectrum_highlight_progress());
     assert!(
         mid_highlight > 0.0 && mid_highlight < 1.0,
         "expected mid highlight in (0, 1), got {mid_highlight}"
     );
     let mid_capsule = cx.debug_bounds("proxies-latency-capsule").unwrap();
-    assert!(f32::from(mid_capsule.size.width) > 12.0 && f32::from(mid_capsule.size.width) < 14.0);
+    assert!(f32::from(mid_capsule.size.height) > 10.0 && f32::from(mid_capsule.size.height) < 12.0);
 
     let _ = advance_frame(cx, &page, &icons, 200.0);
     for _ in 0..3 {
@@ -1590,15 +1643,15 @@ fn p1_full_bleed_bounds_and_vertical_pillar_popover_motion_and_bridge(cx: &mut T
     assert!((settled_opacity - 1.0).abs() < 1e-4);
     assert!(settled_slide.abs() < 1e-4);
     assert!(
-        (cx.read_entity(&page, |p, _| p.rail_overlay.pillar_highlight_progress()) - 1.0).abs()
+        (cx.read_entity(&page, |p, _| p.rail_overlay.spectrum_highlight_progress()) - 1.0).abs()
             < 1e-4
     );
     assert!(!cx.read_entity(&page, |p, _| p.rail_overlay.is_animating()));
     let settled_bounds = cx.debug_bounds("proxies-latency-popover").unwrap();
-    let gap = rail.left() - settled_bounds.right();
+    let gap = settled_bounds.top() - spectrum.bottom();
     assert!(
         gap >= px(6.) && gap <= px(10.),
-        "expected ~8px gap from rail, got {gap:?}"
+        "expected ~8px vertical gap below spectrum bar, got {gap:?}"
     );
     assert_eq!(
         cx.update(|window, app| window.simulate_next_frame(app)),
@@ -1606,18 +1659,18 @@ fn p1_full_bleed_bounds_and_vertical_pillar_popover_motion_and_bridge(cx: &mut T
         "settled popover must schedule 0 frames"
     );
 
-    // 4. 25ms stepped pointer movement across hover bridge from pillar to popover never closes it.
-    let start_x = f32::from(pillar.center().x);
-    let end_x = f32::from(settled_bounds.center().x);
-    let y = pillar
+    // 4. 25ms stepped pointer movement across vertical hover bridge from spectrum to popover never closes it.
+    let x = settled_bounds
         .center()
-        .y
-        .min(settled_bounds.bottom() - px(16.))
-        .max(settled_bounds.top() + px(16.));
+        .x
+        .min(spectrum.right() - px(8.))
+        .max(spectrum.left() + px(8.));
+    let start_y = f32::from(spectrum.center().y);
+    let end_y = f32::from(settled_bounds.center().y);
     for step in 1..=12 {
         let frac = step as f32 / 12.0;
-        let x = start_x + (end_x - start_x) * frac;
-        cx.simulate_mouse_move(point(px(x), y), None, Modifiers::default());
+        let y = start_y + (end_y - start_y) * frac;
+        cx.simulate_mouse_move(point(x, px(y)), None, Modifiers::default());
         cx.executor().advance_clock(Duration::from_millis(25));
         cx.run_until_parked();
         assert!(
@@ -1636,15 +1689,15 @@ fn p1_full_bleed_bounds_and_vertical_pillar_popover_motion_and_bridge(cx: &mut T
     let (exit_opacity, exit_slide) =
         cx.read_entity(&page, |p, _| p.rail_overlay.popover_progress());
     assert!(exit_opacity > 0.0 && exit_opacity < 1.0);
-    assert!(exit_slide > 0.0 && exit_slide < 10.0);
+    assert!(exit_slide < 0.0 && exit_slide > -6.0);
     // Re-enter mid-exit smoothly reverses without jumping to 0.
-    cx.simulate_mouse_move(pillar.center(), None, Modifiers::default());
+    cx.simulate_mouse_move(spectrum.center(), None, Modifiers::default());
     cx.run_until_parked();
     let (rev_opacity, _) = cx.read_entity(&page, |p, _| p.rail_overlay.popover_progress());
     assert!(rev_opacity >= exit_opacity - 0.05);
     let _ = advance_frame(cx, &page, &icons, 200.0);
     // Pin on click -> stays open after mouse leaves -> closes via close button.
-    cx.simulate_click(pillar.center(), Modifiers::default());
+    cx.simulate_click(spectrum.center(), Modifiers::default());
     cx.run_until_parked();
     cx.simulate_mouse_move(point(px(24.), px(24.)), None, Modifiers::default());
     cx.executor().advance_clock(Duration::from_millis(250));
@@ -1668,7 +1721,7 @@ fn p1_full_bleed_bounds_and_vertical_pillar_popover_motion_and_bridge(cx: &mut T
     // 6. Reduced motion snaps open/closed immediately with 0 animation frames,
     //    and navigating away dismisses any active overlay immediately.
     cx.update(|_, app| app.set_reduce_motion(true));
-    cx.simulate_mouse_move(pillar.center(), None, Modifiers::default());
+    cx.simulate_mouse_move(spectrum.center(), None, Modifiers::default());
     cx.run_until_parked();
     assert!(cx.debug_bounds("proxies-latency-popover").is_some());
     assert!(!cx.read_entity(&page, |p, _| p.rail_overlay.is_animating()));
@@ -1715,9 +1768,9 @@ fn p1_rail_popover_occludes_clicks_over_underlying_proxy_nodes(cx: &mut TestAppC
     cx.run_until_parked();
     while rx.try_recv().is_ok() {}
 
-    // Click pillar to pin the latency popover over the rightmost column of proxy cards.
-    let pillar = cx.debug_bounds("proxies-latency-pillar").unwrap();
-    cx.simulate_click(pillar.center(), Modifiers::default());
+    // Click horizontal spectrum bar to pin the latency popover over the top-left proxy cards.
+    let spectrum = cx.debug_bounds("proxies-latency-spectrum").unwrap();
+    cx.simulate_click(spectrum.center(), Modifiers::default());
     cx.run_until_parked();
     let popover = cx
         .debug_bounds("proxies-latency-popover")
