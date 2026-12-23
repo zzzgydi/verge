@@ -1,6 +1,12 @@
 mod dialogs;
 use super::components::{SettingsSection, field, v_form};
-use crate::{domain::CoreNetworkSettings, i18n::tr, ui::UiAction, view::MainView};
+use crate::{
+    domain::{CoreNetworkSettings, RuntimeSettings},
+    format,
+    i18n::tr,
+    ui::UiAction,
+    view::MainView,
+};
 use gpui_kit::component::{
     Disableable as _, IconName, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
@@ -50,6 +56,12 @@ impl NetworkForm {
             self.applied_port = Some(settings.mixed_port);
         }
     }
+}
+
+pub(crate) fn resolve_proxy_env_command(
+    runtime_settings: Option<&RuntimeSettings>,
+) -> Option<String> {
+    runtime_settings.and_then(format::proxy_env_command_for_runtime)
 }
 
 pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
@@ -161,7 +173,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                 Button::new("core-log-level")
                     .small()
                     .h(px(crate::appearance::metrics::CONTROL))
-                    .label(settings.log_level)
+                    .label(settings.log_level.clone())
                     .icon(IconName::ChevronDown)
                     .outline()
                     .disabled(busy)
@@ -189,14 +201,27 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
             ),
         ),
     );
+    let proxy_env = resolve_proxy_env_command(view.state.runtime_settings.as_ref());
+    let proxy_env_tooltip = proxy_env
+        .clone()
+        .unwrap_or_else(|| tr(lang, "proxy_env.unavailable").to_owned());
+    let copy_env_disabled = busy || proxy_env.is_none();
     rows = rows.child(
         field()
             .label(tr(lang, "network.port"))
             .description(tr(lang, "network.port.desc"))
             .child(
                 h_flex()
+                    .w_full()
+                    .justify_end()
+                    .items_center()
                     .gap_2()
-                    .child(Input::new(&view.network_form.port).disabled(busy))
+                    .child(
+                        div()
+                            .w(px(84.))
+                            .flex_shrink_0()
+                            .child(Input::new(&view.network_form.port).disabled(busy)),
+                    )
                     .child(
                         Button::new("save-core-port")
                             .small()
@@ -233,6 +258,27 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                                     ),
                                 }
                             })),
+                    )
+                    .child(
+                        Button::new("copy-proxy-env")
+                            .debug_selector(|| "copy-proxy-env".to_string())
+                            .small()
+                            .h(px(crate::appearance::metrics::CONTROL))
+                            .icon(IconName::Copy)
+                            .label(tr(lang, "proxy_env.copy"))
+                            .accessibility_label(tr(lang, "proxy_env.copy"))
+                            .tooltip(proxy_env_tooltip)
+                            .outline()
+                            .disabled(copy_env_disabled)
+                            .on_click(move |_, window, cx| {
+                                if let Some(command) = proxy_env.clone() {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(command));
+                                    window.push_notification(
+                                        Notification::success(tr(lang, "proxy_env.copied")),
+                                        cx,
+                                    );
+                                }
+                            }),
                     ),
             ),
     );
@@ -287,4 +333,55 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
     }
     section = section.child(rows);
     section.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_proxy_env_command;
+    use crate::domain::{ProxyEndpoint, RuntimeSettings};
+
+    #[test]
+    fn resolves_split_http_and_socks_endpoints_without_mixed_port() {
+        let runtime = RuntimeSettings {
+            system_proxy_services: vec!["Wi-Fi".into()],
+            system_proxy_endpoint: ProxyEndpoint {
+                host: "127.0.0.1".into(),
+                port: 7890,
+            },
+            system_proxy_socks_endpoint: Some(ProxyEndpoint {
+                host: "127.0.0.1".into(),
+                port: 7891,
+            }),
+            system_proxy_unified: false,
+        };
+        assert!(!runtime.supports_system_proxy());
+        assert_eq!(
+            resolve_proxy_env_command(Some(&runtime)).as_deref(),
+            Some(
+                "export https_proxy=http://127.0.0.1:7890 http_proxy=http://127.0.0.1:7890 all_proxy=socks5://127.0.0.1:7891"
+            )
+        );
+    }
+
+    #[test]
+    fn resolves_socks_only_and_disables_when_runtime_endpoints_missing() {
+        let socks_only = RuntimeSettings {
+            system_proxy_services: vec!["Wi-Fi".into()],
+            system_proxy_endpoint: ProxyEndpoint {
+                host: "127.0.0.1".into(),
+                port: 0,
+            },
+            system_proxy_socks_endpoint: Some(ProxyEndpoint {
+                host: "::1".into(),
+                port: 7891,
+            }),
+            system_proxy_unified: false,
+        };
+        assert!(!socks_only.supports_system_proxy());
+        assert_eq!(
+            resolve_proxy_env_command(Some(&socks_only)).as_deref(),
+            Some("export all_proxy=socks5://[::1]:7891")
+        );
+        assert_eq!(resolve_proxy_env_command(None), None);
+    }
 }

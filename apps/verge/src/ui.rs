@@ -896,6 +896,9 @@ impl UiState {
         if matches!(request, UiRequest::Profile(AppCommand::CheckTailscale)) {
             self.tailscale_status = crate::domain::TailscaleStatus::Unconfirmed;
         }
+        if matches!(request, UiRequest::Profile(AppCommand::GetRuntimeSettings)) {
+            self.runtime_settings = None;
+        }
         if let UiRequest::Runtime(RuntimeCommand::TestProxyDelay { proxy, .. }) = request {
             self.delay_pending.remove(proxy);
             self.delays.remove(proxy);

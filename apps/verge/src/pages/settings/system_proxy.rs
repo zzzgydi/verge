@@ -52,7 +52,12 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                             Switch::new("settings-system-proxy-toggle")
                                 .accessibility_label(tr(lang, "home.system_proxy"))
                                 .checked(enabled)
-                                .disabled(busy || (!enabled && runtime.is_none()))
+                                .disabled(
+                                    busy || (!enabled
+                                        && !runtime.as_ref().is_some_and(
+                                            crate::domain::RuntimeSettings::supports_system_proxy,
+                                        )),
+                                )
                                 .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                     this.dispatch(
                                         UiAction::SetSystemProxy { enabled: *checked },

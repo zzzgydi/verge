@@ -942,8 +942,7 @@ impl Backend {
                     &rule,
                 )?;
                 for profile in self.profiles.list() {
-                    self.profiles
-                        .preview_merge(&profile.id, &next_merge_yaml)?;
+                    self.profiles.preview_merge(&profile.id, &next_merge_yaml)?;
                 }
                 return Ok(AppCommandResult {
                     output: AppCommandOutput::PinRulePreview {
@@ -1143,9 +1142,7 @@ impl Backend {
                     rule: rule.clone(),
                 });
                 let mut summary = "Pinned connection rule".to_owned();
-                if changes_runtime
-                    && let Err(error) = self.synchronize_owned_proxy()
-                {
+                if changes_runtime && let Err(error) = self.synchronize_owned_proxy() {
                     self.log_app(
                         "error",
                         format!("固定分流规则后同步系统代理失败: {}", error.message),
@@ -1179,9 +1176,7 @@ impl Backend {
                 self.apply_merge_yaml(&undo.previous_merge_yaml, now)?;
                 self.last_pinned_rule = None;
                 let mut summary = "Undid last pinned rule".to_owned();
-                if changes_runtime
-                    && let Err(error) = self.synchronize_owned_proxy()
-                {
+                if changes_runtime && let Err(error) = self.synchronize_owned_proxy() {
                     self.log_app(
                         "error",
                         format!("撤销固定分流规则后同步系统代理失败: {}", error.message),
@@ -1278,7 +1273,11 @@ impl Backend {
             let engine = self.engine.as_mut().expect("engine was checked above");
             (
                 engine.runtime.mode().ok(),
-                engine.runtime.network_settings().ok().map(|s| s.tun_enabled),
+                engine
+                    .runtime
+                    .network_settings()
+                    .ok()
+                    .map(|s| s.tun_enabled),
             )
         };
         if let Some(tun_enabled) = live_tun {
@@ -1531,10 +1530,8 @@ impl Backend {
                 .iter()
                 .any(|rule| rule.action.system_proxy.is_some())
         {
-            crate::application::CommandPolicy.authorize(
-                command_context,
-                crate::domain::CommandRisk::PrivilegedWrite,
-            )?;
+            crate::application::CommandPolicy
+                .authorize(command_context, crate::domain::CommandRisk::PrivilegedWrite)?;
         }
         let current = self.profiles.network_settings()?;
         self.persist_imported_settings(&settings, Some(portable.apply_to(&current)))?;
@@ -1999,7 +1996,11 @@ impl Backend {
         }
     }
 
-    fn recent_logs(&mut self, level: Option<&str>, limit: usize) -> Result<Vec<LogEvent>, AppError> {
+    fn recent_logs(
+        &mut self,
+        level: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<LogEvent>, AppError> {
         const MAX_LOG_LIMIT: usize = 500;
         if limit == 0 || limit > MAX_LOG_LIMIT {
             return Err(AppError::new(
@@ -2099,6 +2100,16 @@ impl Backend {
                 network_scene_status: self.scene_engine.status(),
             },
             runtime_settings: self.runtime_settings_snapshot(),
+            global_script_enabled: self
+                .profiles
+                .script(None)
+                .ok()
+                .map(|script| script.active.is_some()),
+            active_profile_script_enabled: self
+                .profiles
+                .selected()
+                .and_then(|id| self.profiles.script(Some(id)).ok())
+                .map(|script| script.active.is_some()),
         };
         if self.config.channel.is_dev() {
             snapshot.capabilities.push("dev_instance_v1".into());
@@ -2108,24 +2119,34 @@ impl Backend {
         snapshot
     }
 
-    /// 当前选中配置对应的运行时设置（无选中配置时为 None）。
+    /// 当前选中配置对应的运行时监听端点（无选中配置或无任何有效监听端口时为 None）。
     fn runtime_settings_snapshot(&self) -> Option<RuntimeSettings> {
         let selected = self.profiles.selected()?;
-        let endpoint = self
-            .settings
-            .get()
-            .system_proxy
-            .endpoint(
-                self.profiles
-                    .system_proxy_mixed_endpoint(selected)
-                    .ok()?
-                    .port,
-            )
-            .ok()?;
+        let system_proxy = &self.settings.get().system_proxy;
+        let system_proxy_unified = self.profiles.system_proxy_mixed_endpoint(selected).is_ok();
+        let http_endpoint = self
+            .profiles
+            .system_proxy_endpoint(selected)
+            .ok()
+            .and_then(|endpoint| system_proxy.endpoint(endpoint.port).ok());
+        let socks_endpoint = self
+            .profiles
+            .system_proxy_socks_endpoint(selected)
+            .ok()
+            .flatten()
+            .and_then(|endpoint| system_proxy.endpoint(endpoint.port).ok());
+        if http_endpoint.is_none() && socks_endpoint.is_none() {
+            return None;
+        }
+        let system_proxy_endpoint = http_endpoint.unwrap_or_else(|| crate::domain::ProxyEndpoint {
+            host: system_proxy.host.clone(),
+            port: 0,
+        });
         Some(RuntimeSettings {
             system_proxy_services: self.system_proxy.managed_services().to_vec(),
-            system_proxy_endpoint: endpoint.clone(),
-            system_proxy_socks_endpoint: Some(endpoint),
+            system_proxy_endpoint,
+            system_proxy_socks_endpoint: socks_endpoint,
+            system_proxy_unified,
         })
     }
 }
@@ -2745,7 +2766,10 @@ fn infer_core_log_level(line: &crate::mihomo::CoreLogLine) -> &'static str {
     let lower = line.message.to_ascii_lowercase();
     if lower.contains("level=error") || lower.contains("level=fatal") || lower.contains("[error]") {
         "error"
-    } else if lower.contains("level=warning") || lower.contains("level=warn") || lower.contains("[warn") {
+    } else if lower.contains("level=warning")
+        || lower.contains("level=warn")
+        || lower.contains("[warn")
+    {
         "warning"
     } else if lower.contains("level=debug") || lower.contains("[debug]") {
         "debug"
@@ -2951,9 +2975,22 @@ fn handle_daemon_request(
         };
         *isolated_jobs += 1;
         let worker_tx = event_tx.clone();
-        let tailscale = backend.engine.as_ref()
-            .filter(|_| check_tailscale && backend.profiles.network_override_ref().is_some_and(|s| s.tailscale.enabled))
-            .map(|engine| (backend.config.internal_socket(), engine.supervisor.tailscale_monitor()));
+        let tailscale = backend
+            .engine
+            .as_ref()
+            .filter(|_| {
+                check_tailscale
+                    && backend
+                        .profiles
+                        .network_override_ref()
+                        .is_some_and(|s| s.tailscale.enabled)
+            })
+            .map(|engine| {
+                (
+                    backend.config.internal_socket(),
+                    engine.supervisor.tailscale_monitor(),
+                )
+            });
         std::thread::spawn(move || {
             let response = if check_tailscale {
                 UiResponse::Profile {
@@ -3050,8 +3087,7 @@ fn handle_daemon_request(
                 ..
             } => Some("proxies"),
             UiResponse::Profile {
-                request:
-                    AppCommand::PinConnectionRule { .. } | AppCommand::UpdateMergeConfig { .. },
+                request: AppCommand::PinConnectionRule { .. } | AppCommand::UpdateMergeConfig { .. },
                 ..
             } => Some("merge"),
             _ => None,
@@ -3095,8 +3131,7 @@ fn handle_daemon_request(
                     tray::send_response(server, merge_resp);
                 }
                 if backend.engine.is_some() {
-                    let rules_resp =
-                        backend.execute(UiRequest::Runtime(RuntimeCommand::ListRules));
+                    let rules_resp = backend.execute(UiRequest::Runtime(RuntimeCommand::ListRules));
                     if response_succeeded(&rules_resp) {
                         tray::send_response(server, rules_resp);
                     }
@@ -3226,27 +3261,19 @@ impl scenes::SceneActionTarget for Backend {
     fn set_mode(&mut self, mode: crate::domain::RunMode) -> Result<(), AppError> {
         use crate::application::RuntimeControl as _;
         let unavailable = self.runtime_unavailable();
-        let engine = self
-            .engine
-            .as_mut()
-            .ok_or(unavailable)?;
+        let engine = self.engine.as_mut().ok_or(unavailable)?;
         engine.runtime.set_mode(mode)
     }
 
     fn select_proxy(&mut self, group: &str, node: &str) -> Result<(), AppError> {
         use crate::application::RuntimeControl as _;
         let unavailable = self.runtime_unavailable();
-        let engine = self
-            .engine
-            .as_mut()
-            .ok_or(unavailable)?;
+        let engine = self.engine.as_mut().ok_or(unavailable)?;
         engine.runtime.select_proxy(group, node)
     }
 
     fn set_system_proxy(&mut self, enabled: bool) -> Result<(), AppError> {
-        if !enabled
-            && self.proxy_session.target.is_none()
-            && !self.system_proxy.recovery_pending()
+        if !enabled && self.proxy_session.target.is_none() && !self.system_proxy.recovery_pending()
         {
             return Ok(());
         }
@@ -3284,9 +3311,20 @@ fn probe_tailscale(
     monitor.watch(socket)?;
     // A direct probe of tsnet's local Quad100 service starts the lazy outbound.
     // Some nodes have no HTTP service. In that case rely on tsnet's state events.
-    let responded = match runtime.delay(crate::domain::TAILSCALE_PROXY, "http://100.100.100.100/", 5000) {
+    let responded = match runtime.delay(
+        crate::domain::TAILSCALE_PROXY,
+        "http://100.100.100.100/",
+        5000,
+    ) {
         Ok(_) => true,
-        Err(err) if matches!(err.code, ErrorCode::RequestTimeout | ErrorCode::ProxyDelayFailed) => false,
+        Err(err)
+            if matches!(
+                err.code,
+                ErrorCode::RequestTimeout | ErrorCode::ProxyDelayFailed
+            ) =>
+        {
+            false
+        }
         Err(err) => return Err(err),
     };
     let status = monitor.status(responded)?;
@@ -3378,9 +3416,9 @@ fn failed_response(request: UiRequest, error: AppError) -> UiResponse {
 }
 
 #[cfg(test)]
-mod runtime_tests;
-#[cfg(test)]
 mod cli_mcp_tests;
+#[cfg(test)]
+mod runtime_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4387,7 +4425,8 @@ mod tests {
         assert_eq!(cross_err.code, ErrorCode::InvalidInput);
 
         // Enabled profile script overriding config.rules must be rejected with Conflict.
-        let script_source = "function main(config) { config.rules = ['MATCH,PROXY']; return config; }";
+        let script_source =
+            "function main(config) { config.rules = ['MATCH,PROXY']; return config; }";
         backend
             .profiles
             .set_script(

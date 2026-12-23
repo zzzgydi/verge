@@ -51,6 +51,7 @@ impl TrayIndicator {
 pub enum TrayCommand {
     ShowMainWindow,
     SetSystemProxy { enabled: bool, request_id: u64 },
+    CopyProxyEnv,
     SetMode(RunMode),
     SelectProfile(ProfileId),
     SelectProxy { group: String, proxy: String },
@@ -73,6 +74,7 @@ pub struct TrayMenuState {
     pub language: String,
     pub system_proxy_enabled: bool,
     pub can_enable_system_proxy: bool,
+    pub proxy_env_command: Option<String>,
     pub mode: Option<RunMode>,
     pub profiles: Vec<(ProfileId, String)>,
     pub selected_profile: Option<ProfileId>,
@@ -397,6 +399,11 @@ fn menu_entries(state: &TrayMenuState) -> Vec<Entry> {
             state.system_proxy_enabled,
             can_change_proxy(state),
         ),
+        Entry::action(
+            tr(lang, "tray.copy_env"),
+            TrayCommand::CopyProxyEnv,
+            state.proxy_env_command.is_some(),
+        ),
         Entry::Separator,
         Entry::Submenu(
             tr(lang, "tray.open_directory").into(),
@@ -460,14 +467,17 @@ fn native_item(
     commands: &mut HashMap<String, TrayCommand>,
     checks: &mut Vec<(CheckMenuItem, bool)>,
     proxy_item: &mut Option<CheckMenuItem>,
+    copy_env_item: &mut Option<MenuItem>,
 ) -> Result<Box<dyn IsMenuItem>, AppError> {
     Ok(match entry {
         Entry::Separator => Box::new(PredefinedMenuItem::separator()),
         Entry::Submenu(label, children) => {
             let menu = Submenu::new(label, !children.is_empty());
             for entry in children {
-                menu.append(native_item(entry, commands, checks, proxy_item)?.as_ref())
-                    .map_err(tray_error)?;
+                menu.append(
+                    native_item(entry, commands, checks, proxy_item, copy_env_item)?.as_ref(),
+                )
+                .map_err(tray_error)?;
             }
             Box::new(menu)
         }
@@ -488,7 +498,11 @@ fn native_item(
                 }
                 Box::new(item)
             } else {
-                Box::new(MenuItem::new(label, *enabled, accelerator))
+                let item = MenuItem::new(label, *enabled, accelerator);
+                if matches!(command, Some(TrayCommand::CopyProxyEnv)) {
+                    *copy_env_item = Some(item.clone());
+                }
+                Box::new(item)
             };
             if let Some(command) = command {
                 commands.insert(item.id().as_ref().to_owned(), command.clone());
@@ -511,6 +525,7 @@ pub struct TrayService {
     clicked: Cell<bool>,
     shutting_down: Cell<bool>,
     proxy_item: RefCell<Option<CheckMenuItem>>,
+    copy_env_item: RefCell<Option<MenuItem>>,
     proxy_interaction: RefCell<ProxyInteraction>,
     tracking: RefCell<MenuTracking>,
     deferred_menu: RefCell<Option<Arc<TrayMenuState>>>,
@@ -687,6 +702,7 @@ impl TrayService {
             clicked: Cell::new(false),
             shutting_down: Cell::new(false),
             proxy_item: RefCell::new(None),
+            copy_env_item: RefCell::new(None),
             proxy_interaction: RefCell::new(ProxyInteraction::default()),
             tracking: RefCell::new(MenuTracking::default()),
             deferred_menu: RefCell::new(None),
@@ -695,6 +711,22 @@ impl TrayService {
         service.set_icon(TrayIndicator::None, Frame::REST)?;
         service.update(&TraySnapshot::default())?;
         Ok(service)
+    }
+
+    /// 使用 AppKit `NSPasteboard` 原生写入 macOS 系统剪贴板。
+    pub fn write_clipboard_text(text: &str) -> Result<(), AppError> {
+        use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+
+        let pasteboard = NSPasteboard::generalPasteboard();
+        pasteboard.clearContents();
+        let value = NSString::from_str(text);
+        // SAFETY: NSPasteboardTypeString is an immutable AppKit extern static constant.
+        let string_type = unsafe { NSPasteboardTypeString };
+        if pasteboard.setString_forType(&value, string_type) {
+            Ok(())
+        } else {
+            Err(tray_error("failed to write text to macOS pasteboard"))
+        }
     }
 
     pub fn update(&self, snapshot: &TraySnapshot) -> Result<(), AppError> {
@@ -746,10 +778,12 @@ impl TrayService {
         if rebuild && self.tracking.borrow().active {
             *self.deferred_menu.borrow_mut() = Some(desired.clone());
             self.update_proxy_item(desired);
+            self.update_copy_env_item(desired);
             if let Some(state) = self.state.borrow_mut().as_mut() {
                 let state = Arc::make_mut(state);
                 state.system_proxy_enabled = desired.system_proxy_enabled;
                 state.can_enable_system_proxy = desired.can_enable_system_proxy;
+                state.proxy_env_command = desired.proxy_env_command.clone();
             }
             return Ok(());
         }
@@ -759,14 +793,23 @@ impl TrayService {
             let mut commands = HashMap::new();
             let mut checks = Vec::new();
             let mut proxy_item = None;
+            let mut copy_env_item = None;
             for entry in menu_entries(desired) {
                 menu.append(
-                    native_item(&entry, &mut commands, &mut checks, &mut proxy_item)?.as_ref(),
+                    native_item(
+                        &entry,
+                        &mut commands,
+                        &mut checks,
+                        &mut proxy_item,
+                        &mut copy_env_item,
+                    )?
+                    .as_ref(),
                 )
                 .map_err(tray_error)?;
             }
             *self.checks.borrow_mut() = checks;
             *self.proxy_item.borrow_mut() = proxy_item;
+            *self.copy_env_item.borrow_mut() = copy_env_item;
             // Keep the menu attached between clicks. AppKit can then open it on the
             // active full-screen Space without a hit-testing overlay or a second click.
             // SAFETY: muda owns this NSMenu for the lifetime of menu. setMenu retains it.
@@ -777,6 +820,7 @@ impl TrayService {
         }
         if changed || rebuild {
             self.update_proxy_item(desired);
+            self.update_copy_env_item(desired);
         }
         *self.state.borrow_mut() = Some(desired.clone());
         Ok(())
@@ -829,6 +873,14 @@ impl TrayService {
             item.set_text(tr(lang, "tray.system_proxy"));
             item.set_enabled(!pending && can_change_proxy(state));
             item.set_checked(interaction.displayed_enabled(state.system_proxy_enabled));
+        }
+    }
+
+    fn update_copy_env_item(&self, state: &TrayMenuState) {
+        if let Some(item) = self.copy_env_item.borrow().as_ref() {
+            let lang = Lang::from_code(&state.language);
+            item.set_text(tr(lang, "tray.copy_env"));
+            item.set_enabled(state.proxy_env_command.is_some());
         }
     }
 
@@ -1272,5 +1324,49 @@ mod tests {
             matches!(&menu_entries(&state)[2], Entry::Submenu(title, _) if title == "出站模式（内核未运行）")
         );
         assert!(matches!(&menu_entries(&state)[5], Entry::Submenu(title, _) if title == "代理"));
+    }
+
+    #[test]
+    fn copy_proxy_env_item_tracks_port_availability_and_locale() {
+        let mut state = TrayMenuState {
+            language: "en".into(),
+            ..Default::default()
+        };
+        let initial = state.clone();
+        assert!(matches!(
+            &menu_entries(&state)[8],
+            Entry::Item {
+                label,
+                command: Some(TrayCommand::CopyProxyEnv),
+                checked: None,
+                enabled: false,
+            } if label == "Copy Proxy Env"
+        ));
+
+        state.proxy_env_command = Some(
+            "export https_proxy=http://127.0.0.1:7897 http_proxy=http://127.0.0.1:7897 all_proxy=socks5://127.0.0.1:7897"
+                .into(),
+        );
+        assert!(state.same_structure(&initial));
+        assert!(matches!(
+            &menu_entries(&state)[8],
+            Entry::Item {
+                label,
+                command: Some(TrayCommand::CopyProxyEnv),
+                checked: None,
+                enabled: true,
+            } if label == "Copy Proxy Env"
+        ));
+
+        state.language = "zh-CN".into();
+        assert!(matches!(
+            &menu_entries(&state)[8],
+            Entry::Item {
+                label,
+                command: Some(TrayCommand::CopyProxyEnv),
+                checked: None,
+                enabled: true,
+            } if label == "复制代理环境变量"
+        ));
     }
 }

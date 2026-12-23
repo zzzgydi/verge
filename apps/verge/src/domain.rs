@@ -724,11 +724,25 @@ pub enum HelperStatus {
     Incompatible { message: String },
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeSettings {
     pub system_proxy_services: Vec<String>,
     pub system_proxy_endpoint: ProxyEndpoint,
     pub system_proxy_socks_endpoint: Option<ProxyEndpoint>,
+    /// 当前生效配置是否提供 macOS 统一系统代理所需的非零 `mixed-port`。
+    #[serde(default = "default_true")]
+    pub system_proxy_unified: bool,
+}
+
+impl RuntimeSettings {
+    /// 仅在存在非零 `mixed-port` 时允许开启统一系统代理。
+    pub fn supports_system_proxy(&self) -> bool {
+        self.system_proxy_unified && self.system_proxy_endpoint.port > 0
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -788,7 +802,7 @@ pub struct RuleEntry {
     pub size: i64,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
     Proxy,

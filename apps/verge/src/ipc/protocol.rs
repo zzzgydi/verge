@@ -82,6 +82,10 @@ pub struct InitialSnapshot {
     pub selected_profile: Option<ProfileId>,
     pub application_settings: ApplicationSettingsSnapshot,
     pub runtime_settings: Option<RuntimeSettings>,
+    #[serde(default)]
+    pub global_script_enabled: Option<bool>,
+    #[serde(default)]
+    pub active_profile_script_enabled: Option<bool>,
 }
 
 impl Default for InitialSnapshot {
@@ -97,6 +101,8 @@ impl Default for InitialSnapshot {
                 network_scene_status: Default::default(),
             },
             runtime_settings: None,
+            global_script_enabled: None,
+            active_profile_script_enabled: None,
         }
     }
 }

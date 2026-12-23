@@ -178,7 +178,10 @@ impl TrayState {
                     .as_ref()
                     .is_some_and(SystemProxyState::unified_enabled),
                 can_enable_system_proxy: backend.engine.is_some()
-                    && backend.runtime_settings_snapshot().is_some(),
+                    && backend
+                        .runtime_settings_snapshot()
+                        .is_some_and(|settings| settings.supports_system_proxy()),
+                proxy_env_command: proxy_env_command_for_backend(backend),
                 can_restart_application: current_app_bundle().is_some(),
                 mode: self.mode,
                 profiles: backend
@@ -296,6 +299,23 @@ pub(super) fn execute_inner(
         TrayCommand::SetSystemProxy { enabled, .. } => {
             UiRequest::SystemProxy(SystemProxyCommand::SetEnabled { enabled })
         }
+        TrayCommand::CopyProxyEnv => {
+            let lang = crate::i18n::Lang::from_code(&backend.settings.get().language);
+            let command = proxy_env_command_for_backend(backend).ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::ValidationFailed,
+                    crate::i18n::tr(lang, "proxy_env.unavailable"),
+                )
+            })?;
+            crate::platform::TrayService::write_clipboard_text(&command)?;
+            backend.log_app("info", format!("已复制代理环境变量: {command}"));
+            let title = crate::identity::AppChannel::current().name();
+            let message = crate::i18n::tr(lang, "proxy_env.copied").to_owned();
+            std::thread::spawn(move || {
+                let _ = crate::platform::MacNotifier::new(ProcessRunner).notify(title, &message);
+            });
+            return Ok(None);
+        }
 
         TrayCommand::OpenDirectory(directory) => {
             let path = backend.config.data_dir.join(match directory {
@@ -376,6 +396,13 @@ pub(super) fn changes_menu(request: &UiRequest) -> bool {
         ),
         UiRequest::Profile(command) => command.risk() != crate::domain::CommandRisk::ReadOnly,
     }
+}
+
+fn proxy_env_command_for_backend(backend: &Backend) -> Option<String> {
+    backend
+        .runtime_settings_snapshot()
+        .as_ref()
+        .and_then(crate::format::proxy_env_command_for_runtime)
 }
 
 #[cfg(test)]
@@ -545,5 +572,117 @@ mod tests {
         assert!(changes_menu(&UiRequest::SystemProxy(
             SystemProxyCommand::SetEnabled { enabled: false }
         )));
+    }
+
+    #[test]
+    fn tray_proxy_env_command_tracks_profile_ports_and_rejects_unavailable_copy() {
+        let (mut backend, directory) = super::super::tests::test_backend("tray-proxy-env");
+        let (server, _) = IpcServer::bind(&PathBuf::from(format!(
+            "/tmp/verge-tray-proxy-env-{}.sock",
+            std::process::id()
+        )))
+        .unwrap();
+        assert_eq!(proxy_env_command_for_backend(&backend), None);
+        let error = execute_inner(&mut backend, &server, TrayCommand::CopyProxyEnv).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationFailed);
+
+        let mixed_id = crate::domain::ProfileId::parse("mixed-env").unwrap();
+        backend
+            .profiles
+            .import(
+                crate::domain::Profile::new(
+                    mixed_id.clone(),
+                    "Mixed",
+                    ProfileSource::Local,
+                    crate::domain::UpdatePolicy::Manual,
+                    100,
+                    None,
+                )
+                .unwrap(),
+                "mixed-port: 7897\n",
+            )
+            .unwrap();
+        backend.profiles.select(&mixed_id).unwrap();
+        assert_eq!(
+            proxy_env_command_for_backend(&backend).as_deref(),
+            Some(
+                "export https_proxy=http://127.0.0.1:7897 http_proxy=http://127.0.0.1:7897 all_proxy=socks5://127.0.0.1:7897"
+            )
+        );
+
+        let split_id = crate::domain::ProfileId::parse("split-env").unwrap();
+        backend
+            .profiles
+            .import(
+                crate::domain::Profile::new(
+                    split_id.clone(),
+                    "Split",
+                    ProfileSource::Local,
+                    crate::domain::UpdatePolicy::Manual,
+                    100,
+                    None,
+                )
+                .unwrap(),
+                "mixed-port: 0\nport: 7890\nsocks-port: 7891\n",
+            )
+            .unwrap();
+        backend.profiles.select(&split_id).unwrap();
+        assert_eq!(
+            proxy_env_command_for_backend(&backend).as_deref(),
+            Some(
+                "export https_proxy=http://127.0.0.1:7890 http_proxy=http://127.0.0.1:7890 all_proxy=socks5://127.0.0.1:7891"
+            )
+        );
+
+        let mut state = TrayState::new();
+        let (tx, rx) = mpsc::sync_channel(1);
+        state.publish(&backend, |snapshot| tx.send(snapshot).unwrap());
+        let snapshot = rx.recv().unwrap();
+        assert_eq!(
+            snapshot.menu.proxy_env_command.as_deref(),
+            Some(
+                "export https_proxy=http://127.0.0.1:7890 http_proxy=http://127.0.0.1:7890 all_proxy=socks5://127.0.0.1:7891"
+            )
+        );
+        assert!(!snapshot.menu.can_enable_system_proxy);
+        let split_runtime = backend.runtime_settings_snapshot().unwrap();
+        assert!(!split_runtime.supports_system_proxy());
+        assert_eq!(
+            crate::pages::settings::network::resolve_proxy_env_command(Some(&split_runtime))
+                .as_deref(),
+            proxy_env_command_for_backend(&backend).as_deref()
+        );
+
+        let no_port_id = crate::domain::ProfileId::parse("no-port-env").unwrap();
+        backend
+            .profiles
+            .import(
+                crate::domain::Profile::new(
+                    no_port_id.clone(),
+                    "NoPort",
+                    ProfileSource::Local,
+                    crate::domain::UpdatePolicy::Manual,
+                    100,
+                    None,
+                )
+                .unwrap(),
+                "mixed-port: 0
+mode: rule
+",
+            )
+            .unwrap();
+        backend.profiles.select(&no_port_id).unwrap();
+        assert!(backend.runtime_settings_snapshot().is_none());
+        assert_eq!(proxy_env_command_for_backend(&backend), None);
+        assert_eq!(
+            crate::pages::settings::network::resolve_proxy_env_command(
+                backend.runtime_settings_snapshot().as_ref()
+            ),
+            None
+        );
+
+        server.shutdown();
+        drop(backend);
+        let _ = fs::remove_dir_all(directory);
     }
 }
