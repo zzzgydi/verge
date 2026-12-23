@@ -1,5 +1,6 @@
 //! Bounded realtime telemetry entities updated without directly notifying `MainView`.
 mod chart;
+use super::number_flow::{NumberFlowState, render_number_flow};
 use crate::appearance::{self, metrics};
 use crate::ui::{CoreStatus, Page, UiState};
 use crate::view::MainView;
@@ -14,6 +15,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use std::collections::VecDeque;
+#[cfg(not(test))]
+use std::time::Instant;
 
 const HISTORY_SAMPLES: usize = 40;
 const MAX_NESTED_ROUTE_DEPTH: usize = 16;
@@ -424,28 +427,7 @@ impl Render for Telemetry {
             .gap(px(6.))
             .child(
                 h_flex()
-                    .h(px(20.))
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .child(tr(lang, "home.traffic")),
-                    )
-                    .child(
-                        div()
-                            .px_2()
-                            .py(px(1.))
-                            .rounded(px(5.))
-                            .bg(cx.theme().muted)
-                            .text_size(px(11.))
-                            .font_medium()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(tr(lang, "home.samples")),
-                    ),
-            )
-            .child(
-                h_flex()
+                    .items_center()
                     .justify_between()
                     .gap_2()
                     .text_xs()
@@ -558,7 +540,20 @@ pub struct TelemetryKpiStrip {
     lang: Lang,
     primary_latency: PrimaryLatencyState,
     compact: bool,
+    on_home: bool,
+    window_active: bool,
+    snap_next_render: bool,
+    #[cfg(not(test))]
+    epoch: Instant,
+    download_flow: NumberFlowState,
+    upload_flow: NumberFlowState,
+    latency_flow: NumberFlowState,
+    connections_flow: NumberFlowState,
     _telemetry_subscription: Subscription,
+    #[cfg(test)]
+    test_time_offset_ms: f64,
+    #[cfg(test)]
+    frames_requested: usize,
 }
 
 impl TelemetryKpiStrip {
@@ -567,14 +562,74 @@ impl TelemetryKpiStrip {
         view: WeakEntity<MainView>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let subscription = cx.observe(&telemetry, |_, _, cx| cx.notify());
+        let subscription = cx.observe(&telemetry, |this, _, cx| {
+            if !this.on_home {
+                this.snap_all();
+                return;
+            }
+            cx.notify();
+        });
         Self {
             telemetry,
             view,
             lang: Lang::En,
             primary_latency: PrimaryLatencyState::Unavailable,
             compact: false,
+            on_home: true,
+            window_active: true,
+            snap_next_render: false,
+            #[cfg(not(test))]
+            epoch: Instant::now(),
+            download_flow: NumberFlowState::new(),
+            upload_flow: NumberFlowState::new(),
+            latency_flow: NumberFlowState::new(),
+            connections_flow: NumberFlowState::new(),
             _telemetry_subscription: subscription,
+            #[cfg(test)]
+            test_time_offset_ms: 0.0,
+            #[cfg(test)]
+            frames_requested: 0,
+        }
+    }
+
+    fn now_ms(&self) -> f64 {
+        #[cfg(test)]
+        {
+            self.test_time_offset_ms
+        }
+        #[cfg(not(test))]
+        {
+            self.epoch.elapsed().as_secs_f64() * 1000.0
+        }
+    }
+
+    fn snap_all(&mut self) -> bool {
+        self.download_flow.snap_to_target()
+            | self.upload_flow.snap_to_target()
+            | self.latency_flow.snap_to_target()
+            | self.connections_flow.snap_to_target()
+    }
+
+    pub fn set_on_home(&mut self, on_home: bool, cx: &mut Context<Self>) {
+        if self.on_home == on_home {
+            return;
+        }
+        self.on_home = on_home;
+        if !on_home {
+            self.snap_next_render = true;
+            if self.snap_all() {
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn set_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.window_active == active {
+            return;
+        }
+        self.window_active = active;
+        if !active && self.snap_all() {
+            cx.notify();
         }
     }
 
@@ -583,14 +638,24 @@ impl TelemetryKpiStrip {
         lang: Lang,
         primary_latency: PrimaryLatencyState,
         compact: bool,
+        on_home: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.lang == lang && self.primary_latency == primary_latency && self.compact == compact {
+        if self.lang == lang
+            && self.primary_latency == primary_latency
+            && self.compact == compact
+            && self.on_home == on_home
+        {
             return;
         }
         self.lang = lang;
         self.primary_latency = primary_latency;
         self.compact = compact;
+        self.on_home = on_home;
+        if !on_home {
+            self.snap_next_render = true;
+            self.snap_all();
+        }
         cx.notify();
     }
 
@@ -598,50 +663,134 @@ impl TelemetryKpiStrip {
     pub(crate) fn primary_latency_state(&self) -> &PrimaryLatencyState {
         &self.primary_latency
     }
+
+    #[cfg(test)]
+    pub(crate) fn advance_test_clock_ms(&mut self, delta_ms: f64) {
+        self.test_time_offset_ms += delta_ms;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_animating(&self) -> bool {
+        self.download_flow.is_animating()
+            || self.upload_flow.is_animating()
+            || self.latency_flow.is_animating()
+            || self.connections_flow.is_animating()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn frames_requested(&self) -> usize {
+        self.frames_requested
+    }
+
+    #[cfg(test)]
+    pub(crate) fn download_flow(&self) -> &NumberFlowState {
+        &self.download_flow
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connections_flow(&self) -> &NumberFlowState {
+        &self.connections_flow
+    }
 }
 
 impl Render for TelemetryKpiStrip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.lang;
-        let snapshot = self.telemetry.read(cx);
-        let down_rate = snapshot
-            .latest_download()
-            .map_or_else(|| "—".into(), format::rate);
-        let up_rate = snapshot
-            .latest_upload()
-            .map_or_else(|| "—".into(), format::rate);
-        let totals = snapshot.totals();
-        let down_sub = format!(
-            "{} {} · {} {}",
-            tr(lang, "home.kpi_total"),
-            totals.map_or_else(|| "—".into(), |(down, _)| format::bytes(down)),
-            tr(lang, "home.kpi_peak"),
-            snapshot
-                .download_peak()
-                .map_or_else(|| "—".into(), format::rate),
-        );
-        let up_sub = format!(
-            "{} {} · {} {}",
-            tr(lang, "home.kpi_total"),
-            totals.map_or_else(|| "—".into(), |(_, up)| format::bytes(up)),
-            tr(lang, "home.kpi_peak"),
-            snapshot
-                .upload_peak()
-                .map_or_else(|| "—".into(), format::rate),
-        );
-        let connections_value = snapshot
-            .connections()
-            .map_or_else(|| "—".into(), |count| count.to_string());
-        let memory_sub = format!(
-            "{} {}",
-            tr(lang, "home.core_memory"),
-            snapshot
-                .memory_inuse()
-                .map_or_else(|| "—".into(), format::bytes),
-        );
+        let (
+            down_raw,
+            up_raw,
+            down_rate,
+            up_rate,
+            down_sub,
+            up_sub,
+            conn_raw,
+            connections_value,
+            memory_sub,
+        ) = {
+            let snapshot = self.telemetry.read(cx);
+            let down_raw = snapshot.latest_download();
+            let up_raw = snapshot.latest_upload();
+            let down_rate = down_raw.map_or_else(|| "—".into(), format::rate);
+            let up_rate = up_raw.map_or_else(|| "—".into(), format::rate);
+            let totals = snapshot.totals();
+            let down_sub = format!(
+                "{} {} · {} {}",
+                tr(lang, "home.kpi_total"),
+                totals.map_or_else(|| "—".into(), |(down, _)| format::bytes(down)),
+                tr(lang, "home.kpi_peak"),
+                snapshot
+                    .download_peak()
+                    .map_or_else(|| "—".into(), format::rate),
+            );
+            let up_sub = format!(
+                "{} {} · {} {}",
+                tr(lang, "home.kpi_total"),
+                totals.map_or_else(|| "—".into(), |(_, up)| format::bytes(up)),
+                tr(lang, "home.kpi_peak"),
+                snapshot
+                    .upload_peak()
+                    .map_or_else(|| "—".into(), format::rate),
+            );
+            let conn_raw = snapshot.connections();
+            let connections_value = conn_raw.map_or_else(|| "—".into(), |count| count.to_string());
+            let memory_sub = format!(
+                "{} {}",
+                tr(lang, "home.core_memory"),
+                snapshot
+                    .memory_inuse()
+                    .map_or_else(|| "—".into(), format::bytes),
+            );
+            (
+                down_raw,
+                up_raw,
+                down_rate,
+                up_rate,
+                down_sub,
+                up_sub,
+                conn_raw,
+                connections_value,
+                memory_sub,
+            )
+        };
 
         let (latency_value, latency_sub, latency_color) =
             format_primary_latency(&self.primary_latency, lang, cx);
+        let latency_mag = match self.primary_latency {
+            PrimaryLatencyState::Measured { delay_ms, .. } => Some(f64::from(delay_ms)),
+            _ => None,
+        };
+
+        let window_active = window.is_window_active();
+        self.window_active = window_active;
+        let snap_reentry = std::mem::take(&mut self.snap_next_render);
+        let animate = self.on_home && window_active && !cx.reduce_motion() && !snap_reentry;
+        let now_ms = self.now_ms();
+
+        self.download_flow
+            .set_target(&down_rate, down_raw.map(|v| v as f64), now_ms, animate);
+        self.upload_flow
+            .set_target(&up_rate, up_raw.map(|v| v as f64), now_ms, animate);
+        self.latency_flow
+            .set_target(&latency_value, latency_mag, now_ms, animate);
+        self.connections_flow.set_target(
+            &connections_value,
+            conn_raw.map(|v| v as f64),
+            now_ms,
+            animate,
+        );
+
+        let pause_motion = !animate;
+        let any_animating = self.download_flow.sample(now_ms, pause_motion)
+            | self.upload_flow.sample(now_ms, pause_motion)
+            | self.latency_flow.sample(now_ms, pause_motion)
+            | self.connections_flow.sample(now_ms, pause_motion);
+        if any_animating {
+            #[cfg(test)]
+            {
+                self.frames_requested += 1;
+            }
+            window.request_animation_frame();
+        }
 
         let hairline = cx
             .theme()
@@ -649,13 +798,21 @@ impl Render for TelemetryKpiStrip {
             .opacity(if cx.theme().is_dark() { 0.85 } else { 0.9 });
         let chart_1 = cx.theme().chart_1;
         let chart_2 = cx.theme().chart_2;
+        let mono_font = cx.theme().mono_font_family.clone();
 
         let download_cell = kpi_cell(
             "home-kpi-download",
             Some((IconName::ArrowDown, chart_1)),
             tr(lang, "home.tile.download"),
-            down_rate,
-            chart_1,
+            &down_rate,
+            render_number_flow(
+                &self.download_flow,
+                mono_font.clone(),
+                px(28.),
+                px(36.),
+                chart_1,
+                window,
+            ),
             down_sub,
             cx,
         );
@@ -663,8 +820,15 @@ impl Render for TelemetryKpiStrip {
             "home-kpi-upload",
             Some((IconName::ArrowUp, chart_2)),
             tr(lang, "home.tile.upload"),
-            up_rate,
-            chart_2,
+            &up_rate,
+            render_number_flow(
+                &self.upload_flow,
+                mono_font.clone(),
+                px(28.),
+                px(36.),
+                chart_2,
+                window,
+            ),
             up_sub,
             cx,
         );
@@ -672,8 +836,15 @@ impl Render for TelemetryKpiStrip {
             "home-kpi-latency",
             None,
             tr(lang, "home.primary_latency"),
-            latency_value,
-            latency_color,
+            &latency_value,
+            render_number_flow(
+                &self.latency_flow,
+                mono_font.clone(),
+                px(28.),
+                px(36.),
+                latency_color,
+                window,
+            ),
             latency_sub,
             cx,
         );
@@ -684,8 +855,15 @@ impl Render for TelemetryKpiStrip {
             "home-kpi-connections",
             None,
             tr(lang, "home.active_connections"),
-            connections_value,
-            cx.theme().foreground,
+            &connections_value,
+            render_number_flow(
+                &self.connections_flow,
+                mono_font,
+                px(28.),
+                px(36.),
+                cx.theme().foreground,
+                window,
+            ),
             memory_sub,
             cx,
         )
@@ -764,22 +942,24 @@ fn kpi_cell(
     id: &'static str,
     icon: Option<(IconName, Hsla)>,
     label: &'static str,
-    value: String,
-    value_color: Hsla,
+    value_text: &str,
+    value_element: AnyElement,
     subtitle: String,
     cx: &App,
 ) -> Stateful<Div> {
     let tooltip_subtitle = subtitle.clone();
-    let aria_text = format!("{label}: {value} ({subtitle})");
+    let aria_text = format!("{label}: {value_text} ({subtitle})");
     v_flex()
         .id(id)
         .debug_selector(move || id.into())
         .aria_label(aria_text)
         .flex_1()
         .min_w_0()
+        .min_h(px(metrics::OVERVIEW_KPI_MIN_HEIGHT))
+        .justify_center()
         .px(px(20.))
-        .py(px(14.))
-        .gap(px(4.))
+        .py(px(20.))
+        .gap(px(6.))
         .child(
             h_flex()
                 .h(px(16.))
@@ -793,17 +973,7 @@ fn kpi_cell(
                 })
                 .child(label),
         )
-        .child(
-            div()
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_size(px(26.))
-                .line_height(px(32.))
-                .font_semibold()
-                .font_features(appearance::tabular_nums())
-                .truncate()
-                .text_color(value_color)
-                .child(value),
-        )
+        .child(value_element)
         .child(
             div()
                 .id((id, 1usize))

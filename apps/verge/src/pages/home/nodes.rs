@@ -109,7 +109,7 @@ pub(crate) fn horizontal_segment_radii(
     }
 }
 
-fn lerp_hsla(from: Hsla, to: Hsla, t: f32) -> Hsla {
+pub(crate) fn lerp_hsla(from: Hsla, to: Hsla, t: f32) -> Hsla {
     let t = t.clamp(0.0, 1.0);
     let a = from.to_rgb();
     let b = to.to_rgb();
@@ -122,7 +122,7 @@ fn lerp_hsla(from: Hsla, to: Hsla, t: f32) -> Hsla {
     .into()
 }
 
-fn scale_shadows(shadows: Vec<BoxShadow>, factor: f32) -> Vec<BoxShadow> {
+pub(crate) fn scale_shadows(shadows: Vec<BoxShadow>, factor: f32) -> Vec<BoxShadow> {
     let factor = factor.clamp(0.0, 1.0);
     shadows
         .into_iter()
@@ -134,11 +134,11 @@ fn scale_shadows(shadows: Vec<BoxShadow>, factor: f32) -> Vec<BoxShadow> {
 }
 
 #[derive(Debug, Default, PartialEq)]
-pub(super) struct NodeSummary {
-    pub(super) low: usize,
-    pub(super) slow: usize,
-    pub(super) failed: usize,
-    pub(super) untested: usize,
+pub(crate) struct NodeSummary {
+    pub(crate) low: usize,
+    pub(crate) slow: usize,
+    pub(crate) failed: usize,
+    pub(crate) untested: usize,
 }
 
 fn is_non_node_kind(kind: &str) -> bool {
@@ -211,24 +211,62 @@ impl NodeSummary {
         summary
     }
 
-    pub(super) fn total(&self) -> usize {
+    pub(crate) fn from_group(
+        snapshot: &ProxySnapshot,
+        group_index: usize,
+        delays: &HashMap<String, u32>,
+        errors: &HashMap<String, crate::domain::AppError>,
+        tailscale: Option<&TailscaleSettings>,
+    ) -> Self {
+        let Some(entry) = snapshot.groups.get(group_index) else {
+            return Self::default();
+        };
+        let groups: HashSet<&str> = snapshot.groups.iter().map(|g| g.name.as_str()).collect();
+        let mut seen: HashSet<&str> = HashSet::with_capacity(entry.members.len());
+        let mut summary = Self::default();
+        for member in &entry.members {
+            if !seen.insert(member.as_str()) {
+                continue;
+            }
+            let Some(node) = snapshot.proxies.get(member) else {
+                continue;
+            };
+            if node.hidden
+                || groups.contains(member.as_str())
+                || is_non_node_kind(&node.kind)
+                || tailscale_outbound_mode(member, node, tailscale)
+                    == TailscaleOutboundMode::TailnetOnly
+            {
+                continue;
+            }
+            let delay = if errors.contains_key(member) {
+                Some(0)
+            } else {
+                delays.get(member).copied().or(node.delay)
+            };
+            match delay {
+                Some(0) => summary.failed += 1,
+                Some(1..200) => summary.low += 1,
+                Some(_) => summary.slow += 1,
+                None => summary.untested += 1,
+            }
+        }
+        summary
+    }
+
+    pub(crate) fn total(&self) -> usize {
         self.low + self.slow + self.failed + self.untested
     }
 
-    fn percent(&self, count: usize) -> usize {
+    pub(crate) fn percent(&self, count: usize) -> usize {
         let total = self.total();
         (count * 100 + total / 2).checked_div(total).unwrap_or(0)
     }
 }
 
-fn tier_colors(cx: &App) -> [Hsla; 4] {
-    let dark = cx.theme().is_dark();
-    [
-        cx.theme().success,
-        cx.theme().warning,
-        cx.theme().danger,
-        appearance::delay_neutral(cx).opacity(if dark { 0.58 } else { 0.48 }),
-    ]
+pub(crate) fn tier_colors(cx: &App) -> [Hsla; 4] {
+    let colors = appearance::delay_bar_colors(cx);
+    [colors.low, colors.slow, colors.failed, colors.untested]
 }
 
 pub(super) fn render_pillar(
@@ -582,7 +620,7 @@ fn render_popover(
                                 .ghost()
                                 .h(px(20.))
                                 .label(tr(lang, "home.all_proxies"))
-                                .icon(IconName::ChevronRight)
+                                .child(Icon::new(IconName::ChevronRight).xsmall())
                                 .accessibility_label(tr(lang, "proxies.title"))
                                 .tooltip(tr(lang, "proxies.title"))
                                 .on_click(cx.listener(|this, _, _, cx| {
