@@ -367,6 +367,7 @@ impl Service {
         };
         let profile_id = context.profiles.selected().map(|id| id.as_str().to_owned());
         let preferred_groups = context.profiles.primary_route_groups();
+        let tailscale_exit_nodes = context.profiles.tailscale_exit_nodes();
         let shared = self.state.clone();
         let epoch = self.epoch.clone();
         let directory = self.directory.clone();
@@ -382,6 +383,7 @@ impl Service {
                     now(),
                     profile_id,
                     &preferred_groups,
+                    &tailscale_exit_nodes,
                     |snapshot, mode| context.baseline(snapshot, mode),
                     || {
                         {

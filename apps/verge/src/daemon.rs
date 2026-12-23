@@ -1892,8 +1892,9 @@ impl Backend {
         let RuntimeCommandOutput::ProxyGroups(snapshot) = &mut result.output else {
             return;
         };
-        if let Ok(order) = self.profiles.proxy_group_order() {
-            let indices: std::collections::HashMap<_, _> = order
+        if let Ok(meta) = self.profiles.proxy_snapshot_metadata() {
+            let indices: std::collections::HashMap<_, _> = meta
+                .group_order
                 .iter()
                 .enumerate()
                 .map(|(i, name)| (name.as_str(), i))
@@ -1904,6 +1905,7 @@ impl Backend {
                     .copied()
                     .unwrap_or(usize::MAX)
             });
+            crate::domain::apply_tailscale_exit_nodes(snapshot, &meta.tailscale_exit_nodes);
         }
     }
 

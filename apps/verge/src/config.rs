@@ -24,6 +24,12 @@ pub(crate) fn restore_runtime_artifact(path: &Path, bytes: &[u8]) -> Result<(), 
 }
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProxySnapshotMetadata {
+    pub group_order: Vec<String>,
+    pub tailscale_exit_nodes: std::collections::HashMap<String, bool>,
+}
+
 const MANIFEST_VERSION: u32 = 1;
 const SETTINGS_VERSION: u32 = 1;
 // Includes JSON escaping of the permitted 64 KiB PAC script and the AI section.
@@ -865,18 +871,40 @@ impl FileProfileStore {
 
     /// Preserve the proxy-group order declared by the selected source and Merge config.
     pub fn proxy_group_order(&self) -> Result<Vec<String>, AppError> {
+        Ok(self.proxy_snapshot_metadata()?.group_order)
+    }
+
+    /// Extract declared group ordering and Tailscale `exit-node` metadata from the active config.
+    pub fn proxy_snapshot_metadata(&self) -> Result<ProxySnapshotMetadata, AppError> {
         let Some(id) = self.selected() else {
-            return Ok(Vec::new());
+            return Ok(ProxySnapshotMetadata::default());
         };
         let value = self.effective_value(id)?;
-        Ok(value
+        let group_order = value
             .get("proxy-groups")
             .and_then(serde_yaml::Value::as_sequence)
             .into_iter()
             .flatten()
             .filter_map(|group| group.get("name").and_then(serde_yaml::Value::as_str))
             .map(str::to_owned)
-            .collect())
+            .collect();
+        let tailscale_exit_nodes = tailscale::exit_node_map(&value);
+        Ok(ProxySnapshotMetadata {
+            group_order,
+            tailscale_exit_nodes,
+        })
+    }
+
+    /// Read Tailscale `exit-node` configuration for the running config, falling back to effective YAML.
+    pub(crate) fn tailscale_exit_nodes(&self) -> std::collections::HashMap<String, bool> {
+        if let Ok(bytes) = self.runtime_bytes()
+            && let Ok(yaml) = serde_yaml::from_slice::<serde_yaml::Value>(&bytes)
+        {
+            return tailscale::exit_node_map(&yaml);
+        }
+        self.proxy_snapshot_metadata()
+            .map(|meta| meta.tailscale_exit_nodes)
+            .unwrap_or_default()
     }
 
     /// Preferred proxy group ordering for Auto Smart Failover in Rule mode:
@@ -2507,10 +2535,9 @@ pub(crate) mod tests {
         // Re-pinning github.com to DIRECT replaces the older PROXY entry and moves it to index 0.
         let replaced = upsert_pinned_rule(&second, "DOMAIN-SUFFIX,github.com,DIRECT").unwrap();
         let merge: MergeConfig = serde_yaml::from_str(&replaced).unwrap();
-        let source: serde_yaml::Value = serde_yaml::from_str(
-            "rules:\n  - DOMAIN-SUFFIX,example.com,PROXY\n  - MATCH,PROXY\n",
-        )
-        .unwrap();
+        let source: serde_yaml::Value =
+            serde_yaml::from_str("rules:\n  - DOMAIN-SUFFIX,example.com,PROXY\n  - MATCH,PROXY\n")
+                .unwrap();
         let applied = apply_merge(&source, &merge).unwrap();
         let rules: Vec<&str> = applied["rules"]
             .as_sequence()
@@ -2529,7 +2556,8 @@ pub(crate) mod tests {
         );
 
         // Existing rules Override must not wipe a newly pinned rule.
-        let with_override = "rules:\n  - key: rules\n    op: override\n    value:\n      - MATCH,PROXY\n";
+        let with_override =
+            "rules:\n  - key: rules\n    op: override\n    value:\n      - MATCH,PROXY\n";
         let after_override =
             upsert_pinned_rule(with_override, "IP-CIDR,1.1.1.1/32,DIRECT,no-resolve").unwrap();
         let override_merge: MergeConfig = serde_yaml::from_str(&after_override).unwrap();

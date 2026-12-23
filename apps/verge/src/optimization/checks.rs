@@ -1,11 +1,15 @@
 use super::*;
 use crate::{
     config::FileProfileStore,
-    domain::{ProxyGroup, ProxySnapshot, RunMode, SystemProxyState, SystemProxyTarget},
+    domain::{
+        ProxyGroup, ProxySnapshot, RunMode, SystemProxyState, SystemProxyTarget,
+        TailscaleOutboundMode, apply_tailscale_exit_nodes, tailscale_outbound_mode,
+    },
     mihomo::{ControllerTransport, MihomoClient, TcpControllerTransport},
     platform::MacSystemProxy,
 };
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{
         Arc,
@@ -127,6 +131,7 @@ pub(super) fn eligible(snapshot: &ProxySnapshot, name: &str) -> bool {
             !["Direct", "Reject", "RejectDrop", "Pass", "Compatible"]
                 .iter()
                 .any(|s| p.kind.eq_ignore_ascii_case(s))
+                && tailscale_outbound_mode(name, p, None) != TailscaleOutboundMode::TailnetOnly
         })
         && !["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"].contains(&name)
         && super::sanitize_label(name) == name
@@ -324,7 +329,9 @@ pub(super) fn check(
         if mode == RunMode::Direct && group.is_some() {
             return Err(error("optimization.group_unavailable"));
         }
-        let proxies = client.proxy_groups()?;
+        let tailscale_exit_nodes = context.profiles.tailscale_exit_nodes();
+        let mut proxies = client.proxy_groups()?;
+        apply_tailscale_exit_nodes(&mut proxies, &tailscale_exit_nodes);
         let baseline = context.baseline(&proxies, mode)?;
         report.groups = proxies
             .groups
@@ -550,15 +557,18 @@ pub(super) fn apply(
     if !context.active_probes {
         return Err(error("optimization.probes_required"));
     }
-    apply_verified(
+    let tailscale_exit_nodes = context.profiles.tailscale_exit_nodes();
+    apply_verified_with_tailscale(
         &mut context.client()?,
         pending,
         report,
         |snapshot, mode| context.baseline(snapshot, mode),
         intent,
+        &tailscale_exit_nodes,
     )
 }
 
+#[cfg(test)]
 pub(super) fn apply_verified<T: ControllerTransport>(
     client: &mut MihomoClient<T>,
     pending: &Pending,
@@ -566,11 +576,23 @@ pub(super) fn apply_verified<T: ControllerTransport>(
     baseline: impl Fn(&ProxySnapshot, RunMode) -> Result<String, AppError>,
     intent: impl FnOnce() -> Result<(), AppError>,
 ) -> Result<(), AppError> {
+    apply_verified_with_tailscale(client, pending, report, baseline, intent, &HashMap::new())
+}
+
+pub(super) fn apply_verified_with_tailscale<T: ControllerTransport>(
+    client: &mut MihomoClient<T>,
+    pending: &Pending,
+    report: &mut Report,
+    baseline: impl Fn(&ProxySnapshot, RunMode) -> Result<String, AppError>,
+    intent: impl FnOnce() -> Result<(), AppError>,
+    tailscale_exit_nodes: &HashMap<String, bool>,
+) -> Result<(), AppError> {
     let plan = &pending.plan;
     if pending.created.elapsed() > Duration::from_secs(120) {
         return Err(error("optimization.expired"));
     }
-    let proxies = client.proxy_groups()?;
+    let mut proxies = client.proxy_groups()?;
+    apply_tailscale_exit_nodes(&mut proxies, tailscale_exit_nodes);
     let mode = client.mode()?;
     if baseline(&proxies, mode)? != pending.baseline {
         return Err(error("optimization.stale"));

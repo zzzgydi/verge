@@ -78,7 +78,10 @@ impl TrayState {
         let read_system = Instant::now() >= self.next_system_refresh;
         let services = backend.system_proxy.managed_services().to_vec();
         let recovery = backend.config.recovery_path.clone();
-        let order = backend.profiles.proxy_group_order().unwrap_or_default();
+        let metadata = backend
+            .profiles
+            .proxy_snapshot_metadata()
+            .unwrap_or_default();
         let generation = self.generation;
         let events = events.clone();
         self.in_flight = true;
@@ -103,7 +106,8 @@ impl TrayState {
                     proxies = value;
                 }
             }
-            let indices: std::collections::HashMap<_, _> = order
+            let indices: std::collections::HashMap<_, _> = metadata
+                .group_order
                 .iter()
                 .enumerate()
                 .map(|(i, name)| (name.as_str(), i))
@@ -111,6 +115,7 @@ impl TrayState {
             proxies
                 .groups
                 .sort_by_key(|g| indices.get(g.name.as_str()).copied().unwrap_or(usize::MAX));
+            crate::domain::apply_tailscale_exit_nodes(&mut proxies, &metadata.tailscale_exit_nodes);
             let system_proxy = read_system
                 .then(|| MacSystemProxy::system(recovery).state(&services).ok())
                 .flatten();

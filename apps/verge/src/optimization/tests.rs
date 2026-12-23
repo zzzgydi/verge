@@ -335,6 +335,58 @@ fn traversal_rejects_cycles_direct_and_nested_switches() {
 }
 
 #[test]
+fn optimization_excludes_tailnet_only_tailscale_and_keeps_exit_node_tailscale() {
+    let mut snapshot = ProxySnapshot {
+        groups: vec![ProxyGroup {
+            name: "GLOBAL".into(),
+            kind: "Selector".into(),
+            selected: Some(crate::domain::TAILSCALE_PROXY.into()),
+            members: vec![
+                crate::domain::TAILSCALE_PROXY.into(),
+                "Custom-Exit".into(),
+                "NodeA".into(),
+            ],
+        }],
+        ..Default::default()
+    };
+    snapshot.proxies.insert(
+        crate::domain::TAILSCALE_PROXY.into(),
+        ProxyDetails {
+            kind: "Tailscale".into(),
+            tailscale_exit_node: Some(false),
+            ..Default::default()
+        },
+    );
+    snapshot.proxies.insert(
+        "Custom-Exit".into(),
+        ProxyDetails {
+            kind: "Tailscale".into(),
+            tailscale_exit_node: Some(true),
+            ..Default::default()
+        },
+    );
+    snapshot.proxies.insert(
+        "NodeA".into(),
+        ProxyDetails {
+            kind: "Shadowsocks".into(),
+            ..Default::default()
+        },
+    );
+
+    assert!(!checks::eligible(&snapshot, crate::domain::TAILSCALE_PROXY));
+    assert_eq!(checks::leaf(&snapshot, "GLOBAL"), None);
+    assert!(checks::selected_group(&snapshot, "GLOBAL").is_none());
+
+    assert!(checks::eligible(&snapshot, "Custom-Exit"));
+    snapshot.groups[0].selected = Some("Custom-Exit".into());
+    assert_eq!(
+        checks::leaf(&snapshot, "GLOBAL"),
+        Some("Custom-Exit".into())
+    );
+    assert!(checks::selected_group(&snapshot, "GLOBAL").is_some());
+}
+
+#[test]
 fn isolated_failure_is_not_a_switch_signal() {
     let mut report = Report::default();
     for target in 0..2 {

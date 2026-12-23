@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Plan, Report, checks, error, sanitize_label};
 use crate::{
-    domain::{AppError, ErrorCode, ProxyGroup, ProxySnapshot, RunMode},
+    domain::{AppError, ErrorCode, ProxyGroup, ProxySnapshot, RunMode, apply_tailscale_exit_nodes},
     mihomo::{ControllerTransport, MihomoClient},
 };
 
@@ -245,6 +245,7 @@ pub(crate) fn evaluate_failover_cycle<T: ControllerTransport>(
     now_ts: u64,
     profile_id: Option<String>,
     preferred_groups: &[String],
+    tailscale_exit_nodes: &HashMap<String, bool>,
     baseline_fn: impl Fn(&ProxySnapshot, RunMode) -> Result<String, AppError>,
     mut intent_fn: impl FnMut() -> Result<(), AppError>,
     cancel: &AtomicBool,
@@ -254,7 +255,8 @@ pub(crate) fn evaluate_failover_cycle<T: ControllerTransport>(
         return Ok(None);
     }
     let mode = client.mode()?;
-    let proxies = client.proxy_groups()?;
+    let mut proxies = client.proxy_groups()?;
+    apply_tailscale_exit_nodes(&mut proxies, tailscale_exit_nodes);
     let baseline = baseline_fn(&proxies, mode)?;
     let targets: Vec<(String, String, Vec<String>)> =
         resolve_target_groups(&proxies, mode, policy, preferred_groups)
@@ -329,12 +331,13 @@ pub(crate) fn evaluate_failover_cycle<T: ControllerTransport>(
             created: Instant::now(),
         };
         let mut apply_report = Report::default();
-        checks::apply_verified(
+        checks::apply_verified_with_tailscale(
             client,
             &pending,
             &mut apply_report,
             &baseline_fn,
             &mut intent_fn,
+            tailscale_exit_nodes,
         )?;
         if apply_report.outcome.as_deref() == Some("optimization.applied") {
             tracker.mark_switched(&group_name, now_ts);
@@ -454,8 +457,7 @@ mod tests {
             }
             if method == "PUT" && path.starts_with("/proxies/") {
                 let group = path.trim_start_matches("/proxies/").to_owned();
-                let parsed: serde_json::Value =
-                    serde_json::from_str(body.unwrap_or("{}")).unwrap();
+                let parsed: serde_json::Value = serde_json::from_str(body.unwrap_or("{}")).unwrap();
                 let name = parsed["name"].as_str().unwrap().to_owned();
                 *self.selected.borrow_mut() = name.clone();
                 self.switches.borrow_mut().push((group, name));
@@ -498,6 +500,7 @@ mod tests {
             1_000,
             Some("prof-1".into()),
             &[],
+            &HashMap::new(),
             fake_baseline,
             || Ok(()),
             &cancel,
@@ -526,6 +529,7 @@ mod tests {
                 1_030,
                 Some("prof-1".into()),
                 &[],
+                &HashMap::new(),
                 fake_baseline,
                 || Ok(()),
                 &cancel,
@@ -542,6 +546,7 @@ mod tests {
                 1_060,
                 Some("prof-1".into()),
                 &[],
+                &HashMap::new(),
                 fake_baseline,
                 || Ok(()),
                 &cancel,
@@ -575,6 +580,7 @@ mod tests {
             1_090,
             Some("prof-1".into()),
             &[],
+            &HashMap::new(),
             fake_baseline,
             || Ok(()),
             &cancel,
@@ -610,6 +616,7 @@ mod tests {
                     ts,
                     Some("prof-1".into()),
                     &[],
+                    &HashMap::new(),
                     fake_baseline,
                     || Ok(()),
                     &cancel,
@@ -671,6 +678,7 @@ mod tests {
             2_000,
             Some("prof-1".into()),
             &[],
+            &HashMap::new(),
             fake_baseline,
             || Ok(()),
             &cancel,
@@ -679,6 +687,55 @@ mod tests {
         .unwrap();
         assert!(res.is_none());
         assert_eq!(*selected.borrow(), "NodeA");
+    }
+
+    #[test]
+    fn global_tailnet_only_tailscale_is_excluded_from_failover_targets_and_candidates() {
+        let mut proxies = ProxySnapshot {
+            groups: vec![ProxyGroup {
+                name: "GLOBAL".into(),
+                kind: "Selector".into(),
+                selected: Some(crate::domain::TAILSCALE_PROXY.into()),
+                members: vec![crate::domain::TAILSCALE_PROXY.into(), "NodeA".into()],
+            }],
+            ..Default::default()
+        };
+        proxies.proxies.insert(
+            crate::domain::TAILSCALE_PROXY.into(),
+            crate::domain::ProxyDetails {
+                kind: "Tailscale".into(),
+                tailscale_exit_node: Some(false),
+                ..Default::default()
+            },
+        );
+        proxies.proxies.insert(
+            "NodeA".into(),
+            crate::domain::ProxyDetails {
+                kind: "Shadowsocks".into(),
+                ..Default::default()
+            },
+        );
+        let policy = FailoverPolicy {
+            enabled: true,
+            target_groups: Vec::new(),
+            failure_threshold: 2,
+            cooldown_secs: 300,
+        };
+        assert!(
+            resolve_target_groups(&proxies, RunMode::Global, &policy, &[]).is_empty(),
+            "GLOBAL selecting a tailnet-only Tailscale outbound must not be probed by failover"
+        );
+
+        proxies
+            .proxies
+            .get_mut(crate::domain::TAILSCALE_PROXY)
+            .unwrap()
+            .tailscale_exit_node = Some(true);
+        assert_eq!(
+            resolve_target_groups(&proxies, RunMode::Global, &policy, &[]).len(),
+            1,
+            "GLOBAL selecting a Tailscale outbound with an exit node remains eligible"
+        );
     }
 
     #[test]

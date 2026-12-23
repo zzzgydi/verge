@@ -160,6 +160,45 @@ fn read_response(
     parse_http_response(&response)
 }
 
+const PUBLIC_DELAY_TEST_URL: &str = "https://www.gstatic.com/generate_204";
+const TAILSCALE_LOGIN_PROBE_URL: &str = "http://100.100.100.100/";
+
+fn last_history_delay(history: &serde_json::Value) -> Option<u32> {
+    history
+        .as_array()
+        .and_then(|entries| entries.last())
+        .and_then(|entry| entry.get("delay"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|ms| u32::try_from(ms).ok())
+}
+
+fn tailscale_public_delay(proxy: &serde_json::Value) -> Option<u32> {
+    let Some(extra) = proxy.get("extra").and_then(serde_json::Value::as_object) else {
+        return proxy.get("history").and_then(last_history_delay);
+    };
+    if let Some(delay) = extra
+        .get(PUBLIC_DELAY_TEST_URL)
+        .and_then(|state| state.get("history"))
+        .and_then(last_history_delay)
+    {
+        return Some(delay);
+    }
+    extra
+        .iter()
+        .filter(|(url, _)| url.as_str() != TAILSCALE_LOGIN_PROBE_URL)
+        .filter_map(|(_, state)| {
+            let last = state.get("history")?.as_array()?.last()?;
+            let delay = u32::try_from(last.get("delay")?.as_u64()?).ok()?;
+            let time = last
+                .get("time")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            Some((time, delay))
+        })
+        .max_by(|(time_a, _), (time_b, _)| time_a.cmp(time_b))
+        .map(|(_, delay)| delay)
+}
+
 fn proxy_details(proxy: &serde_json::Value) -> ProxyDetails {
     let flag = |key: &str| {
         proxy
@@ -167,12 +206,18 @@ fn proxy_details(proxy: &serde_json::Value) -> ProxyDetails {
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false)
     };
+    let kind = proxy
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("Unknown")
+        .to_owned();
+    let delay = if crate::domain::is_tailscale_proxy_kind(&kind) {
+        tailscale_public_delay(proxy)
+    } else {
+        proxy.get("history").and_then(last_history_delay)
+    };
     ProxyDetails {
-        kind: proxy
-            .get("type")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("Unknown")
-            .to_owned(),
+        kind,
         udp: proxy.get("udp").and_then(serde_json::Value::as_bool),
         xudp: flag("xudp"),
         tfo: flag("tfo"),
@@ -183,13 +228,8 @@ fn proxy_details(proxy: &serde_json::Value) -> ProxyDetails {
             .get("now")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned),
-        delay: proxy
-            .get("history")
-            .and_then(serde_json::Value::as_array)
-            .and_then(|history| history.last())
-            .and_then(|entry| entry.get("delay"))
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|ms| u32::try_from(ms).ok()),
+        delay,
+        tailscale_exit_node: None,
     }
 }
 
@@ -828,6 +868,26 @@ mod tests {
         assert!(snapshot.proxies["Remote"].xudp && snapshot.proxies["Remote"].smux);
         assert!(!snapshot.proxies.contains_key("Ambiguous"));
         assert!(!snapshot.proxies.contains_key("Missing"));
+    }
+
+    #[test]
+    fn tailscale_proxy_delay_ignores_quad100_login_probe_history() {
+        let transport = FakeTransport::new([response(
+            200,
+            r#"{"proxies":{
+                "Quad100Only":{"type":"Tailscale","history":[{"time":"2026-12-23T01:00:00Z","delay":1}],"extra":{"http://100.100.100.100/":{"alive":true,"history":[{"time":"2026-12-23T01:00:00Z","delay":1}]}}},
+                "Quad100Failed":{"type":"Tailscale","history":[{"time":"2026-12-23T01:00:00Z","delay":0}],"extra":{"http://100.100.100.100/":{"alive":false,"history":[{"time":"2026-12-23T01:00:00Z","delay":0}]}}},
+                "WithPublicSuccess":{"type":"Tailscale","history":[{"time":"2026-12-23T01:01:00Z","delay":0}],"extra":{"https://www.gstatic.com/generate_204":{"alive":true,"history":[{"time":"2026-12-23T01:00:30Z","delay":85}]},"http://100.100.100.100/":{"alive":false,"history":[{"time":"2026-12-23T01:01:00Z","delay":0}]}}},
+                "WithPublicFailure":{"type":"Tailscale","history":[{"time":"2026-12-23T01:01:00Z","delay":1}],"extra":{"https://www.gstatic.com/generate_204":{"alive":false,"history":[{"time":"2026-12-23T01:00:30Z","delay":0}]},"http://100.100.100.100/":{"alive":true,"history":[{"time":"2026-12-23T01:01:00Z","delay":1}]}}},
+                "WithCustomPublic":{"type":"Tailscale","history":[{"time":"2026-12-23T01:01:00Z","delay":1}],"extra":{"https://cp.cloudflare.com/generate_204":{"alive":true,"history":[{"time":"2026-12-23T01:00:40Z","delay":64}]},"http://100.100.100.100/":{"alive":true,"history":[{"time":"2026-12-23T01:01:00Z","delay":1}]}}}
+            }}"#,
+        )]);
+        let snapshot = MihomoClient::new(transport).proxy_groups().unwrap();
+        assert_eq!(snapshot.proxies["Quad100Only"].delay, None);
+        assert_eq!(snapshot.proxies["Quad100Failed"].delay, None);
+        assert_eq!(snapshot.proxies["WithPublicSuccess"].delay, Some(85));
+        assert_eq!(snapshot.proxies["WithPublicFailure"].delay, Some(0));
+        assert_eq!(snapshot.proxies["WithCustomPublic"].delay, Some(64));
     }
 
     #[test]

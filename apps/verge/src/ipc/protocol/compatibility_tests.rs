@@ -94,6 +94,7 @@ fn optional_node_metadata_can_be_absent_or_extended() {
     assert!(!node.xudp && !node.tfo && !node.mptcp && !node.smux && !node.hidden);
     assert_eq!(node.delay, None);
     assert_eq!(node.selected, None);
+    assert_eq!(node.tailscale_exit_node, None);
     assert_eq!(snapshot.groups[0].selected, None);
 
     let mut future = minimal;
@@ -102,6 +103,23 @@ fn optional_node_metadata_can_be_absent_or_extended() {
     assert_eq!(
         serde_json::from_value::<ProxySnapshot>(future).unwrap(),
         snapshot
+    );
+
+    let ts_fixture = json!({
+        "groups": [],
+        "proxies": {
+            "Verge-Tailscale": {"kind": "Tailscale", "tailscale_exit_node": false},
+            "Office-Exit": {"kind": "Tailscale", "tailscale_exit_node": true}
+        }
+    });
+    let ts_snapshot: ProxySnapshot = serde_json::from_value(ts_fixture).unwrap();
+    assert_eq!(
+        ts_snapshot.proxies["Verge-Tailscale"].tailscale_exit_node,
+        Some(false)
+    );
+    assert_eq!(
+        ts_snapshot.proxies["Office-Exit"].tailscale_exit_node,
+        Some(true)
     );
 }
 

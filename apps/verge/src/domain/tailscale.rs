@@ -1,8 +1,59 @@
-use super::{AppError, ErrorCode};
+use super::{AppError, ErrorCode, ProxyDetails, ProxySnapshot};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
 
 pub const TAILSCALE_PROXY: &str = "Verge-Tailscale";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TailscaleOutboundMode {
+    NotTailscale,
+    TailnetOnly,
+    ExitNode,
+}
+
+pub fn is_tailscale_proxy_kind(kind: &str) -> bool {
+    kind.eq_ignore_ascii_case("tailscale")
+}
+
+pub fn tailscale_outbound_mode(
+    name: &str,
+    details: &ProxyDetails,
+    tailscale: Option<&TailscaleSettings>,
+) -> TailscaleOutboundMode {
+    if !is_tailscale_proxy_kind(&details.kind) {
+        return TailscaleOutboundMode::NotTailscale;
+    }
+    if name == TAILSCALE_PROXY
+        && let Some(settings) = tailscale
+        && settings.enabled
+    {
+        return if settings.exit_node.is_some() {
+            TailscaleOutboundMode::ExitNode
+        } else {
+            TailscaleOutboundMode::TailnetOnly
+        };
+    }
+    if let Some(has_exit_node) = details.tailscale_exit_node {
+        return if has_exit_node {
+            TailscaleOutboundMode::ExitNode
+        } else {
+            TailscaleOutboundMode::TailnetOnly
+        };
+    }
+    TailscaleOutboundMode::TailnetOnly
+}
+
+pub fn apply_tailscale_exit_nodes(
+    snapshot: &mut ProxySnapshot,
+    exit_nodes: &HashMap<String, bool>,
+) {
+    for (name, details) in &mut snapshot.proxies {
+        if is_tailscale_proxy_kind(&details.kind) {
+            details.tailscale_exit_node = exit_nodes.get(name).copied();
+        }
+    }
+}
 
 /// Local overrides only. The tsnet identity belongs to Mihomo's private state directory.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -252,8 +303,14 @@ mod tests {
             },
         ];
         validate_tailremote_targets(&valid).unwrap();
-        assert_eq!(tailremote_display(&valid[0].address), "mac.home.ts.net:7443");
-        assert_eq!(tailremote_display(&valid[1].address), "pc.office.ts.net:8443");
+        assert_eq!(
+            tailremote_display(&valid[0].address),
+            "mac.home.ts.net:7443"
+        );
+        assert_eq!(
+            tailremote_display(&valid[1].address),
+            "pc.office.ts.net:8443"
+        );
 
         // Duplicate id
         let dup = vec![
@@ -284,6 +341,72 @@ mod tests {
                 address: "http://127.0.0.1:7443".into(),
             }])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn tailscale_outbound_mode_distinguishes_exit_node_and_tailnet_only() {
+        let normal = ProxyDetails {
+            kind: "Shadowsocks".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            tailscale_outbound_mode("HK-01", &normal, None),
+            TailscaleOutboundMode::NotTailscale
+        );
+
+        let ts_plain = ProxyDetails {
+            kind: "Tailscale".into(),
+            ..Default::default()
+        };
+        let ts_enabled_no_exit = TailscaleSettings::from_inputs("verge", "", "").unwrap();
+        let ts_enabled_with_exit =
+            TailscaleSettings::from_inputs("verge", "", "100.64.1.1").unwrap();
+        let ts_disabled = TailscaleSettings::default();
+
+        assert_eq!(
+            tailscale_outbound_mode(TAILSCALE_PROXY, &ts_plain, Some(&ts_enabled_no_exit)),
+            TailscaleOutboundMode::TailnetOnly
+        );
+        assert_eq!(
+            tailscale_outbound_mode(TAILSCALE_PROXY, &ts_plain, Some(&ts_enabled_with_exit)),
+            TailscaleOutboundMode::ExitNode
+        );
+
+        let ts_with_meta = ProxyDetails {
+            kind: "tailscale".into(),
+            tailscale_exit_node: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(
+            tailscale_outbound_mode(TAILSCALE_PROXY, &ts_with_meta, Some(&ts_enabled_no_exit)),
+            TailscaleOutboundMode::TailnetOnly
+        );
+        assert_eq!(
+            tailscale_outbound_mode(TAILSCALE_PROXY, &ts_with_meta, Some(&ts_disabled)),
+            TailscaleOutboundMode::ExitNode
+        );
+        assert_eq!(
+            tailscale_outbound_mode("Custom-TS", &ts_with_meta, Some(&ts_enabled_no_exit)),
+            TailscaleOutboundMode::ExitNode
+        );
+
+        let ts_without_meta_exit = ProxyDetails {
+            kind: "TAILSCALE".into(),
+            tailscale_exit_node: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(
+            tailscale_outbound_mode(
+                "Custom-TS",
+                &ts_without_meta_exit,
+                Some(&ts_enabled_with_exit)
+            ),
+            TailscaleOutboundMode::TailnetOnly
+        );
+        assert_eq!(
+            tailscale_outbound_mode("Unknown-TS", &ts_plain, Some(&ts_enabled_with_exit)),
+            TailscaleOutboundMode::TailnetOnly
         );
     }
 }

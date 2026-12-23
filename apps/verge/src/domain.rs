@@ -1,11 +1,12 @@
 mod system_proxy;
 pub use system_proxy::{DEFAULT_PROXY_BYPASS, SystemProxySettings, SystemProxyTarget};
 mod tailscale;
-pub(crate) use tailscale::{is_tailnet_ip, tailremote_display, tailremote_url};
 pub use tailscale::{
-    LoginUrl, TAILSCALE_PROXY, TailRemoteTarget, TailscaleSettings, TailscaleStatus,
+    LoginUrl, TAILSCALE_PROXY, TailRemoteTarget, TailscaleOutboundMode, TailscaleSettings,
+    TailscaleStatus, apply_tailscale_exit_nodes, is_tailscale_proxy_kind, tailscale_outbound_mode,
     validate_tailremote_targets,
 };
+pub(crate) use tailscale::{is_tailnet_ip, tailremote_display, tailremote_url};
 mod network;
 pub use network::{CoreNetworkSettings, ExternalControllerSettings};
 mod routing;
@@ -775,6 +776,8 @@ pub struct ProxyDetails {
     pub hidden: bool,
     pub selected: Option<String>,
     pub delay: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_exit_node: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

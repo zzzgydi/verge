@@ -532,6 +532,90 @@ fn proxy_groups_follow_merged_config_order() {
 }
 
 #[test]
+fn order_proxy_groups_enriches_tailscale_exit_node_metadata() {
+    let (_dir, config) = fixture();
+    let mut backend = Backend::new(config).unwrap();
+    let id = ProfileId::parse("ts-meta").unwrap();
+    backend
+        .profiles
+        .import(
+            Profile::new(
+                id.clone(),
+                "TS Meta",
+                ProfileSource::Local,
+                UpdatePolicy::Manual,
+                0,
+                None,
+            )
+            .unwrap(),
+            concat!(
+                "proxies:\n",
+                "  - name: Custom-Tailnet\n",
+                "    type: tailscale\n",
+                "  - name: Custom-Exit\n",
+                "    type: tailscale\n",
+                "    exit-node: \"100.64.2.5\"\n",
+                "proxy-groups:\n",
+                "  - name: Proxy\n",
+                "    type: select\n",
+                "    proxies: [Custom-Tailnet, Custom-Exit]\n",
+            ),
+        )
+        .unwrap();
+    backend.profiles.select(&id).unwrap();
+    let mut network = crate::domain::CoreNetworkSettings::default();
+    *network.tailscale = crate::domain::TailscaleSettings::from_inputs("verge", "", "").unwrap();
+    backend
+        .profiles
+        .set_network_override(Some(network))
+        .unwrap();
+
+    let mut snapshot = crate::domain::ProxySnapshot::default();
+    for name in [
+        crate::domain::TAILSCALE_PROXY,
+        "Custom-Tailnet",
+        "Custom-Exit",
+    ] {
+        snapshot.proxies.insert(
+            name.into(),
+            crate::domain::ProxyDetails {
+                kind: "Tailscale".into(),
+                ..Default::default()
+            },
+        );
+    }
+    let mut response = UiResponse::Runtime {
+        request: RuntimeCommand::ListProxyGroups,
+        result: Ok(crate::domain::RuntimeCommandResult {
+            output: RuntimeCommandOutput::ProxyGroups(snapshot),
+            summary: String::new(),
+        }),
+    };
+    backend.order_proxy_groups(&mut response);
+    let UiResponse::Runtime {
+        result: Ok(result), ..
+    } = response
+    else {
+        unreachable!()
+    };
+    let RuntimeCommandOutput::ProxyGroups(snapshot) = result.output else {
+        unreachable!()
+    };
+    assert_eq!(
+        snapshot.proxies[crate::domain::TAILSCALE_PROXY].tailscale_exit_node,
+        Some(false)
+    );
+    assert_eq!(
+        snapshot.proxies["Custom-Tailnet"].tailscale_exit_node,
+        Some(false)
+    );
+    assert_eq!(
+        snapshot.proxies["Custom-Exit"].tailscale_exit_node,
+        Some(true)
+    );
+}
+
+#[test]
 fn tun_cleanup_does_not_require_a_profile_or_running_controller() {
     use std::{
         os::{
