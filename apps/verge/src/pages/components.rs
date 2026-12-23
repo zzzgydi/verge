@@ -1,8 +1,6 @@
 //! Value-like visual components; retained behavior belongs to feature entities.
 use crate::appearance::{self, metrics};
-use gpui_kit::component::{
-    ActiveTheme as _, InteractiveElementExt as _, StyledExt as _, h_flex, v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, InteractiveElementExt as _, StyledExt as _, h_flex};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 struct WindowDragState {
@@ -54,28 +52,6 @@ pub fn window_drag_region(
                 window.start_window_move();
             }
         }))
-}
-
-pub fn panel(cx: &App) -> Div {
-    v_flex()
-        .p(px(metrics::PANEL_INSET))
-        .gap(px(metrics::SECTION_GAP))
-        .bg(cx.theme().group_box)
-        .border_1()
-        .border_color(cx.theme().border)
-        .rounded(px(metrics::PANEL_RADIUS))
-        .shadow(appearance::panel_shadows(cx))
-}
-
-pub fn hero_panel(cx: &App) -> Div {
-    v_flex()
-        .p(px(metrics::PANEL_INSET))
-        .gap(px(metrics::SECTION_GAP))
-        .bg(appearance::hero_surface(cx))
-        .border_1()
-        .border_color(cx.theme().border)
-        .rounded(px(metrics::PANEL_RADIUS))
-        .shadow(appearance::panel_shadows(cx))
 }
 
 pub fn status_pill(color: Hsla, label: impl Into<SharedString>, cx: &App) -> Div {

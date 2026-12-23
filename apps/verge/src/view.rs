@@ -1,5 +1,8 @@
 pub(crate) mod navigation;
-use std::sync::mpsc;
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::mpsc,
+};
 
 use crate::domain::{
     CommandActor, CommandApproval, CommandContext, CommandRisk, ProfileId, ThemePreference,
@@ -80,6 +83,7 @@ pub struct MainView {
     pub script_editor: Option<Entity<pages::profiles::scripts::ScriptEditor>>,
     pub details_request: Entity<Option<u64>>,
     pub profile_import: Entity<pages::profiles::ImportDialogState>,
+    pub profiles_page: pages::profiles::ProfilesPageState,
     /// 当前设置分类。
     pub settings_category: pages::settings::SettingsCategory,
     pub tailscale_form: pages::settings::tailscale::Form,
@@ -109,9 +113,17 @@ pub struct MainView {
     pub runtime_editor: Entity<EditorState>,
     pub connections_table: Entity<TableState<ConnectionsDelegate>>,
     pub connections_scroll: VirtualListScrollHandle,
+    pub connections_inspector: pages::connections::InspectorPanelState,
+    pending_close_connections: VecDeque<String>,
+    pending_close_set: HashSet<String>,
+    in_flight_group_close: HashMap<u64, String>,
+    pending_provider_updates: VecDeque<(crate::domain::ProviderKind, String)>,
+    pending_provider_update_set: HashSet<(crate::domain::ProviderKind, String)>,
+    in_flight_provider_updates: HashMap<u64, (crate::domain::ProviderKind, String)>,
     /// 日志页虚拟列表滚动位置。
     pub log_scroll: VirtualListScrollHandle,
     pub log_layout: pages::logs::LogLayout,
+    pub log_drawer: pages::logs::LogDrawerState,
     pub proxy_page: Entity<pages::proxies::ProxyPage>,
     pub rule_scroll: VirtualListScrollHandle,
     pub rule_layout: pages::rules::RuleLayout,
@@ -163,14 +175,25 @@ impl MainView {
             let active = window.is_window_active();
             if active {
                 view.resume_tailscale_login(cx);
-            } else if view.home_overlay.dismiss_all() {
-                cx.notify();
+            } else {
+                let mut dismissed = view.home_overlay.dismiss_all();
+                if view.proxy_page.read(cx).has_active_overlay() {
+                    dismissed |= view.proxy_page.update(cx, |page, _| page.dismiss_overlay());
+                }
+                dismissed |= view.connections_inspector.settle_to_target();
+                dismissed |= view.log_drawer.settle_inactive();
+                if dismissed {
+                    cx.notify();
+                }
             }
             view.kubai_icons.update(cx, |icons, cx| {
                 icons.set_window_active(active, cx);
             });
             view.pipeline_beam.update(cx, |beam, cx| {
                 beam.set_window_active(active, cx);
+            });
+            view.telemetry_kpi.update(cx, |kpi, cx| {
+                kpi.set_window_active(active, cx);
             });
         })
         .detach();
@@ -193,14 +216,43 @@ impl MainView {
                 .col_selectable(false)
                 .col_movable(false)
         });
-        let column_subscription = cx.subscribe(
+        let column_subscription = cx.subscribe_in(
             &connections_table,
-            |_, table, event: &gpui_kit::component::table::TableEvent, cx| {
-                if let gpui_kit::component::table::TableEvent::ColumnWidthsChanged(widths) = event {
+            window,
+            |this, table, event: &gpui_kit::component::table::TableEvent, window, cx| match event {
+                gpui_kit::component::table::TableEvent::ColumnWidthsChanged(widths) => {
                     table.update(cx, |table, _| table.delegate_mut().retain_widths(widths));
                 }
+                gpui_kit::component::table::TableEvent::SelectRow(row_ix) => {
+                    let changed = table.update(cx, |table, cx| {
+                        let changed = table.delegate_mut().select_table_row(*row_ix);
+                        if changed {
+                            cx.notify();
+                        }
+                        changed
+                    });
+                    if changed {
+                        cx.notify();
+                    }
+                }
+                gpui_kit::component::table::TableEvent::DoubleClickedRow(row_ix) => {
+                    let details = table.update(cx, |table, cx| {
+                        let delegate = table.delegate_mut();
+                        delegate.select_table_row(*row_ix);
+                        cx.notify();
+                        delegate.table_row_connection(*row_ix)
+                    });
+                    if let Some((conn, is_active, closed_at)) = details {
+                        this.open_connection_details_with_status(
+                            conn, is_active, closed_at, window, cx,
+                        );
+                    }
+                }
+                _ => {}
             },
         );
+        let sheet_state = cx.new(|_| SheetState::default());
+        let sheet_subscription = cx.observe(&sheet_state, |_, _, cx| cx.notify());
         let focus_handle = cx.focus_handle();
         // 窗口级键盘路径（页面切换、刷新）挂在这个焦点上。
         focus_handle.focus(window, cx);
@@ -298,17 +350,26 @@ impl MainView {
             runtime_editor: cx.new(|cx| EditorState::new(window, cx).language("yaml")),
             connections_table,
             connections_scroll: VirtualListScrollHandle::new(),
+            connections_inspector: pages::connections::InspectorPanelState::default(),
+            pending_close_connections: VecDeque::new(),
+            pending_close_set: HashSet::new(),
+            in_flight_group_close: HashMap::new(),
+            pending_provider_updates: VecDeque::new(),
+            pending_provider_update_set: HashSet::new(),
+            in_flight_provider_updates: HashMap::new(),
             log_scroll: VirtualListScrollHandle::new(),
             log_layout: pages::logs::LogLayout::default(),
+            log_drawer: pages::logs::LogDrawerState::default(),
             proxy_page,
             rule_scroll: VirtualListScrollHandle::new(),
             rule_layout: Default::default(),
             filters: pages::filters::PageFilters::new(window, cx),
             pending_settings_import: None,
-            sheet_state: cx.new(|_| SheetState::default()),
+            sheet_state,
             script_editor: None,
             details_request: cx.new(|_| None),
             profile_import: cx.new(|_| pages::profiles::ImportDialogState::default()),
+            profiles_page: pages::profiles::ProfilesPageState::default(),
             settings_category: pages::settings::SettingsCategory::General,
             focus_handle,
             kubai_icons,
@@ -321,6 +382,7 @@ impl MainView {
             _subscriptions: vec![
                 log_limit_subscription,
                 column_subscription,
+                sheet_subscription,
                 kubai_icons_subscription,
             ],
             next_request_id: 1,
@@ -337,7 +399,7 @@ impl MainView {
         self.placeholders_lang = Some(lang);
         let search = self.proxy_page.read(cx).search.clone();
         search.update(cx, |input, cx| {
-            input.set_placeholder(tr(lang, "proxies.search"), window, cx)
+            input.set_placeholder(tr(lang, "proxies.search_global"), window, cx)
         });
         let fields: [(Entity<InputState>, &'static str); 10] = [
             (self.profile_id.clone(), "placeholder.profile_id"),
@@ -746,6 +808,13 @@ impl MainView {
         self.tailscale_form.pending = None;
         self.network_form.cancel_pending();
         self.home_overlay.dismiss_all();
+        if self.proxy_page.read(cx).has_active_overlay() {
+            self.proxy_page.update(cx, |page, _| page.dismiss_overlay());
+        }
+        self.connections_inspector.settle_to_target();
+        self.log_drawer.reset_closed();
+        self.clear_pending_close_connections();
+        self.clear_pending_provider_updates();
         self.sync_proxies(cx);
         let lang = self.lang();
         self.optimization_panel.update(cx, |panel, cx| {
@@ -757,17 +826,20 @@ impl MainView {
     /// Update retained table state on data arrival, never from render.
     pub fn sync_connections(&self, cx: &mut Context<Self>) {
         let snapshot = self.state.connections.clone();
+        let proxies = self.state.proxies.clone();
         let lang = self.lang();
         self.connections_table.update(cx, |table, cx| {
             let filter_changed = table.delegate().filter != self.filters.connections;
-            let data_changed = table
-                .delegate_mut()
-                .sync(snapshot, self.filters.connections.clone());
+            let data_changed =
+                table
+                    .delegate_mut()
+                    .sync(snapshot, proxies, self.filters.connections.clone());
             let language_changed = table.delegate_mut().set_language(lang);
             if language_changed {
                 table.refresh(cx);
             }
             if data_changed || language_changed {
+                pages::connections::sync_table_selected_row(table, cx);
                 cx.notify();
             }
             if filter_changed {
@@ -781,6 +853,173 @@ impl MainView {
     pub fn sync_proxies(&self, cx: &mut Context<Self>) {
         self.proxy_page
             .update(cx, |page, cx| page.sync(&self.state, self.lang(), cx));
+        let proxies_changed = !std::sync::Arc::ptr_eq(
+            &self.connections_table.read(cx).delegate().proxies,
+            &self.state.proxies,
+        );
+        if proxies_changed {
+            self.sync_connections(cx);
+        }
+    }
+
+    /// Enqueue a group of active connection IDs for bounded, backpressure-aware closure so
+    /// large groups (> 32 connections) never hit `MAX_PENDING` or drop close requests.
+    pub fn close_connection_group(&mut self, ids: &[String], cx: &mut Context<Self>) {
+        const MAX_PENDING_CLOSE_QUEUE: usize = 512;
+        if self.state.connection_notice.is_some() {
+            return;
+        }
+        for id in ids {
+            if id.is_empty() {
+                continue;
+            }
+            if self.pending_close_connections.len() >= MAX_PENDING_CLOSE_QUEUE {
+                break;
+            }
+            if self.pending_close_set.insert(id.clone()) {
+                self.pending_close_connections.push_back(id.clone());
+            }
+        }
+        self.pump_close_connections(cx);
+    }
+
+    pub(crate) fn pump_close_connections(&mut self, cx: &mut Context<Self>) {
+        const MAX_IN_FLIGHT_GROUP_CLOSE: usize = 8;
+        const GROUP_CLOSE_PENDING_HEADROOM: usize = 24;
+        if self.state.connection_notice.is_some() {
+            self.clear_pending_close_connections();
+            return;
+        }
+        while self.in_flight_group_close.len() < MAX_IN_FLIGHT_GROUP_CLOSE
+            && self.state.pending_request_count() < GROUP_CLOSE_PENDING_HEADROOM
+        {
+            let Some(id) = self.pending_close_connections.pop_front() else {
+                break;
+            };
+            if let Some(request_id) =
+                self.dispatch_sheet_request(UiAction::CloseConnection(id.clone()), cx)
+            {
+                self.in_flight_group_close.insert(request_id, id);
+            } else if self.state.connection_notice.is_some() {
+                self.clear_pending_close_connections();
+                break;
+            } else {
+                self.pending_close_connections.push_front(id);
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn pump_close_connections_after_response(
+        &mut self,
+        request_id: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(req_id) = request_id
+            && let Some(id) = self.in_flight_group_close.remove(&req_id)
+        {
+            self.pending_close_set.remove(&id);
+        }
+        if !self.pending_close_connections.is_empty() {
+            self.pump_close_connections(cx);
+        } else if self.in_flight_group_close.is_empty() {
+            self.pending_close_set.clear();
+        }
+    }
+
+    pub(crate) fn clear_pending_close_connections(&mut self) {
+        self.pending_close_connections.clear();
+        self.pending_close_set.clear();
+        self.in_flight_group_close.clear();
+    }
+
+    pub fn has_pending_provider_updates(&self) -> bool {
+        !self.pending_provider_updates.is_empty() || !self.in_flight_provider_updates.is_empty()
+    }
+
+    /// Enqueue all known providers for bounded, backpressure-aware updates so batches never
+    /// silently drop trailing providers against `MAX_PENDING` or run while the core is offline.
+    pub fn update_all_providers(&mut self, cx: &mut Context<Self>) {
+        const MAX_PENDING_PROVIDER_UPDATES: usize = 256;
+        if self.state.connection_notice.is_some()
+            || self.state.core_status != crate::ui::CoreStatus::Running
+        {
+            return;
+        }
+        let targets: Vec<(crate::domain::ProviderKind, String)> = self
+            .state
+            .providers
+            .iter()
+            .map(|provider| (provider.kind, provider.name.clone()))
+            .collect();
+        for target in targets {
+            if self.pending_provider_updates.len() >= MAX_PENDING_PROVIDER_UPDATES {
+                break;
+            }
+            if self.pending_provider_update_set.insert(target.clone()) {
+                self.pending_provider_updates.push_back(target);
+            }
+        }
+        self.pump_provider_updates(cx);
+    }
+
+    pub(crate) fn pump_provider_updates(&mut self, cx: &mut Context<Self>) {
+        const MAX_IN_FLIGHT_PROVIDER_UPDATES: usize = 4;
+        const PROVIDER_UPDATE_PENDING_HEADROOM: usize = 24;
+        if self.state.connection_notice.is_some()
+            || self.state.core_status != crate::ui::CoreStatus::Running
+        {
+            self.clear_pending_provider_updates();
+            return;
+        }
+        while self.in_flight_provider_updates.len() < MAX_IN_FLIGHT_PROVIDER_UPDATES
+            && self.state.pending_request_count() + 2 <= PROVIDER_UPDATE_PENDING_HEADROOM
+        {
+            let Some((kind, name)) = self.pending_provider_updates.pop_front() else {
+                break;
+            };
+            if let Some(request_id) = self.dispatch_sheet_request(
+                UiAction::UpdateProvider {
+                    kind,
+                    name: name.clone(),
+                },
+                cx,
+            ) {
+                self.in_flight_provider_updates
+                    .insert(request_id, (kind, name));
+            } else if self.state.connection_notice.is_some()
+                || self.state.core_status != crate::ui::CoreStatus::Running
+            {
+                self.clear_pending_provider_updates();
+                break;
+            } else {
+                self.pending_provider_updates.push_front((kind, name));
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn pump_provider_updates_after_response(
+        &mut self,
+        request_id: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(req_id) = request_id
+            && let Some(target) = self.in_flight_provider_updates.remove(&req_id)
+        {
+            self.pending_provider_update_set.remove(&target);
+        }
+        if !self.pending_provider_updates.is_empty() {
+            self.pump_provider_updates(cx);
+        } else if self.in_flight_provider_updates.is_empty() {
+            self.pending_provider_update_set.clear();
+        }
+    }
+
+    pub(crate) fn clear_pending_provider_updates(&mut self) {
+        self.pending_provider_updates.clear();
+        self.pending_provider_update_set.clear();
+        self.in_flight_provider_updates.clear();
     }
 
     pub fn test_all_nodes(&mut self, cx: &mut Context<Self>) {
@@ -836,8 +1075,20 @@ impl MainView {
         if page != Page::Home {
             self.home_overlay.dismiss_all();
         }
+        if page != Page::Proxies && self.proxy_page.read(cx).has_active_overlay() {
+            self.proxy_page.update(cx, |page, _| page.dismiss_overlay());
+        }
+        if page != Page::Connections {
+            self.connections_inspector.settle_to_target();
+        }
+        if page != Page::Logs {
+            self.log_drawer.reset_closed();
+        }
         self.pipeline_beam.update(cx, |beam, cx| {
             beam.set_on_home(page == Page::Home, cx);
+        });
+        self.telemetry_kpi.update(cx, |kpi, cx| {
+            kpi.set_on_home(page == Page::Home, cx);
         });
         self.kubai_icons.update(cx, |icons, cx| {
             if changing_page {
@@ -932,6 +1183,15 @@ impl Render for MainView {
         });
         let page = self.state.page;
         let is_home = page == Page::Home;
+        let is_full_bleed = matches!(
+            page,
+            Page::Home
+                | Page::Proxies
+                | Page::Connections
+                | Page::Profiles
+                | Page::Rules
+                | Page::Logs
+        );
         if page != Page::Home
             || !window.is_window_active()
             || gpui_kit::component::WindowExt::has_active_sheet(window, cx)
@@ -940,16 +1200,40 @@ impl Render for MainView {
         } else {
             self.home_overlay.begin_frame(window, cx);
         }
+        if page != Page::Connections || !window.is_window_active() {
+            self.connections_inspector.settle_to_target();
+        } else {
+            let narrow = pages::connections::available_content_width(self, window)
+                < crate::appearance::metrics::CONNECTIONS_NARROW_BREAKPOINT;
+            self.connections_inspector
+                .sync_viewport(narrow, cx.reduce_motion());
+            self.connections_inspector.begin_frame(window, cx);
+        }
+        if (page != Page::Proxies
+            || !window.is_window_active()
+            || gpui_kit::component::WindowExt::has_active_sheet(window, cx))
+            && self.proxy_page.read(cx).has_active_overlay()
+        {
+            self.proxy_page.update(cx, |page, _| page.dismiss_overlay());
+        }
+        if page != Page::Logs {
+            self.log_drawer.reset_closed();
+        } else {
+            self.log_drawer.begin_frame(window, cx);
+        }
         if !is_home {
             self.pipeline_beam.update(cx, |beam, cx| {
                 beam.set_on_home(false, cx);
+            });
+            self.telemetry_kpi.update(cx, |kpi, cx| {
+                kpi.set_on_home(false, cx);
             });
         }
         let content = match page {
             Page::Home => pages::home::render(self, window, cx),
             Page::Proxies => pages::proxies::render(self, cx),
-            Page::Profiles => pages::profiles::render(self, cx),
-            Page::Connections => pages::connections::render(self, cx),
+            Page::Profiles => pages::profiles::render(self, window, cx),
+            Page::Connections => pages::connections::render(self, window, cx),
             Page::Rules => pages::rules::render(self, cx),
             Page::Logs => pages::logs::render(self, window, cx),
             Page::Settings => pages::settings::render(self, cx),
@@ -962,21 +1246,21 @@ impl Render for MainView {
             .flex_1()
             .min_h_0()
             .overflow_hidden()
-            .when(!is_home, |view| {
+            .when(!is_full_bleed, |view| {
                 view.p(px(crate::appearance::metrics::PAGE_INSET))
             })
             .when(crate::identity::AppChannel::current().is_dev(), |view| {
                 view.child(
                     div()
                         .text_xs()
-                        .when(is_home, |notice| {
+                        .when(is_full_bleed, |notice| {
                             notice
                                 .px(px(16.))
                                 .py(px(8.))
                                 .border_b_1()
                                 .border_color(cx.theme().border)
                         })
-                        .when(!is_home, |notice| notice.pb_2())
+                        .when(!is_full_bleed, |notice| notice.pb_2())
                         .child(tr(self.lang(), "dev.notice")),
                 )
             })
@@ -1039,28 +1323,28 @@ impl Render for MainView {
                             .when_some(self.state.connection_notice.clone(), |this, message| {
                                 this.child(
                                     div()
-                                        .when(is_home, |banner| {
+                                        .when(is_full_bleed, |banner| {
                                             banner
                                                 .px(px(16.))
                                                 .py(px(8.))
                                                 .border_b_1()
                                                 .border_color(cx.theme().border)
                                         })
-                                        .when(!is_home, |banner| banner.px_4().pt_4())
+                                        .when(!is_full_bleed, |banner| banner.px_4().pt_4())
                                         .child(Alert::warning("daemon-connection", message)),
                                 )
                             })
                             .when_some(error, |this, error| {
                                 this.child(
                                     div()
-                                        .when(is_home, |banner| {
+                                        .when(is_full_bleed, |banner| {
                                             banner
                                                 .px(px(16.))
                                                 .py(px(8.))
                                                 .border_b_1()
                                                 .border_color(cx.theme().border)
                                         })
-                                        .when(!is_home, |banner| banner.px_4().pt_4())
+                                        .when(!is_full_bleed, |banner| banner.px_4().pt_4())
                                         .child(
                                             Alert::error(
                                                 "global-operation-error",

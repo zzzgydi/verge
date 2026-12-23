@@ -39,6 +39,29 @@ pub fn delay_color(delay: u32, cx: &App) -> Hsla {
     }
 }
 
+/// Graphical fill colors for non-text latency indicators (vertical pillar, gradient bar, tier tracks).
+/// Kept separate from WCAG AA text tokens so light-mode amber/emerald/rose fills stay clean and vivid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DelayBarColors {
+    pub low: Hsla,
+    pub slow: Hsla,
+    pub failed: Hsla,
+    pub untested: Hsla,
+}
+
+pub fn delay_bar_colors(cx: &App) -> DelayBarColors {
+    let dark = cx.theme().is_dark();
+    let pick = |dark_hex: u32, light_hex: u32| -> Hsla {
+        rgb(if dark { dark_hex } else { light_hex }).into()
+    };
+    DelayBarColors {
+        low: pick(0x4ade80, 0x10b981),
+        slow: pick(0xfbbf24, 0xf59e0b),
+        failed: pick(0xfb7185, 0xf43f5e),
+        untested: pick(0x6b728c, 0x9aa2b8),
+    }
+}
+
 /// Subtle Linear/Raycast micro-elevation for cards (top 1px specular sheen in dark mode).
 pub fn panel_shadows(cx: &App) -> Vec<BoxShadow> {
     if cx.theme().is_dark() {
@@ -136,20 +159,6 @@ pub fn elevated_pill_shadows(cx: &App) -> Vec<BoxShadow> {
             inset: false,
         }]
     }
-}
-
-/// Restrained ambient top-left violet wash over the card surface for hero containers.
-pub fn hero_surface(cx: &App) -> Background {
-    let dark = cx.theme().is_dark();
-    let top = cx
-        .theme()
-        .group_box
-        .blend(cx.theme().primary.opacity(if dark { 0.11 } else { 0.055 }));
-    linear_gradient(
-        135.,
-        linear_color_stop(top, 0.),
-        linear_color_stop(cx.theme().group_box, 0.58),
-    )
 }
 
 /// Subtle violet emblem tile gradient for brand and hero icons.
@@ -350,6 +359,54 @@ mod tests {
             assert!(!cx.theme().is_dark());
             assert!(contrast(cx.theme().foreground, well_background(cx)) >= 4.5);
             assert!(contrast(cx.theme().muted_foreground, well_background(cx)) >= 4.5);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn delay_bar_colors_stay_vivid_and_distinct_in_both_themes(cx: &mut TestAppContext) {
+        let hue_dist = |a: f32, b: f32| {
+            let diff = (a - b).abs();
+            diff.min(1.0 - diff)
+        };
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                Theme::change(mode, None, cx);
+                apply(mode, cx);
+                let t = cx.theme();
+                let bars = delay_bar_colors(cx);
+                assert!(
+                    bars.slow.l >= 0.45 && bars.slow.s >= 0.70,
+                    "{mode:?}: slow delay bar must stay bright warm amber, got {:?}",
+                    bars.slow
+                );
+                if mode == ThemeMode::Light {
+                    assert!(
+                        bars.slow.l > t.warning.l + 0.15,
+                        "light-mode slow delay bar must be brighter than WCAG AA warning text"
+                    );
+                }
+                for active in [bars.low, bars.slow, bars.failed] {
+                    assert!(
+                        active.s >= 0.60,
+                        "{mode:?}: active delay bar fill must remain vivid: {active:?}"
+                    );
+                }
+                assert!(hue_dist(bars.low.h, bars.slow.h) > 0.10);
+                assert!(hue_dist(bars.slow.h, bars.failed.h) > 0.10);
+                assert!(hue_dist(bars.low.h, bars.failed.h) > 0.10);
+                assert!(
+                    bars.untested.s <= 0.25,
+                    "{mode:?}: untested delay bar fill should stay neutral: {:?}",
+                    bars.untested
+                );
+                for fill in [bars.low, bars.slow, bars.failed, bars.untested] {
+                    assert!(
+                        contrast(fill, t.muted) >= 1.75,
+                        "{mode:?}: {fill:?} vs muted"
+                    );
+                }
+            }
         });
     }
 }

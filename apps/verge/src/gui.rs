@@ -241,6 +241,14 @@ pub fn run() {
                                 view.state.application_settings =
                                     Some(initial.application_settings);
                                 view.state.runtime_settings = initial.runtime_settings;
+                                if let Some(enabled) = initial.global_script_enabled {
+                                    view.profiles_page.script_enabled.insert(None, enabled);
+                                }
+                                if let Some(id) = view.state.selected_profile.clone()
+                                    && let Some(enabled) = initial.active_profile_script_enabled
+                                {
+                                    view.profiles_page.script_enabled.insert(Some(id), enabled);
+                                }
                                 set_app_menus(view.lang(), cx);
                                 view.sync_theme(window, cx);
                                 view.sync_form_inputs(window, cx);
@@ -283,7 +291,16 @@ pub fn run() {
                                     view.details_response(&envelope, window, cx);
                                     view.settings_dialog_response(&envelope, window, cx);
                                     view.profile_sheet_response(&envelope, window, cx);
+                                    let response_request_id = envelope.request_id;
                                     view.state.apply_response_envelope(envelope);
+                                    view.pump_close_connections_after_response(
+                                        response_request_id,
+                                        cx,
+                                    );
+                                    view.pump_provider_updates_after_response(
+                                        response_request_id,
+                                        cx,
+                                    );
                                     if optimization_finished { view.dispatch(UiAction::RefreshHome, cx); }
                                     if refresh_settings { view.dispatch(UiAction::RefreshSettings, cx); }
                                     if view.lang() != lang { set_app_menus(view.lang(), cx); }

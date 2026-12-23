@@ -50,6 +50,7 @@ fn system_proxy_switch_shows_pending_without_claiming_success(cx: &mut TestAppCo
                 system_proxy_services: vec!["Wi-Fi".into()],
                 system_proxy_endpoint: ProxyEndpoint::new("127.0.0.1", 7897).unwrap(),
                 system_proxy_socks_endpoint: None,
+                system_proxy_unified: true,
             });
         });
         *slot.borrow_mut() = Some(view.clone());
@@ -204,9 +205,12 @@ fn optimization_overview_buttons_and_sheet_work_in_both_themes(cx: &mut TestAppC
             });
             cx.run_until_parked();
             let check = cx.debug_bounds("home-health-check").unwrap();
-            let optimize = cx.debug_bounds("home-health-optimize").unwrap();
+            assert!(
+                cx.debug_bounds("home-health-optimize").is_none(),
+                "duplicate topbar optimize entry must be removed"
+            );
             assert!(check.bottom() < gpui_kit::px(height));
-            assert!(optimize.right() < gpui_kit::px(width));
+            assert!(check.right() < gpui_kit::px(width));
             cx.simulate_click(check.center(), gpui_kit::Modifiers::default());
             cx.run_until_parked();
             let check_request = rx.try_recv().unwrap();
@@ -271,6 +275,7 @@ fn optimization_overview_buttons_and_sheet_work_in_both_themes(cx: &mut TestAppC
             view.state.pending.clear();
             view.state.optimization = Snapshot {
                 revision: 20,
+                active_probes: false,
                 report: Some(Report {
                     id: 20,
                     findings: vec![crate::optimization::Finding {
@@ -289,17 +294,10 @@ fn optimization_overview_buttons_and_sheet_work_in_both_themes(cx: &mut TestAppC
     cx.run_until_parked();
     assert!(
         cx.debug_bounds("health-active-probes").is_none(),
-        "consent is not a permanent wall"
+        "consent wall card must not be rendered"
     );
     let primary = cx.debug_bounds("health-primary").unwrap();
     cx.simulate_click(primary.center(), gpui_kit::Modifiers::default());
-    cx.run_until_parked();
-    assert!(
-        rx.try_recv().is_err(),
-        "opening consent cannot grant permission"
-    );
-    let probes = cx.debug_bounds("health-active-probes").unwrap();
-    cx.simulate_click(probes.center(), gpui_kit::Modifiers::default());
     cx.run_until_parked();
     assert!(matches!(
         rx.try_recv().unwrap().request,
@@ -337,6 +335,10 @@ fn optimization_overview_buttons_and_sheet_work_in_both_themes(cx: &mut TestAppC
     });
     cx.run_until_parked();
     assert!(rx.try_recv().is_err(), "showing a proposal cannot apply it");
+    assert!(
+        cx.debug_bounds("health-primary").is_none(),
+        "plan confirmation card owns the single primary CTA"
+    );
     let apply = cx.debug_bounds("health-apply").unwrap();
     assert!(apply.bottom() < gpui_kit::px(960.));
     cx.simulate_click(apply.center(), gpui_kit::Modifiers::default());
@@ -372,12 +374,11 @@ fn optimization_overview_buttons_and_sheet_work_in_both_themes(cx: &mut TestAppC
         });
     });
     cx.run_until_parked();
-    let primary = cx.debug_bounds("health-primary").unwrap();
-    cx.simulate_click(primary.center(), gpui_kit::Modifiers::default());
-    cx.run_until_parked();
-    assert!(rx.try_recv().is_err(), "comparing starts only on request");
+    assert!(
+        cx.debug_bounds("health-primary").is_none(),
+        "inline group comparison owns the single primary CTA"
+    );
     let compare = cx.debug_bounds("health-optimize").unwrap();
-    assert!(compare.top() > primary.bottom());
     assert!(
         compare.bottom() < gpui_kit::px(640.),
         "next action must appear above the node list"
@@ -409,15 +410,15 @@ fn optimization_overview_buttons_and_sheet_work_in_both_themes(cx: &mut TestAppC
         });
     });
     cx.run_until_parked();
-    let settings = cx.debug_bounds("health-tab-2").unwrap();
+    let settings = cx.debug_bounds("health-subview-settings").unwrap();
     cx.simulate_click(settings.center(), gpui_kit::Modifiers::default());
     cx.run_until_parked();
     assert!(
         cx.debug_bounds("health-primary").is_none(),
         "preferences are not mixed into results"
     );
-    let results = cx.debug_bounds("health-tab-0").unwrap();
-    cx.simulate_click(results.center(), gpui_kit::Modifiers::default());
+    let back = cx.debug_bounds("health-subview-back").unwrap();
+    cx.simulate_click(back.center(), gpui_kit::Modifiers::default());
     cx.run_until_parked();
     let primary = cx.debug_bounds("health-primary").unwrap();
     cx.simulate_click(primary.center(), gpui_kit::Modifiers::default());
@@ -643,14 +644,48 @@ fn all_pages_render_at_minimum_window_size(cx: &mut TestAppContext) {
             gpui_kit::px(952.),
             "shared rounded content pane on {page:?}"
         );
-        if page != crate::ui::Page::Home {
+        if matches!(
+            page,
+            crate::ui::Page::Home
+                | crate::ui::Page::Proxies
+                | crate::ui::Page::Connections
+                | crate::ui::Page::Profiles
+                | crate::ui::Page::Rules
+                | crate::ui::Page::Logs
+        ) {
+            let topbar_sel = match page {
+                crate::ui::Page::Home => "home-topbar",
+                crate::ui::Page::Proxies => "proxies-topbar",
+                crate::ui::Page::Connections => "connections-topbar",
+                crate::ui::Page::Profiles => "profiles-topbar",
+                crate::ui::Page::Rules => "rules-topbar",
+                crate::ui::Page::Logs => "logs-topbar",
+                _ => unreachable!(),
+            };
+            let page_content = cx.debug_bounds("page-content").unwrap();
+            let topbar = cx
+                .debug_bounds(topbar_sel)
+                .expect("full-bleed pages render a flush topbar");
+            assert!(
+                (topbar.left() - page_content.left()).abs() <= gpui_kit::px(1.),
+                "full-bleed topbar sits flush to pane left on {page:?}"
+            );
+            assert!(
+                (topbar.right() - page_content.right()).abs() <= gpui_kit::px(1.),
+                "full-bleed topbar sits flush to pane right on {page:?}"
+            );
+            assert!(
+                (page_content.left() - pane.left()).abs() <= gpui_kit::px(2.),
+                "full-bleed page-content sits flush inside content-pane on {page:?}"
+            );
+        } else {
             assert!(
                 header.left() >= pane.left() + gpui_kit::px(crate::appearance::metrics::PAGE_INSET),
-                "non-home pages retain PAGE_INSET on {page:?}"
+                "non-full-bleed pages retain PAGE_INSET on {page:?}"
             );
             assert!(
                 header.top() >= pane.top() + gpui_kit::px(crate::appearance::metrics::PAGE_INSET),
-                "non-home pages retain top PAGE_INSET on {page:?}"
+                "non-full-bleed pages retain top PAGE_INSET on {page:?}"
             );
         }
     }
@@ -975,6 +1010,7 @@ fn overview_fits_single_screen_without_scroll_at_standard_desktop_size(cx: &mut 
                         system_proxy_services: vec!["Wi-Fi".into()],
                         system_proxy_endpoint: ProxyEndpoint::new("127.0.0.1", 7897).unwrap(),
                         system_proxy_socks_endpoint: None,
+                        system_proxy_unified: true,
                     });
                     v.state.network_settings = Some(NetworkSettings {
                         tun_enabled: true,
@@ -1079,6 +1115,30 @@ fn overview_fits_single_screen_without_scroll_at_standard_desktop_size(cx: &mut 
             let pipeline_band = cx.debug_bounds("home-configuration").unwrap();
             let report = cx.debug_bounds("home-health-report").unwrap();
             let chart = cx.debug_bounds("home-traffic-chart").unwrap();
+            let routes_label = cx.debug_bounds("home-view-routes-label").unwrap();
+            let routes_icon = cx.debug_bounds("home-view-routes-icon").unwrap();
+            let has_manage_profiles = cx.update(|window, _| {
+                gpui_kit::base::test_support::snapshots(window)
+                    .iter()
+                    .any(|element| {
+                        element
+                            .path()
+                            .contains(&gpui_kit::ElementId::from("manage-profiles"))
+                    })
+            });
+            assert!(
+                !has_manage_profiles,
+                "{language} at {width}x{height}: manage-profiles button must be removed from Home topbar"
+            );
+            assert!(
+                kpi_strip.size.height >= px(118.) && kpi_strip.size.height <= px(124.),
+                "{language} at {width}x{height}: KPI strip height {:?} must sit in 118..=124px",
+                kpi_strip.size.height
+            );
+            assert!(
+                routes_label.right() <= routes_icon.left(),
+                "{language} at {width}x{height}: home-view-routes must place ChevronRight after label (label={routes_label:?}, icon={routes_icon:?})"
+            );
 
             assert_eq!(pane.top(), px(8.));
             assert_eq!(
@@ -1241,8 +1301,13 @@ fn overview_fits_single_screen_without_scroll_at_standard_desktop_size(cx: &mut 
     });
     cx.run_until_parked();
 
-    // Verify E2 quick links: TUN/DNS/IPv6 capsules -> Settings::Network, Rules link -> Rules, Connections KPI -> Connections.
-    for pill in ["home-net-tun", "home-net-dns", "home-net-ipv6"] {
+    // Verify E2 quick links: port & TUN/DNS/IPv6 capsules -> Settings::Network, Rules link -> Rules, Connections KPI -> Connections.
+    for pill in [
+        "home-proxy-port",
+        "home-net-tun",
+        "home-net-dns",
+        "home-net-ipv6",
+    ] {
         cx.update(|_, cx| {
             view.update(cx, |v, cx| {
                 v.state.page = Page::Home;
@@ -2104,8 +2169,10 @@ fn overview_popovers_and_pillar_animate_enter_exit_reversal_and_respect_reduce_m
         });
     });
     cx.run_until_parked();
-    // Flush initial one-shot focus IME callback so frame count starts at 0.
+    // Flush initial one-shot focus IME callback and settle initial KPI cross-fade so frame count starts at 0.
+    let kpi = cx.read_entity(&view, |v, _| v.telemetry_kpi.clone());
     cx.update(|window, app| {
+        kpi.update(app, |k, _| k.advance_test_clock_ms(500.0));
         let _ = window.simulate_next_frame(app);
     });
     cx.run_until_parked();
@@ -2956,6 +3023,244 @@ fn pipeline_beam_respects_reduce_motion_inactive_window_page_switch_and_proxy_of
     cx.run_until_parked();
     cx.simulate_resize(size(px(960.), px(640.)));
     assert_stopped(cx, "compact_layout", false);
+}
+
+#[gpui_kit::test]
+fn overview_kpi_number_flow_animates_then_stops_at_zero_frames(cx: &mut TestAppContext) {
+    use crate::domain::{
+        ConnectionSnapshot, MemoryEvent, ProxyDetails, ProxyGroup, ProxySnapshot, RealtimeEvent,
+        RunMode, TrafficEvent,
+    };
+    use crate::ui::{CoreStatus, Page};
+    use gpui_kit::{px, size};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(false);
+    });
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder: ViewHolder = Default::default();
+    let slot = holder.clone();
+    let window = cx.open_window(size(px(1280.), px(800.)), |window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Home;
+            v.state.core_status = CoreStatus::Running;
+            v.state.mode = Some(RunMode::Rule);
+            v.state.proxies = std::sync::Arc::new(ProxySnapshot {
+                groups: vec![ProxyGroup {
+                    name: "Proxy".into(),
+                    kind: "Selector".into(),
+                    selected: Some("HK-01".into()),
+                    members: vec!["HK-01".into()],
+                }],
+                proxies: std::collections::BTreeMap::from([(
+                    "HK-01".into(),
+                    ProxyDetails {
+                        kind: "Shadowsocks".into(),
+                        delay: Some(42),
+                        ..Default::default()
+                    },
+                )]),
+            });
+            v.telemetry.update(cx, |t, cx| {
+                t.apply(
+                    &[
+                        RealtimeEvent::Traffic(TrafficEvent { down: 8_499, up: 0 }),
+                        RealtimeEvent::Memory(MemoryEvent {
+                            inuse: 32 * 1024 * 1024,
+                            oslimit: 0,
+                        }),
+                        RealtimeEvent::Connections(ConnectionSnapshot {
+                            connection_count: 56,
+                            connections: Vec::new(),
+                            download_total: 1024 * 1024,
+                            upload_total: 128 * 1024,
+                        }),
+                    ],
+                    cx,
+                );
+            });
+        });
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let mut visual_cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+    let cx = &mut visual_cx;
+    let view = holder.borrow().clone().unwrap();
+    cx.update(|window, app| {
+        window.activate_window();
+        view.update(app, |_, cx| cx.notify());
+    });
+    cx.run_until_parked();
+    // Flush MainView::new's one-shot focus IME callback.
+    cx.update(|window, app| {
+        let _ = window.simulate_next_frame(app);
+    });
+    cx.run_until_parked();
+
+    let kpi = cx.read_entity(&view, |v, _| v.telemetry_kpi.clone());
+    // First mount renders initial metrics statically without rolling from zero.
+    cx.update(|window, app| {
+        let strip = kpi.read(app);
+        assert!(!strip.is_animating());
+        assert_eq!(strip.frames_requested(), 0);
+        assert_eq!(strip.download_flow().target_display(), "8.3 KB/s");
+        assert_eq!(strip.connections_flow().target_display(), "56");
+        assert_eq!(window.simulate_next_frame(app), 0);
+    });
+
+    // Real value change starts per-digit rolling and requests frames until settled.
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.delays.insert("HK-01".into(), 128);
+            v.telemetry.update(cx, |t, cx| {
+                t.apply(
+                    &[
+                        RealtimeEvent::Traffic(TrafficEvent {
+                            down: 60_211,
+                            up: 8_499,
+                        }),
+                        RealtimeEvent::Connections(ConnectionSnapshot {
+                            connection_count: 57,
+                            connections: Vec::new(),
+                            download_total: 2 * 1024 * 1024,
+                            upload_total: 256 * 1024,
+                        }),
+                    ],
+                    cx,
+                );
+            });
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.read_entity(&kpi, |k, _| k.is_animating()));
+    assert!(cx.read_entity(&kpi, |k, _| k.frames_requested()) > 0);
+
+    let mut mid_frames = 0usize;
+    for _ in 0..2 {
+        cx.update(|window, app| {
+            kpi.update(app, |k, _| k.advance_test_clock_ms(120.0));
+            mid_frames += window.simulate_next_frame(app);
+        });
+        cx.run_until_parked();
+    }
+    assert!(mid_frames > 0, "rolling KPI digits must advance frames");
+    assert!(cx.read_entity(&kpi, |k, _| k.is_animating()));
+
+    // Past ROLL_DURATION_MS, all slots converge and schedule 0 further frames.
+    cx.update(|window, app| {
+        kpi.update(app, |k, _| k.advance_test_clock_ms(300.0));
+        let _ = window.simulate_next_frame(app);
+    });
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        assert!(!kpi.read(app).is_animating());
+        assert_eq!(
+            window.simulate_next_frame(app),
+            0,
+            "settled KPI NumberFlow must schedule 0 animation frames"
+        );
+    });
+
+    // reduce_motion snaps immediately with 0 frames.
+    cx.update(|_, app| {
+        app.set_reduce_motion(true);
+        view.update(app, |v, cx| {
+            v.telemetry.update(cx, |t, cx| {
+                t.apply(
+                    &[RealtimeEvent::Connections(ConnectionSnapshot {
+                        connection_count: 58,
+                        connections: Vec::new(),
+                        download_total: 2 * 1024 * 1024,
+                        upload_total: 256 * 1024,
+                    })],
+                    cx,
+                );
+            });
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        assert!(!kpi.read(app).is_animating());
+        assert_eq!(window.simulate_next_frame(app), 0);
+        app.set_reduce_motion(false);
+    });
+    cx.run_until_parked();
+
+    // Deactivating the window mid-roll stops animating and schedules 0 frames.
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.telemetry.update(cx, |t, cx| {
+                t.apply(
+                    &[RealtimeEvent::Connections(ConnectionSnapshot {
+                        connection_count: 59,
+                        connections: Vec::new(),
+                        download_total: 2 * 1024 * 1024,
+                        upload_total: 256 * 1024,
+                    })],
+                    cx,
+                );
+            });
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.read_entity(&kpi, |k, _| k.is_animating()));
+    cx.deactivate_window();
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        let _ = window.simulate_next_frame(app);
+    });
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        assert!(!kpi.read(app).is_animating());
+        assert_eq!(window.simulate_next_frame(app), 0);
+        window.activate_window();
+        view.update(app, |_, cx| cx.notify());
+    });
+    cx.run_until_parked();
+
+    // Navigating away from Home mid-roll snaps cleanly and stops all frame scheduling.
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.telemetry.update(cx, |t, cx| {
+                t.apply(
+                    &[RealtimeEvent::Connections(ConnectionSnapshot {
+                        connection_count: 60,
+                        connections: Vec::new(),
+                        download_total: 2 * 1024 * 1024,
+                        upload_total: 256 * 1024,
+                    })],
+                    cx,
+                );
+            });
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.read_entity(&kpi, |k, _| k.is_animating()));
+    let icons = cx.read_entity(&view, |v, _| v.kubai_icons.clone());
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.navigate(Page::Proxies, cx);
+            v.state.pending.clear();
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let kpi_frames_after_nav = cx.read_entity(&kpi, |k, _| k.frames_requested());
+    for _ in 0..3 {
+        cx.update(|window, app| {
+            icons.update(app, |i, _| i.advance_test_clock_ms(2000.0));
+            let _ = window.simulate_next_frame(app);
+        });
+        cx.run_until_parked();
+    }
+    cx.update(|window, app| {
+        assert!(!kpi.read(app).is_animating());
+        assert_eq!(kpi.read(app).frames_requested(), kpi_frames_after_nav);
+        assert_eq!(window.simulate_next_frame(app), 0);
+    });
 }
 
 #[gpui_kit::test]
@@ -4626,6 +4931,7 @@ fn home_and_settings_switches_have_localized_names(cx: &mut TestAppContext) {
                     system_proxy_services: vec!["Wi-Fi".into()],
                     system_proxy_endpoint: ProxyEndpoint::new("127.0.0.1", 7897).unwrap(),
                     system_proxy_socks_endpoint: None,
+                    system_proxy_unified: true,
                 });
                 v.state.core_network_settings = Some(CoreNetworkSettings::default());
                 v.state.network_settings = Some(NetworkSettings {
@@ -4789,4 +5095,522 @@ fn settings_automation_tab_toggles_failover_and_opens_scene_dialog(cx: &mut Test
         cx.debug_bounds("scene-dialog-save").is_some(),
         "Add Network Scene dialog must open"
     );
+}
+
+#[gpui_kit::test]
+fn rules_r2_switcher_and_r3_spectrum_filter_toggle(cx: &mut TestAppContext) {
+    use crate::domain::{ProviderKind, ProviderSummary, RuleEntry, TAILSCALE_PROXY};
+    use crate::ui::Page;
+    use gpui_kit::{Modifiers, px, size};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder: ViewHolder = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        view.update(cx, |v, _| {
+            v.state.page = Page::Rules;
+            v.state.core_status = crate::ui::CoreStatus::Running;
+            v.state.rules = vec![
+                RuleEntry {
+                    kind: "DOMAIN-SUFFIX".into(),
+                    payload: "github.com".into(),
+                    proxy: "ProxyGroup".into(),
+                    size: 0,
+                },
+                RuleEntry {
+                    kind: "DOMAIN".into(),
+                    payload: "cn.example.com".into(),
+                    proxy: "DIRECT".into(),
+                    size: 0,
+                },
+                RuleEntry {
+                    kind: "DOMAIN-KEYWORD".into(),
+                    payload: "ads".into(),
+                    proxy: "REJECT".into(),
+                    size: 0,
+                },
+                RuleEntry {
+                    kind: "IP-CIDR".into(),
+                    payload: "100.64.0.0/10".into(),
+                    proxy: TAILSCALE_PROXY.into(),
+                    size: 0,
+                },
+                RuleEntry {
+                    kind: "MATCH".into(),
+                    payload: String::new(),
+                    proxy: "PASS".into(),
+                    size: 0,
+                },
+            ];
+            v.state.providers = vec![
+                ProviderSummary {
+                    name: "Apple-CN".into(),
+                    kind: ProviderKind::Rule,
+                    vehicle: "HTTP".into(),
+                    updated_at: "2026-12-23T08:00:00Z".into(),
+                    item_count: 120,
+                },
+                ProviderSummary {
+                    name: "JP-Nodes".into(),
+                    kind: ProviderKind::Proxy,
+                    vehicle: "File".into(),
+                    updated_at: "2026-12-23T08:05:00Z".into(),
+                    item_count: 24,
+                },
+            ];
+        });
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1200.), px(760.)));
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("rules-topbar").is_some());
+    assert!(cx.debug_bounds("rules-tab-band").is_some());
+    assert!(cx.debug_bounds("rules-spectrum-band").is_some());
+    assert!(cx.debug_bounds("rules-spectrum-bar").is_some());
+    assert!(cx.debug_bounds("rule-row-0").is_some());
+    assert!(cx.debug_bounds("rule-row-4").is_some());
+    assert!(cx.debug_bounds("provider-row-0").is_none());
+
+    // R3: Clicking Direct spectrum segment filters down to Direct rules only; clicking again clears.
+    let direct_seg = cx
+        .debug_bounds("rules-spectrum-segment-direct")
+        .expect("direct spectrum segment must render");
+    cx.simulate_click(direct_seg.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rule-row-1").is_some());
+    assert!(cx.debug_bounds("rule-row-0").is_none());
+    assert!(cx.debug_bounds("rule-row-2").is_none());
+
+    let direct_seg = cx
+        .debug_bounds("rules-spectrum-segment-direct")
+        .expect("direct spectrum segment remains clickable");
+    cx.simulate_click(direct_seg.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rule-row-0").is_some());
+    assert!(cx.debug_bounds("rule-row-1").is_some());
+    assert!(cx.debug_bounds("rule-row-2").is_some());
+
+    // R3: Legend click filters by Reject, and Clear button resets the spectrum filter.
+    let reject_legend = cx
+        .debug_bounds("rules-spectrum-legend-reject")
+        .expect("reject legend item must render");
+    cx.simulate_click(reject_legend.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rule-row-2").is_some());
+    assert!(cx.debug_bounds("rule-row-0").is_none());
+
+    let clear_btn = cx
+        .debug_bounds("clear-rules-filter")
+        .expect("clear button renders while spectrum filter is active");
+    cx.simulate_click(clear_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rule-row-0").is_some());
+    assert!(cx.debug_bounds("rule-row-4").is_some());
+
+    // R2: Switching to Providers tab shows providers + Update All and hides spectrum band.
+    let providers_tab = cx
+        .debug_bounds("rules-tab-providers")
+        .expect("providers tab must render");
+    cx.simulate_click(providers_tab.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rules-spectrum-band").is_none());
+    assert!(cx.debug_bounds("provider-row-0").is_some());
+    assert!(cx.debug_bounds("provider-row-1").is_some());
+    while rx.try_recv().is_ok() {}
+    let update_all = cx
+        .debug_bounds("update-all-providers")
+        .expect("Update All button renders when providers are within bound");
+    cx.simulate_click(update_all.center(), Modifiers::default());
+    cx.run_until_parked();
+    let mut updated_providers = Vec::new();
+    while let Ok(env) = rx.try_recv() {
+        if let crate::ui::UiRequest::Runtime(crate::domain::RuntimeCommand::UpdateProvider {
+            name,
+            ..
+        }) = env.request
+        {
+            updated_providers.push(name);
+        }
+    }
+    assert_eq!(
+        updated_providers,
+        vec!["Apple-CN".to_string(), "JP-Nodes".to_string()],
+        "Update All must dispatch one UpdateProvider request per provider"
+    );
+
+    // Switching back to Routing Rules restores spectrum and rule rows.
+    let rules_tab = cx
+        .debug_bounds("rules-tab-rules")
+        .expect("routing rules tab must render");
+    cx.simulate_click(rules_tab.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rules-spectrum-band").is_some());
+    assert!(cx.debug_bounds("rule-row-0").is_some());
+    assert!(cx.read_entity(&view, |v, _| v.state.page == Page::Rules));
+}
+
+#[gpui_kit::test]
+fn logs_l3_drawer_toggle_and_zero_frame_convergence(cx: &mut TestAppContext) {
+    use crate::domain::{LogEvent, RealtimeEvent};
+    use crate::ui::Page;
+    use gpui_kit::{Modifiers, px, size};
+
+    let (_, holder, cx) = setup(cx);
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1200.), px(760.)));
+    cx.update(|window, app| {
+        app.set_reduce_motion(false);
+        window.activate_window();
+        view.update(app, |v, cx| {
+            v.state.page = Page::Logs;
+            v.state.apply_realtime(RealtimeEvent::Log(LogEvent {
+                level: "error".into(),
+                payload: "[TCP] 127.0.0.1:51234 --> api.github.com:443 match RuleSet(github) using ProxyGroup"
+                    .into(),
+            }));
+            v.state.apply_realtime(RealtimeEvent::Log(LogEvent {
+                level: "warning".into(),
+                payload: "multiline warning\nsecond detail line".into(),
+            }));
+            v.state.apply_realtime(RealtimeEvent::Log(LogEvent {
+                level: "info".into(),
+                payload: "routine info message".into(),
+            }));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("logs-topbar").is_some());
+    assert!(cx.debug_bounds("log-detail-drawer").is_none());
+    assert!(!cx.read_entity(&view, |v, _| v.log_drawer.is_animating()));
+
+    // 1) Click row 0 -> opens drawer smoothly and converges to 0 idle frames.
+    let row0 = cx.debug_bounds("log-row-0").expect("log-row-0 must render");
+    cx.simulate_click(row0.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("log-detail-drawer").is_some());
+    assert!(cx.read_entity(&view, |v, _| v.log_drawer.is_animating()));
+
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.log_drawer.advance_test_time_ms(260.0);
+            cx.notify();
+        });
+        let _ = window.simulate_next_frame(app);
+    });
+    cx.run_until_parked();
+    assert!(!cx.read_entity(&view, |v, _| v.log_drawer.is_animating()));
+    assert!((cx.read_entity(&view, |v, _| v.log_drawer.progress()) - 1.0).abs() < 1e-4);
+    assert!(cx.debug_bounds("log-detail-drawer").is_some());
+    assert!(cx.debug_bounds("log-detail-raw").is_some());
+
+    // Settled open drawer must schedule 0 animation frames.
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.log_drawer.reset_frames_requested();
+            cx.notify();
+        });
+        let _ = window.simulate_next_frame(app);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.log_drawer.frames_requested()),
+        0,
+        "settled open log drawer must schedule 0 idle frames"
+    );
+
+    // 2) Copy full log keeps drawer open; clicking row 1 switches selection; clicking row 1 again closes it.
+    let copy_btn = cx
+        .debug_bounds("log-detail-copy")
+        .expect("copy full log button must render");
+    cx.simulate_click(copy_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("log-detail-drawer").is_some());
+
+    let row1 = cx.debug_bounds("log-row-1").expect("log-row-1 must render");
+    cx.simulate_click(row1.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("log-detail-drawer").is_some());
+
+    let row1 = cx
+        .debug_bounds("log-row-1")
+        .expect("log-row-1 still visible");
+    cx.simulate_click(row1.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.read_entity(&view, |v, _| v.log_drawer.is_animating()));
+
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.log_drawer.advance_test_time_ms(220.0);
+            cx.notify();
+        });
+        let _ = window.simulate_next_frame(app);
+    });
+    cx.run_until_parked();
+    assert!(!cx.read_entity(&view, |v, _| v.log_drawer.is_animating()));
+    assert_eq!(cx.read_entity(&view, |v, _| v.log_drawer.progress()), 0.0);
+    assert!(cx.debug_bounds("log-detail-drawer").is_none());
+
+    // 3) Navigating away from Logs mid-animation immediately closes drawer with 0 lingering frames.
+    let row0 = cx.debug_bounds("log-row-0").unwrap();
+    cx.simulate_click(row0.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.read_entity(&view, |v, _| v.log_drawer.is_animating()));
+    cx.update(|_, app| {
+        view.update(app, |v, cx| v.navigate(Page::Rules, cx));
+    });
+    cx.run_until_parked();
+    assert!(!cx.read_entity(&view, |v, _| v.log_drawer.is_animating()));
+    assert!(cx.debug_bounds("log-detail-drawer").is_none());
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.log_drawer.reset_frames_requested();
+            cx.notify();
+        });
+        let _ = window.simulate_next_frame(app);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.log_drawer.frames_requested()),
+        0,
+        "leaving Page::Logs must schedule 0 drawer frames"
+    );
+
+    // 4) Window blur mid-animation immediately settles with 0 lingering frames.
+    cx.update(|_, app| {
+        view.update(app, |v, cx| v.navigate(Page::Logs, cx));
+    });
+    cx.run_until_parked();
+    let row0 = cx.debug_bounds("log-row-0").unwrap();
+    cx.simulate_click(row0.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.read_entity(&view, |v, _| v.log_drawer.is_animating()));
+    cx.deactivate_window();
+    cx.run_until_parked();
+    assert!(!cx.read_entity(&view, |v, _| v.log_drawer.is_animating()));
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.log_drawer.reset_frames_requested();
+            cx.notify();
+        });
+        let _ = window.simulate_next_frame(app);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.log_drawer.frames_requested()),
+        0,
+        "window blur must settle log drawer with 0 further frames"
+    );
+}
+
+#[gpui_kit::test]
+fn logs_l3_drawer_opens_switches_and_closes_under_reduce_motion_and_inactive_window(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::{LogEvent, RealtimeEvent};
+    use crate::ui::Page;
+    use gpui_kit::{Modifiers, px, size};
+
+    let (_, holder, cx) = setup(cx);
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1200.), px(760.)));
+    cx.update(|window, app| {
+        app.set_reduce_motion(true);
+        window.activate_window();
+        view.update(app, |v, cx| {
+            v.state.page = Page::Logs;
+            v.state.apply_realtime(RealtimeEvent::Log(LogEvent {
+                level: "error".into(),
+                payload: "first reduce-motion log".into(),
+            }));
+            v.state.apply_realtime(RealtimeEvent::Log(LogEvent {
+                level: "warning".into(),
+                payload: "second reduce-motion log".into(),
+            }));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("log-detail-drawer").is_none());
+
+    // Under reduce_motion = true: click row 0 opens drawer immediately at progress 1.0, 0 frames.
+    let row0 = cx.debug_bounds("log-row-0").unwrap();
+    cx.simulate_click(row0.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("log-detail-drawer").is_some());
+    assert!(cx.debug_bounds("log-detail-raw").is_some());
+    assert!(!cx.read_entity(&view, |v, _| v.log_drawer.is_animating()));
+    assert!((cx.read_entity(&view, |v, _| v.log_drawer.progress()) - 1.0).abs() < 1e-4);
+
+    // Clicking row 1 switches selection while keeping drawer open.
+    let row1 = cx.debug_bounds("log-row-1").unwrap();
+    cx.simulate_click(row1.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("log-detail-drawer").is_some());
+
+    // Clicking row 1 again closes the drawer immediately.
+    let row1 = cx.debug_bounds("log-row-1").unwrap();
+    cx.simulate_click(row1.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("log-detail-drawer").is_none());
+    assert_eq!(cx.read_entity(&view, |v, _| v.log_drawer.progress()), 0.0);
+
+    // Also works when motion is enabled but the window is inactive.
+    cx.update(|_, app| app.set_reduce_motion(false));
+    cx.deactivate_window();
+    cx.run_until_parked();
+    let row0 = cx.debug_bounds("log-row-0").unwrap();
+    cx.simulate_click(row0.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("log-detail-drawer").is_some());
+    assert!(!cx.read_entity(&view, |v, _| v.log_drawer.is_animating()));
+}
+
+#[gpui_kit::test]
+fn rules_update_all_disables_when_core_offline_and_queues_batches_without_drops(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::{
+        ProviderKind, ProviderSummary, RuntimeCommand, RuntimeCommandOutput, RuntimeCommandResult,
+    };
+    use crate::ui::{
+        CoreStatus, Page, UiRequest, UiRequestEnvelope, UiResponse, UiResponseEnvelope,
+    };
+    use gpui_kit::{Modifiers, px, size};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, rx) = mpsc::sync_channel(128);
+    let holder: ViewHolder = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        view.update(cx, |v, _| {
+            v.state.page = Page::Rules;
+            v.state.core_status = CoreStatus::Offline;
+            v.state.providers = (0..15)
+                .map(|i| ProviderSummary {
+                    name: format!("Prov-{i:02}"),
+                    kind: ProviderKind::Rule,
+                    vehicle: "HTTP".into(),
+                    updated_at: String::new(),
+                    item_count: 10,
+                })
+                .collect();
+        });
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1200.), px(760.)));
+    cx.run_until_parked();
+
+    let providers_tab = cx.debug_bounds("rules-tab-providers").unwrap();
+    cx.simulate_click(providers_tab.center(), Modifiers::default());
+    cx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+
+    // 1) Core offline -> button disabled, click dispatches nothing.
+    let update_all = cx
+        .debug_bounds("update-all-providers")
+        .expect("Update All button still renders for > 12 providers");
+    cx.simulate_click(update_all.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        rx.try_recv().is_err(),
+        "Update All must not dispatch while core is offline"
+    );
+
+    // 2) Core running with 18 pre-existing pending requests and 15 providers -> bounded queue updates all 15 without drops.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.core_status = CoreStatus::Running;
+            for fake_id in 500..518 {
+                v.state.begin_envelope(&UiRequestEnvelope {
+                    request_id: fake_id,
+                    operation_id: fake_id,
+                    operation_index: 0,
+                    operation_len: 1,
+                    request: UiRequest::Runtime(RuntimeCommand::GetMode),
+                    context: crate::domain::CommandContext {
+                        actor: crate::domain::CommandActor::UserInterface,
+                        approval: None,
+                    },
+                });
+            }
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let update_all = cx.debug_bounds("update-all-providers").unwrap();
+    cx.simulate_click(update_all.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    let mut updated_names = Vec::new();
+    let mut initial_batch = Vec::new();
+    while let Ok(env) = rx.try_recv() {
+        initial_batch.push(env);
+    }
+    assert!(
+        !initial_batch.is_empty() && initial_batch.len() <= 8,
+        "initial burst must respect pending headroom, got {}",
+        initial_batch.len()
+    );
+
+    let mut queue = std::collections::VecDeque::from(initial_batch);
+    while let Some(env) = queue.pop_front() {
+        let req_id = env.request_id;
+        let response_body = match env.request.clone() {
+            UiRequest::Runtime(RuntimeCommand::UpdateProvider { kind, name }) => {
+                updated_names.push(name.clone());
+                UiResponse::Runtime {
+                    request: RuntimeCommand::UpdateProvider { kind, name },
+                    result: Ok(RuntimeCommandResult {
+                        output: RuntimeCommandOutput::None,
+                        summary: String::new(),
+                    }),
+                }
+            }
+            UiRequest::Runtime(RuntimeCommand::ListProviders) => UiResponse::Runtime {
+                request: RuntimeCommand::ListProviders,
+                result: Ok(RuntimeCommandResult {
+                    output: RuntimeCommandOutput::Providers(Vec::new()),
+                    summary: String::new(),
+                }),
+            },
+            other => panic!("unexpected request: {other:?}"),
+        };
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.state.apply_response_envelope(UiResponseEnvelope {
+                    request_id: Some(req_id),
+                    operation_id: Some(env.operation_id),
+                    response: response_body,
+                });
+                v.pump_provider_updates_after_response(Some(req_id), cx);
+            });
+        });
+        while let Ok(next_env) = rx.try_recv() {
+            queue.push_back(next_env);
+        }
+    }
+
+    let expected: Vec<String> = (0..15).map(|i| format!("Prov-{i:02}")).collect();
+    assert_eq!(
+        updated_names, expected,
+        "bounded queue must update every single provider without silent drops"
+    );
+    assert!(!cx.read_entity(&view, |v, _| v.has_pending_provider_updates()));
 }

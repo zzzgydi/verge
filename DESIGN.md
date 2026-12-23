@@ -87,10 +87,9 @@ screen without scrolling.
 
 1. **Fixed topbar (`32px` `PageHeader`, `1px` bottom hairline)**: Title left with inline core state pill (`Running`,
    `Offline` with refresh/tray-restart hint, `Unknown`) and monospaced `Mihomo`
-   version; actions right (`Manage profiles`, `Check network`, `Optimize`, and
+   version; actions right (primary `Diagnostics` with Kubai `Sparkles` icon, and
    Kubai-animated `Refresh`).
-2. **Band 1 (Top, `flex_shrink_0`, `1px` bottom hairline) — Four-cell tabular KPI strip**: Download rate (`chart_1`, with
-   total/peak), Upload rate (`chart_2`, with total/peak), Primary Latency
+2. **Band 1 (Top, `flex_shrink_0`, `min_h 120px`, `1px` bottom hairline) — Four-cell tabular KPI strip**: `28px` tabular numbers with generous vertical breathing room (`py 20px`) and per-digit `NumberFlow` odometer rolling (`pages/home/number_flow.rs`, `380ms` `ease_out_quint` directional roll on changed places, `200ms` cross-fade on unit/non-numeric changes, instant snap with 0 frames under `reduce_motion`, inactive window, or off-Home) for Download rate (`chart_1`, with total/peak), Upload rate (`chart_2`, with total/peak), Primary Latency
    (anchored to the first visible proxy group's resolved leaf node with cycle
    guard; truthful states for measured `{ms} ms`, `Timeout`, `Untested`,
    `Direct`, `Offline`, and `—` — never fabricated `0 ms`), and Active
@@ -100,34 +99,43 @@ screen without scrolling.
    walks uncached ancestor views when a child entity repaints, so `MainView`
    keeps Home sync cheap and side-effect-free).
 3. **Band 2 (Middle, `flex_1`, `min_h 220px`, `1px` bottom hairline) — Full-width traffic waveform + integrated `44px` vertical health rail (first-priority vertical compression zone)**:
-   The shape-preserving Hermite traffic spline spans the full remaining width
-   with vertical gradient fills, live endpoint markers, and single-line measured
-   Y-axis ticks (`min_h 120px` chart floor). Flush to its right edge, a `44px`
+   A single compact top row pairs the auto-scaled unit (`MB/s`, left) with the
+   Download/Upload legend (right) directly above the shape-preserving Hermite
+   traffic spline with vertical gradient fills, live endpoint markers, and
+   single-line measured Y-axis ticks (`min_h 120px` chart floor). Flush to its
+   right edge, a `44px`
    vertical health rail (`home-health-rail`, `1px` left hairline) stacks three
    controls with zero asymmetric empty space at any window height:
    - Top: one-click test-all shortcut (`home-test-all-nodes`, Kubai `Zap` /
      `CircleStop` / spinner) wired directly into `ProxyPage`'s real batch delay
      tester with live progress, cancellation, and offline/empty guards.
    - Middle (`flex_1`): vertical 4-tier latency pillar (`home-latency-pillar`,
-     `< 200 ms`, `≥ 200 ms`, failed, untested) that opens a leftward deferred
+     `< 200 ms`, `≥ 200 ms`, failed, untested — using dedicated graphical fill
+     tokens from `appearance::delay_bar_colors` so light-mode fills stay crisp
+     while WCAG AA text tokens remain unchanged) that opens a leftward deferred
      latency-gradient popover on hover (with seamless hover bridge & close
      debounce) or pins on click without displacing waveform width.
-   - Bottom: circular AI optimization button (`home-health-report`, Kubai
+   - Bottom: circular network diagnostics button (`home-health-report`, Kubai
      `Sparkles` + semantic status dot) whose hover card presents the full
-     non-truncated optimization status summary with a report link, and whose
-     click opens the `600px` optimization Sheet directly.
+     non-truncated diagnostics status summary with a link, and whose
+     click opens the `450px` single-column hairline diagnostics Sheet directly
+     (3-layer main view with a single Primary CTA, inline group picker and
+     switch confirmation card, dynamic local checks, on-demand evidence, plus
+     lightweight top-bar History and Settings subviews).
    When window height shrinks, Band 2 compresses first while Band 1 and Band 3
    keep their fixed heights until Band 2 reaches its `220px` safe floor.
 4. **Band 3 (Bottom, `flex_shrink_0`, `min_h 168px`, flush to `content-pane` bottom edge) — Three-segment hairline pipeline**: Equal columns divided by `1px`
    hairlines (~`168–170px` tall on desktop 3-column layout, no extra bottom
-   border) for Local Proxy (monospaced port, `System Proxy` switch with fixed
-   right pending slot that never shifts switch bounds, and clickable `TUN` /
-   `DNS` / `IPv6` capsules linking to `Settings -> Network`), Active Profile
+   border) for Local Proxy (clickable monospaced port `home-proxy-port` linking
+   to `Settings -> Network`, clean `System Proxy` switch row without redundant
+   static on/off subtitle while preserving the fixed right pending slot that
+   never shifts switch bounds, and clickable `TUN` / `DNS` / `IPv6` capsules
+   linking to `Settings -> Network`), Active Profile
    (source badge, update time, truncated profile name with tooltip, wrapping
    clickable resource counts for Groups, Rules and Providers linking to Proxies,
    Rules and Profiles, and `mode_selector`), and Current Proxies (at
    most two groups with `group_box` fills, protocol/UDP tooltips and semantic
-   delay pills, plus `All proxies` link to Proxies). An ambient vector-quad
+   delay pills, plus trailing-chevron `All proxies >` link to Proxies). An ambient vector-quad
    pipeline beam glides periodically across the dividers only when active on
    desktop 3-column layout and stops immediately (0 frames, 0 timers) under
    reduced motion, inactive window, page change, proxy off, or offline core.
@@ -139,11 +147,11 @@ screen without scrolling.
 
 | Page | Pattern |
 | --- | --- |
-| Proxies | Route workbench with global search, batch test/stop, expand/collapse pair, quick group-jump pills with fleet health summary, and a Global exit banner. Disclosure groups show resolved leaf chains, live active latency, mini health bars, and inline test/locate controls above a recessed 40px group command bar (test/stop with progress, one-click pick fastest, filter with match count, sort, UDP-only, hide unavailable) and tree-guided 64px selectable node cards with signal-strength latency pills and context actions. |
-| Profiles | A compact document list with restrained selected treatment, source/update metadata and existing actions. No large decorative icon tiles. |
-| Rules | A virtualized data list with thin row separators and compact provider sections. Preserve full-value tooltips and copy actions. |
-| Connections | A native-style table with column alignment, useful counts, filtering and reachable close/detail actions. Preserve user column widths. |
-| Logs | A flat, two-axis scrollable log viewport. Severity colors the marker, not the entire message. Preserve physical newlines and selectable details. |
+| Proxies | Full-bleed hairline workbench sharing Overview's flush `content-pane` canvas (`1px` `border` dividers, zero nested cards). Fixed topbar holds title, `mode_selector`, global cross-group search, drag region, shared batch test/stop with progress, and Kubai-animated refresh. Rule mode uses a three-column layout: left independently scrollable group navigation (`240px` desktop, `196px` compact, top horizontal strip below `660px` width) with active `3px` primary rail, fixed-width semantic delay/Tailnet pills, and `3px` concentric 4-tier mini health bars; middle active-group command band (resolved landing chain with protocol/UDP, pick fastest, locate, test/stop group, and retained per-group `GroupFilter` controls for search, sort, UDP-only, hide unavailable, and clear) above a virtualized full-bleed `1/2/3`-column `1px` hairline node matrix (`64px` rows, `3px` primary left bar + soft accent fill + Active badge, fixed-width static-icon delay pills or Tailnet-only status + IP); and rightmost `42px` vertical latency pillar rail with quick group test, concentric 4-tier pillar, tabular node total, and smooth leftward interruptible latency-distribution popover with overlapping hover bridge and 0-frame idle convergence. Global mode hides the left rail and expands `GLOBAL` across the matrix + right rail; Direct mode shows a clean centered empty state with a shortcut back to Rule mode. |
+| Profiles | Full-bleed hairline Master-Detail workspace (F1 × F3): deduplicated topbar with title/count, `+ Import Profile`, and Kubai-animated `Refresh`; left rail (`256px`, folding to a compact horizontal selector strip below `760px` content width) split into scrollable profile list above and pinned Global Merge / Global Script / Runtime Config entries below; right detail pane showing restrained profile overview (nameplate, 3-cell hairline action band for Raw YAML / Profile Script / Merged Preview, clean property list, guarded delete) or full-height inline editors/viewers with `← Back` drill-out (no drawer/sheet popups for global or per-profile editors); flush bottom Active Chain footer linking every live assembly stage and showing core status. |
+| Rules | Full-bleed `1px` hairline layout inside `content-pane`: fixed topbar (`PageHeader` with match count, search, type/target filters, clear, and Kubai refresh), a segmented R2 switcher separating Routing Rules from Providers (with per-provider update and bounded Update All), a clickable `8px` concentric-radius R3 target spectrum bar (no `overflow_hidden` corner clipping) with synced legend filtering, and a virtualized hairline table with monospaced priority numbers (`#001`), type badges, monospaced payloads, semantic exit pills, full-value tooltips, and clipboard copy with feedback. |
+| Connections | Full-bleed C1 × C3 hairline workbench sharing Overview and Proxies' flush `content-pane` canvas (`1px` `border` dividers, zero nested cards). Fixed three-band header: topbar (title, Active/Closed segmented counts, live search, drag region, three-view switcher for Aggregated Radar / Stream / Table, Kubai Pause/Resume, Close All or Clear Closed), optional full-bleed Pin Route undo banner, compact 4-cell tabular summary strip (live download `chart_1`, live upload `chart_2`, total traffic, Proxy/Direct/Tailscale outbound split), and secondary filter/tool band (All/Proxy/Direct/Tailscale quick-filter pills, protocol filter, Radar/Stream aggregation switcher, sort controls, and Inspector toggle). Master-Detail body pairs a virtualized list (C3 Aggregated Radar by domain/chain/process with `2.5px` semantic left rails and concentric rounded bandwidth share bars, C1 Connection Stream with optional domain/chain grouping, or full-bleed `DataTable` preserving user column widths and sorting) with a collapsible `296px` right live inspector supporting Group Aggregate and Single Connection views, safe selection fallback, smooth interruptible collapse/expand (`reduce_motion` and 0-frame idle convergence), and automatic fallback to the details Sheet below `840px` content width (`960 x 640` with expanded sidebar). |
+| Logs | Full-bleed unified `content-pane` surface divided by `1px` hairlines: fixed `PageHeader` topbar (title, match count, include/exclude search, clear), fixed quick-filter level pill strip with live tabular counts and semantic dots (`All`, `Problems`, `ERROR`, `WARNING`, `INFO`, `DEBUG`, plus dynamic extra levels), virtualized two-axis monospace log stream with `1px` row hairlines, `2.5px` left severity accents for error/warning, line numbers, level capsules and zero inline copy buttons. Clicking an unselected row smoothly slides open a `312px` right inspector drawer (`240px` overlay below `760px` content width; `180ms` ease-out open / `140ms` close, interruptible, 0% idle CPU, respecting reduced motion, window blur and page switch) showing structured metadata when parsed cleanly, wrapped selectable monospace payload, and a fixed bottom `Copy full log` action; clicking the selected row again smoothly closes the drawer. |
 | Intelligence | A bounded reading column, restrained welcome actions and a stable composer. Assistant text has no enclosing card; user messages and confirmation groups use subtle grouping. Keep reasoning separate, Stop visible, and changes explicitly confirmed. |
 | Settings | Compact category controls and bounded grouped forms with separators. Labels and descriptions align on the left, controls on the right. Long forms scroll without losing Save/Test actions. |
 
