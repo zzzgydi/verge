@@ -31,13 +31,17 @@ use super::filters::{self, LogFilter, normalized_level};
 /// 日志行高。虚拟列表要求渲染行高与 item_sizes 逐像素一致。
 const LOG_ROW_HEIGHT: f32 = 24.;
 const LOG_FONT_SIZE: f32 = 12.;
-/// 供 layout.rs 预留行号、级别胶囊与左右内边距的水平宽度余量（双侧合计 88px）。
-const LOG_INSET: f32 = 44.;
 const LOG_ROW_PAD_X: f32 = 12.;
 const LOG_LINE_NUM_WIDTH: f32 = 36.;
 const LOG_LEVEL_BADGE_WIDTH: f32 = 54.;
-const LOG_LIST_BOTTOM_PAD: f32 = 14.;
-const LOG_LIST_RIGHT_PAD: f32 = 14.;
+/// 行内除日志正文外的固定水平占用：左右内边距 + 行号列 + 级别胶囊列（12*2 + 36 + 54 = 114px）。
+const LOG_ROW_HORIZONTAL_CHROME: f32 =
+    LOG_ROW_PAD_X * 2. + LOG_LINE_NUM_WIDTH + LOG_LEVEL_BADGE_WIDTH;
+/// 供 layout.rs 预留右侧文字余量，避免长行或无级别前缀的续行贴边。
+const LOG_ROW_RIGHT_SLACK: f32 = 12.;
+/// 滚动内容内部的底部与右侧安全留白（大于默认 16px 滚动条轨道尺寸，避免遮挡末行和行尾文字）。
+const LOG_LIST_BOTTOM_PAD: f32 = 20.;
+const LOG_LIST_RIGHT_PAD: f32 = 20.;
 const DRAWER_ENTER_DURATION_MS: f64 = 180.0;
 const DRAWER_EXIT_DURATION_MS: f64 = 140.0;
 const DRAWER_WIDTH_WIDE: f32 = 312.0;
@@ -800,47 +804,43 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
             .h_full()
             .overflow_hidden()
             .child(
-                div()
-                    .size_full()
-                    .pb(px(LOG_LIST_BOTTOM_PAD))
-                    .pr(px(LOG_LIST_RIGHT_PAD))
-                    .child(
-                        v_virtual_list(
-                            view_entity,
-                            "log-list",
-                            item_sizes,
-                            move |this, range, _, cx| {
-                                let first = this
-                                    .state
-                                    .log_revision
-                                    .saturating_sub(this.state.logs.len() as u64);
-                                let epoch = this.state.log_layout_epoch;
-                                let selected = this.log_drawer.selected().cloned();
-                                range
-                                    .filter_map(|ix| {
-                                        rows.get(ix).and_then(|&source| {
-                                            this.state
-                                                .logs
-                                                .get(source)
-                                                .map(|log| (source, log, row_sizes[ix]))
-                                        })
-                                    })
-                                    .map(|(source, log, dimensions)| {
-                                        render_log_row(
-                                            source,
-                                            log,
-                                            dimensions,
-                                            first,
-                                            epoch,
-                                            selected.as_ref(),
-                                            cx,
-                                        )
-                                    })
-                                    .collect()
-                            },
-                        )
-                        .track_scroll(&view.log_scroll),
-                    ),
+                v_virtual_list(
+                    view_entity,
+                    "log-list",
+                    item_sizes,
+                    move |this, range, _, cx| {
+                        let first = this
+                            .state
+                            .log_revision
+                            .saturating_sub(this.state.logs.len() as u64);
+                        let epoch = this.state.log_layout_epoch;
+                        let selected = this.log_drawer.selected().cloned();
+                        range
+                            .filter_map(|ix| {
+                                rows.get(ix).and_then(|&source| {
+                                    this.state
+                                        .logs
+                                        .get(source)
+                                        .map(|log| (source, log, row_sizes[ix]))
+                                })
+                            })
+                            .map(|(source, log, dimensions)| {
+                                render_log_row(
+                                    source,
+                                    log,
+                                    dimensions,
+                                    first,
+                                    epoch,
+                                    selected.as_ref(),
+                                    cx,
+                                )
+                            })
+                            .collect()
+                    },
+                )
+                .track_scroll(&view.log_scroll)
+                .pb(px(LOG_LIST_BOTTOM_PAD))
+                .pr(px(LOG_LIST_RIGHT_PAD)),
             )
             .child(Scrollbar::new(&view.log_scroll).mode(ScrollbarMode::Always))
             .into_any_element()

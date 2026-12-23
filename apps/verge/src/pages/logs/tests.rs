@@ -64,14 +64,14 @@ fn multiline_logs_fit_and_longest_log_scrolls_both_axes(cx: &mut TestAppContext)
     let viewport = cx.debug_bounds("log-viewport").unwrap();
     let scroll = cx.update(|_, cx| view.read(cx).log_scroll.clone());
     assert!(
-        scroll.bounds().right() <= viewport.right() - px(14.) + px(0.5),
-        "log list must reserve right scrollbar gutter: {:?} vs {:?}",
+        (scroll.bounds().right() - viewport.right()).abs() <= px(0.5),
+        "log scroll container must span full viewport width: {:?} vs {:?}",
         scroll.bounds(),
         viewport
     );
     assert!(
-        scroll.bounds().bottom() <= viewport.bottom() - px(12.) + px(0.5),
-        "log list must reserve bottom padding above rounded pane edge: {:?} vs {:?}",
+        (scroll.bounds().bottom() - viewport.bottom()).abs() <= px(0.5),
+        "log scroll container must span full viewport height: {:?} vs {:?}",
         scroll.bounds(),
         viewport
     );
@@ -103,9 +103,23 @@ fn multiline_logs_fit_and_longest_log_scrolls_both_axes(cx: &mut TestAppContext)
     });
     cx.run_until_parked();
     let longest = cx.debug_bounds("log-row-100").unwrap();
+    let longest_text = cx.debug_bounds("log-text-100").unwrap();
     assert!(
-        (longest.right() - scroll.bounds().right()).abs() <= px(1.),
-        "end of longest line must be reachable"
+        longest.right() <= viewport.right() - px(16.) + px(0.5),
+        "longest line must clear vertical scrollbar track: {:?} vs {:?}",
+        longest,
+        viewport
+    );
+    assert!(
+        (longest.right() - (scroll.bounds().right() - px(super::LOG_LIST_RIGHT_PAD))).abs()
+            <= px(1.),
+        "end of longest line must stop left of internal right padding: {:?} vs {:?}",
+        longest,
+        scroll.bounds()
+    );
+    assert!(
+        longest_text.right() <= longest.right(),
+        "{longest_text:?} vs {longest:?}"
     );
     let offset = scroll.offset();
     cx.update(|_, cx| {
@@ -119,6 +133,32 @@ fn multiline_logs_fit_and_longest_log_scrolls_both_axes(cx: &mut TestAppContext)
     });
     cx.run_until_parked();
     assert_eq!(scroll.offset(), offset);
+    cx.update(|_, cx| {
+        view.update(cx, |_, cx| {
+            scroll.set_offset(point(px(0.), px(-1_000_000.)));
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let last_row = cx.debug_bounds("log-row-120").unwrap();
+    let last_text = cx.debug_bounds("log-text-120").unwrap();
+    assert!(
+        last_row.bottom() <= viewport.bottom() - px(16.) + px(0.5),
+        "bottom-most log row must clear horizontal scrollbar track: {:?} vs {:?}",
+        last_row,
+        viewport
+    );
+    assert!(
+        (last_row.bottom() - (scroll.bounds().bottom() - px(super::LOG_LIST_BOTTOM_PAD))).abs()
+            <= px(1.),
+        "bottom-most log row must stop above internal bottom padding: {:?} vs {:?}",
+        last_row,
+        scroll.bounds()
+    );
+    assert!(
+        last_text.bottom() <= last_row.bottom(),
+        "{last_text:?} vs {last_row:?}"
+    );
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
             view.filters.logs.level = Some("warning".into());

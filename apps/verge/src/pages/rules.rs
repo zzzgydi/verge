@@ -1,5 +1,5 @@
 use super::components::{PageHeader, full_bleed_topbar};
-use super::filters::{self, Choice};
+use super::filters;
 use crate::appearance::{self, metrics};
 use crate::domain::{ProviderKind, ProviderSummary, RuleEntry, TAILSCALE_PROXY};
 use crate::i18n::{self, Lang, tr};
@@ -10,6 +10,7 @@ use gpui_kit::component::{
     WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
+    menu::{DropdownMenu as _, PopupMenuItem},
     notification::Notification,
     scroll::Scrollbar,
     tooltip::Tooltip,
@@ -24,8 +25,12 @@ const SPECTRUM_BAR_HEIGHT: f32 = 8.;
 const SPECTRUM_SEGMENT_JOINT_RADIUS: f32 = 1.;
 const RULE_LIST_BOTTOM_PAD: f32 = 12.;
 const RULE_LIST_RIGHT_PAD: f32 = 12.;
-const RULES_SEARCH_WIDTH: f32 = 196.;
-const SPECTRUM_MIN_WIDTH: f32 = 320.;
+const RULES_SEARCH_WIDTH: f32 = 148.;
+const PROVIDERS_SEARCH_WIDTH: f32 = 196.;
+const RULES_CLEAR_MIN_WIDTH: f32 = 56.;
+const RULES_KIND_FILTER_WIDTH: f32 = 128.;
+const RULES_TARGET_FILTER_WIDTH: f32 = 172.;
+const SPECTRUM_MIN_WIDTH: f32 = 148.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum RulesTab {
@@ -611,6 +616,93 @@ fn render_topbar(
     full_bleed_topbar("rules-topbar", hairline).child(header)
 }
 
+struct RuleChoiceSpec {
+    id: &'static str,
+    label_key: &'static str,
+    width: f32,
+    selected: Option<String>,
+    fallback_display: Option<String>,
+    options: Vec<(String, String)>,
+    set: fn(&mut MainView, Option<String>),
+}
+
+fn render_rule_choice(
+    lang: Lang,
+    mut spec: RuleChoiceSpec,
+    cx: &mut Context<MainView>,
+) -> impl IntoElement {
+    if let Some(selected) = &spec.selected
+        && !spec.options.iter().any(|(value, _)| value == selected)
+    {
+        spec.options.push((selected.clone(), selected.clone()));
+    }
+    let value = if let Some(selected) = &spec.selected {
+        spec.options
+            .iter()
+            .find(|(key, _)| key == selected)
+            .map_or(selected.as_str(), |(_, text)| text.as_str())
+    } else if let Some(fallback) = spec.fallback_display.as_deref() {
+        fallback
+    } else {
+        tr(lang, "filters.all")
+    };
+    let label = format!("{}: {value}", tr(lang, spec.label_key));
+    let entity = cx.entity().downgrade();
+    let id = spec.id;
+    let set = spec.set;
+    let all_checked = spec.selected.is_none() && spec.fallback_display.is_none();
+    let selected = spec.selected;
+    let fallback_display = spec.fallback_display;
+    let options = spec.options;
+    Button::new(id)
+        .debug_selector(move || id.into())
+        .small()
+        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+        .w(px(spec.width))
+        .flex_shrink_0()
+        .outline()
+        .dropdown_caret(true)
+        .tooltip(label.clone())
+        .label(label)
+        .dropdown_menu(move |menu, _, _| {
+            let mut menu = menu.scrollable(true).max_h(px(300.)).item(
+                PopupMenuItem::new(tr(lang, "filters.all"))
+                    .checked(all_checked)
+                    .on_click({
+                        let entity = entity.clone();
+                        move |_, _, cx| {
+                            let _ = entity.update(cx, |view, cx| {
+                                set(view, None);
+                                view.rule_scroll.set_offset(point(px(0.), px(0.)));
+                                cx.notify();
+                            });
+                        }
+                    }),
+            );
+            if selected.is_none()
+                && let Some(active_category) = &fallback_display
+            {
+                menu = menu
+                    .item(PopupMenuItem::new(active_category.clone()).checked(true))
+                    .separator();
+            }
+            options.iter().fold(menu, |menu, (value, text)| {
+                let checked = selected.as_deref() == Some(value.as_str());
+                let value = value.clone();
+                let entity = entity.clone();
+                menu.item(PopupMenuItem::new(text.clone()).checked(checked).on_click(
+                    move |_, _, cx| {
+                        let _ = entity.update(cx, |view, cx| {
+                            set(view, Some(value.clone()));
+                            view.rule_scroll.set_offset(point(px(0.), px(0.)));
+                            cx.notify();
+                        });
+                    },
+                ))
+            })
+        })
+}
+
 fn render_rules_toolbar_band(
     view: &MainView,
     active_tab: RulesTab,
@@ -631,6 +723,8 @@ fn render_rules_toolbar_band(
         .debug_selector(|| "clear-rules-filter".into())
         .small()
         .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+        .min_w(px(RULES_CLEAR_MIN_WIDTH))
+        .flex_shrink_0()
         .when(has_active_filter, |button| {
             button
                 .outline()
@@ -647,38 +741,50 @@ fn render_rules_toolbar_band(
             filters::clear(this, Page::Rules, window, cx);
         }));
 
+    let search_width = if is_rules_tab && show_spectrum {
+        RULES_SEARCH_WIDTH
+    } else {
+        PROVIDERS_SEARCH_WIDTH
+    };
+
     let mut filter_controls = h_flex()
         .flex_wrap()
         .items_center()
         .gap_2()
         .child(
             h_flex()
-                .w(px(RULES_SEARCH_WIDTH))
+                .w(px(search_width))
                 .flex_shrink_0()
                 .child(filters::search(&view.filters.rule_search, "rules-search")),
         )
         .child(clear_btn);
     if is_rules_tab {
+        let target_fallback = view
+            .rule_layout
+            .category_filter
+            .map(|category| tr(lang, category.label_key()).to_owned());
         filter_controls = filter_controls
-            .child(filters::choice(
-                view,
-                Choice {
+            .child(render_rule_choice(
+                lang,
+                RuleChoiceSpec {
                     id: "rules-kind-filter",
-                    label: "rules.column.type",
-                    page: Page::Rules,
+                    label_key: "rules.column.type",
+                    width: RULES_KIND_FILTER_WIDTH,
                     selected: view.filters.rules.kind.clone(),
+                    fallback_display: None,
                     options: view.rule_layout.kind_options.clone(),
                     set: |v, value| v.filters.rules.kind = value,
                 },
                 cx,
             ))
-            .child(filters::choice(
-                view,
-                Choice {
+            .child(render_rule_choice(
+                lang,
+                RuleChoiceSpec {
                     id: "rules-target-filter",
-                    label: "rules.column.target",
-                    page: Page::Rules,
+                    label_key: "rules.column.target",
+                    width: RULES_TARGET_FILTER_WIDTH,
                     selected: view.filters.rules.target.clone(),
+                    fallback_display: target_fallback,
                     options: view.rule_layout.target_options.clone(),
                     set: |v, value| {
                         v.filters.rules.target = value;
@@ -696,7 +802,7 @@ fn render_rules_toolbar_band(
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap_x(px(16.))
+        .gap_x(px(12.))
         .gap_y(px(8.))
         .px(px(20.))
         .py(px(10.))
@@ -746,6 +852,7 @@ fn render_spectrum_inline(view: &MainView, cx: &mut Context<MainView>) -> impl I
                 .role(Role::Button)
                 .aria_label(tooltip.clone())
                 .text_xs()
+                .whitespace_nowrap()
                 .font_features(appearance::tabular_nums())
                 .when(active, |chip| {
                     chip.bg(color.opacity(if dark { 0.16 } else { 0.10 }))
@@ -1422,6 +1529,127 @@ mod tests {
         assert_eq!(
             provider_updated_label(Lang::ZhCn, &http),
             tr(Lang::ZhCn, "profiles.never_updated")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn toolbar_stays_single_row_with_stable_dropdown_width_when_clicking_spectrum(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::component::Root;
+        use std::{cell::RefCell, sync::mpsc};
+
+        cx.update(gpui_kit::init);
+        let (tx, _rx) = mpsc::sync_channel(32);
+        let holder = Rc::new(RefCell::new(None));
+        let slot = holder.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| MainView::new(tx, window, cx));
+            view.update(cx, |v, _| {
+                v.state.page = Page::Rules;
+                v.state.rules = vec![
+                    rule("DOMAIN-SUFFIX", "github.com", "Proxy"),
+                    rule("DOMAIN-SUFFIX", "openai.com", "AI"),
+                    rule("GEOIP", "CN", "DIRECT"),
+                    rule("DOMAIN-KEYWORD", "ads", "REJECT"),
+                    rule("MATCH", "", "Proxy"),
+                ];
+            });
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = holder.borrow().clone().unwrap();
+
+        for window_size in [size(px(960.), px(640.)), size(px(1200.), px(760.))] {
+            cx.simulate_resize(window_size);
+            cx.run_until_parked();
+
+            let kind_before = cx.debug_bounds("rules-kind-filter").unwrap();
+            let target_before = cx.debug_bounds("rules-target-filter").unwrap();
+            let spectrum_before = cx.debug_bounds("rules-spectrum-band").unwrap();
+            assert!(
+                spectrum_before.top() < target_before.bottom()
+                    && target_before.top() < spectrum_before.bottom(),
+                "spectrum must stay on the same row as dropdowns at {window_size:?}: {target_before:?} vs {spectrum_before:?}"
+            );
+
+            let direct_seg = cx.debug_bounds("rules-spectrum-segment-direct").unwrap();
+            cx.simulate_click(direct_seg.center(), Modifiers::default());
+            cx.run_until_parked();
+            let kind_after = cx.debug_bounds("rules-kind-filter").unwrap();
+            let target_after = cx.debug_bounds("rules-target-filter").unwrap();
+            let spectrum_after = cx.debug_bounds("rules-spectrum-band").unwrap();
+            assert_eq!(kind_after.size.width, kind_before.size.width);
+            assert_eq!(target_after.size.width, target_before.size.width);
+            assert!(
+                spectrum_after.top() < target_after.bottom()
+                    && target_after.top() < spectrum_after.bottom(),
+                "clicking DIRECT must not wrap spectrum onto a second row at {window_size:?}: {target_after:?} vs {spectrum_after:?}"
+            );
+            assert_eq!(
+                cx.read_entity(&view, |v, _| v.filters.rules.target.clone()),
+                Some("DIRECT".to_string())
+            );
+
+            let direct_seg = cx.debug_bounds("rules-spectrum-segment-direct").unwrap();
+            cx.simulate_click(direct_seg.center(), Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(
+                cx.read_entity(&view, |v, _| (
+                    v.filters.rules.target.clone(),
+                    v.rule_layout.category_filter,
+                )),
+                (None, None)
+            );
+
+            let proxy_seg = cx.debug_bounds("rules-spectrum-segment-proxy").unwrap();
+            cx.simulate_click(proxy_seg.center(), Modifiers::default());
+            cx.run_until_parked();
+            let target_proxy = cx.debug_bounds("rules-target-filter").unwrap();
+            let spectrum_proxy = cx.debug_bounds("rules-spectrum-band").unwrap();
+            assert_eq!(target_proxy.size.width, target_before.size.width);
+            assert!(
+                spectrum_proxy.top() < target_proxy.bottom()
+                    && target_proxy.top() < spectrum_proxy.bottom()
+            );
+            assert_eq!(
+                cx.read_entity(&view, |v, _| v.rule_layout.category_filter),
+                Some(TargetCategory::Proxy)
+            );
+
+            let proxy_seg = cx.debug_bounds("rules-spectrum-segment-proxy").unwrap();
+            cx.simulate_click(proxy_seg.center(), Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(
+                cx.read_entity(&view, |v, _| v.rule_layout.category_filter),
+                None
+            );
+        }
+
+        // Opening the target dropdown while a multi-target category (Proxy) is active shows
+        // the active category and allows resetting back to All via the first menu item.
+        let proxy_seg = cx.debug_bounds("rules-spectrum-segment-proxy").unwrap();
+        cx.simulate_click(proxy_seg.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_entity(&view, |v, _| (
+                v.filters.rules.target.clone(),
+                v.rule_layout.category_filter,
+            )),
+            (None, Some(TargetCategory::Proxy))
+        );
+        let target_btn = cx.debug_bounds("rules-target-filter").unwrap();
+        cx.simulate_click(target_btn.center(), Modifiers::default());
+        cx.run_until_parked();
+        // Press Down + Enter to select the first menu item ("All").
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_entity(&view, |v, _| (
+                v.filters.rules.target.clone(),
+                v.rule_layout.category_filter,
+            )),
+            (None, None)
         );
     }
 }

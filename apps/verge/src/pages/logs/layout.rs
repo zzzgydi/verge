@@ -4,7 +4,9 @@ use std::{collections::VecDeque, rc::Rc};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
 
-use super::{LOG_FONT_SIZE, LOG_INSET, LOG_ROW_HEIGHT, display_text};
+use super::{
+    LOG_FONT_SIZE, LOG_ROW_HEIGHT, LOG_ROW_HORIZONTAL_CHROME, LOG_ROW_RIGHT_SLACK, display_payload,
+};
 use crate::ui::UiState;
 
 #[derive(Default)]
@@ -36,7 +38,7 @@ impl LogLayout {
         }
         let start = self.entries.back().map_or(first, |(id, _)| id + 1);
         for (ix, log) in state.logs.iter().enumerate().skip((start - first) as usize) {
-            let text = display_text(log);
+            let text = display_payload(log);
             let mut width = px(0.);
             let mut lines = 0;
             for line in text.split('\n') {
@@ -56,7 +58,7 @@ impl LogLayout {
             self.entries.push_back((
                 first + ix as u64,
                 size(
-                    width.ceil() + px(LOG_INSET * 2.),
+                    width.ceil() + px(LOG_ROW_HORIZONTAL_CHROME + LOG_ROW_RIGHT_SLACK),
                     px(LOG_ROW_HEIGHT * lines as f32),
                 ),
             ));
