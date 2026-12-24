@@ -217,11 +217,11 @@ impl MainView {
 }
 
 pub(super) fn global_merge_enabled(view: &MainView) -> Option<bool> {
-    view.state
-        .merge_yaml
-        .as_deref()
-        .and_then(|yaml| crate::config::parse_merge_yaml(yaml).ok())
-        .map(|config| !config.rules.is_empty())
+    view.state.merge_config_enabled()
+}
+
+fn global_merge_active(view: &MainView) -> bool {
+    global_merge_enabled(view) == Some(true)
 }
 
 fn resolve_inspect_target(view: &MainView) -> (Option<ProfileInspectTarget>, ProfileDetailSubview) {
@@ -253,19 +253,14 @@ fn resolve_inspect_target(view: &MainView) -> (Option<ProfileInspectTarget>, Pro
     }
 }
 
-fn status_label_and_color(
-    lang: Lang,
-    enabled: Option<bool>,
-    fallback: &'static str,
-    cx: &App,
-) -> (&'static str, Hsla) {
-    match enabled {
-        Some(true) => (tr(lang, "profiles.status.enabled"), cx.theme().success),
-        Some(false) => (
+fn status_label_and_color(lang: Lang, enabled: bool, cx: &App) -> (&'static str, Hsla) {
+    if enabled {
+        (tr(lang, "profiles.status.enabled"), cx.theme().success)
+    } else {
+        (
             tr(lang, "profiles.status.disabled"),
             cx.theme().muted_foreground,
-        ),
-        None => (fallback, cx.theme().muted_foreground),
+        )
     }
 }
 
@@ -538,11 +533,10 @@ fn render_master_pane(
         }
     }
 
-    let merge_status = status_label_and_color(lang, global_merge_enabled(view), "YAML", cx);
+    let merge_status = status_label_and_color(lang, global_merge_active(view), cx);
     let global_script_status = status_label_and_color(
         lang,
-        view.profiles_page.script_enabled.get(&None).copied(),
-        "JS",
+        view.profiles_page.script_enabled.get(&None).copied() == Some(true),
         cx,
     );
     let merge_selected = matches!(resolved_target, Some(ProfileInspectTarget::GlobalMerge));
@@ -776,7 +770,7 @@ fn render_narrow_selector(
         .child(narrow_chip(
             "profiles-nav-merge".to_owned(),
             tr(lang, "profiles.global_merge").to_owned(),
-            global_merge_enabled(view) == Some(true),
+            global_merge_active(view),
             merge_selected,
             on_open_merge,
             cx,
@@ -1646,7 +1640,7 @@ fn render_active_chain_footer(
                 .child(chain_node(
                     "chain-node-merge",
                     tr(lang, "profiles.global_merge").to_owned(),
-                    global_merge_enabled(view) == Some(true),
+                    global_merge_active(view),
                     viewing_merge,
                     true,
                     on_chain_merge,

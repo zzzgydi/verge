@@ -1020,7 +1020,7 @@ fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
                                 .flex_shrink_0()
                                 .text_sm()
                                 .line_height(px(20.))
-                                .text_color(cx.theme().muted_foreground)
+                                .font_semibold()
                                 .child(tr(lang, "home.listen_port")),
                         )
                         .child(

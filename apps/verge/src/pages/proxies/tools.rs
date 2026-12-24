@@ -1,14 +1,12 @@
-use super::{ProxyPage, rows};
+use super::ProxyPage;
 use crate::{
     appearance::{self, metrics},
-    domain::TailscaleOutboundMode,
     i18n::{fmt, tr},
     pages::filters::{cmp_ignore_case, contains_ignore_case},
     ui::UiAction,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-    StyledExt as _,
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -24,12 +22,6 @@ pub(super) struct GroupFilter {
     pub(super) sort: u8,
     pub(super) available_only: bool,
     pub(super) udp_only: bool,
-}
-
-impl GroupFilter {
-    pub(super) fn is_active(&self) -> bool {
-        !self.query.trim().is_empty() || self.sort != 0 || self.available_only || self.udp_only
-    }
 }
 
 impl ProxyPage {
@@ -64,21 +56,6 @@ impl ProxyPage {
             );
             self.group_searches.insert(group.name.clone(), input);
         }
-    }
-
-    pub(super) fn clear_group_filter(
-        &mut self,
-        group_name: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.group_filters.remove(group_name);
-        if let Some(input) = self.group_searches.get(group_name) {
-            input.update(cx, |input, cx| input.set_value("", window, cx));
-        }
-        self.rebuild();
-        self.scroll.set_offset(point(px(0.), px(0.)));
-        cx.notify();
     }
 
     pub(super) fn filter_members_for_group(
@@ -219,7 +196,6 @@ pub(super) fn render(
     let stats = page.group_stats(group);
     let can_cancel = stats.queued > 0;
     let filter = page.group_filters.get(&name);
-    let has_group_filter = filter.is_some_and(GroupFilter::is_active);
     let sort = filter.map_or(0, |f| f.sort);
     let available = filter.is_some_and(|f| f.available_only);
     let udp_only = filter.is_some_and(|f| f.udp_only);
@@ -244,70 +220,11 @@ pub(super) fn render(
         .sum();
     let total_count = entry.members.len();
 
-    let route = entry
-        .selected
-        .as_deref()
-        .map(|selected| page.resolve_route(selected));
-
-    let active_route_chip = route.as_ref().map(|route| {
-        if route.tailscale_mode == TailscaleOutboundMode::TailnetOnly {
-            let status =
-                rows::tailnet_status_presentation(&route.leaf, &page.tailscale_status, lang, cx);
-            return rows::render_tailnet_status_badge(
-                format!("group-active-tailnet-{group}"),
-                format!("group-active-tailnet-{group}"),
-                status,
-                cx,
-            );
-        }
-        let delay_view =
-            rows::DelayPresentation::new(route.pending, route.delay, route.error, lang, cx);
-        let failure_tooltip =
-            rows::delay_failure_tooltip(route.tailscale_mode, route.error, route.delay, lang);
-        let target = page
-            .is_delay_testable(&route.leaf)
-            .then(|| route.leaf.clone());
-        let color = delay_view.color;
-        let pending = route.pending;
-        let disabled = target.is_none() || pending;
-        Button::new(SharedString::from(format!("group-active-delay-{group}")))
-            .debug_selector(move || format!("group-active-delay-{group}"))
-            .accessibility_label(format!("{}: {}", route.leaf, delay_view.label))
-            .small()
-            .w(px(82.))
-            .h(px(metrics::COMPACT_CONTROL))
-            .flex_shrink_0()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(color.opacity(0.24))
-            .custom(delay_view.button_style(cx))
-            .child(delay_view.content(pending))
-            .disabled(disabled)
-            .loading(pending)
-            .when_some(failure_tooltip, |btn, tip| btn.tooltip(tip))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(leaf) = &target
-                    && !this.pending.contains(leaf)
-                {
-                    this.dispatch(
-                        UiAction::TestDelay {
-                            proxy: leaf.clone(),
-                            url: "https://www.gstatic.com/generate_204".into(),
-                            timeout_ms: 5_000,
-                        },
-                        cx,
-                    );
-                }
-            }))
-            .into_any_element()
-    });
-
     let entity = cx.entity().downgrade();
     let title_tip = name.clone();
     let sort_name = name.clone();
     let udp_name = name.clone();
     let avail_name = name.clone();
-    let clear_name = name.clone();
     let dark = cx.theme().is_dark();
 
     let identity_row = h_flex()
@@ -335,7 +252,31 @@ pub(super) fn render(
                 .flex_shrink_0()
                 .items_center()
                 .gap_1p5()
-                .when_some(active_route_chip, |row, chip| row.child(chip))
+                .child(crate::kubai_icons::attach_kubai_button_icon(
+                    Button::new(SharedString::from(format!("locate-{group}")))
+                        .debug_selector(move || format!("locate-{group}"))
+                        .small()
+                        .w(px(metrics::COMPACT_CONTROL))
+                        .h(px(metrics::COMPACT_CONTROL))
+                        .flex_shrink_0()
+                        .rounded(px(6.))
+                        .outline()
+                        .accessibility_label(tr(lang, "proxies.locate"))
+                        .tooltip(tr(lang, "proxies.locate"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.locate(group, window, cx);
+                        })),
+                    page.kubai_icons.clone(),
+                    crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
+                        group,
+                        crate::kubai_icons::ProxyGroupActionSlot::HeaderLocate,
+                    ),
+                    crate::kubai_icons::KubaiLineIcon::LocateFixed,
+                    px(14.),
+                    None,
+                    entry.selected.is_none(),
+                    false,
+                ))
                 .when(is_selector, |row| {
                     row.child(crate::kubai_icons::attach_kubai_button_icon(
                         Button::new(("pick-fastest", group))
@@ -372,31 +313,6 @@ pub(super) fn render(
                         false,
                     ))
                 })
-                .child(crate::kubai_icons::attach_kubai_button_icon(
-                    Button::new(SharedString::from(format!("locate-{group}")))
-                        .debug_selector(move || format!("locate-{group}"))
-                        .small()
-                        .w(px(metrics::COMPACT_CONTROL))
-                        .h(px(metrics::COMPACT_CONTROL))
-                        .flex_shrink_0()
-                        .rounded(px(6.))
-                        .outline()
-                        .accessibility_label(tr(lang, "proxies.locate"))
-                        .tooltip(tr(lang, "proxies.locate"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.locate(group, window, cx);
-                        })),
-                    page.kubai_icons.clone(),
-                    crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
-                        group,
-                        crate::kubai_icons::ProxyGroupActionSlot::HeaderLocate,
-                    ),
-                    crate::kubai_icons::KubaiLineIcon::LocateFixed,
-                    px(14.),
-                    None,
-                    entry.selected.is_none(),
-                    false,
-                ))
                 .child(if can_cancel {
                     crate::kubai_icons::attach_kubai_button_icon(
                         Button::new(SharedString::from(format!("test-group-{group}")))
@@ -618,22 +534,7 @@ pub(super) fn render(
             Some(tr(lang, "proxies.hide_unavailable").into()),
             false,
             false,
-        ))
-        .when(has_group_filter, |bar| {
-            bar.child(
-                Button::new(("clear-group-filter", group))
-                    .debug_selector(move || format!("clear-group-filter-{group}"))
-                    .small()
-                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                    .flex_shrink_0()
-                    .rounded(px(6.))
-                    .ghost()
-                    .label(tr(lang, "proxies.clear_filters"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.clear_group_filter(&clear_name, window, cx);
-                    })),
-            )
-        });
+        ));
 
     v_flex()
         .debug_selector(move || format!("proxy-tools-{group}"))

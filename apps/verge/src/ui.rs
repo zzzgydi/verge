@@ -449,7 +449,10 @@ impl UiAction {
                 UiRequest::Runtime(RuntimeCommand::ListRules),
                 UiRequest::Runtime(RuntimeCommand::ListProviders),
             ],
-            Self::RefreshProfiles => vec![UiRequest::Profile(AppCommand::ListProfiles)],
+            Self::RefreshProfiles => vec![
+                UiRequest::Profile(AppCommand::ListProfiles),
+                UiRequest::Profile(AppCommand::GetMergeConfig),
+            ],
             Self::RefreshSettings => vec![
                 UiRequest::Profile(AppCommand::GetCoreNetworkSettings),
                 UiRequest::Profile(AppCommand::GetApplicationSettings),
@@ -739,6 +742,8 @@ pub struct UiState {
     pub profile_yaml: Option<(ProfileId, String)>,
     /// 全局 Merge 配置的 YAML 文本(供编辑)。
     pub merge_yaml: Option<String>,
+    /// 全局 Merge 配置是否已加载并包含生效规则（`None` 表示尚未加载）。
+    pub merge_config_enabled: Option<bool>,
     /// 最近一次从连接页置顶的分流规则文本，用于展示撤销提示条。
     pub last_pinned_rule: Option<String>,
     /// merge 增强后的合并结果预览(不含私有 controller 注入)。
@@ -841,6 +846,15 @@ impl UiState {
         self.pending_requests.len()
     }
 
+    pub fn merge_config_enabled(&self) -> Option<bool> {
+        self.merge_config_enabled.or_else(|| {
+            self.merge_yaml
+                .as_deref()
+                .and_then(|yaml| crate::config::parse_merge_yaml(yaml).ok())
+                .map(|config| !config.rules.is_empty())
+        })
+    }
+
     pub fn has_pending_refresh(&self, request: &UiRequest) -> bool {
         self.pending_refreshes
             .values()
@@ -879,6 +893,7 @@ impl UiState {
                     | AppCommand::GetHelperStatus
                     | AppCommand::GetMcpSnapshot
                     | AppCommand::ListProfiles
+                    | AppCommand::GetMergeConfig
             ) | UiRequest::Runtime(
                 RuntimeCommand::GetMode
                     | RuntimeCommand::GetNetworkSettings
@@ -1172,6 +1187,9 @@ impl UiState {
             }
             AppCommandOutput::ProfileScript(_) | AppCommandOutput::ScriptPreview(_) => {}
             AppCommandOutput::MergeConfigYaml { yaml } => {
+                self.merge_config_enabled = crate::config::parse_merge_yaml(&yaml)
+                    .ok()
+                    .map(|config| !config.rules.is_empty());
                 self.merge_yaml = Some(yaml);
             }
             AppCommandOutput::MergedProfileYaml { id, yaml } => {

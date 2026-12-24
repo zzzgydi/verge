@@ -6,16 +6,9 @@ use crate::{
         NodeSummary, horizontal_segment_radii, lerp_hsla, scale_shadows, tier_colors,
     },
 };
-use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, StyledExt as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    tooltip::Tooltip,
-    v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use std::cell::Cell;
-use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 #[cfg(not(test))]
@@ -32,7 +25,6 @@ const SPECTRUM_HALO_HEIGHT: f32 = 16.0;
 const SPECTRUM_IDLE_HEIGHT: f32 = 10.0;
 const SPECTRUM_ACTIVE_HEIGHT: f32 = 12.0;
 const SPECTRUM_OUTER_INSET: f32 = 2.0;
-const GRADIENT_BAR_HEIGHT: f32 = 10.0;
 const TIER_TRACK_HEIGHT: f32 = 5.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -310,7 +302,6 @@ pub struct ProxyRailOverlay {
     #[cfg(not(test))]
     epoch: Instant,
     open: bool,
-    pinned: bool,
     trigger_hovered: bool,
     popover_hovered: bool,
     close_task: Option<Task<()>>,
@@ -329,7 +320,6 @@ impl Default for ProxyRailOverlay {
             #[cfg(not(test))]
             epoch: Instant::now(),
             open: false,
-            pinned: false,
             trigger_hovered: false,
             popover_hovered: false,
             close_task: None,
@@ -358,7 +348,6 @@ impl ProxyRailOverlay {
 
     pub fn is_active(&self) -> bool {
         self.open
-            || self.pinned
             || self.trigger_hovered
             || self.popover_hovered
             || self.close_task.is_some()
@@ -369,7 +358,7 @@ impl ProxyRailOverlay {
     }
 
     fn is_open(&self) -> bool {
-        self.open || self.pinned
+        self.open
     }
 
     fn sync_targets_at(&mut self, now_ms: f64, reduce_motion: bool) -> bool {
@@ -403,13 +392,9 @@ impl ProxyRailOverlay {
     }
 
     pub fn dismiss(&mut self) -> bool {
-        let had_state = self.open
-            || self.pinned
-            || self.trigger_hovered
-            || self.popover_hovered
-            || self.close_task.is_some();
+        let had_state =
+            self.open || self.trigger_hovered || self.popover_hovered || self.close_task.is_some();
         self.open = false;
-        self.pinned = false;
         self.trigger_hovered = false;
         self.popover_hovered = false;
         self.close_task = None;
@@ -419,13 +404,9 @@ impl ProxyRailOverlay {
     }
 
     fn close_animated(&mut self, cx: &mut Context<ProxyPage>) -> bool {
-        let had_state = self.open
-            || self.pinned
-            || self.trigger_hovered
-            || self.popover_hovered
-            || self.close_task.is_some();
+        let had_state =
+            self.open || self.trigger_hovered || self.popover_hovered || self.close_task.is_some();
         self.open = false;
-        self.pinned = false;
         self.trigger_hovered = false;
         self.popover_hovered = false;
         self.close_task = None;
@@ -445,7 +426,7 @@ impl ProxyRailOverlay {
             }
         } else {
             self.trigger_hovered = false;
-            if self.open && !self.popover_hovered && !self.pinned {
+            if self.open && !self.popover_hovered {
                 self.schedule_close(cx);
             }
             self.sync_targets(cx.reduce_motion());
@@ -465,25 +446,12 @@ impl ProxyRailOverlay {
             }
         } else {
             self.popover_hovered = false;
-            if self.open && !self.trigger_hovered && !self.pinned {
+            if self.open && !self.trigger_hovered {
                 self.schedule_close(cx);
             }
             self.sync_targets(cx.reduce_motion());
             cx.notify();
         }
-    }
-
-    fn toggle_pin(&mut self, cx: &mut Context<ProxyPage>) {
-        self.close_task = None;
-        if self.pinned {
-            self.pinned = false;
-            self.open = false;
-        } else {
-            self.pinned = true;
-            self.open = true;
-        }
-        self.sync_targets(cx.reduce_motion());
-        cx.notify();
     }
 
     fn schedule_close(&mut self, cx: &mut Context<ProxyPage>) {
@@ -493,7 +461,6 @@ impl ProxyRailOverlay {
                 this.rail_overlay.close_task = None;
                 if !this.rail_overlay.trigger_hovered
                     && !this.rail_overlay.popover_hovered
-                    && !this.rail_overlay.pinned
                     && this.rail_overlay.open
                 {
                     this.rail_overlay.open = false;
@@ -531,75 +498,6 @@ impl ProxyRailOverlay {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum GroupTestState {
-    Disabled { reason: &'static str },
-    Idle,
-    RunningCancellable { done: usize, total: usize },
-    RunningFinishing { done: usize, total: usize },
-}
-
-pub(super) fn group_test_state(
-    page: &ProxyPage,
-    group_index: usize,
-    summary: &NodeSummary,
-) -> GroupTestState {
-    if page.disconnected {
-        return GroupTestState::Disabled {
-            reason: "connection.action_unavailable",
-        };
-    }
-    if page.core_status == crate::ui::CoreStatus::Offline {
-        return GroupTestState::Disabled {
-            reason: "home.test_all_offline",
-        };
-    }
-    let Some(entry) = page.snapshot.groups.get(group_index) else {
-        return GroupTestState::Disabled {
-            reason: "home.test_all_empty",
-        };
-    };
-    let stats = page.group_stats(group_index);
-    let mut seen: HashSet<&str> = HashSet::with_capacity(entry.members.len());
-    let mut batch_total = 0usize;
-    let mut batch_queued = 0usize;
-    let mut batch_pending = 0usize;
-    for member in &entry.members {
-        if !seen.insert(member.as_str()) || !page.is_delay_testable(member) {
-            continue;
-        }
-        if page.batch_targets.contains(member.as_str()) {
-            batch_total += 1;
-            if page.test_queued.contains(member.as_str()) {
-                batch_queued += 1;
-            } else if page.pending.contains(member.as_str()) {
-                batch_pending += 1;
-            }
-        }
-    }
-    let remaining = batch_queued + batch_pending;
-    if batch_total > 0 && remaining > 0 {
-        let done = batch_total.saturating_sub(remaining);
-        return if batch_queued > 0 {
-            GroupTestState::RunningCancellable {
-                done,
-                total: batch_total,
-            }
-        } else {
-            GroupTestState::RunningFinishing {
-                done,
-                total: batch_total,
-            }
-        };
-    }
-    if summary.total() == 0 && stats.testable == 0 {
-        return GroupTestState::Disabled {
-            reason: "home.test_all_empty",
-        };
-    }
-    GroupTestState::Idle
-}
-
 pub(super) fn render(
     group_index: usize,
     page: &ProxyPage,
@@ -613,7 +511,6 @@ pub(super) fn render(
         &page.delay_errors,
         page.tailscale_settings.as_ref(),
     );
-    let state = group_test_state(page, group_index, &summary);
     let total = summary.total();
     let total_tooltip = fmt(
         page.lang,
@@ -641,7 +538,7 @@ pub(super) fn render(
                 .text_color(cx.theme().muted_foreground)
                 .child(tr(page.lang, "proxies.group_latency_gradient")),
         )
-        .child(render_spectrum(group_index, page, &summary, &state, cx))
+        .child(render_spectrum(group_index, page, &summary, cx))
         .child(
             div()
                 .id("proxies-rail-total")
@@ -661,13 +558,11 @@ fn render_spectrum(
     group_index: usize,
     page: &ProxyPage,
     summary: &NodeSummary,
-    state: &GroupTestState,
     cx: &mut Context<ProxyPage>,
 ) -> impl IntoElement {
     let lang = page.lang;
     let dark = cx.theme().is_dark();
     let total = summary.total();
-    let pinned = page.rail_overlay.pinned;
     let highlight_t = page.rail_overlay.spectrum_highlight.value.clamp(0.0, 1.0);
     let popover_frame = page.rail_overlay.popover.frame();
     let geom = spectrum_geometry(highlight_t);
@@ -754,16 +649,11 @@ fn render_spectrum(
         .h(px(geom.halo_height))
         .items_center()
         .justify_center()
-        .cursor_pointer()
-        .role(Role::Button)
         .aria_label(tr(lang, "proxies.group_latency_gradient"))
         .on_hover(cx.listener(|this, hovered, window, cx| {
             if window.is_window_active() {
                 this.rail_overlay.set_trigger_hovered(*hovered, cx);
             }
-        }))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.rail_overlay.toggle_pin(cx);
         }))
         .child(bounds_tracker)
         .child(halo)
@@ -779,8 +669,6 @@ fn render_spectrum(
                                 group_index,
                                 page,
                                 summary,
-                                state,
-                                pinned,
                                 popover_frame,
                                 cx,
                             )),
@@ -795,13 +683,10 @@ fn render_popover(
     group_index: usize,
     page: &ProxyPage,
     summary: &NodeSummary,
-    state: &GroupTestState,
-    pinned: bool,
     popover_frame: PopoverFrame,
     cx: &mut Context<ProxyPage>,
 ) -> impl IntoElement {
     let lang = page.lang;
-    let dark = cx.theme().is_dark();
     let total = summary.total();
     let group_name = page
         .snapshot
@@ -816,44 +701,6 @@ fn render_popover(
         ("home.nodes_failed", summary.failed, failed_color),
         ("home.nodes_untested", summary.untested, untested_color),
     ];
-    let hairline = cx.theme().border.opacity(if dark { 0.8 } else { 0.9 });
-
-    let active_tiers: Vec<(usize, Hsla)> = tiers
-        .iter()
-        .filter(|(_, count, _)| *count > 0)
-        .map(|(_, count, color)| (*count, *color))
-        .collect();
-    let active_tier_count = active_tiers.len();
-    let bar_radius = GRADIENT_BAR_HEIGHT / 2.0;
-    let gradient_bar = h_flex()
-        .debug_selector(|| "proxies-latency-gradient-bar".into())
-        .w_full()
-        .h(px(GRADIENT_BAR_HEIGHT))
-        .rounded(px(bar_radius))
-        .bg(cx.theme().muted)
-        .gap(px(1.5))
-        .when(total > 0 && active_tier_count > 0, |bar| {
-            bar.children(
-                active_tiers
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (count, color))| {
-                        let radii = horizontal_segment_radii(index, active_tier_count, bar_radius);
-                        let fill = linear_gradient(
-                            90.,
-                            linear_color_stop(color, 0.),
-                            linear_color_stop(color.opacity(if dark { 0.82 } else { 0.78 }), 1.),
-                        );
-                        div()
-                            .h_full()
-                            .flex_grow(count as f32)
-                            .min_w(px(radii.min_extent))
-                            .rounded_l(px(radii.start))
-                            .rounded_r(px(radii.end))
-                            .bg(fill)
-                    }),
-            )
-        });
 
     let tier_rows =
         v_flex()
@@ -932,7 +779,6 @@ fn render_popover(
                     )
             }));
 
-    let test_group_button = render_popover_test_button(group_index, page, state, cx);
     let trigger_bounds = page.rail_overlay.trigger_bounds.clone();
 
     div()
@@ -1015,139 +861,6 @@ fn render_popover(
                                 .child(group_name),
                         ),
                 )
-                .child(gradient_bar)
-                .child(tier_rows)
-                .child(
-                    div()
-                        .id("proxies-nodes-evidence")
-                        .text_size(px(11.))
-                        .line_height(px(15.))
-                        .whitespace_normal()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(tr(lang, "home.nodes_evidence")),
-                )
-                .child(
-                    h_flex()
-                        .pt(px(8.))
-                        .border_t_1()
-                        .border_color(hairline)
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(test_group_button)
-                        .when(pinned, |row| {
-                            row.child(
-                                Button::new("proxies-latency-close")
-                                    .debug_selector(|| "proxies-latency-close".into())
-                                    .small()
-                                    .h(px(metrics::COMPACT_CONTROL))
-                                    .ghost()
-                                    .label(tr(lang, "home.collapse"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.rail_overlay.close_animated(cx);
-                                        cx.notify();
-                                    })),
-                            )
-                        })
-                        .when(!pinned, |row| {
-                            row.child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(tr(lang, "home.pillar_pin_hint")),
-                            )
-                        }),
-                ),
+                .child(tier_rows),
         )
-}
-
-fn render_popover_test_button(
-    group_index: usize,
-    page: &ProxyPage,
-    state: &GroupTestState,
-    cx: &mut Context<ProxyPage>,
-) -> impl IntoElement + use<> {
-    let lang = page.lang;
-    let slot = crate::kubai_icons::KubaiIconSlot::Toolbar(
-        crate::kubai_icons::ToolbarIconSlot::ProxiesPopoverTestGroup,
-    );
-    match state {
-        GroupTestState::RunningCancellable { done, total } => {
-            let label = fmt(
-                lang,
-                "proxies.testing_progress",
-                &[("done", &done.to_string()), ("total", &total.to_string())],
-            );
-            crate::kubai_icons::attach_kubai_button_icon(
-                Button::new("proxies-popover-test-group")
-                    .debug_selector(|| "proxies-popover-test-group".into())
-                    .small()
-                    .h(px(metrics::COMPACT_CONTROL))
-                    .danger()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.cancel_group_tests(group_index, cx);
-                    })),
-                page.kubai_icons.clone(),
-                slot,
-                crate::kubai_icons::KubaiLineIcon::CircleStop,
-                px(14.),
-                Some(label.into()),
-                false,
-                false,
-            )
-        }
-        GroupTestState::RunningFinishing { done, total } => {
-            let label = fmt(
-                lang,
-                "home.testing_finishing",
-                &[("done", &done.to_string()), ("total", &total.to_string())],
-            );
-            crate::kubai_icons::attach_kubai_button_icon(
-                Button::new("proxies-popover-test-group")
-                    .debug_selector(|| "proxies-popover-test-group".into())
-                    .small()
-                    .h(px(metrics::COMPACT_CONTROL))
-                    .outline(),
-                page.kubai_icons.clone(),
-                slot,
-                crate::kubai_icons::KubaiLineIcon::Zap,
-                px(14.),
-                Some(label.into()),
-                true,
-                true,
-            )
-        }
-        GroupTestState::Disabled { reason } => crate::kubai_icons::attach_kubai_button_icon(
-            Button::new("proxies-popover-test-group")
-                .debug_selector(|| "proxies-popover-test-group".into())
-                .small()
-                .h(px(metrics::COMPACT_CONTROL))
-                .primary()
-                .tooltip(tr(lang, reason)),
-            page.kubai_icons.clone(),
-            slot,
-            crate::kubai_icons::KubaiLineIcon::Zap,
-            px(14.),
-            Some(tr(lang, "proxies.test_group").into()),
-            true,
-            false,
-        ),
-        GroupTestState::Idle => crate::kubai_icons::attach_kubai_button_icon(
-            Button::new("proxies-popover-test-group")
-                .debug_selector(|| "proxies-popover-test-group".into())
-                .small()
-                .h(px(metrics::COMPACT_CONTROL))
-                .primary()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.test_all(group_index, cx);
-                })),
-            page.kubai_icons.clone(),
-            slot,
-            crate::kubai_icons::KubaiLineIcon::Zap,
-            px(14.),
-            Some(tr(lang, "proxies.test_group").into()),
-            false,
-            false,
-        ),
-    }
 }

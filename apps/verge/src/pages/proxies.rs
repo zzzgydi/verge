@@ -70,6 +70,7 @@ pub(super) struct ResolvedRoute<'a> {
 
 #[derive(Default)]
 pub(super) struct GroupStats {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) testable: usize,
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fast: usize,

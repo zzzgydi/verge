@@ -1183,6 +1183,7 @@ impl MainView {
             );
         }
         self.dispatch(UiAction::RefreshSettings, cx);
+        self.dispatch(UiAction::RefreshProfiles, cx);
         if !matches!(
             self.state.page,
             Page::Home | Page::Profiles | Page::Settings
