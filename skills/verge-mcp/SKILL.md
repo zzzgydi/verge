@@ -1,24 +1,29 @@
 ---
 name: verge-mcp
-description: Operate Verge's local Streamable HTTP MCP server safely to inspect redacted Clash/Mihomo profiles (active or inactive), author and sandbox-preview Boa JS transform scripts, add custom proxy nodes or routing rules, adjust network settings with disconnect-risk confirmation, and roll back recent AI changes.
+description: Operate Verge's local Streamable HTTP MCP server safely to inspect redacted Clash/Mihomo profiles (active or inactive), author and sandbox-preview Boa JS transform scripts, manage system proxy bypass/PAC, Wi-Fi automation scenes and smart failover, Tailscale settings, safe app preferences, GeoData updates, and roll back recent AI changes.
 ---
 
 # Verge MCP Operational Guide
 
-Use this skill whenever the user asks to inspect, troubleshoot, edit, or automate Verge's Mihomo profiles, JS transform scripts, routing rules, proxy groups, or network settings through the Verge MCP server.
+Use this skill whenever the user asks to inspect, troubleshoot, edit, or automate Verge's Mihomo profiles, JS transform scripts, routing rules, proxy groups, system proxy, automation/failover scenes, Tailscale, app preferences, or network settings through the Verge MCP server.
 
 ## 1. Standard End-to-End Workflow
 
 1. **Inspect redacted state first**
+   - Call `verge_status` for runtime status, `app_version`, `helper_status`, `data_directory`, and redacted `external_controller` (`{ enabled, address, has_secret }`, never exposes `secret`). When troubleshooting unavailable TUN mode, check `verge_status.helper_status` first.
    - Call `verge_profiles` to list all saved profiles (active and inactive) and check each profile's `id`, `name`, `source_kind` (`local` vs `remote`), and `is_active`.
    - Call `verge_get_profile_detail` (supports `profile_id` or `name`, plus optional `section` such as `"proxies"`, `"proxy-groups"`, `"rules"`, `"dns"` for large configs) to inspect the redacted YAML and current JS script.
-   - Call `verge_get_global_layers` when checking global MergeConfig overrides, the global JS script, non-secret network settings, or `undo_history_count`.
+   - Call `verge_get_global_layers` when checking global MergeConfig overrides, the global JS script, persisted redacted `dns_yaml` (returned even when `dns_override_enabled` is `false` so you can read before editing), non-secret network settings, or `undo_history_count`.
+   - Call `verge_get_system_proxy`, `verge_get_automation`, `verge_tailscale_status` (returns full persisted `settings` and `subnets` even when disabled), `verge_get_app_settings`, or `verge_check_app_update` (read-only version check; never downloads or installs) before changing those domains.
    - Never ask the user to paste secrets unless they are creating a brand-new node; all read/preview outputs automatically scrub passwords, UUIDs, private keys, passphrases, `tuic-server`/`users`, `authentication`, controller secrets, provider headers, and subscription URLs.
 
 2. **Pick the right editing layer (`local` vs `remote` vs global)**
    - **`local` profile**: prefer direct YAML editing via `verge_update_profile_yaml` (or create a fresh local profile with `verge_create_local_profile`). When editing an existing profile, **keep `[REDACTED]` / `[REDACTED_URL]` on unchanged existing nodes, providers, and top-level sensitive keys**—Verge automatically restores their real credentials on disk—and supply real credentials only for newly added or renamed entries. Any unresolved `[REDACTED]` placeholder (including in `verge_create_local_profile`) is rejected before writing.
    - **`remote` subscription profile**: prefer `verge_set_profile_script` so subscription refreshes never overwrite the user's changes. If you call `verge_update_profile_yaml` on a remote profile without `allow_remote_overwrite: true`, Verge returns soft guidance (`needs_confirmation: true`, `recommended_tool: "verge_set_profile_script"`). Only pass `allow_remote_overwrite: true` if the user explicitly confirms they want to overwrite the subscription YAML directly.
    - **Cross-profile rules / settings**: use `verge_add_rule` (with `dry_run: true` first) for pinned routing rules, `verge_merge_apply` for safe top-level MergeConfig keys, or `verge_set_global_script` for logic shared across all profiles.
+   - **System proxy bypass & PAC**: always inspect with `verge_get_system_proxy` first, and prefer incremental `verge_update_system_proxy(add_bypass=[...], remove_bypass=[...])` instead of replacing `bypass` wholesale so existing user bypass entries are never accidentally cleared (`bypass` is mutually exclusive with `add_bypass`/`remove_bypass`).
+   - **Automation (Wi-Fi scenes & smart failover)**: inspect with `verge_get_automation`, update with `verge_update_automation` using `observe_enabled`, `active_probes_enabled`, `failover_policy` (`{ enabled?, target_groups?, failure_threshold?, cooldown_secs? }`), and incremental `upsert_scene` / `delete_scene_id` (mutually exclusive with full `network_scenes`; max 32 rules). To roll back an automatic failover switch, call `verge_revert_failover(event_id=...)`.
+   - **Safe app preferences**: use `verge_get_app_settings` + `verge_update_app_settings` (`theme`, `language`, `log_limit`, `global_hotkey` / `clear_global_hotkey`, `tailremote_targets`). `launch_at_login`, `mcp`, `external_controller`, helper install/uninstall, app quit/restart, and settings scope resets are strictly excluded.
 
 3. **Sandbox-preview every JS script before applying**
    - Always call `verge_preview_script` (`scope: "profile"` or `"global"`, `profile_id`, `script`, `enabled`) BEFORE calling `verge_set_profile_script` or `verge_set_global_script`.
@@ -26,16 +31,22 @@ Use this skill whenever the user asks to inspect, troubleshoot, edit, or automat
    - Do not apply a script until `mihomo_valid` is `true` and all warnings are understood.
 
 4. **Use Agent-side soft confirmation for destructive or connectivity-affecting actions**
-   - `verge_delete_profile` (`destructiveHint: true`) and high-impact `verge_update_network_settings` (`destructiveHint: true`: changes to `mixed_port`, `system_proxy_enabled`, `tun_enabled`, `dns_override_enabled`, active `dns_yaml`, or enabling `allow_lan`) default to `confirmed: false`.
+   - Tools carrying `destructiveHint: true` default to `confirmed: false`:
+     - `verge_delete_profile`
+     - High-impact `verge_update_network_settings` (`mixed_port`, `system_proxy_enabled`, `tun_enabled`, `dns_override_enabled`, active `dns_yaml`, or enabling `allow_lan`)
+     - High-impact `verge_update_system_proxy` (`enabled` toggle, `host` change, `pac_mode` toggle, `pac_script` change, `use_default_bypass: false`, introducing wildcard-all bypass entries such as `*`/`*.*`, or clearing all bypass entries via `bypass: []` or `remove_bypass`)
+     - High-impact `verge_update_automation` (adding or modifying a `network_scene` whose action sets `system_proxy`)
+     - High-impact `verge_update_tailscale_settings` (toggling `enabled`—note first-time sign-in still requires browser auth in Verge Settings—or modifying/clearing `exit_node` / `clear_exit_node`)
+     - `verge_update_geodata` (`kind`: `"geoip"` | `"geosite"` | `"country"`, reloads Mihomo core)
    - Call them first without `confirmed: true` to receive `{ needs_confirmation: true, risk, impact_warning, changes_summary }` without mutating state.
    - Present the exact changes and disconnect/irreversibility warning clearly to the user in chat. Only re-call with `confirmed: true` after explicit user confirmation.
-   - Low-risk network settings (`log_level`, `unified_delay`, `ipv6`, disabling `allow_lan`) apply directly without requiring an extra confirmation round-trip.
+   - Low-risk updates (`log_level`, `unified_delay`, `ipv6`, disabling `allow_lan`, `add_bypass`, `remove_bypass`, `guard_enabled`, `guard_interval_secs`, Tailscale `hostname`/`route_ips`/`magic_dns`/`subnets`, `verge_update_automation`, `verge_update_app_settings`) apply directly without requiring an extra confirmation round-trip.
 
 5. **Summarize concisely & mention rollback**
    - After any write completes, report in plain language:
      - What changed (target profile/layer, added nodes/rules/settings).
      - Whether Mihomo reloaded (`reloaded: true/false`).
-     - Rollback availability: Verge keeps a bounded ring buffer of the **5 most recent AI changes** (`verge_revert_last_change`, optional `snapshot_id`), leaving zero `.bak` files on disk. Note that `verge_delete_profile` is permanent and cannot be undone via `verge_revert_last_change`.
+     - Rollback availability: Verge keeps a bounded ring buffer of the **5 most recent AI changes** (`verge_revert_last_change`, optional `snapshot_id`, protected by SHA-256 post-state fingerprints), leaving zero `.bak` files on disk. Note that `verge_delete_profile` and `verge_update_geodata` cannot be undone via `verge_revert_last_change`.
 
 ## 2. Boa JS `main(config)` Safe Script Templates
 
@@ -150,15 +161,21 @@ function main(config, profileName, context) {
 
 | Setting | Risk Level | Impact & Guidance |
 | --- | --- | --- |
-| `mixed_port` | **High** (`confirmed: true`) | Changes local HTTP/SOCKS listen port; existing connections and this AI session may drop briefly. |
-| `system_proxy_enabled` | **High** (`confirmed: true`) | Rewrites OS proxy settings; may interrupt active connections or AI API calls. |
-| `tun_enabled` | **High** (`confirmed: true`) | Rebuilds OS routing table via TUN interface; requires running core and non-dev channel. |
-| `dns_override_enabled` / active `dns_yaml` | **High** (`confirmed: true`) | Alters DNS resolution path; invalid or unreachable nameservers can cause temporary DNS outage. |
-| `allow_lan: true` | **High** (`confirmed: true`) | Exposes local proxy listener to other devices on the LAN. |
-| `log_level`, `unified_delay`, `ipv6`, `allow_lan: false` | **Low** | Safe to apply directly without extra confirmation. |
+| `verge_update_network_settings`: `mixed_port`, `system_proxy_enabled`, `tun_enabled`, `dns_override_enabled`, active `dns_yaml`, `allow_lan: true` | **High** (`confirmed: true`) | Changes listen port, OS proxy, TUN routes, DNS resolution, or LAN exposure; active connections or this AI session may drop briefly. |
+| `verge_update_system_proxy`: `enabled`, `host`, `pac_mode`, `pac_script`, `use_default_bypass: false`, wildcard `*`/`*.*` bypass, or clearing all bypasses (`bypass: []` / `remove_bypass`) | **High** (`confirmed: true`) | Changes OS proxy mode/host/PAC, bypasses all traffic, or strips bypass rules; may disrupt active connections. |
+| `verge_update_automation`: adding/modifying `network_scenes` with `action.system_proxy` | **High** (`confirmed: true`) | Automatically toggles OS system proxy on network change; may briefly disrupt active connections. |
+| `verge_update_tailscale_settings`: `enabled`, `exit_node` / `clear_exit_node` | **High** (`confirmed: true`) | Changes Tailscale outbound or full-traffic exit node; first-time login still requires browser sign-in in Verge Settings. |
+| `verge_update_geodata`: `kind` (`geoip`/`geosite`/`country`) | **High** (`confirmed: true`) | Downloads official Geo database and briefly reloads Mihomo core. |
+| `verge_update_system_proxy`: `add_bypass`, `remove_bypass`, `guard_enabled`, `guard_interval_secs`, `validate_bypass` | **Low** | Applies directly after domain validation; recorded in `UndoRing`. |
+| `verge_update_network_settings`: `log_level`, `unified_delay`, `ipv6`, `allow_lan: false` | **Low** | Safe to apply directly without extra confirmation. |
+| `verge_update_tailscale_settings`: `hostname`, `route_ips`, `magic_dns`, `subnets` | **Low** | Applies directly after domain validation; recorded in `UndoRing`. |
+| `verge_update_automation`, `verge_update_app_settings` | **Low** | Applies directly after domain validation; recorded in `UndoRing`. |
 
 ### Fast Troubleshooting Recipes
 - **Website unreachable**: `verge_status` -> `verge_doctor` -> `verge_explain_rule` -> `verge_connections(host=...)` -> `verge_logs(level="warning")` -> `verge_delay_test`.
+- **TUN unavailable**: check `verge_status.helper_status` first (`not_installed` / `incompatible` indicates the user must install or repair the privileged Helper manually in Verge Settings).
+- **System proxy bypass issue**: `verge_get_system_proxy` -> inspect `effective_bypass` and per-service `services[]` (`partial_enabled`) -> `verge_update_system_proxy(add_bypass=[...])`.
+- **Auto-switch on Wi-Fi or node failure**: `verge_get_automation` -> `verge_update_automation(upsert_scene=..., failover_policy=...)`; undo an unwanted failover via `verge_revert_failover(event_id=...)`.
 - **Slow node**: `verge_proxies` -> `verge_test_group_delay(group=...)` -> `verge_select_fastest_proxy` or `verge_select_proxy`.
 - **Bad script or config edit**: immediately call `verge_revert_last_change` (reverts up to 5 recent changes cleanly).
 - **Inspecting huge profiles**: call `verge_get_profile_detail` once to see `top_level_keys`, then re-call with `section: "proxy-groups"` or `section: "rules"` to filter the output (still bounded by `max_chars`; raise `max_chars` up to `262144` if `yaml_truncated` is still `true`).
