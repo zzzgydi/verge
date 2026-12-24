@@ -696,14 +696,42 @@ fn local_checks_never_send_delay_requests_without_consent_and_rotate_when_allowe
                 std::thread::sleep(Duration::from_millis(1));
                 continue;
             };
+            // On macOS/BSD, accepted UnixStream inherits O_NONBLOCK from a non-blocking listener.
+            stream.set_nonblocking(false).unwrap();
             stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
+                .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             let mut bytes = Vec::new();
             let mut byte = [0];
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut incomplete = false;
             while !bytes.ends_with(b"\r\n\r\n") {
-                stream.read_exact(&mut byte).unwrap();
-                bytes.push(byte[0]);
+                match stream.read_exact(&mut byte) {
+                    Ok(()) => bytes.push(byte[0]),
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        if stopped.load(std::sync::atomic::Ordering::Relaxed)
+                            || Instant::now() >= deadline
+                        {
+                            incomplete = true;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        incomplete = true;
+                        break;
+                    }
+                    Err(error) => panic!("mock server read failed: {error}"),
+                }
+            }
+            if incomplete {
+                continue;
             }
             let text = String::from_utf8(bytes).unwrap();
             let path = text.split_whitespace().nth(1).unwrap();
