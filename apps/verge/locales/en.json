@@ -469,7 +469,7 @@
   "settings.group.general": "General",
   "settings.group.general.desc": "Appearance, language, startup, and shortcuts",
   "settings.group.network": "Network",
-  "settings.group.network.desc": "Proxy port, DNS, LAN sharing, and TUN",
+  "settings.group.network.desc": "System proxy, ports, DNS, LAN, and TUN",
   "settings.group.proxy": "System Proxy",
   "settings.group.proxy.desc": "System proxy toggle, bypass rules, and PAC",
   "settings.group.system": "System",

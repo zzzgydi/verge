@@ -292,7 +292,7 @@ pub(super) fn render(
     let keep_save_row = search.is_active()
         && std::iter::once(&name_row)
             .chain(advanced_rows.iter())
-            .any(|row| row.matches_search(search, category_label, section_title, section_subtitle));
+            .any(|row| row.matches_search(search, category_label, section_title));
     section = section
         .row(name_row)
         .row(

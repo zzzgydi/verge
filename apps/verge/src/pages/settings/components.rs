@@ -153,6 +153,7 @@ fn render_highlighted_text(text: &SharedString, terms: &[String], cx: &App) -> A
 /// A settings row owns presentation only; input state stays in retained entities.
 #[derive(IntoElement, Default)]
 pub(super) struct SettingRow {
+    debug_id: Option<SharedString>,
     label: SharedString,
     description: Option<SharedString>,
     keywords: Vec<&'static str>,
@@ -170,6 +171,10 @@ pub(super) fn field() -> SettingRow {
 }
 
 impl SettingRow {
+    pub fn debug_id(mut self, id: impl Into<SharedString>) -> Self {
+        self.debug_id = Some(id.into());
+        self
+    }
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
         self.label = label.into();
         self
@@ -191,12 +196,10 @@ impl SettingRow {
         search: &SettingsSearch,
         category_label: &str,
         section_title: &str,
-        section_subtitle: &str,
     ) -> bool {
-        let mut texts: Vec<&str> = Vec::with_capacity(5 + self.keywords.len());
+        let mut texts: Vec<&str> = Vec::with_capacity(4 + self.keywords.len());
         texts.push(category_label);
         texts.push(section_title);
-        texts.push(section_subtitle);
         texts.push(self.label.as_ref());
         if let Some(description) = self.description.as_deref() {
             texts.push(description);
@@ -242,6 +245,9 @@ impl RenderOnce for SettingRow {
 
         if self.in_dialog {
             return h_flex()
+                .when_some(self.debug_id, |row, id| {
+                    row.debug_selector(move || id.to_string())
+                })
                 .w_full()
                 .gap_4()
                 .py_3()
@@ -261,8 +267,10 @@ impl RenderOnce for SettingRow {
                 );
         }
 
-        let hover_bg = cx.theme().list_hover;
         h_flex()
+            .when_some(self.debug_id, |row, id| {
+                row.debug_selector(move || id.to_string())
+            })
             .w_full()
             .pl(px(24.))
             .pr(px(38.))
@@ -272,7 +280,6 @@ impl RenderOnce for SettingRow {
             .bg(cx.theme().background)
             .border_b_1()
             .border_color(cx.theme().border.opacity(0.65))
-            .hover(move |style| style.bg(hover_bg))
             .child(label_column)
             .child(
                 h_flex()
@@ -423,7 +430,7 @@ impl SettingsSection {
         for entry in std::mem::take(&mut self.entries) {
             match entry {
                 SectionEntry::Row(row) => {
-                    let matched = row.matches_search(search, cat, title, sub);
+                    let matched = row.matches_search(search, cat, title);
                     if matched {
                         has_matched_row = true;
                     }
@@ -555,7 +562,28 @@ impl RenderOnce for SettingsSection {
 
 #[cfg(test)]
 mod tests {
-    use super::{SettingsSearch, highlight_ranges};
+    use super::{SettingsSearch, field, highlight_ranges};
+
+    #[test]
+    fn row_search_ignores_section_subtitle_for_merged_network_rows() {
+        let search = SettingsSearch::new("系统代理");
+        let system_proxy_row = field()
+            .label("开启系统代理")
+            .description("将系统 HTTP/SOCKS 流量转发至内核")
+            .keywords(&["system proxy", "proxy", "系统代理"]);
+        let dns_row = field()
+            .label("DNS 覆写")
+            .description("关闭后使用订阅配置")
+            .keywords(&["dns", "override", "解析"]);
+        let tun_row = field()
+            .label("TUN 模式")
+            .description("创建虚拟网卡接管系统流量")
+            .keywords(&["tun", "helper", "vpn", "虚拟网卡"]);
+
+        assert!(system_proxy_row.matches_search(&search, "网络", "网络"));
+        assert!(!dns_row.matches_search(&search, "网络", "网络"));
+        assert!(!tun_row.matches_search(&search, "网络", "网络"));
+    }
 
     #[test]
     fn search_matches_multi_term_across_case_and_cjk() {

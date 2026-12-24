@@ -5935,7 +5935,7 @@ fn settings_s1_review_regressions(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
 
-    // 1) Log limit NumberInput height aligns to TOOLBAR_CONTROL_HEIGHT (28px).
+    // 1) Log limit NumberInput aligns to 148px x 28px (TOOLBAR_CONTROL_HEIGHT).
     let log_limit = cx
         .debug_bounds("settings-log-limit")
         .expect("General renders log limit NumberInput");
@@ -5944,6 +5944,11 @@ fn settings_s1_review_regressions(cx: &mut TestAppContext) {
             <= px(0.5),
         "expected 28px NumberInput height, got {:?}",
         log_limit.size.height
+    );
+    assert!(
+        (log_limit.size.width - px(148.)).abs() <= px(0.5),
+        "expected 148px log limit NumberInput width, got {:?}",
+        log_limit.size.width
     );
 
     // 2) Switching category resets scroll position instead of reusing the prior scroll handle.
@@ -6050,9 +6055,61 @@ fn settings_s1_review_regressions(cx: &mut TestAppContext) {
         cx.read_entity(&view, |v, _| v.settings_category),
         SettingsCategory::Network
     );
-    assert!(cx.debug_bounds("settings-system-proxy").is_some());
-    assert!(cx.debug_bounds("settings-network").is_some());
+    let network_bounds = cx
+        .debug_bounds("settings-network")
+        .expect("Network section must render");
+    let proxy_bounds = cx
+        .debug_bounds("settings-system-proxy")
+        .expect("System Proxy row must render inside Network section");
+    let copy_env_bounds = cx
+        .debug_bounds("copy-proxy-env")
+        .expect("Network port row must render below System Proxy");
+    assert!(
+        proxy_bounds.top() > network_bounds.top()
+            && proxy_bounds.bottom() <= network_bounds.bottom(),
+        "System Proxy row must be merged inside Network section: proxy={proxy_bounds:?}, network={network_bounds:?}"
+    );
+    assert!(
+        proxy_bounds.top() - network_bounds.top() <= px(90.)
+            && proxy_bounds.bottom() <= copy_env_bounds.top(),
+        "System Proxy must sit as the first row of Network section: proxy={proxy_bounds:?}, network={network_bounds:?}, port={copy_env_bounds:?}"
+    );
     assert!(cx.debug_bounds("settings-network-category-badge").is_none());
+
+    // 7) Searching System Proxy matches inside the unified Network section with no standalone header.
+    cx.update(|window, cx| {
+        let input = view.read(cx).settings_search.clone();
+        input.update(cx, |state, cx| state.set_value("System Proxy", window, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-network").is_some());
+    assert!(cx.debug_bounds("settings-system-proxy").is_some());
+    assert!(cx.debug_bounds("settings-network-dns").is_none());
+    assert!(cx.debug_bounds("settings-network-tun").is_none());
+    assert!(cx.debug_bounds("copy-proxy-env").is_none());
+    assert!(cx.debug_bounds("settings-network-category-badge").is_some());
+    assert!(
+        cx.debug_bounds("settings-system-proxy-category-badge")
+            .is_none(),
+        "System Proxy must not render a standalone section header"
+    );
+
+    // Searching Chinese "系统代理" must only match System Proxy row, not DNS/TUN via section subtitle.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            if let Some(snapshot) = v.state.application_settings.as_mut() {
+                snapshot.settings.language = "zh-CN".into();
+            }
+            cx.notify();
+        });
+        let input = view.read(cx).settings_search.clone();
+        input.update(cx, |state, cx| state.set_value("系统代理", window, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-system-proxy").is_some());
+    assert!(cx.debug_bounds("settings-network-dns").is_none());
+    assert!(cx.debug_bounds("settings-network-tun").is_none());
+    assert!(cx.debug_bounds("copy-proxy-env").is_none());
 }
 
 #[gpui_kit::test]

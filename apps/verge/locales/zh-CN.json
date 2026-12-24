@@ -469,7 +469,7 @@
   "settings.group.general": "通用",
   "settings.group.general.desc": "外观、语言、启动与快捷键",
   "settings.group.network": "网络",
-  "settings.group.network.desc": "代理端口、DNS、局域网与 TUN 设置",
+  "settings.group.network.desc": "系统代理、端口、DNS、局域网与 TUN 设置",
   "settings.group.proxy": "系统代理",
   "settings.group.proxy.desc": "系统代理开关、绕过规则与 PAC",
   "settings.group.system": "系统",

@@ -70,7 +70,8 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
         .id("settings-network")
         .category(tr(lang, "settings.group.network"))
         .title(tr(lang, "settings.group.network"))
-        .subtitle(tr(lang, "settings.group.network.desc"));
+        .subtitle(tr(lang, "settings.group.network.desc"))
+        .row(super::system_proxy::render_row(view, cx));
     let Some(settings) = view.state.core_network_settings.clone() else {
         return section.notice(super::super::skeleton_rows(4));
     };
@@ -137,6 +138,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
     }
     section = section.row(
         field()
+            .debug_id("settings-network-dns")
             .label(tr(lang, "network.dns"))
             .description(tr(lang, "network.dns.desc"))
             .keywords(&["dns", "override", "解析"])
@@ -345,6 +347,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
     if let Some(network) = &view.state.network_settings {
         section = section.row(
             field()
+                .debug_id("settings-network-tun")
                 .label(tr(lang, "settings.network.tun"))
                 .description(tr(lang, "settings.network.tun.desc"))
                 .keywords(&["tun", "helper", "vpn", "虚拟网卡"])

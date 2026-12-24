@@ -146,9 +146,8 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
     let search_active = search.is_active();
 
     let sections: Vec<SettingsSection> = if search_active {
-        let mut all = Vec::with_capacity(13);
+        let mut all = Vec::with_capacity(12);
         all.push(build_general_section(view, &settings, dev, lang, cx));
-        all.push(system_proxy::render(view, cx));
         all.push(network::render(view, cx));
         all.extend(tailscale::render(view, &search, cx));
         all.extend(automation::render(
@@ -176,9 +175,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
             SettingsCategory::General => {
                 vec![build_general_section(view, &settings, dev, lang, cx)]
             }
-            SettingsCategory::Network => {
-                vec![system_proxy::render(view, cx), network::render(view, cx)]
-            }
+            SettingsCategory::Network => vec![network::render(view, cx)],
             SettingsCategory::Tailscale => tailscale::render(view, &search, cx),
             SettingsCategory::Automation => {
                 automation::render(view, &settings, &network_scene_status, lang, cx)
@@ -642,7 +639,8 @@ fn build_general_section(
                 .keywords(&["log", "buffer", "limit", "日志"])
                 .child(
                     h_flex()
-                        .w_full()
+                        .w(px(148.))
+                        .flex_shrink_0()
                         .debug_selector(|| "settings-log-limit".into())
                         .child(gpui_kit::Styled::h(
                             NumberInput::new(&view.log_limit).small(),

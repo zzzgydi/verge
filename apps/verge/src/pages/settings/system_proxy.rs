@@ -1,5 +1,5 @@
 use super::{
-    components::{SettingsSection, field, v_form},
+    components::{SettingRow, field, v_form},
     *,
 };
 use crate::domain::SystemProxySettings;
@@ -18,58 +18,59 @@ struct ProxyDialog {
     pac: Entity<TextareaState>,
 }
 
-pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSection {
+pub(super) fn render_row(view: &MainView, cx: &mut Context<MainView>) -> SettingRow {
     let lang = view.lang();
     let runtime = view.state.runtime_settings.clone();
     let enabled = view.state.system_proxy_enabled();
     let busy = crate::identity::AppChannel::current().is_dev()
         || view.state.system_proxy_switching()
         || view.is_pending(&["system_proxy", "application_settings_write"]);
-    SettingsSection::new()
-        .id("settings-system-proxy")
-        .category(tr(lang, "settings.group.network"))
-        .title(tr(lang, "settings.group.proxy"))
-        .subtitle(tr(lang, "settings.group.proxy.desc"))
-        .row(
-            field()
-                .label(tr(lang, "proxy.master"))
-                .description(status_text(view, lang))
-                .keywords(&["proxy", "pac", "bypass", "guard", "绕过", "守卫"])
+    field()
+        .debug_id("settings-system-proxy")
+        .label(tr(lang, "proxy.master"))
+        .description(status_text(view, lang))
+        .keywords(&[
+            "system proxy",
+            "proxy",
+            "pac",
+            "bypass",
+            "guard",
+            "toggle",
+            "系统代理",
+            "绕过",
+            "守卫",
+        ])
+        .child(
+            h_flex()
+                .justify_end()
+                .items_center()
+                .gap_3()
                 .child(
-                    h_flex()
-                        .justify_end()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            Button::new("system-proxy-options")
-                                .accessibility_label(tr(lang, "proxy.title"))
-                                .tooltip(tr(lang, "proxy.title"))
-                                .icon(IconName::Settings)
-                                .ghost()
-                                .small()
-                                .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
-                                .disabled(busy)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_system_proxy_dialog(window, cx)
-                                })),
+                    Button::new("system-proxy-options")
+                        .accessibility_label(tr(lang, "proxy.title"))
+                        .tooltip(tr(lang, "proxy.title"))
+                        .icon(IconName::Settings)
+                        .ghost()
+                        .small()
+                        .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_system_proxy_dialog(window, cx)
+                        })),
+                )
+                .child(
+                    Switch::new("settings-system-proxy-toggle")
+                        .accessibility_label(tr(lang, "home.system_proxy"))
+                        .checked(enabled)
+                        .disabled(
+                            busy || (!enabled
+                                && !runtime.as_ref().is_some_and(
+                                    crate::domain::RuntimeSettings::supports_system_proxy,
+                                )),
                         )
-                        .child(
-                            Switch::new("settings-system-proxy-toggle")
-                                .accessibility_label(tr(lang, "home.system_proxy"))
-                                .checked(enabled)
-                                .disabled(
-                                    busy || (!enabled
-                                        && !runtime.as_ref().is_some_and(
-                                            crate::domain::RuntimeSettings::supports_system_proxy,
-                                        )),
-                                )
-                                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                                    this.dispatch(
-                                        UiAction::SetSystemProxy { enabled: *checked },
-                                        cx,
-                                    );
-                                })),
-                        ),
+                        .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                            this.dispatch(UiAction::SetSystemProxy { enabled: *checked }, cx);
+                        })),
                 ),
         )
 }
