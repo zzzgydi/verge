@@ -29,12 +29,13 @@ pub const STREAM_ROW_HEIGHT: f32 = 60.;
 pub const RADAR_GROUP_HEIGHT: f32 = 62.;
 pub const STREAM_GROUP_HEIGHT: f32 = 46.;
 pub const GROUP_CHILD_HEIGHT: f32 = 54.;
+pub const GROUP_CHILD_INDENT: f32 = 32.;
 
 #[derive(Clone, Debug)]
 pub enum CardListItem {
     Single { list_ix: usize, entry_ix: usize },
     GroupHeader { group_ix: usize, radar: bool },
-    GroupChild { entry_ix: usize },
+    GroupChild { entry_ix: usize, is_last: bool },
 }
 
 impl CardListItem {
@@ -168,7 +169,7 @@ pub fn is_direct_chain(connection: &Connection, proxies: Option<&ProxySnapshot>)
     is_direct_connection(connection, proxies)
 }
 
-pub fn render_cards(view: &MainView, narrow: bool, cx: &mut Context<MainView>) -> AnyElement {
+pub fn render_cards(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     let lang = view.lang();
     let (items, sizes, tab, layout) = {
         let table = view.connections_table.read(cx);
@@ -205,6 +206,7 @@ pub fn render_cards(view: &MainView, narrow: bool, cx: &mut Context<MainView>) -
                     connection: Connection,
                     rate: (u64, u64),
                     closed_at: Option<i64>,
+                    is_last: bool,
                     selected: bool,
                 },
                 Blank(Pixels),
@@ -259,7 +261,7 @@ pub fn render_cards(view: &MainView, narrow: bool, cx: &mut Context<MainView>) -
                                 }))
                             }
                         }
-                        CardListItem::GroupChild { entry_ix } => {
+                        CardListItem::GroupChild { entry_ix, is_last } => {
                             if let Some((connection, rate, closed_at)) = delegate.entry(*entry_ix) {
                                 let selected = matches!(
                                     selection,
@@ -270,6 +272,7 @@ pub fn render_cards(view: &MainView, narrow: bool, cx: &mut Context<MainView>) -
                                     connection: connection.clone(),
                                     rate,
                                     closed_at,
+                                    is_last: *is_last,
                                     selected,
                                 }
                             } else {
@@ -296,8 +299,8 @@ pub fn render_cards(view: &MainView, narrow: bool, cx: &mut Context<MainView>) -
                         tab,
                         Some(list_ix),
                         false,
+                        false,
                         selected,
-                        narrow,
                         lang,
                         cx,
                     ),
@@ -324,6 +327,7 @@ pub fn render_cards(view: &MainView, narrow: bool, cx: &mut Context<MainView>) -
                         connection,
                         rate,
                         closed_at,
+                        is_last,
                         selected,
                     } => render_connection_row(
                         this,
@@ -333,8 +337,8 @@ pub fn render_cards(view: &MainView, narrow: bool, cx: &mut Context<MainView>) -
                         tab,
                         None,
                         true,
+                        is_last,
                         selected,
-                        narrow,
                         lang,
                         cx,
                     ),
@@ -366,8 +370,8 @@ fn render_connection_row(
     tab: ConnectionTab,
     close_selector_ix: Option<usize>,
     nested: bool,
+    is_last_child: bool,
     selected: bool,
-    narrow: bool,
     lang: Lang,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
@@ -404,6 +408,7 @@ fn render_connection_row(
         connection.id
     ));
     let child_selector_id = connection.id.clone();
+    let divider_selector_id = connection.id.clone();
     let target_id = SharedString::from(format!(
         "conn-card-target-{}-{}",
         if nested { "c" } else { "s" },
@@ -431,14 +436,15 @@ fn render_connection_row(
         .w_full()
         .justify_center()
         .gap_1()
-        .pl(px(if nested { 30. } else { 16. }))
+        .pl(px(if nested { GROUP_CHILD_INDENT } else { 16. }))
         .pr(px(16.))
         .when(selected, |el| el.bg(cx.theme().list_active))
         .when(!selected && nested, |el| {
             el.bg(appearance::well_background(cx).opacity(0.4))
         })
-        .border_b_1()
-        .border_color(cx.theme().border)
+        .when(!nested || is_last_child, |el| {
+            el.border_b_1().border_color(cx.theme().border)
+        })
         .hover(|style| {
             if selected {
                 style.bg(cx.theme().list_active)
@@ -447,17 +453,14 @@ fn render_connection_row(
             }
         })
         .cursor_pointer()
-        .on_click(cx.listener(move |view, _, window, cx| {
-            view.select_connection(&select_id, cx);
-            if narrow {
-                view.open_connection_details_with_status(
-                    detail_conn.clone(),
-                    tab == ConnectionTab::Active,
-                    closed_at,
-                    window,
-                    cx,
-                );
-            }
+        .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
+            view.handle_connection_row_click(
+                &select_id,
+                event.click_count(),
+                (detail_conn.clone(), tab == ConnectionTab::Active, closed_at),
+                window,
+                cx,
+            );
         }));
 
     if let Some(ix) = close_selector_ix {
@@ -639,24 +642,16 @@ fn render_connection_row(
         .when(nested, |el| {
             el.child(
                 div()
+                    .debug_selector(move || {
+                        format!("connection-child-divider-{divider_selector_id}")
+                    })
                     .absolute()
-                    .left(px(17.))
+                    .left(px(GROUP_CHILD_INDENT))
+                    .right(px(0.))
                     .top(px(0.))
-                    .bottom(px(0.))
-                    .w(px(1.))
+                    .h(px(1.))
                     .bg(cx.theme().border),
             )
-            .when(selected, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .left(px(0.))
-                        .top(px(0.))
-                        .bottom(px(0.))
-                        .w(px(2.5))
-                        .bg(accent),
-                )
-            })
         })
         .into_any_element()
 }
@@ -705,8 +700,9 @@ fn render_group_header(
         .when(!selected && expanded, |el| {
             el.bg(appearance::well_background(cx).opacity(0.65))
         })
-        .border_b_1()
-        .border_color(cx.theme().border)
+        .when(!expanded || count == 0, |el| {
+            el.border_b_1().border_color(cx.theme().border)
+        })
         .hover(|style| {
             if selected {
                 style.bg(cx.theme().list_active)
@@ -790,11 +786,35 @@ fn render_group_header(
                 .flex_shrink_0()
                 .gap_2()
                 .items_center()
+                .child(
+                    v_flex()
+                        .debug_selector(move || format!("connection-group-traffic-{group_ix}"))
+                        .flex_shrink_0()
+                        .items_end()
+                        .gap_0p5()
+                        .when(has_rate, |col| {
+                            col.child(live_rate_group(group.upload_rate, group.download_rate, cx))
+                        })
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .font_features(appearance::tabular_nums())
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(
+                                    "↓ {} · ↑ {}",
+                                    format::bytes(group.download),
+                                    format::bytes(group.upload)
+                                )),
+                        ),
+                )
                 .when(radar, |el| {
                     let pct = (group.share_ratio * 100.0).round() as u32;
                     el.child(
                         v_flex()
+                            .debug_selector(move || format!("connection-group-share-{group_ix}"))
                             .w(px(88.))
+                            .flex_shrink_0()
                             .gap_1()
                             .items_end()
                             .child(
@@ -812,25 +832,6 @@ fn render_group_header(
                             )),
                     )
                 })
-                .child(
-                    v_flex()
-                        .items_end()
-                        .gap_0p5()
-                        .when(has_rate, |col| {
-                            col.child(live_rate_group(group.upload_rate, group.download_rate, cx))
-                        })
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_features(appearance::tabular_nums())
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!(
-                                    "↓ {} · ↑ {}",
-                                    format::bytes(group.download),
-                                    format::bytes(group.upload)
-                                )),
-                        ),
-                )
                 .when(can_pin, |el| {
                     let conn = rep_connection.clone().unwrap();
                     let mut wrap = div().on_mouse_down(MouseButton::Left, |_, _, cx| {

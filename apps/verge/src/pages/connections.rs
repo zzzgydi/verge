@@ -1,5 +1,6 @@
 use std::{
     borrow::Cow,
+    cell::Cell,
     collections::{HashMap, HashSet},
     rc::Rc,
     sync::Arc,
@@ -248,6 +249,9 @@ pub struct ConnectionsDelegate {
     process_choices: Vec<(String, String)>,
     chain_choices: Vec<(String, String)>,
     sort: Option<(usize, ColumnSort)>,
+    last_clicked_connection: Option<String>,
+    last_click_switched_to: Option<String>,
+    suppress_double_click_sheet: Cell<bool>,
 }
 
 impl ConnectionsDelegate {
@@ -313,6 +317,9 @@ impl ConnectionsDelegate {
             process_choices: Vec::new(),
             chain_choices: Vec::new(),
             sort: None,
+            last_clicked_connection: None,
+            last_click_switched_to: None,
+            suppress_double_click_sheet: Cell::new(false),
         }
     }
 
@@ -708,8 +715,12 @@ impl ConnectionsDelegate {
                         radar: is_radar,
                     });
                     if self.expanded_groups.contains(&group.key) {
-                        for &entry_ix in &group.items {
-                            items.push(CardListItem::GroupChild { entry_ix });
+                        let last_ix = group.items.len().saturating_sub(1);
+                        for (child_ix, &entry_ix) in group.items.iter().enumerate() {
+                            items.push(CardListItem::GroupChild {
+                                entry_ix,
+                                is_last: child_ix == last_ix,
+                            });
                         }
                     }
                 }
@@ -723,6 +734,8 @@ impl ConnectionsDelegate {
     fn sync_selection(&mut self) {
         if self.rows.is_empty() {
             self.selected = None;
+            self.last_clicked_connection = None;
+            self.last_click_switched_to = None;
             return;
         }
         let has_groups = self.effective_group_by() != ConnectionGroupBy::None;
@@ -736,6 +749,8 @@ impl ConnectionsDelegate {
         if valid {
             return;
         }
+        self.last_clicked_connection = None;
+        self.last_click_switched_to = None;
         self.selected = if has_groups {
             self.card_groups
                 .first()
@@ -783,6 +798,8 @@ impl ConnectionsDelegate {
             return false;
         }
         self.selected = next;
+        self.last_clicked_connection = None;
+        self.last_click_switched_to = None;
         true
     }
 
@@ -808,6 +825,9 @@ impl ConnectionsDelegate {
     }
 
     pub fn table_row_connection(&self, row_ix: usize) -> Option<(Connection, bool, Option<i64>)> {
+        if self.suppress_double_click_sheet.take() {
+            return None;
+        }
         let &entry_ix = self.rows.get(row_ix)?;
         let (conn, _, closed_at) = self.entry(entry_ix)?;
         Some((conn.clone(), self.tab == ConnectionTab::Active, closed_at))
@@ -1297,7 +1317,7 @@ impl TableDelegate for ConnectionsDelegate {
         let Some(&entry_ix) = self.rows.get(row_ix) else {
             return div().into_any_element();
         };
-        let Some((connection, (up_rate, down_rate), closed_at)) = self.entry(entry_ix) else {
+        let Some((connection, (up_rate, down_rate), _)) = self.entry(entry_ix) else {
             return div().into_any_element();
         };
         let is_active = self.tab == ConnectionTab::Active;
@@ -1317,8 +1337,6 @@ impl TableDelegate for ConnectionsDelegate {
             }),
             1 => {
                 let target = connection_target(connection);
-                let select_id = connection.id.clone();
-                // 截断的目标悬停可见完整内容；点击同步右侧检视栏，窄窗或收起检视栏时打开详情抽屉。
                 div()
                     .id(SharedString::from(format!("conn-target-{}", connection.id)))
                     .text_sm()
@@ -1328,26 +1346,6 @@ impl TableDelegate for ConnectionsDelegate {
                     .hover(|style| style.underline())
                     .child(target.clone())
                     .tooltip(move |window, cx| Tooltip::new(target.clone()).build(window, cx))
-                    .on_mouse_down(MouseButton::Left, {
-                        let actions = self.actions.clone();
-                        let connection = connection.clone();
-                        move |_, window, cx| {
-                            let _ = actions.update(cx, |view, cx| {
-                                view.select_connection(&select_id, cx);
-                                let narrow = available_content_width(view, window)
-                                    < metrics::CONNECTIONS_NARROW_BREAKPOINT;
-                                if narrow || !view.connections_inspector.is_effectively_open() {
-                                    view.open_connection_details_with_status(
-                                        connection.clone(),
-                                        is_active,
-                                        closed_at,
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            });
-                        }
-                    })
                     .into_any_element()
             }
             2 => text(if connection.rule_payload.is_empty() {
@@ -1416,6 +1414,23 @@ impl TableDelegate for ConnectionsDelegate {
             }
             _ => div().into_any_element(),
         }
+    }
+
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        _window: &mut Window,
+        _cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        let actions = self.actions.clone();
+        div()
+            .id(("row", row_ix))
+            .debug_selector(move || format!("connection-table-row-{row_ix}"))
+            .on_click(move |event: &ClickEvent, window, cx| {
+                let _ = actions.update(cx, |view, cx| {
+                    view.handle_table_row_click(row_ix, event.click_count(), window, cx);
+                });
+            })
     }
 
     fn context_menu(
@@ -1723,7 +1738,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
             )
             .into_any_element()
     } else {
-        render_cards(view, narrow, cx)
+        render_cards(view, cx)
     };
 
     let inspector = inspector::render_inspector(view, inspector_progress, cx);
@@ -1944,7 +1959,6 @@ fn render_secondary_toolbar(
         ConnectionLayout::Stream => stream_group_by != ConnectionGroupBy::None && has_groups,
         ConnectionLayout::Table => false,
     };
-    let filters_active = view.filters.active(Page::Connections);
 
     h_flex()
         .debug_selector(|| "connections-filters".into())
@@ -1974,10 +1988,7 @@ fn render_secondary_toolbar(
                         set: |v, value| v.filters.connections.network = value,
                     },
                     cx,
-                ))
-                .when(filters_active, |row| {
-                    row.child(filters::clear_button(view, Page::Connections, cx))
-                }),
+                )),
         )
         .child(
             h_flex()
@@ -2597,6 +2608,8 @@ impl MainView {
         let changed = self.connections_table.update(cx, |table, cx| {
             let changed = table.delegate_mut().set_tab(tab);
             if changed {
+                table.delegate_mut().last_clicked_connection = None;
+                table.delegate_mut().last_click_switched_to = None;
                 sync_table_selected_row(table, cx);
                 table.scroll_to_row(0, cx);
                 cx.notify();
@@ -2614,6 +2627,8 @@ impl MainView {
         let changed = self.connections_table.update(cx, |table, cx| {
             let changed = table.delegate_mut().set_layout(layout);
             if changed {
+                table.delegate_mut().last_clicked_connection = None;
+                table.delegate_mut().last_click_switched_to = None;
                 sync_table_selected_row(table, cx);
                 cx.notify();
             }
@@ -2634,6 +2649,8 @@ impl MainView {
         let changed = self.connections_table.update(cx, |table, cx| {
             let changed = table.delegate_mut().set_radar_group_by(group_by);
             if changed {
+                table.delegate_mut().last_clicked_connection = None;
+                table.delegate_mut().last_click_switched_to = None;
                 cx.notify();
             }
             changed
@@ -2653,6 +2670,8 @@ impl MainView {
         let changed = self.connections_table.update(cx, |table, cx| {
             let changed = table.delegate_mut().set_group_by(group_by);
             if changed {
+                table.delegate_mut().last_clicked_connection = None;
+                table.delegate_mut().last_click_switched_to = None;
                 cx.notify();
             }
             changed
@@ -2677,9 +2696,12 @@ impl MainView {
         cx.notify();
     }
 
+    #[cfg(test)]
     pub fn select_connection(&mut self, id: &str, cx: &mut Context<Self>) {
         let changed = self.connections_table.update(cx, |table, cx| {
             let changed = table.delegate_mut().select_connection(id);
+            table.delegate_mut().last_clicked_connection = None;
+            table.delegate_mut().last_click_switched_to = None;
             sync_table_selected_row(table, cx);
             if changed {
                 cx.notify();
@@ -2689,6 +2711,93 @@ impl MainView {
         if changed {
             cx.notify();
         }
+    }
+
+    pub(crate) fn handle_connection_row_click(
+        &mut self,
+        id: &str,
+        click_count: usize,
+        detail: (Connection, bool, Option<i64>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let narrow = available_content_width(self, window) < metrics::CONNECTIONS_NARROW_BREAKPOINT;
+        let (was_selected, is_same_connection_double_click, switched_on_first_click) =
+            self.connections_table.update(cx, |table, cx| {
+                let delegate = table.delegate_mut();
+                let was_selected = matches!(
+                    delegate.selected.as_ref(),
+                    Some(ConnectionSelection::Connection(current)) if current == id
+                );
+                let is_same_connection_double_click =
+                    click_count == 2 && delegate.last_clicked_connection.as_deref() == Some(id);
+                let changed = delegate.select_connection(id);
+                let switched_on_first_click = if is_same_connection_double_click {
+                    delegate.last_clicked_connection = None;
+                    delegate.last_click_switched_to.take().as_deref() == Some(id)
+                } else {
+                    delegate.last_clicked_connection = Some(id.to_owned());
+                    delegate.last_click_switched_to = changed.then(|| id.to_owned());
+                    false
+                };
+                sync_table_selected_row(table, cx);
+                if changed {
+                    cx.notify();
+                }
+                (
+                    was_selected,
+                    is_same_connection_double_click,
+                    switched_on_first_click,
+                )
+            });
+        if narrow {
+            if !is_same_connection_double_click || !window.has_active_sheet(cx) {
+                self.open_connection_details_with_status(detail.0, detail.1, detail.2, window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        if is_same_connection_double_click {
+            let open = self.connections_inspector.is_effectively_open();
+            let reduce_motion = cx.reduce_motion();
+            if !open || (was_selected && !switched_on_first_click) {
+                self.connections_inspector.toggle(false, reduce_motion);
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_table_row_click(
+        &mut self,
+        row_ix: usize,
+        click_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let detail = self.connections_table.update(cx, |table, _| {
+            let delegate = table.delegate();
+            let &entry_ix = delegate.rows.get(row_ix)?;
+            let (conn, _, closed_at) = delegate.entry(entry_ix)?;
+            if click_count == 2 {
+                delegate.suppress_double_click_sheet.set(true);
+            }
+            Some((
+                conn.id.clone(),
+                conn.clone(),
+                delegate.tab == ConnectionTab::Active,
+                closed_at,
+            ))
+        });
+        let Some((id, conn, is_active, closed_at)) = detail else {
+            return;
+        };
+        self.handle_connection_row_click(
+            &id,
+            click_count,
+            (conn, is_active, closed_at),
+            window,
+            cx,
+        );
     }
 
     pub fn select_and_toggle_connection_group(&mut self, key: &str, cx: &mut Context<Self>) {

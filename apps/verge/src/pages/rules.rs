@@ -25,11 +25,10 @@ const SPECTRUM_BAR_HEIGHT: f32 = 8.;
 const SPECTRUM_SEGMENT_JOINT_RADIUS: f32 = 1.;
 const RULE_LIST_BOTTOM_PAD: f32 = 12.;
 const RULE_LIST_RIGHT_PAD: f32 = 12.;
-const RULES_SEARCH_WIDTH: f32 = 148.;
+const RULES_SEARCH_WIDTH: f32 = 140.;
 const PROVIDERS_SEARCH_WIDTH: f32 = 196.;
-const RULES_CLEAR_MIN_WIDTH: f32 = 56.;
-const RULES_KIND_FILTER_WIDTH: f32 = 128.;
-const RULES_TARGET_FILTER_WIDTH: f32 = 172.;
+const RULES_KIND_FILTER_WIDTH: f32 = 118.;
+const RULES_TARGET_FILTER_WIDTH: f32 = 144.;
 const SPECTRUM_MIN_WIDTH: f32 = 148.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -711,35 +710,7 @@ fn render_rules_toolbar_band(
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
     let lang = view.lang();
-    let dark = cx.theme().is_dark();
     let is_rules_tab = active_tab == RulesTab::Rules;
-    let has_active_filter = if is_rules_tab {
-        view.filters.active(Page::Rules) || view.rule_layout.category_filter.is_some()
-    } else {
-        !view.filters.rules.query.trim().is_empty()
-    };
-
-    let clear_btn = Button::new("clear-rules-filter")
-        .debug_selector(|| "clear-rules-filter".into())
-        .small()
-        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-        .min_w(px(RULES_CLEAR_MIN_WIDTH))
-        .flex_shrink_0()
-        .when(has_active_filter, |button| {
-            button
-                .outline()
-                .bg(cx.theme().primary.opacity(if dark { 0.16 } else { 0.10 }))
-                .border_color(cx.theme().primary.opacity(if dark { 0.45 } else { 0.35 }))
-                .text_color(cx.theme().primary)
-                .font_medium()
-        })
-        .when(!has_active_filter, |button| button.ghost())
-        .label(tr(lang, "filters.clear"))
-        .disabled(!has_active_filter)
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.rule_layout.category_filter = None;
-            filters::clear(this, Page::Rules, window, cx);
-        }));
 
     let search_width = if is_rules_tab && show_spectrum {
         RULES_SEARCH_WIDTH
@@ -747,17 +718,12 @@ fn render_rules_toolbar_band(
         PROVIDERS_SEARCH_WIDTH
     };
 
-    let mut filter_controls = h_flex()
-        .flex_wrap()
-        .items_center()
-        .gap_2()
-        .child(
-            h_flex()
-                .w(px(search_width))
-                .flex_shrink_0()
-                .child(filters::search(&view.filters.rule_search, "rules-search")),
-        )
-        .child(clear_btn);
+    let mut filter_controls = h_flex().flex_wrap().items_center().gap_2().child(
+        h_flex()
+            .w(px(search_width))
+            .flex_shrink_0()
+            .child(filters::search(&view.filters.rule_search, "rules-search")),
+    );
     if is_rules_tab {
         let target_fallback = view
             .rule_layout
@@ -842,10 +808,11 @@ fn render_spectrum_inline(view: &MainView, cx: &mut Context<MainView>) -> impl I
             h_flex()
                 .id(("rules-spectrum-legend", index))
                 .debug_selector(move || format!("rules-spectrum-legend-{seg_key}"))
+                .flex_shrink_0()
                 .items_center()
-                .gap_1p5()
-                .px(px(6.))
-                .py(px(2.))
+                .gap(px(3.))
+                .px(px(4.))
+                .py(px(1.5))
                 .rounded(px(5.))
                 .border_1()
                 .cursor_pointer()
@@ -885,18 +852,17 @@ fn render_spectrum_inline(view: &MainView, cx: &mut Context<MainView>) -> impl I
                         .bg(if dimmed { color.opacity(0.4) } else { color }),
                 )
                 .child(label)
-                .child(
-                    div()
-                        .font_medium()
-                        .text_color(if active {
-                            color
-                        } else if dimmed {
-                            cx.theme().muted_foreground.opacity(0.6)
-                        } else {
-                            cx.theme().foreground
-                        })
-                        .child(segment.count.to_string()),
-                )
+                .when(active, |chip| {
+                    chip.child(
+                        div()
+                            .debug_selector(move || {
+                                format!("rules-spectrum-legend-count-{seg_key}")
+                            })
+                            .font_medium()
+                            .text_color(color)
+                            .child(segment.count.to_string()),
+                    )
+                })
         })
         .collect();
 
@@ -955,10 +921,13 @@ fn render_spectrum_inline(view: &MainView, cx: &mut Context<MainView>) -> impl I
         .gap(px(5.))
         .child(
             h_flex()
+                .debug_selector(|| "rules-spectrum-legend".into())
                 .w_full()
+                .min_w_0()
                 .flex_wrap()
                 .items_center()
-                .gap_1()
+                .gap_x(px(2.))
+                .gap_y(px(2.))
                 .children(legend_items),
         )
         .child(
@@ -1551,6 +1520,7 @@ mod tests {
                     rule("DOMAIN-SUFFIX", "github.com", "Proxy"),
                     rule("DOMAIN-SUFFIX", "openai.com", "AI"),
                     rule("GEOIP", "CN", "DIRECT"),
+                    rule("DOMAIN-SUFFIX", "ts.net", TAILSCALE_PROXY),
                     rule("DOMAIN-KEYWORD", "ads", "REJECT"),
                     rule("MATCH", "", "Proxy"),
                 ];
@@ -1560,9 +1530,48 @@ mod tests {
         });
         let view = holder.borrow().clone().unwrap();
 
-        for window_size in [size(px(960.), px(640.)), size(px(1200.), px(760.))] {
+        for window_size in [
+            size(px(960.), px(640.)),
+            size(px(1040.), px(700.)),
+            size(px(1200.), px(760.)),
+        ] {
             cx.simulate_resize(window_size);
             cx.run_until_parked();
+
+            assert!(
+                cx.debug_bounds("clear-rules-filter").is_none(),
+                "rules toolbar must not render a standalone Clear button"
+            );
+
+            let proxy_legend = cx.debug_bounds("rules-spectrum-legend-proxy").unwrap();
+            let direct_legend = cx.debug_bounds("rules-spectrum-legend-direct").unwrap();
+            let tailscale_legend = cx.debug_bounds("rules-spectrum-legend-tailscale").unwrap();
+            let reject_legend = cx.debug_bounds("rules-spectrum-legend-reject").unwrap();
+            for legend in [direct_legend, tailscale_legend, reject_legend] {
+                assert!(
+                    (legend.top() - proxy_legend.top()).abs() <= px(1.)
+                        && legend.top() < proxy_legend.bottom()
+                        && proxy_legend.top() < legend.bottom(),
+                    "all four spectrum legend items must stay on a single row at {window_size:?}: {proxy_legend:?} vs {legend:?}"
+                );
+            }
+            assert!(
+                proxy_legend.right() <= direct_legend.left()
+                    && direct_legend.right() <= tailscale_legend.left()
+                    && tailscale_legend.right() <= reject_legend.left(),
+                "legend items must lay out left-to-right on one row at {window_size:?}"
+            );
+            for (key, selector) in [
+                ("proxy", "rules-spectrum-legend-count-proxy"),
+                ("direct", "rules-spectrum-legend-count-direct"),
+                ("tailscale", "rules-spectrum-legend-count-tailscale"),
+                ("reject", "rules-spectrum-legend-count-reject"),
+            ] {
+                assert!(
+                    cx.debug_bounds(selector).is_none(),
+                    "spectrum legend count for {key} must stay hidden by default"
+                );
+            }
 
             let kind_before = cx.debug_bounds("rules-kind-filter").unwrap();
             let target_before = cx.debug_bounds("rules-target-filter").unwrap();
@@ -1571,6 +1580,10 @@ mod tests {
                 spectrum_before.top() < target_before.bottom()
                     && target_before.top() < spectrum_before.bottom(),
                 "spectrum must stay on the same row as dropdowns at {window_size:?}: {target_before:?} vs {spectrum_before:?}"
+            );
+            assert!(
+                reject_legend.right() <= spectrum_before.right() + px(1.),
+                "all four legend items must fit inside spectrum band without clipping at {window_size:?}: {reject_legend:?} vs {spectrum_before:?}"
             );
 
             let direct_seg = cx.debug_bounds("rules-spectrum-segment-direct").unwrap();
@@ -1585,6 +1598,37 @@ mod tests {
                 spectrum_after.top() < target_after.bottom()
                     && target_after.top() < spectrum_after.bottom(),
                 "clicking DIRECT must not wrap spectrum onto a second row at {window_size:?}: {target_after:?} vs {spectrum_after:?}"
+            );
+            assert!(
+                cx.debug_bounds("rules-spectrum-legend-count-direct")
+                    .is_some(),
+                "highlighted direct legend item must display its count"
+            );
+            for (key, selector) in [
+                ("proxy", "rules-spectrum-legend-count-proxy"),
+                ("tailscale", "rules-spectrum-legend-count-tailscale"),
+                ("reject", "rules-spectrum-legend-count-reject"),
+            ] {
+                assert!(
+                    cx.debug_bounds(selector).is_none(),
+                    "unselected {key} legend item must keep its count hidden"
+                );
+            }
+            let proxy_after = cx.debug_bounds("rules-spectrum-legend-proxy").unwrap();
+            let reject_after = cx.debug_bounds("rules-spectrum-legend-reject").unwrap();
+            let direct_count = cx
+                .debug_bounds("rules-spectrum-legend-count-direct")
+                .unwrap();
+            if window_size.width >= px(1040.) {
+                assert!(
+                    (reject_after.top() - proxy_after.top()).abs() <= px(1.),
+                    "showing active count must stay single row at {window_size:?}"
+                );
+            }
+            assert!(
+                reject_after.right() <= spectrum_after.right() + px(1.)
+                    && direct_count.right() <= spectrum_after.right() + px(1.),
+                "active count and trailing legend item must not clip at {window_size:?}: reject={reject_after:?}, count={direct_count:?}, band={spectrum_after:?}"
             );
             assert_eq!(
                 cx.read_entity(&view, |v, _| v.filters.rules.target.clone()),
@@ -1601,6 +1645,11 @@ mod tests {
                 )),
                 (None, None)
             );
+            assert!(
+                cx.debug_bounds("rules-spectrum-legend-count-direct")
+                    .is_none(),
+                "clearing selection must hide the legend count again"
+            );
 
             let proxy_seg = cx.debug_bounds("rules-spectrum-segment-proxy").unwrap();
             cx.simulate_click(proxy_seg.center(), Modifiers::default());
@@ -1611,6 +1660,11 @@ mod tests {
             assert!(
                 spectrum_proxy.top() < target_proxy.bottom()
                     && target_proxy.top() < spectrum_proxy.bottom()
+            );
+            assert!(
+                cx.debug_bounds("rules-spectrum-legend-count-proxy")
+                    .is_some(),
+                "highlighted proxy legend item must display its count"
             );
             assert_eq!(
                 cx.read_entity(&view, |v, _| v.rule_layout.category_filter),
@@ -1651,5 +1705,40 @@ mod tests {
             )),
             (None, None)
         );
+
+        // At minimum 960px window with expanded sidebar and all 5 categories (including Pass +
+        // active count), legend must adapt cleanly without clipping any label or count.
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.state.rules.push(rule("MATCH", "", "PASS"));
+                v.state.rules_revision += 1;
+                cx.notify();
+            });
+        });
+        cx.simulate_resize(size(px(960.), px(640.)));
+        cx.run_until_parked();
+        let pass_seg = cx.debug_bounds("rules-spectrum-segment-pass").unwrap();
+        cx.simulate_click(pass_seg.center(), Modifiers::default());
+        cx.run_until_parked();
+        let band_960 = cx.debug_bounds("rules-spectrum-band").unwrap();
+        let legend_960 = cx.debug_bounds("rules-spectrum-legend").unwrap();
+        for selector in [
+            "rules-spectrum-legend-proxy",
+            "rules-spectrum-legend-direct",
+            "rules-spectrum-legend-tailscale",
+            "rules-spectrum-legend-reject",
+            "rules-spectrum-legend-pass",
+            "rules-spectrum-legend-count-pass",
+        ] {
+            let item = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("expected {selector} to render at 960px"));
+            assert!(
+                item.left() >= band_960.left() - px(1.)
+                    && item.right() <= band_960.right() + px(1.)
+                    && item.bottom() <= legend_960.bottom() + px(1.),
+                "{selector} must not be clipped at 960px: item={item:?}, band={band_960:?}, legend={legend_960:?}"
+            );
+        }
     }
 }
