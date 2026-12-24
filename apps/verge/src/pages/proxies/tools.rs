@@ -1,7 +1,7 @@
 use super::ProxyPage;
 use crate::{
     appearance::{self, metrics},
-    i18n::{fmt, tr},
+    i18n::{Lang, fmt, tr},
     pages::filters::{cmp_ignore_case, contains_ignore_case},
     ui::UiAction,
 };
@@ -184,15 +184,45 @@ impl ProxyPage {
     }
 }
 
+fn trailing_action_width(lang: Lang, window: &Window) -> Pixels {
+    let rem = window.rem_size();
+    let font_size = rems(0.875).to_pixels(rem);
+    let font = window.text_style().font();
+    let max_label_width = [
+        tr(lang, "proxies.test_group"),
+        tr(lang, "proxies.stop_testing"),
+        tr(lang, "proxies.hide_unavailable"),
+    ]
+    .into_iter()
+    .fold(px(0.), |width, label| {
+        let run = TextRun {
+            len: label.len(),
+            font: font.clone(),
+            ..Default::default()
+        };
+        width.max(
+            window
+                .text_system()
+                .shape_line(label.into(), font_size, &[run], None)
+                .width()
+                .ceil(),
+        )
+    });
+    let chrome = rems(1.25).to_pixels(rem) + px(14. + 2. + 4.);
+    max_label_width + chrome
+}
+
 pub(super) fn render(
     group: usize,
     page: &ProxyPage,
     hairline: Hsla,
+    window: &Window,
     cx: &mut Context<ProxyPage>,
 ) -> AnyElement {
     let entry = &page.snapshot.groups[group];
     let name = entry.name.clone();
     let lang = page.lang;
+    let trailing_action_width = trailing_action_width(lang, window);
     let stats = page.group_stats(group);
     let can_cancel = stats.queued > 0;
     let filter = page.group_filters.get(&name);
@@ -313,8 +343,9 @@ pub(super) fn render(
                 Button::new(SharedString::from(format!("test-group-{group}")))
                     .debug_selector(move || format!("test-group-{group}"))
                     .small()
-                    .h(px(metrics::COMPACT_CONTROL))
-                    .w(px(108.))
+                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                    .w(trailing_action_width)
+                    .justify_center()
                     .flex_shrink_0()
                     .rounded(px(6.))
                     .danger()
@@ -337,8 +368,9 @@ pub(super) fn render(
                 Button::new(SharedString::from(format!("test-group-{group}")))
                     .debug_selector(move || format!("test-group-{group}"))
                     .small()
-                    .h(px(metrics::COMPACT_CONTROL))
-                    .w(px(108.))
+                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                    .w(trailing_action_width)
+                    .justify_center()
                     .flex_shrink_0()
                     .rounded(px(6.))
                     .outline()
@@ -496,6 +528,8 @@ pub(super) fn render(
                 .debug_selector(move || format!("hide-unavailable-{group}"))
                 .small()
                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                .w(trailing_action_width)
+                .justify_center()
                 .flex_shrink_0()
                 .rounded(px(6.))
                 .outline()

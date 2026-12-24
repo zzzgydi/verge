@@ -493,22 +493,6 @@ fn render_group_inspector(
                         .border_b_1()
                         .border_color(hairline)
                         .child(metric_cell(
-                            tr(lang, "connections.summary.download"),
-                            if is_active {
-                                format!("↓ {}", format::rate(group.download_rate))
-                            } else {
-                                "—".into()
-                            },
-                            if is_active && group.download_rate > 0 {
-                                cx.theme().chart_1
-                            } else {
-                                cx.theme().muted_foreground
-                            },
-                            true,
-                            hairline,
-                            cx,
-                        ))
-                        .child(metric_cell(
                             tr(lang, "connections.summary.upload"),
                             if is_active {
                                 format!("↑ {}", format::rate(group.upload_rate))
@@ -517,6 +501,22 @@ fn render_group_inspector(
                             },
                             if is_active && group.upload_rate > 0 {
                                 cx.theme().chart_2
+                            } else {
+                                cx.theme().muted_foreground
+                            },
+                            true,
+                            hairline,
+                            cx,
+                        ))
+                        .child(metric_cell(
+                            tr(lang, "connections.summary.download"),
+                            if is_active {
+                                format!("↓ {}", format::rate(group.download_rate))
+                            } else {
+                                "—".into()
+                            },
+                            if is_active && group.download_rate > 0 {
+                                cx.theme().chart_1
                             } else {
                                 cx.theme().muted_foreground
                             },
@@ -838,22 +838,6 @@ fn render_connection_inspector(
                         .border_b_1()
                         .border_color(hairline)
                         .child(metric_cell(
-                            tr(lang, "connections.summary.download"),
-                            if is_active {
-                                format!("↓ {}", format::rate(down_rate))
-                            } else {
-                                "—".into()
-                            },
-                            if is_active && down_rate > 0 {
-                                cx.theme().chart_1
-                            } else {
-                                cx.theme().muted_foreground
-                            },
-                            true,
-                            hairline,
-                            cx,
-                        ))
-                        .child(metric_cell(
                             tr(lang, "connections.summary.upload"),
                             if is_active {
                                 format!("↑ {}", format::rate(up_rate))
@@ -862,6 +846,22 @@ fn render_connection_inspector(
                             },
                             if is_active && up_rate > 0 {
                                 cx.theme().chart_2
+                            } else {
+                                cx.theme().muted_foreground
+                            },
+                            true,
+                            hairline,
+                            cx,
+                        ))
+                        .child(metric_cell(
+                            tr(lang, "connections.summary.download"),
+                            if is_active {
+                                format!("↓ {}", format::rate(down_rate))
+                            } else {
+                                "—".into()
+                            },
+                            if is_active && down_rate > 0 {
+                                cx.theme().chart_1
                             } else {
                                 cx.theme().muted_foreground
                             },
@@ -876,9 +876,9 @@ fn render_connection_inspector(
                         .child(metric_cell(
                             tr(lang, "connections.summary.total"),
                             format!(
-                                "↓ {} · ↑ {}",
-                                format::bytes(connection.download),
-                                format::bytes(connection.upload)
+                                "↑ {} · ↓ {}",
+                                format::bytes(connection.upload),
+                                format::bytes(connection.download)
                             ),
                             cx.theme().foreground,
                             true,

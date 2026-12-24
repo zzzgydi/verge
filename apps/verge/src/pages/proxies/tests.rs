@@ -53,7 +53,7 @@ fn new_group_toolbar_renders_before_search_input_preparation(cx: &mut TestAppCon
     let (tx, _rx) = mpsc::sync_channel(32);
     let (view, cx) = cx.add_window_view(|window, cx| MainView::new(tx, window, cx));
     let page = cx.update(|_, cx| view.read(cx).proxy_page.clone());
-    cx.update(|_, cx| {
+    cx.update(|window, cx| {
         view.update(cx, |view, cx| {
             view.state.page = Page::Proxies;
             view.state.mode = Some(RunMode::Rule);
@@ -74,7 +74,7 @@ fn new_group_toolbar_renders_before_search_input_preparation(cx: &mut TestAppCon
             // Construct the real toolbar before yielding to the spawned task.
             // The former hard index panicked at this exact point.
             let hairline = cx.theme().border;
-            let _ = super::tools::render(0, page, hairline, cx);
+            let _ = super::tools::render(0, page, hairline, window, cx);
         });
     });
     cx.run_until_parked();
@@ -1600,8 +1600,20 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
     let hide_unavailable = cx.debug_bounds("hide-unavailable-0").unwrap();
     let rail_total = cx.debug_bounds("proxies-rail-total").unwrap();
     assert!(
-        (hide_unavailable.right() - test_group.right()).abs() <= px(0.5),
+        (hide_unavailable.left() - test_group.left()).abs() < px(0.5),
+        "hide-unavailable and test-group must share exact left edge: {:?} vs {:?}",
+        hide_unavailable.left(),
+        test_group.left()
+    );
+    assert!(
+        (hide_unavailable.right() - test_group.right()).abs() < px(0.5),
         "second-row filter controls must flush-align right with top-row actions"
+    );
+    assert!(
+        (hide_unavailable.size.width - test_group.size.width).abs() < px(0.5),
+        "hide-unavailable and test-group must share exact width: {:?} vs {:?}",
+        hide_unavailable.size.width,
+        test_group.size.width
     );
     assert!(
         (rail_total.right() - test_group.right()).abs() <= px(0.5),
@@ -2059,4 +2071,101 @@ fn p1_clear_filters_restores_pre_search_group_and_jump_to_group_handles_search_a
     cx.update(|_, cx| {
         assert_eq!(page.read(cx).active_group_index(), Some(3));
     });
+}
+
+#[gpui_kit::test]
+fn trailing_toolbar_actions_match_exact_width_and_edges_in_both_languages(cx: &mut TestAppContext) {
+    use crate::domain::{ApplicationSettings, ApplicationSettingsSnapshot};
+
+    cx.update(gpui_kit::init);
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder = Rc::new(RefCell::new(None));
+    let copy = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *copy.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    let page = cx.update(|_, cx| view.read(cx).proxy_page.clone());
+    cx.simulate_resize(size(px(1200.), px(800.)));
+
+    for language in ["zh-CN", "en"] {
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.state.page = Page::Proxies;
+                view.state.mode = Some(RunMode::Rule);
+                view.state.proxies = Arc::new(snapshot());
+                view.state.application_settings = Some(ApplicationSettingsSnapshot {
+                    settings: ApplicationSettings {
+                        language: language.into(),
+                        ..Default::default()
+                    },
+                    data_directory: "/tmp/verge-proxies-toolbar-test".into(),
+                    app_version: None,
+                    network_scene_status: Default::default(),
+                });
+                view.sync_proxies(cx);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+
+        let test_group = cx.debug_bounds("test-group-0").unwrap();
+        let hide_unavailable = cx.debug_bounds("hide-unavailable-0").unwrap();
+        assert!(
+            (test_group.left() - hide_unavailable.left()).abs() < px(0.5),
+            "{language}: test-group left {:?} must equal hide-unavailable left {:?}",
+            test_group.left(),
+            hide_unavailable.left()
+        );
+        assert!(
+            (test_group.right() - hide_unavailable.right()).abs() < px(0.5),
+            "{language}: test-group right {:?} must equal hide-unavailable right {:?}",
+            test_group.right(),
+            hide_unavailable.right()
+        );
+        assert!(
+            (test_group.size.width - hide_unavailable.size.width).abs() < px(0.5),
+            "{language}: test-group width {:?} must equal hide-unavailable width {:?}",
+            test_group.size.width,
+            hide_unavailable.size.width
+        );
+        assert!(
+            (test_group.size.height - px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT)).abs()
+                < px(0.5),
+            "{language}: test-group height {:?} must equal TOOLBAR_CONTROL_HEIGHT",
+            test_group.size.height
+        );
+        assert!(
+            (hide_unavailable.size.height - px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
+                .abs()
+                < px(0.5),
+            "{language}: hide-unavailable height {:?} must equal TOOLBAR_CONTROL_HEIGHT",
+            hide_unavailable.size.height
+        );
+
+        // Batch-testing cancel state ("Stop" / "停止") must keep the exact same width and edges.
+        cx.update(|_, cx| {
+            page.update(cx, |page, cx| {
+                page.test_queued.insert("Node 000".into());
+                assert!(page.group_stats(0).queued > 0);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        let stop_group = cx.debug_bounds("test-group-0").unwrap();
+        let hide_during_test = cx.debug_bounds("hide-unavailable-0").unwrap();
+        assert!((stop_group.left() - hide_during_test.left()).abs() < px(0.5));
+        assert!((stop_group.right() - hide_during_test.right()).abs() < px(0.5));
+        assert!((stop_group.size.width - hide_during_test.size.width).abs() < px(0.5));
+
+        cx.update(|_, cx| {
+            page.update(cx, |page, cx| {
+                page.test_queued.clear();
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+    }
 }

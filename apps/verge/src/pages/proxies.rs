@@ -1035,7 +1035,7 @@ impl Render for ProxyPage {
             let compact_nav = !global && self.content_width < metrics::PROXIES_COMPACT_BREAKPOINT;
 
             let middle_pane = if let Some(group_index) = active_group {
-                let command_band = tools::render(group_index, self, hairline, cx);
+                let command_band = tools::render(group_index, self, hairline, window, cx);
                 let spectrum_strip = rail::render(group_index, self, hairline, cx);
                 let matrix_body = if self.rows.is_empty() {
                     v_flex()

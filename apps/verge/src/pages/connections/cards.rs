@@ -617,9 +617,9 @@ fn render_connection_row(
                         .font_features(appearance::tabular_nums())
                         .text_color(cx.theme().muted_foreground)
                         .child(format!(
-                            "↓ {} · ↑ {}",
-                            format::bytes(connection.download),
-                            format::bytes(connection.upload)
+                            "↑ {} · ↓ {}",
+                            format::bytes(connection.upload),
+                            format::bytes(connection.download)
                         )),
                 ),
         );
@@ -803,9 +803,9 @@ fn render_group_header(
                                 .font_features(appearance::tabular_nums())
                                 .text_color(cx.theme().muted_foreground)
                                 .child(format!(
-                                    "↓ {} · ↑ {}",
-                                    format::bytes(group.download),
-                                    format::bytes(group.upload)
+                                    "↑ {} · ↓ {}",
+                                    format::bytes(group.upload),
+                                    format::bytes(group.download)
                                 )),
                         ),
                 )
@@ -984,18 +984,18 @@ pub fn live_rate_group(up_rate: u64, down_rate: u64, cx: &App) -> Div {
         .text_xs()
         .font_medium()
         .font_features(appearance::tabular_nums())
-        .when(down_rate > 0, |el| {
-            el.child(
-                div()
-                    .text_color(cx.theme().chart_1)
-                    .child(format!("↓ {}", format::rate(down_rate))),
-            )
-        })
         .when(up_rate > 0, |el| {
             el.child(
                 div()
                     .text_color(cx.theme().chart_2)
                     .child(format!("↑ {}", format::rate(up_rate))),
+            )
+        })
+        .when(down_rate > 0, |el| {
+            el.child(
+                div()
+                    .text_color(cx.theme().chart_1)
+                    .child(format!("↓ {}", format::rate(down_rate))),
             )
         })
 }
