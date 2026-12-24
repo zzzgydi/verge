@@ -734,6 +734,1468 @@ fn daemon_mcp_profiles_redacts_subscription_url_and_merge_apply_blocks_sensitive
 }
 
 #[test]
+fn daemon_mcp_v3_system_proxy_dns_yaml_tailscale_app_settings_and_geodata() {
+    let (mut backend, dir) = super::tests::test_backend("mcp-v3-core");
+    backend.config.helper_socket = unique_sock("mcp-v3-helper");
+    seed_profile(&mut backend);
+    let socket = unique_sock("mcp-v3-core");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let (event_tx, event_rx) = mpsc::channel();
+    let mut tray_state = tray::TrayState::new();
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            event_tx.clone(),
+        )));
+    let port = pick_free_port();
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port,
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let token = backend.mcp.snapshot().static_token.expect("static token");
+    let auth_rw = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token)
+        .expect("live write auth");
+
+    // 1. System Proxy: read, incremental add_bypass/remove_bypass, mutual exclusion, high-risk soft confirm, and undo.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::GetSystemProxy(tx),
+    );
+    let sp0 = rx.blocking_recv().unwrap().unwrap();
+    assert_eq!(sp0.settings.host, "127.0.0.1");
+    assert!(sp0.settings.use_default_bypass);
+    assert!(
+        sp0.settings
+            .effective_bypass
+            .iter()
+            .any(|entry| entry == "localhost")
+    );
+
+    // Mutual exclusion: bypass + add_bypass rejected.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateSystemProxy {
+            auth: auth_rw.clone(),
+            input: crate::mcp::backend::McpUpdateSystemProxyInput {
+                bypass: Some(vec!["a.local".into()]),
+                add_bypass: Some(vec!["b.local".into()]),
+                ..Default::default()
+            },
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::InvalidInput
+    );
+
+    // Low-risk incremental add_bypass + guard applies directly and records undo.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateSystemProxy {
+            auth: auth_rw.clone(),
+            input: crate::mcp::backend::McpUpdateSystemProxyInput {
+                add_bypass: Some(vec!["corp.internal".into(), "10.20.0.0/16".into()]),
+                guard_enabled: Some(true),
+                guard_interval_secs: Some(45),
+                ..Default::default()
+            },
+            reply: tx,
+        },
+    );
+    let sp_added =
+        recv_with_mcp_commits(&mut backend, &server, &mut tray_state, &event_rx, rx).unwrap();
+    assert!(sp_added.applied && !sp_added.needs_confirmation);
+    assert!(sp_added.snapshot_id.is_some());
+    assert_eq!(
+        sp_added.current.settings.bypass,
+        vec!["corp.internal".to_owned(), "10.20.0.0/16".to_owned()]
+    );
+    assert!(sp_added.current.settings.guard_enabled);
+    assert_eq!(sp_added.current.settings.guard_interval_secs, 45);
+
+    // Low-risk remove_bypass removes only the requested item.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateSystemProxy {
+            auth: auth_rw.clone(),
+            input: crate::mcp::backend::McpUpdateSystemProxyInput {
+                remove_bypass: Some(vec!["10.20.0.0/16".into()]),
+                ..Default::default()
+            },
+            reply: tx,
+        },
+    );
+    let sp_removed =
+        recv_with_mcp_commits(&mut backend, &server, &mut tray_state, &event_rx, rx).unwrap();
+    assert!(sp_removed.applied);
+    assert_eq!(
+        sp_removed.current.settings.bypass,
+        vec!["corp.internal".to_owned()]
+    );
+
+    // High-risk PAC/host/clear-all-bypass/wildcard-all/remove-last-bypass without confirmed=true
+    // returns preview without mutating disk.
+    for high_risk_input in [
+        crate::mcp::backend::McpUpdateSystemProxyInput {
+            host: Some("127.0.0.2".into()),
+            ..Default::default()
+        },
+        crate::mcp::backend::McpUpdateSystemProxyInput {
+            pac_mode: Some(true),
+            ..Default::default()
+        },
+        crate::mcp::backend::McpUpdateSystemProxyInput {
+            bypass: Some(Vec::new()),
+            ..Default::default()
+        },
+        crate::mcp::backend::McpUpdateSystemProxyInput {
+            use_default_bypass: Some(false),
+            ..Default::default()
+        },
+        crate::mcp::backend::McpUpdateSystemProxyInput {
+            add_bypass: Some(vec!["*".into()]),
+            ..Default::default()
+        },
+        crate::mcp::backend::McpUpdateSystemProxyInput {
+            add_bypass: Some(vec!["*.*".into()]),
+            ..Default::default()
+        },
+        crate::mcp::backend::McpUpdateSystemProxyInput {
+            remove_bypass: Some(vec!["corp.internal".into()]),
+            ..Default::default()
+        },
+    ] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        super::mcp::handle_task(
+            &mut backend,
+            &server,
+            &mut tray_state,
+            &event_tx,
+            super::mcp::DaemonMcpTask::UpdateSystemProxy {
+                auth: auth_rw.clone(),
+                input: high_risk_input,
+                reply: tx,
+            },
+        );
+        let preview = rx.blocking_recv().unwrap().unwrap();
+        assert!(!preview.applied && preview.needs_confirmation);
+        assert_eq!(preview.risk, "high");
+        assert!(preview.impact_warning.is_some());
+        assert_eq!(backend.settings.get().system_proxy.host, "127.0.0.1");
+        assert!(!backend.settings.get().system_proxy.pac_mode);
+        assert_eq!(
+            backend.settings.get().system_proxy.bypass,
+            vec!["corp.internal".to_owned()]
+        );
+    }
+
+    // High-risk host + pac_mode with confirmed=true applies, and verge_revert_last_change rolls it back.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateSystemProxy {
+            auth: auth_rw.clone(),
+            input: crate::mcp::backend::McpUpdateSystemProxyInput {
+                host: Some("127.0.0.2".into()),
+                pac_mode: Some(true),
+                confirmed: Some(true),
+                ..Default::default()
+            },
+            reply: tx,
+        },
+    );
+    let sp_confirmed =
+        recv_with_mcp_commits(&mut backend, &server, &mut tray_state, &event_rx, rx).unwrap();
+    assert!(sp_confirmed.applied && !sp_confirmed.needs_confirmation);
+    assert_eq!(backend.settings.get().system_proxy.host, "127.0.0.2");
+    assert!(backend.settings.get().system_proxy.pac_mode);
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth: auth_rw.clone(),
+            snapshot_id: None,
+            reply: tx,
+        },
+    );
+    let reverted_sp =
+        recv_with_mcp_commits(&mut backend, &server, &mut tray_state, &event_rx, rx).unwrap();
+    assert!(reverted_sp.reverted);
+    assert_eq!(reverted_sp.change_kind, "system_proxy");
+    assert_eq!(backend.settings.get().system_proxy.host, "127.0.0.1");
+    assert!(!backend.settings.get().system_proxy.pac_mode);
+
+    // 2. verge_get_global_layers returns persisted dns_yaml even when dns_override_enabled == false,
+    // and redacts embedded credentials/query/non-standard DoH paths while preserving scheme + host.
+    let mut core_with_secret = backend.profiles.network_settings().unwrap();
+    core_with_secret.dns_override = false;
+    core_with_secret.dns_yaml = "\
+enable: true
+enhanced-mode: fake-ip
+nameserver:
+  - https://1.1.1.1/dns-query
+  - https://user:pass@doh.example.com/dns-query?token=leaked
+  - https://dns.nextdns.io/secret-id-42/macbook
+  - h3://dns.controld.com/p998877
+  - quic://dns.adguard-dns.com:853/private-token
+  - tls://user:pw@dot.example.com:853/tenant-path?k=1
+"
+    .into();
+    core_with_secret.external_controller = crate::domain::ExternalControllerSettings {
+        enabled: true,
+        address: "127.0.0.1:19097".into(),
+        secret: "super-secret-ec-token-9999".into(),
+    };
+    backend.update_core_network(core_with_secret).unwrap();
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::GetGlobalLayers(tx),
+    );
+    let layers = rx.blocking_recv().unwrap().unwrap();
+    assert!(!layers.network_settings.dns_override_enabled);
+    assert!(layers.dns_yaml.contains("https://1.1.1.1/dns-query"));
+    assert_eq!(layers.dns_yaml, layers.network_settings.dns_yaml);
+    assert!(
+        layers
+            .dns_yaml
+            .contains("https://doh.example.com/dns-query?[REDACTED]")
+    );
+    assert!(
+        layers
+            .dns_yaml
+            .contains("https://dns.nextdns.io/[REDACTED]")
+    );
+    assert!(layers.dns_yaml.contains("h3://dns.controld.com/[REDACTED]"));
+    assert!(
+        layers
+            .dns_yaml
+            .contains("quic://dns.adguard-dns.com:853/[REDACTED]")
+    );
+    assert!(
+        layers
+            .dns_yaml
+            .contains("tls://dot.example.com:853/[REDACTED]?[REDACTED]")
+    );
+    assert!(!layers.dns_yaml.contains("token=leaked"));
+    assert!(!layers.dns_yaml.contains("user:pass"));
+    assert!(!layers.dns_yaml.contains("secret-id-42"));
+    assert!(!layers.dns_yaml.contains("p998877"));
+    assert!(!layers.dns_yaml.contains("private-token"));
+    assert!(!layers.dns_yaml.contains("tenant-path"));
+
+    // 3. verge_status & verge_get_app_settings return helper_status & redacted external_controller (NEVER plaintext secret!).
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::Status(tx),
+    );
+    let status = rx.blocking_recv().unwrap().unwrap();
+    assert_eq!(status.data_directory, dir.display().to_string());
+    assert_eq!(
+        status.helper_status,
+        crate::mcp::backend::McpHelperStatus::NotInstalled
+    );
+    assert!(status.external_controller.enabled);
+    assert_eq!(status.external_controller.address, "127.0.0.1:19097");
+    assert!(status.external_controller.has_secret);
+    let status_json = serde_json::to_string(&status).unwrap();
+    assert!(!status_json.contains("super-secret-ec-token-9999"));
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::GetAppSettings(tx),
+    );
+    let app_settings = rx.blocking_recv().unwrap().unwrap();
+    assert_eq!(
+        app_settings.helper_status,
+        crate::mcp::backend::McpHelperStatus::NotInstalled
+    );
+    assert!(app_settings.external_controller.enabled);
+    assert!(app_settings.external_controller.has_secret);
+    let app_settings_json = serde_json::to_string(&app_settings).unwrap();
+    assert!(!app_settings_json.contains("super-secret-ec-token-9999"));
+
+    // 4. Tailscale: disabled state returns persisted settings + `subnets` (never `dns_domains`);
+    // exit_node / enabled require confirmation; low-risk updates apply directly; undo reverts.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateTailscaleSettings {
+            auth: auth_rw.clone(),
+            input: crate::mcp::backend::McpUpdateTailscaleSettingsInput {
+                hostname: Some("office-mac".into()),
+                subnets: Some(vec!["10.10.0.0/16".into()]),
+                magic_dns: Some(false),
+                ..Default::default()
+            },
+            reply: tx,
+        },
+    );
+    let ts_low = rx.blocking_recv().unwrap().unwrap();
+    assert!(ts_low.applied && !ts_low.needs_confirmation);
+    assert_eq!(ts_low.settings.hostname, "office-mac");
+    assert_eq!(ts_low.settings.subnets, vec!["10.10.0.0/16".to_owned()]);
+    assert!(!ts_low.settings.magic_dns);
+
+    // Read verge_tailscale_status while disabled -> still returns saved settings & `subnets`!
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::TailscaleStatus(tx),
+    );
+    let ts_status = rx.blocking_recv().unwrap().unwrap();
+    assert!(!ts_status.enabled);
+    assert_eq!(ts_status.state, "disabled");
+    assert_eq!(ts_status.hostname.as_deref(), Some("office-mac"));
+    assert_eq!(ts_status.subnets, vec!["10.10.0.0/16".to_owned()]);
+    assert_eq!(ts_status.settings.hostname, "office-mac");
+    assert_eq!(ts_status.settings.subnets, vec!["10.10.0.0/16".to_owned()]);
+    assert!(!ts_status.settings.magic_dns);
+    let ts_status_json = serde_json::to_string(&ts_status).unwrap();
+    assert!(!ts_status_json.contains("dns_domains"));
+
+    // High-risk exit_node / enabled toggle without confirmed=true returns preview.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateTailscaleSettings {
+            auth: auth_rw.clone(),
+            input: crate::mcp::backend::McpUpdateTailscaleSettingsInput {
+                enabled: Some(true),
+                exit_node: Some("100.64.1.1".into()),
+                ..Default::default()
+            },
+            reply: tx,
+        },
+    );
+    let ts_preview = rx.blocking_recv().unwrap().unwrap();
+    assert!(!ts_preview.applied && ts_preview.needs_confirmation);
+    assert!(
+        ts_preview
+            .impact_warning
+            .as_deref()
+            .is_some_and(|w| w.contains("浏览器"))
+    );
+    assert!(
+        !backend
+            .profiles
+            .network_settings()
+            .unwrap()
+            .tailscale
+            .enabled
+    );
+
+    // Confirm exit_node update, then revert via verge_revert_last_change.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateTailscaleSettings {
+            auth: auth_rw.clone(),
+            input: crate::mcp::backend::McpUpdateTailscaleSettingsInput {
+                exit_node: Some("100.64.1.1".into()),
+                confirmed: Some(true),
+                ..Default::default()
+            },
+            reply: tx,
+        },
+    );
+    let ts_confirmed = rx.blocking_recv().unwrap().unwrap();
+    assert!(ts_confirmed.applied);
+    assert_eq!(
+        ts_confirmed.settings.exit_node.as_deref(),
+        Some("100.64.1.1")
+    );
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth: auth_rw.clone(),
+            snapshot_id: None,
+            reply: tx,
+        },
+    );
+    let reverted_ts = rx.blocking_recv().unwrap().unwrap();
+    assert!(reverted_ts.reverted);
+    assert_eq!(reverted_ts.change_kind, "tailscale_settings");
+    assert!(
+        backend
+            .profiles
+            .network_settings()
+            .unwrap()
+            .tailscale
+            .exit_node
+            .is_none()
+    );
+
+    // 5. App settings: update safe preferences + TailRemote targets + undo; reject invalid target.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateAppSettings {
+            auth: auth_rw.clone(),
+            input: crate::mcp::backend::McpUpdateAppSettingsInput {
+                tailremote_targets: Some(vec![crate::mcp::backend::McpTailRemoteTarget {
+                    id: "bad".into(),
+                    name: "Bad".into(),
+                    address: "http://127.0.0.1:7443".into(),
+                }]),
+                ..Default::default()
+            },
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::ValidationFailed
+    );
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateAppSettings {
+            auth: auth_rw.clone(),
+            input: crate::mcp::backend::McpUpdateAppSettingsInput {
+                theme: Some("dark".into()),
+                language: Some("zh-CN".into()),
+                log_limit: Some(1200),
+                global_hotkey: Some("CmdOrCtrl+Shift+V".into()),
+                tailremote_targets: Some(vec![crate::mcp::backend::McpTailRemoteTarget {
+                    id: "home-mac".into(),
+                    name: "Home Mac".into(),
+                    address: "mac.home.ts.net".into(),
+                }]),
+                ..Default::default()
+            },
+            reply: tx,
+        },
+    );
+    let app_updated = rx.blocking_recv().unwrap().unwrap();
+    assert!(app_updated.applied);
+    assert_eq!(app_updated.current.theme, "dark");
+    assert_eq!(app_updated.current.language, "zh-CN");
+    assert_eq!(app_updated.current.log_limit, 1200);
+    assert_eq!(
+        app_updated.current.global_hotkey.as_deref(),
+        Some("CmdOrCtrl+Shift+V")
+    );
+    assert_eq!(
+        app_updated.current.tailremote_targets[0].address,
+        "https://mac.home.ts.net:7443/"
+    );
+    assert!(!backend.settings.get().launch_at_login);
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth: auth_rw.clone(),
+            snapshot_id: None,
+            reply: tx,
+        },
+    );
+    let reverted_app = rx.blocking_recv().unwrap().unwrap();
+    assert!(reverted_app.reverted);
+    assert_eq!(reverted_app.change_kind, "app_settings");
+    assert_eq!(
+        backend.settings.get().theme,
+        crate::domain::ThemePreference::System
+    );
+    assert_eq!(backend.settings.get().log_limit, 500);
+    assert!(backend.settings.get().global_hotkey.is_none());
+    assert!(backend.settings.get().tailremote_targets.is_empty());
+
+    // 6. GeoData: unconfirmed returns preview; invalid kind rejected; revoked auth on commit cleans candidate.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateGeoData {
+            auth: auth_rw.clone(),
+            kind: "geosite".into(),
+            confirmed: false,
+            reply: tx,
+        },
+    );
+    let geo_preview = rx.blocking_recv().unwrap().unwrap();
+    assert!(!geo_preview.updated && geo_preview.needs_confirmation);
+    assert_eq!(geo_preview.kind, "geosite");
+    assert!(geo_preview.impact_warning.is_some());
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateGeoData {
+            auth: auth_rw.clone(),
+            kind: "invalid".into(),
+            confirmed: false,
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::InvalidInput
+    );
+
+    // Simulate ApplyGeoData commit after mode downgraded to ReadOnly -> MUST reject & delete staged file.
+    let staged_geo = dir.join("fake-geoip.dat");
+    fs::write(&staged_geo, b"test-geo").unwrap();
+    backend.geo_job_running = true;
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port,
+                access_mode: McpAccessMode::ReadOnly,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_commit(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        super::mcp::DaemonMcpCommit::ApplyGeoData {
+            auth: auth_rw,
+            kind: crate::domain::GeoDataKind::GeoIp,
+            kind_label: "geoip",
+            asset: "geoip.dat".into(),
+            result: Ok((staged_geo.clone(), "deadbeef".into())),
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+    assert!(!backend.geo_job_running);
+    assert!(!staged_geo.exists());
+
+    server.shutdown();
+    backend.shutdown();
+    let _ = fs::remove_file(&socket);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn daemon_mcp_v3_automation_scenes_failover_revert_and_http_e2e_guards() {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::net::UnixListener;
+
+    let dir = PathBuf::from(format!("/tmp/vmcp-v3-auto-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let config = BackendConfig {
+        channel: crate::identity::AppChannel::Stable,
+        binary: dir.join("missing-mihomo"),
+        manifest: dir.join("missing-manifest.json"),
+        controller: available_controller().unwrap(),
+        secret: generate_secret().unwrap(),
+        services: vec!["Wi-Fi".into()],
+        recovery_path: dir.join("recovery.json"),
+        helper_socket: dir.join("helper.sock"),
+        data_dir: dir.clone(),
+    };
+    let mut backend = Backend::new(config).unwrap();
+    let profile_id = seed_profile(&mut backend);
+    // Seed a failover event into optimization.json and reload optimization service so
+    // verge_revert_failover can revert it end-to-end against a local mock Mihomo Unix socket!
+    let opt_dir = dir.join("optimization");
+    fs::create_dir_all(&opt_dir).unwrap();
+    let now_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let opt_json = serde_json::json!({
+        "observe": false,
+        "active_probes": true,
+        "failover_policy": {
+            "enabled": false,
+            "target_groups": [],
+            "failure_threshold": 2,
+            "cooldown_secs": 300
+        },
+        "failover_history": [{
+            "id": "fo-evt-1",
+            "timestamp": now_ts,
+            "group": "PROXY",
+            "previous": "HK-01",
+            "selected": "JP-01",
+            "reason": "dual probe timeout",
+            "profile_id": profile_id.as_str(),
+            "reverted": false
+        }]
+    });
+    fs::write(
+        opt_dir.join("optimization.json"),
+        serde_json::to_vec(&opt_json).unwrap(),
+    )
+    .unwrap();
+    backend.optimization = crate::optimization::Service::new(opt_dir);
+
+    // Start a tiny mock Mihomo HTTP-over-Unix-socket server at control/mihomo.sock.
+    let ctrl_sock = backend.config.internal_socket();
+    let _ = fs::remove_file(&ctrl_sock);
+    let listener = UnixListener::bind(&ctrl_sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let selected_node = Arc::new(std::sync::Mutex::new("JP-01".to_owned()));
+    let stop_mock = Arc::new(AtomicBool::new(false));
+    let mock_selected = selected_node.clone();
+    let mock_stop = stop_mock.clone();
+    let mock_thread = thread::spawn(move || {
+        while !mock_stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("PUT /proxies/PROXY") {
+                        if let Some(idx) = req.find("\r\n\r\n") {
+                            let body = &req[idx + 4..];
+                            if let Ok(v) = serde_json::from_str::<Value>(body)
+                                && let Some(name) = v["name"].as_str()
+                            {
+                                *mock_selected.lock().unwrap() = name.to_owned();
+                            }
+                        }
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else if req.starts_with("GET /proxies") {
+                        let cur = mock_selected.lock().unwrap().clone();
+                        let payload = serde_json::json!({
+                            "proxies": {
+                                "PROXY": {
+                                    "type": "Selector",
+                                    "now": cur,
+                                    "all": ["HK-01", "JP-01"]
+                                },
+                                "HK-01": { "type": "Shadowsocks", "history": [] },
+                                "JP-01": { "type": "Shadowsocks", "history": [] }
+                            }
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let socket = unique_sock("mcp-v3-auto");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let (event_tx, event_rx) = mpsc::channel();
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            event_tx.clone(),
+        )));
+    let port = pick_free_port();
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port,
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let token = backend.mcp.snapshot().static_token.expect("static token");
+
+    // Run a lightweight daemon event pump so real HTTP requests flow through McpServerHandle -> DaemonMcpBackend -> Backend!
+    let stop_pump = Arc::new(AtomicBool::new(false));
+    let pump_stop = stop_pump.clone();
+    let pump_server = server.clone();
+    let pump_tx = event_tx.clone();
+    let pump_thread = thread::spawn(move || {
+        let mut tray_state = tray::TrayState::new();
+        while !pump_stop.load(Ordering::Relaxed) {
+            match event_rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(DaemonEvent::McpTask(task)) => {
+                    super::mcp::handle_task(
+                        &mut backend,
+                        &pump_server,
+                        &mut tray_state,
+                        &pump_tx,
+                        *task,
+                    );
+                }
+                Ok(DaemonEvent::McpCommit(commit)) => {
+                    super::mcp::handle_commit(&mut backend, &pump_server, &mut tray_state, *commit);
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        backend
+    });
+
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let call = |id: u64, name: &str, arguments: Value| -> (u16, Value) {
+        let resp = client
+            .post(format!("http://127.0.0.1:{port}/mcp"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Accept", "application/json, text/event-stream")
+            .header("Content-Type", "application/json")
+            .body(
+                serde_json::to_vec(&serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": arguments }
+                }))
+                .unwrap(),
+            )
+            .send()
+            .unwrap();
+        let status = resp.status().as_u16();
+        let text = resp.text().unwrap_or_default();
+        let body = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
+        (status, body)
+    };
+
+    // 1. verge_get_automation returns seeded failover event & initial policy.
+    let (st, auto0) = call(1, "verge_get_automation", serde_json::json!({}));
+    assert_eq!(st, 200);
+    assert_eq!(auto0["result"]["isError"], false);
+    assert_eq!(
+        auto0["result"]["structuredContent"]["recent_failover_events"][0]["id"],
+        "fo-evt-1"
+    );
+
+    // 2. verge_update_automation: adding a scene with action.system_proxy requires confirmed=true!
+    let (st, auto_preview) = call(
+        20,
+        "verge_update_automation",
+        serde_json::json!({
+            "observe_enabled": true,
+            "active_probes_enabled": true,
+            "failover_policy": {
+                "enabled": true,
+                "target_groups": ["PROXY", "AI"],
+                "failure_threshold": 3,
+                "cooldown_secs": 180
+            },
+            "upsert_scene": {
+                "id": "office-wifi",
+                "name": "Office Wi-Fi",
+                "enabled": true,
+                "matcher": { "kind": "ssid_exact", "value": "Corp-5G" },
+                "action": { "mode": "direct", "system_proxy": false }
+            }
+        }),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(auto_preview["result"]["isError"], false);
+    assert_eq!(
+        auto_preview["result"]["structuredContent"]["applied"],
+        false
+    );
+    assert_eq!(
+        auto_preview["result"]["structuredContent"]["needs_confirmation"],
+        true
+    );
+    assert_eq!(auto_preview["result"]["structuredContent"]["risk"], "high");
+    assert!(
+        auto_preview["result"]["structuredContent"]["current"]["network_scenes"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Re-calling with confirmed=true applies the multi-group failover policy + upsert_scene.
+    let (st, auto1) = call(
+        2,
+        "verge_update_automation",
+        serde_json::json!({
+            "observe_enabled": true,
+            "active_probes_enabled": true,
+            "failover_policy": {
+                "enabled": true,
+                "target_groups": ["PROXY", "AI"],
+                "failure_threshold": 3,
+                "cooldown_secs": 180
+            },
+            "upsert_scene": {
+                "id": "office-wifi",
+                "name": "Office Wi-Fi",
+                "enabled": true,
+                "matcher": { "kind": "ssid_exact", "value": "Corp-5G" },
+                "action": { "mode": "direct", "system_proxy": false }
+            },
+            "confirmed": true
+        }),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(auto1["result"]["isError"], false);
+    assert_eq!(auto1["result"]["structuredContent"]["applied"], true);
+    assert_eq!(
+        auto1["result"]["structuredContent"]["needs_confirmation"],
+        false
+    );
+    let sc = &auto1["result"]["structuredContent"]["current"];
+    assert_eq!(sc["observe_enabled"], true);
+    assert_eq!(sc["failover_policy"]["enabled"], true);
+    assert_eq!(sc["failover_policy"]["failure_threshold"], 3);
+    assert_eq!(sc["failover_policy"]["cooldown_secs"], 180);
+    assert_eq!(sc["network_scenes"].as_array().unwrap().len(), 1);
+    assert_eq!(sc["network_scenes"][0]["id"], "office-wifi");
+
+    // Modifying an existing scene whose action contains system_proxy also requires confirmed=true,
+    // whereas updating an unrelated automation switch applies directly.
+    let (st, mod_preview) = call(
+        21,
+        "verge_update_automation",
+        serde_json::json!({
+            "upsert_scene": {
+                "id": "office-wifi",
+                "name": "Office Wi-Fi Renamed",
+                "enabled": true,
+                "matcher": { "kind": "ssid_exact", "value": "Corp-6G" },
+                "action": { "mode": "direct", "system_proxy": true }
+            }
+        }),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(mod_preview["result"]["structuredContent"]["applied"], false);
+    assert_eq!(
+        mod_preview["result"]["structuredContent"]["needs_confirmation"],
+        true
+    );
+    let (st, unrelated) = call(
+        22,
+        "verge_update_automation",
+        serde_json::json!({ "active_probes_enabled": false }),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(unrelated["result"]["structuredContent"]["applied"], true);
+    assert_eq!(
+        unrelated["result"]["structuredContent"]["needs_confirmation"],
+        false
+    );
+
+    // Mutual exclusion: network_scenes + upsert_scene rejected.
+    let (st, bad_auto) = call(
+        3,
+        "verge_update_automation",
+        serde_json::json!({
+            "network_scenes": [],
+            "delete_scene_id": "office-wifi"
+        }),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(bad_auto["result"]["isError"], true);
+
+    // Delete scene incrementally via delete_scene_id.
+    let (st, auto2) = call(
+        4,
+        "verge_update_automation",
+        serde_json::json!({ "delete_scene_id": "office-wifi" }),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(auto2["result"]["isError"], false);
+    assert!(
+        auto2["result"]["structuredContent"]["current"]["network_scenes"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Undo via verge_revert_last_change restores the deleted scene!
+    let (st, rev_auto) = call(5, "verge_revert_last_change", serde_json::json!({}));
+    assert_eq!(st, 200);
+    assert_eq!(rev_auto["result"]["isError"], false);
+    assert_eq!(
+        rev_auto["result"]["structuredContent"]["change_kind"],
+        "automation"
+    );
+    let (st, auto3) = call(6, "verge_get_automation", serde_json::json!({}));
+    assert_eq!(st, 200);
+    assert_eq!(
+        auto3["result"]["structuredContent"]["network_scenes"][0]["id"],
+        "office-wifi"
+    );
+
+    // 3. verge_revert_failover switches mock Mihomo PROXY group back from JP-01 -> HK-01!
+    let (st, fo_rev) = call(
+        7,
+        "verge_revert_failover",
+        serde_json::json!({ "event_id": "fo-evt-1" }),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(fo_rev["result"]["isError"], false);
+    assert_eq!(fo_rev["result"]["structuredContent"]["group"], "PROXY");
+    assert_eq!(
+        fo_rev["result"]["structuredContent"]["restored_node"],
+        "HK-01"
+    );
+    assert_eq!(selected_node.lock().unwrap().as_str(), "HK-01");
+
+    // Re-reverting the same failover event is rejected as already reverted.
+    let (st, fo_dup) = call(
+        8,
+        "verge_revert_failover",
+        serde_json::json!({ "event_id": "fo-evt-1" }),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(fo_dup["result"]["isError"], true);
+
+    // 4. Switch daemon MCP access_mode to ReadOnly and verify ALL 6 new write tools return HTTP 403!
+    stop_pump.store(true, Ordering::Relaxed);
+    let mut backend = pump_thread.join().unwrap();
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port,
+                access_mode: McpAccessMode::ReadOnly,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    for (idx, (tool_name, args)) in [
+        (
+            "verge_update_system_proxy",
+            serde_json::json!({ "add_bypass": ["ro.local"] }),
+        ),
+        (
+            "verge_update_automation",
+            serde_json::json!({ "observe_enabled": false }),
+        ),
+        (
+            "verge_revert_failover",
+            serde_json::json!({ "event_id": "fo-evt-1" }),
+        ),
+        (
+            "verge_update_tailscale_settings",
+            serde_json::json!({ "hostname": "ro-host" }),
+        ),
+        (
+            "verge_update_app_settings",
+            serde_json::json!({ "theme": "light" }),
+        ),
+        (
+            "verge_update_geodata",
+            serde_json::json!({ "kind": "geoip" }),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (st, _) = call(100 + idx as u64, tool_name, args);
+        assert_eq!(st, 403, "ReadOnly daemon must block {tool_name} with 403");
+    }
+
+    stop_mock.store(true, Ordering::Relaxed);
+    let _ = mock_thread.join();
+    server.shutdown();
+    backend.shutdown();
+    let _ = fs::remove_file(&ctrl_sock);
+    let _ = fs::remove_file(&socket);
+    let _ = fs::remove_dir_all(dir);
+}
+
+fn recv_with_mcp_commits<T>(
+    backend: &mut Backend,
+    server: &Arc<IpcServer>,
+    tray_state: &mut tray::TrayState,
+    event_rx: &mpsc::Receiver<DaemonEvent>,
+    mut rx: tokio::sync::oneshot::Receiver<Result<T, AppError>>,
+) -> Result<T, AppError> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match rx.try_recv() {
+            Ok(result) => return result,
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                panic!("MCP task channel closed before replying");
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for MCP task");
+        if let Ok(DaemonEvent::McpCommit(commit)) = event_rx.recv_timeout(Duration::from_millis(10))
+        {
+            super::mcp::handle_commit(backend, server, tray_state, *commit);
+        }
+    }
+}
+
+#[test]
+fn daemon_mcp_v3_pac_redaction_proxy_worker_atomicity_fingerprint_drift_and_stale_gen() {
+    use crate::domain::{
+        AutoProxyState, ProxyEndpoint, ProxyProtocolState, SystemProxyServiceState,
+        SystemProxySettings, SystemProxyState, SystemProxyTarget,
+    };
+    use crate::platform::SystemProxyPlatform;
+    use std::sync::Mutex;
+
+    // 1. External PAC URL redaction vs loopback preservation.
+    assert_eq!(
+        super::mcp::redact_pac_url("http://127.0.0.1:30000/proxy.pac"),
+        "http://127.0.0.1:30000/proxy.pac"
+    );
+    assert_eq!(
+        super::mcp::redact_pac_url("http://localhost:8080/proxy.pac"),
+        "http://localhost:8080/proxy.pac"
+    );
+    assert_eq!(
+        super::mcp::redact_pac_url("http://[::1]:8080/proxy.pac"),
+        "http://[::1]:8080/proxy.pac"
+    );
+    assert_eq!(
+        super::mcp::redact_pac_url(
+            "https://user:pass@pac.corp.internal:8443/tenant/secret-token/proxy.pac?key=xyz"
+        ),
+        "https://pac.corp.internal:8443/[REDACTED]?[REDACTED]"
+    );
+    assert_eq!(
+        super::mcp::redact_pac_url("http://10.0.0.5/corp/secret.pac"),
+        "http://10.0.0.5/[REDACTED]"
+    );
+    assert_eq!(
+        super::mcp::redact_pac_url("http://user:pass@127.0.0.1:8080/proxy.pac?secret=1"),
+        "http://127.0.0.1:8080/[REDACTED]?[REDACTED]"
+    );
+    assert_eq!(super::mcp::redact_pac_url("not a url"), "[REDACTED_URL]");
+
+    let proto_off = ProxyProtocolState {
+        enabled: false,
+        endpoint: ProxyEndpoint::new("127.0.0.1", 7897).unwrap(),
+    };
+    let state_with_corp_pac = SystemProxyState {
+        services: vec![SystemProxyServiceState {
+            service: "Wi-Fi".into(),
+            web: proto_off.clone(),
+            secure_web: proto_off.clone(),
+            socks: proto_off.clone(),
+            auto_proxy: AutoProxyState {
+                enabled: true,
+                url: Some("https://user:pw@pac.corp.example/secret-org/p.pac?token=99".into()),
+            },
+            bypass: vec!["localhost".into()],
+        }],
+        recovery_pending: false,
+    };
+    let summarized = super::mcp::summarize_system_proxy_state(state_with_corp_pac);
+    let pac_url = summarized.services[0].auto_proxy.url.as_deref().unwrap();
+    assert_eq!(pac_url, "https://pac.corp.example/[REDACTED]?[REDACTED]");
+    assert!(!pac_url.contains("secret-org"));
+    assert!(!pac_url.contains("token=99"));
+    assert!(!pac_url.contains("user:pw"));
+
+    // 2. Full SystemProxySettings + verge_enabled + McpSystemProxyStateSummary fingerprint sensitivity.
+    let base_settings = SystemProxySettings::default();
+    let base_fp =
+        super::mcp::compute_system_proxy_fingerprint_from_parts(&base_settings, false, &summarized)
+            .unwrap();
+    let mut diff_host = base_settings.clone();
+    diff_host.host = "127.0.0.2".into();
+    assert_ne!(
+        base_fp,
+        super::mcp::compute_system_proxy_fingerprint_from_parts(&diff_host, false, &summarized)
+            .unwrap()
+    );
+    let mut diff_guard = base_settings.clone();
+    diff_guard.guard_enabled = true;
+    assert_ne!(
+        base_fp,
+        super::mcp::compute_system_proxy_fingerprint_from_parts(&diff_guard, false, &summarized)
+            .unwrap()
+    );
+    let mut diff_pac_script = base_settings.clone();
+    diff_pac_script.pac_script = "function FindProxyForURL(u, h) { return \"DIRECT\"; }".into();
+    assert_ne!(
+        base_fp,
+        super::mcp::compute_system_proxy_fingerprint_from_parts(
+            &diff_pac_script,
+            false,
+            &summarized
+        )
+        .unwrap()
+    );
+    assert_ne!(
+        base_fp,
+        super::mcp::compute_system_proxy_fingerprint_from_parts(&base_settings, true, &summarized)
+            .unwrap()
+    );
+    let mut drifted_live = summarized.clone();
+    drifted_live.services[0].bypass.push("drifted.local".into());
+    assert_ne!(
+        base_fp,
+        super::mcp::compute_system_proxy_fingerprint_from_parts(
+            &base_settings,
+            false,
+            &drifted_live
+        )
+        .unwrap()
+    );
+
+    // 3. Isolated worker atomicity, full enable/disable restore, and non-swallowed rollback failure.
+    struct FakePlatformState {
+        current: SystemProxyState,
+        recovery: Option<SystemProxyState>,
+        fail_disable: bool,
+        sabotage_on_disable: Option<PathBuf>,
+    }
+    struct FakePlatform(Arc<Mutex<FakePlatformState>>);
+    impl SystemProxyPlatform for FakePlatform {
+        fn configure(
+            &mut self,
+            _: &[String],
+            target: &SystemProxyTarget,
+        ) -> Result<SystemProxyState, AppError> {
+            let mut p = self.0.lock().unwrap();
+            if p.recovery.is_none() {
+                p.recovery = Some(p.current.clone());
+            }
+            let svc = &mut p.current.services[0];
+            match target {
+                SystemProxyTarget::Manual { endpoint, bypass } => {
+                    for proto in [&mut svc.web, &mut svc.secure_web, &mut svc.socks] {
+                        *proto = ProxyProtocolState {
+                            enabled: true,
+                            endpoint: endpoint.clone(),
+                        };
+                    }
+                    svc.auto_proxy.enabled = false;
+                    svc.bypass = bypass.clone();
+                }
+                SystemProxyTarget::Pac { url } => {
+                    svc.web.enabled = false;
+                    svc.secure_web.enabled = false;
+                    svc.socks.enabled = false;
+                    svc.auto_proxy = AutoProxyState {
+                        enabled: true,
+                        url: Some(url.clone()),
+                    };
+                }
+            }
+            p.current.recovery_pending = true;
+            Ok(p.current.clone())
+        }
+        fn state(&mut self, _: &[String]) -> Result<SystemProxyState, AppError> {
+            Ok(self.0.lock().unwrap().current.clone())
+        }
+        fn recovery_pending(&self) -> bool {
+            self.0.lock().unwrap().recovery.is_some()
+        }
+        fn restore_snapshot(&mut self, state: &SystemProxyState) -> Result<(), AppError> {
+            self.0.lock().unwrap().current = state.clone();
+            Ok(())
+        }
+        fn recover_pending(&mut self) -> Result<SystemProxyState, AppError> {
+            let mut p = self.0.lock().unwrap();
+            if let Some(old) = p.recovery.take() {
+                p.current = old;
+            }
+            Ok(p.current.clone())
+        }
+        fn disable(&mut self, _: &[String]) -> Result<SystemProxyState, AppError> {
+            let mut p = self.0.lock().unwrap();
+            if let Some(path) = p.sabotage_on_disable.take() {
+                let _ = fs::remove_file(&path);
+                fs::create_dir(&path).unwrap();
+            }
+            if p.fail_disable {
+                return Err(AppError::new(
+                    ErrorCode::PlatformFailed,
+                    "simulated disable failure",
+                ));
+            }
+            if let Some(old) = p.recovery.take() {
+                p.current = old;
+            }
+            Ok(p.current.clone())
+        }
+        fn list_network_services(&mut self) -> Result<Vec<String>, AppError> {
+            Ok(vec!["Wi-Fi".into()])
+        }
+    }
+
+    let worker_dir = PathBuf::from(format!("/tmp/vmcp-v3-sp-worker-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&worker_dir);
+    fs::create_dir_all(&worker_dir).unwrap();
+    let mut settings_store = crate::config::FileSettingsStore::open(&worker_dir).unwrap();
+    let fake_state = Arc::new(Mutex::new(FakePlatformState {
+        current: SystemProxyState {
+            services: vec![SystemProxyServiceState {
+                service: "Wi-Fi".into(),
+                web: proto_off.clone(),
+                secure_web: proto_off.clone(),
+                socks: proto_off,
+                auto_proxy: AutoProxyState {
+                    enabled: false,
+                    url: None,
+                },
+                bypass: vec![],
+            }],
+            recovery_pending: false,
+        },
+        recovery: None,
+        fail_disable: false,
+        sabotage_on_disable: None,
+    }));
+    let mut proxy = crate::application::PlatformSystemProxy::new(
+        FakePlatform(fake_state.clone()),
+        vec!["Wi-Fi".into()],
+    )
+    .unwrap();
+    let mut session = super::system_proxy::ProxySession::default();
+
+    // Enable system proxy + update bypass atomically.
+    let mut enabled_settings = (*settings_store.get().system_proxy).clone();
+    enabled_settings.bypass = vec!["corp.local".into()];
+    super::mcp::apply_system_proxy_worker(
+        &mut proxy,
+        &mut settings_store,
+        &mut session,
+        &worker_dir,
+        &enabled_settings,
+        true,
+        Some(7897),
+    )
+    .unwrap();
+    assert!(settings_store.system_proxy_enabled());
+    assert!(proxy.state().unwrap().unified_enabled());
+    assert_eq!(settings_store.get().system_proxy.bypass, vec!["corp.local"]);
+
+    // Disable with new settings where BOTH disable AND compensating rollback fail -> MUST report rollback error!
+    let mut disable_settings = enabled_settings.clone();
+    disable_settings.bypass = vec!["other.local".into()];
+    {
+        let mut guard = fake_state.lock().unwrap();
+        guard.fail_disable = true;
+        guard.sabotage_on_disable = Some(worker_dir.join("settings.json"));
+    }
+    let err = super::mcp::apply_system_proxy_worker(
+        &mut proxy,
+        &mut settings_store,
+        &mut session,
+        &worker_dir,
+        &disable_settings,
+        false,
+        Some(7897),
+    )
+    .expect_err("disable + rollback failure must surface error");
+    assert!(
+        err.message.contains("simulated disable failure"),
+        "unexpected error: {}",
+        err.message
+    );
+    assert!(
+        err.message
+            .contains("rollback of system_proxy settings failed"),
+        "rollback failure MUST NOT be swallowed: {}",
+        err.message
+    );
+    let _ = fs::remove_dir_all(&worker_dir);
+
+    // 4. End-to-end system proxy drift protection & stale listener_generation rejection at McpCommit.
+    let (mut backend, dir) = super::tests::test_backend("mcp-v3-sp-drift");
+    backend.config.helper_socket = unique_sock("mcp-v3-sp-drift-helper");
+    seed_profile(&mut backend);
+    let socket = unique_sock("mcp-v3-sp-drift");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let (event_tx, event_rx) = mpsc::channel();
+    let mut tray_state = tray::TrayState::new();
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            event_tx.clone(),
+        )));
+    let port = pick_free_port();
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port,
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let token = backend.mcp.snapshot().static_token.expect("static token");
+    let auth_rw = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token)
+        .expect("auth");
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateSystemProxy {
+            auth: auth_rw.clone(),
+            input: crate::mcp::backend::McpUpdateSystemProxyInput {
+                add_bypass: Some(vec!["drift-test.local".into()]),
+                ..Default::default()
+            },
+            reply: tx,
+        },
+    );
+    let updated =
+        recv_with_mcp_commits(&mut backend, &server, &mut tray_state, &event_rx, rx).unwrap();
+    assert!(updated.applied);
+    assert!(!backend.proxy_job_running);
+
+    // Out-of-band edit to SystemProxySettings causes fingerprint drift -> revert MUST fail with Conflict!
+    let mut mutated = backend.settings.get().clone();
+    mutated.system_proxy.guard_interval_secs = 99;
+    backend.settings.update(mutated).unwrap();
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth: auth_rw.clone(),
+            snapshot_id: None,
+            reply: tx,
+        },
+    );
+    let drift_err = recv_with_mcp_commits(&mut backend, &server, &mut tray_state, &event_rx, rx)
+        .expect_err("drifted SystemProxySettings must abort undo");
+    assert_eq!(drift_err.code, ErrorCode::Conflict);
+    assert!(!backend.proxy_job_running);
+
+    // Bump listener_generation -> FinishSystemProxy with stale auth MUST fail with PermissionDenied!
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port: pick_free_port(),
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    backend.proxy_job_running = true;
+    let cloned_settings = backend.settings.clone();
+    let prev_sp = (*backend.settings.get().system_proxy).clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_commit(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        super::mcp::DaemonMcpCommit::FinishSystemProxy {
+            auth: auth_rw,
+            settings: cloned_settings,
+            session: super::system_proxy::ProxySession::default(),
+            refreshed_services: None,
+            previous_settings: prev_sp,
+            previous_enabled: false,
+            is_high_impact: false,
+            changes_summary: vec!["guard_enabled: false -> true".into()],
+            result: Ok(summarized),
+            reply: tx,
+        },
+    );
+    let stale_err = rx.blocking_recv().unwrap().unwrap_err();
+    assert_eq!(stale_err.code, ErrorCode::PermissionDenied);
+    assert!(!backend.proxy_job_running);
+
+    server.shutdown();
+    backend.shutdown();
+    let _ = fs::remove_file(&socket);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn daemon_mcp_v2_update_yaml_preserves_redacted_credentials_and_rejects_unresolved_placeholders() {
     let (mut backend, dir) = super::tests::test_backend("mcp-v2-cred-preserve");
     backend.config.binary = "/usr/bin/true".into();
