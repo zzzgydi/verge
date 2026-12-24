@@ -18,10 +18,12 @@ use crate::{
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{EditorState, InputEvent},
     menu::{DropdownMenu as _, PopupMenuItem},
+    notification::Notification,
     scroll::ScrollableElement as _,
     tooltip::Tooltip,
     v_flex,
@@ -148,6 +150,7 @@ pub struct ProfilesPageState {
     pub(crate) merge_dirty: bool,
     pub(crate) yaml_token: RopeSnapshotToken,
     pub(crate) merge_token: RopeSnapshotToken,
+    pub(crate) last_auto_generated_id: Option<String>,
     editor_subscriptions: Vec<Subscription>,
 }
 
@@ -724,19 +727,13 @@ fn render_master_pane(
         .border_r_1()
         .border_color(hairline)
         .child(
-            div()
-                .debug_selector(|| "profiles-list-header".into())
-                .w_full()
-                .flex_shrink_0()
-                .px(px(14.))
-                .pt(px(10.))
-                .pb(px(8.))
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .text_size(px(11.))
-                .font_medium()
-                .text_color(cx.theme().muted_foreground)
-                .child(tr(lang, "profiles.section.list")),
+            master_section_header(
+                "profiles-list-header",
+                tr(lang, "profiles.section.list"),
+                cx,
+            )
+            .border_b_1()
+            .border_color(cx.theme().border),
         )
         .child(
             v_flex()
@@ -753,17 +750,11 @@ fn render_master_pane(
                 .flex_shrink_0()
                 .border_t_1()
                 .border_color(hairline)
-                .child(
-                    div()
-                        .w_full()
-                        .px(px(14.))
-                        .pt(px(10.))
-                        .pb(px(6.))
-                        .text_size(px(11.))
-                        .font_medium()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(tr(lang, "profiles.section.global")),
-                )
+                .child(master_section_header(
+                    "profiles-global-header",
+                    tr(lang, "profiles.section.global"),
+                    cx,
+                ))
                 .child(global_nav_row(
                     "profiles-nav-merge",
                     IconName::Settings2,
@@ -799,6 +790,20 @@ fn render_master_pane(
                 )),
         )
         .into_any_element()
+}
+
+fn master_section_header(selector: &'static str, label: &'static str, cx: &App) -> Div {
+    h_flex()
+        .debug_selector(move || selector.into())
+        .w_full()
+        .h(px(32.))
+        .flex_shrink_0()
+        .items_center()
+        .px(px(14.))
+        .text_size(px(11.))
+        .font_medium()
+        .text_color(cx.theme().muted_foreground)
+        .child(label)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1017,7 +1022,7 @@ fn render_detail_pane(
     let inner = match resolved_target {
         Some(ProfileInspectTarget::GlobalMerge) => sheets::render_inline_merge(view, hairline, cx),
         Some(ProfileInspectTarget::GlobalScript) => {
-            scripts::render_inline_script(view, None, None, detail_width, hairline, cx)
+            scripts::render_inline_script(view, None, detail_width, hairline, cx)
         }
         Some(ProfileInspectTarget::RuntimeConfig) => {
             sheets::render_inline_runtime(view, hairline, cx)
@@ -1035,18 +1040,13 @@ fn render_detail_pane(
                         render_profile_overview(view, profile_index, profile, hairline, cx)
                     }
                     ProfileDetailSubview::Yaml => {
-                        sheets::render_inline_yaml(view, id, &profile.name, hairline, cx)
+                        sheets::render_inline_yaml(view, id, hairline, cx)
                     }
-                    ProfileDetailSubview::Script => scripts::render_inline_script(
-                        view,
-                        Some(id),
-                        Some(&profile.name),
-                        detail_width,
-                        hairline,
-                        cx,
-                    ),
+                    ProfileDetailSubview::Script => {
+                        scripts::render_inline_script(view, Some(id), detail_width, hairline, cx)
+                    }
                     ProfileDetailSubview::Merged => {
-                        sheets::render_inline_merged(view, id, &profile.name, hairline, cx)
+                        sheets::render_inline_merged(view, id, hairline, cx)
                     }
                 }
             } else {
@@ -1117,11 +1117,6 @@ fn render_profile_overview(
             "profiles.source.local_cfg"
         },
     );
-    let location_text = match &profile.source {
-        ProfileSource::Remote { url } => url.clone(),
-        ProfileSource::Local => format!("id: {}", id.as_str()),
-    };
-    let location_tip = location_text.clone();
     let mono = cx.theme().mono_font_family.clone();
     let can_up = profile_index > 0;
     let can_down = profile_index + 1 < view.state.profiles.len();
@@ -1141,48 +1136,31 @@ fn render_profile_overview(
             h_flex()
                 .w_full()
                 .gap_4()
-                .items_start()
+                .items_center()
                 .justify_between()
                 .flex_wrap()
                 .child(
-                    v_flex()
+                    h_flex()
                         .flex_1()
                         .min_w(px(200.))
-                        .gap_1p5()
-                        .child(
-                            h_flex()
-                                .min_w_0()
-                                .items_center()
-                                .gap_2()
-                                .flex_wrap()
-                                .child(
-                                    div()
-                                        .text_lg()
-                                        .font_semibold()
-                                        .truncate()
-                                        .child(profile.name.clone()),
-                                )
-                                .when(is_active, |row| {
-                                    row.child(status_pill(
-                                        cx.theme().success,
-                                        tr(lang, "profiles.in_use"),
-                                        cx,
-                                    ))
-                                })
-                                .child(tag_pill(source_badge, is_active, cx)),
-                        )
+                        .items_center()
+                        .gap_2()
+                        .flex_wrap()
                         .child(
                             div()
-                                .id(SharedString::from(format!("profile-loc-{}", id.as_str())))
-                                .text_xs()
-                                .font_family(mono.clone())
-                                .text_color(cx.theme().muted_foreground)
+                                .text_lg()
+                                .font_semibold()
                                 .truncate()
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(location_tip.clone()).build(window, cx)
-                                })
-                                .child(location_text),
-                        ),
+                                .child(profile.name.clone()),
+                        )
+                        .when(is_active, |row| {
+                            row.child(status_pill(
+                                cx.theme().success,
+                                tr(lang, "profiles.in_use"),
+                                cx,
+                            ))
+                        })
+                        .child(tag_pill(source_badge, is_active, cx)),
                 )
                 .child(
                     h_flex()
@@ -1396,12 +1374,57 @@ fn render_profile_overview(
             cx,
         ));
 
-    let source_value = match &profile.source {
-        ProfileSource::Remote { url } => match &profile.user_agent {
-            Some(ua) if !ua.trim().is_empty() => format!("{url} (UA: {ua})"),
-            _ => url.clone(),
-        },
-        ProfileSource::Local => tr(lang, "profiles.source.local_cfg").to_owned(),
+    let (source_element, source_action) = match &profile.source {
+        ProfileSource::Remote { url } => {
+            let source_display = match &profile.user_agent {
+                Some(ua) if !ua.trim().is_empty() => format!("{url} (UA: {ua})"),
+                _ => url.clone(),
+            };
+            let source_tip = source_display.clone();
+            let copy_url = url.clone();
+            let value = div()
+                .id(SharedString::from(format!(
+                    "profile-source-{}",
+                    id.as_str()
+                )))
+                .debug_selector(|| "profile-source-value".into())
+                .min_w_0()
+                .max_w(px(300.))
+                .text_sm()
+                .truncate()
+                .text_right()
+                .text_color(cx.theme().foreground)
+                .tooltip(move |window, cx| Tooltip::new(source_tip.clone()).build(window, cx))
+                .child(source_display)
+                .into_any_element();
+            let copy_button = Button::new(format!("copy-profile-source-{}", id.as_str()))
+                .debug_selector(|| "copy-profile-source".into())
+                .icon(IconName::Copy)
+                .small()
+                .w(px(metrics::COMPACT_CONTROL))
+                .h(px(metrics::COMPACT_CONTROL))
+                .outline()
+                .accessibility_label(tr(lang, "common.copy"))
+                .tooltip(tr(lang, "common.copy"))
+                .on_click(move |_, window, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                    window.push_notification(Notification::success(tr(lang, "common.copied")), cx);
+                })
+                .into_any_element();
+            (value, Some(copy_button))
+        }
+        ProfileSource::Local => (
+            div()
+                .debug_selector(|| "profile-source-value".into())
+                .min_w_0()
+                .truncate()
+                .text_right()
+                .text_sm()
+                .text_color(cx.theme().foreground)
+                .child(tr(lang, "profiles.source.local_cfg"))
+                .into_any_element(),
+            None,
+        ),
     };
     let updated_value = match profile.next_update_at {
         Some(next) if next > 0 => format!(
@@ -1455,20 +1478,36 @@ fn render_profile_overview(
         .px(px(20.))
         .py(px(8.))
         .child(property_row(
-            tr(lang, "profiles.prop.source"),
+            "profile-prop-id",
+            tr(lang, "profiles.prop.id"),
             div()
-                .text_sm()
+                .min_w_0()
                 .truncate()
-                .text_color(cx.theme().foreground)
-                .child(source_value)
+                .text_right()
+                .text_xs()
+                .font_family(mono)
+                .text_color(cx.theme().muted_foreground)
+                .child(id.as_str().to_owned())
                 .into_any_element(),
             None,
             hairline,
             cx,
         ))
         .child(property_row(
+            "profile-prop-source",
+            tr(lang, "profiles.prop.source"),
+            source_element,
+            source_action,
+            hairline,
+            cx,
+        ))
+        .child(property_row(
+            "profile-prop-updated",
             tr(lang, "profiles.updated_at"),
             div()
+                .min_w_0()
+                .truncate()
+                .text_right()
                 .text_sm()
                 .font_features(appearance::tabular_nums())
                 .text_color(cx.theme().foreground)
@@ -1479,8 +1518,12 @@ fn render_profile_overview(
             cx,
         ))
         .child(property_row(
+            "profile-prop-interval",
             tr(lang, "profiles.prop.interval"),
             div()
+                .min_w_0()
+                .truncate()
+                .text_right()
                 .text_sm()
                 .font_features(appearance::tabular_nums())
                 .text_color(cx.theme().foreground)
@@ -1506,24 +1549,16 @@ fn render_profile_overview(
             cx,
         ))
         .child(property_row(
+            "profile-prop-scale",
             tr(lang, "profiles.prop.scale"),
             div()
+                .min_w_0()
+                .truncate()
+                .text_right()
                 .text_sm()
                 .font_features(appearance::tabular_nums())
                 .text_color(cx.theme().foreground)
                 .child(scale_value)
-                .into_any_element(),
-            None,
-            hairline,
-            cx,
-        ))
-        .child(property_row(
-            tr(lang, "profiles.prop.id"),
-            div()
-                .text_xs()
-                .font_family(mono)
-                .text_color(cx.theme().muted_foreground)
-                .child(id.as_str().to_owned())
                 .into_any_element(),
             None,
             hairline,
@@ -1566,7 +1601,7 @@ fn render_profile_overview(
                 .child(
                     Button::new(format!("delete-profile-{}", id.as_str()))
                         .debug_selector(|| "delete-profile-button".into())
-                        .label(tr(lang, "profiles.delete_this"))
+                        .label(tr(lang, "common.delete"))
                         .small()
                         .h(px(metrics::COMPACT_CONTROL))
                         .danger()
@@ -1663,6 +1698,7 @@ fn action_cell(
 }
 
 fn property_row(
+    selector: &'static str,
     label: &'static str,
     value: AnyElement,
     action: Option<AnyElement>,
@@ -1670,6 +1706,7 @@ fn property_row(
     cx: &App,
 ) -> impl IntoElement {
     h_flex()
+        .debug_selector(move || selector.into())
         .w_full()
         .py(px(11.))
         .gap_4()
@@ -1690,9 +1727,9 @@ fn property_row(
                 .flex_1()
                 .min_w_0()
                 .items_center()
-                .justify_between()
-                .gap_3()
-                .child(div().flex_1().min_w_0().child(value))
+                .justify_end()
+                .gap_2()
+                .child(value)
                 .when_some(action, |row, button| row.child(button)),
         )
 }

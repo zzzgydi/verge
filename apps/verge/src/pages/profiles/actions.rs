@@ -1,11 +1,12 @@
 use crate::{
-    domain::{AppError, ErrorCode, ProfileId, ProfileSource, UpdatePolicy},
-    i18n::{self, tr},
+    appearance,
+    domain::{AppError, ErrorCode, Profile, ProfileId, ProfileSource, UpdatePolicy},
+    i18n::{self, Lang, tr},
     ui::{UiAction, UiResponseEnvelope},
     view::MainView,
 };
 use gpui_kit::component::{
-    Disableable as _, WindowExt as _,
+    Disableable as _, Sizable as _, StyledExt as _, WindowExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     dialog::DialogButtonProps,
@@ -16,6 +17,86 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
+use std::io::Read as _;
+use std::path::Path;
+
+pub(crate) const MAX_LOCAL_PROFILE_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+pub(crate) fn generate_short_profile_id(existing: &[Profile]) -> String {
+    let mut bytes = [0u8; 4];
+    for attempt in 0..32u32 {
+        if getrandom::fill(&mut bytes).is_err() {
+            let fallback = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.subsec_nanos())
+                .unwrap_or(0)
+                .wrapping_add(attempt.wrapping_mul(0x9e37_79b9));
+            bytes = fallback.to_le_bytes();
+        }
+        let candidate = format!(
+            "{:02x}{:02x}{:02x}{:02x}",
+            bytes[0], bytes[1], bytes[2], bytes[3]
+        );
+        if !existing
+            .iter()
+            .any(|profile| profile.id.as_str() == candidate)
+        {
+            return candidate;
+        }
+    }
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3]
+    )
+}
+
+pub(crate) fn read_local_profile_yaml_file(
+    lang: Lang,
+    path: &Path,
+) -> Result<(String, Option<String>), AppError> {
+    let file = std::fs::File::open(path).map_err(|error| {
+        AppError::new(
+            ErrorCode::InvalidInput,
+            i18n::fmt_load_failed(lang, "sheet.yaml.load_failed", &error.to_string()),
+        )
+    })?;
+    let mut bytes = Vec::new();
+    file.take(MAX_LOCAL_PROFILE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            AppError::new(
+                ErrorCode::InvalidInput,
+                i18n::fmt_load_failed(lang, "sheet.yaml.load_failed", &error.to_string()),
+            )
+        })?;
+    if bytes.len() as u64 > MAX_LOCAL_PROFILE_FILE_BYTES {
+        let reason = match lang {
+            Lang::ZhCn => "文件超过 8 MB 体积上限",
+            _ => "File exceeds the 8 MB size limit",
+        };
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            i18n::fmt_load_failed(lang, "sheet.yaml.load_failed", reason),
+        ));
+    }
+    let yaml = String::from_utf8(bytes).map_err(|_| {
+        let reason = match lang {
+            Lang::ZhCn => "文件不是有效的 UTF-8 文本",
+            _ => "File is not valid UTF-8 text",
+        };
+        AppError::new(
+            ErrorCode::InvalidInput,
+            i18n::fmt_load_failed(lang, "sheet.yaml.load_failed", reason),
+        )
+    })?;
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(str::trim)
+        .filter(|stem| !stem.is_empty())
+        .map(str::to_owned);
+    Ok((yaml, stem))
+}
 
 impl MainView {
     pub(crate) fn finish_profile_import(
@@ -70,6 +151,7 @@ impl MainView {
             _ => false,
         };
         if matches {
+            self.profiles_page.last_auto_generated_id = None;
             for input in [&self.profile_id, &self.profile_name] {
                 input.update(cx, |input, cx| input.set_value("", window, cx));
             }
@@ -90,6 +172,80 @@ impl MainView {
             }
             window.close_dialog(cx);
         }
+    }
+
+    pub(crate) fn apply_local_profile_file_result(
+        &mut self,
+        result: Result<(String, Option<String>), AppError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok((yaml, stem)) => {
+                self.profile_yaml
+                    .update(cx, |input, cx| input.set_value(yaml, window, cx));
+                if self.profile_name.read(cx).value().trim().is_empty()
+                    && let Some(stem) = stem
+                {
+                    self.profile_name
+                        .update(cx, |input, cx| input.set_value(stem, window, cx));
+                }
+                self.profile_import.update(cx, |state, cx| {
+                    state.error = None;
+                    cx.notify();
+                });
+            }
+            Err(error) => {
+                let message = error.message;
+                self.profile_import.update(cx, |state, cx| {
+                    state.error = Some(message.clone());
+                    cx.notify();
+                });
+                if !window.has_active_dialog(cx) {
+                    window.push_notification(Notification::error(message), cx);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn choose_local_profile_file(&mut self, cx: &mut Context<Self>) {
+        if self.profile_import.read(cx).pending.is_some() {
+            return;
+        }
+        let lang = self.lang();
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(tr(lang, "profiles.choose_file").into()),
+        });
+        cx.spawn(async move |view, cx| match receiver.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(path) = paths.into_iter().next() {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { read_local_profile_yaml_file(lang, &path) })
+                        .await;
+                    let _ = view.update_in(cx, |this, window, cx| {
+                        this.apply_local_profile_file_result(result, window, cx);
+                    });
+                }
+            }
+            Ok(Err(error)) => {
+                let message = error.to_string();
+                let _ = view.update_in(cx, |this, window, cx| {
+                    this.profile_import.update(cx, |state, cx| {
+                        state.error = Some(message.clone());
+                        cx.notify();
+                    });
+                    if !window.has_active_dialog(cx) {
+                        window.push_notification(Notification::error(message), cx);
+                    }
+                });
+            }
+            Ok(Ok(None)) | Err(_) => {}
+        })
+        .detach();
     }
 
     pub fn import_profile(&mut self, remote: bool, cx: &mut Context<Self>) {
@@ -192,6 +348,20 @@ impl MainView {
             *state = Default::default();
             cx.notify();
         });
+        let current_id = self.profile_id.read(cx).value().to_string();
+        let should_generate_id = current_id.trim().is_empty()
+            || self
+                .profiles_page
+                .last_auto_generated_id
+                .as_deref()
+                .is_some_and(|previous| previous == current_id);
+        if should_generate_id {
+            let generated = generate_short_profile_id(&self.state.profiles);
+            self.profiles_page.last_auto_generated_id = Some(generated.clone());
+            self.profile_id.update(cx, |input, cx| {
+                input.set_value(generated, window, cx);
+            });
+        }
         let lang = self.lang();
         let view = cx.entity();
         let state = self.profile_import.clone();
@@ -208,6 +378,7 @@ impl MainView {
             let error = state.read(cx).error.clone();
             let closed_state = state.clone();
             let cancel_state = state.clone();
+            let view_file = view.clone();
             let view_local = view.clone();
             let view_remote = view.clone();
             dialog
@@ -245,9 +416,41 @@ impl MainView {
                                 .child(Input::new(&ua_input).readonly(busy)),
                         )
                         .child(
-                            field()
-                                .label(tr(lang, "dialog.import.yaml"))
-                                .child(Editor::new(&yaml_input).readonly(busy).h_32()),
+                            field().label_indent(false).child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_1p5()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_medium()
+                                                    .child(tr(lang, "dialog.import.yaml")),
+                                            )
+                                            .child(
+                                                Button::new("import-choose-local-file")
+                                                    .debug_selector(|| {
+                                                        "import-choose-local-file".into()
+                                                    })
+                                                    .label(tr(lang, "profiles.choose_file"))
+                                                    .small()
+                                                    .h(px(appearance::metrics::COMPACT_CONTROL))
+                                                    .outline()
+                                                    .disabled(busy)
+                                                    .on_click(move |_, _, cx| {
+                                                        view_file.update(cx, |this, cx| {
+                                                            this.choose_local_profile_file(cx);
+                                                        });
+                                                    }),
+                                            ),
+                                    )
+                                    .child(Editor::new(&yaml_input).readonly(busy).h_32()),
+                            ),
                         ),
                 )
                 .on_close(move |_, _, cx| {

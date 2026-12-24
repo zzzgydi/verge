@@ -45,6 +45,7 @@ impl MainView {
         });
         let ua = cx.new(|cx| {
             InputState::new(window, cx)
+                .placeholder(tr(lang, "placeholder.profile_user_agent"))
                 .default_value(profile.user_agent.clone().unwrap_or_default())
         });
         let view = cx.entity();

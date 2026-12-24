@@ -825,7 +825,6 @@ impl MainView {
 pub(super) fn render_inline_yaml(
     view: &MainView,
     id: &ProfileId,
-    profile_name: &str,
     hairline: Hsla,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
@@ -864,11 +863,7 @@ pub(super) fn render_inline_yaml(
                             Button::new("profiles-back-overview")
                                 .debug_selector(|| "profiles-back-overview".into())
                                 .icon(IconName::ArrowLeft)
-                                .label(i18n::fmt(
-                                    lang,
-                                    "profiles.back_to",
-                                    &[("name", profile_name)],
-                                ))
+                                .label(tr(lang, "common.back"))
                                 .small()
                                 .h(px(appearance::metrics::COMPACT_CONTROL))
                                 .ghost()
@@ -953,7 +948,6 @@ pub(super) fn render_inline_yaml(
 pub(super) fn render_inline_merged(
     view: &MainView,
     id: &ProfileId,
-    profile_name: &str,
     hairline: Hsla,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
@@ -989,11 +983,7 @@ pub(super) fn render_inline_merged(
                             Button::new("profiles-back-overview")
                                 .debug_selector(|| "profiles-back-overview".into())
                                 .icon(IconName::ArrowLeft)
-                                .label(i18n::fmt(
-                                    lang,
-                                    "profiles.back_to",
-                                    &[("name", profile_name)],
-                                ))
+                                .label(tr(lang, "common.back"))
                                 .small()
                                 .h(px(appearance::metrics::COMPACT_CONTROL))
                                 .ghost()

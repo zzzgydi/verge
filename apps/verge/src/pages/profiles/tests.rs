@@ -1898,3 +1898,219 @@ fn cached_editor_dirty_tracks_large_multi_chunk_rope_edits_without_stale_state(
         assert!(!view.read(cx).is_inline_yaml_dirty(&id, cx));
     });
 }
+
+#[gpui_kit::test]
+fn import_dialog_prefills_short_random_id_and_preserves_custom_draft(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (view, _rx, cx) = setup(cx);
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(960.), gpui_kit::px(640.)));
+    let existing_id = ProfileId::parse("a1b2c3d4").unwrap();
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.state.profiles = vec![
+                Profile::new(
+                    existing_id.clone(),
+                    "Existing",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    0,
+                    None,
+                )
+                .unwrap(),
+            ];
+            v.open_import_dialog(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    let first_id = cx.update(|_, cx| view.read(cx).profile_id.read(cx).value().to_string());
+    assert_eq!(first_id.len(), 8);
+    assert!(
+        first_id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    );
+    assert!(ProfileId::parse(first_id.clone()).is_ok());
+    assert_ne!(first_id, existing_id.as_str());
+    assert!(cx.debug_bounds("import-choose-local-file").is_some());
+
+    // Closing and reopening without editing regenerates an untouched auto ID.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, cx| view.update(cx, |v, cx| v.open_import_dialog(window, cx)));
+    cx.run_until_parked();
+    let second_id = cx.update(|_, cx| view.read(cx).profile_id.read(cx).value().to_string());
+    assert_eq!(second_id.len(), 8);
+    assert!(ProfileId::parse(second_id.clone()).is_ok());
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).profiles_page.last_auto_generated_id.clone()),
+        Some(second_id)
+    );
+
+    // User-edited draft ID is preserved across reopen.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.profile_id
+                .update(cx, |input, cx| input.set_value("my-custom", window, cx));
+        });
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, cx| view.update(cx, |v, cx| v.open_import_dialog(window, cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).profile_id.read(cx).value().to_string()),
+        "my-custom"
+    );
+}
+
+#[gpui_kit::test]
+fn import_local_file_populates_yaml_and_stem_and_validates_errors(cx: &mut TestAppContext) {
+    struct Cleanup(Vec<std::path::PathBuf>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    let (view, _rx, cx) = setup(cx);
+    let suffix = super::actions::generate_short_profile_id(&[]);
+    let temp = std::env::temp_dir();
+    let first_path = temp.join(format!("verge_office_{suffix}.yaml"));
+    let second_path = temp.join(format!("verge_backup_{suffix}.yml"));
+    let bad_utf8_path = temp.join(format!("verge_bad_{suffix}.yaml"));
+    let oversized_path = temp.join(format!("verge_huge_{suffix}.yaml"));
+    let _cleanup = Cleanup(vec![
+        first_path.clone(),
+        second_path.clone(),
+        bad_utf8_path.clone(),
+        oversized_path.clone(),
+    ]);
+
+    let first_yaml = "mode: rule\nproxies: []\n";
+    let second_yaml = "mode: global\nproxies: []\n";
+    std::fs::write(&first_path, first_yaml).unwrap();
+    std::fs::write(&second_path, second_yaml).unwrap();
+    std::fs::write(&bad_utf8_path, [0xffu8, 0xfe, 0x00]).unwrap();
+    let huge = vec![b'a'; (super::actions::MAX_LOCAL_PROFILE_FILE_BYTES + 1) as usize];
+    std::fs::write(&oversized_path, huge).unwrap();
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let lang = v.lang();
+            let loaded = super::actions::read_local_profile_yaml_file(lang, &first_path);
+            v.apply_local_profile_file_result(loaded, window, cx);
+            assert_eq!(v.profile_yaml.read(cx).value().as_str(), first_yaml);
+            assert_eq!(
+                v.profile_name.read(cx).value().as_str(),
+                format!("verge_office_{suffix}")
+            );
+            assert!(v.profile_import.read(cx).error.is_none());
+
+            // Non-empty display name must not be overwritten on subsequent file pick.
+            let second = super::actions::read_local_profile_yaml_file(lang, &second_path);
+            v.apply_local_profile_file_result(second, window, cx);
+            assert_eq!(v.profile_yaml.read(cx).value().as_str(), second_yaml);
+            assert_eq!(
+                v.profile_name.read(cx).value().as_str(),
+                format!("verge_office_{suffix}")
+            );
+
+            // Invalid UTF-8 reports an error and leaves existing YAML untouched.
+            let bad_utf8 = super::actions::read_local_profile_yaml_file(lang, &bad_utf8_path);
+            assert!(bad_utf8.is_err());
+            v.apply_local_profile_file_result(bad_utf8, window, cx);
+            assert_eq!(v.profile_yaml.read(cx).value().as_str(), second_yaml);
+            assert!(v.profile_import.read(cx).error.is_some());
+
+            // Oversized files are rejected before loading into the editor.
+            let oversized = super::actions::read_local_profile_yaml_file(lang, &oversized_path);
+            assert!(oversized.is_err());
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn profile_overview_reorders_properties_aligns_headers_and_copies_source(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (view, _rx, cx) = setup(cx);
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(760.)));
+    let remote_id = ProfileId::parse("sub_remote").unwrap();
+    let local_id = ProfileId::parse("sub_local").unwrap();
+    let long_url = "https://example.invalid/very/long/subscription/path/with/token/1234567890abcdef/sub.yaml?flag=clash&extra=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = crate::ui::Page::Profiles;
+            v.state.selected_profile = Some(remote_id.clone());
+            v.state.profiles = vec![
+                Profile::new(
+                    remote_id.clone(),
+                    "1111",
+                    ProfileSource::Remote {
+                        url: long_url.into(),
+                    },
+                    UpdatePolicy::Interval { seconds: 3600 },
+                    1_700_000_000,
+                    None,
+                )
+                .unwrap(),
+                Profile::new(
+                    local_id.clone(),
+                    "Local",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    1_700_000_000,
+                    None,
+                )
+                .unwrap(),
+            ];
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // Left pane section headers share identical 32px centered height.
+    let list_hdr = cx.debug_bounds("profiles-list-header").unwrap();
+    let global_hdr = cx.debug_bounds("profiles-global-header").unwrap();
+    assert!((list_hdr.size.height - global_hdr.size.height).abs() <= gpui_kit::px(0.5));
+    assert!((global_hdr.size.height - gpui_kit::px(32.)).abs() <= gpui_kit::px(0.5));
+
+    // Property table puts Profile ID first, followed by Source, Last updated, Interval, Scale.
+    let id_row = cx.debug_bounds("profile-prop-id").unwrap();
+    let source_row = cx.debug_bounds("profile-prop-source").unwrap();
+    let updated_row = cx.debug_bounds("profile-prop-updated").unwrap();
+    let interval_row = cx.debug_bounds("profile-prop-interval").unwrap();
+    let scale_row = cx.debug_bounds("profile-prop-scale").unwrap();
+    assert!(id_row.top() < source_row.top());
+    assert!(source_row.top() < updated_row.top());
+    assert!(updated_row.top() < interval_row.top());
+    assert!(interval_row.top() < scale_row.top());
+
+    // Remote source URL is compactly capped and paired with a right-aligned 28px copy icon button.
+    let source_val = cx.debug_bounds("profile-source-value").unwrap();
+    let copy_btn = cx.debug_bounds("copy-profile-source").unwrap();
+    assert!(source_val.size.width <= gpui_kit::px(300.5));
+    assert!((copy_btn.size.width - gpui_kit::px(28.)).abs() <= gpui_kit::px(1.));
+    assert!((copy_btn.size.height - gpui_kit::px(28.)).abs() <= gpui_kit::px(1.));
+    assert!(source_val.right() <= copy_btn.left());
+    assert!((source_row.right() - copy_btn.right()).abs() <= gpui_kit::px(2.));
+
+    cx.simulate_click(copy_btn.center(), Default::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some(long_url)
+        );
+    });
+
+    // Local profiles omit the subscription copy button.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.select_profile_inspect(local_id.clone(), cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("copy-profile-source").is_none());
+}

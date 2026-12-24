@@ -1,6 +1,6 @@
 use crate::{
     domain::{AppCommand, AppCommandOutput, ProfileId},
-    i18n::{self, tr},
+    i18n::tr,
     pages::components::status_pill,
     ui::{UiAction, UiResponse, UiResponseEnvelope},
     view::MainView,
@@ -534,7 +534,6 @@ impl MainView {
 pub(super) fn render_inline_script(
     view: &MainView,
     scope: Option<&ProfileId>,
-    profile_name: Option<&str>,
     detail_width: f32,
     hairline: Hsla,
     cx: &mut Context<MainView>,
@@ -659,14 +658,13 @@ pub(super) fn render_inline_script(
         .min_w_0()
         .items_center()
         .gap_1p5()
-        .when_some(profile_name, |row, name| {
+        .when(!is_global, |row| {
             row.child(
                 Button::new("profiles-back-overview")
                     .debug_selector(|| "profiles-back-overview".into())
                     .icon(IconName::ArrowLeft)
-                    .label(i18n::fmt(lang, "profiles.back_to", &[("name", name)]))
+                    .label(tr(lang, "common.back"))
                     .small()
-                    .max_w(px(144.))
                     .h(control_h)
                     .ghost()
                     .on_click(cx.listener(|this, _, _, cx| {
