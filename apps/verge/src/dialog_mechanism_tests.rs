@@ -764,8 +764,9 @@ fn overview_prioritizes_traffic_and_keeps_controls_inside_configuration(cx: &mut
             assert!(chart.size.height >= px(crate::appearance::metrics::OVERVIEW_CHART_MIN_HEIGHT));
             if width < 1100. {
                 assert!(mode.top() >= controls.bottom());
-                assert_eq!(kpi_dl.top(), kpi_ul.top());
-                assert!(kpi_lat.top() >= kpi_dl.bottom());
+                assert_eq!(kpi_ul.top(), kpi_dl.top());
+                assert!(kpi_ul.right() <= kpi_dl.left());
+                assert!(kpi_lat.top() >= kpi_ul.bottom());
                 assert_eq!(kpi_lat.top(), kpi_conn.top());
                 let header = cx.debug_bounds("page-header").unwrap();
                 cx.simulate_event(gpui_kit::ScrollEvent {
@@ -796,11 +797,11 @@ fn overview_prioritizes_traffic_and_keeps_controls_inside_configuration(cx: &mut
                 cx.run_until_parked();
             } else {
                 assert!(network.right() < mode.left());
-                assert_eq!(kpi_dl.top(), kpi_ul.top());
-                assert_eq!(kpi_ul.top(), kpi_lat.top());
+                assert_eq!(kpi_ul.top(), kpi_dl.top());
+                assert_eq!(kpi_dl.top(), kpi_lat.top());
                 assert_eq!(kpi_lat.top(), kpi_conn.top());
-                assert!(kpi_dl.right() <= kpi_ul.left());
-                assert!(kpi_ul.right() <= kpi_lat.left());
+                assert!(kpi_ul.right() <= kpi_dl.left());
+                assert!(kpi_dl.right() <= kpi_lat.left());
                 assert!(kpi_lat.right() <= kpi_conn.left());
             }
         }
@@ -6058,21 +6059,30 @@ fn settings_s1_review_regressions(cx: &mut TestAppContext) {
     let network_bounds = cx
         .debug_bounds("settings-network")
         .expect("Network section must render");
+    let port_bounds = cx
+        .debug_bounds("settings-network-port")
+        .expect("Proxy port row must render first inside Network section");
     let proxy_bounds = cx
         .debug_bounds("settings-system-proxy")
         .expect("System Proxy row must render inside Network section");
+    let tun_bounds = cx
+        .debug_bounds("settings-network-tun")
+        .expect("TUN row must render below System Proxy inside Network section");
     let copy_env_bounds = cx
         .debug_bounds("copy-proxy-env")
-        .expect("Network port row must render below System Proxy");
+        .expect("Proxy port row must render copy-proxy-env button");
     assert!(
-        proxy_bounds.top() > network_bounds.top()
-            && proxy_bounds.bottom() <= network_bounds.bottom(),
-        "System Proxy row must be merged inside Network section: proxy={proxy_bounds:?}, network={network_bounds:?}"
+        port_bounds.top() > network_bounds.top()
+            && proxy_bounds.top() >= port_bounds.bottom()
+            && tun_bounds.top() >= proxy_bounds.bottom()
+            && tun_bounds.bottom() <= network_bounds.bottom(),
+        "Network top rows must follow Proxy port -> System Proxy -> TUN order: network={network_bounds:?}, port={port_bounds:?}, proxy={proxy_bounds:?}, tun={tun_bounds:?}"
     );
     assert!(
-        proxy_bounds.top() - network_bounds.top() <= px(90.)
-            && proxy_bounds.bottom() <= copy_env_bounds.top(),
-        "System Proxy must sit as the first row of Network section: proxy={proxy_bounds:?}, network={network_bounds:?}, port={copy_env_bounds:?}"
+        port_bounds.top() - network_bounds.top() <= px(90.)
+            && copy_env_bounds.top() >= port_bounds.top()
+            && copy_env_bounds.bottom() <= port_bounds.bottom(),
+        "Proxy port must sit as the first row of Network section with copy-proxy-env: network={network_bounds:?}, port={port_bounds:?}, copy_env={copy_env_bounds:?}"
     );
     assert!(cx.debug_bounds("settings-network-category-badge").is_none());
 
@@ -7132,5 +7142,493 @@ fn failover_target_group_dropdown_preserves_and_toggles_multi_group_policies(
                 cooldown_secs: 300,
             },
         })
+    );
+}
+
+#[gpui_kit::test]
+fn home_traffic_chart_20fps_smooth_scroll_guards_and_initial_snapshot_hydration(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::{ClosedConnectionEntry, Connection, RealtimeEvent, TrafficEvent};
+    use crate::ipc::InitialSnapshot;
+    use crate::ui::{CoreStatus, Page};
+    use gpui_kit::{px, size};
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    let (_, holder, cx) = setup(cx);
+    let view = holder.borrow().clone().unwrap();
+    let telemetry = cx.read_entity(&view, |v, _| v.telemetry.clone());
+    let traffic_chart = cx.read_entity(&view, |v, _| v.traffic_chart.clone());
+    let kpi = cx.read_entity(&view, |v, _| v.telemetry_kpi.clone());
+    let sidebar = cx.read_entity(&view, |v, _| v.sidebar_traffic.clone());
+    cx.simulate_resize(size(px(1100.), px(720.)));
+
+    // 1. InitialSnapshot hydrates Telemetry on frame 1 (full 41-point window) & Connections Closed tab.
+    let real_closed_at = 1_700_000_123i64;
+    let initial = InitialSnapshot {
+        traffic_history: (1..=60)
+            .map(|i| TrafficEvent {
+                up: i * 100,
+                down: i * 250,
+            })
+            .collect(),
+        traffic_peak_up: 9_999,
+        traffic_peak_down: 25_000,
+        traffic_total_up: 123_456,
+        traffic_total_down: 654_321,
+        closed_connections: vec![ClosedConnectionEntry {
+            connection: Connection {
+                id: "closed-bg-1".into(),
+                network: "tcp".into(),
+                host: "api.closed.example".into(),
+                destination: "1.2.3.4:443".into(),
+                process: "curl".into(),
+                upload: 512,
+                download: 1024,
+                start: "2026-12-24T00:00:00Z".into(),
+                rule: "DOMAIN".into(),
+                rule_payload: "api.closed.example".into(),
+                chains: vec!["PROXY".into(), "HK-01".into()],
+                ..Default::default()
+            },
+            closed_at: Some(real_closed_at),
+        }],
+        ..Default::default()
+    };
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.state.core_status = CoreStatus::Running;
+            v.apply_initial_snapshot(initial, window, cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let t = telemetry.read(app);
+        assert_eq!(t.history_len(), 41, "frame 1 chart buffer must be full");
+        assert_eq!(t.upload_peak(), Some(9_999));
+        assert_eq!(t.download_peak(), Some(25_000));
+        assert_eq!(t.totals(), Some((654_321, 123_456)));
+        let chart = traffic_chart.read(app);
+        assert!(chart.displayed_maximum().is_some());
+        assert!(
+            !chart.has_pending_scroll_timer(),
+            "initial snapshot renders settled without spinning idle timers"
+        );
+        let table = view.read(app).connections_table.read(app);
+        let delegate = table.delegate();
+        assert_eq!(
+            delegate.closed_count(),
+            1,
+            "closed history must hydrate from InitialSnapshot"
+        );
+        assert_eq!(
+            delegate.closed_entry_at(0).map(|entry| entry.closed_at),
+            Some(real_closed_at),
+            "seeded closed connection must preserve daemon closed_at timestamp"
+        );
+    });
+
+    // Settle KPI NumberFlow so we can assert scroll ticks never wake MainView, Telemetry, KPI, or Sidebar.
+    cx.update(|window, app| {
+        kpi.update(app, |k, _| k.advance_test_clock_ms(500.0));
+        let _ = window.simulate_next_frame(app);
+    });
+    cx.run_until_parked();
+
+    let main_notifies = Rc::new(Cell::new(0usize));
+    let telemetry_notifies = Rc::new(Cell::new(0usize));
+    let kpi_notifies = Rc::new(Cell::new(0usize));
+    let sidebar_notifies = Rc::new(Cell::new(0usize));
+    let _subs = cx.update(|_, app| {
+        let mc = main_notifies.clone();
+        let tc = telemetry_notifies.clone();
+        let kc = kpi_notifies.clone();
+        let sc = sidebar_notifies.clone();
+        (
+            app.observe(&view, move |_, _| mc.set(mc.get() + 1)),
+            app.observe(&telemetry, move |_, _| tc.set(tc.get() + 1)),
+            app.observe(&kpi, move |_, _| kc.set(kc.get() + 1)),
+            app.observe(&sidebar, move |_, _| sc.set(sc.get() + 1)),
+        )
+    });
+
+    // 2. Live traffic starts 20fps smooth scrolling; 50ms steps advance t linearly without waking Telemetry or its observers.
+    cx.update(|_, app| {
+        telemetry.update(app, |t, cx| {
+            t.apply(
+                &[RealtimeEvent::Traffic(TrafficEvent {
+                    up: 40_000,
+                    down: 120_000,
+                })],
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.read_entity(&traffic_chart, |c, _| c.has_pending_scroll_timer()));
+    main_notifies.set(0);
+    telemetry_notifies.set(0);
+    kpi_notifies.set(0);
+    sidebar_notifies.set(0);
+    let scheduled_before = cx.read_entity(&traffic_chart, |c, _| c.scroll_frames_scheduled());
+
+    for _ in 0..5 {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+    }
+    let progress_250 = cx.read_entity(&traffic_chart, |c, app| {
+        c.current_scroll_progress(false, app)
+    });
+    assert!(
+        (progress_250 - 0.25).abs() < 0.02,
+        "expected linear progress ~0.25 after 250ms, got {progress_250}"
+    );
+    assert!(
+        cx.read_entity(&traffic_chart, |c, _| c.scroll_frames_scheduled()) > scheduled_before,
+        "20fps timer must advance frames"
+    );
+    assert_eq!(
+        main_notifies.get(),
+        0,
+        "scroll ticks must never notify MainView"
+    );
+    assert_eq!(
+        telemetry_notifies.get(),
+        0,
+        "20fps chart ticks must never notify Telemetry entity"
+    );
+    assert_eq!(
+        kpi_notifies.get(),
+        0,
+        "scroll ticks must never notify TelemetryKpiStrip"
+    );
+    assert_eq!(
+        sidebar_notifies.get(),
+        0,
+        "scroll ticks must never notify SidebarTrafficStrip"
+    );
+
+    // 3. Unfocused window MUST KEEP 20fps scrolling alive (secondary/split-screen requirement).
+    cx.deactivate_window();
+    cx.run_until_parked();
+    let scheduled_unfocused = cx.read_entity(&traffic_chart, |c, _| c.scroll_frames_scheduled());
+    for _ in 0..4 {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+    }
+    assert!(
+        cx.read_entity(&traffic_chart, |c, _| c.scroll_frames_scheduled()) > scheduled_unfocused,
+        "unfocused Home window must keep 20fps scrolling running"
+    );
+    assert!(cx.read_entity(&traffic_chart, |c, _| c.has_pending_scroll_timer()));
+
+    // 4. Stale sample (> 1.5s without new sample) slides to t=1.0 and stops scheduling timers cleanly.
+    cx.executor().advance_clock(Duration::from_millis(2_000));
+    cx.run_until_parked();
+    assert!(
+        (cx.read_entity(&traffic_chart, |c, app| c
+            .current_scroll_progress(false, app))
+            - 1.0)
+            .abs()
+            < 1e-6
+    );
+    assert!(
+        !cx.read_entity(&traffic_chart, |c, _| c.has_pending_scroll_timer()),
+        "stale stream > 1.5s must stop 20fps timer"
+    );
+
+    // 5. Navigating away from Home immediately cancels 20fps timer.
+    cx.update(|_, app| {
+        telemetry.update(app, |t, cx| {
+            t.apply(
+                &[RealtimeEvent::Traffic(TrafficEvent {
+                    up: 20_000,
+                    down: 60_000,
+                })],
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.read_entity(&traffic_chart, |c, _| c.has_pending_scroll_timer()));
+    cx.update(|_, app| {
+        view.update(app, |v, cx| v.navigate(Page::Proxies, cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        !cx.read_entity(&traffic_chart, |c, _| c.has_pending_scroll_timer()),
+        "leaving Home must stop 20fps timer immediately"
+    );
+
+    // 6. reduce_motion falls back to discrete 1s refresh with 0 timers.
+    cx.update(|_, app| {
+        app.set_reduce_motion(true);
+        view.update(app, |v, cx| v.navigate(Page::Home, cx));
+        telemetry.update(app, |t, cx| {
+            t.apply(
+                &[RealtimeEvent::Traffic(TrafficEvent {
+                    up: 12_000,
+                    down: 34_000,
+                })],
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        !cx.read_entity(&traffic_chart, |c, _| c.has_pending_scroll_timer()),
+        "reduce_motion must disable 20fps scrolling"
+    );
+    assert_eq!(
+        cx.read_entity(&traffic_chart, |c, app| c
+            .current_scroll_progress(true, app)),
+        1.0
+    );
+
+    // 7. All-zero stationary baseline schedules 0 timers and never deadlocks run_until_parked.
+    cx.update(|_, app| {
+        app.set_reduce_motion(false);
+        telemetry.update(app, |t, cx| {
+            let zeros = vec![TrafficEvent { up: 0, down: 0 }; 45];
+            t.seed_initial(&zeros, 0, 0, 0, 0, cx);
+            t.apply(
+                &[RealtimeEvent::Traffic(TrafficEvent { up: 0, down: 0 })],
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        !cx.read_entity(&traffic_chart, |c, _| c.has_pending_scroll_timer()),
+        "all-zero baseline must schedule 0 timers for 0% idle CPU"
+    );
+}
+
+#[gpui_kit::test]
+fn sidebar_traffic_frameless_sparkline_mounts_expanded_and_hides_collapsed(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::TrafficEvent;
+    use crate::ipc::InitialSnapshot;
+    use crate::ui::{CoreStatus, Page};
+    use gpui_kit::{px, size};
+
+    let (_, holder, cx) = setup(cx);
+    let view = holder.borrow().clone().unwrap();
+    let strip = cx.read_entity(&view, |v, _| v.sidebar_traffic.clone());
+    cx.simulate_resize(size(px(1100.), px(720.)));
+
+    let initial = InitialSnapshot {
+        traffic_history: (1..=40)
+            .map(|i| TrafficEvent {
+                up: i * 64,
+                down: i * 128,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.apply_initial_snapshot(initial, window, cx);
+            v.navigate(Page::Proxies, cx);
+            v.state.core_status = CoreStatus::Running;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let sidebar = cx.debug_bounds("verge-sidebar").unwrap();
+    let traffic = cx.debug_bounds("sidebar-traffic").unwrap();
+    let sparkline = cx
+        .debug_bounds("sidebar-traffic-sparkline")
+        .expect("expanded non-Home sidebar must render mini sparkline");
+    assert!(cx.read_entity(&strip, |s, _| s.has_sparkline_samples()));
+    assert!(f32::from(sparkline.size.height) >= 24.0 && f32::from(sparkline.size.height) <= 28.0);
+    assert!(
+        sparkline.left() >= traffic.left()
+            && sparkline.right() <= traffic.right()
+            && traffic.right() <= sidebar.right()
+    );
+
+    // Collapsed sidebar hides mini sparkline and keeps compact rates inside sidebar bounds.
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.toggle_sidebar(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("sidebar-traffic-sparkline").is_none(),
+        "collapsed sidebar must hide mini sparkline"
+    );
+    assert!(!cx.read_entity(&strip, |s, _| s.has_sparkline_samples()));
+    let collapsed_sidebar = cx.debug_bounds("verge-sidebar").unwrap();
+    let collapsed_traffic = cx.debug_bounds("sidebar-traffic").unwrap();
+    assert!(collapsed_traffic.right() <= collapsed_sidebar.right());
+}
+
+#[gpui_kit::test]
+fn network_and_system_settings_r5_regressions(cx: &mut TestAppContext) {
+    use crate::domain::{
+        AppCommand, ApplicationSettings, ApplicationSettingsSnapshot, CoreNetworkSettings,
+        HelperStatus, NetworkSettings,
+    };
+    use crate::pages::settings::SettingsCategory;
+    use crate::ui::{Page, UiRequest};
+    use gpui_kit::{Modifiers, px, size};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder: ViewHolder = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Settings;
+            v.settings_category = SettingsCategory::Network;
+            v.state.application_settings = Some(ApplicationSettingsSnapshot {
+                settings: ApplicationSettings {
+                    language: "zh-CN".into(),
+                    ..ApplicationSettings::default()
+                },
+                data_directory: "/tmp/verge-r5-data".into(),
+                app_version: Some("0.1.0".into()),
+                network_scene_status: Default::default(),
+            });
+            v.state.core_network_settings = Some(CoreNetworkSettings::default());
+            v.state.network_settings = Some(NetworkSettings {
+                tun_enabled: false,
+                ..NetworkSettings::default()
+            });
+            v.state.helper_status = Some(HelperStatus::NotInstalled);
+            v.sync_form_inputs(window, cx);
+        });
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx).bg(cx.theme().background)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1280.), px(720.)));
+    cx.run_until_parked();
+
+    // 1) Network top 3 rows order: Proxy port -> System proxy -> TUN Mode.
+    let port = cx
+        .debug_bounds("settings-network-port")
+        .expect("Proxy port row must render");
+    let proxy = cx
+        .debug_bounds("settings-system-proxy")
+        .expect("System proxy row must render");
+    let tun = cx
+        .debug_bounds("settings-network-tun")
+        .expect("TUN row must render");
+    assert!(
+        port.bottom() <= proxy.top() && proxy.bottom() <= tun.top(),
+        "expected Proxy port -> System proxy -> TUN order: port={port:?}, proxy={proxy:?}, tun={tun:?}"
+    );
+
+    // 2) Helper NotInstalled shows Install Helper button in TUN row and hides TUN switch when off.
+    let install_btn = cx
+        .debug_bounds("network-install-helper")
+        .expect("TUN row must show install helper button when helper is not installed");
+    assert!(cx.debug_bounds("network-repair-helper").is_none());
+    assert!(cx.debug_bounds("switch-tun").is_none());
+    cx.simulate_click(install_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    let mut dispatched_install = false;
+    while let Ok(envelope) = rx.try_recv() {
+        if matches!(
+            envelope.request,
+            UiRequest::Profile(AppCommand::InstallHelper)
+        ) {
+            dispatched_install = true;
+        }
+    }
+    assert!(
+        dispatched_install,
+        "clicking TUN row install button must dispatch InstallHelper"
+    );
+
+    // Incompatible helper shows Repair Helper button instead.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.helper_status = Some(HelperStatus::Incompatible {
+                message: "old protocol".into(),
+            });
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("network-repair-helper").is_some());
+    assert!(cx.debug_bounds("network-install-helper").is_none());
+    assert!(cx.debug_bounds("switch-tun").is_none());
+
+    // Ready helper hides install/repair buttons and renders the TUN switch.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.helper_status = Some(HelperStatus::Ready {
+                protocol_version: 1,
+            });
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("network-install-helper").is_none());
+    assert!(cx.debug_bounds("network-repair-helper").is_none());
+    assert!(cx.debug_bounds("switch-tun").is_some());
+
+    // 3) System page: Open Folder / Copy Path on data dir, native file chooser import entry,
+    // and Reveal in Finder / Copy Path on exported diagnostic notice.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.navigate_to_settings_category(SettingsCategory::System, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-data-dir").is_some());
+    assert!(cx.debug_bounds("open-data-dir").is_some());
+    assert!(cx.debug_bounds("copy-data-dir").is_some());
+    assert!(cx.debug_bounds("preview-settings-import").is_some());
+    assert!(cx.debug_bounds("settings-exported-notice").is_none());
+    assert!(cx.debug_bounds("reveal-exported-file").is_none());
+    assert!(cx.debug_bounds("copy-exported-path").is_none());
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.last_diagnostic_path = Some("/tmp/verge-settings-export.json".into());
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-exported-notice").is_some());
+    assert!(cx.debug_bounds("reveal-exported-file").is_some());
+    assert!(cx.debug_bounds("copy-exported-path").is_some());
+
+    // 4) Native file picker import path preserves trailing spaces without trimming.
+    let trailing_space_path = "/tmp/verge settings export .json ";
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.preview_settings_import_path(trailing_space_path.to_owned(), cx)
+                .unwrap();
+        });
+    });
+    cx.run_until_parked();
+    let mut dispatched_exact = false;
+    while let Ok(envelope) = rx.try_recv() {
+        if matches!(
+            envelope.request,
+            UiRequest::Profile(AppCommand::PreviewApplicationSettingsImport { ref source })
+                if source == trailing_space_path
+        ) {
+            dispatched_exact = true;
+        }
+    }
+    assert!(
+        dispatched_exact,
+        "native file picker path must preserve trailing whitespace"
     );
 }
