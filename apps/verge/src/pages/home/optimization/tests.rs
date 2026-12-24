@@ -1,4 +1,4 @@
-use super::{Panel, SubView};
+use super::{OVERLAY_RADIUS_PX, Panel, SubView};
 use crate::{
     i18n::Lang,
     optimization::{Command, Finding, Measurement, Report, Severity, Snapshot},
@@ -381,6 +381,19 @@ fn floating_card_margins_dismiss_paths_and_motion_settle_cleanly(cx: &mut TestAp
     assert!((card.right() - px(944.)).abs() < px(1.));
     assert!((card.bottom() - px(624.)).abs() < px(1.));
     assert!((card.size.width - px(440.)).abs() < px(1.));
+    let topbar = cx
+        .debug_bounds("optimization-topbar")
+        .expect("floating card topbar must be mounted");
+    assert!(topbar.top() >= card.top() + px(0.5));
+    assert!(topbar.left() >= card.left() + px(0.5));
+    assert!(topbar.right() <= card.right() - px(0.5));
+    let scroll = cx
+        .debug_bounds("optimization-scroll-viewport")
+        .expect("floating card scroll viewport must be mounted");
+    assert!(
+        scroll.bottom() <= card.bottom() - px(OVERLAY_RADIUS_PX) + px(0.5),
+        "scroll viewport must stay above the floating card bottom corner arc: scroll={scroll:?}, card={card:?}"
+    );
 
     // Narrow window clamps width to window_width - 32px.
     cx.simulate_resize(size(px(360.), px(640.)));

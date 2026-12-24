@@ -34,6 +34,9 @@ const OVERLAY_SLIDE_PX: f32 = 20.0;
 const OVERLAY_MARGIN_PX: f32 = 16.0;
 const OVERLAY_MAX_WIDTH_PX: f32 = 440.0;
 const OVERLAY_RADIUS_PX: f32 = 14.0;
+const OVERLAY_INNER_RADIUS_PX: f32 = OVERLAY_RADIUS_PX - 1.0;
+const CARD_SHELL_RADIUS_PX: f32 = 10.0;
+const CARD_SHELL_INNER_RADIUS_PX: f32 = CARD_SHELL_RADIUS_PX - 1.0;
 
 fn ease_out_quint(t: f32) -> f32 {
     let inv = 1.0 - t.clamp(0.0, 1.0);
@@ -697,7 +700,7 @@ fn card_shell(cx: &App) -> Div {
     v_flex()
         .w_full()
         .min_w_0()
-        .rounded(px(10.))
+        .rounded(px(CARD_SHELL_RADIUS_PX))
         .bg(cx.theme().popover)
         .border_1()
         .border_color(cx.theme().border.opacity(if dark { 0.85 } else { 0.9 }))
@@ -776,7 +779,7 @@ impl Render for Panel {
             .flex_1()
             .min_h_0()
             .size_full()
-            .bg(cx.theme().background)
+            .pb(px(OVERLAY_INNER_RADIUS_PX))
             .child(self.topbar(cx));
 
         if self.subview != SubView::Main
@@ -811,6 +814,7 @@ impl Render for Panel {
                     SubView::Settings => "health-settings",
                     SubView::History => "health-history",
                 })
+                .debug_selector(|| "optimization-scroll-viewport".into())
                 .overflow_y_scroll()
                 .track_scroll(scroll)
                 .vertical_scrollbar(scroll)
@@ -824,6 +828,7 @@ impl Panel {
         let lang = self.lang;
         let dark = cx.theme().is_dark();
         let bar = h_flex()
+            .debug_selector(|| "optimization-topbar".into())
             .w_full()
             .flex_shrink_0()
             .h(px(50.))
@@ -831,7 +836,7 @@ impl Panel {
             .justify_between()
             .gap_2()
             .px_4()
-            .bg(cx.theme().popover)
+            .rounded_t(px(OVERLAY_INNER_RADIUS_PX))
             .border_b_1()
             .border_color(cx.theme().border.opacity(if dark { 0.85 } else { 0.75 }));
 
@@ -872,7 +877,7 @@ impl Panel {
                         .truncate()
                         .text_size(px(15.))
                         .font_semibold()
-                        .text_color(cx.theme().popover_foreground)
+                        .text_color(cx.theme().foreground)
                         .child(tr(lang, "health.title")),
                 );
                 if let Some((compact, full)) = compact_time {
@@ -964,7 +969,7 @@ impl Panel {
                             .truncate()
                             .text_size(px(14.))
                             .font_semibold()
-                            .text_color(cx.theme().popover_foreground)
+                            .text_color(cx.theme().foreground)
                             .child(subview_title),
                     );
                 bar.child(left)
@@ -1036,7 +1041,9 @@ impl Panel {
         let mut body = v_flex()
             .w_full()
             .min_w_0()
-            .p_4()
+            .px_4()
+            .pt_4()
+            .pb(px(3.))
             .gap_3()
             .child(self.hero_band(cx));
         let Some(report) = &self.snapshot.report else {
@@ -1340,6 +1347,7 @@ impl Panel {
                 .justify_between()
                 .items_center()
                 .gap_2()
+                .rounded_t(px(CARD_SHELL_INNER_RADIUS_PX))
                 .bg(cx.theme().table_head)
                 .border_b_1()
                 .border_color(cx.theme().border.opacity(0.7))

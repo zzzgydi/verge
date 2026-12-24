@@ -632,17 +632,8 @@ fn render_popover(
                 .child(gradient_bar)
                 .child(tier_rows)
                 .child(
-                    div()
-                        .id("home-nodes-evidence")
-                        .text_size(px(11.))
-                        .line_height(px(15.))
-                        .whitespace_normal()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(tr(lang, "home.nodes_evidence")),
-                )
-                .child(
                     h_flex()
-                        .pt(px(8.))
+                        .pt(px(10.))
                         .border_t_1()
                         .border_color(hairline)
                         .items_center()

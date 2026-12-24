@@ -392,6 +392,7 @@ impl Panel {
                     .items_center()
                     .justify_between()
                     .gap_2()
+                    .rounded_t(px(CARD_SHELL_INNER_RADIUS_PX))
                     .bg(cx.theme().table_head)
                     .border_b_1()
                     .border_color(cx.theme().border.opacity(0.7))
@@ -461,6 +462,7 @@ impl Panel {
                     .h(px(38.))
                     .px(px(14.))
                     .rounded(px(0.))
+                    .rounded_t(px(CARD_SHELL_INNER_RADIUS_PX))
                     .accessibility_label(summary_label.clone())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.local_passed_open = !this.local_passed_open;
@@ -542,6 +544,10 @@ impl Panel {
                 .h(px(38.))
                 .px(px(14.))
                 .rounded(px(0.))
+                .when(!has_passed, |b| b.rounded_t(px(CARD_SHELL_INNER_RADIUS_PX)))
+                .when(!details_open, |b| {
+                    b.rounded_b(px(CARD_SHELL_INNER_RADIUS_PX))
+                })
                 .accessibility_label(evidence_label.clone())
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.details = !this.details;
@@ -586,6 +592,7 @@ impl Panel {
                 div()
                     .px(px(14.))
                     .py(px(10.))
+                    .rounded_b(px(CARD_SHELL_INNER_RADIUS_PX))
                     .bg(appearance::well_background(cx))
                     .border_t_1()
                     .border_color(cx.theme().border.opacity(0.5))
@@ -847,7 +854,9 @@ impl Panel {
         v_flex()
             .w_full()
             .min_w_0()
-            .p_4()
+            .px_4()
+            .pt_4()
+            .pb(px(3.))
             .gap_3()
             .child(
                 card_shell(cx)
@@ -945,7 +954,7 @@ impl Panel {
 
     pub(super) fn history(&self, cx: &mut Context<Self>) -> Div {
         let lang = self.lang;
-        let mut body = v_flex().w_full().min_w_0().p_4().gap_3();
+        let mut body = v_flex().w_full().min_w_0().px_4().pt_4().pb(px(3.)).gap_3();
         if self.snapshot.history.is_empty() {
             body = body.child(
                 card_shell(cx)
@@ -981,6 +990,10 @@ impl Panel {
                                 .h(px(54.))
                                 .px(px(14.))
                                 .rounded(px(0.))
+                                .when(index == 0, |b| b.rounded_t(px(CARD_SHELL_INNER_RADIUS_PX)))
+                                .when(index + 1 == total && !open, |b| {
+                                    b.rounded_b(px(CARD_SHELL_INNER_RADIUS_PX))
+                                })
                                 .accessibility_label(format!("{time} {title}"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.selected_history = if open { None } else { Some(id) };
@@ -1059,6 +1072,9 @@ impl Panel {
                                 .gap_2()
                                 .px(px(14.))
                                 .py_3()
+                                .when(index + 1 == total, |d| {
+                                    d.rounded_b(px(CARD_SHELL_INNER_RADIUS_PX))
+                                })
                                 .bg(appearance::well_background(cx))
                                 .border_t_1()
                                 .border_color(cx.theme().border.opacity(0.6))

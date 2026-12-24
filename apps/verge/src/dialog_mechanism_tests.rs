@@ -1468,6 +1468,10 @@ fn overview_latency_pillar_hover_pin_popover_and_lifecycle_cleanup(cx: &mut Test
     let popover = cx
         .debug_bounds("home-latency-popover")
         .expect("hovering latency pillar opens gradient popover");
+    assert!(
+        cx.debug_bounds("home-nodes-evidence").is_none(),
+        "home latency popover must omit the removed disclaimer description"
+    );
     assert!(cx.debug_bounds("home-latency-gradient-bar").is_some());
     assert!(
         popover.right() <= rail.left(),
