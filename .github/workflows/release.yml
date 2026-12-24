@@ -1,0 +1,251 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional tag to validate against apps/verge/Cargo.toml (dry-run builds artifacts only)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-macos-arm64:
+    name: Build & Release macOS arm64
+    runs-on: macos-15
+    env:
+      CARGO_TERM_COLOR: always
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+      CI: "true"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable with rustfmt and clippy
+        run: |
+          rustup toolchain install stable --component rustfmt --component clippy
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-release-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'apps/**/Cargo.toml', 'crates/**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-release-cargo-
+
+      - name: Verify version matches release tag
+        id: version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          cargo_version=$(sed -n 's/^version = "\(.*\)"/\1/p' apps/verge/Cargo.toml | head -1)
+          if [ -z "$cargo_version" ]; then
+            echo "Failed to read version from apps/verge/Cargo.toml" >&2
+            exit 1
+          fi
+          if ! printf '%s' "$cargo_version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "Cargo.toml version '$cargo_version' must match major.minor.patch" >&2
+            exit 1
+          fi
+
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_TAG}" ]; then
+            tag="${INPUT_TAG}"
+          else
+            tag="v${cargo_version}"
+          fi
+
+          tag_version="${tag#v}"
+          if [ "$tag_version" != "$cargo_version" ]; then
+            echo "Tag '$tag' (version '$tag_version') does not match apps/verge/Cargo.toml version '$cargo_version'" >&2
+            exit 1
+          fi
+
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${cargo_version}" >> "$GITHUB_OUTPUT"
+
+      - name: Detect Apple signing and notarization configuration
+        id: apple
+        env:
+          APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+        run: |
+          has_signing="false"
+          has_notary="false"
+          if [ -n "$APPLE_CERT_P12" ] && [ -n "$APPLE_CERT_PASSWORD" ] && [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+            has_signing="true"
+            if [ -n "$APPLE_NOTARY_KEY" ] && [ -n "$APPLE_NOTARY_KEY_ID" ] && [ -n "$APPLE_NOTARY_ISSUER" ]; then
+              has_notary="true"
+            fi
+          fi
+          echo "has_signing=${has_signing}" >> "$GITHUB_OUTPUT"
+          echo "has_notary=${has_notary}" >> "$GITHUB_OUTPUT"
+          echo "Apple signing configured: ${has_signing}; notarization configured: ${has_notary}"
+
+      - name: Import Apple signing certificate into temporary keychain
+        if: steps.apple.outputs.has_signing == 'true'
+        env:
+          APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+        run: |
+          keychain_path="${RUNNER_TEMP}/verge-signing.keychain-db"
+          cert_path="${RUNNER_TEMP}/verge-cert.p12"
+          keychain_pass=$(openssl rand -hex 24)
+
+          printf '%s' "$APPLE_CERT_P12" | base64 --decode > "$cert_path"
+          security create-keychain -p "$keychain_pass" "$keychain_path"
+          security set-keychain-settings -lut 21600 "$keychain_path"
+          security unlock-keychain -p "$keychain_pass" "$keychain_path"
+          security import "$cert_path" -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$keychain_path"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_pass" "$keychain_path"
+          security list-keychains -d user -s "$keychain_path" login.keychain-db
+          rm -f "$cert_path"
+
+      - name: Build macOS application bundle, ZIP, and DMG
+        env:
+          VERGE_CODESIGN_IDENTITY: ${{ steps.apple.outputs.has_signing == 'true' && secrets.APPLE_SIGNING_IDENTITY || '-' }}
+        run: |
+          ./apps/verge/scripts/build-macos-app.sh
+          ./scripts/release-size.sh
+
+      - name: Notarize and staple ZIP and DMG
+        if: steps.apple.outputs.has_notary == 'true'
+        env:
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+        run: |
+          key_path="${RUNNER_TEMP}/AuthKey.p8"
+          case "$APPLE_NOTARY_KEY" in
+            *"BEGIN PRIVATE KEY"*)
+              printf '%s\n' "$APPLE_NOTARY_KEY" > "$key_path"
+              ;;
+            *)
+              printf '%s' "$APPLE_NOTARY_KEY" | base64 --decode > "$key_path"
+              ;;
+          esac
+          chmod 600 "$key_path"
+
+          xcrun notarytool submit dist/Verge-macos-arm64.zip \
+            --key "$key_path" \
+            --key-id "$APPLE_NOTARY_KEY_ID" \
+            --issuer "$APPLE_NOTARY_ISSUER" \
+            --wait
+          xcrun stapler staple dist/Verge.app
+
+          rm -f dist/Verge-macos-arm64.zip
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent dist/Verge.app dist/Verge-macos-arm64.zip
+          (cd dist && shasum -a 256 Verge-macos-arm64.zip > Verge-macos-arm64.zip.sha256)
+
+          ./scripts/build-dmg.sh
+          xcrun notarytool submit dist/Verge-macos-arm64.dmg \
+            --key "$key_path" \
+            --key-id "$APPLE_NOTARY_KEY_ID" \
+            --issuer "$APPLE_NOTARY_ISSUER" \
+            --wait
+          xcrun stapler staple dist/Verge-macos-arm64.dmg
+          (cd dist && shasum -a 256 Verge-macos-arm64.dmg > Verge-macos-arm64.dmg.sha256)
+          rm -f "$key_path"
+
+      - name: Verify release asset contract and checksums
+        run: |
+          for asset in \
+            dist/Verge-macos-arm64.zip \
+            dist/Verge-macos-arm64.zip.sha256 \
+            dist/Verge-macos-arm64.dmg \
+            dist/Verge-macos-arm64.dmg.sha256; do
+            test -s "$asset"
+          done
+          (cd dist && shasum -a 256 -c Verge-macos-arm64.zip.sha256)
+          (cd dist && shasum -a 256 -c Verge-macos-arm64.dmg.sha256)
+
+      - name: Clean up temporary signing credentials
+        if: always()
+        run: |
+          keychain_path="${RUNNER_TEMP}/verge-signing.keychain-db"
+          if [ -f "$keychain_path" ]; then
+            security delete-keychain "$keychain_path" || true
+          fi
+          rm -f "${RUNNER_TEMP}/verge-cert.p12" "${RUNNER_TEMP}/AuthKey.p8"
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: verge-macos-arm64-${{ steps.version.outputs.tag }}
+          path: |
+            dist/Verge-macos-arm64.zip
+            dist/Verge-macos-arm64.zip.sha256
+            dist/Verge-macos-arm64.dmg
+            dist/Verge-macos-arm64.dmg.sha256
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+          HAS_SIGNING: ${{ steps.apple.outputs.has_signing }}
+          HAS_NOTARY: ${{ steps.apple.outputs.has_notary }}
+        run: |
+          notes_file="${RUNNER_TEMP}/release-notes.md"
+          dmg_sha=$(cat dist/Verge-macos-arm64.dmg.sha256)
+          zip_sha=$(cat dist/Verge-macos-arm64.zip.sha256)
+
+          if [ "$HAS_NOTARY" = "true" ]; then
+            cat <<NOTES > "$notes_file"
+          ## macOS (Apple Silicon, macOS 15+)
+
+          Signed with Developer ID and notarized by Apple.
+
+          ### SHA-256 Checksums
+          \`\`\`text
+          ${dmg_sha}
+          ${zip_sha}
+          \`\`\`
+          NOTES
+            draft_flag=""
+          else
+            cat <<NOTES > "$notes_file"
+          ## macOS (Apple Silicon, macOS 15+)
+
+          > **Gatekeeper notice**: This draft release was built with ad-hoc signing (not notarized by Apple). After dragging **Verge.app** into \`/Applications\`, clear the quarantine attribute before opening:
+          >
+          > \`\`\`bash
+          > xattr -cr /Applications/Verge.app
+          > \`\`\`
+
+          ### SHA-256 Checksums
+          \`\`\`text
+          ${dmg_sha}
+          ${zip_sha}
+          \`\`\`
+          NOTES
+            draft_flag="--draft"
+          fi
+
+          # shellcheck disable=SC2086
+          gh release create "$TAG" \
+            $draft_flag \
+            --title "Verge ${TAG}" \
+            --notes-file "$notes_file" \
+            --generate-notes \
+            dist/Verge-macos-arm64.dmg \
+            dist/Verge-macos-arm64.dmg.sha256 \
+            dist/Verge-macos-arm64.zip \
+            dist/Verge-macos-arm64.zip.sha256

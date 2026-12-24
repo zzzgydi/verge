@@ -14,7 +14,7 @@ case "$dist_dir" in
 esac
 
 if [ "$target_arch" != "arm64" ]; then
-    echo "Phase 1 packaging supports Apple Silicon only; found $target_arch" >&2
+    echo "macOS packaging currently supports Apple Silicon (arm64) only; found $target_arch" >&2
     exit 1
 fi
 
@@ -52,7 +52,7 @@ contents="$bundle/Contents"
 /bin/chmod 755 "$contents/Resources/helper/verge-helper"
 /bin/cp "$manifest" "$contents/Resources/mihomo-manifest.json"
 /bin/cp "$app_dir/macos/Info.plist" "$contents/Info.plist"
-# 版本号以 Cargo.toml 为准，打包时写入 plist；应用内更新据此报告/比较当前版本。
+# Cargo.toml is the source of truth for the version; write it into Info.plist for in-app updates.
 version=$(/usr/bin/sed -n 's/^version = "\(.*\)"/\1/p' "$app_dir/Cargo.toml" | /usr/bin/head -1)
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $version" "$contents/Info.plist"
