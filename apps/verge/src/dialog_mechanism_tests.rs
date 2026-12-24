@@ -8085,6 +8085,101 @@ fn settings_topbar_github_button_and_updates_homepage_row_render(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn settings_r6_reset_in_system_merged_update_row_and_export_controls(cx: &mut TestAppContext) {
+    use crate::domain::{ApplicationSettings, ApplicationSettingsSnapshot};
+    use crate::i18n::{Lang, tr};
+    use crate::pages::settings::SettingsCategory;
+    use gpui_kit::{px, size};
+
+    cx.update(gpui_kit::init);
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder: ViewHolder = Default::default();
+    let copy = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *copy.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1100.), px(900.)));
+
+    let make_snapshot = || ApplicationSettingsSnapshot {
+        settings: ApplicationSettings::default(),
+        data_directory: "/tmp/verge-test".into(),
+        app_version: Some("0.1.0".into()),
+        network_scene_status: Default::default(),
+    };
+
+    // 1. Updates: Check Updates button is merged inside the Application Version row.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = crate::ui::Page::Settings;
+            v.settings_category = SettingsCategory::Updates;
+            v.state.application_settings = Some(make_snapshot());
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let version_row = cx
+        .debug_bounds("settings-app-version")
+        .expect("Updates page must render Application Version row");
+    let check_btn = cx
+        .debug_bounds("check-app-update")
+        .expect("Updates page must render Check Updates button");
+    assert!(
+        check_btn.top() >= version_row.top() - px(1.)
+            && check_btn.bottom() <= version_row.bottom() + px(1.),
+        "Check Updates button ({check_btn:?}) must be merged inside Application Version row ({version_row:?})"
+    );
+
+    // 2. General: Reset Settings must no longer appear in General.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.settings_category = SettingsCategory::General;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-reset-default").is_none());
+    assert!(cx.debug_bounds("reset-scope-Appearance").is_none());
+    assert!(cx.debug_bounds("reset-scope-Network").is_none());
+    assert!(cx.debug_bounds("reset-scope-System").is_none());
+
+    // 3. System: Helper, unified Export actions, and Reset Settings all render in System.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.settings_category = SettingsCategory::System;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-helper").is_some());
+    assert!(cx.debug_bounds("export-diagnostics").is_some());
+    assert!(cx.debug_bounds("export-application-settings").is_some());
+    assert!(cx.debug_bounds("settings-reset-default").is_some());
+    assert!(cx.debug_bounds("reset-scope-Appearance").is_some());
+    assert!(cx.debug_bounds("reset-scope-Network").is_some());
+    assert!(cx.debug_bounds("reset-scope-System").is_some());
+
+    // 4. Unified locale labels for Export, Back, and Choose File.
+    assert_eq!(tr(Lang::ZhCn, "settings.system.diagnostics.export"), "导出");
+    assert_eq!(
+        tr(Lang::ZhCn, "settings.system.settings_export.button"),
+        "导出"
+    );
+    assert_eq!(tr(Lang::En, "settings.system.diagnostics.export"), "Export");
+    assert_eq!(
+        tr(Lang::En, "settings.system.settings_export.button"),
+        "Export"
+    );
+    assert_eq!(tr(Lang::ZhCn, "common.back"), "返回");
+    assert_eq!(tr(Lang::En, "common.back"), "Back");
+    assert_eq!(tr(Lang::ZhCn, "profiles.choose_file"), "选择本地文件…");
+    assert_eq!(tr(Lang::En, "profiles.choose_file"), "Choose Local File…");
+}
+
+#[gpui_kit::test]
 fn test_page_topbar_privacy_filters_add_dialog_and_route_probe_idle(cx: &mut TestAppContext) {
     use crate::domain::{
         IpEndpointInfo, OutboundIpPair, RuleEntry, RunMode, SiteProbeResult, SiteRouteKind,

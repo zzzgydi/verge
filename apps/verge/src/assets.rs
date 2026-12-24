@@ -15,6 +15,11 @@ impl AssetSource for Assets {
                 "../../../assets/branding/logo.svg"
             ))));
         }
+        if path == "icons/github.svg" {
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../../../assets/icons/github.svg"
+            ))));
+        }
         if let Some((icon, variant)) = resolve_asset_path(path) {
             let svg = build_static_svg(icon.def(), variant, DEFAULT_STROKE_WIDTH);
             return Ok(Some(Cow::Owned(svg.into_bytes())));
@@ -213,5 +218,14 @@ mod tests {
             .expect("logo load should not error")
             .expect("branding/logo.svg must exist");
         assert!(logo.windows(4).any(|window| window == b"<svg"));
+
+        let github = Assets
+            .load("icons/github.svg")
+            .expect("github icon load should not error")
+            .expect("icons/github.svg must exist");
+        assert_eq!(
+            github.as_ref(),
+            include_bytes!("../../../assets/icons/github.svg").as_slice()
+        );
     }
 }

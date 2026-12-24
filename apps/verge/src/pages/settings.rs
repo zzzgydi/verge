@@ -350,7 +350,7 @@ fn render_topbar(view: &MainView, narrow: bool, hairline: Hsla, lang: Lang) -> D
                     Button::new("settings-github")
                         .debug_selector(|| "settings-github".into())
                         .tab_stop(false)
-                        .icon(Icon::new(IconName::Github).size(px(15.)))
+                        .icon(Icon::empty().path("icons/github.svg").size(px(16.)))
                         .ghost()
                         .small()
                         .w(control_height)
@@ -758,34 +758,6 @@ fn build_general_section(
                         ),
                 ),
         )
-        .row(
-            field()
-                .label(tr(lang, "settings.reset_default"))
-                .description(tr(lang, "settings.reset_default.desc"))
-                .keywords(&["reset", "default", "restore", "重置", "恢复默认"])
-                .child(
-                    h_flex().flex_wrap().justify_end().gap_2().children(
-                        [
-                            (
-                                SettingsScope::Appearance,
-                                tr(lang, "settings.reset.appearance"),
-                            ),
-                            (SettingsScope::Network, tr(lang, "settings.reset.network")),
-                            (SettingsScope::System, tr(lang, "settings.reset.system")),
-                        ]
-                        .map(|(scope, label)| {
-                            Button::new(format!("reset-scope-{scope:?}"))
-                                .label(label)
-                                .small()
-                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                .outline()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.confirm_reset_scope(scope, window, cx);
-                                }))
-                        }),
-                    ),
-                ),
-        )
 }
 
 fn build_core_section(view: &MainView, lang: Lang, cx: &mut Context<MainView>) -> SettingsSection {
@@ -858,6 +830,11 @@ fn build_app_update_section(
     lang: Lang,
     cx: &mut Context<MainView>,
 ) -> SettingsSection {
+    let version_desc = if app_version.is_none() {
+        tr(lang, "settings.app.version_dev")
+    } else {
+        tr(lang, "settings.app.check.desc")
+    };
     SettingsSection::new()
         .id("settings-app-update")
         .category(tr(lang, "settings.nav.updates"))
@@ -865,34 +842,33 @@ fn build_app_update_section(
         .subtitle(tr(lang, "settings.group.app_update.desc"))
         .row(
             field()
+                .debug_id("settings-app-version")
                 .label(tr(lang, "settings.app.version"))
-                .keywords(&["version", "release", "版本"])
-                .child(muted(
-                    app_version.map_or_else(
-                        || tr(lang, "settings.app.version_dev").into(),
-                        |version| format!("v{version}"),
-                    ),
-                    cx,
-                )),
-        )
-        .row(
-            field()
-                .label(tr(lang, "settings.app.check"))
-                .description(tr(lang, "settings.app.check.desc"))
-                .keywords(&["update", "check", "github", "更新"])
+                .description(version_desc)
+                .keywords(&[
+                    "version", "release", "update", "check", "github", "版本", "更新",
+                ])
                 .child(
-                    h_flex().child(
-                        Button::new("check-app-update")
-                            .disabled(dev)
-                            .label(tr(lang, "settings.app.check"))
-                            .small()
-                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .outline()
-                            .loading(view.is_pending(&["app_update"]))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dispatch(UiAction::CheckAppUpdate, cx);
-                            })),
-                    ),
+                    h_flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_2()
+                        .when_some(app_version, |row, version| {
+                            row.child(muted(format!("v{version}"), cx))
+                        })
+                        .child(
+                            Button::new("check-app-update")
+                                .debug_selector(|| "check-app-update".into())
+                                .disabled(dev)
+                                .label(tr(lang, "settings.app.check"))
+                                .small()
+                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                .outline()
+                                .loading(view.is_pending(&["app_update"]))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dispatch(UiAction::CheckAppUpdate, cx);
+                                })),
+                        ),
                 ),
         )
         .when_some_row(view.state.app_update.clone(), |status| {
@@ -916,6 +892,7 @@ fn build_app_update_section(
                     .child(
                         h_flex().child(
                             Button::new("update-application")
+                                .debug_selector(|| "update-application".into())
                                 .disabled(dev)
                                 .label(tr(lang, "settings.app.update.download"))
                                 .small()
@@ -940,6 +917,7 @@ fn build_app_update_section(
                         .child(muted(i18n::fmt_pending_restart(lang, &version), cx))
                         .child(
                             Button::new("restart-application")
+                                .debug_selector(|| "restart-application".into())
                                 .label(tr(lang, "settings.app.restart"))
                                 .small()
                                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
@@ -1064,6 +1042,7 @@ fn build_system_section(
             field()
                 .debug_id("settings-helper")
                 .label(tr(lang, "settings.system.helper"))
+                .description(tr(lang, "settings.system.helper.desc"))
                 .keywords(&[
                     "helper",
                     "daemon",
@@ -1114,10 +1093,12 @@ fn build_system_section(
         .row(
             field()
                 .label(tr(lang, "settings.system.diagnostics"))
+                .description(tr(lang, "settings.system.diagnostics.desc"))
                 .keywords(&["diagnostics", "export", "logs", "诊断", "日志"])
                 .child(
                     h_flex().child(
                         Button::new("export-diagnostics")
+                            .debug_selector(|| "export-diagnostics".into())
                             .label(tr(lang, "settings.system.diagnostics.export"))
                             .small()
                             .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
@@ -1142,6 +1123,7 @@ fn build_system_section(
                 .child(
                     h_flex().child(
                         Button::new("export-application-settings")
+                            .debug_selector(|| "export-application-settings".into())
                             .label(tr(lang, "settings.system.settings_export.button"))
                             .small()
                             .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
@@ -1215,6 +1197,36 @@ fn build_system_section(
                                 })
                                 .detach();
                             })),
+                    ),
+                ),
+        )
+        .row(
+            field()
+                .debug_id("settings-reset-default")
+                .label(tr(lang, "settings.reset_default"))
+                .description(tr(lang, "settings.reset_default.desc"))
+                .keywords(&["reset", "default", "restore", "重置", "恢复默认"])
+                .child(
+                    h_flex().flex_wrap().justify_end().gap_2().children(
+                        [
+                            (
+                                SettingsScope::Appearance,
+                                tr(lang, "settings.reset.appearance"),
+                            ),
+                            (SettingsScope::Network, tr(lang, "settings.reset.network")),
+                            (SettingsScope::System, tr(lang, "settings.reset.system")),
+                        ]
+                        .map(|(scope, label)| {
+                            Button::new(format!("reset-scope-{scope:?}"))
+                                .debug_selector(move || format!("reset-scope-{scope:?}"))
+                                .label(label)
+                                .small()
+                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                .outline()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.confirm_reset_scope(scope, window, cx);
+                                }))
+                        }),
                     ),
                 ),
         );
