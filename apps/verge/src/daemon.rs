@@ -1537,14 +1537,20 @@ impl Backend {
             )
         })?;
         let bundle = discover_bundled_helper(&resources)?;
-        let mut installer = MacHelperInstaller::new(
-            ProcessRunner,
-            HelperInstallLayout::system(),
-            self.config.data_dir.join("helper-install"),
-            current_uid(),
-        )?;
+        let mut installer =
+            MacHelperInstaller::new(ProcessRunner, HelperInstallLayout::system(), current_uid())?;
         installer.install(&bundle)?;
-        Ok(self.helper_status())
+        match self.helper_status() {
+            status @ crate::domain::HelperStatus::Ready { .. } => Ok(status),
+            crate::domain::HelperStatus::Incompatible { message } => Err(AppError::new(
+                ErrorCode::PlatformFailed,
+                format!("helper installed but incompatible: {message}"),
+            )),
+            crate::domain::HelperStatus::NotInstalled => Err(AppError::new(
+                ErrorCode::PlatformFailed,
+                "helper installed but did not become ready",
+            )),
+        }
     }
 
     /// 卸载特权 helper：移除 LaunchDaemon 与二进制（提权脚本在 installer 内）。
@@ -1552,12 +1558,8 @@ impl Backend {
         if self.tun_lease.is_some() {
             self.stop_tun_after_failure()?;
         }
-        let mut installer = MacHelperInstaller::new(
-            ProcessRunner,
-            HelperInstallLayout::system(),
-            self.config.data_dir.join("helper-install"),
-            current_uid(),
-        )?;
+        let mut installer =
+            MacHelperInstaller::new(ProcessRunner, HelperInstallLayout::system(), current_uid())?;
         installer.uninstall()?;
         Ok(self.helper_status())
     }

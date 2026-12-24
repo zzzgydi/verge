@@ -10,6 +10,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use crate::domain::{AppError, ErrorCode};
@@ -20,6 +21,9 @@ use super::{CommandRunner, OSASCRIPT};
 pub const HELPER_LABEL: &str = "com.zzzgydi.verge.helper";
 pub const HELPER_SOCKET_PATH: &str = "/var/run/verge-helper.sock";
 const HELPER_BINARY_NAME: &str = "verge-helper";
+const HELPER_READY_TIMEOUT: Duration = Duration::from_secs(3);
+const HELPER_READY_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const HELPER_READY_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// 安装落点布局。生产环境用 `system()`；测试注入临时目录。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -105,21 +109,17 @@ pub fn current_uid() -> u32 {
 pub struct MacHelperInstaller<R> {
     runner: R,
     layout: HelperInstallLayout,
-    staging_dir: PathBuf,
     uid: u32,
+    socket_path: Option<PathBuf>,
+    ready_timeout: Duration,
+    poll_interval: Duration,
 }
 
 impl<R: CommandRunner> MacHelperInstaller<R> {
-    pub fn new(
-        runner: R,
-        layout: HelperInstallLayout,
-        staging_dir: PathBuf,
-        uid: u32,
-    ) -> Result<Self, AppError> {
+    pub fn new(runner: R, layout: HelperInstallLayout, uid: u32) -> Result<Self, AppError> {
         for (name, path) in [
             ("install dir", &layout.install_dir),
             ("launch daemons dir", &layout.daemons_dir),
-            ("staging dir", &staging_dir),
         ] {
             if !path.is_absolute() {
                 return Err(AppError::new(
@@ -128,35 +128,38 @@ impl<R: CommandRunner> MacHelperInstaller<R> {
                 ));
             }
         }
+        let socket_path =
+            (layout == HelperInstallLayout::system()).then(|| PathBuf::from(HELPER_SOCKET_PATH));
         Ok(Self {
             runner,
             layout,
-            staging_dir,
             uid,
+            socket_path,
+            ready_timeout: HELPER_READY_TIMEOUT,
+            poll_interval: HELPER_READY_POLL_INTERVAL,
         })
     }
 
-    /// 安装/修复：校验来源摘要 → 清理残留（bootout + 删旧文件，尽力而为）
-    /// → 提权安装（拷二进制、写 LaunchDaemon plist、bootstrap + kickstart）。
-    /// 安装脚本中途失败时回滚已完成的步骤。
+    /// 安装/修复：校验来源摘要 → 单次提权原子脚本（清残留 + 拷二进制与 plist +
+    /// 落盘后 root SHA-256 复核 + 内联写 plist + bootstrap + kickstart，
+    /// 失败时在同一特权会话内回滚）→ 有界轮询等待 socket 就绪。
     pub fn install(&mut self, bundle: &HelperBundle) -> Result<(), AppError> {
-        verify_bundle_source(bundle)?;
-        let staged_plist = self.stage_daemon_plist()?;
-        let cleanup = uninstall_script(&self.layout)?;
-        // 残留清理失败不阻塞安装（例如从未安装过时 bootout 必然失败）。
-        let _ = self.run_privileged(&cleanup);
-        let install = install_script(&self.layout, &bundle.binary, &staged_plist)?;
+        let expected_sha256 = verify_bundle_source(bundle)?;
+        let install = install_script(&self.layout, &bundle.binary, &expected_sha256, self.uid)?;
         if let Err(cause) = self.run_privileged(&install) {
-            return Err(match self.run_privileged(&cleanup) {
-                Ok(()) => AppError::new(
-                    ErrorCode::PlatformFailed,
-                    format!("helper install failed: {cause}; completed steps were rolled back"),
-                ),
-                Err(rollback) => AppError::new(
-                    ErrorCode::PlatformFailed,
-                    format!("helper install failed: {cause}; rollback failed: {rollback}"),
-                ),
-            });
+            if is_user_canceled(&cause) {
+                return Err(AppError::new(
+                    ErrorCode::PermissionDenied,
+                    format!("helper install canceled by user: {cause}"),
+                ));
+            }
+            return Err(AppError::new(
+                ErrorCode::PlatformFailed,
+                format!("helper install failed: {cause}"),
+            ));
+        }
+        if let Some(socket) = &self.socket_path {
+            wait_for_helper_ready(socket, self.ready_timeout, self.poll_interval)?;
         }
         Ok(())
     }
@@ -164,19 +167,6 @@ impl<R: CommandRunner> MacHelperInstaller<R> {
     /// 卸载：bootout LaunchDaemon、删除 plist 与二进制（同一条提权路径）。
     pub fn uninstall(&mut self) -> Result<(), AppError> {
         self.run_privileged(&uninstall_script(&self.layout)?)
-    }
-
-    /// 写 LaunchDaemon plist 到暂存目录（非特权），供提权脚本拷贝。
-    fn stage_daemon_plist(&self) -> Result<PathBuf, AppError> {
-        fs::create_dir_all(&self.staging_dir).map_err(storage_error)?;
-        let path = self.staging_dir.join(format!("{HELPER_LABEL}.plist"));
-        let content = daemon_plist(
-            &self.layout.helper_binary(),
-            Path::new(HELPER_SOCKET_PATH),
-            self.uid,
-        )?;
-        fs::write(&path, content).map_err(storage_error)?;
-        Ok(path)
     }
 
     /// 单条提权执行：委托给自由函数，保持与 helper 安装同一条提权路径。
@@ -210,14 +200,23 @@ pub fn run_privileged_script<R: CommandRunner>(
 }
 
 /// 校验来源二进制 SHA-256 与构建时记录值一致；不一致直接拒绝。
-fn verify_bundle_source(bundle: &HelperBundle) -> Result<(), AppError> {
-    let expected = bundle.expected_sha256.trim().to_ascii_lowercase();
-    if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+fn normalize_sha256_hex(raw: &str) -> Result<String, AppError> {
+    let expected = raw.trim().to_ascii_lowercase();
+    if expected.len() != 64
+        || !expected
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return Err(AppError::new(
             ErrorCode::ValidationFailed,
             "bundled helper digest is malformed (expected 64 hex characters)",
         ));
     }
+    Ok(expected)
+}
+
+fn verify_bundle_source(bundle: &HelperBundle) -> Result<String, AppError> {
+    let expected = normalize_sha256_hex(&bundle.expected_sha256)?;
     let bytes = fs::read(&bundle.binary).map_err(|error| {
         AppError::new(
             ErrorCode::PlatformFailed,
@@ -234,37 +233,159 @@ fn verify_bundle_source(bundle: &HelperBundle) -> Result<(), AppError> {
             format!("bundled helper SHA-256 mismatch: expected {expected}, got {actual}"),
         ));
     }
-    Ok(())
+    Ok(expected)
 }
 
-/// 安装脚本：固定命令模板，路径参数经 `shell_quote` 校验后单引号包裹。
+/// 在单条提权脚本内用安全单引号字面量直接写出 LaunchDaemon plist，不经过用户可写暂存目录。
+fn plist_write_command(helper: &Path, plist: &Path, uid: u32) -> Result<String, AppError> {
+    let uid_text = uid.to_string();
+    if uid_text.is_empty() || !uid_text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "helper uid must contain ASCII digits only",
+        ));
+    }
+    let content = daemon_plist(helper, Path::new(HELPER_SOCKET_PATH), uid)?;
+    let mut quoted_lines = Vec::new();
+    for line in content.lines() {
+        if line
+            .chars()
+            .any(|character| character.is_control() || character == '\'')
+        {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "generated LaunchDaemon plist contains unsafe characters",
+            ));
+        }
+        quoted_lines.push(format!("'{line}'"));
+    }
+    let quoted_plist = shell_quote(plist)?;
+    Ok(format!(
+        "/usr/bin/printf '%s\\n' {} > {quoted_plist}",
+        quoted_lines.join(" ")
+    ))
+}
+
+/// 原子安装脚本：固定命令模板，路径参数经 `shell_quote` 校验后单引号包裹。
+/// 在单次管理员授权内依次清理残留、拷贝二进制、设置 root:wheel 0755 权限、
+/// 由 root 用 `/usr/bin/shasum -a 256` 复核已落盘文件摘要、直接内联写入 plist、
+/// bootstrap + kickstart；任一安装步骤失败时在同一特权会话内删除落盘文件并退出非零。
 fn install_script(
     layout: &HelperInstallLayout,
     source: &Path,
-    staged_plist: &Path,
+    expected_sha256: &str,
+    uid: u32,
 ) -> Result<String, AppError> {
+    let expected = normalize_sha256_hex(expected_sha256)?;
     let helper = layout.helper_binary();
     let plist = layout.daemon_plist();
-    Ok([
-        format!("/bin/mkdir -p {}", shell_quote(&layout.install_dir)?),
+    let quoted_install_dir = shell_quote(&layout.install_dir)?;
+    let quoted_daemons_dir = shell_quote(&layout.daemons_dir)?;
+    let quoted_source = shell_quote(source)?;
+    let quoted_helper = shell_quote(&helper)?;
+    let quoted_plist = shell_quote(&plist)?;
+    let write_plist = plist_write_command(&helper, &plist, uid)?;
+    let install_steps = [
+        format!("/bin/mkdir -p {quoted_install_dir}"),
+        format!("/bin/mkdir -p {quoted_daemons_dir}"),
+        format!("/usr/bin/ditto {quoted_source} {quoted_helper}"),
+        format!("/usr/sbin/chown root:wheel {quoted_helper}"),
+        format!("/bin/chmod 755 {quoted_helper}"),
         format!(
-            "/usr/bin/ditto {} {}",
-            shell_quote(source)?,
-            shell_quote(&helper)?
+            "[ \"$(/usr/bin/shasum -a 256 {quoted_helper} | /usr/bin/cut -d ' ' -f 1)\" = '{expected}' ]"
         ),
-        format!("/usr/sbin/chown root:wheel {}", shell_quote(&helper)?),
-        format!("/bin/chmod 755 {}", shell_quote(&helper)?),
-        format!(
-            "/usr/bin/ditto {} {}",
-            shell_quote(staged_plist)?,
-            shell_quote(&plist)?
-        ),
-        format!("/usr/sbin/chown root:wheel {}", shell_quote(&plist)?),
-        format!("/bin/chmod 644 {}", shell_quote(&plist)?),
-        format!("/bin/launchctl bootstrap system {}", shell_quote(&plist)?),
+        write_plist,
+        format!("/usr/sbin/chown root:wheel {quoted_plist}"),
+        format!("/bin/chmod 644 {quoted_plist}"),
+        format!("/bin/launchctl bootstrap system {quoted_plist}"),
         format!("/bin/launchctl kickstart -k system/{HELPER_LABEL}"),
     ]
-    .join(" && "))
+    .join(" && ");
+    Ok(format!(
+        "/bin/launchctl bootout system/{HELPER_LABEL} || true; /bin/rm -f {quoted_plist} && /bin/rm -f {quoted_helper} && {{ {install_steps}; }} || {{ rc=$?; /bin/launchctl bootout system/{HELPER_LABEL} || true; /bin/rm -f {quoted_plist} {quoted_helper} || true; exit $rc; }}"
+    ))
+}
+
+fn is_user_canceled(error: &AppError) -> bool {
+    let lower = error.message.to_ascii_lowercase();
+    lower.contains("user canceled") || lower.contains("user cancelled") || lower.contains("-128")
+}
+
+enum ProbeOutcome {
+    Ready,
+    Pending(String),
+    DeadlineExceeded,
+}
+
+fn probe_helper_ready(socket: &Path, deadline: Instant) -> ProbeOutcome {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return ProbeOutcome::DeadlineExceeded;
+    }
+    let client =
+        super::MacHelperClient::new(socket).with_timeout(HELPER_READY_PROBE_TIMEOUT.min(remaining));
+    match client.tun_lease_readiness() {
+        super::HelperTunReadiness::Ready => {}
+        super::HelperTunReadiness::NotInstalled => {
+            return ProbeOutcome::Pending(format!(
+                "helper socket {} not ready yet",
+                socket.display()
+            ));
+        }
+        super::HelperTunReadiness::Incompatible => {
+            return ProbeOutcome::Pending("helper reported incompatible capabilities".into());
+        }
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return ProbeOutcome::DeadlineExceeded;
+    }
+    let client =
+        super::MacHelperClient::new(socket).with_timeout(HELPER_READY_PROBE_TIMEOUT.min(remaining));
+    match client.status() {
+        crate::domain::HelperStatus::Ready { .. } => ProbeOutcome::Ready,
+        crate::domain::HelperStatus::NotInstalled => {
+            ProbeOutcome::Pending(format!("helper socket {} not installed", socket.display()))
+        }
+        crate::domain::HelperStatus::Incompatible { message } => {
+            ProbeOutcome::Pending(format!("helper incompatible: {message}"))
+        }
+    }
+}
+
+fn wait_for_helper_ready(
+    socket: &Path,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> Result<(), AppError> {
+    let deadline = Instant::now() + timeout;
+    let mut last_reason = format!("helper socket {} did not become ready", socket.display());
+    loop {
+        match probe_helper_ready(socket, deadline) {
+            ProbeOutcome::Ready => return Ok(()),
+            ProbeOutcome::Pending(reason) => last_reason = reason,
+            ProbeOutcome::DeadlineExceeded => {
+                return Err(AppError::new(
+                    ErrorCode::PlatformFailed,
+                    format!(
+                        "helper did not become ready within {}ms: {last_reason}",
+                        timeout.as_millis()
+                    ),
+                ));
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(AppError::new(
+                ErrorCode::PlatformFailed,
+                format!(
+                    "helper did not become ready within {}ms: {last_reason}",
+                    timeout.as_millis()
+                ),
+            ));
+        }
+        std::thread::sleep(poll_interval.min(remaining));
+    }
 }
 
 /// 卸载/清理脚本：bootout 容忍“未加载”，文件删除幂等。
@@ -279,6 +400,12 @@ fn uninstall_script(layout: &HelperInstallLayout) -> Result<String, AppError> {
 /// LaunchDaemon plist：固定模板；label/socket/二进制路径来自常量与已校验路径，
 /// UID 为数值，均不接受用户输入。
 fn daemon_plist(helper: &Path, socket: &Path, uid: u32) -> Result<String, AppError> {
+    if socket != Path::new(HELPER_SOCKET_PATH) {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!("helper socket must be fixed trusted path {HELPER_SOCKET_PATH}"),
+        ));
+    }
     let helper = plist_value(helper)?;
     let socket = plist_value(socket)?;
     Ok(format!(
@@ -336,7 +463,7 @@ pub fn shell_quote(path: &Path) -> Result<String, AppError> {
     if !path.is_absolute()
         || value
             .chars()
-            .any(|character| character.is_control() || character == '\'')
+            .any(|character| character.is_control() || matches!(character, '\'' | '\\'))
     {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
@@ -346,19 +473,32 @@ pub fn shell_quote(path: &Path) -> Result<String, AppError> {
     Ok(format!("'{value}'"))
 }
 
-fn storage_error(error: impl std::fmt::Display) -> AppError {
-    AppError::new(ErrorCode::StorageFailed, error.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
         collections::VecDeque,
+        io::{BufRead, BufReader, Write},
+        os::unix::net::UnixListener,
         sync::atomic::{AtomicU64, Ordering},
         time::{SystemTime, UNIX_EPOCH},
     };
 
     use super::*;
+    use verge_helper_protocol::{HelperRequest, HelperResponse, PROTOCOL_VERSION};
+
+    impl<R: CommandRunner> MacHelperInstaller<R> {
+        fn with_readiness_probe(
+            mut self,
+            socket_path: PathBuf,
+            ready_timeout: Duration,
+            poll_interval: Duration,
+        ) -> Self {
+            self.socket_path = Some(socket_path);
+            self.ready_timeout = ready_timeout;
+            self.poll_interval = poll_interval;
+            self
+        }
+    }
 
     #[derive(Default)]
     struct FakeRunner {
@@ -389,9 +529,10 @@ mod tests {
                 .unwrap()
                 .as_nanos();
             let path = std::env::temp_dir().join(format!(
-                "verge-helper-install-{}-{nonce}-{}",
+                "vhi-{}-{}-{}",
                 std::process::id(),
-                TEST_DIRECTORY_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+                nonce % 1_000_000,
+                TEST_DIRECTORY_SEQUENCE.fetch_add(1, Ordering::Relaxed),
             ));
             fs::create_dir_all(&path).unwrap();
             Self(path)
@@ -421,7 +562,7 @@ mod tests {
     }
 
     fn make_installer(runner: FakeRunner, dir: &TestDir) -> MacHelperInstaller<FakeRunner> {
-        MacHelperInstaller::new(runner, layout_in(dir), dir.0.join("staging"), 501).unwrap()
+        MacHelperInstaller::new(runner, layout_in(dir), 501).unwrap()
     }
 
     fn privileged_scripts(runner: &FakeRunner) -> Vec<String> {
@@ -437,7 +578,7 @@ mod tests {
     }
 
     #[test]
-    fn install_runs_cleanup_then_privileged_install_with_admin_authorization() {
+    fn install_runs_cleanup_and_install_in_single_privileged_call() {
         let dir = TestDir::new();
         let bundle = bundle_in(&dir, b"verge-helper-binary");
         let mut installer = make_installer(FakeRunner::default(), &dir);
@@ -445,39 +586,98 @@ mod tests {
         installer.install(&bundle).unwrap();
 
         let scripts = privileged_scripts(&installer.runner);
-        assert_eq!(scripts.len(), 2);
-        for script in &scripts {
-            assert!(script.starts_with("do shell script \""));
-            assert!(script.ends_with("\" with administrator privileges"));
-        }
-        // 第一步：清理残留（bootout 容忍失败 + 幂等删除）。
-        assert!(scripts[0].contains(&format!("bootout system/{HELPER_LABEL}")));
-        assert!(scripts[0].contains("|| true;"));
-        // 第二步：完整安装序列。
-        let install = &scripts[1];
+        assert_eq!(scripts.len(), 1);
+        let install = &scripts[0];
+        assert!(install.starts_with("do shell script \""));
+        assert!(install.ends_with("\" with administrator privileges"));
         let helper = layout_in(&dir).helper_binary();
         let plist = layout_in(&dir).daemon_plist();
         for fragment in [
+            format!("/bin/launchctl bootout system/{HELPER_LABEL} || true;"),
+            format!("/bin/rm -f '{}'", plist.display()),
+            format!("/bin/rm -f '{}'", helper.display()),
             format!("/bin/mkdir -p '{}'", layout_in(&dir).install_dir.display()),
+            format!("/bin/mkdir -p '{}'", layout_in(&dir).daemons_dir.display()),
             format!("ditto '{}' '{}'", bundle.binary.display(), helper.display()),
             format!("/usr/sbin/chown root:wheel '{}'", helper.display()),
             format!("/bin/chmod 755 '{}'", helper.display()),
+            format!(
+                "/usr/bin/shasum -a 256 '{}' | /usr/bin/cut -d ' ' -f 1",
+                helper.display()
+            ),
+            format!("'{}'", bundle.expected_sha256),
+            "/usr/bin/printf '%s\\\\n'".to_owned(),
+            format!("<string>{HELPER_LABEL}</string>"),
+            format!("<string>{HELPER_SOCKET_PATH}</string>"),
+            format!("<string>{}</string>", helper.display()),
+            "<string>501</string>".to_owned(),
+            format!("> '{}'", plist.display()),
             format!("/bin/chmod 644 '{}'", plist.display()),
             format!("/bin/launchctl bootstrap system '{}'", plist.display()),
             format!("/bin/launchctl kickstart -k system/{HELPER_LABEL}"),
+            "|| { rc=$?;".to_owned(),
         ] {
             assert!(
                 install.contains(&fragment),
                 "install script misses {fragment}"
             );
         }
-        // 暂存 plist 内容：固定 label/socket + 当前用户 UID。
-        let staged =
-            fs::read_to_string(dir.0.join(format!("staging/{HELPER_LABEL}.plist"))).unwrap();
-        assert!(staged.contains(&format!("<string>{HELPER_LABEL}</string>")));
-        assert!(staged.contains(&format!("<string>{HELPER_SOCKET_PATH}</string>")));
-        assert!(staged.contains(&format!("<string>{}</string>", helper.display())));
-        assert!(staged.contains("<string>501</string>"));
+        // 落盘后 SHA-256 校验必须位于 chmod 755 之后、launchctl bootstrap 之前，彻底消除 TOCTOU。
+        let chmod_pos = install
+            .find(&format!("/bin/chmod 755 '{}'", helper.display()))
+            .unwrap();
+        let shasum_pos = install.find("/usr/bin/shasum -a 256").unwrap();
+        let plist_pos = install.find("/usr/bin/printf").unwrap();
+        let bootstrap_pos = install.find("/bin/launchctl bootstrap system").unwrap();
+        assert!(chmod_pos < shasum_pos && shasum_pos < plist_pos && plist_pos < bootstrap_pos);
+        // 绝不向用户可写目录写入任何暂存 plist。
+        assert!(!dir.0.join("staging").exists());
+    }
+
+    #[test]
+    fn post_install_shasum_and_inline_plist_script_executes_and_rolls_back_on_mismatch() {
+        let dir = TestDir::new();
+        let layout = layout_in(&dir);
+        let helper = layout.helper_binary();
+        let plist = layout.daemon_plist();
+        let source = dir.0.join("verge-helper");
+        fs::write(&source, b"authentic-helper-bytes").unwrap();
+        let expected = hex::encode(Sha256::digest(b"authentic-helper-bytes"));
+
+        let quoted_install_dir = shell_quote(&layout.install_dir).unwrap();
+        let quoted_daemons_dir = shell_quote(&layout.daemons_dir).unwrap();
+        let quoted_source = shell_quote(&source).unwrap();
+        let quoted_helper = shell_quote(&helper).unwrap();
+        let quoted_plist = shell_quote(&plist).unwrap();
+        let write_plist = plist_write_command(&helper, &plist, 501).unwrap();
+
+        // 1) 匹配摘要：落盘校验通过并直接写出完整合法 plist。
+        let ok_script = format!(
+            "{{ /bin/mkdir -p {quoted_install_dir} && /bin/mkdir -p {quoted_daemons_dir} && /usr/bin/ditto {quoted_source} {quoted_helper} && /bin/chmod 755 {quoted_helper} && [ \"$(/usr/bin/shasum -a 256 {quoted_helper} | /usr/bin/cut -d ' ' -f 1)\" = '{expected}' ] && {write_plist}; }} || {{ rc=$?; /bin/rm -f {quoted_plist} {quoted_helper} || true; exit $rc; }}"
+        );
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", &ok_script])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let written = fs::read_to_string(&plist).unwrap();
+        assert_eq!(
+            written,
+            daemon_plist(&helper, Path::new(HELPER_SOCKET_PATH), 501).unwrap()
+        );
+
+        // 2) 摘要不一致（模拟 TOCTOU 篡改）：立即删除已拷贝二进制与 plist 并返回非零。
+        fs::write(&source, b"tampered-helper-bytes").unwrap();
+        let bad_script = format!(
+            "{{ /bin/rm -f {quoted_plist} {quoted_helper} && /usr/bin/ditto {quoted_source} {quoted_helper} && /bin/chmod 755 {quoted_helper} && [ \"$(/usr/bin/shasum -a 256 {quoted_helper} | /usr/bin/cut -d ' ' -f 1)\" = '{expected}' ] && {write_plist}; }} || {{ rc=$?; /bin/rm -f {quoted_plist} {quoted_helper} || true; exit $rc; }}"
+        );
+        let bad_status = std::process::Command::new("/bin/sh")
+            .args(["-c", &bad_script])
+            .status()
+            .unwrap();
+        assert!(!bad_status.success());
+        assert!(!helper.exists(), "mismatched binary must be removed");
+        assert!(!plist.exists(), "plist must not be left behind on mismatch");
     }
 
     #[test]
@@ -504,47 +704,183 @@ mod tests {
     }
 
     #[test]
-    fn failed_install_rolls_back_completed_steps() {
+    fn canceled_install_does_not_prompt_second_time() {
         let dir = TestDir::new();
         let bundle = bundle_in(&dir, b"verge-helper-binary");
         let mut runner = FakeRunner::default();
-        runner.outputs.push_back(Ok(String::new())); // 残留清理
         runner.outputs.push_back(Err(AppError::new(
             ErrorCode::PlatformFailed,
-            "osascript: User canceled",
+            "osascript: User canceled. (-128)",
         )));
-        runner.outputs.push_back(Ok(String::new())); // 回滚
         let mut installer = make_installer(runner, &dir);
 
         let error = installer.install(&bundle).unwrap_err();
 
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
         assert!(error.message.contains("User canceled"));
-        assert!(error.message.contains("rolled back"));
         let scripts = privileged_scripts(&installer.runner);
-        assert_eq!(scripts.len(), 3);
-        assert!(scripts[2].contains("bootout"));
+        assert_eq!(scripts.len(), 1);
     }
 
     #[test]
-    fn rollback_failure_is_reported_in_the_error() {
+    fn failed_install_returns_error_without_second_privileged_prompt() {
         let dir = TestDir::new();
         let bundle = bundle_in(&dir, b"verge-helper-binary");
         let mut runner = FakeRunner::default();
-        runner.outputs.push_back(Ok(String::new()));
         runner.outputs.push_back(Err(AppError::new(
             ErrorCode::PlatformFailed,
             "install broke",
         )));
-        runner.outputs.push_back(Err(AppError::new(
-            ErrorCode::PlatformFailed,
-            "rollback broke",
-        )));
         let mut installer = make_installer(runner, &dir);
 
         let error = installer.install(&bundle).unwrap_err();
 
+        assert_eq!(error.code, ErrorCode::PlatformFailed);
         assert!(error.message.contains("install broke"));
-        assert!(error.message.contains("rollback failed: rollback broke"));
+        assert_eq!(privileged_scripts(&installer.runner).len(), 1);
+    }
+
+    #[test]
+    fn install_waits_for_helper_socket_to_become_ready() {
+        let dir = TestDir::new();
+        let bundle = bundle_in(&dir, b"verge-helper-binary");
+        let socket = dir.0.join("h.sock");
+        let server_socket = socket.clone();
+        let server = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            let listener = UnixListener::bind(&server_socket).unwrap();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                let request: HelperRequest = serde_json::from_str(&line).unwrap();
+                let response = match request {
+                    HelperRequest::GetCapabilities => HelperResponse::Capabilities {
+                        protocol_version: PROTOCOL_VERSION,
+                        tun_lifecycle: true,
+                        tun_fd_lease: true,
+                        system_proxy: true,
+                    },
+                    HelperRequest::Ping { protocol_version } => {
+                        HelperResponse::Pong { protocol_version }
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                serde_json::to_writer(&mut stream, &response).unwrap();
+                stream.write_all(b"\n").unwrap();
+            }
+        });
+        let mut installer = make_installer(FakeRunner::default(), &dir).with_readiness_probe(
+            socket.clone(),
+            Duration::from_secs(2),
+            Duration::from_millis(20),
+        );
+
+        installer.install(&bundle).unwrap();
+        server.join().unwrap();
+        assert!(socket.exists());
+    }
+
+    #[test]
+    fn install_returns_error_when_helper_never_becomes_ready_within_deadline() {
+        let dir = TestDir::new();
+        let bundle = bundle_in(&dir, b"verge-helper-binary");
+        let missing_socket = dir.0.join("never-created.sock");
+        let mut installer = make_installer(FakeRunner::default(), &dir).with_readiness_probe(
+            missing_socket,
+            Duration::from_millis(120),
+            Duration::from_millis(20),
+        );
+
+        let started = Instant::now();
+        let error = installer.install(&bundle).unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(error.code, ErrorCode::PlatformFailed);
+        assert!(error.message.contains("did not become ready"));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "readiness timeout must stay strictly bounded, elapsed={elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn install_bounds_stalled_helper_probe_and_reports_error() {
+        let dir = TestDir::new();
+        let bundle = bundle_in(&dir, b"verge-helper-binary");
+        let socket = dir.0.join("stalled.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            // Accept one connection and intentionally stall without replying.
+            if let Ok((_stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_millis(600));
+            }
+        });
+        let mut installer = make_installer(FakeRunner::default(), &dir).with_readiness_probe(
+            socket,
+            Duration::from_millis(200),
+            Duration::from_millis(20),
+        );
+
+        let started = Instant::now();
+        let error = installer.install(&bundle).unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(error.code, ErrorCode::PlatformFailed);
+        assert!(error.message.contains("did not become ready"));
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "stalled helper socket must not exceed deadline via 2s default timeout, elapsed={elapsed:?}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn install_returns_error_when_helper_reports_incompatible_capabilities() {
+        let dir = TestDir::new();
+        let bundle = bundle_in(&dir, b"verge-helper-binary");
+        let socket = dir.0.join("incompat.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let server = std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut line = String::new();
+                        if BufReader::new(stream.try_clone().unwrap())
+                            .read_line(&mut line)
+                            .is_ok()
+                        {
+                            let response = HelperResponse::Capabilities {
+                                protocol_version: PROTOCOL_VERSION,
+                                tun_lifecycle: true,
+                                tun_fd_lease: false,
+                                system_proxy: true,
+                            };
+                            let _ = serde_json::to_writer(&mut stream, &response);
+                            let _ = stream.write_all(b"\n");
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let mut installer = make_installer(FakeRunner::default(), &dir).with_readiness_probe(
+            socket,
+            Duration::from_millis(120),
+            Duration::from_millis(20),
+        );
+
+        let error = installer.install(&bundle).unwrap_err();
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        assert_eq!(error.code, ErrorCode::PlatformFailed);
+        assert!(error.message.contains("incompatible"));
     }
 
     #[test]
@@ -573,10 +909,7 @@ mod tests {
         let error = installer.install(&bundle).unwrap_err();
 
         assert_eq!(error.code, ErrorCode::InvalidInput);
-        // 只有一次残留清理调用（失败发生在安装脚本构造阶段）；不含注入内容。
-        let scripts = privileged_scripts(&installer.runner);
-        assert_eq!(scripts.len(), 1);
-        assert!(!scripts[0].contains("evil"));
+        assert!(installer.runner.calls.is_empty());
     }
 
     #[test]
@@ -608,8 +941,7 @@ mod tests {
             install_dir: PathBuf::from("relative"),
             ..layout_in(&dir)
         };
-        let result =
-            MacHelperInstaller::new(FakeRunner::default(), layout, dir.0.join("staging"), 501);
+        let result = MacHelperInstaller::new(FakeRunner::default(), layout, 501);
         assert_eq!(
             result.err().map(|error| error.code),
             Some(ErrorCode::InvalidInput)

@@ -50,6 +50,20 @@ fn restore_selections(engine: &mut Engine, baseline: &RuntimeBaseline) -> Result
     runtime_matches(engine, baseline)
 }
 
+fn localize_tun_config_error(lang: crate::i18n::Lang, error: AppError) -> AppError {
+    if error.code != ErrorCode::ValidationFailed {
+        return error;
+    }
+    for key in ["tun.error.dns_required", "tun.error.fake_ip_range"] {
+        if error.message == crate::i18n::tr(crate::i18n::Lang::ZhCn, key)
+            || error.message == crate::i18n::tr(crate::i18n::Lang::En, key)
+        {
+            return AppError::new(error.code, crate::i18n::tr(lang, key));
+        }
+    }
+    error
+}
+
 impl Backend {
     pub(super) fn set_tun_network(
         &mut self,
@@ -115,6 +129,26 @@ impl Backend {
     }
 
     fn enable_tun(&mut self, settings: &NetworkSettings) -> Result<(), AppError> {
+        let lang = crate::i18n::Lang::from_code(&self.settings.get().language);
+        match self.helper_status() {
+            crate::domain::HelperStatus::Ready { .. } => {}
+            crate::domain::HelperStatus::NotInstalled => {
+                return Err(AppError::new(
+                    ErrorCode::PlatformFailed,
+                    crate::i18n::tr(lang, "tun.error.helper_not_installed"),
+                ));
+            }
+            crate::domain::HelperStatus::Incompatible { message } => {
+                return Err(AppError::new(
+                    ErrorCode::PlatformFailed,
+                    crate::i18n::fmt(
+                        lang,
+                        "tun.error.helper_incompatible",
+                        &[("message", &message)],
+                    ),
+                ));
+            }
+        }
         let selected = self
             .profiles
             .selected()
@@ -143,7 +177,7 @@ impl Backend {
             )
         });
         self.profiles.set_tun_device(None);
-        let candidate = candidate?;
+        let candidate = candidate.map_err(|error| localize_tun_config_error(lang, error))?;
         self.engine
             .as_ref()
             .unwrap()

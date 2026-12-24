@@ -1370,10 +1370,19 @@ fn profile_resource_stats(
         ))
 }
 
+fn routes_column_dimmed(state: &crate::ui::UiState) -> bool {
+    state.mode == Some(RunMode::Direct)
+        || (!state.system_proxy_enabled()
+            && !state
+                .network_settings
+                .as_ref()
+                .is_some_and(|network| network.tun_enabled))
+}
+
 fn routes_column(view: &MainView, groups: &[&ProxyGroup], cx: &mut Context<MainView>) -> Div {
     let lang = view.lang();
     let dark = cx.theme().is_dark();
-    let dimmed = view.state.mode == Some(RunMode::Direct) || !view.state.system_proxy_enabled();
+    let dimmed = routes_column_dimmed(&view.state);
     let card_border = cx.theme().border.opacity(if dark { 0.75 } else { 0.85 });
 
     let mut rows = v_flex().min_w_0().gap(px(6.));
@@ -1741,5 +1750,74 @@ fn test_all_rail_button(
                 false,
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::routes_column_dimmed;
+    use crate::domain::{
+        AutoProxyState, NetworkSettings, ProxyEndpoint, ProxyProtocolState, RunMode,
+        RuntimeSettings, SystemProxyServiceState, SystemProxyState,
+    };
+    use crate::ui::UiState;
+
+    fn enabled_system_proxy_state() -> (RuntimeSettings, SystemProxyState) {
+        let endpoint = ProxyEndpoint::new("127.0.0.1", 7897).unwrap();
+        let protocol = ProxyProtocolState {
+            enabled: true,
+            endpoint: endpoint.clone(),
+        };
+        let runtime = RuntimeSettings {
+            system_proxy_services: vec!["Wi-Fi".into()],
+            system_proxy_endpoint: endpoint,
+            system_proxy_socks_endpoint: Some(protocol.endpoint.clone()),
+            system_proxy_unified: true,
+        };
+        let proxy = SystemProxyState {
+            services: vec![SystemProxyServiceState {
+                service: "Wi-Fi".into(),
+                web: protocol.clone(),
+                secure_web: protocol.clone(),
+                socks: protocol,
+                auto_proxy: AutoProxyState {
+                    enabled: false,
+                    url: None,
+                },
+                bypass: vec![],
+            }],
+            recovery_pending: false,
+        };
+        (runtime, proxy)
+    }
+
+    #[test]
+    fn routes_column_stays_bright_when_only_tun_is_enabled() {
+        let mut state = UiState::default();
+        state.mode = Some(RunMode::Rule);
+        state.network_settings = Some(NetworkSettings {
+            tun_enabled: false,
+            ..NetworkSettings::default()
+        });
+        assert!(routes_column_dimmed(&state));
+
+        state.network_settings = Some(NetworkSettings {
+            tun_enabled: true,
+            ..NetworkSettings::default()
+        });
+        assert!(!routes_column_dimmed(&state));
+
+        state.mode = Some(RunMode::Direct);
+        assert!(routes_column_dimmed(&state));
+
+        let (runtime, proxy) = enabled_system_proxy_state();
+        state.mode = Some(RunMode::Rule);
+        state.runtime_settings = Some(runtime);
+        state.system_proxy = Some(proxy);
+        state.network_settings = Some(NetworkSettings {
+            tun_enabled: false,
+            ..NetworkSettings::default()
+        });
+        assert!(!routes_column_dimmed(&state));
     }
 }

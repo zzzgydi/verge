@@ -18,10 +18,12 @@ pub(super) fn load(
         return Ok(None);
     }
     let invalid = |_| AppError::new(ErrorCode::StorageFailed, "invalid network settings file");
-    let mut value: Value = serde_yaml::from_slice(&fs::read(path).map_err(storage_error)?)
-        .map_err(invalid)?;
+    let mut value: Value =
+        serde_yaml::from_slice(&fs::read(path).map_err(storage_error)?).map_err(invalid)?;
     // The single-device preview never opted into tailnet-wide routing.
-    if let Some(ts) = value.get_mut("settings").and_then(|s| s.get_mut("tailscale"))
+    if let Some(ts) = value
+        .get_mut("settings")
+        .and_then(|s| s.get_mut("tailscale"))
         .and_then(Value::as_mapping_mut)
         && ts.remove("target").is_some()
     {
@@ -77,7 +79,7 @@ impl FileProfileStore {
                 .get("allow-lan")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            settings.ipv6 = value.get("ipv6").and_then(Value::as_bool).unwrap_or(false);
+            settings.ipv6 = value.get("ipv6").and_then(Value::as_bool).unwrap_or(true);
             settings.unified_delay = value
                 .get("unified-delay")
                 .and_then(Value::as_bool)
@@ -249,7 +251,7 @@ impl FileProfileStore {
                 if dns.and_then(|v| v.get("enable")).and_then(Value::as_bool) != Some(true) {
                     return Err(AppError::new(
                         ErrorCode::ValidationFailed,
-                        "Enable DNS before using TUN",
+                        crate::i18n::tr(crate::i18n::Lang::ZhCn, "tun.error.dns_required"),
                     ));
                 }
                 if dns
@@ -259,7 +261,7 @@ impl FileProfileStore {
                 {
                     return Err(AppError::new(
                         ErrorCode::ValidationFailed,
-                        "TUN requires fake-ip-range 198.18.0.1/16",
+                        crate::i18n::tr(crate::i18n::Lang::ZhCn, "tun.error.fake_ip_range"),
                     ));
                 }
             }
@@ -393,23 +395,35 @@ mod tests {
         let mut store = FileProfileStore::open(&directory.0).unwrap();
         let mut settings = CoreNetworkSettings {
             dns_override: true,
-            dns_yaml: "enable: true\nnameserver: [1.1.1.1]\nnameserver-policy: {corp.example: 10.0.0.1}\n".into(),
+            dns_yaml:
+                "enable: true\nnameserver: [1.1.1.1]\nnameserver-policy: {corp.example: 10.0.0.1}\n"
+                    .into(),
             ..Default::default()
         };
         *settings.tailscale = crate::domain::TailscaleSettings::from_inputs(
-            "office", "10.2.0.0/16,fd99::/64", "100.75.0.1"
-        ).unwrap();
+            "office",
+            "10.2.0.0/16,fd99::/64",
+            "100.75.0.1",
+        )
+        .unwrap();
         settings.tailscale.route_ips = false;
         store.set_network_override(Some(settings.clone())).unwrap();
-        let source: Value = serde_yaml::from_str("dns: {enable: false}\nrules: ['MATCH,DIRECT']").unwrap();
+        let source: Value =
+            serde_yaml::from_str("dns: {enable: false}\nrules: ['MATCH,DIRECT']").unwrap();
         let result = store.apply_network(source.clone()).unwrap();
         let dns = &result["dns"]["nameserver-policy"];
         assert_eq!(dns["+.ts.net"], "tailscale://Verge-Tailscale");
         assert_eq!(dns["corp.example"], "10.0.0.1");
         assert_eq!(result["proxies"][0]["accept-routes"], true);
         assert_eq!(result["proxies"][0]["exit-node"], "100.75.0.1");
-        assert_eq!(result["rules"][1], "IP-CIDR,10.2.0.0/16,Verge-Tailscale,no-resolve");
-        assert_eq!(result["rules"][2], "IP-CIDR6,fd99::/64,Verge-Tailscale,no-resolve");
+        assert_eq!(
+            result["rules"][1],
+            "IP-CIDR,10.2.0.0/16,Verge-Tailscale,no-resolve"
+        );
+        assert_eq!(
+            result["rules"][2],
+            "IP-CIDR6,fd99::/64,Verge-Tailscale,no-resolve"
+        );
         assert_eq!(result["rules"][3], "MATCH,DIRECT");
         settings.tailscale.magic_dns = false;
         settings.tailscale.subnets.clear();
@@ -435,12 +449,8 @@ mod tests {
         let mut settings = CoreNetworkSettings::default();
         store.set_network_override(Some(settings.clone())).unwrap();
         let before = store.merged_yaml(&id).unwrap();
-        *settings.tailscale = crate::domain::TailscaleSettings::from_inputs(
-            "office",
-            "",
-            "",
-        )
-        .unwrap();
+        *settings.tailscale =
+            crate::domain::TailscaleSettings::from_inputs("office", "", "").unwrap();
         store.set_network_override(Some(settings.clone())).unwrap();
         let mut store = FileProfileStore::open(&directory.0).unwrap();
         let yaml = store.merged_yaml(&id).unwrap();
@@ -559,5 +569,39 @@ mod tests {
             Some("127.0.0.1:9097")
         );
         assert_eq!(value["secret"].as_str(), Some("test-external-secret"));
+    }
+
+    #[test]
+    fn missing_ipv6_matches_mihomo_default_and_tun_dns_errors_are_actionable() {
+        let directory = TestDir::new("ipv6-default-and-tun-dns");
+        let mut store = FileProfileStore::open(&directory.0).unwrap();
+        store.set_internal_socket(directory.0.join("controller.sock"));
+        let id = ProfileId::parse("daily").unwrap();
+        let source = "mixed-port: 7890\ndns: {enable: false}\nrules: ['MATCH,DIRECT']\n";
+        store
+            .import(profile("daily", UpdatePolicy::Manual), source)
+            .unwrap();
+        store.select(&id).unwrap();
+        assert!(store.network_settings().unwrap().ipv6);
+
+        let controller = "127.0.0.1:9090".parse().unwrap();
+        store.set_tun_device(Some(("utun8".into(), true)));
+        let dns_err = store
+            .materialize_runtime(&id, controller, "test")
+            .unwrap_err();
+        assert_eq!(dns_err.code, ErrorCode::ValidationFailed);
+        assert!(dns_err.message.contains("DNS 覆写"));
+
+        let bad_fake_ip = "mixed-port: 7890\ndns: {enable: true, fake-ip-range: 10.0.0.1/8}\nrules: ['MATCH,DIRECT']\n";
+        let bad_id = ProfileId::parse("bad-fake-ip").unwrap();
+        store
+            .import(profile("bad-fake-ip", UpdatePolicy::Manual), bad_fake_ip)
+            .unwrap();
+        let range_err = store
+            .materialize_runtime(&bad_id, controller, "test")
+            .unwrap_err();
+        assert_eq!(range_err.code, ErrorCode::ValidationFailed);
+        assert!(range_err.message.contains("198.18.0.1/16"));
+        assert!(range_err.message.contains("DNS 覆写"));
     }
 }

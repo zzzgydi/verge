@@ -1,8 +1,8 @@
 mod tun;
 pub(crate) use tun::TunLease;
+mod network_context;
 mod pac;
 mod proxy_snapshot;
-mod network_context;
 pub use network_context::{MacNetworkContextProvider, NetworkContextProvider};
 #[cfg(unix)]
 mod rotating_log;
@@ -111,6 +111,7 @@ const OSASCRIPT: &str = "/usr/bin/osascript";
 
 pub struct MacHelperClient {
     socket: PathBuf,
+    timeout: std::time::Duration,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -124,7 +125,13 @@ impl MacHelperClient {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
             socket: socket.into(),
+            timeout: std::time::Duration::from_secs(2),
         }
+    }
+
+    pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     pub fn status(&self) -> HelperStatus {
@@ -233,8 +240,8 @@ impl MacHelperClient {
 
     fn exchange(&self, request: &HelperRequest) -> io::Result<HelperResponse> {
         let mut stream = UnixStream::connect(&self.socket)?;
-        stream.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
-        stream.set_write_timeout(Some(std::time::Duration::from_secs(2)))?;
+        stream.set_read_timeout(Some(self.timeout))?;
+        stream.set_write_timeout(Some(self.timeout))?;
         serde_json::to_writer(&mut stream, request)?;
         stream.write_all(b"\n")?;
         let mut response = String::new();
