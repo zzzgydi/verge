@@ -2,7 +2,9 @@
 name = "verge-helper-protocol"
 version = "0.1.0"
 edition = "2024"
-license = "GPL-3.0"
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 publish = false
 
 [dependencies]

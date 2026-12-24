@@ -14,8 +14,14 @@ logs
 *.sln
 *.sw?
 
+# Local secrets & signing material
+.env
+.env.*
+*.p12
+*.pem
+*.key
+
 target/
 dist/
 
 .cache/
-apps/verge-gpui/scripts/benchmark/
