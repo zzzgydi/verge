@@ -271,10 +271,16 @@ fn search_keeps_connection_actions_bound_to_filtered_rows_and_live_updates(
             vec![0]
         )
     });
-    let clear = cx.debug_bounds("clear-connections-filter").unwrap();
-    let toolbar = cx.debug_bounds("connections-filters").unwrap();
-    assert!(clear.right() <= toolbar.right() + px(1.));
-    cx.simulate_click(clear.center(), Modifiers::default());
+    assert!(
+        cx.debug_bounds("clear-connections-filter").is_none(),
+        "connections toolbar must not render a standalone Clear button"
+    );
+    assert!(cx.debug_bounds("connections-filters").is_some());
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            super::clear(v, Page::Connections, window, cx);
+        });
+    });
     cx.run_until_parked();
     cx.update(|_, cx| {
         let v = view.read(cx);

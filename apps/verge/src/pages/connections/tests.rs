@@ -1661,3 +1661,577 @@ fn topbar_search_width_and_summary_strip_fit_without_clipping(cx: &mut TestAppCo
         );
     }
 }
+
+fn simulate_double_click(cx: &mut VisualTestContext, position: Point<Pixels>) {
+    cx.simulate_click(position, Modifiers::default());
+    cx.simulate_event(MouseDownEvent {
+        position,
+        modifiers: Modifiers::default(),
+        button: MouseButton::Left,
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_event(MouseUpEvent {
+        position,
+        modifiers: Modifiers::default(),
+        button: MouseButton::Left,
+        click_count: 2,
+    });
+    cx.run_until_parked();
+}
+
+fn simulate_rapid_cross_row_click(
+    cx: &mut VisualTestContext,
+    first: Point<Pixels>,
+    second: Point<Pixels>,
+) {
+    cx.simulate_click(first, Modifiers::default());
+    cx.simulate_event(MouseDownEvent {
+        position: second,
+        modifiers: Modifiers::default(),
+        button: MouseButton::Left,
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_event(MouseUpEvent {
+        position: second,
+        modifiers: Modifiers::default(),
+        button: MouseButton::Left,
+        click_count: 2,
+    });
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn grouped_child_dividers_group_header_metric_order_and_no_filter_clear_button(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::Root;
+    use std::{cell::RefCell, rc::Rc};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder: Rc<RefCell<Option<Entity<MainView>>>> = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1280.), px(800.)));
+    cx.update(|window, _| window.activate_window());
+
+    let snap = Arc::new(ConnectionSnapshot {
+        connections: vec![
+            Connection {
+                id: "c1".into(),
+                host: "api.openai.com".into(),
+                destination: "104.18.0.1:443".into(),
+                network: "tcp".into(),
+                process: "Arc".into(),
+                chains: vec!["JP-01".into(), "Proxy".into()],
+                rule: "DomainSuffix".into(),
+                rule_payload: "openai.com".into(),
+                upload: 20_000,
+                download: 2_000_000,
+                start: "2026-12-23T00:00:00Z".into(),
+                ..Default::default()
+            },
+            Connection {
+                id: "c2".into(),
+                host: "api.openai.com".into(),
+                destination: "104.18.0.2:443".into(),
+                network: "tcp".into(),
+                process: "Arc".into(),
+                chains: vec!["JP-01".into(), "Proxy".into()],
+                rule: "DomainSuffix".into(),
+                rule_payload: "openai.com".into(),
+                upload: 10_000,
+                download: 700_000,
+                start: "2026-12-23T00:00:01Z".into(),
+                ..Default::default()
+            },
+            Connection {
+                id: "d1".into(),
+                host: "cdn.local.test".into(),
+                destination: "192.168.1.5:80".into(),
+                network: "tcp".into(),
+                process: "Safari".into(),
+                chains: vec!["DIRECT".into()],
+                rule: "Match".into(),
+                upload: 1_000,
+                download: 50_000,
+                start: "2026-12-23T00:00:02Z".into(),
+                ..Default::default()
+            },
+        ],
+        connection_count: 3,
+        upload_total: 31_000,
+        download_total: 2_750_000,
+    });
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Connections;
+            v.state.connections = Some(snap.clone());
+            v.sync_connections(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // 1) All three Radar grouping modes share indented horizontal child dividers and
+    //    display cumulative traffic to the left of the share percentage + progress bar.
+    for mode in [
+        RadarGroupBy::Host,
+        RadarGroupBy::Chain,
+        RadarGroupBy::Process,
+    ] {
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.set_connections_radar_group_by(mode, cx);
+                v.set_all_connection_groups_expanded(true, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        let traffic = cx
+            .debug_bounds("connection-group-traffic-0")
+            .expect("group header traffic must render");
+        let share = cx
+            .debug_bounds("connection-group-share-0")
+            .expect("group header share bar must render");
+        let pin = cx
+            .debug_bounds("pin-connection-group-0")
+            .expect("group header pin button must render");
+        assert!(
+            traffic.right() <= share.left(),
+            "cumulative traffic must appear to the left of percentage+progress bar in {mode:?}: {traffic:?} vs {share:?}"
+        );
+        assert!(
+            share.right() <= pin.left(),
+            "percentage+progress bar must appear to the left of action buttons in {mode:?}: {share:?} vs {pin:?}"
+        );
+
+        for (child_selector, divider_selector) in [
+            ("connection-child-c1", "connection-child-divider-c1"),
+            ("connection-child-c2", "connection-child-divider-c2"),
+        ] {
+            let child_row = cx
+                .debug_bounds(child_selector)
+                .expect("expanded child row must render");
+            let divider = cx
+                .debug_bounds(divider_selector)
+                .expect("expanded child row must render indented horizontal hairline");
+            assert!(
+                (divider.left() - (child_row.left() + px(cards::GROUP_CHILD_INDENT))).abs()
+                    <= px(1.),
+                "child divider must be inset by GROUP_CHILD_INDENT in {mode:?}: {child_row:?} vs {divider:?}"
+            );
+            assert!(
+                (divider.size.height - px(1.)).abs() <= px(0.5),
+                "child divider must be a 1px horizontal hairline in {mode:?}: {divider:?}"
+            );
+        }
+    }
+
+    // 2) Activating filters must not render a standalone Clear button on the secondary toolbar.
+    let proxy_pill = cx.debug_bounds("connections-outbound-proxy").unwrap();
+    cx.simulate_click(proxy_pill.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(view.read(cx).filters.active(Page::Connections));
+    });
+    assert!(
+        cx.debug_bounds("clear-connections-filter").is_none(),
+        "connections filter bar must not render a standalone Clear button"
+    );
+}
+
+#[gpui_kit::test]
+fn double_clicking_connection_rows_toggles_inspector_across_grouped_stream_and_table_views(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::RuntimeCommand;
+    use crate::ui::UiRequest;
+    use gpui_kit::component::Root;
+    use std::{cell::RefCell, rc::Rc};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder: Rc<RefCell<Option<Entity<MainView>>>> = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1280.), px(800.)));
+    cx.update(|window, _| window.activate_window());
+
+    let snap = Arc::new(ConnectionSnapshot {
+        connections: vec![
+            Connection {
+                id: "c1".into(),
+                host: "api.github.com".into(),
+                destination: "140.82.113.6:443".into(),
+                network: "tcp".into(),
+                process: "git".into(),
+                chains: vec!["HK-01".into(), "Proxy".into()],
+                rule: "DomainSuffix".into(),
+                rule_payload: "github.com".into(),
+                upload: 300,
+                download: 1200,
+                start: "2026-12-23T00:00:00Z".into(),
+                ..Default::default()
+            },
+            Connection {
+                id: "c2".into(),
+                host: "api.github.com".into(),
+                destination: "140.82.113.7:443".into(),
+                network: "tcp".into(),
+                process: "curl".into(),
+                chains: vec!["HK-01".into(), "Proxy".into()],
+                rule: "DomainSuffix".into(),
+                rule_payload: "github.com".into(),
+                upload: 100,
+                download: 400,
+                start: "2026-12-23T00:00:02Z".into(),
+                ..Default::default()
+            },
+        ],
+        connection_count: 2,
+        upload_total: 400,
+        download_total: 1600,
+    });
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Connections;
+            v.state.connections = Some(snap.clone());
+            v.sync_connections(cx);
+            v.set_all_connection_groups_expanded(true, cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // 1) Grouped child rows (Radar view):
+    //    Inspector starts open on Group 0; double-clicking child c1 switches to c1 and keeps open.
+    let child_c1 = cx.debug_bounds("connection-child-c1").unwrap();
+    simulate_double_click(cx, child_c1.center());
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.connections_inspector.is_effectively_open());
+        assert_eq!(
+            v.connections_table.read(cx).delegate().selected,
+            Some(ConnectionSelection::Connection("c1".into()))
+        );
+    });
+    assert!(
+        cx.debug_bounds("connections-inspector-connection")
+            .is_some()
+    );
+
+    // Double-clicking the already-displayed child c1 collapses the inspector.
+    let child_c1 = cx.debug_bounds("connection-child-c1").unwrap();
+    simulate_double_click(cx, child_c1.center());
+    cx.update(|_, cx| {
+        assert!(!view.read(cx).connections_inspector.is_effectively_open());
+    });
+    assert!(cx.debug_bounds("connections-inspector").is_none());
+
+    // Double-clicking child c2 while collapsed selects c2 and opens the inspector.
+    let child_c2 = cx.debug_bounds("connection-child-c2").unwrap();
+    simulate_double_click(cx, child_c2.center());
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.connections_inspector.is_effectively_open());
+        assert_eq!(
+            v.connections_table.read(cx).delegate().selected,
+            Some(ConnectionSelection::Connection("c2".into()))
+        );
+    });
+    assert!(
+        cx.debug_bounds("connections-inspector-connection")
+            .is_some()
+    );
+
+    // Double-clicking a different child c1 while inspector is open on c2 switches to c1 without closing.
+    let child_c1 = cx.debug_bounds("connection-child-c1").unwrap();
+    simulate_double_click(cx, child_c1.center());
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.connections_inspector.is_effectively_open());
+        assert_eq!(
+            v.connections_table.read(cx).delegate().selected,
+            Some(ConnectionSelection::Connection("c1".into()))
+        );
+    });
+
+    // 2) Flat Stream view rows:
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_connections_group_by(ConnectionGroupBy::None, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // Inspector is open on c1; double-clicking row 0 (c1) collapses it.
+    let stream_row_0 = cx.debug_bounds("connection-row-0").unwrap();
+    simulate_double_click(cx, stream_row_0.center());
+    cx.update(|_, cx| {
+        assert!(!view.read(cx).connections_inspector.is_effectively_open());
+    });
+
+    // Double-clicking row 1 (c2) opens inspector on c2.
+    let stream_row_1 = cx.debug_bounds("connection-row-1").unwrap();
+    simulate_double_click(cx, stream_row_1.center());
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.connections_inspector.is_effectively_open());
+        assert_eq!(
+            v.connections_table.read(cx).delegate().selected,
+            Some(ConnectionSelection::Connection("c2".into()))
+        );
+    });
+
+    // Double-clicking row 0 (c1) while open on c2 switches to c1 and stays open.
+    let stream_row_0 = cx.debug_bounds("connection-row-0").unwrap();
+    simulate_double_click(cx, stream_row_0.center());
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.connections_inspector.is_effectively_open());
+        assert_eq!(
+            v.connections_table.read(cx).delegate().selected,
+            Some(ConnectionSelection::Connection("c1".into()))
+        );
+    });
+
+    // 3) Table view rows:
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_connections_layout(ConnectionLayout::Table, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // Inspector is open on c1; double-clicking table row 0 collapses it without opening a sheet.
+    let table_row_0 = cx.debug_bounds("connection-table-row-0").unwrap();
+    simulate_double_click(cx, table_row_0.center());
+    cx.update(|window, cx| {
+        assert!(!view.read(cx).connections_inspector.is_effectively_open());
+        assert!(!window.has_active_sheet(cx));
+    });
+
+    // Double-clicking table row 1 (c2) selects c2 and opens the docked inspector without a sheet.
+    let table_row_1 = cx.debug_bounds("connection-table-row-1").unwrap();
+    simulate_double_click(cx, table_row_1.center());
+    cx.update(|window, cx| {
+        let v = view.read(cx);
+        assert!(v.connections_inspector.is_effectively_open());
+        assert_eq!(
+            v.connections_table.read(cx).delegate().selected,
+            Some(ConnectionSelection::Connection("c2".into()))
+        );
+        assert!(!window.has_active_sheet(cx));
+    });
+
+    // Double-clicking table row 0 (c1) while open on c2 switches to c1 and keeps inspector open.
+    let table_row_0 = cx.debug_bounds("connection-table-row-0").unwrap();
+    simulate_double_click(cx, table_row_0.center());
+    cx.update(|window, cx| {
+        let v = view.read(cx);
+        assert!(v.connections_inspector.is_effectively_open());
+        assert_eq!(
+            v.connections_table.read(cx).delegate().selected,
+            Some(ConnectionSelection::Connection("c1".into()))
+        );
+        assert!(!window.has_active_sheet(cx));
+    });
+
+    // Clicking the row-end Close button still dispatches CloseConnection without toggling inspector.
+    cx.update(|_, cx| {
+        let table = view.read(cx).connections_table.clone();
+        table.update(cx, |table, cx| table.scroll_to_col(8, cx));
+    });
+    cx.run_until_parked();
+    let close_btn = cx.debug_bounds("close-connection-0").unwrap();
+    cx.simulate_click(close_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(rx.try_iter().any(|env| matches!(
+        env.request,
+        UiRequest::Runtime(RuntimeCommand::CloseConnection { id }) if id == "c1"
+    )));
+    cx.update(|_, cx| {
+        assert!(view.read(cx).connections_inspector.is_effectively_open());
+    });
+}
+
+#[gpui_kit::test]
+fn rapid_cross_row_clicks_do_not_trigger_double_click_inspector_toggle(cx: &mut TestAppContext) {
+    use gpui_kit::component::Root;
+    use std::{cell::RefCell, rc::Rc};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder: Rc<RefCell<Option<Entity<MainView>>>> = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1280.), px(800.)));
+    cx.update(|window, _| window.activate_window());
+
+    let snap = Arc::new(ConnectionSnapshot {
+        connections: vec![
+            Connection {
+                id: "c1".into(),
+                host: "api.github.com".into(),
+                destination: "140.82.113.6:443".into(),
+                network: "tcp".into(),
+                process: "git".into(),
+                chains: vec!["HK-01".into(), "Proxy".into()],
+                rule: "DomainSuffix".into(),
+                rule_payload: "github.com".into(),
+                upload: 300,
+                download: 1200,
+                start: "2026-12-23T00:00:00Z".into(),
+                ..Default::default()
+            },
+            Connection {
+                id: "c2".into(),
+                host: "api.github.com".into(),
+                destination: "140.82.113.7:443".into(),
+                network: "tcp".into(),
+                process: "curl".into(),
+                chains: vec!["HK-01".into(), "Proxy".into()],
+                rule: "DomainSuffix".into(),
+                rule_payload: "github.com".into(),
+                upload: 100,
+                download: 400,
+                start: "2026-12-23T00:00:02Z".into(),
+                ..Default::default()
+            },
+        ],
+        connection_count: 2,
+        upload_total: 400,
+        download_total: 1600,
+    });
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Connections;
+            v.state.connections = Some(snap.clone());
+            v.sync_connections(cx);
+            v.set_all_connection_groups_expanded(true, cx);
+            // Start with inspector closed.
+            v.connections_inspector.toggle(false, true);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(!view.read(cx).connections_inspector.is_effectively_open());
+    });
+
+    // 1) Grouped child rows: rapid click c1 (click_count=1) then c2 (click_count=2)
+    //    must select c2 without opening the collapsed inspector.
+    let child_c1 = cx.debug_bounds("connection-child-c1").unwrap();
+    let child_c2 = cx.debug_bounds("connection-child-c2").unwrap();
+    simulate_rapid_cross_row_click(cx, child_c1.center(), child_c2.center());
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(
+            !v.connections_inspector.is_effectively_open(),
+            "rapid cross-row click in Grouped view must not open collapsed inspector"
+        );
+        assert_eq!(
+            v.connections_table.read(cx).delegate().selected,
+            Some(ConnectionSelection::Connection("c2".into()))
+        );
+    });
+
+    // 2) Stream rows: rapid click row 0 (c1) then row 1 (c2) keeps inspector closed.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_connections_group_by(ConnectionGroupBy::None, cx);
+        });
+    });
+    cx.run_until_parked();
+    let row_0 = cx.debug_bounds("connection-row-0").unwrap();
+    let row_1 = cx.debug_bounds("connection-row-1").unwrap();
+    simulate_rapid_cross_row_click(cx, row_0.center(), row_1.center());
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(
+            !v.connections_inspector.is_effectively_open(),
+            "rapid cross-row click in Stream view must not open collapsed inspector"
+        );
+        assert_eq!(
+            v.connections_table.read(cx).delegate().selected,
+            Some(ConnectionSelection::Connection("c2".into()))
+        );
+    });
+
+    // 3) Table rows: rapid click row 0 (c1) then row 1 (c2) keeps inspector closed and no sheet.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_connections_layout(ConnectionLayout::Table, cx);
+        });
+    });
+    cx.run_until_parked();
+    let table_row_0 = cx.debug_bounds("connection-table-row-0").unwrap();
+    let table_row_1 = cx.debug_bounds("connection-table-row-1").unwrap();
+    simulate_rapid_cross_row_click(cx, table_row_0.center(), table_row_1.center());
+    cx.update(|window, cx| {
+        assert!(!window.has_active_sheet(cx));
+        let v = view.read(cx);
+        assert!(
+            !v.connections_inspector.is_effectively_open(),
+            "rapid cross-row click in Table view must not open collapsed inspector"
+        );
+        assert_eq!(
+            v.connections_table.read(cx).delegate().selected,
+            Some(ConnectionSelection::Connection("c2".into()))
+        );
+    });
+
+    // When inspector is open on c1, rapid click c2 (click_count=1) then c1 (click_count=2)
+    // must keep inspector open (not treat c1 as a same-row double-click collapse).
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.connections_inspector.toggle(false, true);
+            v.select_connection("c1", cx);
+        });
+    });
+    cx.run_until_parked();
+    let table_row_0 = cx.debug_bounds("connection-table-row-0").unwrap();
+    let table_row_1 = cx.debug_bounds("connection-table-row-1").unwrap();
+    simulate_rapid_cross_row_click(cx, table_row_1.center(), table_row_0.center());
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(
+            v.connections_inspector.is_effectively_open(),
+            "rapid cross-row click back to previously selected row must not collapse inspector"
+        );
+        assert_eq!(
+            v.connections_table.read(cx).delegate().selected,
+            Some(ConnectionSelection::Connection("c1".into()))
+        );
+    });
+}

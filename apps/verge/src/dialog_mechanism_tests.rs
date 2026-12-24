@@ -4424,13 +4424,20 @@ fn daemon_recovery_preserves_drafts_and_never_replays_writes(cx: &mut TestAppCon
             view.requests = new_tx;
             view.state.connection_notice = None;
             view.dispatch(UiAction::RefreshProfiles, cx);
-            let recovered = new_rx.try_recv().unwrap();
-            assert!(recovered.request_id > original.request_id);
-            assert_eq!(
-                recovered.request.risk(),
-                crate::domain::CommandRisk::ReadOnly
-            );
-            assert!(new_rx.try_recv().is_err());
+            let recovered: Vec<_> = new_rx.try_iter().collect();
+            assert_eq!(recovered.len(), 2);
+            assert!(recovered.iter().all(|env| {
+                env.request_id > original.request_id
+                    && env.request.risk() == crate::domain::CommandRisk::ReadOnly
+            }));
+            assert!(matches!(
+                recovered[0].request,
+                crate::ui::UiRequest::Profile(crate::domain::AppCommand::ListProfiles)
+            ));
+            assert!(matches!(
+                recovered[1].request,
+                crate::ui::UiRequest::Profile(crate::domain::AppCommand::GetMergeConfig)
+            ));
         })
     });
     cx.run_until_parked();
@@ -5217,7 +5224,7 @@ fn rules_r2_switcher_and_r3_spectrum_filter_toggle(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("rule-row-1").is_some());
     assert!(cx.debug_bounds("rule-row-2").is_some());
 
-    // R3: Legend click filters by Reject, and Clear button resets the spectrum filter.
+    // R3: Legend click filters by Reject, displays its count, and clicking again clears without a standalone Clear button.
     let reject_legend = cx
         .debug_bounds("rules-spectrum-legend-reject")
         .expect("reject legend item must render");
@@ -5225,12 +5232,26 @@ fn rules_r2_switcher_and_r3_spectrum_filter_toggle(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(cx.debug_bounds("rule-row-2").is_some());
     assert!(cx.debug_bounds("rule-row-0").is_none());
+    assert!(
+        cx.debug_bounds("rules-spectrum-legend-count-reject")
+            .is_some(),
+        "highlighted reject legend item must display its count"
+    );
+    assert!(
+        cx.debug_bounds("clear-rules-filter").is_none(),
+        "rules filter bar must not render a standalone Clear button"
+    );
 
-    let clear_btn = cx
-        .debug_bounds("clear-rules-filter")
-        .expect("clear button renders while spectrum filter is active");
-    cx.simulate_click(clear_btn.center(), Modifiers::default());
+    let reject_legend = cx
+        .debug_bounds("rules-spectrum-legend-reject")
+        .expect("reject legend item remains clickable to toggle off");
+    cx.simulate_click(reject_legend.center(), Modifiers::default());
     cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("rules-spectrum-legend-count-reject")
+            .is_none(),
+        "clearing reject legend filter must hide its count again"
+    );
     assert!(cx.debug_bounds("rule-row-0").is_some());
     assert!(cx.debug_bounds("rule-row-4").is_some());
 
@@ -5244,20 +5265,15 @@ fn rules_r2_switcher_and_r3_spectrum_filter_toggle(cx: &mut TestAppContext) {
     let providers_search = cx
         .debug_bounds("rules-search")
         .expect("Providers tab must retain search input");
-    let providers_clear = cx
-        .debug_bounds("clear-rules-filter")
-        .expect("Providers tab must retain clear button");
+    assert!(
+        cx.debug_bounds("clear-rules-filter").is_none(),
+        "Providers tab must not render a standalone Clear button"
+    );
     assert!(
         (providers_search.size.height - px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
             .abs()
             <= px(0.5),
         "Providers tab search input must match TOOLBAR_CONTROL_HEIGHT"
-    );
-    assert!(
-        (providers_clear.size.height - px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
-            .abs()
-            <= px(0.5),
-        "Providers tab clear button must match TOOLBAR_CONTROL_HEIGHT"
     );
     assert!(cx.debug_bounds("provider-row-0").is_some());
     assert!(cx.debug_bounds("provider-row-1").is_some());
@@ -5273,10 +5289,15 @@ fn rules_r2_switcher_and_r3_spectrum_filter_toggle(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(cx.debug_bounds("provider-row-0").is_none());
     assert!(cx.debug_bounds("provider-row-1").is_some());
-    let clear_providers = cx
-        .debug_bounds("clear-rules-filter")
-        .expect("clear button must stay clickable on Providers tab");
-    cx.simulate_click(clear_providers.center(), Modifiers::default());
+    assert!(cx.debug_bounds("clear-rules-filter").is_none());
+    cx.update(|window, cx| {
+        let input = view.read(cx).filters.rule_search.clone();
+        input.update(cx, |state, cx| state.set_value("", window, cx));
+        view.update(cx, |v, cx| {
+            v.filters.rules.query.clear();
+            cx.notify();
+        });
+    });
     cx.run_until_parked();
     assert!(cx.debug_bounds("provider-row-0").is_some());
     assert!(cx.debug_bounds("provider-row-1").is_some());
@@ -6885,4 +6906,168 @@ fn mcp_pending_auth_dialog_and_settings_row_dispatch_resolve_command(cx: &mut Te
         let clients = &v.state.mcp_snapshot.as_ref().unwrap().clients;
         assert_eq!(clients, &live_clients);
     });
+}
+
+#[gpui_kit::test]
+fn failover_target_group_dropdown_preserves_and_toggles_multi_group_policies(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::{ProxyGroup, ProxySnapshot};
+    use crate::optimization::{Command as OptCommand, FailoverPolicy};
+    use crate::pages::settings::SettingsCategory;
+    use crate::ui::{Page, UiRequest};
+    use gpui_kit::{Modifiers, px, size};
+    use std::{cell::RefCell, rc::Rc, sync::Arc, sync::mpsc};
+
+    cx.update(gpui_kit::init);
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder = Rc::new(RefCell::new(None));
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1200.), px(800.)));
+    cx.update(|window, app| {
+        window.activate_window();
+        view.update(app, |v, cx| {
+            v.state.page = Page::Settings;
+            v.settings_category = SettingsCategory::Automation;
+            v.state.daemon_capabilities = vec![
+                crate::optimization::CAPABILITY.into(),
+                crate::ipc::protocol::AUTOMATION_V1.into(),
+            ];
+            v.state.application_settings = Some(crate::domain::ApplicationSettingsSnapshot {
+                settings: crate::domain::ApplicationSettings::default(),
+                data_directory: "/tmp/verge-data".into(),
+                app_version: None,
+                network_scene_status: crate::domain::NetworkSceneStatus::default(),
+            });
+            v.state.proxies = Arc::new(ProxySnapshot {
+                groups: vec![
+                    ProxyGroup {
+                        name: "Proxy".into(),
+                        kind: "Selector".into(),
+                        selected: Some("HK-01".into()),
+                        members: vec!["HK-01".into()],
+                    },
+                    ProxyGroup {
+                        name: "AI".into(),
+                        kind: "Selector".into(),
+                        selected: Some("US-01".into()),
+                        members: vec!["US-01".into()],
+                    },
+                    ProxyGroup {
+                        name: "Stream".into(),
+                        kind: "Selector".into(),
+                        selected: Some("JP-01".into()),
+                        members: vec!["JP-01".into()],
+                    },
+                ],
+                proxies: Default::default(),
+            });
+            v.state.optimization.active_probes = true;
+            v.state.optimization.failover_policy = FailoverPolicy {
+                enabled: true,
+                target_groups: vec!["Proxy".into(), "AI".into()],
+                failure_threshold: 2,
+                cooldown_secs: 300,
+            };
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+
+    let dropdown = cx
+        .debug_bounds("failover-target-group")
+        .expect("failover target group dropdown must render");
+    assert!(
+        (dropdown.size.height - px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT)).abs()
+            <= px(1.),
+        "failover target group dropdown must keep 28px toolbar control height"
+    );
+
+    // Menu items: [0] Auto, [1] Proxy (checked), [2] AI (checked), [3] Stream (unchecked).
+    // Selecting Stream appends it while keeping existing legacy groups ["Proxy", "AI"].
+    cx.simulate_click(dropdown.center(), Modifiers::default());
+    cx.run_until_parked();
+    for key in ["down", "down", "down", "down", "enter"] {
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+    }
+    let added = rx
+        .try_recv()
+        .expect("toggling Stream must dispatch ConfigureFailover");
+    assert_eq!(
+        added.request,
+        UiRequest::Optimization(OptCommand::ConfigureFailover {
+            policy: FailoverPolicy {
+                enabled: true,
+                target_groups: vec!["Proxy".into(), "AI".into(), "Stream".into()],
+                failure_threshold: 2,
+                cooldown_secs: 300,
+            },
+        })
+    );
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.pending.clear();
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // Toggling an already-checked group (AI) removes only AI and preserves Proxy.
+    cx.simulate_click(dropdown.center(), Modifiers::default());
+    cx.run_until_parked();
+    for key in ["down", "down", "down", "enter"] {
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+    }
+    let removed = rx
+        .try_recv()
+        .expect("unchecking AI must dispatch ConfigureFailover");
+    assert_eq!(
+        removed.request,
+        UiRequest::Optimization(OptCommand::ConfigureFailover {
+            policy: FailoverPolicy {
+                enabled: true,
+                target_groups: vec!["Proxy".into()],
+                failure_threshold: 2,
+                cooldown_secs: 300,
+            },
+        })
+    );
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.pending.clear();
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // Selecting Auto clears all target groups.
+    cx.simulate_click(dropdown.center(), Modifiers::default());
+    cx.run_until_parked();
+    for key in ["down", "enter"] {
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+    }
+    let cleared = rx
+        .try_recv()
+        .expect("selecting Auto must dispatch ConfigureFailover");
+    assert_eq!(
+        cleared.request,
+        UiRequest::Optimization(OptCommand::ConfigureFailover {
+            policy: FailoverPolicy {
+                enabled: true,
+                target_groups: Vec::new(),
+                failure_threshold: 2,
+                cooldown_secs: 300,
+            },
+        })
+    );
 }

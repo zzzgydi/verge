@@ -1554,3 +1554,137 @@ fn inline_script_toolbar_groups_actions_and_shows_dirty_hint_only_when_modified(
     cx.run_until_parked();
     assert!(cx.debug_bounds("script-dirty-hint").is_some());
 }
+
+#[gpui_kit::test]
+fn global_merge_status_stays_consistent_before_and_after_loading_empty_rules(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::ActiveTheme as _;
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (view, _rx, cx) = setup(cx);
+    cx.update(|_, cx| {
+        let lang = crate::i18n::Lang::ZhCn;
+        let disabled = crate::i18n::tr(lang, "profiles.status.disabled");
+        let enabled = crate::i18n::tr(lang, "profiles.status.enabled");
+
+        // Unloaded merge_yaml must report disabled (not fallback "YAML"), matching active chain.
+        let unloaded = super::global_merge_active(view.read(cx));
+        assert!(!unloaded);
+        assert_eq!(
+            super::status_label_and_color(lang, unloaded, cx),
+            (disabled, cx.theme().muted_foreground)
+        );
+
+        // Loading empty rules keeps the exact same disabled status with no jump.
+        view.update(cx, |v, _| {
+            v.state.merge_yaml = Some("rules: []\n".into());
+        });
+        let empty_loaded = super::global_merge_active(view.read(cx));
+        assert!(!empty_loaded);
+        assert_eq!(
+            super::status_label_and_color(lang, empty_loaded, cx),
+            (disabled, cx.theme().muted_foreground)
+        );
+
+        // Non-empty valid rules flip both left rail status and active chain to enabled.
+        view.update(cx, |v, _| {
+            v.state.merge_yaml =
+                Some("rules:\n  - key: mode\n    op: override\n    value: global\n".into());
+        });
+        let active = super::global_merge_active(view.read(cx));
+        assert!(active);
+        assert_eq!(
+            super::status_label_and_color(lang, active, cx),
+            (enabled, cx.theme().success)
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn navigating_to_profiles_preloads_global_merge_status_before_opening_editor(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (view, rx, cx) = setup(cx);
+    while rx.try_recv().is_ok() {}
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = crate::ui::Page::Home;
+            v.state.merge_yaml = None;
+            v.state.merge_config_enabled = None;
+            v.navigate(crate::ui::Page::Profiles, cx);
+        });
+    });
+
+    let dispatched: Vec<_> = rx.try_iter().collect();
+    let merge_req = dispatched
+        .iter()
+        .find(|env| matches!(env.request, UiRequest::Profile(AppCommand::GetMergeConfig)))
+        .expect("entering Profiles must preload GetMergeConfig");
+    assert!(
+        dispatched
+            .iter()
+            .any(|env| matches!(env.request, UiRequest::Profile(AppCommand::ListProfiles))),
+        "entering Profiles must also list profiles"
+    );
+
+    // Delivering a configured merge YAML immediately reflects enabled status on first screen.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            deliver(
+                v,
+                response(
+                    merge_req,
+                    Ok(AppCommandOutput::MergeConfigYaml {
+                        yaml: "rules:\n  - key: mode\n    op: override\n    value: global\n".into(),
+                    }),
+                ),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.state.merge_config_enabled, Some(true));
+        assert!(super::global_merge_active(v));
+    });
+
+    // Reconnecting while already on Profiles also dispatches GetMergeConfig.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.refresh_after_connect(cx);
+        });
+    });
+    let reconnect_dispatched: Vec<_> = rx.try_iter().collect();
+    let reconnect_merge_req = reconnect_dispatched
+        .iter()
+        .find(|env| matches!(env.request, UiRequest::Profile(AppCommand::GetMergeConfig)))
+        .expect("refresh_after_connect on Profiles must preload GetMergeConfig");
+
+    // Delivering empty rules updates merge_config_enabled cleanly to false.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            deliver(
+                v,
+                response(
+                    reconnect_merge_req,
+                    Ok(AppCommandOutput::MergeConfigYaml {
+                        yaml: "rules: []\n".into(),
+                    }),
+                ),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.state.merge_config_enabled, Some(false));
+        assert!(!super::global_merge_active(v));
+    });
+}

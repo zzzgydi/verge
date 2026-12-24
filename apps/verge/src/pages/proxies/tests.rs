@@ -1290,6 +1290,10 @@ fn p1_left_rail_switching_per_group_filters_and_global_search_coordination(
     let udp0 = cx.debug_bounds("udp-only-0").unwrap();
     cx.simulate_click(udp0.center(), Modifiers::default());
     cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("clear-group-filter-0").is_none(),
+        "filter row must not render a redundant clear-filters button"
+    );
     cx.update(|_, cx| {
         let p = page.read(cx);
         assert_eq!(p.active_group_index(), Some(0));
@@ -1562,7 +1566,6 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
         "pick-fastest-0",
         "locate-0",
         "test-group-0",
-        "group-active-delay-0",
     ] {
         let bounds = cx.debug_bounds(selector).unwrap();
         assert!(
@@ -1572,6 +1575,21 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
         );
     }
     assert!(
+        cx.debug_bounds("group-active-delay-0").is_none(),
+        "redundant single-node delay pill must be removed from group header"
+    );
+    assert!(
+        cx.debug_bounds("group-active-tailnet-0").is_none(),
+        "redundant active route badge must be removed from group header"
+    );
+    let locate = cx.debug_bounds("locate-0").unwrap();
+    let pick_fastest = cx.debug_bounds("pick-fastest-0").unwrap();
+    let test_group = cx.debug_bounds("test-group-0").unwrap();
+    assert!(
+        locate.right() < pick_fastest.left() && pick_fastest.right() < test_group.left(),
+        "header action order must be [Locate] [Pick fastest] [Test group]"
+    );
+    assert!(
         cx.debug_bounds("proxy-chain-0").is_none(),
         "redundant chain breadcrumb next to group title must be removed"
     );
@@ -1579,7 +1597,6 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
         cx.debug_bounds("proxy-group-title-0").is_some(),
         "clean group title must render in identity row"
     );
-    let test_group = cx.debug_bounds("test-group-0").unwrap();
     let hide_unavailable = cx.debug_bounds("hide-unavailable-0").unwrap();
     assert!(
         (hide_unavailable.right() - test_group.right()).abs() <= px(1.),
@@ -1626,6 +1643,18 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
     let start_bounds = cx
         .debug_bounds("proxies-latency-popover")
         .expect("popover mounts on hover enter");
+    assert!(
+        cx.debug_bounds("proxies-latency-gradient-bar").is_none(),
+        "popover must not duplicate the horizontal latency spectrum bar"
+    );
+    assert!(
+        cx.debug_bounds("proxies-latency-close").is_none(),
+        "hover-only popover must not render a pin/close button"
+    );
+    assert!(
+        cx.debug_bounds("proxies-popover-test-group").is_none(),
+        "popover must not render a bottom test-group button"
+    );
     assert!(cx.read_entity(&page, |p, _| p.rail_overlay.is_animating()));
     assert!(cx.read_entity(&page, |p, _| p.rail_overlay.frames_requested()) > frames_before);
 
@@ -1689,7 +1718,7 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
         );
     }
 
-    // 5. Exit animation + interruptible reversal + pin/close + 0-frame convergence.
+    // 5. Exit animation + interruptible reversal + click does not pin + hover-out closes cleanly + 0-frame convergence.
     cx.simulate_mouse_move(point(px(24.), px(24.)), None, Modifiers::default());
     cx.executor().advance_clock(Duration::from_millis(220));
     cx.run_until_parked();
@@ -1706,16 +1735,11 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
     let (rev_opacity, _) = cx.read_entity(&page, |p, _| p.rail_overlay.popover_progress());
     assert!(rev_opacity >= exit_opacity - 0.05);
     let _ = advance_frame(cx, &page, &icons, 200.0);
-    // Pin on click -> stays open after mouse leaves -> closes via close button.
+    // Clicking the spectrum bar does not pin; moving away closes after hover delay + exit animation.
     cx.simulate_click(spectrum.center(), Modifiers::default());
     cx.run_until_parked();
     cx.simulate_mouse_move(point(px(24.), px(24.)), None, Modifiers::default());
     cx.executor().advance_clock(Duration::from_millis(250));
-    cx.run_until_parked();
-    let close_btn = cx
-        .debug_bounds("proxies-latency-close")
-        .expect("pinned popover shows close button");
-    cx.simulate_click(close_btn.center(), Modifiers::default());
     cx.run_until_parked();
     let _ = advance_frame(cx, &page, &icons, 200.0);
     for _ in 0..3 {
@@ -1749,6 +1773,8 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
 
 #[gpui_kit::test]
 fn p1_rail_popover_occludes_clicks_over_underlying_proxy_nodes(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
     cx.update(|cx| {
         gpui_kit::init(cx);
         cx.set_reduce_motion(true);
@@ -1778,18 +1804,18 @@ fn p1_rail_popover_occludes_clicks_over_underlying_proxy_nodes(cx: &mut TestAppC
     cx.run_until_parked();
     while rx.try_recv().is_ok() {}
 
-    // Click horizontal spectrum bar to pin the latency popover over the top-left proxy cards.
+    // Hover horizontal spectrum bar to open the latency popover over the top-left proxy cards.
     let spectrum = cx.debug_bounds("proxies-latency-spectrum").unwrap();
-    cx.simulate_click(spectrum.center(), Modifiers::default());
+    cx.simulate_mouse_move(spectrum.center(), None, Modifiers::default());
     cx.run_until_parked();
     let popover = cx
         .debug_bounds("proxies-latency-popover")
-        .expect("popover should be pinned open");
-    let close_btn = cx.debug_bounds("proxies-latency-close").unwrap();
-    let test_btn = cx.debug_bounds("proxies-popover-test-group").unwrap();
+        .expect("popover should open on hover");
+    assert!(cx.debug_bounds("proxies-latency-gradient-bar").is_none());
+    assert!(cx.debug_bounds("proxies-latency-close").is_none());
+    assert!(cx.debug_bounds("proxies-popover-test-group").is_none());
 
-    // Find an unselected proxy card behind the popover and click a blank spot inside the popover
-    // that overlaps that card (outside the popover's own interactive buttons).
+    // Find an unselected proxy card behind the popover and click inside the popover over that card.
     let mut overlap_point = None;
     for selector in [
         "proxy-card-0-0",
@@ -1811,16 +1837,15 @@ fn p1_rail_popover_occludes_clicks_over_underlying_proxy_nodes(cx: &mut TestAppC
             let top = card.top().max(popover.top() + px(8.));
             let bottom = card.bottom().min(popover.bottom() - px(8.));
             if right > left + px(4.) && bottom > top + px(4.) {
-                let candidate = point((left + right) / 2., (top + bottom) / 2.);
-                if !close_btn.contains(&candidate) && !test_btn.contains(&candidate) {
-                    overlap_point = Some(candidate);
-                    break;
-                }
+                overlap_point = Some(point((left + right) / 2., (top + bottom) / 2.));
+                break;
             }
         }
     }
     let click_pt = overlap_point
         .expect("popover must overlap at least one underlying proxy node card at 1200x800");
+    cx.simulate_mouse_move(click_pt, None, Modifiers::default());
+    cx.run_until_parked();
     cx.simulate_click(click_pt, Modifiers::default());
     cx.run_until_parked();
     let leaked: Vec<_> = rx.try_iter().collect();
@@ -1830,253 +1855,14 @@ fn p1_rail_popover_occludes_clicks_over_underlying_proxy_nodes(cx: &mut TestAppC
     );
     assert!(
         cx.debug_bounds("proxies-latency-popover").is_some(),
-        "clicking inside pinned popover keeps it open"
+        "clicking inside hovered popover keeps it open"
     );
 
-    // Buttons inside the popover remain interactive.
-    cx.simulate_click(close_btn.center(), Modifiers::default());
+    // Moving the pointer off the popover closes it after the hover delay.
+    cx.simulate_mouse_move(point(px(24.), px(24.)), None, Modifiers::default());
+    cx.executor().advance_clock(Duration::from_millis(250));
     cx.run_until_parked();
     assert!(cx.debug_bounds("proxies-latency-popover").is_none());
-}
-
-#[gpui_kit::test]
-fn p1_active_route_delay_pill_keeps_fixed_width_and_blocks_pending_reentry(
-    cx: &mut TestAppContext,
-) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        cx.set_reduce_motion(true);
-    });
-    let (tx, rx) = mpsc::sync_channel(64);
-    let holder = Rc::new(RefCell::new(None));
-    let copy = holder.clone();
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| MainView::new(tx, window, cx));
-        *copy.borrow_mut() = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let view = holder.borrow().clone().unwrap();
-    cx.simulate_resize(size(px(1200.), px(800.)));
-
-    let snap = ProxySnapshot {
-        groups: vec![ProxyGroup {
-            name: "Proxy".into(),
-            kind: "Selector".into(),
-            selected: Some("HK-01".into()),
-            members: vec!["HK-01".into()],
-        }],
-        proxies: [(
-            "HK-01".into(),
-            ProxyDetails {
-                kind: "VLESS".into(),
-                ..Default::default()
-            },
-        )]
-        .into_iter()
-        .collect(),
-    };
-
-    cx.update(|_, cx| {
-        view.update(cx, |v, cx| {
-            v.state.page = Page::Proxies;
-            v.state.core_status = crate::ui::CoreStatus::Running;
-            v.state.mode = Some(RunMode::Rule);
-            v.state.proxies = Arc::new(snap);
-            v.sync_proxies(cx);
-            cx.notify();
-        });
-    });
-    cx.run_until_parked();
-    while rx.try_recv().is_ok() {}
-
-    let idle_bounds = cx.debug_bounds("group-active-delay-0").unwrap();
-    cx.simulate_click(idle_bounds.center(), Modifiers::default());
-    cx.run_until_parked();
-    let first_dispatched: Vec<_> = rx
-        .try_iter()
-        .filter(|env| {
-            matches!(
-                env.request,
-                UiRequest::Runtime(RuntimeCommand::TestProxyDelay { .. })
-            )
-        })
-        .collect();
-    assert_eq!(first_dispatched.len(), 1);
-
-    // While pending, pill keeps exact fixed width/position and ignores repeated clicks.
-    let pending_bounds = cx.debug_bounds("group-active-delay-0").unwrap();
-    assert_eq!(pending_bounds.size.width, idle_bounds.size.width);
-    assert_eq!(pending_bounds.origin.x, idle_bounds.origin.x);
-
-    cx.simulate_click(pending_bounds.center(), Modifiers::default());
-    cx.run_until_parked();
-    let duplicate_dispatched = rx
-        .try_iter()
-        .filter(|env| {
-            matches!(
-                env.request,
-                UiRequest::Runtime(RuntimeCommand::TestProxyDelay { .. })
-            )
-        })
-        .count();
-    assert_eq!(
-        duplicate_dispatched, 0,
-        "pending active-route delay pill must not re-dispatch TestProxyDelay"
-    );
-
-    // After delay measurement and timeout, pill width remains rock-steady.
-    cx.update(|_, cx| {
-        view.update(cx, |v, cx| {
-            v.state.delay_pending.clear();
-            v.state.delays.insert("HK-01".into(), 42);
-            v.state.proxy_revision += 1;
-            v.sync_proxies(cx);
-            cx.notify();
-        });
-    });
-    cx.run_until_parked();
-    let measured_bounds = cx.debug_bounds("group-active-delay-0").unwrap();
-    assert_eq!(measured_bounds.size.width, idle_bounds.size.width);
-    assert_eq!(measured_bounds.origin.x, idle_bounds.origin.x);
-
-    cx.update(|_, cx| {
-        view.update(cx, |v, cx| {
-            v.state.delays.insert("HK-01".into(), 0);
-            v.state.proxy_revision += 1;
-            v.sync_proxies(cx);
-            cx.notify();
-        });
-    });
-    cx.run_until_parked();
-    let timeout_bounds = cx.debug_bounds("group-active-delay-0").unwrap();
-    assert_eq!(timeout_bounds.size.width, idle_bounds.size.width);
-    assert_eq!(timeout_bounds.origin.x, idle_bounds.origin.x);
-}
-
-#[gpui_kit::test]
-fn p1_rail_group_progress_uses_exact_batch_target_intersection(cx: &mut TestAppContext) {
-    use super::rail::{GroupTestState, group_test_state};
-    use crate::pages::home::nodes::NodeSummary;
-
-    cx.update(gpui_kit::init);
-    let (tx, rx) = mpsc::sync_channel(64);
-    let (view, cx) = cx.add_window_view(|window, cx| MainView::new(tx, window, cx));
-    let page = cx.update(|_, cx| view.read(cx).proxy_page.clone());
-
-    let group0_members: Vec<String> = (1..=6).map(|i| format!("G0-{i:02}")).collect();
-    let group1_members: Vec<String> = (1..=2).map(|i| format!("G1-{i:02}")).collect();
-    let proxies = group0_members
-        .iter()
-        .chain(group1_members.iter())
-        .map(|name| {
-            (
-                name.clone(),
-                ProxyDetails {
-                    kind: "VLESS".into(),
-                    ..Default::default()
-                },
-            )
-        })
-        .collect();
-    let snap = ProxySnapshot {
-        groups: vec![
-            ProxyGroup {
-                name: "Group0".into(),
-                kind: "Selector".into(),
-                selected: Some("G0-01".into()),
-                members: group0_members,
-            },
-            ProxyGroup {
-                name: "Group1".into(),
-                kind: "Selector".into(),
-                selected: Some("G1-01".into()),
-                members: group1_members,
-            },
-        ],
-        proxies,
-    };
-
-    cx.update(|_, cx| {
-        view.update(cx, |v, cx| {
-            v.state.page = Page::Proxies;
-            v.state.core_status = crate::ui::CoreStatus::Running;
-            v.state.mode = Some(RunMode::Rule);
-            v.state.proxies = Arc::new(snap);
-            v.sync_proxies(cx);
-        });
-    });
-    cx.run_until_parked();
-
-    // 1. Single-node test on Group0 must NOT report batch progress on Group0's rail.
-    cx.update(|_, cx| {
-        view.update(cx, |v, cx| {
-            v.state.delay_pending.insert("G0-01".into());
-            v.sync_proxies(cx);
-        });
-    });
-    cx.run_until_parked();
-    cx.update(|_, cx| {
-        let p = page.read(cx);
-        let s0 = NodeSummary::from_group(&p.snapshot, 0, &p.delays, &p.delay_errors, None);
-        assert_eq!(group_test_state(p, 0, &s0), GroupTestState::Idle);
-    });
-
-    // 2. Even while Group1 runs a batch test AND Group0 has a single-node test pending,
-    //    Group0's rail remains Idle while Group1 reports its own exact batch progress.
-    cx.update(|_, cx| page.update(cx, |p, cx| p.test_all(1, cx)));
-    cx.run_until_parked();
-    let _ = rx.try_iter().count();
-    cx.update(|_, cx| {
-        let p = page.read(cx);
-        let s0 = NodeSummary::from_group(&p.snapshot, 0, &p.delays, &p.delay_errors, None);
-        let s1 = NodeSummary::from_group(&p.snapshot, 1, &p.delays, &p.delay_errors, None);
-        assert_eq!(group_test_state(p, 0, &s0), GroupTestState::Idle);
-        assert_eq!(
-            group_test_state(p, 1, &s1),
-            GroupTestState::RunningFinishing { done: 0, total: 2 }
-        );
-    });
-
-    // 3. Batch test on Group0 tracks exact intersection with batch_targets (4 pending + 2 queued = 6).
-    cx.update(|_, cx| {
-        view.update(cx, |v, cx| {
-            v.state.delay_pending.clear();
-            v.sync_proxies(cx);
-        });
-        page.update(cx, |p, cx| {
-            p.cancel_all_tests(cx);
-            p.test_all(0, cx);
-        });
-    });
-    cx.run_until_parked();
-    let _ = rx.try_iter().count();
-    cx.update(|_, cx| {
-        let p = page.read(cx);
-        let s0 = NodeSummary::from_group(&p.snapshot, 0, &p.delays, &p.delay_errors, None);
-        assert_eq!(
-            group_test_state(p, 0, &s0),
-            GroupTestState::RunningCancellable { done: 0, total: 6 }
-        );
-    });
-
-    // 4. Partial batch target subset on Group0 uses subset count (2), not full group size (6).
-    cx.update(|_, cx| {
-        page.update(cx, |p, _| {
-            p.test_queue.clear();
-            p.test_queued.clear();
-            p.pending.clear();
-            p.batch_targets.clear();
-            p.batch_targets.insert("G0-01".into());
-            p.batch_targets.insert("G0-02".into());
-            p.pending.insert("G0-02".into());
-        });
-        let p = page.read(cx);
-        let s0 = NodeSummary::from_group(&p.snapshot, 0, &p.delays, &p.delay_errors, None);
-        assert_eq!(
-            group_test_state(p, 0, &s0),
-            GroupTestState::RunningFinishing { done: 1, total: 2 }
-        );
-    });
 }
 
 #[gpui_kit::test]

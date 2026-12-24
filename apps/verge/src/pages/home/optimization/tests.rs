@@ -588,3 +588,320 @@ fn floating_overlay_blocks_backdrop_scroll_traps_tab_focus_and_restores_focus_on
         "closing floating diagnostics must restore previous focus"
     );
 }
+
+#[gpui_kit::test]
+fn redesigned_hierarchy_prioritizes_alerts_and_places_trailing_arrows_right_of_labels(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let report = Report {
+        id: 7,
+        captured_at: crate::optimization::now(),
+        groups: vec!["Proxy".into()],
+        findings: vec![
+            Finding {
+                code: "profile".into(),
+                severity: Severity::Pass,
+                detail: String::new(),
+            },
+            Finding {
+                code: "core".into(),
+                severity: Severity::Pass,
+                detail: String::new(),
+            },
+            Finding {
+                code: "config_audit".into(),
+                severity: Severity::Notice,
+                detail: "tcp-concurrent=off; process-rules=46".into(),
+            },
+        ],
+        measurements: (0..2)
+            .map(|target| Measurement {
+                node: "HK-01".into(),
+                target,
+                delay_ms: Some(42),
+                captured_at: 1,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let panel = cx.new(|_| Panel {
+            lang: Lang::ZhCn,
+            snapshot: Snapshot {
+                active_probes: true,
+                report: Some(report),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        Root::new(panel, window, cx)
+    });
+    cx.simulate_resize(size(px(450.), px(900.)));
+    cx.run_until_parked();
+
+    let hero = cx
+        .debug_bounds("health-hero-card")
+        .expect("hero verdict card must render");
+    let alerts = cx
+        .debug_bounds("health-alerts-card")
+        .expect("alerts card must render when suggestions exist");
+    let nodes = cx
+        .debug_bounds("health-node-results")
+        .expect("node results card must render");
+    let details = cx
+        .debug_bounds("health-details-card")
+        .expect("collapsible details card must render");
+
+    assert!(hero.bottom() <= alerts.top());
+    assert!(alerts.bottom() <= nodes.top());
+    assert!(nodes.bottom() <= details.top());
+
+    for (label_sel, icon_sel) in [
+        ("health-local-fix-label-0", "health-local-fix-icon-0"),
+        ("health-local-passed-label", "health-local-passed-icon"),
+        ("health-details-label", "health-details-icon"),
+    ] {
+        let label = cx
+            .debug_bounds(label_sel)
+            .unwrap_or_else(|| panic!("missing {label_sel}"));
+        let icon = cx
+            .debug_bounds(icon_sel)
+            .unwrap_or_else(|| panic!("missing {icon_sel}"));
+        assert!(
+            label.right() <= icon.left(),
+            "{label_sel} ({label:?}) must sit to the left of {icon_sel} ({icon:?})"
+        );
+    }
+
+    let compare_btn = cx.debug_bounds("health-open-compare").unwrap();
+    cx.simulate_click(compare_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    let picker_label = cx.debug_bounds("health-group-picker-label").unwrap();
+    let picker_icon = cx.debug_bounds("health-group-picker-icon").unwrap();
+    assert!(
+        picker_label.right() <= picker_icon.left(),
+        "group picker label must sit to the left of its dropdown chevron"
+    );
+}
+
+#[gpui_kit::test]
+fn unified_topbar_aligns_history_settings_and_close_on_one_row(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder = Rc::new(RefCell::new(None));
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        view.update(cx, |v, _| {
+            v.state.optimization = Snapshot {
+                active_probes: true,
+                report: Some(Report {
+                    id: 1,
+                    captured_at: crate::optimization::now(),
+                    findings: vec![Finding {
+                        code: "profile".into(),
+                        severity: Severity::Unknown,
+                        detail: String::new(),
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+        });
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(960.), px(640.)));
+    cx.run_until_parked();
+
+    cx.update(|window, app| {
+        view.update(app, |v, cx| v.open_optimization(false, window, cx));
+    });
+    cx.run_until_parked();
+
+    let history = cx.debug_bounds("health-subview-history").unwrap();
+    let settings = cx.debug_bounds("health-subview-settings").unwrap();
+    let close = cx.debug_bounds("optimization-close").unwrap();
+    assert!((history.center().y - close.center().y).abs() < px(3.));
+    assert!((settings.center().y - close.center().y).abs() < px(3.));
+
+    let primary_label = cx.debug_bounds("health-primary-label").unwrap();
+    let primary_icon = cx.debug_bounds("health-primary-icon").unwrap();
+    assert!(
+        primary_label.right() <= primary_icon.left(),
+        "primary navigation CTA label must sit to the left of its arrow icon"
+    );
+}
+
+#[gpui_kit::test]
+fn subview_transitions_refocus_overlay_so_focus_trap_and_escape_keep_working(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder = Rc::new(RefCell::new(None));
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        view.update(cx, |v, _| {
+            v.state.optimization = Snapshot {
+                active_probes: true,
+                report: Some(Report {
+                    id: 12,
+                    captured_at: crate::optimization::now(),
+                    groups: vec!["Proxy".into()],
+                    findings: vec![Finding {
+                        code: "profile".into(),
+                        severity: Severity::Pass,
+                        detail: "Main".into(),
+                    }],
+                    measurements: vec![
+                        crate::optimization::Measurement {
+                            node: "HK-01".into(),
+                            target: 0,
+                            delay_ms: Some(45),
+                            captured_at: crate::optimization::now(),
+                        },
+                        crate::optimization::Measurement {
+                            node: "HK-01".into(),
+                            target: 1,
+                            delay_ms: Some(52),
+                            captured_at: crate::optimization::now(),
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+        });
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(960.), px(640.)));
+    cx.run_until_parked();
+
+    cx.update(|window, app| {
+        view.update(app, |v, cx| v.open_optimization(false, window, cx));
+    });
+    cx.run_until_parked();
+
+    let assert_focus_trapped = |cx: &mut gpui_kit::VisualTestContext, step: &str| {
+        let in_trap = cx.update(|window, app| {
+            view.read(app)
+                .optimization_overlay
+                .focus_handle()
+                .contains_focused(window, app)
+        });
+        assert!(
+            in_trap,
+            "overlay focus handle must retain focus after {step}"
+        );
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        let still_trapped = cx.update(|window, app| {
+            view.read(app)
+                .optimization_overlay
+                .focus_handle()
+                .contains_focused(window, app)
+        });
+        assert!(
+            still_trapped,
+            "Tab must stay trapped inside floating diagnostics after {step}"
+        );
+    };
+
+    // Main -> History -> Main
+    let history = cx.debug_bounds("health-subview-history").unwrap();
+    cx.simulate_click(history.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_focus_trapped(cx, "entering History subview");
+
+    let back = cx.debug_bounds("health-subview-back").unwrap();
+    cx.simulate_click(back.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_focus_trapped(cx, "returning from History subview");
+
+    // Main -> Settings -> Main
+    let settings = cx.debug_bounds("health-subview-settings").unwrap();
+    cx.simulate_click(settings.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_focus_trapped(cx, "entering Settings subview");
+
+    let back = cx.debug_bounds("health-subview-back").unwrap();
+    cx.simulate_click(back.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_focus_trapped(cx, "returning from Settings subview");
+
+    // Main -> inline Compare subview (unmounts health-open-compare button) -> Escape closes card.
+    let compare = cx.debug_bounds("health-open-compare").unwrap();
+    cx.simulate_click(compare.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_focus_trapped(cx, "entering inline Compare view");
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("optimization-floating-card").is_none(),
+        "Escape must close floating diagnostics after subview transitions"
+    );
+}
+
+#[gpui_kit::test]
+fn inline_compare_open_proxies_cta_places_trailing_arrow_right_of_label(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder = Rc::new(RefCell::new(None));
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        view.update(cx, |v, _| {
+            v.state.optimization = Snapshot {
+                active_probes: true,
+                report: Some(Report {
+                    id: 13,
+                    captured_at: crate::optimization::now(),
+                    groups: Vec::new(),
+                    findings: vec![Finding {
+                        code: "profile".into(),
+                        severity: Severity::Pass,
+                        detail: "Main".into(),
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+        });
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(960.), px(640.)));
+    cx.run_until_parked();
+
+    cx.update(|window, app| {
+        view.update(app, |v, cx| v.open_optimization(true, window, cx));
+    });
+    cx.run_until_parked();
+
+    let label = cx.debug_bounds("health-primary-label").unwrap();
+    let icon = cx.debug_bounds("health-primary-icon").unwrap();
+    assert!(
+        label.right() <= icon.left(),
+        "inline compare Open Proxies CTA must place arrow icon to the right of label"
+    );
+}
