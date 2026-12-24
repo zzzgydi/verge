@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -13,15 +14,15 @@ permissions:
   contents: read
 
 jobs:
-  check:
-    name: Rust & Script Checks (macOS arm64)
+  macos:
+    name: macOS (arm64)
     runs-on: macos-15
     env:
       CARGO_TERM_COLOR: always
       MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust stable with rustfmt and clippy
         run: |
@@ -31,7 +32,7 @@ jobs:
           cargo --version
 
       - name: Cache Cargo dependencies and build artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -43,10 +44,133 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Check packaging script syntax
-        run: bash -n scripts/build-dmg.sh scripts/dev.sh scripts/ensure-mihomo.sh scripts/release-size.sh apps/verge/scripts/build-macos-app.sh
+        run: bash -n scripts/build-dmg.sh scripts/build-linux-release.sh scripts/dev.sh scripts/ensure-mihomo.sh scripts/release-size.sh apps/verge/scripts/build-macos-app.sh
 
       - name: Run Mihomo release script unit tests
         run: python3 -m unittest scripts/test_mihomo_release.py
 
       - name: Run Rust workspace tests and clippy
         run: ./scripts/check-rust-workspaces.sh
+
+  linux:
+    name: Linux (x86_64)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Linux GPUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            cmake \
+            libasound2-dev \
+            libfreetype-dev \
+            libfontconfig1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libxcb1-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libvulkan-dev \
+            libssl-dev
+
+      - name: Install Rust stable with rustfmt and clippy
+        run: |
+          rustup toolchain install stable --component rustfmt --component clippy
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'apps/**/Cargo.toml', 'crates/**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Run Mihomo release script unit tests
+        run: python3 -m unittest scripts/test_mihomo_release.py
+
+      - name: Run Clippy on Linux
+        run: cargo clippy -p verge -p verge-helper-protocol --all-targets --locked -- -D warnings
+
+      - name: Run unit tests on Linux
+        run: |
+          cargo test -p verge-helper-protocol --locked
+          cargo test -p verge --lib --locked -- --test-threads=4
+
+      - name: Build Linux release package
+        run: ./scripts/build-linux-release.sh
+
+      - name: Upload Linux CI artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: verge-linux-x86_64
+          path: |
+            dist/Verge-linux-x86_64.tar.gz
+            dist/Verge-linux-x86_64.tar.gz.sha256
+
+  windows:
+    name: Windows (x86_64)
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust stable with rustfmt and clippy
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --component rustfmt --component clippy
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'apps/**/Cargo.toml', 'crates/**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Run Mihomo release script unit tests
+        shell: pwsh
+        run: python -m unittest scripts/test_mihomo_release.py
+
+      - name: Run Clippy on Windows
+        shell: pwsh
+        run: cargo clippy -p verge -p verge-helper-protocol --all-targets --locked -- -D warnings
+
+      - name: Run unit tests on Windows
+        shell: pwsh
+        run: |
+          cargo test -p verge-helper-protocol --locked
+          cargo test -p verge --lib --locked -- --test-threads=4
+
+      - name: Build Windows release package
+        shell: pwsh
+        run: ./scripts/build-windows-release.ps1
+
+      - name: Upload Windows CI artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: verge-windows-x86_64
+          path: |
+            dist/Verge-windows-x86_64.zip
+            dist/Verge-windows-x86_64.zip.sha256
