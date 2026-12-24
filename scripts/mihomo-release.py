@@ -84,7 +84,7 @@ def update_manifest(manifest_path, manifest, tag):
     download_url = f"{REPOSITORY}/releases/download/{tag}/{asset}"
     with tempfile.TemporaryDirectory(prefix="verge-mihomo-") as directory:
         archive = Path(directory) / asset
-        executable = Path(directory) / "mihomo"
+        executable = Path(directory) / "verge-mihomo"
         subprocess.run(
             ["curl", "--fail", "--show-error", "--location", "--retry", "3",
              "--connect-timeout", "20", "--output", str(archive), download_url],

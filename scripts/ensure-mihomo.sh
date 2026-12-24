@@ -32,10 +32,12 @@ executable_sha256=$(read_manifest executable_sha256)
 
 if [ -n "${VERGE_MIHOMO_BIN:-}" ]; then
     mihomo_bin=$VERGE_MIHOMO_BIN
+    legacy_mihomo_bin=""
     managed=0
 else
     cache_dir=${VERGE_MIHOMO_CACHE_DIR:-"$repo_dir/.cache/mihomo"}
-    mihomo_bin="$cache_dir/$target/mihomo"
+    mihomo_bin="$cache_dir/$target/verge-mihomo"
+    legacy_mihomo_bin="$cache_dir/$target/mihomo"
     managed=1
 fi
 
@@ -48,7 +50,18 @@ verify_file() {
 }
 
 if verify_file "$mihomo_bin" "$executable_sha256"; then
+    if [ "$managed" -eq 1 ] && [ -e "$legacy_mihomo_bin" ]; then
+        rm -f "$legacy_mihomo_bin"
+    fi
     echo "Mihomo v$version is ready: $mihomo_bin" >&2
+    printf '%s\n' "$mihomo_bin"
+    exit 0
+fi
+
+if [ "$managed" -eq 1 ] && verify_file "$legacy_mihomo_bin" "$executable_sha256"; then
+    chmod 755 "$legacy_mihomo_bin"
+    mv "$legacy_mihomo_bin" "$mihomo_bin"
+    echo "Migrated Mihomo v$version: $mihomo_bin" >&2
     printf '%s\n' "$mihomo_bin"
     exit 0
 fi
@@ -64,7 +77,7 @@ fi
 tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/verge-mihomo.XXXXXX")
 trap 'rm -rf "$tmp_dir"' EXIT HUP INT TERM
 archive="$tmp_dir/$asset"
-candidate="$tmp_dir/mihomo"
+candidate="$tmp_dir/verge-mihomo"
 
 echo "Downloading Mihomo v$version for $target..." >&2
 curl --fail --location --retry 3 --retry-delay 1 --connect-timeout 20 \
@@ -80,5 +93,8 @@ verify_file "$candidate" "$executable_sha256" || fail "extracted Mihomo SHA-256 
 mkdir -p "$(dirname -- "$mihomo_bin")"
 chmod 755 "$candidate"
 mv "$candidate" "$mihomo_bin"
+if [ -n "$legacy_mihomo_bin" ] && [ -e "$legacy_mihomo_bin" ]; then
+    rm -f "$legacy_mihomo_bin"
+fi
 echo "Installed Mihomo v$version: $mihomo_bin" >&2
 printf '%s\n' "$mihomo_bin"

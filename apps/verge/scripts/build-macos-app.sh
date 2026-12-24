@@ -45,10 +45,10 @@ contents="$bundle/Contents"
 /bin/rm -rf "$bundle"
 /bin/mkdir -p "$contents/MacOS" "$contents/Resources/bin" "$contents/Resources/helper"
 /bin/cp "$target_dir/release/verge-gpui" "$contents/MacOS/verge-gpui"
-/bin/cp "$mihomo_bin" "$contents/Resources/bin/mihomo"
+/bin/cp "$mihomo_bin" "$contents/Resources/bin/verge-mihomo"
 /bin/cp "$target_dir/release/verge-helper" "$contents/Resources/helper/verge-helper"
 /bin/cp "$repo_dir/assets/icons/icon.icns" "$contents/Resources/AppIcon.icns"
-/bin/chmod 755 "$contents/MacOS/verge-gpui" "$contents/Resources/bin/mihomo"
+/bin/chmod 755 "$contents/MacOS/verge-gpui" "$contents/Resources/bin/verge-mihomo"
 /bin/chmod 755 "$contents/Resources/helper/verge-helper"
 /bin/cp "$manifest" "$contents/Resources/mihomo-manifest.json"
 /bin/cp "$app_dir/macos/Info.plist" "$contents/Info.plist"
@@ -60,7 +60,7 @@ version=$(/usr/bin/sed -n 's/^version = "\(.*\)"/\1/p' "$app_dir/Cargo.toml" | /
 signing_identity=${VERGE_CODESIGN_IDENTITY:--}
 # Strip only the bundled Rust binaries; preserve Cargo outputs for profiling.
 /usr/bin/strip -x "$contents/MacOS/verge-gpui" "$contents/Resources/helper/verge-helper"
-# Sign inside out. Keep Mihomo's upstream signature so its pinned SHA-256 stays valid.
+# Sign inside out. Keep verge-mihomo's upstream signature so its pinned SHA-256 stays valid.
 /usr/bin/codesign --force --options runtime --sign "$signing_identity" "$contents/Resources/helper/verge-helper"
 # Signing changes the binary; record the digest of the final helper that will be installed.
 /usr/bin/shasum -a 256 "$contents/Resources/helper/verge-helper" | /usr/bin/awk '{print $1}' > "$contents/Resources/helper/verge-helper.sha256"
@@ -79,13 +79,13 @@ for binary in "$contents/MacOS/verge-gpui" "$contents/Resources/helper/verge-hel
         exit 1
     fi
 done
-minimum=$(xcrun vtool -show-build "$contents/Resources/bin/mihomo" | /usr/bin/awk '/ minos / { print $2; exit }')
+minimum=$(xcrun vtool -show-build "$contents/Resources/bin/verge-mihomo" | /usr/bin/awk '/ minos / { print $2; exit }')
 if [ -z "$minimum" ] || ! /usr/bin/awk -v min="$minimum" 'BEGIN { exit !(min + 0 <= 15.0) }'; then
     echo "Unsupported deployment target for Mihomo: ${minimum:-unknown}" >&2
     exit 1
 fi
 
-actual=$(/usr/bin/shasum -a 256 "$contents/Resources/bin/mihomo" | /usr/bin/awk '{print $1}')
+actual=$(/usr/bin/shasum -a 256 "$contents/Resources/bin/verge-mihomo" | /usr/bin/awk '{print $1}')
 if [ "$actual" != "$expected" ]; then
     echo "Bundled Mihomo no longer matches the pinned manifest" >&2
     exit 1

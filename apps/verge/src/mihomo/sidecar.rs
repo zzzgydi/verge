@@ -7,6 +7,74 @@ use crate::domain::{AppError, ErrorCode};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+pub const SIDECAR_BINARY_NAME: &str = "verge-mihomo";
+pub const LEGACY_SIDECAR_BINARY_NAME: &str = "mihomo";
+
+pub fn managed_sidecar_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("bin").join(SIDECAR_BINARY_NAME)
+}
+
+pub fn legacy_managed_sidecar_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("bin").join(LEGACY_SIDECAR_BINARY_NAME)
+}
+
+pub fn bundled_sidecar_path(resources: &Path) -> PathBuf {
+    resources.join("bin").join(SIDECAR_BINARY_NAME)
+}
+
+pub fn cleanup_legacy_managed_sidecar(data_dir: &Path) {
+    let legacy = legacy_managed_sidecar_path(data_dir);
+    if legacy.is_file() {
+        let _ = fs::remove_file(legacy);
+    }
+}
+
+/// Resolve the Mihomo sidecar executable path and smoothly migrate any verified
+/// legacy `bin/mihomo` in `data_dir` to `bin/verge-mihomo`.
+pub fn resolve_sidecar_binary(
+    env_override: Option<PathBuf>,
+    data_dir: &Path,
+    bundled_resources: Option<&Path>,
+    manifest_path: &Path,
+    target: &str,
+) -> PathBuf {
+    if let Some(override_path) = env_override {
+        return override_path;
+    }
+
+    let managed = managed_sidecar_path(data_dir);
+    let legacy = legacy_managed_sidecar_path(data_dir);
+    let manifest_target = SidecarManifest::load(manifest_path)
+        .ok()
+        .and_then(|manifest| manifest.target(target).ok().cloned());
+
+    if let Some(expected) = manifest_target.as_ref() {
+        if expected.verify_executable(&managed).is_ok() {
+            cleanup_legacy_managed_sidecar(data_dir);
+            return managed;
+        }
+        if expected.verify_executable(&legacy).is_ok() {
+            if fs::rename(&legacy, &managed).is_ok() {
+                return managed;
+            }
+            return legacy;
+        }
+    }
+
+    if let Some(resources) = bundled_resources {
+        let bundled = bundled_sidecar_path(resources);
+        if bundled.is_file() {
+            return bundled;
+        }
+        let legacy_bundled = resources.join("bin").join(LEGACY_SIDECAR_BINARY_NAME);
+        if legacy_bundled.is_file() {
+            return legacy_bundled;
+        }
+    }
+
+    managed
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct SidecarManifest {
     pub schema_version: u32,
@@ -304,6 +372,108 @@ mod tests {
             .unwrap();
 
         assert!(!active.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn write_test_manifest(dir: &Path, target: &str, executable: &[u8]) -> PathBuf {
+        let digest = hex::encode(Sha256::digest(executable));
+        let manifest_path = dir.join("manifest.json");
+        let json = serde_json::json!({
+            "schema_version": 1,
+            "version": "1.19.35",
+            "release_url": "https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.35",
+            "targets": {
+                target: {
+                    "asset": "mihomo-darwin-arm64-v1.19.35.gz",
+                    "download_url": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-darwin-arm64-v1.19.35.gz",
+                    "archive_sha256": digest,
+                    "executable_sha256": digest,
+                }
+            }
+        });
+        fs::write(&manifest_path, serde_json::to_vec(&json).unwrap()).unwrap();
+        manifest_path
+    }
+
+    #[test]
+    fn resolve_sidecar_migrates_verified_legacy_managed_binary() {
+        let dir = test_dir("migrate-legacy");
+        let data_dir = dir.join("data");
+        let resources = dir.join("Resources");
+        fs::create_dir_all(data_dir.join("bin")).unwrap();
+        fs::create_dir_all(resources.join("bin")).unwrap();
+
+        let payload = b"verified-mihomo-binary";
+        let manifest = write_test_manifest(&dir, "aarch64-apple-darwin", payload);
+        let legacy = legacy_managed_sidecar_path(&data_dir);
+        let managed = managed_sidecar_path(&data_dir);
+        let bundled = bundled_sidecar_path(&resources);
+        fs::write(&legacy, payload).unwrap();
+        fs::write(&bundled, payload).unwrap();
+
+        let resolved = resolve_sidecar_binary(
+            None,
+            &data_dir,
+            Some(&resources),
+            &manifest,
+            "aarch64-apple-darwin",
+        );
+
+        assert_eq!(resolved, managed);
+        assert!(managed.is_file());
+        assert!(!legacy.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resolve_sidecar_cleans_legacy_when_managed_is_valid_and_falls_back_to_bundled() {
+        let dir = test_dir("cleanup-and-bundled");
+        let data_dir = dir.join("data");
+        let resources = dir.join("Resources");
+        fs::create_dir_all(data_dir.join("bin")).unwrap();
+        fs::create_dir_all(resources.join("bin")).unwrap();
+
+        let payload = b"verified-mihomo-binary";
+        let manifest = write_test_manifest(&dir, "aarch64-apple-darwin", payload);
+        let legacy = legacy_managed_sidecar_path(&data_dir);
+        let managed = managed_sidecar_path(&data_dir);
+        let bundled = bundled_sidecar_path(&resources);
+        fs::write(&bundled, payload).unwrap();
+        fs::write(&legacy, b"stale-old-binary").unwrap();
+
+        // Unverified legacy binary is ignored in favor of bundled verge-mihomo.
+        let resolved = resolve_sidecar_binary(
+            None,
+            &data_dir,
+            Some(&resources),
+            &manifest,
+            "aarch64-apple-darwin",
+        );
+        assert_eq!(resolved, bundled);
+
+        // Once managed verge-mihomo is valid, lingering legacy file is cleaned up.
+        fs::write(&managed, payload).unwrap();
+        let resolved = resolve_sidecar_binary(
+            None,
+            &data_dir,
+            Some(&resources),
+            &manifest,
+            "aarch64-apple-darwin",
+        );
+        assert_eq!(resolved, managed);
+        assert!(!legacy.exists());
+
+        // Explicit env override always wins.
+        let custom = dir.join("custom-mihomo");
+        let resolved = resolve_sidecar_binary(
+            Some(custom.clone()),
+            &data_dir,
+            Some(&resources),
+            &manifest,
+            "aarch64-apple-darwin",
+        );
+        assert_eq!(resolved, custom);
+
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -43,7 +43,7 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Check packaging script syntax
-        run: bash -n scripts/build-dmg.sh apps/verge/scripts/build-macos-app.sh
+        run: bash -n scripts/build-dmg.sh scripts/dev.sh scripts/ensure-mihomo.sh scripts/release-size.sh apps/verge/scripts/build-macos-app.sh
 
       - name: Run Mihomo release script unit tests
         run: python3 -m unittest scripts/test_mihomo_release.py

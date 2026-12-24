@@ -204,8 +204,8 @@ VERGE_CODESIGN_IDENTITY="Developer ID Application: Example (TEAMID)" make releas
 python3 -m unittest scripts/test_mihomo_release.py
 
 # 真实 Mihomo 契约测试（传入与 assets/mihomo/manifest.json 匹配的二进制）
-MIHOMO_BIN=/absolute/path/to/mihomo cargo test -p verge --test mihomo_contract -- --ignored
-MIHOMO_BIN=/absolute/path/to/mihomo cargo test -p verge --test mihomo_runtime_contract -- --ignored
+MIHOMO_BIN=/absolute/path/to/verge-mihomo cargo test -p verge --test mihomo_contract -- --ignored
+MIHOMO_BIN=/absolute/path/to/verge-mihomo cargo test -p verge --test mihomo_runtime_contract -- --ignored
 ```
 
 ---

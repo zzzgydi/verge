@@ -1857,7 +1857,7 @@ pub fn download_mihomo_candidate<F: ArtifactFetcher>(
 ) -> Result<PathBuf, AppError> {
     fs::create_dir_all(staging_directory).map_err(profile_fetch_error)?;
     let archive_path = staging_directory.join("mihomo-download.gz");
-    let candidate_path = staging_directory.join("mihomo-candidate");
+    let candidate_path = staging_directory.join("verge-mihomo-candidate");
     let archive = fetcher.fetch(&target.download_url)?;
     fs::write(&archive_path, &archive).map_err(profile_fetch_error)?;
     target.verify_archive(&archive_path)?;
@@ -2340,7 +2340,7 @@ mod tests {
     fn mihomo_artifact_update_commits_only_after_health_check() {
         let directory = TestDir::new("mihomo-artifact-success");
         let candidate = directory.0.join("candidate");
-        let active = directory.0.join("mihomo");
+        let active = directory.0.join("verge-mihomo");
         fs::write(&candidate, b"new binary").unwrap();
         fs::write(&active, b"old binary").unwrap();
         let mut core = FakeCore::default();
@@ -2357,7 +2357,7 @@ mod tests {
     fn unhealthy_mihomo_artifact_restores_and_restarts_previous_binary() {
         let directory = TestDir::new("mihomo-artifact-rollback");
         let candidate = directory.0.join("candidate");
-        let active = directory.0.join("mihomo");
+        let active = directory.0.join("verge-mihomo");
         fs::write(&candidate, b"bad binary").unwrap();
         fs::write(&active, b"old binary").unwrap();
         let mut core = FakeCore::default();
@@ -2378,7 +2378,7 @@ mod tests {
     fn rejected_mihomo_digest_restarts_untouched_binary() {
         let directory = TestDir::new("mihomo-artifact-digest");
         let candidate = directory.0.join("candidate");
-        let active = directory.0.join("mihomo");
+        let active = directory.0.join("verge-mihomo");
         fs::write(&candidate, b"candidate").unwrap();
         fs::write(&active, b"old binary").unwrap();
         let mut core = FakeCore::default();
@@ -3034,7 +3034,7 @@ mod tests {
         };
 
         assert!(download_mihomo_candidate(&mut fetcher, &target, &directory.0).is_err());
-        assert!(!directory.0.join("mihomo-candidate").exists());
+        assert!(!directory.0.join("verge-mihomo-candidate").exists());
     }
 
     #[test]

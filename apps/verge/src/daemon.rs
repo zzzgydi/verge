@@ -30,7 +30,8 @@ use crate::ipc::{
 };
 use crate::mihomo::{
     CoreSupervisor, MihomoClient, MihomoConfig, RealtimeOptions, SidecarManifest,
-    TcpControllerTransport, install_verified_artifact,
+    TcpControllerTransport, cleanup_legacy_managed_sidecar, install_verified_artifact,
+    managed_sidecar_path, resolve_sidecar_binary,
 };
 use crate::platform::{
     HELPER_SOCKET_PATH, HelperInstallLayout, MacHelperInstaller, bundle_short_version,
@@ -119,24 +120,13 @@ impl BackendConfig {
             .unwrap_or_else(|| {
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/mihomo/manifest.json")
             });
-        let managed_binary = data_dir.join("bin/mihomo");
-        let managed_is_valid = SidecarManifest::load(&manifest)
-            .and_then(|manifest| {
-                manifest
-                    .target(sidecar_target()?)?
-                    .verify_executable(&managed_binary)
-            })
-            .is_ok();
-        let binary = env::var_os("VERGE_MIHOMO_BIN")
-            .map(PathBuf::from)
-            .or_else(|| managed_is_valid.then_some(managed_binary))
-            .or_else(|| {
-                bundled_resources
-                    .as_ref()
-                    .map(|resources| resources.join("bin/mihomo"))
-                    .filter(|path| path.is_file())
-            })
-            .unwrap_or_else(|| data_dir.join("bin/mihomo"));
+        let binary = resolve_sidecar_binary(
+            env::var_os("VERGE_MIHOMO_BIN").map(PathBuf::from),
+            &data_dir,
+            bundled_resources.as_deref(),
+            &manifest,
+            sidecar_target().unwrap_or(""),
+        );
         Ok(Self {
             channel: crate::identity::AppChannel::current(),
             binary,
@@ -1835,7 +1825,7 @@ impl Backend {
         let target = manifest.target(sidecar_target()?)?.clone();
         let staging = self.config.data_dir.join("updates/mihomo");
         let candidate = download_mihomo_candidate(&mut self.artifact_fetcher, &target, &staging)?;
-        let managed_binary = self.config.data_dir.join("bin/mihomo");
+        let managed_binary = managed_sidecar_path(&self.config.data_dir);
         let old_binary = self.config.binary.clone();
 
         self.shutdown();
@@ -1866,6 +1856,7 @@ impl Backend {
             });
         }
         install.commit()?;
+        cleanup_legacy_managed_sidecar(&self.config.data_dir);
         let _ = fs::remove_file(candidate);
         Ok(manifest.version)
     }

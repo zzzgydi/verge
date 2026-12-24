@@ -204,8 +204,8 @@ Run `make release-size` to inspect artifact sizes, or `make release-run` to buil
 python3 -m unittest scripts/test_mihomo_release.py
 
 # Opt-in real Mihomo contract tests (requires binary matching assets/mihomo/manifest.json)
-MIHOMO_BIN=/absolute/path/to/mihomo cargo test -p verge --test mihomo_contract -- --ignored
-MIHOMO_BIN=/absolute/path/to/mihomo cargo test -p verge --test mihomo_runtime_contract -- --ignored
+MIHOMO_BIN=/absolute/path/to/verge-mihomo cargo test -p verge --test mihomo_contract -- --ignored
+MIHOMO_BIN=/absolute/path/to/verge-mihomo cargo test -p verge --test mihomo_runtime_contract -- --ignored
 ```
 
 ---

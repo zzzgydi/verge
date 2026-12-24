@@ -123,7 +123,7 @@ An opt-in pinned-Mihomo test exercises a real switch and failed-probe rollback
 using closed loopback proxy endpoints without altering system networking:
 
 ```sh
-MIHOMO_BIN=/path/to/pinned/mihomo MACOSX_DEPLOYMENT_TARGET=15.0 \
+MIHOMO_BIN=/path/to/pinned/verge-mihomo MACOSX_DEPLOYMENT_TARGET=15.0 \
   cargo test -p verge optimization_failed_probe_restores_selection_on_pinned_mihomo --locked -- --ignored
 ```
 
