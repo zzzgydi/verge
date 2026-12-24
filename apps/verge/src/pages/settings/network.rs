@@ -1,7 +1,7 @@
 mod dialogs;
 use super::components::{SettingsSection, field, v_form};
 use crate::{
-    domain::{CoreNetworkSettings, RuntimeSettings},
+    domain::{CoreNetworkSettings, HelperStatus, RuntimeSettings},
     format,
     i18n::tr,
     ui::UiAction,
@@ -70,12 +70,177 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
         .id("settings-network")
         .category(tr(lang, "settings.group.network"))
         .title(tr(lang, "settings.group.network"))
-        .subtitle(tr(lang, "settings.group.network.desc"))
-        .row(super::system_proxy::render_row(view, cx));
+        .subtitle(tr(lang, "settings.group.network.desc"));
     let Some(settings) = view.state.core_network_settings.clone() else {
-        return section.notice(super::super::skeleton_rows(4));
+        return section
+            .row(super::system_proxy::render_row(view, cx))
+            .notice(super::super::skeleton_rows(4));
     };
     let busy = view.is_pending(&["core_network_write"]);
+    let proxy_env = resolve_proxy_env_command(view.state.runtime_settings.as_ref());
+    let proxy_env_tooltip = if proxy_env.is_some() {
+        tr(lang, "proxy_env.copy")
+    } else {
+        tr(lang, "proxy_env.unavailable")
+    };
+    let copy_env_disabled = busy || proxy_env.is_none();
+    section = section.row(
+        field()
+            .debug_id("settings-network-port")
+            .label(tr(lang, "network.port"))
+            .description(tr(lang, "network.port.desc"))
+            .keywords(&[
+                "port",
+                "mixed-port",
+                "http",
+                "socks",
+                "env",
+                "端口",
+                "环境变量",
+            ])
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("copy-proxy-env")
+                            .debug_selector(|| "copy-proxy-env".to_string())
+                            .small()
+                            .w(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .icon(IconName::Copy)
+                            .accessibility_label(tr(lang, "proxy_env.copy"))
+                            .tooltip(proxy_env_tooltip)
+                            .outline()
+                            .disabled(copy_env_disabled)
+                            .on_click(move |_, window, cx| {
+                                if let Some(command) = proxy_env.clone() {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(command));
+                                    window.push_notification(
+                                        Notification::success(tr(lang, "proxy_env.copied")),
+                                        cx,
+                                    );
+                                }
+                            }),
+                    )
+                    .child(div().w(px(84.)).flex_shrink_0().child(gpui_kit::Styled::h(
+                        Input::new(&view.network_form.port).small().disabled(busy),
+                        px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT),
+                    )))
+                    .child(
+                        Button::new("save-core-port")
+                            .small()
+                            .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .label(tr(lang, "common.save"))
+                            .outline()
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let value = this.network_form.port.read(cx).value();
+                                match value.trim().parse::<u16>().ok().filter(|p| *p > 0) {
+                                    Some(port) => {
+                                        if let Some(mut settings) =
+                                            this.state.core_network_settings.clone()
+                                        {
+                                            settings.mixed_port = port;
+                                            match settings.validate() {
+                                                Ok(()) => this.dispatch(
+                                                    UiAction::UpdateCoreNetworkSettings(settings),
+                                                    cx,
+                                                ),
+                                                Err(error) => window.push_notification(
+                                                    Notification::error(error.message),
+                                                    cx,
+                                                ),
+                                            }
+                                        }
+                                    }
+                                    None => window.push_notification(
+                                        Notification::error(tr(
+                                            this.lang(),
+                                            "network.port.invalid",
+                                        )),
+                                        cx,
+                                    ),
+                                }
+                            })),
+                    ),
+            ),
+    );
+    section = section.row(super::system_proxy::render_row(view, cx));
+    if let Some(network) = &view.state.network_settings {
+        let dev = crate::identity::AppChannel::current().is_dev();
+        let helper_status = view.state.helper_status.as_ref();
+        let helper_busy = view.is_pending(&["helper_write"]);
+        let tun_busy = busy || view.is_pending(&["network_settings_write"]);
+        let system_proxy_enabled = view.state.system_proxy_enabled();
+        let (description, helper_action): (&'static str, Option<(&'static str, &'static str)>) =
+            if dev {
+                (tr(lang, "dev.system_read_only"), None)
+            } else {
+                match helper_status {
+                    Some(HelperStatus::NotInstalled) => (
+                        tr(lang, "settings.network.tun.helper_not_installed"),
+                        Some((
+                            "network-install-helper",
+                            "settings.network.tun.install_helper",
+                        )),
+                    ),
+                    Some(HelperStatus::Incompatible { .. }) => (
+                        tr(lang, "settings.network.tun.helper_incompatible"),
+                        Some((
+                            "network-repair-helper",
+                            "settings.network.tun.repair_helper",
+                        )),
+                    ),
+                    _ if network.tun_enabled && system_proxy_enabled => {
+                        (tr(lang, "settings.network.tun.system_proxy_overlap"), None)
+                    }
+                    _ => (tr(lang, "settings.network.tun.desc"), None),
+                }
+            };
+        let mut control = h_flex().justify_end().items_center().gap_2();
+        if let Some((button_id, label_key)) = helper_action {
+            control = control.child(
+                Button::new(button_id)
+                    .debug_selector(move || button_id.to_owned())
+                    .label(tr(lang, label_key))
+                    .small()
+                    .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
+                    .outline()
+                    .loading(helper_busy)
+                    .disabled(busy || helper_busy)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dispatch(UiAction::InstallHelper, cx);
+                    })),
+            );
+        }
+        if helper_action.is_none() || network.tun_enabled {
+            control = control.child(
+                div().debug_selector(|| "switch-tun".into()).child(
+                    Switch::new("switch-tun")
+                        .accessibility_label(tr(lang, "settings.network.tun"))
+                        .checked(network.tun_enabled)
+                        .disabled(dev || tun_busy)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            if let Some(mut settings) = this.state.network_settings.clone() {
+                                settings.tun_enabled = *checked;
+                                this.dispatch(UiAction::UpdateNetworkSettings(settings), cx);
+                            }
+                        })),
+                ),
+            );
+        }
+        section = section.row(
+            field()
+                .debug_id("settings-network-tun")
+                .label(tr(lang, "settings.network.tun"))
+                .description(description)
+                .keywords(&["tun", "helper", "vpn", "虚拟网卡"])
+                .child(control),
+        );
+    }
     for (id, title, description, keywords, value) in [
         (
             "allow-lan",
@@ -222,96 +387,6 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                 ),
             ),
     );
-    let proxy_env = resolve_proxy_env_command(view.state.runtime_settings.as_ref());
-    let proxy_env_tooltip = if proxy_env.is_some() {
-        tr(lang, "proxy_env.copy")
-    } else {
-        tr(lang, "proxy_env.unavailable")
-    };
-    let copy_env_disabled = busy || proxy_env.is_none();
-    section = section.row(
-        field()
-            .label(tr(lang, "network.port"))
-            .description(tr(lang, "network.port.desc"))
-            .keywords(&[
-                "port",
-                "mixed-port",
-                "http",
-                "socks",
-                "env",
-                "端口",
-                "环境变量",
-            ])
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_end()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("copy-proxy-env")
-                            .debug_selector(|| "copy-proxy-env".to_string())
-                            .small()
-                            .w(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .icon(IconName::Copy)
-                            .accessibility_label(tr(lang, "proxy_env.copy"))
-                            .tooltip(proxy_env_tooltip)
-                            .outline()
-                            .disabled(copy_env_disabled)
-                            .on_click(move |_, window, cx| {
-                                if let Some(command) = proxy_env.clone() {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(command));
-                                    window.push_notification(
-                                        Notification::success(tr(lang, "proxy_env.copied")),
-                                        cx,
-                                    );
-                                }
-                            }),
-                    )
-                    .child(div().w(px(84.)).flex_shrink_0().child(gpui_kit::Styled::h(
-                        Input::new(&view.network_form.port).small().disabled(busy),
-                        px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT),
-                    )))
-                    .child(
-                        Button::new("save-core-port")
-                            .small()
-                            .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .label(tr(lang, "common.save"))
-                            .outline()
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let value = this.network_form.port.read(cx).value();
-                                match value.trim().parse::<u16>().ok().filter(|p| *p > 0) {
-                                    Some(port) => {
-                                        if let Some(mut settings) =
-                                            this.state.core_network_settings.clone()
-                                        {
-                                            settings.mixed_port = port;
-                                            match settings.validate() {
-                                                Ok(()) => this.dispatch(
-                                                    UiAction::UpdateCoreNetworkSettings(settings),
-                                                    cx,
-                                                ),
-                                                Err(error) => window.push_notification(
-                                                    Notification::error(error.message),
-                                                    cx,
-                                                ),
-                                            }
-                                        }
-                                    }
-                                    None => window.push_notification(
-                                        Notification::error(tr(
-                                            this.lang(),
-                                            "network.port.invalid",
-                                        )),
-                                        cx,
-                                    ),
-                                }
-                            })),
-                    ),
-            ),
-    );
     let controller = settings.external_controller;
     let controller_label = if controller.enabled {
         controller.address
@@ -344,33 +419,6 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                 ),
             ),
     );
-    if let Some(network) = &view.state.network_settings {
-        section = section.row(
-            field()
-                .debug_id("settings-network-tun")
-                .label(tr(lang, "settings.network.tun"))
-                .description(tr(lang, "settings.network.tun.desc"))
-                .keywords(&["tun", "helper", "vpn", "虚拟网卡"])
-                .child(
-                    h_flex().justify_end().child(
-                        Switch::new("switch-tun")
-                            .accessibility_label(tr(lang, "settings.network.tun"))
-                            .checked(network.tun_enabled)
-                            .disabled(
-                                crate::identity::AppChannel::current().is_dev()
-                                    || busy
-                                    || view.is_pending(&["network_settings_write"]),
-                            )
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                if let Some(mut settings) = this.state.network_settings.clone() {
-                                    settings.tun_enabled = *checked;
-                                    this.dispatch(UiAction::UpdateNetworkSettings(settings), cx);
-                                }
-                            })),
-                    ),
-                ),
-        );
-    }
     section
 }
 

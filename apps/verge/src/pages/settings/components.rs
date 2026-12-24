@@ -156,6 +156,7 @@ pub(super) struct SettingRow {
     debug_id: Option<SharedString>,
     label: SharedString,
     description: Option<SharedString>,
+    description_mono: bool,
     keywords: Vec<&'static str>,
     children: Vec<AnyElement>,
     in_dialog: bool,
@@ -181,6 +182,10 @@ impl SettingRow {
     }
     pub fn description(mut self, description: impl Into<SharedString>) -> Self {
         self.description = Some(description.into());
+        self
+    }
+    pub fn description_mono(mut self, mono: bool) -> Self {
+        self.description_mono = mono;
         self
     }
     pub fn keywords(mut self, keywords: &[&'static str]) -> Self {
@@ -240,6 +245,9 @@ impl RenderOnce for SettingRow {
                     .text_xs()
                     .line_height(px(17.))
                     .text_color(cx.theme().muted_foreground)
+                    .when(self.description_mono, |desc| {
+                        desc.font_family(cx.theme().mono_font_family.clone())
+                    })
                     .child(render_highlighted_text(&text, &self.highlight_terms, cx))
             }));
 

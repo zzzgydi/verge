@@ -12,10 +12,11 @@ use crate::ui::UiAction;
 use components::{SettingsSearch, SettingsSection, field, segmented_group, segmented_option};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-    StyledExt as _,
+    StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, NumberInput},
+    notification::Notification,
     scroll::ScrollableElement as _,
     switch::Switch,
     v_flex,
@@ -46,6 +47,38 @@ fn helper_label(lang: Lang, view: &MainView) -> String {
             i18n::fmt_helper_incompatible(lang, message)
         }
         None => tr(lang, "common.unknown").into(),
+    }
+}
+
+fn open_path_in_finder(path: &str, reveal: bool, lang: Lang, window: &mut Window, cx: &mut App) {
+    let target = std::path::Path::new(path);
+    if !target.exists() {
+        window.push_notification(
+            Notification::error(tr(lang, "settings.system.path_not_found")),
+            cx,
+        );
+        return;
+    }
+    let mut command = std::process::Command::new("/usr/bin/open");
+    if reveal {
+        command.arg("-R");
+    }
+    command.arg(target);
+    match command.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(error) => {
+            window.push_notification(
+                Notification::error(format!(
+                    "{}: {error}",
+                    tr(lang, "settings.system.open_failed")
+                )),
+                cx,
+            );
+        }
     }
 }
 
@@ -915,7 +948,8 @@ fn build_system_section(
         Some(HelperStatus::NotInstalled | HelperStatus::Incompatible { .. })
     );
     let helper_ready = matches!(view.state.helper_status, Some(HelperStatus::Ready { .. }));
-    let mono = cx.theme().mono_font_family.clone();
+    let data_directory_open = data_directory.clone();
+    let data_directory_copy = data_directory.clone();
 
     let mut section = SettingsSection::new()
         .id("settings-system")
@@ -924,12 +958,56 @@ fn build_system_section(
         .subtitle(tr(lang, "settings.group.system.desc"))
         .row(
             field()
+                .debug_id("settings-data-dir")
                 .label(tr(lang, "settings.system.data_dir"))
+                .description(data_directory)
+                .description_mono(true)
                 .keywords(&["data", "directory", "folder", "path", "目录"])
                 .child(
-                    super::selectable_text("settings-data-dir", data_directory)
-                        .font_family(mono)
-                        .text_sm(),
+                    h_flex()
+                        .justify_end()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("open-data-dir")
+                                .debug_selector(|| "open-data-dir".into())
+                                .label(tr(lang, "settings.system.data_dir.open"))
+                                .small()
+                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                .outline()
+                                .on_click(move |_, window, cx| {
+                                    open_path_in_finder(
+                                        &data_directory_open,
+                                        false,
+                                        lang,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                        )
+                        .child(
+                            Button::new("copy-data-dir")
+                                .debug_selector(|| "copy-data-dir".into())
+                                .small()
+                                .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                .icon(IconName::Copy)
+                                .accessibility_label(tr(lang, "settings.system.copy_path"))
+                                .tooltip(tr(lang, "settings.system.copy_path"))
+                                .outline()
+                                .on_click(move |_, window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        data_directory_copy.clone(),
+                                    ));
+                                    window.push_notification(
+                                        Notification::success(tr(
+                                            lang,
+                                            "settings.system.path_copied",
+                                        )),
+                                        cx,
+                                    );
+                                }),
+                        ),
                 ),
         )
         .row(
@@ -1033,29 +1111,123 @@ fn build_system_section(
                 .description(tr(lang, "settings.system.settings_import.desc"))
                 .keywords(&["import", "restore", "migration", "导入", "迁移"])
                 .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap_2()
-                        .child(gpui_kit::Styled::h(
-                            Input::new(&view.settings_import_path).small(),
-                            px(metrics::TOOLBAR_CONTROL_HEIGHT),
-                        ))
-                        .child(
-                            Button::new("preview-settings-import")
-                                .label(tr(lang, "settings.system.settings_import.button"))
-                                .small()
-                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                .outline()
-                                .loading(view.is_pending(&["settings_import_preview"]))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let _ = this.preview_settings_import(cx);
-                                })),
-                        ),
+                    h_flex().justify_end().child(
+                        Button::new("preview-settings-import")
+                            .debug_selector(|| "preview-settings-import".into())
+                            .label(tr(lang, "settings.system.settings_import.choose"))
+                            .small()
+                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .outline()
+                            .loading(view.is_pending(&["settings_import_preview"]))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let lang = this.lang();
+                                let receiver = cx.prompt_for_paths(PathPromptOptions {
+                                    files: true,
+                                    directories: false,
+                                    multiple: false,
+                                    prompt: Some(
+                                        tr(lang, "settings.system.settings_import.prompt").into(),
+                                    ),
+                                });
+                                cx.spawn(async move |view, cx| match receiver.await {
+                                    Ok(Ok(Some(paths))) => {
+                                        if let Some(path) = paths.into_iter().next() {
+                                            let selected = path.to_string_lossy().into_owned();
+                                            let _ = view.update_in(cx, |this, window, cx| {
+                                                this.settings_import_path.update(
+                                                    cx,
+                                                    |input, cx| {
+                                                        input.set_value(
+                                                            selected.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                );
+                                                let _ =
+                                                    this.preview_settings_import_path(selected, cx);
+                                            });
+                                        }
+                                    }
+                                    Ok(Err(error)) => {
+                                        let message = error.to_string();
+                                        let _ = view.update_in(cx, |_, window, cx| {
+                                            window.push_notification(
+                                                Notification::error(message),
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                    Ok(Ok(None)) | Err(_) => {}
+                                })
+                                .detach();
+                            })),
+                    ),
                 ),
         );
     if let Some(path) = view.state.last_diagnostic_path.clone() {
-        section = section.persistent_notice(muted(i18n::fmt_exported(lang, &path), cx));
+        let mono = cx.theme().mono_font_family.clone();
+        let reveal_path = path.clone();
+        let copy_path = path.clone();
+        section = section.persistent_notice(
+            h_flex()
+                .debug_selector(|| "settings-exported-notice".into())
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(
+                    div().flex_1().min_w_0().child(
+                        super::selectable_text(
+                            "settings-exported-path",
+                            i18n::fmt_exported(lang, &path),
+                        )
+                        .font_family(mono)
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                    ),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("reveal-exported-file")
+                                .debug_selector(|| "reveal-exported-file".into())
+                                .label(tr(lang, "settings.system.reveal_in_finder"))
+                                .small()
+                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                .outline()
+                                .on_click(move |_, window, cx| {
+                                    open_path_in_finder(&reveal_path, true, lang, window, cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("copy-exported-path")
+                                .debug_selector(|| "copy-exported-path".into())
+                                .small()
+                                .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                .icon(IconName::Copy)
+                                .accessibility_label(tr(lang, "settings.system.copy_path"))
+                                .tooltip(tr(lang, "settings.system.copy_path"))
+                                .outline()
+                                .on_click(move |_, window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_path.clone(),
+                                    ));
+                                    window.push_notification(
+                                        Notification::success(tr(
+                                            lang,
+                                            "settings.system.path_copied",
+                                        )),
+                                        cx,
+                                    );
+                                }),
+                        ),
+                ),
+        );
     }
     section
 }

@@ -133,14 +133,12 @@ impl MainView {
         });
     }
 
-    /// 设置导入第一步：发起差异预览，结果回来后由 maybe_open_import_preview_dialog 打开确认弹窗。
-    pub fn preview_settings_import(&mut self, cx: &mut Context<Self>) -> Result<(), AppError> {
-        let source = self
-            .settings_import_path
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
+    /// 直接按选定路径发起设置导入预览（供原生文件选择器调用，不做 `.trim()` 以保留含尾随空格的文件名）。
+    pub fn preview_settings_import_path(
+        &mut self,
+        source: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), AppError> {
         if source.is_empty() {
             let error = AppError::new(
                 ErrorCode::InvalidInput,
