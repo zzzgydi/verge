@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
-  "version": "1.19.32",
-  "release_url": "https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.32",
+  "version": "1.19.35",
+  "release_url": "https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.35",
   "targets": {
     "aarch64-apple-darwin": {
-      "asset": "mihomo-darwin-arm64-v1.19.32.gz",
-      "download_url": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.32/mihomo-darwin-arm64-v1.19.32.gz",
-      "archive_sha256": "3312a6780652c622890fd4357c6a853bbf865464fd047ac7b7f52dab8de18652",
-      "executable_sha256": "94a386ec0149080deadd86b1f667363bde3c70f7489dba3258e52c56fc9a6d66"
+      "asset": "mihomo-darwin-arm64-v1.19.35.gz",
+      "download_url": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-darwin-arm64-v1.19.35.gz",
+      "archive_sha256": "82964a173f0c8741e22cf361dd9b78da1e8840c02ec0a1af6b5aa849a684aed7",
+      "executable_sha256": "059cdc6ea7b10b4fdbf61be6541160a833a095f53ba1618aec3363a8c37c0f05"
     }
   }
 }
