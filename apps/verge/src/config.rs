@@ -14,7 +14,7 @@ pub use preview::ConfigPreview;
 pub(crate) use preview::read_bounded;
 use scripts::CompileMode;
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs,
     io::{self, Write},
     net::SocketAddr,
@@ -104,6 +104,25 @@ const PROTECTED_AGENT_NETWORK_KEYS: [&str; 33] = [
     "tls",
     "ebpf",
     "sniffer",
+];
+
+/// High-risk inbound/control-plane keys that agents must never introduce or mutate
+/// on any profile (active or inactive).
+const DANGEROUS_AGENT_INBOUND_CONTROL_KEYS: [&str; 14] = [
+    "external-controller",
+    "external-controller-unix",
+    "external-controller-pipe",
+    "external-controller-tls",
+    "external-controller-secret",
+    "secret",
+    "external-ui",
+    "external-ui-url",
+    "external-ui-name",
+    "external-doh-server",
+    "tuic-server",
+    "ss-config",
+    "vmess-config",
+    "listeners",
 ];
 
 /// 应用级 Merge 配置(全局一份):对源配置顶层键做受控的结构化深合并,
@@ -278,13 +297,25 @@ pub fn upsert_pinned_rule(merge_yaml: &str, rule: &str) -> Result<String, AppErr
 
 const MAX_PREVIEW_CHANGE_BYTES: usize = 4096;
 
-fn is_sensitive_preview_key(key: &str) -> bool {
+pub(crate) fn is_sensitive_preview_key(key: &str) -> bool {
     let compact: String = key
         .bytes()
         .filter(|byte| !matches!(byte, b'-' | b'_' | b' '))
         .map(|byte| byte.to_ascii_lowercase() as char)
         .collect();
-    if compact.contains("passphrase") {
+    if compact.contains("passphrase")
+        || compact.ends_with("password")
+        || compact.ends_with("privatekey")
+        || compact.ends_with("publickey")
+        || compact.ends_with("presharedkey")
+        || compact.ends_with("secret")
+        || compact.ends_with("secretkey")
+        || compact.ends_with("apikey")
+        || compact.ends_with("token")
+        || compact == "wsheaders"
+        || compact == "httpheaders"
+        || compact == "h2headers"
+    {
         return true;
     }
     matches!(
@@ -295,11 +326,14 @@ fn is_sensitive_preview_key(key: &str) -> bool {
             | "secret"
             | "externalcontrollersecret"
             | "privatekey"
+            | "publickey"
             | "presharedkey"
             | "psk"
             | "username"
             | "users"
             | "tuicserver"
+            | "ssconfig"
+            | "vmessconfig"
             | "auth"
             | "authentication"
             | "authkey"
@@ -327,22 +361,63 @@ fn is_sensitive_preview_key(key: &str) -> bool {
     )
 }
 
-fn redact_yaml_value(value: &serde_yaml::Value) -> serde_yaml::Value {
+fn yaml_key_as_str(key: &serde_yaml::Value) -> Option<&str> {
+    match key {
+        serde_yaml::Value::String(text) => Some(text.as_str()),
+        serde_yaml::Value::Tagged(tagged) => yaml_key_as_str(&tagged.value),
+        _ => None,
+    }
+}
+
+fn is_merge_rule_for_sensitive_key(map: &serde_yaml::Mapping) -> bool {
+    let has_op_or_payload = map.contains_key(serde_yaml::Value::String("op".into()))
+        || map.contains_key(serde_yaml::Value::String("value".into()))
+        || map.contains_key(serde_yaml::Value::String("items".into()));
+    if !has_op_or_payload {
+        return false;
+    }
+    map.get(serde_yaml::Value::String("key".into()))
+        .and_then(yaml_key_as_str)
+        .is_some_and(is_sensitive_preview_key)
+}
+
+pub(crate) fn redact_yaml_value(value: &serde_yaml::Value) -> serde_yaml::Value {
     match value {
         serde_yaml::Value::Mapping(map) => {
+            let sensitive_merge_rule = is_merge_rule_for_sensitive_key(map);
             let mut redacted = serde_yaml::Mapping::with_capacity(map.len());
             for (key, val) in map {
-                let next_val = if key.as_str().is_some_and(is_sensitive_preview_key) {
+                let key_name = yaml_key_as_str(key);
+                let next_key = redact_yaml_value(key);
+                let next_val = if key_name.is_some_and(is_sensitive_preview_key)
+                    || (sensitive_merge_rule && key_name == Some("value"))
+                {
                     serde_yaml::Value::String("[REDACTED]".into())
+                } else if sensitive_merge_rule && key_name == Some("items") {
+                    match val {
+                        serde_yaml::Value::Sequence(items) => serde_yaml::Value::Sequence(
+                            items
+                                .iter()
+                                .map(|_| serde_yaml::Value::String("[REDACTED]".into()))
+                                .collect(),
+                        ),
+                        _ => serde_yaml::Value::String("[REDACTED]".into()),
+                    }
                 } else {
                     redact_yaml_value(val)
                 };
-                redacted.insert(key.clone(), next_val);
+                redacted.insert(next_key, next_val);
             }
             serde_yaml::Value::Mapping(redacted)
         }
         serde_yaml::Value::Sequence(items) => {
             serde_yaml::Value::Sequence(items.iter().map(redact_yaml_value).collect())
+        }
+        serde_yaml::Value::Tagged(tagged) => {
+            serde_yaml::Value::Tagged(Box::new(serde_yaml::value::TaggedValue {
+                tag: tagged.tag.clone(),
+                value: redact_yaml_value(&tagged.value),
+            }))
         }
         serde_yaml::Value::String(text)
             if text.contains("://") && (text.contains('@') || text.contains('?')) =>
@@ -351,6 +426,371 @@ fn redact_yaml_value(value: &serde_yaml::Value) -> serde_yaml::Value {
         }
         other => other.clone(),
     }
+}
+
+fn is_redacted_placeholder_str(text: &str) -> bool {
+    text.contains("[REDACTED]")
+        || text.contains("[REDACTED_URL]")
+        || text.contains("[REDACTED_SECRET]")
+        || text.contains("[REDACTED TAILSCALE CREDENTIAL]")
+}
+
+fn is_redacted_placeholder_value(value: &serde_yaml::Value) -> bool {
+    match value {
+        serde_yaml::Value::String(text) => matches!(
+            text.as_str(),
+            "[REDACTED]"
+                | "[REDACTED_URL]"
+                | "[REDACTED_SECRET]"
+                | "[REDACTED TAILSCALE CREDENTIAL]"
+        ),
+        serde_yaml::Value::Tagged(tagged) => is_redacted_placeholder_value(&tagged.value),
+        _ => false,
+    }
+}
+
+fn unwrap_yaml_tagged(value: &serde_yaml::Value) -> &serde_yaml::Value {
+    match value {
+        serde_yaml::Value::Tagged(tagged) => unwrap_yaml_tagged(&tagged.value),
+        other => other,
+    }
+}
+
+fn mapping_str_field<'a>(map: &'a serde_yaml::Mapping, key: &str) -> Option<&'a str> {
+    map.get(serde_yaml::Value::String(key.into()))
+        .and_then(yaml_key_as_str)
+}
+
+fn mapping_server_port(map: &serde_yaml::Mapping) -> Option<(String, u64)> {
+    let server = mapping_str_field(map, "server")?;
+    let port = map
+        .get(serde_yaml::Value::String("port".into()))
+        .map(unwrap_yaml_tagged)
+        .and_then(serde_yaml::Value::as_u64)?;
+    Some((server.to_owned(), port))
+}
+
+fn restore_redacted_yaml_value(
+    original: &serde_yaml::Value,
+    candidate: &mut serde_yaml::Value,
+) -> usize {
+    if is_redacted_placeholder_value(candidate) {
+        *candidate = original.clone();
+        return 1;
+    }
+    let original_unwrapped = unwrap_yaml_tagged(original);
+    match (original_unwrapped, candidate) {
+        (_, serde_yaml::Value::Tagged(tagged)) => {
+            restore_redacted_yaml_value(original_unwrapped, &mut tagged.value)
+        }
+        (serde_yaml::Value::Mapping(orig_map), serde_yaml::Value::Mapping(cand_map)) => {
+            let mut restored = 0;
+            for (key, cand_val) in cand_map.iter_mut() {
+                let Some(orig_val) = orig_map.get(key) else {
+                    continue;
+                };
+                if is_redacted_placeholder_value(cand_val) {
+                    *cand_val = orig_val.clone();
+                    restored += 1;
+                } else {
+                    restored += restore_redacted_yaml_value(orig_val, cand_val);
+                }
+            }
+            restored
+        }
+        (serde_yaml::Value::Sequence(orig_seq), serde_yaml::Value::Sequence(cand_seq)) => {
+            let mut by_name: BTreeMap<&str, &serde_yaml::Value> = BTreeMap::new();
+            let mut by_server_port: BTreeMap<(String, u64), &serde_yaml::Value> = BTreeMap::new();
+            for item in orig_seq {
+                if let Some(map) = unwrap_yaml_tagged(item).as_mapping() {
+                    if let Some(name) = mapping_str_field(map, "name") {
+                        by_name.insert(name, item);
+                    } else if let Some(sp) = mapping_server_port(map) {
+                        by_server_port.insert(sp, item);
+                    }
+                }
+            }
+            let mut restored = 0;
+            for cand_item in cand_seq.iter_mut() {
+                let matched_orig = match unwrap_yaml_tagged(cand_item).as_mapping() {
+                    Some(map) => {
+                        if let Some(name) = mapping_str_field(map, "name") {
+                            by_name.get(name).copied()
+                        } else if let Some(sp) = mapping_server_port(map) {
+                            by_server_port.get(&sp).copied()
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                };
+                if let Some(orig_item) = matched_orig {
+                    restored += restore_redacted_yaml_value(orig_item, cand_item);
+                }
+            }
+            restored
+        }
+        _ => 0,
+    }
+}
+
+fn ensure_no_redacted_placeholders(value: &serde_yaml::Value, path: &str) -> Result<(), AppError> {
+    match value {
+        serde_yaml::Value::String(text) => {
+            if is_redacted_placeholder_str(text) {
+                let loc = if path.is_empty() { "<root>" } else { path };
+                return Err(AppError::new(
+                    ErrorCode::ValidationFailed,
+                    format!(
+                        "YAML contains unresolved redaction placeholder at '{loc}'; keep existing node/provider names unchanged to auto-preserve credentials, or supply real credentials for new or renamed entries"
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        serde_yaml::Value::Mapping(map) => {
+            for (key, val) in map {
+                let key_display = yaml_key_as_str(key).unwrap_or("<key>");
+                let next_path = if path.is_empty() {
+                    key_display.to_owned()
+                } else {
+                    format!("{path}.{key_display}")
+                };
+                ensure_no_redacted_placeholders(key, &next_path)?;
+                ensure_no_redacted_placeholders(val, &next_path)?;
+            }
+            Ok(())
+        }
+        serde_yaml::Value::Sequence(items) => {
+            for (index, item) in items.iter().enumerate() {
+                let label = unwrap_yaml_tagged(item)
+                    .as_mapping()
+                    .and_then(|map| mapping_str_field(map, "name"))
+                    .map(|name| format!("{path}[{name}]"))
+                    .unwrap_or_else(|| format!("{path}[{index}]"));
+                ensure_no_redacted_placeholders(item, &label)?;
+            }
+            Ok(())
+        }
+        serde_yaml::Value::Tagged(tagged) => ensure_no_redacted_placeholders(&tagged.value, path),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn restore_and_validate_profile_yaml(
+    original_yaml: Option<&str>,
+    candidate_yaml: &str,
+) -> Result<String, AppError> {
+    let mut candidate = parse_yaml_mapping(candidate_yaml)?;
+    let restored = if let Some(original_str) = original_yaml {
+        let original = parse_yaml_mapping(original_str)?;
+        restore_redacted_yaml_value(&original, &mut candidate)
+    } else {
+        0
+    };
+    ensure_no_redacted_placeholders(&candidate, "")?;
+    if restored > 0 {
+        serde_yaml::to_string(&candidate).map_err(storage_error)
+    } else {
+        Ok(candidate_yaml.to_owned())
+    }
+}
+
+/// Replace redaction placeholders with Mihomo-schema-compatible dummy values solely for
+/// read-only `mihomo -t` validation during `verge_preview_script`. Real secrets never
+/// enter this value.
+pub(crate) fn sanitize_redacted_value_for_mihomo_check(
+    value: &serde_yaml::Value,
+) -> serde_yaml::Value {
+    match value {
+        serde_yaml::Value::Mapping(map) => {
+            let mut out = serde_yaml::Mapping::with_capacity(map.len());
+            for (key, val) in map {
+                let key_name = yaml_key_as_str(key).unwrap_or_default();
+                let compact: String = key_name
+                    .bytes()
+                    .filter(|byte| !matches!(byte, b'-' | b'_' | b' '))
+                    .map(|byte| byte.to_ascii_lowercase() as char)
+                    .collect();
+                if is_redacted_placeholder_value(val) {
+                    match compact.as_str() {
+                        "tuicserver" | "ssconfig" | "vmessconfig" => continue,
+                        "authentication" => {
+                            out.insert(
+                                key.clone(),
+                                serde_yaml::Value::Sequence(vec![serde_yaml::Value::String(
+                                    "redacted:redacted".into(),
+                                )]),
+                            );
+                        }
+                        "headers" | "header" | "wsheaders" | "httpheaders" | "h2headers" => {
+                            out.insert(
+                                key.clone(),
+                                serde_yaml::Value::Mapping(serde_yaml::Mapping::new()),
+                            );
+                        }
+                        "url" => {
+                            out.insert(
+                                key.clone(),
+                                serde_yaml::Value::String(
+                                    "https://redacted.invalid/placeholder".into(),
+                                ),
+                            );
+                        }
+                        "urls" => {
+                            out.insert(
+                                key.clone(),
+                                serde_yaml::Value::Sequence(vec![serde_yaml::Value::String(
+                                    "https://redacted.invalid/placeholder".into(),
+                                )]),
+                            );
+                        }
+                        "uuid" => {
+                            out.insert(
+                                key.clone(),
+                                serde_yaml::Value::String(
+                                    "00000000-0000-0000-0000-000000000000".into(),
+                                ),
+                            );
+                        }
+                        "publickey" | "privatekey" | "presharedkey" => {
+                            out.insert(
+                                key.clone(),
+                                serde_yaml::Value::String(
+                                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+                                ),
+                            );
+                        }
+                        "shortid" => {
+                            out.insert(key.clone(), serde_yaml::Value::String("00000000".into()));
+                        }
+                        _ => {
+                            out.insert(key.clone(), val.clone());
+                        }
+                    }
+                } else {
+                    out.insert(key.clone(), sanitize_redacted_value_for_mihomo_check(val));
+                }
+            }
+            serde_yaml::Value::Mapping(out)
+        }
+        serde_yaml::Value::Sequence(items) => serde_yaml::Value::Sequence(
+            items
+                .iter()
+                .map(sanitize_redacted_value_for_mihomo_check)
+                .collect(),
+        ),
+        serde_yaml::Value::Tagged(tagged) => {
+            serde_yaml::Value::Tagged(Box::new(serde_yaml::value::TaggedValue {
+                tag: tagged.tag.clone(),
+                value: sanitize_redacted_value_for_mihomo_check(&tagged.value),
+            }))
+        }
+        serde_yaml::Value::String(text) if text == "[REDACTED_URL]" => {
+            serde_yaml::Value::String("https://redacted.invalid/placeholder".into())
+        }
+        other => other.clone(),
+    }
+}
+
+pub(crate) fn redact_merge_yaml_str(
+    raw: &str,
+    secret: &str,
+    extra_sensitive: &[&str],
+    max_chars: usize,
+) -> Result<String, AppError> {
+    if raw.trim().is_empty() {
+        return Ok(String::new());
+    }
+    let (redacted, _, _, _) = redact_yaml_str(raw, secret, extra_sensitive, None, max_chars)?;
+    Ok(redacted)
+}
+
+pub(crate) fn parse_yaml_mapping(raw: &str) -> Result<serde_yaml::Value, AppError> {
+    let cleaned = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    let value: serde_yaml::Value = serde_yaml::from_str(cleaned).map_err(|error| {
+        AppError::new(
+            ErrorCode::ValidationFailed,
+            format!("invalid YAML: {error}"),
+        )
+    })?;
+    if !value.is_mapping() {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "profile YAML root must be a mapping",
+        ));
+    }
+    Ok(value)
+}
+
+pub(crate) fn summarize_yaml_counts(value: &serde_yaml::Value) -> (usize, usize, usize) {
+    let Some(map) = value.as_mapping() else {
+        return (0, 0, 0);
+    };
+    let count_seq = |key: &str| {
+        map.get(serde_yaml::Value::String(key.into()))
+            .and_then(serde_yaml::Value::as_sequence)
+            .map_or(0, Vec::len)
+    };
+    (
+        count_seq("proxies"),
+        count_seq("proxy-groups"),
+        count_seq("rules"),
+    )
+}
+
+pub(crate) fn redact_yaml_str(
+    raw: &str,
+    secret: &str,
+    extra_sensitive: &[&str],
+    section: Option<&str>,
+    max_chars: usize,
+) -> Result<(String, bool, usize, Vec<String>), AppError> {
+    let parsed = parse_yaml_mapping(raw)?;
+    let mut top_level_keys: Vec<String> = parsed
+        .as_mapping()
+        .into_iter()
+        .flat_map(|map| map.keys())
+        .filter_map(|key| key.as_str().map(str::to_owned))
+        .collect();
+    top_level_keys.sort();
+
+    let target = if let Some(section_key) = section.map(str::trim).filter(|s| !s.is_empty()) {
+        let map = parsed.as_mapping().expect("validated YAML mapping");
+        let yaml_key = serde_yaml::Value::String(section_key.to_owned());
+        let Some(section_val) = map.get(&yaml_key) else {
+            return Err(AppError::new(
+                ErrorCode::NotFound,
+                format!("top-level YAML section '{section_key}' not found"),
+            ));
+        };
+        let mut wrapper = serde_yaml::Mapping::new();
+        wrapper.insert(yaml_key, section_val.clone());
+        serde_yaml::Value::Mapping(wrapper)
+    } else {
+        parsed
+    };
+
+    let redacted_value = redact_yaml_value(&target);
+    let rendered = serde_yaml::to_string(&redacted_value).map_err(storage_error)?;
+    let scrubbed =
+        crate::application::redact_sensitive_text(&rendered, secret, extra_sensitive).into_owned();
+    let total_chars = scrubbed.chars().count();
+    if total_chars <= max_chars {
+        return Ok((scrubbed, false, total_chars, top_level_keys));
+    }
+    let truncated: String = scrubbed.chars().take(max_chars).collect();
+    let hint = if section.map(str::trim).is_some_and(|s| !s.is_empty()) {
+        "increase `max_chars` (up to 262144) to inspect more of this section"
+    } else {
+        "pass `section` to inspect a specific top-level key or increase `max_chars` (up to 262144)"
+    };
+    Ok((
+        format!("{truncated}\n# ... (truncated at {max_chars} of {total_chars} chars; {hint})"),
+        true,
+        total_chars,
+        top_level_keys,
+    ))
 }
 
 fn ensure_protected_network_keys_unchanged(
@@ -368,6 +808,50 @@ fn ensure_protected_network_keys_unchanged(
                 ErrorCode::PermissionDenied,
                 format!(
                     "{action} would alter protected network setting '{key}' on profile '{profile_name}'"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_no_dangerous_inbound_keys_present(
+    value: &serde_yaml::Value,
+    action: &str,
+    profile_name: &str,
+) -> Result<(), AppError> {
+    let Some(map) = value.as_mapping() else {
+        return Ok(());
+    };
+    for key in DANGEROUS_AGENT_INBOUND_CONTROL_KEYS {
+        let yaml_key = serde_yaml::Value::String(key.into());
+        if map.get(&yaml_key).is_some_and(|val| !val.is_null()) {
+            return Err(AppError::new(
+                ErrorCode::PermissionDenied,
+                format!(
+                    "{action} is not permitted to configure dangerous inbound/control setting '{key}' on profile '{profile_name}'"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_no_dangerous_inbound_keys_mutated(
+    before: &serde_yaml::Value,
+    after: &serde_yaml::Value,
+    action: &str,
+    profile_name: &str,
+) -> Result<(), AppError> {
+    for key in DANGEROUS_AGENT_INBOUND_CONTROL_KEYS {
+        let yaml_key = serde_yaml::Value::String(key.into());
+        let before_val = before.as_mapping().and_then(|m| m.get(&yaml_key));
+        let after_val = after.as_mapping().and_then(|m| m.get(&yaml_key));
+        if after_val.is_some_and(|val| !val.is_null()) && after_val != before_val {
+            return Err(AppError::new(
+                ErrorCode::PermissionDenied,
+                format!(
+                    "{action} is not permitted to introduce or modify dangerous inbound/control setting '{key}' on profile '{profile_name}'"
                 ),
             ));
         }
@@ -692,6 +1176,8 @@ pub struct FileProfileStore {
     runtime_tun: Option<bool>,
     tun_device: Option<(String, bool)>,
     dev_mode: bool,
+    profile_instances: BTreeMap<String, (u64, i64)>,
+    next_profile_instance: u64,
 }
 
 impl FileProfileStore {
@@ -746,6 +1232,15 @@ impl FileProfileStore {
             MergeConfig::default()
         };
         let network = network::load(&root, keychain_service.as_deref())?;
+        let mut profile_instances = BTreeMap::new();
+        let mut next_profile_instance = 0u64;
+        for profile in &manifest.profiles {
+            next_profile_instance = next_profile_instance.saturating_add(1);
+            profile_instances.insert(
+                profile.id.as_str().to_owned(),
+                (next_profile_instance, profile.updated_at),
+            );
+        }
         Ok(Self {
             root,
             manifest,
@@ -756,7 +1251,13 @@ impl FileProfileStore {
             runtime_tun: None,
             tun_device: None,
             dev_mode: false,
+            profile_instances,
+            next_profile_instance,
         })
+    }
+
+    pub(crate) fn profile_instance_meta(&self, id: &ProfileId) -> Option<(u64, i64)> {
+        self.profile_instances.get(id.as_str()).copied()
     }
 
     pub fn list(&self) -> &[Profile] {
@@ -916,6 +1417,160 @@ impl FileProfileStore {
             "agent profile refresh",
             &profile.name,
         )
+    }
+
+    pub(crate) fn validate_agent_create_local_profile(
+        &self,
+        id: &ProfileId,
+        name: &str,
+        yaml: &str,
+        activate: bool,
+    ) -> Result<serde_yaml::Value, AppError> {
+        let parsed = parse_yaml_mapping(yaml)?;
+        ensure_no_dangerous_inbound_keys_present(&parsed, "agent local profile creation", name)?;
+        let mut merged = apply_merge(&parsed, &self.merge)?;
+        if let Some(global_script) = self.script(None)?.active {
+            let transformed = crate::script::transform(id, name, &merged, vec![global_script])?;
+            merged = serde_yaml::from_str(&transformed.yaml).map_err(storage_error)?;
+        }
+        let compiled = self.apply_network(merged)?;
+        let empty_merged =
+            apply_merge(&serde_yaml::Value::Mapping(Default::default()), &self.merge)?;
+        let baseline_after_network = self.apply_network(empty_merged)?;
+        ensure_no_dangerous_inbound_keys_mutated(
+            &baseline_after_network,
+            &compiled,
+            "agent local profile creation",
+            name,
+        )?;
+        if activate {
+            let baseline = if let Some(current_id) = self.selected() {
+                self.effective_value_ephemeral(current_id)?
+            } else {
+                self.apply_network(serde_yaml::Value::Mapping(Default::default()))?
+            };
+            ensure_protected_network_keys_unchanged(
+                &baseline,
+                &compiled,
+                "agent local profile activation",
+                name,
+            )?;
+        }
+        Ok(compiled)
+    }
+
+    pub(crate) fn validate_agent_profile_yaml_write(
+        &self,
+        id: &ProfileId,
+        next_yaml: &str,
+    ) -> Result<serde_yaml::Value, AppError> {
+        let profile = self
+            .list()
+            .iter()
+            .find(|p| &p.id == id)
+            .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Profile not found"))?;
+        let previous_raw = parse_yaml_mapping(&self.yaml(id)?)?;
+        let next_raw = parse_yaml_mapping(next_yaml)?;
+        ensure_no_dangerous_inbound_keys_mutated(
+            &previous_raw,
+            &next_raw,
+            "agent profile YAML update",
+            &profile.name,
+        )?;
+        let before_effective = self.effective_value_ephemeral(id)?;
+        let after_effective =
+            self.apply_network(self.compile_ephemeral(id, next_yaml, &self.merge, None)?.0)?;
+        ensure_no_dangerous_inbound_keys_mutated(
+            &before_effective,
+            &after_effective,
+            "agent profile YAML update",
+            &profile.name,
+        )?;
+        if self.selected() == Some(id) {
+            ensure_protected_network_keys_unchanged(
+                &before_effective,
+                &after_effective,
+                "agent profile YAML update",
+                &profile.name,
+            )?;
+        }
+        Ok(after_effective)
+    }
+
+    pub(crate) fn validate_agent_script_write(
+        &self,
+        scope: Option<&ProfileId>,
+        script: &str,
+        enabled: bool,
+    ) -> Result<Vec<(ProfileId, serde_yaml::Value, serde_yaml::Value)>, AppError> {
+        if !script.trim().is_empty() {
+            crate::script::validate_source(script)?;
+        }
+        let affected: Vec<Profile> = match scope {
+            Some(target_id) => vec![
+                self.list()
+                    .iter()
+                    .find(|p| &p.id == target_id)
+                    .cloned()
+                    .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Profile not found"))?,
+            ],
+            None => self.list().to_vec(),
+        };
+        if affected.is_empty() && !script.trim().is_empty() {
+            let synthetic_id = ProfileId::parse("global-validation")?;
+            let synthetic_yaml = parse_yaml_mapping("mode: rule\n")?;
+            crate::script::transform(
+                &synthetic_id,
+                "global-validation",
+                &synthetic_yaml,
+                vec![script.to_owned()],
+            )?;
+            return Ok(Vec::new());
+        }
+        let action = if scope.is_some() {
+            "agent profile script update"
+        } else {
+            "agent global script update"
+        };
+        let mut results = Vec::with_capacity(affected.len());
+        for profile in &affected {
+            let before_effective = self.effective_value_ephemeral(&profile.id)?;
+            let source_yaml = self.yaml(&profile.id)?;
+            if !enabled && !script.trim().is_empty() {
+                // Validate candidate draft syntax and sandbox execution before touching active state.
+                self.compile_ephemeral(
+                    &profile.id,
+                    &source_yaml,
+                    &self.merge,
+                    Some((scope, Some(script))),
+                )?;
+            }
+            let after_effective = self.apply_network(
+                self.compile_ephemeral(
+                    &profile.id,
+                    &source_yaml,
+                    &self.merge,
+                    Some((scope, enabled.then_some(script))),
+                )?
+                .0,
+            )?;
+            ensure_no_dangerous_inbound_keys_mutated(
+                &before_effective,
+                &after_effective,
+                action,
+                &profile.name,
+            )?;
+            if self.selected() == Some(&profile.id) {
+                ensure_protected_network_keys_unchanged(
+                    &before_effective,
+                    &after_effective,
+                    action,
+                    &profile.name,
+                )?;
+            }
+            results.push((profile.id.clone(), before_effective, after_effective));
+        }
+        Ok(results)
     }
 
     /// Compute a redacted diff of only the top-level keys changed by a candidate merge YAML.
@@ -1080,7 +1735,7 @@ impl FileProfileStore {
     }
 
     /// Source → Merge → enabled scripts → network overrides.
-    fn effective_value(&self, id: &ProfileId) -> Result<serde_yaml::Value, AppError> {
+    pub(crate) fn effective_value(&self, id: &ProfileId) -> Result<serde_yaml::Value, AppError> {
         let source = self.yaml(id)?;
         self.apply_network(
             self.compile(id, &source, &self.merge, CompileMode::Runtime)?
@@ -1200,6 +1855,15 @@ impl FileProfileStore {
         })
     }
 
+    pub(crate) fn render_compiled_runtime_yaml(
+        &self,
+        compiled: &serde_yaml::Value,
+        controller: SocketAddr,
+        secret: &str,
+    ) -> Result<String, AppError> {
+        self.render_compiled_runtime(compiled, controller, secret)
+    }
+
     pub fn prepare_candidate(
         &self,
         id: &ProfileId,
@@ -1246,6 +1910,8 @@ impl FileProfileStore {
             Err(error) => return Err(storage_error(error)),
         }
         atomic_write(&self.profile_path(&profile.id), yaml.as_bytes()).map_err(storage_error)?;
+        let profile_id = profile.id.clone();
+        let created_at = profile.updated_at;
         self.manifest.profiles.push(profile);
         if let Err(error) = self.save_manifest() {
             let profile = self
@@ -1256,6 +1922,11 @@ impl FileProfileStore {
             let _ = fs::remove_file(self.profile_path(&profile.id));
             return Err(error);
         }
+        self.next_profile_instance = self.next_profile_instance.saturating_add(1);
+        self.profile_instances.insert(
+            profile_id.as_str().to_owned(),
+            (self.next_profile_instance, created_at),
+        );
         Ok(())
     }
 
@@ -1351,6 +2022,7 @@ impl FileProfileStore {
                 .join("scripts")
                 .join(format!("profile-{}.json", id.as_str())),
         );
+        self.profile_instances.remove(id.as_str());
         let _ = fs::remove_dir_all(self.root.join("compiled").join(id.as_str()));
         Ok(())
     }
@@ -2881,5 +3553,60 @@ rules:
                 refresh_err.message
             );
         }
+    }
+
+    #[test]
+    fn redact_yaml_value_handles_tagged_nodes_and_extended_mihomo_credential_keys() {
+        let raw = r#"
+proxies:
+  - name: Reality-WG
+    type: vless
+    server: example.com
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    reality-opts:
+      public-key: REALITY_PUBKEY_SECRET_111
+      short-id: REALITY_SHORTID_222
+    obfs-password: HYSTERIA_OBFS_PW_333
+    private-key: WG_PRIV_KEY_444
+    auth-str: HY1_AUTH_STR_555
+    nested-tagged: !custom
+      public_key: TAGGED_PUBKEY_666
+      short_id: TAGGED_SHORTID_777
+      url: https://user:pass@sub.example.com/dl?token=TAGGED_TOK_888
+"#;
+        let parsed: serde_yaml::Value = serde_yaml::from_str(raw).unwrap();
+        let redacted = redact_yaml_value(&parsed);
+        let rendered = serde_yaml::to_string(&redacted).unwrap();
+        for secret in [
+            "11111111-2222-3333-4444-555555555555",
+            "REALITY_PUBKEY_SECRET_111",
+            "REALITY_SHORTID_222",
+            "HYSTERIA_OBFS_PW_333",
+            "WG_PRIV_KEY_444",
+            "HY1_AUTH_STR_555",
+            "TAGGED_PUBKEY_666",
+            "TAGGED_SHORTID_777",
+            "TAGGED_TOK_888",
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "secret '{secret}' leaked in redacted YAML: {rendered}"
+            );
+        }
+
+        // Section truncation message accurately suggests raising max_chars when section is set.
+        let big_rules = format!(
+            "mode: rule\nrules:\n{}",
+            (0..80)
+                .map(|i| format!("  - DOMAIN,host{i}.example.com,DIRECT\n"))
+                .collect::<String>()
+        );
+        let (yaml, truncated, total, _) =
+            redact_yaml_str(&big_rules, "", &[], Some("rules"), 200).unwrap();
+        assert!(truncated);
+        assert!(total > 200);
+        assert!(yaml.contains("increase `max_chars`"));
+        assert!(!yaml.contains("pass `section`"));
     }
 }

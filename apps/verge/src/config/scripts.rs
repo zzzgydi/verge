@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 pub(super) enum CompileMode<'a> {
     Runtime,
     MergePreview,
-    ScriptPreview(Option<&'a ProfileId>, &'a str),
+    ScriptPreview(Option<&'a ProfileId>, Option<&'a str>),
 }
 
 impl FileProfileStore {
@@ -66,6 +66,15 @@ impl FileProfileStore {
         id: &ProfileId,
         draft: &str,
     ) -> Result<ScriptPreview, AppError> {
+        self.preview_script_state(scope, id, Some(draft))
+    }
+
+    pub(crate) fn preview_script_state(
+        &self,
+        scope: Option<&ProfileId>,
+        id: &ProfileId,
+        draft: Option<&str>,
+    ) -> Result<ScriptPreview, AppError> {
         if let Some(scope) = scope {
             self.require_profile(scope)?;
             if scope != id {
@@ -85,6 +94,109 @@ impl FileProfileStore {
         Ok(ScriptPreview { yaml, logs })
     }
 
+    /// Ephemeral effective value computation that never writes to or evicts production
+    /// script compilation caches on disk.
+    pub(crate) fn effective_value_ephemeral(
+        &self,
+        id: &ProfileId,
+    ) -> Result<serde_yaml::Value, AppError> {
+        let source = self.yaml(id)?;
+        self.apply_network(self.compile_ephemeral(id, &source, &self.merge, None)?.0)
+    }
+
+    /// Ephemeral script compilation that reuses existing cache entries when present
+    /// but never writes or evicts any file in `compiled/`.
+    pub(super) fn compile_ephemeral(
+        &self,
+        id: &ProfileId,
+        source: &str,
+        merge: &MergeConfig,
+        override_script: Option<(Option<&ProfileId>, Option<&str>)>,
+    ) -> Result<(serde_yaml::Value, Vec<String>), AppError> {
+        let profile = &self.manifest.profiles[self.profile_index(id)?];
+        let value = apply_merge(&serde_yaml::from_str(source).map_err(storage_error)?, merge)?;
+        let mut scripts = Vec::new();
+        for scope in [None, Some(id)] {
+            let active = match override_script {
+                Some((target, draft)) if scope == target => draft.map(str::to_owned),
+                _ => self.script(scope)?.active,
+            };
+            if let Some(script_src) = active {
+                scripts.push(script_src);
+            }
+        }
+        if scripts.is_empty() {
+            return Ok((value, Vec::new()));
+        }
+        let key = serde_json::to_vec(&("boa-0.22-api-1", source, merge, &scripts, &profile.name))
+            .map_err(storage_error)?;
+        let hash = hex::encode(Sha256::digest(key));
+        let directory = self.root.join("compiled").join(id.as_str());
+        let cached = fs::read(directory.join(format!("{hash}.json"))).or_else(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                fs::read(directory.join(format!("{hash}.preview")))
+            } else {
+                Err(e)
+            }
+        });
+        let result: ScriptPreview = match cached {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(storage_error)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                crate::script::transform(id, &profile.name, &value, scripts)?
+            }
+            Err(e) => return Err(storage_error(e)),
+        };
+        Ok((
+            serde_yaml::from_str(&result.yaml).map_err(storage_error)?,
+            result.logs,
+        ))
+    }
+
+    /// Read-only MCP script preview: scrubs all credentials from the merged configuration
+    /// BEFORE running Boa so an untrusted read-only candidate script can never exfiltrate
+    /// real node passwords, UUIDs, keys, or subscription URLs via `console.log` or errors,
+    /// and performs zero disk/cache writes.
+    pub(crate) fn preview_script_state_redacted_ephemeral(
+        &self,
+        scope: Option<&ProfileId>,
+        id: &ProfileId,
+        draft: Option<&str>,
+    ) -> Result<ScriptPreview, AppError> {
+        if let Some(scope) = scope {
+            self.require_profile(scope)?;
+            if scope != id {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "Preview must use the script's profile",
+                ));
+            }
+        }
+        let profile = &self.manifest.profiles[self.profile_index(id)?];
+        let source = self.yaml(id)?;
+        let merged = apply_merge(
+            &serde_yaml::from_str(&source).map_err(storage_error)?,
+            &self.merge,
+        )?;
+        let mut current = redact_yaml_value(&merged);
+        let mut logs = Vec::new();
+        for layer_scope in [None, Some(id)] {
+            let script_src = if layer_scope == scope {
+                draft.map(str::to_owned)
+            } else {
+                self.script(layer_scope)?.active
+            };
+            if let Some(script_src) = script_src {
+                // Ensure each script layer only ever receives a fully redacted input object.
+                current = redact_yaml_value(&current);
+                let step = crate::script::transform(id, &profile.name, &current, vec![script_src])?;
+                current = serde_yaml::from_str(&step.yaml).map_err(storage_error)?;
+                logs.extend(step.logs);
+            }
+        }
+        let yaml = serde_yaml::to_string(&self.apply_network(current)?).map_err(storage_error)?;
+        Ok(ScriptPreview { yaml, logs })
+    }
+
     /// A content-addressed, private artifact makes validation, apply, getters and
     /// rollback reuse the exact same JS result, including across daemon restarts.
     pub(super) fn compile(
@@ -100,7 +212,7 @@ impl FileProfileStore {
         for scope in [None, Some(id)] {
             let active = match mode {
                 CompileMode::ScriptPreview(target, source) if scope == target => {
-                    Some(source.to_owned())
+                    source.map(str::to_owned)
                 }
                 _ => self.script(scope)?.active,
             };

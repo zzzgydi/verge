@@ -495,7 +495,146 @@ pub fn redact_sensitive_text<'a>(
         }
         out = std::borrow::Cow::Owned(redacted);
     }
+    if out.contains("://")
+        && let Some(redacted_urls) = redact_sensitive_urls(&out)
+    {
+        out = std::borrow::Cow::Owned(redacted_urls);
+    }
     out
+}
+
+fn is_sensitive_url_query_key(key: &str) -> bool {
+    let compact: String = key
+        .bytes()
+        .filter(|byte| !matches!(byte, b'-' | b'_' | b' '))
+        .map(|byte| byte.to_ascii_lowercase() as char)
+        .collect();
+    compact.ends_with("token")
+        || compact.ends_with("secret")
+        || compact.ends_with("password")
+        || compact.ends_with("passwd")
+        || compact.ends_with("key")
+        || matches!(
+            compact.as_str(),
+            "pass"
+                | "pwd"
+                | "auth"
+                | "authorization"
+                | "uuid"
+                | "sig"
+                | "signature"
+                | "credential"
+                | "credentials"
+                | "session"
+                | "cookie"
+                | "jwt"
+                | "bearer"
+                | "sub"
+        )
+}
+
+fn redact_single_url(url: &str) -> Option<String> {
+    let scheme_end = url.find("://")?;
+    let after_scheme = scheme_end + 3;
+    let rest = &url[after_scheme..];
+    let authority_len = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_len];
+    let mut changed = false;
+    let mut rebuilt = String::with_capacity(url.len());
+    rebuilt.push_str(&url[..after_scheme]);
+    if let Some(at_pos) = authority.rfind('@') {
+        let userinfo = &authority[..at_pos];
+        if !userinfo.is_empty() && userinfo != "[REDACTED]" {
+            rebuilt.push_str("[REDACTED]");
+            rebuilt.push_str(&authority[at_pos..]);
+            changed = true;
+        } else {
+            rebuilt.push_str(authority);
+        }
+    } else {
+        rebuilt.push_str(authority);
+    }
+    let tail = &rest[authority_len..];
+    if let Some(q_pos) = tail.find('?') {
+        rebuilt.push_str(&tail[..=q_pos]);
+        let after_q = &tail[q_pos + 1..];
+        let (query, fragment) = match after_q.find('#') {
+            Some(hash_pos) => (&after_q[..hash_pos], &after_q[hash_pos..]),
+            None => (after_q, ""),
+        };
+        for (index, part) in query.split('&').enumerate() {
+            if index > 0 {
+                rebuilt.push('&');
+            }
+            if let Some((key, value)) = part.split_once('=') {
+                if !value.is_empty() && value != "[REDACTED]" && is_sensitive_url_query_key(key) {
+                    rebuilt.push_str(key);
+                    rebuilt.push_str("=[REDACTED]");
+                    changed = true;
+                } else {
+                    rebuilt.push_str(part);
+                }
+            } else {
+                rebuilt.push_str(part);
+            }
+        }
+        rebuilt.push_str(fragment);
+    } else {
+        rebuilt.push_str(tail);
+    }
+    changed.then_some(rebuilt)
+}
+
+fn redact_sensitive_urls(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut result = String::new();
+    let mut last_copied = 0;
+    let mut search_from = 0;
+    let mut any_changed = false;
+    while let Some(rel) = text.get(search_from..).and_then(|rest| rest.find("://")) {
+        let sep = search_from + rel;
+        let mut scheme_start = sep;
+        while scheme_start > 0 {
+            let b = bytes[scheme_start - 1];
+            if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+                scheme_start -= 1;
+            } else {
+                break;
+            }
+        }
+        let valid_scheme = scheme_start < sep && bytes[scheme_start].is_ascii_alphabetic();
+        if !valid_scheme {
+            search_from = sep + 3;
+            continue;
+        }
+        let after_sep = sep + 3;
+        let url_end = text[after_sep..]
+            .find(|ch: char| {
+                ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        '"' | '\'' | '`' | ')' | ']' | '}' | '>' | '<' | ',' | ';'
+                    )
+            })
+            .map_or(text.len(), |offset| after_sep + offset);
+        let candidate = &text[scheme_start..url_end];
+        if let Some(redacted) = redact_single_url(candidate) {
+            if !any_changed {
+                result.reserve(text.len());
+                any_changed = true;
+            }
+            result.push_str(&text[last_copied..scheme_start]);
+            result.push_str(&redacted);
+            last_copied = url_end;
+        }
+        search_from = url_end;
+    }
+    if any_changed {
+        result.push_str(&text[last_copied..]);
+        Some(result)
+    } else {
+        None
+    }
 }
 
 fn redact_realtime_event(
