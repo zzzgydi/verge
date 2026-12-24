@@ -1,3 +1,4 @@
+use crate::i18n::Lang;
 use crate::optimization::{Finding, Measurement, Phase, Report, Severity, Snapshot};
 use crate::ui::Page;
 
@@ -121,6 +122,75 @@ pub(super) fn node_samples<'a>(
         .find(|(name, _)| *name == node_name)
         .map(|(_, samples)| samples)
         .unwrap_or([None, None])
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct ProbeStats {
+    pub passed: usize,
+    pub failed: usize,
+    pub min_ms: Option<u32>,
+    pub max_ms: Option<u32>,
+}
+
+pub(super) fn probe_stats(report: &Report) -> ProbeStats {
+    let measured = nodes(report);
+    let mut stats = ProbeStats::default();
+    for (_, samples) in measured {
+        for sample in samples.into_iter().flatten() {
+            if let Some(ms) = sample.delay_ms.filter(|ms| *ms > 0) {
+                stats.passed += 1;
+                stats.min_ms = Some(stats.min_ms.map_or(ms, |prev| prev.min(ms)));
+                stats.max_ms = Some(stats.max_ms.map_or(ms, |prev| prev.max(ms)));
+            } else {
+                stats.failed += 1;
+            }
+        }
+    }
+    stats
+}
+
+pub(super) fn format_config_audit_detail(lang: Lang, detail: &str) -> String {
+    let zh = lang == Lang::ZhCn;
+    let parts: Vec<String> = detail
+        .split(';')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(|token| match token {
+            "fake-ip-without-dns" => {
+                if zh {
+                    "已启用 Fake-IP 但未开启 DNS".into()
+                } else {
+                    "Fake-IP is enabled without DNS".into()
+                }
+            }
+            "mixed-port=0" => {
+                if zh {
+                    "混合代理端口为 0，部分应用可能无法接入".into()
+                } else {
+                    "Mixed proxy port is disabled (0)".into()
+                }
+            }
+            "tcp-concurrent=off" => {
+                if zh {
+                    "未开启 TCP 并发连接".into()
+                } else {
+                    "TCP concurrent dialing is off".into()
+                }
+            }
+            _ => {
+                if let Some(count) = token.strip_prefix("process-rules=") {
+                    if zh {
+                        format!("含 {count} 条进程规则")
+                    } else {
+                        format!("{count} process rules active")
+                    }
+                } else {
+                    token.to_owned()
+                }
+            }
+        })
+        .collect();
+    parts.join(if zh { "；" } else { "; " })
 }
 
 pub(super) fn partition_local_checks(
@@ -767,5 +837,57 @@ mod tests {
         assert_eq!(alerts[0].action, Some(LocalAction::Network));
         assert_eq!(alerts[1].action, Some(LocalAction::Profiles));
         assert_eq!(alerts[2].action, Some(LocalAction::Logs));
+    }
+
+    #[test]
+    fn config_audit_tokens_are_formatted_into_readable_guidance() {
+        assert_eq!(
+            format_config_audit_detail(Lang::ZhCn, "tcp-concurrent=off; process-rules=46"),
+            "未开启 TCP 并发连接；含 46 条进程规则"
+        );
+        assert_eq!(
+            format_config_audit_detail(Lang::En, "tcp-concurrent=off; process-rules=46"),
+            "TCP concurrent dialing is off; 46 process rules active"
+        );
+        assert_eq!(
+            format_config_audit_detail(Lang::ZhCn, "fake-ip-without-dns; mixed-port=0"),
+            "已启用 Fake-IP 但未开启 DNS；混合代理端口为 0，部分应用可能无法接入"
+        );
+        assert_eq!(
+            format_config_audit_detail(Lang::En, "fake-ip conflict"),
+            "fake-ip conflict"
+        );
+    }
+
+    #[test]
+    fn probe_stats_summarizes_counts_and_latency_bounds() {
+        let report = Report {
+            measurements: vec![
+                Measurement {
+                    node: "HK-01".into(),
+                    target: 0,
+                    delay_ms: Some(42),
+                    captured_at: 1,
+                },
+                Measurement {
+                    node: "HK-01".into(),
+                    target: 1,
+                    delay_ms: Some(118),
+                    captured_at: 1,
+                },
+                Measurement {
+                    node: "JP-02".into(),
+                    target: 0,
+                    delay_ms: None,
+                    captured_at: 1,
+                },
+            ],
+            ..Default::default()
+        };
+        let stats = probe_stats(&report);
+        assert_eq!(stats.passed, 2);
+        assert_eq!(stats.failed, 1);
+        assert_eq!(stats.min_ms, Some(42));
+        assert_eq!(stats.max_ms, Some(118));
     }
 }
