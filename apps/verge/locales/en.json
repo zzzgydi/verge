@@ -862,7 +862,7 @@
   "ts.subnets_hint": "Approved CIDRs, comma-separated; empty to disable",
   "ts.exit": "Exit node",
   "ts.exit_hint": "Optional exit node Tailscale IPv4",
-  "ts.remote": "TailRemote (optional)",
+  "ts.remote": "TailRemote",
   "ts.remote.add": "Add device",
   "ts.remote.delete": "Delete device",
   "ts.remote.devices": "Saved devices",

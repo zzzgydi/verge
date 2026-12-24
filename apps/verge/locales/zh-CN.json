@@ -862,7 +862,7 @@
   "ts.subnets_hint": "填写已批准的网段，逗号分隔，留空关闭",
   "ts.exit": "出口节点",
   "ts.exit_hint": "可选，填写出口节点的 Tailscale IP",
-  "ts.remote": "TailRemote（可选）",
+  "ts.remote": "TailRemote",
   "ts.remote.add": "添加设备",
   "ts.remote.delete": "删除设备",
   "ts.remote.devices": "常用设备",

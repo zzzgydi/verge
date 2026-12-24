@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md)
 
-**Verge** is a native macOS proxy client built with Rust, **GPUI Kit 1.1.0** (official `gpui 0.3.0`), and **Mihomo**. It pairs a crisp 7-page full-bleed hairline desktop interface with a persistent menu bar daemon, a narrowly scoped privileged TUN helper, sandboxed JavaScript profile transforms, and a built-in local **Streamable HTTP + OAuth 2.1 MCP Server** for seamless AI assistant integration.
+**Verge** is a native macOS **Mihomo** desktop client built with Rust and **GPUI**, featuring Light & Dark themes and English & Simplified Chinese support. It pairs a native desktop interface with a persistent menu bar daemon, a narrowly scoped privileged TUN helper, sandboxed JavaScript profile transforms, and a built-in local **Streamable HTTP + OAuth 2.1 MCP Server**.
 
 > **Platform**: macOS 15+ on Apple Silicon (`arm64`). Built with Rust `1.100+`.
 
@@ -10,14 +10,12 @@
 
 ## Features
 
-- **Native 7-Page Hairline UI**: Full-bleed `1px` hairline layout across **Overview, Proxies, Profiles, Rules, Connections, Logs, and Settings** (`Command-1`–`Command-7`, `Command-,`), Light & Dark themes, Kubai Line monochrome icons, English & Simplified Chinese, and a persistent menu bar daemon (closing the window keeps proxying active).
-- **Built-in Streamable HTTP + OAuth 2.1 MCP Server**: Loopback-only (`http://127.0.0.1:31415/mcp`) MCP server exposing **43 tools** (21 read + 22 write), **4 resources**, and **6 prompts** with zero-config OAuth 2.1 (PKCE `S256` + DCR + CIMD + native Verge desktop approval) and optional Static Bearer Token for **Cursor, Claude Code, Codex, and Orca**. See [Local CLI & MCP Server](docs/cli-and-mcp.md) and the bundled [Agent Skill](skills/verge-mcp/SKILL.md).
-- **Sandboxed JS Profile & Global Scripts**: Transform individual profiles or all profiles globally with `function main(config, profileName, context)` inside an isolated Boa 0.22 worker subprocess with live diff preview and `mihomo -t` validation. See [Profile Scripts](docs/profile-scripts.md).
-- **Tailscale (`tsnet`) Routing**: First-class Mihomo Tailscale outbound integration with browser sign-in, MagicDNS (`+.ts.net`), subnet CIDR routing, optional exit node, and a built-in **TailRemote** shortcut.
-- **Floating Network Diagnostics, Smart Failover & Wi-Fi Scenes**: Unified Overview **Diagnostics** sheet with deterministic local checks, dual-target active probes, confirmed node recovery, automatic Smart Failover with revert, and Wi-Fi / network-scene automation (**Settings → Automation**). See [Intelligent Optimization](docs/intelligent-optimization.md).
-- **One-Click Copy Proxy Environment Variables**: Copy ready-to-paste shell export commands (`http_proxy` / `https_proxy` / `all_proxy`) for terminal sessions in one click.
-- **Profiles, Merge & Persistent Network Overrides**: Local YAML and remote subscriptions (custom User-Agent, scheduled updates), global Merge rules, generated-config preview, atomic writes, health checks, rollback, and independent network overrides (LAN, IPv6, unified delay, logging, mixed port, DNS, external controller).
-- **System Proxy, TUN & Updates**: macOS HTTP/HTTPS/SOCKS/PAC/bypass management with recovery records and proxy guard, TUN lifecycle via a versioned privileged helper (`verge-helper`), verified Mihomo updates, and signed in-app self-updates.
+- **Profiles, Global Merge & Network Overrides**: Manage local YAML profiles and remote subscriptions (custom User-Agent, scheduled updates) with global Merge rules, merged-config preview, atomic writes, health-checked rollback, and persistent network overrides independent of subscription YAML (LAN, IPv6, unified delay, logging, mixed port, DNS, and external controller).
+- **System Proxy, TUN & Updates**: Manage macOS HTTP/HTTPS/SOCKS/PAC/bypass settings (with recovery records and proxy guard), delegate TUN lifecycle to a narrowly scoped privileged helper (`verge-helper`), and perform SHA-256–verified Mihomo updates alongside same-signer in-app self-updates.
+- **Sandboxed JS Profile & Global Scripts**: Transform individual profiles or all profiles globally via `function main(config, profileName, context)` inside an isolated Boa sandbox worker subprocess, with live diff preview and `mihomo -t` validation. See [Profile Scripts](docs/profile-scripts.md).
+- **Tailscale Routing & TailRemote**: First-class Mihomo Tailscale (`tsnet`) outbound integration with browser sign-in, MagicDNS (`*.ts.net`), approved subnet CIDR routing, exit node support, and a built-in **TailRemote** desktop shortcut.
+- **Network Diagnostics, Smart Failover & Wi-Fi Scenes**: Unified network diagnostics with deterministic local checks, dual-target active probes, and confirmed node recovery, paired with automatic Smart Failover (with one-click revert) and Wi-Fi / network-scene automation. See [Intelligent Optimization](docs/intelligent-optimization.md).
+- **Built-in Local MCP Server**: Loopback-only (`http://127.0.0.1:31415/mcp`) Streamable HTTP + OAuth 2.1 MCP server (**43 tools** / **4 resources** / **6 prompts**) supporting zero-config OAuth approval and Static Bearer Token authentication for **Cursor, Claude Code, Codex, and Orca**. See [Local CLI & MCP Server](docs/cli-and-mcp.md) and the bundled [Agent Skill](skills/verge-mcp/SKILL.md).
 
 ---
 
@@ -128,7 +126,7 @@ Application data is stored in `~/Library/Application Support/Verge` by default. 
 2. Complete browser sign-in when prompted. Verge automatically rechecks on return and displays the local virtual IP once reported by Mihomo.
 3. Enable System Proxy or TUN Mode to reach permitted devices by Tailscale IP or `.ts.net` hostname (apps that ignore system proxies or use UDP may require TUN).
 
-**Advanced** provides separate controls for IP routing (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`), MagicDNS (`+.ts.net` when Mihomo DNS is enabled), approved subnet CIDRs, and an optional exit node IPv4 scoped to `Verge-Tailscale`. **TailRemote (optional)** offers a quick launcher for remote desktops (default port `7443`). Powered by [Mihomo’s Tailscale outbound](https://wiki.metacubex.one/en/config/proxies/tailscale/); manage access with [Tailscale Grants](https://tailscale.com/docs/features/access-control/grants/grants-explained) and [Machines](https://login.tailscale.com/admin/machines).
+**Advanced** provides separate controls for IP routing (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`), MagicDNS (`+.ts.net` when Mihomo DNS is enabled), approved subnet CIDRs, and an optional exit node IPv4 scoped to `Verge-Tailscale`. **TailRemote** offers a quick launcher for remote desktops (default port `7443`). Powered by [Mihomo’s Tailscale outbound](https://wiki.metacubex.one/en/config/proxies/tailscale/); manage access with [Tailscale Grants](https://tailscale.com/docs/features/access-control/grants/grants-explained) and [Machines](https://login.tailscale.com/admin/machines).
 
 ---
 

@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-**Verge** 是一款使用 Rust、**GPUI Kit 1.1.0**（官方 `gpui 0.3.0`）与 **Mihomo** 构建的 macOS 原生代理客户端。它将 7 页全站满铺发丝线原生界面、常驻菜单栏守护进程、权限受限的特权 TUN Helper、沙箱 JavaScript 配置脚本，以及内置本地 **Streamable HTTP + OAuth 2.1 MCP Server** 融为一体，兼顾日常网络控制与 AI 协同自动化。
+**Verge** 是一款基于 Rust 与 **GPUI** 构建的 macOS 原生 **Mihomo** 桌面客户端，支持浅色 / 深色主题与中英双语。它将原生桌面界面、常驻菜单栏后台守护进程、权限受限的特权 TUN Helper、沙箱 JavaScript 配置脚本与内置本地 **Streamable HTTP + OAuth 2.1 MCP Server** 融为一体，兼顾日常网络代理控制与自动化运维。
 
 > **支持平台**：macOS 15+（Apple Silicon `arm64`），使用 Rust `1.100+` 构建。
 
@@ -10,14 +10,12 @@
 
 ## 核心特性
 
-- **7 页原生 macOS 满铺发丝线 UI**：基于 **GPUI Kit 1.1.0** 与官方 **`gpui 0.3.0`**，统一 `1px` 发丝线布局覆盖 **概览、代理、配置、规则、连接、日志、设置**（快捷键 `Command-1`–`Command-7`、`Command-,`）；支持浅色 / 深色主题、Kubai Line 单色微动效图标、中英双语与菜单栏常驻守护进程（关闭窗口不中断代理）。
-- **内置本地 Streamable HTTP + OAuth 2.1 MCP Server**：仅监听本机回环地址（`http://127.0.0.1:31415/mcp`），暴露 **43 个工具**（21 读 + 22 写）、**4 个资源**与 **6 个 Prompt**；支持 **Cursor、Claude Code、Codex、Orca** 免配 OAuth 2.1（PKCE `S256` + DCR + CIMD + Verge 桌面原生审批弹窗）与可选静态 Bearer Token。详见 [本地 CLI 与 MCP Server](docs/cli-and-mcp.md) 及内置 [Agent Skill](skills/verge-mcp/SKILL.md)。
-- **沙箱 JS Profile / Global 处理脚本**：通过 `function main(config, profileName, context)` 对单个配置或全局配置做无侵入式编程改写，运行于隔离的 Boa 0.22 工作进程，支持实时 diff 预览与 `mihomo -t` 校验。详见 [Profile 脚本指南](docs/profile-scripts.md)。
-- **Tailscale（`tsnet`）路由集成**：内置 Mihomo Tailscale 出站支持，提供浏览器授权登录、MagicDNS（`+.ts.net`）、获批子网 CIDR 分流、可选出口节点及 **TailRemote** 远程桌面快捷入口。
-- **悬浮网络诊断、智能故障转移与 Wi-Fi 场景自动化**：概览页统一 **网络诊断** 浮层提供确定性本地检查、双目标主动探测与确认后节点恢复；**设置 → 自动化** 支持自动故障转移（带一键回滚）与基于 Wi-Fi / 网络环境的场景规则自动切换。详见 [智能优化与网络诊断](docs/intelligent-optimization.md)。
-- **一键复制代理环境变量**：快速复制终端可直接执行的代理导出命令（`http_proxy` / `https_proxy` / `all_proxy`）。
-- **配置管理、Merge 与独立网络覆写**：支持本地 YAML 与远程订阅（自定义 User-Agent、定时更新）、全局 Merge 规则、合并结果预览、原子写入、健康检查与失败回滚，以及独立于订阅 YAML 之外的持久化网络覆写（局域网共享、IPv6、统一延迟、日志级别、混合端口、DNS、外部控制器）。
-- **系统代理、TUN 与应用更新**：管理 macOS HTTP / HTTPS / SOCKS / PAC / bypass（含恢复记录与代理守卫），通过版本化特权 helper（`verge-helper`）管理 TUN 生命周期，支持 SHA-256 校验的 Mihomo 更新与同源签名校验的应用内自更新。
+- **配置管理与全局覆写**：支持本地 YAML 与远程订阅管理（自定义 User-Agent、定时更新）、全局覆写（Merge）、合并结果预览、原子写入与失败回滚，以及独立于订阅 YAML 之外的持久化网络参数（局域网共享、IPv6、统一延迟、日志级别、混合端口、DNS 与外部控制器）。
+- **系统代理、TUN 与应用更新**：管理 macOS HTTP / HTTPS / SOCKS / PAC / Bypass 代理（含恢复记录与代理守卫），通过特权 Helper（`verge-helper`）托管 TUN 生命周期，支持 SHA-256 校验的 Mihomo 更新与同源签名校验的应用内自更新。
+- **沙箱处理脚本**：通过 `function main(config, profileName, context)` 对单个配置或全局配置做无侵入式编程改写，运行于隔离的 Boa 沙箱工作进程，支持实时 diff 预览与 `mihomo -t` 校验。详见 [Profile 脚本指南](docs/profile-scripts.md)。
+- **Tailscale 路由集成**：内置 Mihomo Tailscale（`tsnet`）出站支持，提供浏览器授权登录、MagicDNS（`*.ts.net`）、获批子网 CIDR 分流、出口节点及 **TailRemote** 远程桌面快捷入口。
+- **网络诊断与自动化**：统一网络诊断提供本地基础项检查、双目标主动探测与确认后节点恢复；支持智能故障转移（带一键回滚）与基于 Wi-Fi / 网络环境的场景规则自动切换。详见 [智能优化与网络诊断](docs/intelligent-optimization.md)。
+- **内置本地 MCP Server**：仅监听本机回环地址（`http://127.0.0.1:31415/mcp`）的 Streamable HTTP + OAuth 2.1 MCP 服务（**43 个工具** / **4 个资源** / **6 个 Prompt**），支持 **Cursor、Claude Code、Codex、Orca** 免配 OAuth 授权与静态 Bearer Token。详见 [本地 CLI 与 MCP Server](docs/cli-and-mcp.md) 及内置 [Agent Skill](skills/verge-mcp/SKILL.md)。
 
 ---
 
@@ -128,7 +126,7 @@ GUI 仅通过 `<data_dir>/daemon.sock` 发送类型明确的 IPC 请求，不直
 2. 首次连接按提示在浏览器完成授权，返回 Verge 后自动复查并在内核上报后显示本机虚拟 IP。
 3. 开启系统代理或 TUN 模式后，即可通过 Tailscale IP 或 `.ts.net` 域名访问获准设备（不走系统代理的应用或 UDP 流量建议开启 TUN）。
 
-**高级设置** 可分别控制 IP 分流（`100.64.0.0/10`、`fd7a:115c:a1e0::/48`）、MagicDNS（开启 Mihomo DNS 时自动加入 `+.ts.net`）、获批子网 CIDR 与仅作用于 `Verge-Tailscale` 的可选出口节点 IPv4。页面下方另提供 **TailRemote（可选）** 远程桌面快捷入口（默认端口 `7443`）。该能力基于 [Mihomo 的 Tailscale 出站](https://wiki.metacubex.one/config/proxies/tailscale/)，请配合 [Tailscale Grants](https://tailscale.com/docs/features/access-control/grants/grants-explained) 与 [设备管理](https://login.tailscale.com/admin/machines) 控制访问权限。
+**高级设置** 可分别控制 IP 分流（`100.64.0.0/10`、`fd7a:115c:a1e0::/48`）、MagicDNS（开启 Mihomo DNS 时自动加入 `+.ts.net`）、获批子网 CIDR 与仅作用于 `Verge-Tailscale` 的可选出口节点 IPv4。页面下方另提供 **TailRemote** 远程桌面快捷入口（默认端口 `7443`）。该能力基于 [Mihomo 的 Tailscale 出站](https://wiki.metacubex.one/config/proxies/tailscale/)，请配合 [Tailscale Grants](https://tailscale.com/docs/features/access-control/grants/grants-explained) 与 [设备管理](https://login.tailscale.com/admin/machines) 控制访问权限。
 
 ---
 
