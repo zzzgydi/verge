@@ -1103,5 +1103,13 @@
   "settings.system.open_failed": "Could not open in Finder",
   "settings.system.path_not_found": "File or folder does not exist",
   "settings.system.settings_import.choose": "Choose File…",
-  "settings.system.settings_import.prompt": "Choose a Verge settings export file"
+  "settings.system.settings_import.prompt": "Choose a Verge settings export file",
+  "about.title": "About Verge",
+  "about.tagline": "Native macOS Mihomo proxy client",
+  "about.author": "Author",
+  "about.license": "License",
+  "about.license_value": "GPL-3.0 License",
+  "about.github_repo": "GitHub Repository",
+  "settings.github.tooltip": "GitHub · zzzgydi/verge",
+  "settings.app.homepage": "Project Homepage"
 }

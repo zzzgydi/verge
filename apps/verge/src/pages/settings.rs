@@ -327,19 +327,39 @@ fn render_topbar(view: &MainView, narrow: bool, hairline: Hsla, lang: Lang) -> D
     let control_height = px(metrics::TOOLBAR_CONTROL_HEIGHT);
     full_bleed_topbar("settings-topbar", hairline).child(
         PageHeader::new(tr(lang, "settings.title")).child(
-            div()
-                .debug_selector(|| "settings-search".into())
-                .w(px(search_width))
-                .min_w(px(140.))
-                .h(control_height)
+            h_flex()
+                .items_center()
+                .gap_2()
                 .flex_shrink_0()
-                .child(gpui_kit::Styled::h(
-                    Input::new(&view.settings_search)
+                .child(
+                    div()
+                        .debug_selector(|| "settings-search".into())
+                        .w(px(search_width))
+                        .min_w(px(140.))
+                        .h(control_height)
+                        .flex_shrink_0()
+                        .child(gpui_kit::Styled::h(
+                            Input::new(&view.settings_search)
+                                .small()
+                                .cleanable(true)
+                                .prefix(Icon::new(IconName::Search).size(px(13.))),
+                            control_height,
+                        )),
+                )
+                .child(
+                    Button::new("settings-github")
+                        .debug_selector(|| "settings-github".into())
+                        .tab_stop(false)
+                        .icon(Icon::new(IconName::Github).size(px(15.)))
+                        .ghost()
                         .small()
-                        .cleanable(true)
-                        .prefix(Icon::new(IconName::Search).size(px(13.))),
-                    control_height,
-                )),
+                        .w(control_height)
+                        .h(control_height)
+                        .tooltip(tr(lang, "settings.github.tooltip"))
+                        .on_click(|_, _, _| {
+                            crate::gui::open_external_url(crate::gui::VERGE_GITHUB_URL);
+                        }),
+                ),
         ),
     )
 }
@@ -931,6 +951,31 @@ fn build_app_update_section(
                         ),
                 )
         })
+        .row(
+            field()
+                .label(tr(lang, "settings.app.homepage"))
+                .keywords(&[
+                    "github", "homepage", "repo", "source", "author", "zzzgydi", "项目", "主页",
+                    "仓库", "开源",
+                ])
+                .child(
+                    Button::new("settings-app-homepage")
+                        .debug_selector(|| "settings-app-homepage".into())
+                        .small()
+                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                        .ghost()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child("zzzgydi/verge")
+                                .child(Icon::new(IconName::ChevronRight).xsmall()),
+                        )
+                        .on_click(|_, _, _| {
+                            crate::gui::open_external_url(crate::gui::VERGE_GITHUB_URL);
+                        }),
+                ),
+        )
 }
 
 fn build_system_section(

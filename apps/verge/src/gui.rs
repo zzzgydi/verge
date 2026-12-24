@@ -2,9 +2,12 @@ use std::{path::Path, time::Duration};
 
 use futures::StreamExt;
 use gpui_kit::component::{
-    WindowExt as _,
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
     input::{Copy, Cut, Paste, Redo, SelectAll, Undo},
     notification::Notification,
+    v_flex,
 };
 use gpui_kit::*;
 
@@ -26,6 +29,195 @@ use crate::view::{MainView, RefreshPage};
 #[path = "dialog_mechanism_tests.rs"]
 mod dialog_mechanism_tests;
 
+pub(crate) const VERGE_GITHUB_URL: &str = "https://github.com/zzzgydi/verge";
+pub(crate) const VERGE_AUTHOR_URL: &str = "https://github.com/zzzgydi";
+
+struct CurrentAppLang(Lang);
+
+impl Global for CurrentAppLang {}
+
+/// 用 macOS `/usr/bin/open` 打开外部链接，并在后台线程 `.wait()` 回收子进程防僵尸。
+pub(crate) fn open_external_url(url: &str) {
+    let mut command = std::process::Command::new("/usr/bin/open");
+    command.arg(url);
+    if let Ok(mut child) = command.spawn() {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
+fn about_app_version() -> String {
+    let raw = crate::platform::current_app_bundle()
+        .and_then(|bundle| crate::platform::bundle_short_version(&bundle).ok())
+        .filter(|version| !version.trim().is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    format!("v{trimmed}")
+}
+
+pub(crate) fn open_about_verge_dialog(window: &mut Window, cx: &mut App) {
+    let lang = cx
+        .try_global::<CurrentAppLang>()
+        .map_or(Lang::En, |current| current.0);
+    let app_name = crate::identity::AppChannel::current().name();
+    let version = about_app_version();
+
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let dark = cx.theme().mode.is_dark();
+        let hairline = cx.theme().border;
+        let version_text = version.clone();
+
+        let brand_badge = div()
+            .size(px(52.))
+            .rounded_2xl()
+            .bg(cx.theme().group_box)
+            .border_1()
+            .border_color(
+                cx.theme()
+                    .list_active_border
+                    .opacity(if dark { 0.48 } else { 0.65 }),
+            )
+            .shadow(crate::appearance::elevated_pill_shadows(cx))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                svg()
+                    .path("branding/logo.svg")
+                    .size(px(28.))
+                    .text_color(cx.theme().primary),
+            );
+
+        let body = v_flex()
+            .debug_selector(|| "about-verge-dialog".into())
+            .w_full()
+            .gap_4()
+            .child(
+                v_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .pt_1()
+                    .child(brand_badge)
+                    .child(
+                        h_flex()
+                            .items_baseline()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .child(app_name),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .font_features(crate::appearance::tabular_nums())
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(version_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_center()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(tr(lang, "about.tagline")),
+                    ),
+            )
+            .child(div().w_full().h(px(1.)).bg(hairline))
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(tr(lang, "about.author")),
+                            )
+                            .child(
+                                Button::new("about-verge-author")
+                                    .debug_selector(|| "about-verge-author".into())
+                                    .small()
+                                    .ghost()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_xs()
+                                            .font_medium()
+                                            .child("zzzgydi")
+                                            .child(Icon::new(IconName::ExternalLink).xsmall()),
+                                    )
+                                    .on_click(|_, _, _| {
+                                        open_external_url(VERGE_AUTHOR_URL);
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(tr(lang, "about.license")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .child(tr(lang, "about.license_value")),
+                            ),
+                    ),
+            );
+
+        dialog
+            .title(tr(lang, "about.title"))
+            .width(px(368.))
+            .child(body)
+            .footer(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        Button::new("about-verge-github")
+                            .debug_selector(|| "about-verge-github".into())
+                            .small()
+                            .outline()
+                            .icon(Icon::new(IconName::Github).size(px(14.)))
+                            .label(tr(lang, "about.github_repo"))
+                            .on_click(|_, _, _| {
+                                open_external_url(VERGE_GITHUB_URL);
+                            }),
+                    )
+                    .child(
+                        Button::new("about-verge-close")
+                            .debug_selector(|| "about-verge-close".into())
+                            .small()
+                            .primary()
+                            .label(tr(lang, "common.close"))
+                            .on_click(|_, window, cx| {
+                                window.close_dialog(cx);
+                            }),
+                    ),
+            )
+    });
+}
+
 actions!(
     app_menu,
     [
@@ -43,6 +235,7 @@ actions!(
 );
 
 pub(crate) fn set_app_menus(lang: Lang, cx: &mut App) {
+    cx.set_global(CurrentAppLang(lang));
     cx.set_menus([
         Menu::new(crate::identity::AppChannel::current().name()).items([
             MenuItem::action(tr(lang, "menu.about"), AboutVerge),
@@ -154,24 +347,7 @@ pub fn run() {
         cx.on_action(|_: &HideVerge, cx| cx.hide());
         cx.on_action(|_: &HideOtherApps, cx| cx.hide_other_apps());
         cx.on_action(|_: &ShowAllApps, cx| cx.unhide_other_apps());
-        cx.on_action(|_: &OpenProjectPage, cx| cx.open_url("https://github.com/zzzgydi/verge"));
-        cx.on_action(|_: &AboutVerge, cx| {
-            if let Some(handle) = cx.active_window() {
-                let _ = handle.update(cx, |_, window, cx| {
-                    let answer = window.prompt(
-                        PromptLevel::Info,
-                        crate::identity::AppChannel::current().name(),
-                        Some(concat!("Version ", env!("CARGO_PKG_VERSION"))),
-                        &[PromptButton::ok("OK")],
-                        cx,
-                    );
-                    cx.spawn(async move |_| {
-                        let _ = answer.await;
-                    })
-                    .detach();
-                });
-            }
-        });
+        cx.on_action(|_: &OpenProjectPage, _| open_external_url(VERGE_GITHUB_URL));
         bind_window_actions(cx);
         let quit_requests = quit_sender.clone();
         cx.on_action(move |_: &QuitVerge, cx| {
@@ -414,6 +590,20 @@ pub(crate) fn bind_window_actions(cx: &mut App) {
         KeyBinding::new("cmd-m", MinimizeWindow, None),
         KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
     ]);
+    cx.on_action(|_: &AboutVerge, cx| {
+        let handle = cx
+            .active_window()
+            .or_else(|| cx.windows().into_iter().next());
+        if let Some(handle) = handle {
+            // Menu/keyboard action dispatch already leases the active window; defer opening the dialog.
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    foreground_window(window, cx);
+                    open_about_verge_dialog(window, cx);
+                });
+            });
+        }
+    });
     cx.on_action(|_: &CloseWindow, cx| {
         // Modal focus can leave the platform with no active window during key dispatch.
         // Only fall back when the target is unambiguous.
@@ -452,6 +642,7 @@ pub(crate) fn bind_window_actions(cx: &mut App) {
 }
 
 pub(crate) fn foreground_window(window: &mut Window, cx: &mut App) {
+    #[cfg(not(test))]
     crate::platform::restore_gui_windows();
     cx.activate(true);
     window.activate_window();

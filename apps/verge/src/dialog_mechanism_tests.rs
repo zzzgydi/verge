@@ -8008,3 +8008,65 @@ fn system_proxy_dialog_copy_status_and_default_bypass_grouping(cx: &mut TestAppC
         Some("http://127.0.0.1:17897/proxy.pac")
     );
 }
+
+#[gpui_kit::test]
+fn about_verge_menu_action_opens_native_dialog_after_dispatch(cx: &mut TestAppContext) {
+    use gpui_kit::Modifiers;
+    let (_, _, visual) = setup(cx);
+    visual.update(|_, cx| {
+        super::set_app_menus(Lang::ZhCn, cx);
+        super::bind_window_actions(cx);
+        cx.dispatch_action(&super::AboutVerge);
+    });
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("about-verge-dialog").is_some(),
+        "AboutVerge menu action must open the native About dialog without failing on window lease"
+    );
+    assert!(visual.debug_bounds("about-verge-author").is_some());
+    assert!(visual.debug_bounds("about-verge-github").is_some());
+    let close_btn = visual
+        .debug_bounds("about-verge-close")
+        .expect("About dialog must render a close button");
+    visual.simulate_click(close_btn.center(), Modifiers::default());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("about-verge-dialog").is_none());
+}
+
+#[gpui_kit::test]
+fn settings_topbar_github_button_and_updates_homepage_row_render(cx: &mut TestAppContext) {
+    use crate::domain::{ApplicationSettings, ApplicationSettingsSnapshot};
+    cx.update(gpui_kit::init);
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder: ViewHolder = Default::default();
+    let copy = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *copy.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1100.), gpui_kit::px(720.)));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = crate::ui::Page::Settings;
+            v.settings_category = crate::pages::settings::SettingsCategory::Updates;
+            v.state.application_settings = Some(ApplicationSettingsSnapshot {
+                settings: ApplicationSettings::default(),
+                data_directory: "/tmp/verge-test".into(),
+                app_version: Some("0.1.0".into()),
+                network_scene_status: Default::default(),
+            });
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("settings-github").is_some(),
+        "Settings topbar must render the GitHub icon button"
+    );
+    assert!(
+        cx.debug_bounds("settings-app-homepage").is_some(),
+        "Settings -> Updates -> App Update must render the Project Homepage row"
+    );
+}

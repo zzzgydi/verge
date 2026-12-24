@@ -1103,5 +1103,13 @@
   "settings.system.open_failed": "无法在访达中打开",
   "settings.system.path_not_found": "文件或目录不存在",
   "settings.system.settings_import.choose": "选择文件导入",
-  "settings.system.settings_import.prompt": "选择 Verge 设置导出文件"
+  "settings.system.settings_import.prompt": "选择 Verge 设置导出文件",
+  "about.title": "关于 Verge",
+  "about.tagline": "原生 macOS Mihomo 代理客户端",
+  "about.author": "作者",
+  "about.license": "开源协议",
+  "about.license_value": "GPL-3.0 开源协议",
+  "about.github_repo": "GitHub 仓库",
+  "settings.github.tooltip": "GitHub · zzzgydi/verge",
+  "settings.app.homepage": "项目主页"
 }
