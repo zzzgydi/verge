@@ -7820,3 +7820,191 @@ fn sidebar_spacing_home_proxy_gap_and_helper_uninstall_entry(cx: &mut TestAppCon
         collapsed_traffic.size.height
     );
 }
+
+#[gpui_kit::test]
+fn system_proxy_dialog_copy_status_and_default_bypass_grouping(cx: &mut TestAppContext) {
+    use crate::appearance::metrics;
+    use crate::domain::{
+        ApplicationSettings, ApplicationSettingsSnapshot, AutoProxyState, ProxyEndpoint,
+        ProxyProtocolState, SystemProxyServiceState, SystemProxyState,
+    };
+    use gpui_kit::{Modifiers, px, size};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder: ViewHolder = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx).bg(cx.theme().background)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(960.), px(680.)));
+
+    // 1. Disabled/unloaded state hides the copy button and positions default bypass preview
+    // directly below the default-bypass toggle and above validate-bypass.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.state.application_settings = Some(ApplicationSettingsSnapshot {
+                settings: ApplicationSettings {
+                    language: "zh-CN".into(),
+                    ..ApplicationSettings::default()
+                },
+                data_directory: "/tmp/verge-proxy-dialog-test".into(),
+                app_version: None,
+                network_scene_status: Default::default(),
+            });
+            v.state.system_proxy = None;
+            v.open_system_proxy_dialog(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("proxy-status-banner").is_some());
+    assert!(
+        cx.debug_bounds("proxy-copy-status-address").is_none(),
+        "copy button must be hidden when system proxy has no active endpoint"
+    );
+
+    let scroll = cx.debug_bounds("system-proxy-dialog-scroll").unwrap();
+    cx.simulate_event(gpui_kit::ScrollEvent {
+        position: scroll.center(),
+        delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-280.))),
+        modifiers: Default::default(),
+        touch_phase: gpui_kit::TouchPhase::Moved,
+        source: gpui_kit::ScrollSource::Pointer,
+    });
+    cx.run_until_parked();
+
+    let default_toggle = cx
+        .debug_bounds("proxy-default-bypass")
+        .expect("default bypass switch must be rendered");
+    let preview = cx
+        .debug_bounds("proxy-default-bypass-preview")
+        .expect("default bypass preview must be rendered when enabled");
+    let validate_toggle = cx
+        .debug_bounds("proxy-validate-bypass")
+        .expect("validate bypass switch must be rendered");
+    let bypass_editor = cx
+        .debug_bounds("proxy-bypass-editor")
+        .expect("custom bypass editor must be rendered");
+    assert!(
+        default_toggle.bottom() <= preview.top()
+            && preview.bottom() <= validate_toggle.top()
+            && validate_toggle.bottom() <= bypass_editor.top(),
+        "expected default_toggle -> preview -> validate_toggle -> editor, got default={default_toggle:?}, preview={preview:?}, validate={validate_toggle:?}, editor={bypass_editor:?}"
+    );
+
+    // Toggling default bypass off collapses the preview; toggling back on expands it.
+    cx.simulate_click(default_toggle.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("proxy-default-bypass-preview").is_none(),
+        "default bypass preview must collapse when switch is turned off"
+    );
+
+    let default_toggle = cx.debug_bounds("proxy-default-bypass").unwrap();
+    cx.simulate_click(default_toggle.center(), Modifiers::default());
+    cx.run_until_parked();
+    let restored_preview = cx
+        .debug_bounds("proxy-default-bypass-preview")
+        .expect("default bypass preview must reappear when switch is turned back on");
+    let validate_toggle = cx.debug_bounds("proxy-validate-bypass").unwrap();
+    assert!(restored_preview.bottom() <= validate_toggle.top());
+
+    // 2. Enabled manual proxy shows 28px copy button and copies host:port to clipboard.
+    let manual_endpoint = ProxyEndpoint {
+        host: "127.0.0.1".into(),
+        port: 7897,
+    };
+    let manual_proto = ProxyProtocolState {
+        enabled: true,
+        endpoint: manual_endpoint,
+    };
+    cx.update(|window, cx| {
+        window.close_dialog(cx);
+        view.update(cx, |v, cx| {
+            v.state.system_proxy = Some(SystemProxyState {
+                services: vec![SystemProxyServiceState {
+                    service: "Wi-Fi".into(),
+                    web: manual_proto.clone(),
+                    secure_web: manual_proto.clone(),
+                    socks: manual_proto,
+                    auto_proxy: AutoProxyState {
+                        enabled: false,
+                        url: None,
+                    },
+                    bypass: Vec::new(),
+                }],
+                recovery_pending: false,
+            });
+            v.open_system_proxy_dialog(window, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let banner = cx.debug_bounds("proxy-status-banner").unwrap();
+    let copy_btn = cx
+        .debug_bounds("proxy-copy-status-address")
+        .expect("enabled manual proxy must show copy button");
+    assert!(
+        (f32::from(copy_btn.size.width) - metrics::TOOLBAR_CONTROL_HEIGHT).abs() <= 0.5
+            && (f32::from(copy_btn.size.height) - metrics::TOOLBAR_CONTROL_HEIGHT).abs() <= 0.5,
+        "copy button must be 28x28 aligned, got {:?}",
+        copy_btn.size
+    );
+    assert!(copy_btn.right() <= banner.right());
+
+    cx.simulate_click(copy_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("127.0.0.1:7897")
+    );
+
+    // 3. Enabled PAC proxy copies the PAC URL to clipboard.
+    let off_proto = ProxyProtocolState {
+        enabled: false,
+        endpoint: ProxyEndpoint {
+            host: String::new(),
+            port: 0,
+        },
+    };
+    cx.update(|window, cx| {
+        window.close_dialog(cx);
+        view.update(cx, |v, cx| {
+            v.state.system_proxy = Some(SystemProxyState {
+                services: vec![SystemProxyServiceState {
+                    service: "Wi-Fi".into(),
+                    web: off_proto.clone(),
+                    secure_web: off_proto.clone(),
+                    socks: off_proto,
+                    auto_proxy: AutoProxyState {
+                        enabled: true,
+                        url: Some("http://127.0.0.1:17897/proxy.pac".into()),
+                    },
+                    bypass: Vec::new(),
+                }],
+                recovery_pending: false,
+            });
+            v.open_system_proxy_dialog(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    let pac_copy_btn = cx
+        .debug_bounds("proxy-copy-status-address")
+        .expect("enabled PAC proxy must show copy button");
+    cx.simulate_click(pac_copy_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("http://127.0.0.1:17897/proxy.pac")
+    );
+}
