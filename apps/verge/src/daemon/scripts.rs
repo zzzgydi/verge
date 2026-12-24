@@ -1,6 +1,48 @@
 use super::*;
 use crate::application::CoreControl;
 use crate::domain::ProfileId;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static VALIDATION_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct IsolatedValidationDir {
+    root: PathBuf,
+    mihomo_dir: PathBuf,
+}
+
+impl IsolatedValidationDir {
+    fn create(prefix: &str) -> Result<Self, AppError> {
+        let seq = VALIDATION_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("{prefix}-{}-{nanos}-{seq}", std::process::id()));
+        let mihomo_dir = root.join("mihomo");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&mihomo_dir)
+                .map_err(|e| AppError::new(ErrorCode::StorageFailed, e.to_string()))?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir_all(&mihomo_dir)
+                .map_err(|e| AppError::new(ErrorCode::StorageFailed, e.to_string()))?;
+        }
+        Ok(Self { root, mihomo_dir })
+    }
+}
+
+impl Drop for IsolatedValidationDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
 
 impl Backend {
     pub(super) fn validate_offline_yaml(&self, id: &ProfileId, yaml: &str) -> Result<(), AppError> {
@@ -14,6 +56,47 @@ impl Backend {
         fs::create_dir_all(&working_dir)
             .map_err(|e| AppError::new(ErrorCode::StorageFailed, e.to_string()))?;
         crate::mihomo::validate_config_file(&self.config.binary, &working_dir, candidate.path())
+    }
+
+    pub(super) fn validate_compiled_offline(
+        &self,
+        compiled: &serde_yaml::Value,
+    ) -> Result<(), AppError> {
+        let runtime = self.profiles.render_compiled_runtime_yaml(
+            compiled,
+            self.config.controller,
+            &self.config.secret,
+        )?;
+        let isolated = IsolatedValidationDir::create("verge-preview-validate")?;
+        let candidate_path = isolated.root.join("candidate.runtime.yaml");
+        crate::config::restore_runtime_artifact(&candidate_path, runtime.as_bytes())?;
+        crate::mihomo::validate_config_file(
+            &self.config.binary,
+            &isolated.mihomo_dir,
+            &candidate_path,
+        )
+    }
+
+    pub(super) fn apply_profile_script_atomically(
+        &mut self,
+        scope: Option<&ProfileId>,
+        next: crate::script::ProfileScript,
+    ) -> Result<crate::script::ProfileScript, AppError> {
+        if next.active.is_some() && self.profiles.list().is_empty() {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "Import a profile before enabling a script",
+            ));
+        }
+        let previous = self.profiles.script(scope)?;
+        let mut runtime = None;
+        self.profiles.set_script(scope, &next)?;
+        if let Err(cause) = self.apply_profile_changes(scope, &mut runtime) {
+            let _ = self.profiles.set_script(scope, &previous);
+            let _ = self.restore_script_runtime(runtime);
+            return Err(cause);
+        }
+        Ok(next)
     }
 
     pub(super) fn validate_profiles_offline(&self) -> Result<(), AppError> {

@@ -21,14 +21,19 @@ use super::{
     McpServerHandle,
     backend::{
         BoxFutureResult, McpActiveProfileSummary, McpAddRuleOutput, McpBackend,
-        McpCloseConnectionsOutput, McpConnectionEntry, McpConnectionsOutput, McpDelayTestOutput,
+        McpCloseConnectionsOutput, McpConnectionEntry, McpConnectionsOutput,
+        McpCreateLocalProfileOutput, McpDelayTestOutput, McpDeleteProfileOutput,
         McpDiagnosticsReportOutput, McpDoctorFinding, McpDoctorOutput, McpExplainRuleOutput,
-        McpGroupDelayItem, McpGroupDelayOutput, McpLogItem, McpLogsOutput, McpMergeApplyOutput,
-        McpMergeKeyChange, McpMergePreviewOutput, McpProfileSummary, McpProfilesOutput,
-        McpProxiesOutput, McpProxyGroupSummary, McpProxyNodeSummary, McpRuleCountBucket,
-        McpRuleItem, McpRulesOutput, McpRulesSummaryOutput, McpSelectFastestProxyOutput,
-        McpSelectProxyOutput, McpSetModeOutput, McpStatusOutput, McpSwitchProfileOutput,
-        McpTailscaleStatusOutput, McpUpdateProfileOutput,
+        McpGlobalLayersOutput, McpGroupDelayItem, McpGroupDelayOutput, McpLogItem, McpLogsOutput,
+        McpMergeApplyOutput, McpMergeKeyChange, McpMergePreviewOutput,
+        McpMergedProfilePreviewOutput, McpNetworkSettingsSummary, McpPreviewScriptOutput,
+        McpProfileDetailOutput, McpProfileSummary, McpProfilesOutput, McpProxiesOutput,
+        McpProxyGroupSummary, McpProxyNodeSummary, McpRevertChangeOutput, McpRuleCountBucket,
+        McpRuleItem, McpRulesOutput, McpRulesSummaryOutput, McpScriptDiffSummary,
+        McpSelectFastestProxyOutput, McpSelectProxyOutput, McpSetModeOutput, McpSetScriptOutput,
+        McpStatusOutput, McpSwitchProfileOutput, McpTailscaleStatusOutput,
+        McpUpdateNetworkSettingsInput, McpUpdateNetworkSettingsOutput, McpUpdateProfileMetaOutput,
+        McpUpdateProfileOutput, McpUpdateProfileYamlOutput,
     },
     security::{
         CimdClientMetadata, pkce_s256_challenge, validate_cimd_client_id_url,
@@ -599,6 +604,333 @@ impl McpBackend for MockBackend {
             })
         })
     }
+
+    fn get_profile_detail(
+        &self,
+        profile_id: Option<String>,
+        _name: Option<String>,
+        _section: Option<String>,
+        _max_chars: Option<usize>,
+    ) -> BoxFutureResult<McpProfileDetailOutput> {
+        let id = profile_id.unwrap_or_else(|| "local_dev".into());
+        let is_remote = id == "sub_main";
+        Box::pin(async move {
+            Ok(McpProfileDetailOutput {
+                id: id.clone(),
+                name: if is_remote {
+                    "Primary Subscription".into()
+                } else {
+                    "Local Dev".into()
+                },
+                source_kind: if is_remote { "remote" } else { "local" }.into(),
+                is_active: is_remote,
+                auto_update_enabled: is_remote,
+                update_interval_minutes: is_remote.then_some(60),
+                updated_at: 1_700_000_000,
+                proxy_count: 2,
+                proxy_group_count: 1,
+                rule_count: 2,
+                top_level_keys: vec!["proxies".into(), "proxy-groups".into(), "rules".into()],
+                yaml: "proxies:\n- name: HK-01\n  password: '[REDACTED]'\nrules:\n- MATCH,DIRECT\n"
+                    .into(),
+                yaml_truncated: false,
+                total_yaml_chars: 64,
+                script_enabled: false,
+                script_active: None,
+                script_draft: String::new(),
+            })
+        })
+    }
+
+    fn get_global_layers(&self) -> BoxFutureResult<McpGlobalLayersOutput> {
+        Box::pin(async move {
+            Ok(McpGlobalLayersOutput {
+                merge_yaml: "rules: []\n".into(),
+                merge_rule_count: 0,
+                global_script_enabled: false,
+                global_script_active: None,
+                global_script_draft: String::new(),
+                network_settings: McpNetworkSettingsSummary {
+                    mixed_port: 7897,
+                    allow_lan: false,
+                    ipv6: false,
+                    unified_delay: true,
+                    log_level: "info".into(),
+                    dns_override_enabled: false,
+                    system_proxy_enabled: true,
+                    tun_enabled: false,
+                },
+                undo_history_count: 0,
+            })
+        })
+    }
+
+    fn preview_profile_merged(
+        &self,
+        profile_id: Option<String>,
+        _name: Option<String>,
+        _section: Option<String>,
+        _max_chars: Option<usize>,
+    ) -> BoxFutureResult<McpMergedProfilePreviewOutput> {
+        let id = profile_id.unwrap_or_else(|| "local_dev".into());
+        Box::pin(async move {
+            Ok(McpMergedProfilePreviewOutput {
+                profile_id: id,
+                profile_name: "Local Dev".into(),
+                source_kind: "local".into(),
+                is_active: false,
+                proxy_count: 2,
+                proxy_group_count: 1,
+                rule_count: 2,
+                top_level_keys: vec!["proxies".into(), "proxy-groups".into(), "rules".into()],
+                mihomo_valid: true,
+                mihomo_validation_error: None,
+                merged_yaml: "mode: rule\nrules:\n- MATCH,DIRECT\n".into(),
+                yaml_truncated: false,
+                total_yaml_chars: 32,
+            })
+        })
+    }
+
+    fn preview_script(
+        &self,
+        scope: String,
+        profile_id: Option<String>,
+        _script: String,
+        enabled: bool,
+    ) -> BoxFutureResult<McpPreviewScriptOutput> {
+        Box::pin(async move {
+            Ok(McpPreviewScriptOutput {
+                scope,
+                profile_id: profile_id.unwrap_or_else(|| "sub_main".into()),
+                profile_name: "Primary Subscription".into(),
+                enabled,
+                mihomo_valid: true,
+                mihomo_validation_error: None,
+                console_logs: vec!["preview ok".into()],
+                warnings: Vec::new(),
+                diff: McpScriptDiffSummary {
+                    proxy_count_before: 2,
+                    proxy_count_after: 3,
+                    proxies_added: vec!["Custom-1".into()],
+                    proxies_removed: Vec::new(),
+                    proxies_modified: Vec::new(),
+                    proxy_group_count_before: 1,
+                    proxy_group_count_after: 1,
+                    proxy_groups_added: Vec::new(),
+                    proxy_groups_removed: Vec::new(),
+                    proxy_groups_modified: vec!["PROXY".into()],
+                    rule_count_before: 2,
+                    rule_count_after: 3,
+                    rules_added_sample: vec!["DOMAIN-SUFFIX,example.com,PROXY".into()],
+                    rules_removed_sample: Vec::new(),
+                    changed_top_level_keys: vec!["proxies".into(), "rules".into()],
+                    diff_preview: "proxies: 2 -> 3 (+1 / -0 / ~0)".into(),
+                },
+            })
+        })
+    }
+
+    fn create_local_profile(
+        &self,
+        _auth: AuthContext,
+        name: String,
+        _yaml: String,
+        activate: bool,
+    ) -> BoxFutureResult<McpCreateLocalProfileOutput> {
+        Box::pin(async move {
+            Ok(McpCreateLocalProfileOutput {
+                profile_id: "new-local".into(),
+                name,
+                activated: activate,
+                proxy_count: 1,
+                proxy_group_count: 1,
+                rule_count: 1,
+                snapshot_id: Some("undo_1".into()),
+                summary: "Created local profile".into(),
+            })
+        })
+    }
+
+    fn update_profile_yaml(
+        &self,
+        _auth: AuthContext,
+        profile_id: String,
+        _yaml: String,
+        allow_remote_overwrite: bool,
+    ) -> BoxFutureResult<McpUpdateProfileYamlOutput> {
+        let is_remote = profile_id == "sub_main";
+        Box::pin(async move {
+            if is_remote && !allow_remote_overwrite {
+                return Ok(McpUpdateProfileYamlOutput {
+                    applied: false,
+                    needs_confirmation: true,
+                    recommended_tool: Some("verge_set_profile_script".into()),
+                    impact_warning: Some("Remote profile soft guidance".into()),
+                    profile_id,
+                    profile_name: "Primary Subscription".into(),
+                    source_kind: "remote".into(),
+                    reloaded: false,
+                    snapshot_id: None,
+                    summary: "Remote guidance".into(),
+                });
+            }
+            Ok(McpUpdateProfileYamlOutput {
+                applied: true,
+                needs_confirmation: false,
+                recommended_tool: None,
+                impact_warning: None,
+                profile_id,
+                profile_name: "Local Dev".into(),
+                source_kind: if is_remote { "remote" } else { "local" }.into(),
+                reloaded: false,
+                snapshot_id: Some("undo_2".into()),
+                summary: "Updated profile YAML".into(),
+            })
+        })
+    }
+
+    fn set_profile_script(
+        &self,
+        _auth: AuthContext,
+        profile_id: String,
+        _script: String,
+        enabled: bool,
+    ) -> BoxFutureResult<McpSetScriptOutput> {
+        Box::pin(async move {
+            Ok(McpSetScriptOutput {
+                scope: "profile".into(),
+                profile_id: Some(profile_id),
+                profile_name: Some("Primary Subscription".into()),
+                enabled,
+                reloaded: true,
+                snapshot_id: Some("undo_3".into()),
+                diff: None,
+                summary: "Profile script updated".into(),
+            })
+        })
+    }
+
+    fn set_global_script(
+        &self,
+        _auth: AuthContext,
+        _script: String,
+        enabled: bool,
+    ) -> BoxFutureResult<McpSetScriptOutput> {
+        Box::pin(async move {
+            Ok(McpSetScriptOutput {
+                scope: "global".into(),
+                profile_id: None,
+                profile_name: None,
+                enabled,
+                reloaded: true,
+                snapshot_id: Some("undo_4".into()),
+                diff: None,
+                summary: "Global script updated".into(),
+            })
+        })
+    }
+
+    fn update_profile_meta(
+        &self,
+        _auth: AuthContext,
+        profile_id: String,
+        name: Option<String>,
+        auto_update_enabled: Option<bool>,
+        update_interval_minutes: Option<u64>,
+    ) -> BoxFutureResult<McpUpdateProfileMetaOutput> {
+        Box::pin(async move {
+            Ok(McpUpdateProfileMetaOutput {
+                profile_id,
+                name: name.unwrap_or_else(|| "Renamed".into()),
+                source_kind: "remote".into(),
+                auto_update_enabled: auto_update_enabled.unwrap_or(true),
+                update_interval_minutes,
+                snapshot_id: Some("undo_5".into()),
+                summary: "Profile metadata updated".into(),
+            })
+        })
+    }
+
+    fn delete_profile(
+        &self,
+        _auth: AuthContext,
+        profile_id: String,
+        confirmed: bool,
+    ) -> BoxFutureResult<McpDeleteProfileOutput> {
+        Box::pin(async move {
+            Ok(McpDeleteProfileOutput {
+                deleted: confirmed,
+                needs_confirmation: !confirmed,
+                risk: "destructive".into(),
+                profile_id,
+                profile_name: "Local Dev".into(),
+                source_kind: "local".into(),
+                impact_warning: (!confirmed).then(|| "Permanent deletion warning".into()),
+                changes_summary: vec!["Delete profile".into()],
+                summary: if confirmed {
+                    "Deleted profile".into()
+                } else {
+                    "Confirmation required".into()
+                },
+            })
+        })
+    }
+
+    fn update_network_settings(
+        &self,
+        _auth: AuthContext,
+        input: McpUpdateNetworkSettingsInput,
+    ) -> BoxFutureResult<McpUpdateNetworkSettingsOutput> {
+        let high_risk = input.mixed_port.is_some()
+            || input.system_proxy_enabled.is_some()
+            || input.tun_enabled.is_some()
+            || input.dns_override_enabled.is_some();
+        let confirmed = input.confirmed.unwrap_or(false);
+        Box::pin(async move {
+            let needs_confirmation = high_risk && !confirmed;
+            Ok(McpUpdateNetworkSettingsOutput {
+                applied: !needs_confirmation,
+                needs_confirmation,
+                risk: if high_risk { "high" } else { "low" }.into(),
+                impact_warning: high_risk.then(|| "May interrupt connection".into()),
+                changes_summary: vec!["network change".into()],
+                current_settings: McpNetworkSettingsSummary {
+                    mixed_port: input.mixed_port.unwrap_or(7897),
+                    allow_lan: input.allow_lan.unwrap_or(false),
+                    ipv6: input.ipv6.unwrap_or(false),
+                    unified_delay: input.unified_delay.unwrap_or(true),
+                    log_level: input.log_level.unwrap_or_else(|| "info".into()),
+                    dns_override_enabled: input.dns_override_enabled.unwrap_or(false),
+                    system_proxy_enabled: input.system_proxy_enabled.unwrap_or(true),
+                    tun_enabled: input.tun_enabled.unwrap_or(false),
+                },
+                snapshot_id: (!needs_confirmation).then(|| "undo_6".into()),
+                summary: if needs_confirmation {
+                    "Confirmation required".into()
+                } else {
+                    "Network settings updated".into()
+                },
+            })
+        })
+    }
+
+    fn revert_last_change(
+        &self,
+        _auth: AuthContext,
+        snapshot_id: Option<String>,
+    ) -> BoxFutureResult<McpRevertChangeOutput> {
+        Box::pin(async move {
+            Ok(McpRevertChangeOutput {
+                reverted: true,
+                snapshot_id: snapshot_id.unwrap_or_else(|| "undo_6".into()),
+                change_kind: "network_settings".into(),
+                target: "network".into(),
+                remaining_snapshots: 4,
+                summary: "Reverted last change".into(),
+            })
+        })
+    }
 }
 
 fn post_mcp(client: &Client, port: u16, token: &str, body: Value) -> reqwest::blocking::Response {
@@ -725,8 +1057,14 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     assert!(init_json["result"]["capabilities"]["tools"].is_object());
     assert!(init_json["result"]["capabilities"]["resources"].is_object());
     assert!(init_json["result"]["capabilities"]["prompts"].is_object());
+    let instructions = init_json["result"]["instructions"]
+        .as_str()
+        .expect("initialize must include instructions");
+    assert!(instructions.contains("verge_preview_script"));
+    assert!(instructions.contains("verge_set_profile_script"));
+    assert!(instructions.contains("verge_revert_last_change"));
 
-    // 2. tools/list: all 21 tools with inputSchema, outputSchema, and annotations
+    // 2. tools/list: all 33 tools with inputSchema, outputSchema, and annotations
     let tools_resp = post_mcp(
         &client,
         port,
@@ -736,7 +1074,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     assert_eq!(tools_resp.status(), 200);
     let tools_json = resp_json(tools_resp);
     let tools = tools_json["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 21);
+    assert_eq!(tools.len(), 33);
     for tool in tools {
         assert!(
             tool["inputSchema"].is_object(),
@@ -747,6 +1085,16 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
             "missing outputSchema on {tool}"
         );
         assert!(tool["annotations"]["readOnlyHint"].is_boolean());
+    }
+    for destructive_name in ["verge_delete_profile", "verge_update_network_settings"] {
+        let found = tools
+            .iter()
+            .find(|tool| tool["name"] == destructive_name)
+            .unwrap_or_else(|| panic!("missing tool {destructive_name}"));
+        assert_eq!(
+            found["annotations"]["destructiveHint"], true,
+            "{destructive_name} must carry destructiveHint=true"
+        );
     }
 
     // 3. Call read-only tools including verge_profiles (redaction check) & verge_run_diagnostics
@@ -797,6 +1145,26 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
             json!({ "yaml": "rules:\n  - key: tcp-concurrent\n    op: override\n    value: true\n" }),
         ),
         (15, "verge_run_diagnostics", json!({})),
+        (
+            16,
+            "verge_get_profile_detail",
+            json!({ "profile_id": "local_dev" }),
+        ),
+        (17, "verge_get_global_layers", json!({})),
+        (
+            18,
+            "verge_preview_profile_merged",
+            json!({ "profile_id": "local_dev" }),
+        ),
+        (
+            19,
+            "verge_preview_script",
+            json!({
+                "scope": "profile",
+                "profile_id": "sub_main",
+                "script": "function main(c){return c;}"
+            }),
+        ),
     ] {
         let resp = post_mcp(
             &client,
@@ -844,6 +1212,49 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
             "verge_merge_apply",
             json!({ "yaml": "rules:\n  - key: tcp-concurrent\n    op: override\n    value: true\n" }),
         ),
+        (
+            120,
+            "verge_create_local_profile",
+            json!({ "name": "Temp Local", "yaml": "mode: rule\n" }),
+        ),
+        (
+            121,
+            "verge_update_profile_yaml",
+            json!({ "profile_id": "local_dev", "yaml": "mode: rule\n" }),
+        ),
+        (
+            122,
+            "verge_set_profile_script",
+            json!({
+                "profile_id": "sub_main",
+                "script": "function main(c){return c;}",
+                "enabled": true
+            }),
+        ),
+        (
+            123,
+            "verge_set_global_script",
+            json!({
+                "script": "function main(c){return c;}",
+                "enabled": true
+            }),
+        ),
+        (
+            124,
+            "verge_update_profile_meta",
+            json!({ "profile_id": "sub_main", "name": "Renamed Sub", "update_interval_minutes": 120 }),
+        ),
+        (
+            125,
+            "verge_delete_profile",
+            json!({ "profile_id": "local_dev", "confirmed": true }),
+        ),
+        (
+            126,
+            "verge_update_network_settings",
+            json!({ "log_level": "debug" }),
+        ),
+        (127, "verge_revert_last_change", json!({})),
     ] {
         let resp = post_mcp(
             &client,
@@ -863,16 +1274,16 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
             "write tool {name} error: {body}"
         );
     }
-    // All read + write tool calls are broadcast in real time; 8 of them are successful writes.
+    // All read + write tool calls are broadcast in real time; 16 of them are successful writes.
     {
         let recorded = activities.lock().unwrap();
-        assert_eq!(recorded.len(), 21);
+        assert_eq!(recorded.len(), 33);
         assert_eq!(
             recorded
                 .iter()
                 .filter(|entry| entry.write_action && entry.ok)
                 .count(),
-            8
+            16
         );
     }
 
@@ -935,7 +1346,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     ));
     assert_eq!(
         prompts_list["result"]["prompts"].as_array().unwrap().len(),
-        3
+        6
     );
     for (id, name, args) in [
         (41, "diagnose_website", json!({ "target": "github.com" })),
@@ -944,6 +1355,21 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
             43,
             "route_domain",
             json!({ "domain": "github.com", "action": "direct" }),
+        ),
+        (
+            44,
+            "edit_profile_script",
+            json!({ "profile": "sub_main", "goal": "Add custom rule" }),
+        ),
+        (
+            45,
+            "add_custom_nodes",
+            json!({ "profile": "sub_main", "nodes_description": "Add a VMess node" }),
+        ),
+        (
+            46,
+            "configure_network_safely",
+            json!({ "goal": "Change mixed_port to 7899" }),
         ),
     ] {
         let prompt_json = resp_json(post_mcp(
@@ -968,10 +1394,138 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     // Audit log recorded calls and can be cleared
     let snap = handle.snapshot();
     assert!(!snap.recent_calls.is_empty());
-    // Failed write + 4 resources + 3 prompts also emitted real-time McpActivity events.
-    assert_eq!(activities.lock().unwrap().len(), 29);
+    // Failed write + 4 resources + 6 prompts also emitted real-time McpActivity events.
+    assert_eq!(activities.lock().unwrap().len(), 44);
     let cleared = handle.clear_audit_log();
     assert!(cleared.recent_calls.is_empty());
+
+    handle.shutdown();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn http_enforces_read_only_mode_on_v2_write_tools_and_soft_confirmation_skips_write_toast() {
+    let dir = temp_data_dir("mcp-v2-http-guards");
+    let store = FileMcpStore::open(&dir).unwrap();
+    let backend = Arc::new(MockBackend::new());
+    let activities = Arc::new(Mutex::new(Vec::<McpAuditEntry>::new()));
+    let activities_cb = activities.clone();
+    let mut handle = McpServerHandle::new_for_test(
+        store,
+        Arc::new(|_, _| Err("unused".into())),
+        backend,
+        Some(Arc::new(move |entry| {
+            activities_cb.lock().unwrap().push(entry);
+        })),
+        None,
+        None,
+    );
+    handle
+        .update_settings(McpSettings {
+            enabled: true,
+            port: 31415,
+            access_mode: McpAccessMode::ReadOnly,
+            static_token_enabled: true,
+        })
+        .unwrap();
+    handle.stop_server();
+    let port = handle.start_on_port(0).unwrap();
+    let token = handle.snapshot().static_token.unwrap();
+    let client = http_client();
+
+    // In ReadOnly mode, all 8 new write tools MUST be rejected at HTTP boundary with 403.
+    for (id, name, args) in [
+        (
+            1,
+            "verge_create_local_profile",
+            json!({ "name": "Test", "yaml": "mode: rule\n" }),
+        ),
+        (
+            2,
+            "verge_update_profile_yaml",
+            json!({ "profile_id": "local_dev", "yaml": "mode: rule\n" }),
+        ),
+        (
+            3,
+            "verge_set_profile_script",
+            json!({ "profile_id": "sub_main", "script": "function main(c){return c;}", "enabled": true }),
+        ),
+        (
+            4,
+            "verge_set_global_script",
+            json!({ "script": "function main(c){return c;}", "enabled": true }),
+        ),
+        (
+            5,
+            "verge_update_profile_meta",
+            json!({ "profile_id": "sub_main", "name": "X" }),
+        ),
+        (
+            6,
+            "verge_delete_profile",
+            json!({ "profile_id": "local_dev" }),
+        ),
+        (
+            7,
+            "verge_update_network_settings",
+            json!({ "log_level": "debug" }),
+        ),
+        (8, "verge_revert_last_change", json!({})),
+    ] {
+        let resp = post_mcp(
+            &client,
+            port,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            }),
+        );
+        assert_eq!(
+            resp.status(),
+            403,
+            "ReadOnly mode must block write tool {name}"
+        );
+    }
+
+    // Switch to ReadWrite and verify soft-confirmation preview does NOT mark write_action=true.
+    handle
+        .state
+        .update_settings(McpSettings {
+            enabled: true,
+            port,
+            access_mode: McpAccessMode::ReadWrite,
+            static_token_enabled: true,
+        })
+        .unwrap();
+    activities.lock().unwrap().clear();
+    let preview_resp = post_mcp(
+        &client,
+        port,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": { "name": "verge_delete_profile", "arguments": { "profile_id": "local_dev" } }
+        }),
+    );
+    assert_eq!(preview_resp.status(), 200);
+    let preview_json = resp_json(preview_resp);
+    assert_eq!(
+        preview_json["result"]["structuredContent"]["needs_confirmation"],
+        true
+    );
+    {
+        let recorded = activities.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert!(
+            !recorded[0].write_action,
+            "soft-confirmation preview must not trigger write toast"
+        );
+    }
 
     handle.shutdown();
     let _ = fs::remove_dir_all(dir);

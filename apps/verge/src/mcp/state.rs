@@ -20,6 +20,7 @@ use super::security::{
     CIMD_MAX_CONCURRENT_FETCHES, CimdClientMetadata, canonical_issuer_uri, canonical_resource_uri,
     constant_time_eq, fetch_cimd_document, generate_random_token, sha256_hex,
 };
+use super::undo::{McpUndoBuffer, McpUndoEntry, McpUndoPayload};
 
 pub const PENDING_AUTH_TTL_SECS: i64 = 300;
 pub const AUTH_CODE_TTL_SECS: i64 = 120;
@@ -133,6 +134,7 @@ struct McpInner {
     auth_codes: HashMap<String, IssuedAuthCode>,
     audit_log: VecDeque<McpAuditEntry>,
     next_audit_id: u64,
+    undo_buffer: McpUndoBuffer,
 }
 
 pub struct McpSharedState {
@@ -177,6 +179,7 @@ impl McpSharedState {
                 auth_codes: HashMap::new(),
                 audit_log: VecDeque::new(),
                 next_audit_id: 1,
+                undo_buffer: McpUndoBuffer::default(),
             }),
             cimd_resolver,
             cimd_semaphore: Arc::new(Semaphore::new(CIMD_MAX_CONCURRENT_FETCHES)),
@@ -247,6 +250,8 @@ impl McpSharedState {
             .map(PendingAuthEntry::to_public)
             .collect();
         pending_auth_requests.sort_by_key(|item| item.created_at);
+        let undo_history_count = inner.undo_buffer.len();
+        let undo_history = inner.undo_buffer.summaries();
         McpSnapshot {
             settings,
             running,
@@ -256,7 +261,38 @@ impl McpSharedState {
             clients: inner.store.grants().to_vec(),
             recent_calls,
             pending_auth_requests,
+            undo_history_count,
+            undo_history,
         }
+    }
+
+    pub fn push_undo_snapshot(
+        &self,
+        change_kind: impl Into<String>,
+        target: impl Into<String>,
+        summary: impl Into<String>,
+        after_fingerprint: impl Into<String>,
+        payload: McpUndoPayload,
+    ) -> Option<String> {
+        let now = Self::now_unix();
+        self.inner.lock().unwrap().undo_buffer.push(
+            now,
+            change_kind,
+            target,
+            summary,
+            after_fingerprint,
+            payload,
+        )
+    }
+
+    pub fn get_undo_snapshot(&self, snapshot_id: Option<&str>) -> Option<McpUndoEntry> {
+        self.inner.lock().unwrap().undo_buffer.get(snapshot_id)
+    }
+
+    pub fn remove_undo_snapshot(&self, snapshot_id: &str) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        inner.undo_buffer.remove(snapshot_id);
+        inner.undo_buffer.len()
     }
 
     pub fn update_settings(&self, settings: McpSettings) -> Result<McpSettings, AppError> {

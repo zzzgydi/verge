@@ -348,6 +348,216 @@ pub struct McpMergeApplyOutput {
     pub summary: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpNetworkSettingsSummary {
+    pub mixed_port: u16,
+    pub allow_lan: bool,
+    pub ipv6: bool,
+    pub unified_delay: bool,
+    pub log_level: String,
+    pub dns_override_enabled: bool,
+    pub system_proxy_enabled: bool,
+    pub tun_enabled: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpProfileDetailOutput {
+    pub id: String,
+    pub name: String,
+    pub source_kind: String,
+    pub is_active: bool,
+    pub auto_update_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_interval_minutes: Option<u64>,
+    pub updated_at: i64,
+    pub proxy_count: usize,
+    pub proxy_group_count: usize,
+    pub rule_count: usize,
+    pub top_level_keys: Vec<String>,
+    pub yaml: String,
+    pub yaml_truncated: bool,
+    pub total_yaml_chars: usize,
+    pub script_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub script_active: Option<String>,
+    pub script_draft: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpGlobalLayersOutput {
+    pub merge_yaml: String,
+    pub merge_rule_count: usize,
+    pub global_script_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub global_script_active: Option<String>,
+    pub global_script_draft: String,
+    pub network_settings: McpNetworkSettingsSummary,
+    pub undo_history_count: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpMergedProfilePreviewOutput {
+    pub profile_id: String,
+    pub profile_name: String,
+    pub source_kind: String,
+    pub is_active: bool,
+    pub proxy_count: usize,
+    pub proxy_group_count: usize,
+    pub rule_count: usize,
+    pub top_level_keys: Vec<String>,
+    pub mihomo_valid: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mihomo_validation_error: Option<String>,
+    pub merged_yaml: String,
+    pub yaml_truncated: bool,
+    pub total_yaml_chars: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpScriptDiffSummary {
+    pub proxy_count_before: usize,
+    pub proxy_count_after: usize,
+    pub proxies_added: Vec<String>,
+    pub proxies_removed: Vec<String>,
+    pub proxies_modified: Vec<String>,
+    pub proxy_group_count_before: usize,
+    pub proxy_group_count_after: usize,
+    pub proxy_groups_added: Vec<String>,
+    pub proxy_groups_removed: Vec<String>,
+    pub proxy_groups_modified: Vec<String>,
+    pub rule_count_before: usize,
+    pub rule_count_after: usize,
+    pub rules_added_sample: Vec<String>,
+    pub rules_removed_sample: Vec<String>,
+    pub changed_top_level_keys: Vec<String>,
+    pub diff_preview: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpPreviewScriptOutput {
+    pub scope: String,
+    pub profile_id: String,
+    pub profile_name: String,
+    pub enabled: bool,
+    pub mihomo_valid: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mihomo_validation_error: Option<String>,
+    pub console_logs: Vec<String>,
+    pub warnings: Vec<String>,
+    pub diff: McpScriptDiffSummary,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpCreateLocalProfileOutput {
+    pub profile_id: String,
+    pub name: String,
+    pub activated: bool,
+    pub proxy_count: usize,
+    pub proxy_group_count: usize,
+    pub rule_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpUpdateProfileYamlOutput {
+    pub applied: bool,
+    pub needs_confirmation: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recommended_tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impact_warning: Option<String>,
+    pub profile_id: String,
+    pub profile_name: String,
+    pub source_kind: String,
+    pub reloaded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpSetScriptOutput {
+    pub scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_name: Option<String>,
+    pub enabled: bool,
+    pub reloaded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff: Option<McpScriptDiffSummary>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpUpdateProfileMetaOutput {
+    pub profile_id: String,
+    pub name: String,
+    pub source_kind: String,
+    pub auto_update_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_interval_minutes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpDeleteProfileOutput {
+    pub deleted: bool,
+    pub needs_confirmation: bool,
+    pub risk: String,
+    pub profile_id: String,
+    pub profile_name: String,
+    pub source_kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impact_warning: Option<String>,
+    pub changes_summary: Vec<String>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpUpdateNetworkSettingsInput {
+    pub mixed_port: Option<u16>,
+    pub allow_lan: Option<bool>,
+    pub ipv6: Option<bool>,
+    pub unified_delay: Option<bool>,
+    pub log_level: Option<String>,
+    pub system_proxy_enabled: Option<bool>,
+    pub tun_enabled: Option<bool>,
+    pub dns_override_enabled: Option<bool>,
+    pub dns_yaml: Option<String>,
+    pub confirmed: Option<bool>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpUpdateNetworkSettingsOutput {
+    pub applied: bool,
+    pub needs_confirmation: bool,
+    pub risk: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impact_warning: Option<String>,
+    pub changes_summary: Vec<String>,
+    pub current_settings: McpNetworkSettingsSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpRevertChangeOutput {
+    pub reverted: bool,
+    pub snapshot_id: String,
+    pub change_kind: String,
+    pub target: String,
+    pub remaining_snapshots: usize,
+    pub summary: String,
+}
+
 pub trait McpBackend: Send + Sync + 'static {
     fn status(&self) -> BoxFutureResult<McpStatusOutput>;
     fn proxies(&self) -> BoxFutureResult<McpProxiesOutput>;
@@ -415,6 +625,79 @@ pub trait McpBackend: Send + Sync + 'static {
         dry_run: bool,
     ) -> BoxFutureResult<McpAddRuleOutput>;
     fn merge_apply(&self, auth: AuthContext, yaml: String) -> BoxFutureResult<McpMergeApplyOutput>;
+    fn get_profile_detail(
+        &self,
+        profile_id: Option<String>,
+        name: Option<String>,
+        section: Option<String>,
+        max_chars: Option<usize>,
+    ) -> BoxFutureResult<McpProfileDetailOutput>;
+    fn get_global_layers(&self) -> BoxFutureResult<McpGlobalLayersOutput>;
+    fn preview_profile_merged(
+        &self,
+        profile_id: Option<String>,
+        name: Option<String>,
+        section: Option<String>,
+        max_chars: Option<usize>,
+    ) -> BoxFutureResult<McpMergedProfilePreviewOutput>;
+    fn preview_script(
+        &self,
+        scope: String,
+        profile_id: Option<String>,
+        script: String,
+        enabled: bool,
+    ) -> BoxFutureResult<McpPreviewScriptOutput>;
+    fn create_local_profile(
+        &self,
+        auth: AuthContext,
+        name: String,
+        yaml: String,
+        activate: bool,
+    ) -> BoxFutureResult<McpCreateLocalProfileOutput>;
+    fn update_profile_yaml(
+        &self,
+        auth: AuthContext,
+        profile_id: String,
+        yaml: String,
+        allow_remote_overwrite: bool,
+    ) -> BoxFutureResult<McpUpdateProfileYamlOutput>;
+    fn set_profile_script(
+        &self,
+        auth: AuthContext,
+        profile_id: String,
+        script: String,
+        enabled: bool,
+    ) -> BoxFutureResult<McpSetScriptOutput>;
+    fn set_global_script(
+        &self,
+        auth: AuthContext,
+        script: String,
+        enabled: bool,
+    ) -> BoxFutureResult<McpSetScriptOutput>;
+    fn update_profile_meta(
+        &self,
+        auth: AuthContext,
+        profile_id: String,
+        name: Option<String>,
+        auto_update_enabled: Option<bool>,
+        update_interval_minutes: Option<u64>,
+    ) -> BoxFutureResult<McpUpdateProfileMetaOutput>;
+    fn delete_profile(
+        &self,
+        auth: AuthContext,
+        profile_id: String,
+        confirmed: bool,
+    ) -> BoxFutureResult<McpDeleteProfileOutput>;
+    fn update_network_settings(
+        &self,
+        auth: AuthContext,
+        input: McpUpdateNetworkSettingsInput,
+    ) -> BoxFutureResult<McpUpdateNetworkSettingsOutput>;
+    fn revert_last_change(
+        &self,
+        auth: AuthContext,
+        snapshot_id: Option<String>,
+    ) -> BoxFutureResult<McpRevertChangeOutput>;
 }
 
 pub fn summarize_report_for_mcp(

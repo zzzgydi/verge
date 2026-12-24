@@ -10,6 +10,7 @@ mod oauth;
 pub mod security;
 pub mod server;
 pub mod state;
+pub mod undo;
 
 #[cfg(test)]
 mod tests;

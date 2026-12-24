@@ -27,11 +27,15 @@ use crate::{
 use super::{
     backend::{
         McpAddRuleOutput, McpBackend, McpCloseConnectionsOutput, McpConnectionsOutput,
-        McpDelayTestOutput, McpDiagnosticsReportOutput, McpDoctorOutput, McpExplainRuleOutput,
+        McpCreateLocalProfileOutput, McpDelayTestOutput, McpDeleteProfileOutput,
+        McpDiagnosticsReportOutput, McpDoctorOutput, McpExplainRuleOutput, McpGlobalLayersOutput,
         McpGroupDelayOutput, McpLogsOutput, McpMergeApplyOutput, McpMergePreviewOutput,
-        McpProfilesOutput, McpProxiesOutput, McpRulesOutput, McpSelectFastestProxyOutput,
-        McpSelectProxyOutput, McpSetModeOutput, McpStatusOutput, McpSwitchProfileOutput,
-        McpTailscaleStatusOutput, McpUpdateProfileOutput,
+        McpMergedProfilePreviewOutput, McpPreviewScriptOutput, McpProfileDetailOutput,
+        McpProfilesOutput, McpProxiesOutput, McpRevertChangeOutput, McpRulesOutput,
+        McpSelectFastestProxyOutput, McpSelectProxyOutput, McpSetModeOutput, McpSetScriptOutput,
+        McpStatusOutput, McpSwitchProfileOutput, McpTailscaleStatusOutput,
+        McpUpdateNetworkSettingsInput, McpUpdateNetworkSettingsOutput, McpUpdateProfileMetaOutput,
+        McpUpdateProfileOutput, McpUpdateProfileYamlOutput,
     },
     state::{AuthContext, McpSharedState},
 };
@@ -44,6 +48,9 @@ pub const RESOURCE_RULES_SUMMARY_URI: &str = "verge://rules/summary";
 pub const PROMPT_DIAGNOSE_WEBSITE: &str = "diagnose_website";
 pub const PROMPT_PICK_BEST_NODE: &str = "pick_best_node";
 pub const PROMPT_ROUTE_DOMAIN: &str = "route_domain";
+pub const PROMPT_EDIT_PROFILE_SCRIPT: &str = "edit_profile_script";
+pub const PROMPT_ADD_CUSTOM_NODES: &str = "add_custom_nodes";
+pub const PROMPT_CONFIGURE_NETWORK_SAFELY: &str = "configure_network_safely";
 
 pub fn is_write_tool(name: &str) -> bool {
     matches!(
@@ -56,6 +63,14 @@ pub fn is_write_tool(name: &str) -> bool {
             | "verge_update_profile"
             | "verge_add_rule"
             | "verge_merge_apply"
+            | "verge_create_local_profile"
+            | "verge_update_profile_yaml"
+            | "verge_set_profile_script"
+            | "verge_set_global_script"
+            | "verge_update_profile_meta"
+            | "verge_delete_profile"
+            | "verge_update_network_settings"
+            | "verge_revert_last_change"
     )
 }
 
@@ -221,6 +236,128 @@ struct AddRuleArgs {
     rule: String,
     /// When true, validate and preview the resulting merge YAML without saving.
     dry_run: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ProfileDetailArgs {
+    /// Target profile ID (supports both active and inactive profiles; defaults to active profile when omitted along with name).
+    profile_id: Option<String>,
+    /// Target profile display name (used when profile_id is omitted).
+    name: Option<String>,
+    /// Optional top-level YAML key (e.g. "proxies", "proxy-groups", "rules", "dns") to filter the returned redacted YAML (still subject to max_chars; check yaml_truncated and total_yaml_chars).
+    section: Option<String>,
+    /// Optional maximum character cap for returned redacted YAML (min 1024, default 65536, max 262144).
+    max_chars: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PreviewScriptArgs {
+    /// Script scope: "profile" or "global".
+    scope: String,
+    /// Target profile ID (required when scope is "profile"; optional when scope is "global" to choose which profile to test against).
+    profile_id: Option<String>,
+    /// Candidate JavaScript transform defining `function main(config, profileName, context)`.
+    script: String,
+    /// Whether the candidate script should be simulated as enabled (default true; pass false to preview disabling it).
+    enabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CreateLocalProfileArgs {
+    /// Display name for the new local profile.
+    name: String,
+    /// Full Clash/Mihomo YAML configuration mapping.
+    yaml: String,
+    /// When true, switch to and activate the newly created profile immediately (default false).
+    activate: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct UpdateProfileYamlArgs {
+    /// Target profile ID (supports both active and inactive profiles).
+    profile_id: String,
+    /// Replacement Clash/Mihomo YAML document. Keep `[REDACTED]` / `[REDACTED_URL]` on unchanged existing nodes, providers, or sensitive keys to auto-preserve their real credentials on disk; supply real credentials for any newly added or renamed entries (unresolved placeholders are rejected).
+    yaml: String,
+    /// Must be true to overwrite a remote subscription profile's YAML directly; omit or false to receive soft guidance recommending a profile script instead.
+    allow_remote_overwrite: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SetProfileScriptArgs {
+    /// Target profile ID (supports both active and inactive profiles).
+    profile_id: String,
+    /// JavaScript transform defining `function main(config, profileName, context)`.
+    script: String,
+    /// Set true to enable the script, or false to disable it while retaining the draft.
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SetGlobalScriptArgs {
+    /// Global JavaScript transform defining `function main(config, profileName, context)`.
+    script: String,
+    /// Set true to enable the global script, or false to disable it while retaining the draft.
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct UpdateProfileMetaArgs {
+    /// Target profile ID.
+    profile_id: String,
+    /// Optional new display name.
+    name: Option<String>,
+    /// Optional automatic subscription update toggle (remote profiles only).
+    auto_update_enabled: Option<bool>,
+    /// Optional automatic update interval in minutes (remote profiles only; enables interval updates).
+    update_interval_minutes: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DeleteProfileArgs {
+    /// Target profile ID to permanently delete (cannot delete the currently active profile).
+    profile_id: String,
+    /// Set true only after the user explicitly confirms permanent deletion in chat; when omitted or false, returns a destructive impact preview without deleting.
+    confirmed: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct UpdateNetworkSettingsArgs {
+    /// Mixed HTTP/SOCKS listen port (1..=65535). High-impact: may interrupt active connections.
+    mixed_port: Option<u16>,
+    /// Allow LAN devices to connect to the local proxy port.
+    allow_lan: Option<bool>,
+    /// Enable IPv6 handling in Mihomo.
+    ipv6: Option<bool>,
+    /// Enable unified delay calculation.
+    unified_delay: Option<bool>,
+    /// Mihomo log level: silent, error, warning, info, or debug.
+    log_level: Option<String>,
+    /// Toggle OS system proxy. High-impact: may briefly interrupt active connections or this MCP session.
+    system_proxy_enabled: Option<bool>,
+    /// Toggle TUN virtual interface. High-impact: may briefly interrupt active connections or this MCP session.
+    tun_enabled: Option<bool>,
+    /// Toggle Verge DNS override layer. High-impact: changes system DNS resolution.
+    dns_override_enabled: Option<bool>,
+    /// Optional inner YAML mapping for Mihomo `dns` section (without outer `dns:` key).
+    dns_yaml: Option<String>,
+    /// Set true only after presenting the impact preview and getting explicit user confirmation for high-impact connectivity changes. Low-risk changes (log_level, unified_delay) apply directly.
+    confirmed: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RevertLastChangeArgs {
+    /// Optional snapshot ID to revert; defaults to the most recent AI change in the bounded 5-snapshot ring buffer.
+    snapshot_id: Option<String>,
 }
 
 fn read_annotations(title: &str, open_world: bool) -> ToolAnnotations {
@@ -393,6 +530,90 @@ fn build_tools() -> Vec<Tool> {
         )
         .with_output_schema::<McpMergeApplyOutput>()
         .annotate(write_annotations("Apply Merge Config", false, true, false)),
+        Tool::new(
+            "verge_get_profile_detail",
+            "Read any Verge profile (active or inactive): metadata, source kind (local/remote), auto-update policy, redacted YAML (optionally filtered by top-level section), and its JS transform script and enabled state. Never exposes credentials or subscription URLs.",
+            schema_for_type::<ProfileDetailArgs>(),
+        )
+        .with_output_schema::<McpProfileDetailOutput>()
+        .annotate(read_annotations("Get Profile Detail", false)),
+        Tool::new(
+            "verge_get_global_layers",
+            "Read the global MergeConfig YAML (redacted), global JS script content and enabled state, non-secret network settings summary, and bounded undo history count.",
+            schema_for_type::<EmptyArgs>(),
+        )
+        .with_output_schema::<McpGlobalLayersOutput>()
+        .annotate(read_annotations("Get Global Layers", false)),
+        Tool::new(
+            "verge_preview_profile_merged",
+            "Run the full effective configuration pipeline (source YAML -> global merge -> global script -> profile script -> network overrides) for any profile (active or inactive), validate with `mihomo -t`, and return the redacted merged YAML and counts.",
+            schema_for_type::<ProfileDetailArgs>(),
+        )
+        .with_output_schema::<McpMergedProfilePreviewOutput>()
+        .annotate(read_annotations("Preview Merged Profile", false)),
+        Tool::new(
+            "verge_preview_script",
+            "Silently test a candidate profile or global JS script in Verge's Boa sandbox and validate the merged result with `mihomo -t`, returning console logs, warnings, and a redacted structured diff (added/removed/modified proxies, groups, rules) without modifying disk.",
+            schema_for_type::<PreviewScriptArgs>(),
+        )
+        .with_output_schema::<McpPreviewScriptOutput>()
+        .annotate(read_annotations("Preview JS Script", false)),
+        Tool::new(
+            "verge_create_local_profile",
+            "Validate a Clash/Mihomo YAML with `mihomo -t` and create a new local Verge profile (optionally activating it). Rejects unresolved `[REDACTED]` placeholders and dangerous inbound/control keys. Records a bounded undo snapshot.",
+            schema_for_type::<CreateLocalProfileArgs>(),
+        )
+        .with_output_schema::<McpCreateLocalProfileOutput>()
+        .annotate(write_annotations("Create Local Profile", false, false, false)),
+        Tool::new(
+            "verge_update_profile_yaml",
+            "Update the YAML of any profile (active or inactive) after `mihomo -t` validation. Automatically restores real credentials for unchanged existing nodes/providers/keys that keep `[REDACTED]` placeholders, and rejects any remaining unresolved placeholders. For remote subscription profiles, defaults to soft guidance recommending `verge_set_profile_script` unless `allow_remote_overwrite: true` is passed after user confirmation.",
+            schema_for_type::<UpdateProfileYamlArgs>(),
+        )
+        .with_output_schema::<McpUpdateProfileYamlOutput>()
+        .annotate(write_annotations("Update Profile YAML", false, true, false)),
+        Tool::new(
+            "verge_set_profile_script",
+            "Set, update, enable, or disable the JS transform script for any profile (active or inactive). Validates via Boa sandbox and `mihomo -t`, reloads core if active, and records a bounded undo snapshot.",
+            schema_for_type::<SetProfileScriptArgs>(),
+        )
+        .with_output_schema::<McpSetScriptOutput>()
+        .annotate(write_annotations("Set Profile Script", false, true, false)),
+        Tool::new(
+            "verge_set_global_script",
+            "Set, update, enable, or disable Verge's global JS transform script. Validates affected profiles via Boa sandbox and `mihomo -t`, reloads core, and records a bounded undo snapshot.",
+            schema_for_type::<SetGlobalScriptArgs>(),
+        )
+        .with_output_schema::<McpSetScriptOutput>()
+        .annotate(write_annotations("Set Global Script", false, true, false)),
+        Tool::new(
+            "verge_update_profile_meta",
+            "Update a profile's display name or automatic subscription update policy (interval updates are allowed for remote profiles only). Records a bounded undo snapshot.",
+            schema_for_type::<UpdateProfileMetaArgs>(),
+        )
+        .with_output_schema::<McpUpdateProfileMetaOutput>()
+        .annotate(write_annotations("Update Profile Metadata", false, true, false)),
+        Tool::new(
+            "verge_delete_profile",
+            "Permanently delete a non-active Verge profile (cannot be undone via `verge_revert_last_change`). Call without `confirmed: true` first to receive a destructive impact preview for user confirmation.",
+            schema_for_type::<DeleteProfileArgs>(),
+        )
+        .with_output_schema::<McpDeleteProfileOutput>()
+        .annotate(write_annotations("Delete Profile", true, false, false)),
+        Tool::new(
+            "verge_update_network_settings",
+            "Update Verge network settings (mixed_port, allow_lan, ipv6, unified_delay, log_level, system_proxy_enabled, tun_enabled, dns_override_enabled, dns_yaml; never exposes helper install/uninstall or app quit). High-impact connectivity changes require `confirmed: true` after showing the returned impact preview to the user; low-risk changes apply directly.",
+            schema_for_type::<UpdateNetworkSettingsArgs>(),
+        )
+        .with_output_schema::<McpUpdateNetworkSettingsOutput>()
+        .annotate(write_annotations("Update Network Settings", true, true, false)),
+        Tool::new(
+            "verge_revert_last_change",
+            "Revert the most recent (or specified `snapshot_id`) AI-triggered config, script, merge, or network change from Verge's bounded 5-snapshot ring buffer.",
+            schema_for_type::<RevertLastChangeArgs>(),
+        )
+        .with_output_schema::<McpRevertChangeOutput>()
+        .annotate(write_annotations("Revert Last AI Change", false, false, false)),
     ]
 }
 
@@ -456,6 +677,47 @@ fn build_prompts() -> Vec<Prompt> {
             ]),
         )
         .with_title("Route Domain"),
+        Prompt::new(
+            PROMPT_EDIT_PROFILE_SCRIPT,
+            Some("Inspect a profile, author a Boa-safe JS `main(config)` transform, preview its diff and `mihomo -t` result, then apply and summarize."),
+            Some(vec![
+                PromptArgument::new("profile")
+                    .with_title("Profile ID or name")
+                    .with_description("Optional profile ID or display name (defaults to active profile).")
+                    .with_required(false),
+                PromptArgument::new("goal")
+                    .with_title("Transformation goal")
+                    .with_description("Desired script behavior (e.g. prepend custom rules, filter nodes, adjust groups).")
+                    .with_required(true),
+            ]),
+        )
+        .with_title("Edit Profile Script"),
+        Prompt::new(
+            PROMPT_ADD_CUSTOM_NODES,
+            Some("Automatically choose YAML editing for local profiles or JS transform scripting for remote subscriptions when adding custom proxy nodes."),
+            Some(vec![
+                PromptArgument::new("profile")
+                    .with_title("Profile ID or name")
+                    .with_description("Optional profile ID or display name (defaults to active profile).")
+                    .with_required(false),
+                PromptArgument::new("nodes_description")
+                    .with_title("Nodes description")
+                    .with_description("Custom proxy node details, target proxy groups, and optional routing rules.")
+                    .with_required(true),
+            ]),
+        )
+        .with_title("Add Custom Nodes"),
+        Prompt::new(
+            PROMPT_CONFIGURE_NETWORK_SAFELY,
+            Some("Inspect current Verge network settings, identify disconnect risks, confirm high-impact changes with the user, and apply safely with rollback support."),
+            Some(vec![
+                PromptArgument::new("goal")
+                    .with_title("Network settings goal")
+                    .with_description("Desired network change (e.g. change mixed_port, toggle TUN/system proxy, adjust DNS or log_level).")
+                    .with_required(true),
+            ]),
+        )
+        .with_title("Configure Network Safely"),
     ]
 }
 
@@ -469,7 +731,12 @@ impl ServerHandler for VergeMcpHandler {
         ServerConfig::new(capabilities)
             .with_server_info(Implementation::new("verge", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Verge local proxy diagnostics and controlled routing MCP server. Read-only diagnostics require verge:read; write actions require verge:write and ReadWrite mode enabled in Verge Settings.",
+                "Verge local proxy diagnostics and configuration MCP server. Follow these operating rules:\n\
+1. Always inspect first (`verge_profiles`, `verge_get_profile_detail`, `verge_get_global_layers`) to check redacted configuration and determine whether the target profile is `local` or `remote`.\n\
+2. Choose the right editing layer: edit `local` profiles directly via `verge_update_profile_yaml` (keep `[REDACTED]` / `[REDACTED_URL]` on existing nodes/providers/keys so Verge auto-preserves their real credentials on disk, and supply real credentials only for newly added or renamed nodes/providers); for `remote` subscriptions prefer `verge_set_profile_script` so subscription refreshes never overwrite user changes; for cross-profile rules or overrides use `verge_add_rule`, `verge_merge_apply`, or `verge_set_global_script`.\n\
+3. Always validate JS transforms with `verge_preview_script` (Boa sandbox + `mihomo -t` + redacted diff) before calling `verge_set_profile_script` or `verge_set_global_script`.\n\
+4. For destructive or connectivity-affecting changes (`verge_delete_profile`, `verge_update_network_settings` changing port/system proxy/TUN/DNS/LAN, or remote YAML overwrite), call first without `confirmed: true` / `allow_remote_overwrite: true` to inspect the structured impact preview (`needs_confirmation: true`), explain the exact changes and potential disconnect or irreversibility risk to the user in chat, and only re-call with `confirmed: true` / `allow_remote_overwrite: true` after explicit user approval.\n\
+5. After any write succeeds, summarize concisely what changed, whether Mihomo reloaded, and remind the user they can undo recent changes via `verge_revert_last_change` (bounded 5-snapshot history; profile deletion is irreversible).",
             )
     }
 
@@ -521,11 +788,15 @@ impl ServerHandler for VergeMcpHandler {
         let execution = self.execute_tool(&name, &args, &auth).await;
         match execution {
             Ok((payload, summary)) => {
+                let awaiting_confirmation = payload
+                    .get("needs_confirmation")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 self.state.record_audit(
                     &auth,
                     McpCallKind::Tool,
                     &name,
-                    write_action,
+                    write_action && !awaiting_confirmation,
                     true,
                     summary,
                 );
@@ -711,6 +982,97 @@ impl ServerHandler for VergeMcpHandler {
                     ),
                 )])
                 .with_description(format!("Safely route {domain} via {action}"))
+            }
+            PROMPT_EDIT_PROFILE_SCRIPT => {
+                let goal = args
+                    .get("goal")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        McpError::invalid_params(
+                            "prompt 'edit_profile_script' requires non-empty 'goal'",
+                            None,
+                        )
+                    })?;
+                let profile_hint = args
+                    .get("profile")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let target_desc = profile_hint
+                    .map(|value| format!("配置 `{value}`"))
+                    .unwrap_or_else(|| "当前生效配置".into());
+                GetPromptResult::new(vec![PromptMessage::new_text(
+                    Role::User,
+                    format!(
+                        "请帮我为{target_desc}编写并安全应用 JS 处理脚本，目标：{goal}\n\
+1. 先调用 `verge_profiles` 与 `verge_get_profile_detail` 读取脱敏后的配置结构和现有脚本；\n\
+2. 编写符合 Boa 沙箱规范的 `function main(config, profileName, context)`（做好数组/字段判空，避免 Promise/undefined/循环引用）；\n\
+3. 必须先调用 `verge_preview_script` 试跑脚本并校验 `mihomo -t`，向我汇报新增/修改/删除的节点、代理组与规则 diff 及任何警告；\n\
+4. 校验通过后调用 `verge_set_profile_script`（若为跨配置通用逻辑则说明理由并改用 `verge_set_global_script`）；\n\
+5. 生效后用简明语言总结改动要点，并告知如需回滚可调用 `verge_revert_last_change`。"
+                    ),
+                )])
+                .with_description(format!("Author and preview a profile script for: {goal}"))
+            }
+            PROMPT_ADD_CUSTOM_NODES => {
+                let nodes_description = args
+                    .get("nodes_description")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        McpError::invalid_params(
+                            "prompt 'add_custom_nodes' requires non-empty 'nodes_description'",
+                            None,
+                        )
+                    })?;
+                let profile_hint = args
+                    .get("profile")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let target_desc = profile_hint
+                    .map(|value| format!("配置 `{value}`"))
+                    .unwrap_or_else(|| "当前生效配置".into());
+                GetPromptResult::new(vec![PromptMessage::new_text(
+                    Role::User,
+                    format!(
+                        "请帮我向{target_desc}添加自定义节点：{nodes_description}\n\
+1. 先调用 `verge_profiles` 和 `verge_get_profile_detail` 查看该配置的 `source_kind`（`local` 还是 `remote`）以及现有代理组名称；\n\
+2. 自动分流策略：\n\
+   - 如果是 `local` 本地配置：直接准备完整的新 YAML 并调用 `verge_update_profile_yaml`（保留原有节点的 `[REDACTED]` 即可自动还原并保留真实凭据，仅对新增节点填写真实凭据）；\n\
+   - 如果是 `remote` 远程订阅：优先用 JS 处理脚本将节点追加到 `config.proxies` 并挂入目标代理组（避免下次订阅更新覆盖），先调用 `verge_preview_script` 验证 `mihomo -t` 与 diff，再调用 `verge_set_profile_script`；\n\
+3. 如果需要配套分流规则，将规则置顶插入到 `config.rules`；\n\
+4. 完成后简洁总结新增节点、加入的代理组、是否重载内核及回滚方法（`verge_revert_last_change`）。"
+                    ),
+                )])
+                .with_description("Add custom proxy nodes using local YAML or remote profile script")
+            }
+            PROMPT_CONFIGURE_NETWORK_SAFELY => {
+                let goal = args
+                    .get("goal")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        McpError::invalid_params(
+                            "prompt 'configure_network_safely' requires non-empty 'goal'",
+                            None,
+                        )
+                    })?;
+                GetPromptResult::new(vec![PromptMessage::new_text(
+                    Role::User,
+                    format!(
+                        "请帮我安全调整 Verge 网络设置，目标：{goal}\n\
+1. 先调用 `verge_status` 与 `verge_get_global_layers` 读取当前网络设置（端口、允许局域网、IPv6、系统代理、TUN、DNS 覆写、日志等级）；\n\
+2. 调用 `verge_update_network_settings` 时，若改动涉及高风险连通性字段（`mixed_port`、`system_proxy_enabled`、`tun_enabled`、`dns_override_enabled`、`dns_yaml`、`allow_lan`），先不传 `confirmed: true` 获取结构化影响预览；\n\
+3. 将具体变更项与潜在断网 / 本 AI 会话短暂中断风险清晰告知我，等我明确确认后再携带 `confirmed: true` 执行；\n\
+4. 生效后简洁汇报实际生效的网络状态以及如何使用 `verge_revert_last_change` 立即还原。"
+                    ),
+                )])
+                .with_description(format!("Safely configure Verge network settings for: {goal}"))
             }
             other => {
                 return Err(McpError::invalid_params(
@@ -935,6 +1297,192 @@ impl VergeMcpHandler {
             "verge_merge_apply" => {
                 let parsed: MergeYamlArgs = parse_args(args)?;
                 let out = self.backend.merge_apply(auth.clone(), parsed.yaml).await?;
+                let summary = out.summary.clone();
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_get_profile_detail" => {
+                let parsed: ProfileDetailArgs = parse_args(args)?;
+                let profile_id = parsed
+                    .profile_id
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let name_arg = parsed
+                    .name
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let section = parsed
+                    .section
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let out = self
+                    .backend
+                    .get_profile_detail(profile_id, name_arg, section, parsed.max_chars)
+                    .await?;
+                let summary = format!("Loaded redacted detail for profile {}", out.name);
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_get_global_layers" => {
+                let _: EmptyArgs = parse_args(args)?;
+                let out = self.backend.get_global_layers().await?;
+                let summary = format!(
+                    "Loaded global layers ({} merge rules, script_enabled={})",
+                    out.merge_rule_count, out.global_script_enabled
+                );
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_preview_profile_merged" => {
+                let parsed: ProfileDetailArgs = parse_args(args)?;
+                let profile_id = parsed
+                    .profile_id
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let name_arg = parsed
+                    .name
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let section = parsed
+                    .section
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let out = self
+                    .backend
+                    .preview_profile_merged(profile_id, name_arg, section, parsed.max_chars)
+                    .await?;
+                let summary = format!(
+                    "Previewed merged profile {} (mihomo_valid={})",
+                    out.profile_name, out.mihomo_valid
+                );
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_preview_script" => {
+                let parsed: PreviewScriptArgs = parse_args(args)?;
+                let scope = parsed.scope.trim().to_ascii_lowercase();
+                if !matches!(scope.as_str(), "profile" | "global") {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "scope must be 'profile' or 'global'",
+                    ));
+                }
+                let profile_id = parsed
+                    .profile_id
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                if scope == "profile" && profile_id.is_none() {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "profile_id is required when scope is 'profile'",
+                    ));
+                }
+                let enabled = parsed.enabled.unwrap_or(true);
+                let out = self
+                    .backend
+                    .preview_script(scope, profile_id, parsed.script, enabled)
+                    .await?;
+                let summary = format!(
+                    "Previewed {} script on {} (mihomo_valid={})",
+                    out.scope, out.profile_name, out.mihomo_valid
+                );
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_create_local_profile" => {
+                let parsed: CreateLocalProfileArgs = parse_args(args)?;
+                let activate = parsed.activate.unwrap_or(false);
+                let out = self
+                    .backend
+                    .create_local_profile(auth.clone(), parsed.name, parsed.yaml, activate)
+                    .await?;
+                let summary = format!("Created local profile {}", out.name);
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_update_profile_yaml" => {
+                let parsed: UpdateProfileYamlArgs = parse_args(args)?;
+                let allow_remote = parsed.allow_remote_overwrite.unwrap_or(false);
+                let out = self
+                    .backend
+                    .update_profile_yaml(auth.clone(), parsed.profile_id, parsed.yaml, allow_remote)
+                    .await?;
+                let summary = out.summary.clone();
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_set_profile_script" => {
+                let parsed: SetProfileScriptArgs = parse_args(args)?;
+                let out = self
+                    .backend
+                    .set_profile_script(
+                        auth.clone(),
+                        parsed.profile_id,
+                        parsed.script,
+                        parsed.enabled,
+                    )
+                    .await?;
+                let summary = out.summary.clone();
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_set_global_script" => {
+                let parsed: SetGlobalScriptArgs = parse_args(args)?;
+                let out = self
+                    .backend
+                    .set_global_script(auth.clone(), parsed.script, parsed.enabled)
+                    .await?;
+                let summary = out.summary.clone();
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_update_profile_meta" => {
+                let parsed: UpdateProfileMetaArgs = parse_args(args)?;
+                let out = self
+                    .backend
+                    .update_profile_meta(
+                        auth.clone(),
+                        parsed.profile_id,
+                        parsed.name,
+                        parsed.auto_update_enabled,
+                        parsed.update_interval_minutes,
+                    )
+                    .await?;
+                let summary = out.summary.clone();
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_delete_profile" => {
+                let parsed: DeleteProfileArgs = parse_args(args)?;
+                let confirmed = parsed.confirmed.unwrap_or(false);
+                let out = self
+                    .backend
+                    .delete_profile(auth.clone(), parsed.profile_id, confirmed)
+                    .await?;
+                let summary = out.summary.clone();
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_update_network_settings" => {
+                let parsed: UpdateNetworkSettingsArgs = parse_args(args)?;
+                let input = McpUpdateNetworkSettingsInput {
+                    mixed_port: parsed.mixed_port,
+                    allow_lan: parsed.allow_lan,
+                    ipv6: parsed.ipv6,
+                    unified_delay: parsed.unified_delay,
+                    log_level: parsed.log_level,
+                    system_proxy_enabled: parsed.system_proxy_enabled,
+                    tun_enabled: parsed.tun_enabled,
+                    dns_override_enabled: parsed.dns_override_enabled,
+                    dns_yaml: parsed.dns_yaml,
+                    confirmed: parsed.confirmed,
+                };
+                let out = self
+                    .backend
+                    .update_network_settings(auth.clone(), input)
+                    .await?;
+                let summary = out.summary.clone();
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_revert_last_change" => {
+                let parsed: RevertLastChangeArgs = parse_args(args)?;
+                let snapshot_id = parsed
+                    .snapshot_id
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let out = self
+                    .backend
+                    .revert_last_change(auth.clone(), snapshot_id)
+                    .await?;
                 let summary = out.summary.clone();
                 Ok((to_json_value(out)?, summary))
             }

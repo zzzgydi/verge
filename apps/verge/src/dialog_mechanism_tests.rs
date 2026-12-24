@@ -6455,6 +6455,8 @@ fn settings_mcp_s1_rail_search_controls_and_actions(cx: &mut TestAppContext) {
                     },
                 ],
                 pending_auth_requests: Vec::new(),
+                undo_history_count: 0,
+                undo_history: Vec::new(),
             });
             v.sync_form_inputs(window, cx);
             cx.notify();

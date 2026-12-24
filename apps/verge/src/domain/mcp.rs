@@ -8,6 +8,7 @@ pub const MAX_MCP_PORT: u16 = 65535;
 pub const MCP_SCOPE_READ: &str = "verge:read";
 pub const MCP_SCOPE_WRITE: &str = "verge:write";
 pub const MCP_AUDIT_LIMIT: usize = 100;
+pub const MAX_AI_UNDO_SNAPSHOTS: usize = 5;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -111,6 +112,15 @@ pub struct PendingMcpAuthRequest {
     pub expires_at: i64,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct McpUndoSnapshotSummary {
+    pub snapshot_id: String,
+    pub change_kind: String,
+    pub target: String,
+    pub summary: String,
+    pub created_at: i64,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct McpSnapshot {
     pub settings: McpSettings,
@@ -127,6 +137,10 @@ pub struct McpSnapshot {
     pub recent_calls: Vec<McpAuditEntry>,
     #[serde(default)]
     pub pending_auth_requests: Vec<PendingMcpAuthRequest>,
+    #[serde(default)]
+    pub undo_history_count: usize,
+    #[serde(default)]
+    pub undo_history: Vec<McpUndoSnapshotSummary>,
 }
 
 pub type McpRuntimeStatus = McpSnapshot;

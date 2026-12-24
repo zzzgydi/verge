@@ -1,0 +1,216 @@
+use std::collections::VecDeque;
+
+use crate::{
+    domain::{
+        CoreNetworkSettings, MAX_AI_UNDO_SNAPSHOTS, McpUndoSnapshotSummary, Profile, ProfileId,
+    },
+    script::ProfileScript,
+};
+
+pub const MAX_UNDO_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub enum McpUndoPayload {
+    ProfileYaml {
+        profile_id: ProfileId,
+        profile_name: String,
+        previous_yaml: String,
+    },
+    CreateLocalProfile {
+        profile_id: ProfileId,
+        profile_name: String,
+        previous_selected: Option<ProfileId>,
+    },
+    ProfileScript {
+        scope: Option<ProfileId>,
+        target_name: String,
+        previous_script: ProfileScript,
+    },
+    ProfileMeta {
+        previous_profile: Profile,
+    },
+    MergeConfig {
+        previous_merge_yaml: String,
+    },
+    NetworkSettings {
+        previous_core: CoreNetworkSettings,
+        previous_system_proxy_enabled: bool,
+        previous_tun_enabled: bool,
+    },
+}
+
+impl McpUndoPayload {
+    pub fn approx_bytes(&self) -> usize {
+        match self {
+            Self::ProfileYaml {
+                profile_id,
+                profile_name,
+                previous_yaml,
+            } => profile_id.as_str().len() + profile_name.len() + previous_yaml.len(),
+            Self::CreateLocalProfile {
+                profile_id,
+                profile_name,
+                previous_selected,
+            } => {
+                profile_id.as_str().len()
+                    + profile_name.len()
+                    + previous_selected.as_ref().map_or(0, |id| id.as_str().len())
+            }
+            Self::ProfileScript {
+                scope,
+                target_name,
+                previous_script,
+            } => {
+                scope.as_ref().map_or(0, |id| id.as_str().len())
+                    + target_name.len()
+                    + previous_script.draft.len()
+                    + previous_script.active.as_ref().map_or(0, String::len)
+            }
+            Self::ProfileMeta { previous_profile } => {
+                previous_profile.id.as_str().len() + previous_profile.name.len() + 256
+            }
+            Self::MergeConfig {
+                previous_merge_yaml,
+            } => previous_merge_yaml.len(),
+            Self::NetworkSettings { previous_core, .. } => previous_core.dns_yaml.len() + 512,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct McpUndoEntry {
+    pub id: String,
+    pub created_at: i64,
+    pub change_kind: String,
+    pub target: String,
+    pub summary: String,
+    pub after_fingerprint: String,
+    pub payload: McpUndoPayload,
+}
+
+#[derive(Default)]
+pub struct McpUndoBuffer {
+    entries: VecDeque<McpUndoEntry>,
+    next_seq: u64,
+}
+
+impl McpUndoBuffer {
+    pub fn push(
+        &mut self,
+        created_at: i64,
+        change_kind: impl Into<String>,
+        target: impl Into<String>,
+        summary: impl Into<String>,
+        after_fingerprint: impl Into<String>,
+        payload: McpUndoPayload,
+    ) -> Option<String> {
+        if payload.approx_bytes() > MAX_UNDO_SNAPSHOT_BYTES {
+            return None;
+        }
+        while self.entries.len() >= MAX_AI_UNDO_SNAPSHOTS {
+            self.entries.pop_front();
+        }
+        self.next_seq = self.next_seq.saturating_add(1);
+        let id = format!("undo_{}", self.next_seq);
+        self.entries.push_back(McpUndoEntry {
+            id: id.clone(),
+            created_at,
+            change_kind: change_kind.into(),
+            target: target.into(),
+            summary: summary.into(),
+            after_fingerprint: after_fingerprint.into(),
+            payload,
+        });
+        Some(id)
+    }
+
+    pub fn get(&self, snapshot_id: Option<&str>) -> Option<McpUndoEntry> {
+        match snapshot_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(target_id) => self
+                .entries
+                .iter()
+                .rev()
+                .find(|entry| entry.id == target_id)
+                .cloned(),
+            None => self.entries.back().cloned(),
+        }
+    }
+
+    pub fn remove(&mut self, snapshot_id: &str) -> bool {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|entry| entry.id == snapshot_id)
+        {
+            self.entries.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn summaries(&self) -> Vec<McpUndoSnapshotSummary> {
+        self.entries
+            .iter()
+            .rev()
+            .map(|entry| McpUndoSnapshotSummary {
+                snapshot_id: entry.id.clone(),
+                change_kind: entry.change_kind.clone(),
+                target: entry.target.clone(),
+                summary: entry.summary.clone(),
+                created_at: entry.created_at,
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fifo_evicts_oldest_beyond_five_and_rejects_oversized_payloads() {
+        let mut buffer = McpUndoBuffer::default();
+        for idx in 1..=7 {
+            let id = buffer
+                .push(
+                    idx,
+                    "merge_config",
+                    "global",
+                    format!("change {idx}"),
+                    format!("fp_{idx}"),
+                    McpUndoPayload::MergeConfig {
+                        previous_merge_yaml: format!("rules: [] # {idx}\n"),
+                    },
+                )
+                .expect("small payload must fit");
+            assert_eq!(id, format!("undo_{idx}"));
+        }
+        assert_eq!(buffer.len(), MAX_AI_UNDO_SNAPSHOTS);
+        assert!(buffer.get(Some("undo_1")).is_none());
+        assert!(buffer.get(Some("undo_2")).is_none());
+        assert!(buffer.get(Some("undo_3")).is_some());
+        assert_eq!(buffer.get(None).unwrap().id, "undo_7");
+
+        let oversized = buffer.push(
+            8,
+            "merge_config",
+            "global",
+            "too big",
+            "fp_oversized",
+            McpUndoPayload::MergeConfig {
+                previous_merge_yaml: "x".repeat(MAX_UNDO_SNAPSHOT_BYTES + 1),
+            },
+        );
+        assert!(oversized.is_none());
+        assert_eq!(buffer.len(), MAX_AI_UNDO_SNAPSHOTS);
+    }
+}
