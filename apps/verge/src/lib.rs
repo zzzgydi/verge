@@ -13,6 +13,7 @@ pub mod ipc;
 mod kubai_icons;
 pub mod mcp;
 pub mod mihomo;
+pub mod network_test;
 pub mod optimization;
 mod pages;
 pub mod platform;

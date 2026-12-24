@@ -7,6 +7,7 @@ pub use mcp::{
     validate_registered_client_bounds,
 };
 mod network;
+pub mod network_test;
 mod preview;
 mod scripts;
 mod tailscale;
