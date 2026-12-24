@@ -485,7 +485,7 @@ impl Render for SidebarTrafficStrip {
     }
 }
 
-pub(crate) const ENTRIES: [(Page, &str, KubaiLineIcon); 7] = [
+pub(crate) const ENTRIES: [(Page, &str, KubaiLineIcon); 8] = [
     (Page::Home, "home.title", KubaiLineIcon::LayoutDashboard),
     (Page::Proxies, "proxies.title", KubaiLineIcon::Globe),
     (Page::Profiles, "profiles.title", KubaiLineIcon::FileText),
@@ -495,6 +495,7 @@ pub(crate) const ENTRIES: [(Page, &str, KubaiLineIcon); 7] = [
         "connections.title",
         KubaiLineIcon::Network,
     ),
+    (Page::Test, "test.title", KubaiLineIcon::Zap),
     (Page::Logs, "logs.title", KubaiLineIcon::SquareTerminal),
     (Page::Settings, "settings.title", KubaiLineIcon::Settings),
 ];
@@ -506,23 +507,24 @@ pub(crate) const fn icon_for_page(page: Page) -> KubaiLineIcon {
         Page::Profiles => KubaiLineIcon::FileText,
         Page::Rules => KubaiLineIcon::BookOpen,
         Page::Connections => KubaiLineIcon::Network,
+        Page::Test => KubaiLineIcon::Zap,
         Page::Logs => KubaiLineIcon::SquareTerminal,
         Page::Settings => KubaiLineIcon::Settings,
     }
 }
 
 pub(crate) fn key_bindings(modifier: &str) -> Vec<KeyBinding> {
-    let (settings_key, page_keys): (&'static str, [&'static str; 7]) = match modifier {
+    let (settings_key, page_keys): (&'static str, [&'static str; 8]) = match modifier {
         "cmd" => (
             "cmd-,",
             [
-                "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7",
+                "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8",
             ],
         ),
         "ctrl" => (
             "ctrl-,",
             [
-                "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7",
+                "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8",
             ],
         ),
         other => panic!("unsupported navigation key modifier: {other}"),
@@ -536,6 +538,7 @@ pub(crate) fn key_bindings(modifier: &str) -> Vec<KeyBinding> {
             Page::Profiles => KeyBinding::new(key, GoToProfiles, Some("Verge")),
             Page::Rules => KeyBinding::new(key, GoToRules, Some("Verge")),
             Page::Connections => KeyBinding::new(key, GoToConnections, Some("Verge")),
+            Page::Test => KeyBinding::new(key, GoToTest, Some("Verge")),
             Page::Logs => KeyBinding::new(key, GoToLogs, Some("Verge")),
             Page::Settings => KeyBinding::new(key, GoToSettings, Some("Verge")),
         });
@@ -593,8 +596,8 @@ impl MainView {
                 .h(px(top_safe_height))
                 .flex_shrink_0();
         let mut navigation = v_flex().gap(px(3.));
-        for (index, (page, label, icon)) in ENTRIES.into_iter().enumerate() {
-            if index == 6 {
+        for (page, label, icon) in ENTRIES {
+            if page == Page::Settings {
                 navigation = navigation.child(
                     div()
                         .h(px(1.))

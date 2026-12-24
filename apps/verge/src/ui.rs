@@ -22,6 +22,7 @@ pub enum Page {
     Profiles,
     Connections,
     Rules,
+    Test,
     Logs,
     Settings,
 }

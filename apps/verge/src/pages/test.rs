@@ -1,0 +1,2329 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use futures::StreamExt as _;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
+    WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    dialog::DialogButtonProps,
+    form::{field as form_field, v_form as dialog_v_form},
+    h_flex,
+    input::{Input, InputState},
+    notification::Notification,
+    scroll::ScrollableElement as _,
+    tooltip::Tooltip,
+    v_flex,
+};
+use gpui_kit::{prelude::FluentBuilder as _, *};
+
+use super::EmptyState;
+use super::components::{PageHeader, full_bleed_topbar};
+use crate::appearance::{self, metrics};
+use crate::domain::{
+    IpEndpointInfo, MAX_CUSTOM_TEST_SITES, MAX_SITE_NAME_BYTES, MultiSourceProbe, NetworkTestSite,
+    OutboundIpPair, ProfileId, ProxySnapshot, RouteProbeResult, RuleEntry, RunMode,
+    SITE_PROBE_HISTORY_LIMIT, SiteProbeResult, SiteRouteKind, active_proxy_node_label,
+    classify_route, country_flag_emoji, format_endpoint_location, mask_asn, mask_ip, mask_isp,
+    mask_location, mask_sensitive_text, merged_network_test_sites, site_host, site_initial,
+    validate_custom_site_input,
+};
+use crate::i18n::{self, Lang, tr};
+use crate::kubai_icons::{KubaiIconSlot, KubaiLineIcon, ToolbarIconSlot, attach_kubai_button_icon};
+use crate::network_test::{
+    ERROR_CONNECT_FAILED, ERROR_PROXY_UNAVAILABLE, ERROR_TIMEOUT, SingleSiteProbeSample,
+    resolve_local_proxy_url,
+};
+use crate::ui::CoreStatus;
+use crate::view::MainView;
+
+const TEST_NARROW_BREAKPOINT: f32 = 820.0;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TestTab {
+    #[default]
+    Overview,
+    RouteProbe,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SiteFilter {
+    #[default]
+    All,
+    Proxy,
+    Direct,
+    Custom,
+}
+
+#[derive(Clone)]
+pub struct TestProbeContext {
+    pub proxy_url: Option<String>,
+    pub core_running: bool,
+    pub rules: Vec<RuleEntry>,
+    pub proxies: Arc<ProxySnapshot>,
+    pub mode: Option<RunMode>,
+}
+
+pub struct TestPageState {
+    pub active_tab: TestTab,
+    pub site_filter: SiteFilter,
+    pub mask_ip: bool,
+    pub custom_sites: Vec<NetworkTestSite>,
+    pub site_results: HashMap<String, SiteProbeResult>,
+    pub direct_outbound: Option<OutboundIpPair>,
+    pub proxy_outbound: Option<OutboundIpPair>,
+    pub multi_sources: Vec<MultiSourceProbe>,
+    pub direct_probing: bool,
+    pub proxy_probing: bool,
+    pub multi_probing: bool,
+    pub batch_sites_probing: bool,
+    pub in_flight_sites: HashSet<String>,
+    pub hovered_site_id: Option<String>,
+    pub probe_input: Entity<InputState>,
+    pub route_probe_result: Option<RouteProbeResult>,
+    pub route_probing: bool,
+    pub has_initial_probed: bool,
+    pub auto_probe_on_enter: bool,
+    bulk_gen: u64,
+    site_gen: HashMap<String, u64>,
+    route_gen: u64,
+    synced_profile: Option<ProfileId>,
+    synced_mode: Option<RunMode>,
+    synced_proxy_selections: Vec<(String, Option<String>)>,
+    synced_rules_revision: u64,
+    synced_proxy_revision: u64,
+    synced_proxy_url: Option<String>,
+    synced_once: bool,
+    probe_tasks: Vec<Task<()>>,
+    single_site_tasks: HashMap<String, Task<()>>,
+    route_probe_task: Option<Task<()>>,
+}
+
+impl TestPageState {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        #[cfg(test)]
+        let custom_sites = Vec::new();
+        #[cfg(not(test))]
+        let custom_sites = crate::config::network_test::load_custom_sites().unwrap_or_default();
+
+        let probe_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(Lang::En, "test.probe.placeholder"))
+        });
+        Self {
+            active_tab: TestTab::Overview,
+            site_filter: SiteFilter::All,
+            mask_ip: false,
+            custom_sites,
+            site_results: HashMap::new(),
+            direct_outbound: None,
+            proxy_outbound: None,
+            multi_sources: Vec::new(),
+            direct_probing: false,
+            proxy_probing: false,
+            multi_probing: false,
+            batch_sites_probing: false,
+            in_flight_sites: HashSet::new(),
+            hovered_site_id: None,
+            probe_input,
+            route_probe_result: None,
+            route_probing: false,
+            has_initial_probed: false,
+            auto_probe_on_enter: !cfg!(test),
+            bulk_gen: 0,
+            site_gen: HashMap::new(),
+            route_gen: 0,
+            synced_profile: None,
+            synced_mode: None,
+            synced_proxy_selections: Vec::new(),
+            synced_rules_revision: 0,
+            synced_proxy_revision: 0,
+            synced_proxy_url: None,
+            synced_once: false,
+            probe_tasks: Vec::new(),
+            single_site_tasks: HashMap::new(),
+            route_probe_task: None,
+        }
+    }
+
+    pub fn should_auto_probe_on_enter(&self) -> bool {
+        self.auto_probe_on_enter && !self.has_initial_probed && !self.is_probing_all()
+    }
+
+    pub fn is_probing_all(&self) -> bool {
+        self.direct_probing || self.proxy_probing || self.multi_probing || self.batch_sites_probing
+    }
+
+    pub fn all_sites(&self) -> Vec<NetworkTestSite> {
+        merged_network_test_sites(&self.custom_sites)
+    }
+
+    pub(crate) fn next_site_gen(&mut self, site_id: &str) -> u64 {
+        let entry = self.site_gen.entry(site_id.to_owned()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    }
+
+    pub(crate) fn apply_site_sample_if_current(
+        &mut self,
+        sample: SingleSiteProbeSample,
+        expected_site_gen: u64,
+    ) -> bool {
+        if self.site_gen.get(&sample.site_id).copied() != Some(expected_site_gen) {
+            return false;
+        }
+        self.in_flight_sites.remove(&sample.site_id);
+        let entry = self
+            .site_results
+            .entry(sample.site_id.clone())
+            .or_insert_with(|| SiteProbeResult::new(sample.site_id));
+        entry.record_probe(
+            sample.latency_ms,
+            sample.ok,
+            sample.error,
+            sample.route_kind,
+            sample.route_label,
+        );
+        true
+    }
+
+    pub(crate) fn finish_bulk_batch_if_current(
+        &mut self,
+        bulk_gen: u64,
+        batch_site_gens: &[(String, u64)],
+    ) -> bool {
+        if self.bulk_gen != bulk_gen {
+            return false;
+        }
+        for (site_id, expected_gen) in batch_site_gens {
+            if self.site_gen.get(site_id).copied() == Some(*expected_gen) {
+                self.in_flight_sites.remove(site_id);
+            }
+        }
+        self.batch_sites_probing = false;
+        true
+    }
+
+    pub(crate) fn invalidate_in_flight_probes(&mut self) {
+        self.bulk_gen = self.bulk_gen.wrapping_add(1);
+        self.route_gen = self.route_gen.wrapping_add(1);
+        let mut ids: HashSet<String> = self.all_sites().into_iter().map(|site| site.id).collect();
+        ids.extend(self.site_gen.keys().cloned());
+        ids.extend(self.in_flight_sites.iter().cloned());
+        for id in ids {
+            self.next_site_gen(&id);
+        }
+        self.probe_tasks.clear();
+        self.single_site_tasks.clear();
+        self.route_probe_task = None;
+        self.direct_probing = false;
+        self.proxy_probing = false;
+        self.multi_probing = false;
+        self.batch_sites_probing = false;
+        self.route_probing = false;
+        self.in_flight_sites.clear();
+    }
+
+    pub(crate) fn refresh_route_labels(
+        &mut self,
+        rules: &[RuleEntry],
+        proxies: &ProxySnapshot,
+        mode: Option<RunMode>,
+    ) {
+        let sites = self.all_sites();
+        for site in sites {
+            if let Some(entry) = self.site_results.get_mut(&site.id) {
+                let resolved = classify_route(rules, proxies, mode, &site.url);
+                entry.route_kind = resolved.route_kind;
+                entry.route_label = resolved.route_label;
+            }
+        }
+        for source in &mut self.multi_sources {
+            let target = match source.name.as_str() {
+                "Cloudflare" => "www.cloudflare.com",
+                "IPinfo.io" => "ipinfo.io",
+                "DNS" => "cloudflare-dns.com",
+                _ => continue,
+            };
+            let resolved = classify_route(rules, proxies, mode, target);
+            source.route_tag = match resolved.route_kind {
+                SiteRouteKind::Direct => "DIRECT".into(),
+                SiteRouteKind::Proxy => "PROXY".into(),
+                SiteRouteKind::Tailscale => "TAILSCALE".into(),
+                SiteRouteKind::Rule | SiteRouteKind::Unknown => "RULE".into(),
+            };
+        }
+    }
+
+    pub fn sync_with_ui_state(&mut self, ui_state: &crate::ui::UiState, cx: &mut Context<Self>) {
+        let proxy_selections: Vec<(String, Option<String>)> = ui_state
+            .proxies
+            .groups
+            .iter()
+            .map(|group| (group.name.clone(), group.selected.clone()))
+            .collect();
+        let proxy_url = resolve_local_proxy_url(ui_state.runtime_settings.as_ref());
+
+        if !self.synced_once {
+            self.synced_once = true;
+            self.synced_profile = ui_state.selected_profile.clone();
+            self.synced_mode = ui_state.mode;
+            self.synced_proxy_selections = proxy_selections;
+            self.synced_rules_revision = ui_state.rules_revision;
+            self.synced_proxy_revision = ui_state.proxy_revision;
+            self.synced_proxy_url = proxy_url;
+            self.refresh_route_labels(&ui_state.rules, &ui_state.proxies, ui_state.mode);
+            return;
+        }
+
+        let profile_changed =
+            self.synced_profile.is_some() && self.synced_profile != ui_state.selected_profile;
+        let mode_changed = self.synced_mode.is_some() && self.synced_mode != ui_state.mode;
+        let proxy_selection_changed = !self.synced_proxy_selections.is_empty()
+            && !proxy_selections.is_empty()
+            && self.synced_proxy_selections != proxy_selections;
+        let proxy_url_changed =
+            self.synced_proxy_url.is_some() && self.synced_proxy_url != proxy_url;
+
+        let should_invalidate =
+            profile_changed || mode_changed || proxy_selection_changed || proxy_url_changed;
+        let rules_or_proxies_changed = self.synced_rules_revision != ui_state.rules_revision
+            || self.synced_proxy_revision != ui_state.proxy_revision
+            || self.synced_mode != ui_state.mode
+            || self.synced_proxy_selections != proxy_selections;
+
+        self.synced_profile = ui_state.selected_profile.clone();
+        self.synced_mode = ui_state.mode;
+        self.synced_proxy_selections = proxy_selections;
+        self.synced_rules_revision = ui_state.rules_revision;
+        self.synced_proxy_revision = ui_state.proxy_revision;
+        self.synced_proxy_url = proxy_url;
+
+        let mut changed = false;
+        if should_invalidate {
+            self.invalidate_in_flight_probes();
+            changed = true;
+        }
+        if rules_or_proxies_changed {
+            self.refresh_route_labels(&ui_state.rules, &ui_state.proxies, ui_state.mode);
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub fn start_full_probe(&mut self, probe_ctx: TestProbeContext, cx: &mut Context<Self>) {
+        if self.is_probing_all() {
+            return;
+        }
+        let TestProbeContext {
+            proxy_url,
+            core_running,
+            rules,
+            proxies,
+            mode,
+        } = probe_ctx;
+        self.has_initial_probed = true;
+        self.bulk_gen = self.bulk_gen.wrapping_add(1);
+        let bulk_gen = self.bulk_gen;
+        self.probe_tasks.clear();
+        self.single_site_tasks.clear();
+        self.in_flight_sites.clear();
+        self.direct_probing = true;
+        self.proxy_probing = true;
+        self.multi_probing = true;
+        self.batch_sites_probing = true;
+
+        let sites = self.all_sites();
+        let mut batch_site_gens = Vec::with_capacity(sites.len());
+        let mut batch_site_gen_map = HashMap::with_capacity(sites.len());
+        for site in &sites {
+            let expected_gen = self.next_site_gen(&site.id);
+            batch_site_gens.push((site.id.clone(), expected_gen));
+            batch_site_gen_map.insert(site.id.clone(), expected_gen);
+            self.in_flight_sites.insert(site.id.clone());
+        }
+        cx.notify();
+
+        let direct_task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::network_test::probe_direct_outbound() })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.bulk_gen != bulk_gen {
+                    return;
+                }
+                state.direct_outbound = Some(result);
+                state.direct_probing = false;
+                cx.notify();
+            });
+        });
+
+        let proxy_url_for_ip = proxy_url.clone();
+        let proxy_task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::network_test::probe_proxy_outbound(
+                        proxy_url_for_ip.as_deref(),
+                        core_running,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.bulk_gen != bulk_gen {
+                    return;
+                }
+                state.proxy_outbound = Some(result);
+                state.proxy_probing = false;
+                cx.notify();
+            });
+        });
+
+        let proxy_url_for_multi = proxy_url.clone();
+        let rules_for_multi = rules.clone();
+        let proxies_for_multi = Arc::clone(&proxies);
+        let multi_task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::network_test::probe_multi_source(
+                        proxy_url_for_multi.as_deref(),
+                        core_running,
+                        &rules_for_multi,
+                        &proxies_for_multi,
+                        mode,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.bulk_gen != bulk_gen {
+                    return;
+                }
+                state.multi_sources = result;
+                state.multi_probing = false;
+                cx.notify();
+            });
+        });
+
+        let sites_task = cx.spawn(async move |this, cx| {
+            let (sender, mut receiver) =
+                futures::channel::mpsc::unbounded::<SingleSiteProbeSample>();
+            let bg = cx.background_executor().spawn(async move {
+                crate::network_test::probe_sites_batch_with_callback(
+                    &sites,
+                    proxy_url.as_deref(),
+                    core_running,
+                    &rules,
+                    &proxies,
+                    mode,
+                    move |sample| {
+                        let _ = sender.unbounded_send(sample);
+                    },
+                );
+            });
+            while let Some(sample) = receiver.next().await {
+                let Some(expected_gen) = batch_site_gen_map.get(&sample.site_id).copied() else {
+                    continue;
+                };
+                let _ = this.update(cx, |state, cx| {
+                    if state.bulk_gen != bulk_gen {
+                        return;
+                    }
+                    if state.apply_site_sample_if_current(sample, expected_gen) {
+                        cx.notify();
+                    }
+                });
+            }
+            bg.await;
+            let _ = this.update(cx, |state, cx| {
+                if state.finish_bulk_batch_if_current(bulk_gen, &batch_site_gens) {
+                    cx.notify();
+                }
+            });
+        });
+
+        self.probe_tasks = vec![direct_task, proxy_task, multi_task, sites_task];
+    }
+
+    pub fn start_single_site_probe(
+        &mut self,
+        site: NetworkTestSite,
+        probe_ctx: TestProbeContext,
+        cx: &mut Context<Self>,
+    ) {
+        if self.in_flight_sites.contains(&site.id) {
+            return;
+        }
+        let TestProbeContext {
+            proxy_url,
+            core_running,
+            rules,
+            proxies,
+            mode,
+        } = probe_ctx;
+        let site_id = site.id.clone();
+        let site_id_for_cleanup = site_id.clone();
+        let expected_site_gen = self.next_site_gen(&site_id);
+        self.in_flight_sites.insert(site_id.clone());
+        cx.notify();
+
+        let task = cx.spawn(async move |this, cx| {
+            let sample = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::network_test::probe_site(
+                        &site,
+                        proxy_url.as_deref(),
+                        core_running,
+                        &rules,
+                        &proxies,
+                        mode,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.apply_site_sample_if_current(sample, expected_site_gen) {
+                    state.single_site_tasks.remove(&site_id_for_cleanup);
+                    cx.notify();
+                }
+            });
+        });
+        self.single_site_tasks.insert(site_id, task);
+    }
+
+    pub fn start_route_probe(
+        &mut self,
+        raw_target: String,
+        probe_ctx: TestProbeContext,
+        cx: &mut Context<Self>,
+    ) {
+        if self.route_probing || raw_target.trim().is_empty() {
+            return;
+        }
+        let TestProbeContext {
+            proxy_url,
+            core_running,
+            rules,
+            proxies,
+            mode,
+        } = probe_ctx;
+        self.route_gen = self.route_gen.wrapping_add(1);
+        let route_gen = self.route_gen;
+        self.route_probing = true;
+        cx.notify();
+
+        self.route_probe_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::network_test::probe_route(
+                        &raw_target,
+                        proxy_url.as_deref(),
+                        core_running,
+                        &rules,
+                        &proxies,
+                        mode,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.route_gen != route_gen {
+                    return;
+                }
+                state.route_probe_result = Some(result);
+                state.route_probing = false;
+                state.route_probe_task = None;
+                cx.notify();
+            });
+        }));
+    }
+}
+
+impl MainView {
+    fn test_probe_context(&self) -> TestProbeContext {
+        TestProbeContext {
+            proxy_url: resolve_local_proxy_url(self.state.runtime_settings.as_ref()),
+            core_running: self.state.core_status == CoreStatus::Running,
+            rules: self.state.rules.clone(),
+            proxies: Arc::clone(&self.state.proxies),
+            mode: self.state.mode,
+        }
+    }
+
+    pub(crate) fn sync_test_page(&self, cx: &mut Context<Self>) {
+        self.test_page
+            .update(cx, |page, cx| page.sync_with_ui_state(&self.state, cx));
+    }
+
+    pub(crate) fn trigger_test_page_full_probe(&mut self, cx: &mut Context<Self>) {
+        self.sync_test_page(cx);
+        let probe_ctx = self.test_probe_context();
+        self.test_page.update(cx, |page, cx| {
+            page.start_full_probe(probe_ctx, cx);
+        });
+    }
+
+    pub(crate) fn trigger_test_page_single_site(
+        &mut self,
+        site: NetworkTestSite,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_test_page(cx);
+        let probe_ctx = self.test_probe_context();
+        self.test_page.update(cx, |page, cx| {
+            page.start_single_site_probe(site, probe_ctx, cx);
+        });
+    }
+
+    pub(crate) fn run_test_page_route_probe(&mut self, cx: &mut Context<Self>) {
+        let raw_target = self
+            .test_page
+            .read(cx)
+            .probe_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        if raw_target.is_empty() {
+            return;
+        }
+        self.sync_test_page(cx);
+        let probe_ctx = self.test_probe_context();
+        self.test_page.update(cx, |page, cx| {
+            page.start_route_probe(raw_target, probe_ctx, cx);
+        });
+    }
+
+    pub(crate) fn remove_custom_test_site(
+        &mut self,
+        site_id: String,
+        site_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.lang();
+        match crate::config::network_test::remove_custom_site(&site_id) {
+            Ok(remaining) => {
+                self.test_page.update(cx, |page, cx| {
+                    page.custom_sites = remaining;
+                    page.site_results.remove(&site_id);
+                    page.in_flight_sites.remove(&site_id);
+                    page.site_gen.remove(&site_id);
+                    page.single_site_tasks.remove(&site_id);
+                    if page.hovered_site_id.as_deref() == Some(site_id.as_str()) {
+                        page.hovered_site_id = None;
+                    }
+                    cx.notify();
+                });
+                window.push_notification(
+                    Notification::success(i18n::fmt(
+                        lang,
+                        "test.sites.removed",
+                        &[("name", &site_name)],
+                    )),
+                    cx,
+                );
+            }
+            Err(error) => {
+                window.push_notification(Notification::error(error.message), cx);
+            }
+        }
+    }
+
+    pub(crate) fn open_add_test_site_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.lang();
+        let existing_count = self.test_page.read(cx).custom_sites.len();
+        if existing_count >= MAX_CUSTOM_TEST_SITES {
+            window.push_notification(
+                Notification::error(i18n::fmt(
+                    lang,
+                    "test.modal.limit_reached",
+                    &[("max", &MAX_CUSTOM_TEST_SITES.to_string())],
+                )),
+                cx,
+            );
+            return;
+        }
+        let name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(lang, "test.modal.name_placeholder"))
+        });
+        let url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(lang, "test.modal.url_placeholder"))
+        });
+        let view = cx.entity();
+        window.open_dialog(cx, move |dialog, window, _| {
+            let save = {
+                let name_input = name_input.clone();
+                let url_input = url_input.clone();
+                let view = view.clone();
+                std::rc::Rc::new(move |window: &mut Window, cx: &mut App| -> bool {
+                    let name = name_input.read(cx).value().trim().to_owned();
+                    let url = url_input.read(cx).value().trim().to_owned();
+                    if name.is_empty()
+                        || name.chars().count() > crate::domain::MAX_SITE_NAME_CHARS
+                        || name.len() > MAX_SITE_NAME_BYTES
+                        || name.chars().any(char::is_control)
+                    {
+                        window.push_notification(
+                            Notification::error(tr(lang, "test.modal.invalid_name")),
+                            cx,
+                        );
+                        return false;
+                    }
+                    if validate_custom_site_input(&name, &url).is_err() {
+                        window.push_notification(
+                            Notification::error(tr(lang, "test.modal.invalid_url")),
+                            cx,
+                        );
+                        return false;
+                    }
+                    match crate::config::network_test::add_custom_site(&name, &url) {
+                        Ok((added, updated_list)) => {
+                            view.update(cx, |this, cx| {
+                                this.test_page.update(cx, |page, cx| {
+                                    page.custom_sites = updated_list;
+                                    cx.notify();
+                                });
+                                this.trigger_test_page_single_site(added, cx);
+                            });
+                            true
+                        }
+                        Err(error) => {
+                            window.push_notification(Notification::error(error.message), cx);
+                            false
+                        }
+                    }
+                })
+            };
+            let save_click = save.clone();
+            dialog
+                .title(tr(lang, "test.modal.title"))
+                .width(rems(28.).to_pixels(window.rem_size()))
+                .child(
+                    div().px(px(4.)).py(px(2.)).child(
+                        dialog_v_form()
+                            .child(
+                                form_field()
+                                    .label(tr(lang, "test.modal.name"))
+                                    .required(true)
+                                    .child(Input::new(&name_input)),
+                            )
+                            .child(
+                                form_field()
+                                    .label(tr(lang, "test.modal.url"))
+                                    .required(true)
+                                    .description(tr(lang, "test.modal.url_hint"))
+                                    .child(Input::new(&url_input)),
+                            ),
+                    ),
+                )
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("test-add-site-cancel")
+                                .debug_selector(|| "test-add-site-cancel".into())
+                                .small()
+                                .outline()
+                                .label(tr(lang, "common.cancel"))
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("test-add-site-confirm")
+                                .debug_selector(|| "test-add-site-confirm".into())
+                                .small()
+                                .primary()
+                                .label(tr(lang, "test.modal.confirm"))
+                                .on_click(move |_, window, cx| {
+                                    if save_click(window, cx) {
+                                        window.close_dialog(cx);
+                                    }
+                                }),
+                        ),
+                )
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text(tr(lang, "test.modal.confirm"))
+                        .cancel_text(tr(lang, "common.cancel"))
+                        .show_cancel(true),
+                )
+                .on_ok(move |_, window, cx| save(window, cx))
+        });
+    }
+}
+
+pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) -> AnyElement {
+    let hairline = cx.theme().border;
+    let narrow = super::connections::available_content_width(view, window) < TEST_NARROW_BREAKPOINT;
+    let active_tab = view.test_page.read(cx).active_tab;
+
+    let topbar = render_topbar(view, hairline, cx);
+    let body = match active_tab {
+        TestTab::Overview => render_overview_tab(view, narrow, cx),
+        TestTab::RouteProbe => render_route_probe_tab(view, cx),
+    };
+
+    v_flex()
+        .id("test-page")
+        .debug_selector(|| "test-page".into())
+        .size_full()
+        .min_h_0()
+        .bg(cx.theme().background)
+        .child(topbar)
+        .child(
+            v_flex()
+                .id("test-body")
+                .debug_selector(|| "test-body".into())
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scrollbar()
+                .child(body),
+        )
+        .into_any_element()
+}
+
+fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) -> AnyElement {
+    const TABS: [TestTab; 2] = [TestTab::Overview, TestTab::RouteProbe];
+    let lang = view.lang();
+    let snapshot = view.test_page.read(cx);
+    let current_tab = snapshot.active_tab;
+    let masked = snapshot.mask_ip;
+    let probing = snapshot.is_probing_all();
+
+    let tabs = h_flex()
+        .id("test-tab-group")
+        .debug_selector(|| "test-tab-group".into())
+        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded(px(8.))
+        .bg(cx.theme().muted)
+        .border_1()
+        .border_color(cx.theme().border)
+        .children(TABS.map(|tab| {
+            let active = current_tab == tab;
+            let (id, label) = match tab {
+                TestTab::Overview => ("test-tab-overview", tr(lang, "test.tab.overview")),
+                TestTab::RouteProbe => ("test-tab-route", tr(lang, "test.tab.route")),
+            };
+            Button::new(id)
+                .debug_selector(move || id.into())
+                .ghost()
+                .xsmall()
+                .label(label)
+                .h_full()
+                .px_2p5()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(transparent_black())
+                .selected(active)
+                .when(!active, |button| {
+                    button.text_color(cx.theme().muted_foreground)
+                })
+                .when(active, |button| {
+                    button
+                        .bg(cx.theme().group_box)
+                        .text_color(cx.theme().accent_foreground)
+                        .border_color(cx.theme().list_active_border.opacity(0.75))
+                        .shadow(appearance::elevated_pill_shadows(cx))
+                        .font_medium()
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.test_page.update(cx, |page, cx| {
+                        if page.active_tab != tab {
+                            page.active_tab = tab;
+                            cx.notify();
+                        }
+                    });
+                }))
+        }));
+
+    let mask_label = if masked {
+        tr(lang, "test.masked_ip")
+    } else {
+        tr(lang, "test.mask_ip")
+    };
+    let mask_icon = if masked {
+        KubaiLineIcon::EyeOff
+    } else {
+        KubaiLineIcon::Eye
+    };
+    let mask_btn = attach_kubai_button_icon(
+        Button::new("test-mask-ip")
+            .debug_selector(|| "test-mask-ip".into())
+            .small()
+            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+            .outline()
+            .selected(masked)
+            .when(masked, |button| {
+                button
+                    .bg(cx.theme().accent)
+                    .border_color(cx.theme().list_active_border)
+                    .text_color(cx.theme().accent_foreground)
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.test_page.update(cx, |page, cx| {
+                    page.mask_ip = !page.mask_ip;
+                    cx.notify();
+                });
+            })),
+        view.kubai_icons.clone(),
+        KubaiIconSlot::Toolbar(ToolbarIconSlot::TestMaskIp),
+        mask_icon,
+        px(14.),
+        Some(mask_label.into()),
+        false,
+        false,
+    );
+
+    let retest_label = if probing {
+        tr(lang, "test.retesting")
+    } else {
+        tr(lang, "test.retest_all")
+    };
+    let retest_btn = attach_kubai_button_icon(
+        Button::new("test-retest-all")
+            .debug_selector(|| "test-retest-all".into())
+            .small()
+            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+            .primary()
+            .disabled(probing)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.trigger_test_page_full_probe(cx);
+            })),
+        view.kubai_icons.clone(),
+        KubaiIconSlot::Toolbar(ToolbarIconSlot::TestRetestAll),
+        KubaiLineIcon::RotateCw,
+        px(14.),
+        Some(retest_label.into()),
+        probing,
+        probing,
+    );
+
+    let header = PageHeader::new(tr(lang, "test.title"))
+        .title_suffix(tabs)
+        .child(mask_btn)
+        .child(retest_btn);
+
+    full_bleed_topbar("test-topbar", hairline)
+        .child(header)
+        .into_any_element()
+}
+
+fn render_overview_tab(view: &MainView, narrow: bool, cx: &mut Context<MainView>) -> AnyElement {
+    v_flex()
+        .w_full()
+        .child(render_ip_outbound_section(view, narrow, cx))
+        .child(render_multi_source_strip(view, narrow, cx))
+        .child(render_sites_section(view, narrow, cx))
+        .into_any_element()
+}
+
+fn semantic_pill(label: impl Into<SharedString>, color: Hsla, cx: &App) -> Div {
+    let dark = cx.theme().is_dark();
+    div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(px(5.))
+        .text_size(px(10.5))
+        .line_height(px(16.))
+        .font_semibold()
+        .bg(color.opacity(if dark { 0.16 } else { 0.11 }))
+        .text_color(color)
+        .child(label.into())
+}
+
+fn neutral_pill(label: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .max_w(px(220.))
+        .truncate()
+        .px(px(7.))
+        .py(px(1.))
+        .rounded(px(5.))
+        .text_size(px(10.5))
+        .line_height(px(16.))
+        .font_medium()
+        .bg(cx.theme().group_box)
+        .border_1()
+        .border_color(cx.theme().border.opacity(0.75))
+        .text_color(cx.theme().muted_foreground)
+        .child(label.into())
+}
+
+fn section_bar(cx: &App) -> Div {
+    h_flex()
+        .w_full()
+        .px(px(18.))
+        .py(px(7.))
+        .bg(cx.theme().muted)
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .text_xs()
+}
+
+fn render_ip_outbound_section(
+    view: &MainView,
+    narrow: bool,
+    cx: &mut Context<MainView>,
+) -> AnyElement {
+    let lang = view.lang();
+    let hairline = cx.theme().border;
+    let state = view.test_page.read(cx);
+    let mask = state.mask_ip;
+    let direct = state.direct_outbound.clone();
+    let proxy = state.proxy_outbound.clone();
+    let direct_probing = state.direct_probing;
+    let proxy_probing = state.proxy_probing;
+    let active_node = active_proxy_node_label(&view.state.proxies, view.state.mode);
+    let tun_enabled = view
+        .state
+        .network_settings
+        .as_ref()
+        .is_some_and(|settings| settings.tun_enabled);
+    let direct_subtitle = if tun_enabled {
+        tr(lang, "test.direct.subtitle_tun")
+    } else {
+        tr(lang, "test.direct.subtitle")
+    };
+    let direct_subtitle_color = if tun_enabled {
+        cx.theme().warning
+    } else {
+        cx.theme().muted_foreground
+    };
+    let proxy_node_label = match active_node {
+        Some(_) if mask => "••••••".to_owned(),
+        Some(node) => node,
+        None => tr(lang, "test.proxy.no_node").to_owned(),
+    };
+
+    let direct_col = v_flex()
+        .flex_1()
+        .min_w_0()
+        .when(!narrow, |col| col.border_r_1().border_color(hairline))
+        .when(narrow, |col| col.border_b_1().border_color(hairline))
+        .child(
+            section_bar(cx)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .font_semibold()
+                                .text_color(cx.theme().foreground)
+                                .child(tr(lang, "test.direct.title")),
+                        )
+                        .child(semantic_pill("DIRECT", cx.theme().success, cx)),
+                )
+                .child(
+                    div()
+                        .when(tun_enabled, |el| {
+                            el.debug_selector(|| "test-direct-tun-subtitle".into())
+                        })
+                        .text_size(px(11.5))
+                        .text_color(direct_subtitle_color)
+                        .child(direct_subtitle),
+                ),
+        )
+        .child(render_ip_rows(
+            "direct",
+            direct.as_ref(),
+            direct_probing,
+            mask,
+            lang,
+            cx,
+        ));
+
+    let proxy_col = v_flex()
+        .flex_1()
+        .min_w_0()
+        .child(
+            section_bar(cx)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .font_semibold()
+                                .text_color(cx.theme().foreground)
+                                .child(tr(lang, "test.proxy.title")),
+                        )
+                        .child(semantic_pill("PROXY", cx.theme().primary, cx)),
+                )
+                .child(neutral_pill(proxy_node_label, cx)),
+        )
+        .child(render_ip_rows(
+            "proxy",
+            proxy.as_ref(),
+            proxy_probing,
+            mask,
+            lang,
+            cx,
+        ));
+
+    let container = if narrow {
+        v_flex()
+            .w_full()
+            .border_b_1()
+            .border_color(hairline)
+            .child(direct_col)
+            .child(proxy_col)
+    } else {
+        h_flex()
+            .w_full()
+            .items_stretch()
+            .border_b_1()
+            .border_color(hairline)
+            .child(direct_col)
+            .child(proxy_col)
+    };
+    container.into_any_element()
+}
+
+fn render_ip_rows(
+    prefix: &'static str,
+    pair: Option<&OutboundIpPair>,
+    probing: bool,
+    mask: bool,
+    lang: Lang,
+    cx: &App,
+) -> Div {
+    let dark = cx.theme().is_dark();
+    let soft_border = cx.theme().border.opacity(if dark { 0.5 } else { 0.65 });
+    let pair_error = pair.and_then(|p| p.error.as_deref());
+
+    v_flex()
+        .w_full()
+        .child(render_ipv4_row(
+            prefix,
+            pair.and_then(|p| p.ipv4.as_ref()),
+            pair_error,
+            probing,
+            mask,
+            soft_border,
+            lang,
+            cx,
+        ))
+        .child(render_ipv6_row(
+            prefix,
+            pair.and_then(|p| p.ipv6.as_ref()),
+            probing,
+            mask,
+            lang,
+            cx,
+        ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_ipv4_row(
+    prefix: &'static str,
+    info: Option<&IpEndpointInfo>,
+    pair_error: Option<&str>,
+    probing: bool,
+    mask: bool,
+    soft_border: Hsla,
+    lang: Lang,
+    cx: &App,
+) -> Div {
+    let mono = cx.theme().mono_font_family.clone();
+    let mut row = v_flex()
+        .w_full()
+        .px(px(18.))
+        .py(px(13.))
+        .gap(px(5.))
+        .border_b_1()
+        .border_color(soft_border);
+
+    let right_head = match info {
+        Some(ep) => {
+            let flag = if mask {
+                String::new()
+            } else {
+                ep.country_code
+                    .as_deref()
+                    .and_then(country_flag_emoji)
+                    .unwrap_or_default()
+            };
+            h_flex()
+                .items_center()
+                .gap_2()
+                .when_some(ep.latency_ms, |el, ms| {
+                    el.child(
+                        div()
+                            .font_family(mono.clone())
+                            .font_features(appearance::tabular_nums())
+                            .text_size(px(11.5))
+                            .font_semibold()
+                            .text_color(appearance::delay_color(ms, cx))
+                            .child(format!("{ms} ms")),
+                    )
+                })
+                .when(!flag.is_empty(), |el| el.child(div().text_sm().child(flag)))
+                .into_any_element()
+        }
+        None if probing => div()
+            .text_size(px(11.5))
+            .text_color(cx.theme().muted_foreground)
+            .child(tr(lang, "test.ip.probing"))
+            .into_any_element(),
+        None => div().into_any_element(),
+    };
+
+    row = row.child(
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_semibold()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("IPv4"),
+            )
+            .child(right_head),
+    );
+
+    match info {
+        Some(ep) => {
+            let display_ip = if mask { mask_ip(&ep.ip) } else { ep.ip.clone() };
+            let real_ip = ep.ip.clone();
+            let copy_selector = format!("test-copy-{prefix}-v4");
+            let copy_id = SharedString::from(copy_selector.clone());
+            row = row.child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .font_family(mono)
+                            .font_features(appearance::tabular_nums())
+                            .text_size(px(16.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(cx.theme().foreground)
+                            .child(display_ip),
+                    )
+                    .when(!mask, |el| {
+                        el.child(
+                            Button::new(copy_id)
+                                .debug_selector(move || copy_selector.clone())
+                                .xsmall()
+                                .ghost()
+                                .label(tr(lang, "common.copy"))
+                                .text_color(cx.theme().muted_foreground)
+                                .on_click(move |_, window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        real_ip.clone(),
+                                    ));
+                                    window.push_notification(
+                                        Notification::success(tr(lang, "common.copied")),
+                                        cx,
+                                    );
+                                }),
+                        )
+                    }),
+            );
+
+            let location_text = if mask {
+                mask_location(
+                    ep.country_code.as_deref(),
+                    ep.city.as_deref(),
+                    ep.country.as_deref(),
+                )
+            } else {
+                format_endpoint_location(ep).unwrap_or_else(|| "—".into())
+            };
+            let asn_text = match ep.asn.as_deref() {
+                Some(asn) if mask => mask_asn(asn),
+                Some(asn) => asn.to_owned(),
+                None => "—".into(),
+            };
+            let isp_text = match ep.isp.as_deref() {
+                Some(isp) if mask => mask_isp(isp),
+                Some(isp) => isp.to_owned(),
+                None => "—".into(),
+            };
+            row = row.child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_x(px(12.))
+                    .gap_y(px(4.))
+                    .text_size(px(11.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        h_flex().gap_1().child(tr(lang, "test.ip.location")).child(
+                            div()
+                                .font_medium()
+                                .text_color(cx.theme().foreground)
+                                .child(location_text),
+                        ),
+                    )
+                    .child(
+                        h_flex().gap_1().child("ASN").child(
+                            div()
+                                .font_medium()
+                                .text_color(cx.theme().foreground)
+                                .child(asn_text),
+                        ),
+                    )
+                    .child(
+                        h_flex().gap_1().child("ISP").child(
+                            div()
+                                .font_medium()
+                                .text_color(cx.theme().foreground)
+                                .child(isp_text),
+                        ),
+                    ),
+            );
+        }
+        None => {
+            let message = if probing {
+                "—".to_owned()
+            } else if pair_error == Some(ERROR_PROXY_UNAVAILABLE) {
+                tr(lang, "test.proxy.unavailable").to_owned()
+            } else if let Some(err) = pair_error {
+                format!("{}: {err}", tr(lang, "test.ip.failed"))
+            } else {
+                "—".to_owned()
+            };
+            let is_err = !probing && pair_error.is_some();
+            row = row.child(
+                div()
+                    .text_size(if is_err { px(12.5) } else { px(16.5) })
+                    .when(!is_err, |el| {
+                        el.font_family(mono).font_weight(FontWeight::BOLD)
+                    })
+                    .text_color(if is_err {
+                        cx.theme().muted_foreground
+                    } else {
+                        cx.theme().muted_foreground.opacity(0.75)
+                    })
+                    .child(message),
+            );
+        }
+    }
+    row
+}
+
+fn render_ipv6_row(
+    prefix: &'static str,
+    info: Option<&IpEndpointInfo>,
+    probing: bool,
+    mask: bool,
+    lang: Lang,
+    cx: &App,
+) -> Div {
+    let mono = cx.theme().mono_font_family.clone();
+    let mut row = v_flex().w_full().px(px(18.)).py(px(13.)).gap(px(5.));
+
+    let right_head = match info {
+        Some(ep) => {
+            let flag = if mask {
+                String::new()
+            } else {
+                ep.country_code
+                    .as_deref()
+                    .and_then(country_flag_emoji)
+                    .unwrap_or_default()
+            };
+            h_flex()
+                .items_center()
+                .gap_2()
+                .when_some(ep.latency_ms, |el, ms| {
+                    el.child(
+                        div()
+                            .font_family(mono.clone())
+                            .font_features(appearance::tabular_nums())
+                            .text_size(px(11.5))
+                            .font_semibold()
+                            .text_color(appearance::delay_color(ms, cx))
+                            .child(format!("{ms} ms")),
+                    )
+                })
+                .when(!flag.is_empty(), |el| el.child(div().text_sm().child(flag)))
+                .into_any_element()
+        }
+        None if probing => div()
+            .text_size(px(11.5))
+            .text_color(cx.theme().muted_foreground)
+            .child(tr(lang, "test.ip.probing"))
+            .into_any_element(),
+        None => div()
+            .text_size(px(11.5))
+            .text_color(cx.theme().muted_foreground)
+            .child(tr(lang, "test.ip.ipv6_unavailable"))
+            .into_any_element(),
+    };
+
+    row = row.child(
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_semibold()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("IPv6"),
+            )
+            .child(right_head),
+    );
+
+    match info {
+        Some(ep) => {
+            let display_ip = if mask { mask_ip(&ep.ip) } else { ep.ip.clone() };
+            let real_ip = ep.ip.clone();
+            let copy_selector = format!("test-copy-{prefix}-v6");
+            let copy_id = SharedString::from(copy_selector.clone());
+            row = row.child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono)
+                            .font_features(appearance::tabular_nums())
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(cx.theme().foreground)
+                            .child(display_ip),
+                    )
+                    .when(!mask, |el| {
+                        el.child(
+                            Button::new(copy_id)
+                                .debug_selector(move || copy_selector.clone())
+                                .xsmall()
+                                .ghost()
+                                .label(tr(lang, "common.copy"))
+                                .text_color(cx.theme().muted_foreground)
+                                .on_click(move |_, window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        real_ip.clone(),
+                                    ));
+                                    window.push_notification(
+                                        Notification::success(tr(lang, "common.copied")),
+                                        cx,
+                                    );
+                                }),
+                        )
+                    }),
+            );
+        }
+        None => {
+            row = row.child(
+                div()
+                    .font_family(mono)
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(cx.theme().muted_foreground.opacity(0.65))
+                    .child("—"),
+            );
+        }
+    }
+    row
+}
+
+fn render_multi_source_strip(
+    view: &MainView,
+    narrow: bool,
+    cx: &mut Context<MainView>,
+) -> AnyElement {
+    let lang = view.lang();
+    let dark = cx.theme().is_dark();
+    let hairline = cx.theme().border;
+    let soft_border = cx.theme().border.opacity(if dark { 0.5 } else { 0.65 });
+    let mono = cx.theme().mono_font_family.clone();
+    let state = view.test_page.read(cx);
+    let mask = state.mask_ip;
+    let probing = state.multi_probing;
+    let dns_override = view
+        .state
+        .core_network_settings
+        .as_ref()
+        .is_some_and(|settings| settings.dns_override);
+    let dns_status = if dns_override {
+        tr(lang, "test.dns.override_on")
+    } else {
+        tr(lang, "test.dns.profile_dns")
+    };
+
+    let sources: Vec<MultiSourceProbe> = if state.multi_sources.is_empty() {
+        ["Cloudflare", "IPinfo.io", "DNS"]
+            .into_iter()
+            .map(|name| MultiSourceProbe {
+                name: name.into(),
+                route_tag: "RULE".into(),
+                ..MultiSourceProbe::default()
+            })
+            .collect()
+    } else {
+        state.multi_sources.clone()
+    };
+    let total = sources.len();
+
+    let cells: Vec<AnyElement> = sources
+        .into_iter()
+        .enumerate()
+        .map(|(index, source)| {
+            let is_last = index + 1 == total;
+            let pill_color = match source.route_tag.as_str() {
+                "PROXY" => cx.theme().primary,
+                "TAILSCALE" => cx.theme().chart_2,
+                "RULE" => cx.theme().warning,
+                _ => cx.theme().success,
+            };
+            let value_text = if source.name == "DNS" {
+                if probing && source.colo.is_none() && source.error.is_none() {
+                    format!("{dns_status} · {}", tr(lang, "test.verify.probing"))
+                } else if let Some(colo) = source.colo.as_deref() {
+                    if mask {
+                        format!("{dns_status} · Edge •••")
+                    } else {
+                        format!("{dns_status} · Edge {colo}")
+                    }
+                } else if let Some(err) = source.error.as_deref() {
+                    format!(
+                        "{dns_status} · {}",
+                        format_site_error_label(Some(err), lang)
+                    )
+                } else {
+                    dns_status.to_owned()
+                }
+            } else if probing && source.ip.is_none() && source.error.is_none() {
+                tr(lang, "test.verify.probing").to_owned()
+            } else if let Some(ip) = source.ip.as_deref() {
+                let shown = if mask { mask_ip(ip) } else { ip.to_owned() };
+                match source.location.as_deref() {
+                    Some(_) if mask => format!("{shown} · •••"),
+                    Some(loc) => format!("{shown} · {loc}"),
+                    None => shown,
+                }
+            } else if source.error.is_some() {
+                format_site_error_label(source.error.as_deref(), lang)
+            } else {
+                "—".to_owned()
+            };
+
+            let latency_el = match source.latency_ms {
+                Some(ms) => div()
+                    .flex_shrink_0()
+                    .font_family(mono.clone())
+                    .font_features(appearance::tabular_nums())
+                    .text_size(px(11.5))
+                    .font_semibold()
+                    .text_color(appearance::delay_color(ms, cx))
+                    .child(format!("{ms} ms")),
+                None if source.error.is_some() => div()
+                    .flex_shrink_0()
+                    .font_family(mono.clone())
+                    .text_size(px(11.5))
+                    .font_semibold()
+                    .text_color(cx.theme().danger)
+                    .child("—"),
+                None => div()
+                    .flex_shrink_0()
+                    .font_family(mono.clone())
+                    .text_size(px(11.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .child("—"),
+            };
+
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .px(px(16.))
+                .py(px(9.))
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .when(!narrow && !is_last, |el| {
+                    el.border_r_1().border_color(soft_border)
+                })
+                .when(narrow && !is_last, |el| {
+                    el.border_b_1().border_color(soft_border)
+                })
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_semibold()
+                                        .text_color(cx.theme().foreground)
+                                        .child(source.name),
+                                )
+                                .child(semantic_pill(source.route_tag, pill_color, cx)),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .font_family(mono.clone())
+                                .font_features(appearance::tabular_nums())
+                                .text_size(px(11.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(value_text),
+                        ),
+                )
+                .child(latency_el)
+                .into_any_element()
+        })
+        .collect();
+
+    let strip = if narrow {
+        v_flex()
+            .w_full()
+            .border_b_1()
+            .border_color(hairline)
+            .bg(cx.theme().background)
+            .children(cells)
+    } else {
+        h_flex()
+            .w_full()
+            .items_stretch()
+            .border_b_1()
+            .border_color(hairline)
+            .bg(cx.theme().background)
+            .children(cells)
+    };
+    strip.into_any_element()
+}
+
+fn effective_site_route(
+    site: &NetworkTestSite,
+    result: Option<&SiteProbeResult>,
+    view: &MainView,
+) -> (SiteRouteKind, String) {
+    let live = classify_route(
+        &view.state.rules,
+        &view.state.proxies,
+        view.state.mode,
+        &site.url,
+    );
+    if !view.state.rules.is_empty() || view.state.mode.is_some() {
+        return (live.route_kind, live.route_label);
+    }
+    if let Some(res) = result
+        && res.route_kind != SiteRouteKind::Unknown
+        && !res.route_label.is_empty()
+    {
+        return (res.route_kind, res.route_label.clone());
+    }
+    (live.route_kind, live.route_label)
+}
+
+pub(crate) fn format_site_error_label(error: Option<&str>, lang: Lang) -> String {
+    match error {
+        Some(ERROR_PROXY_UNAVAILABLE) => tr(lang, "test.sites.proxy_offline").to_owned(),
+        Some(ERROR_TIMEOUT) => tr(lang, "test.sites.timeout").to_owned(),
+        Some(err) if err.starts_with("HTTP ") => err.to_owned(),
+        Some(ERROR_CONNECT_FAILED) => tr(lang, "test.sites.unreachable").to_owned(),
+        Some(_) | None => tr(lang, "test.sites.unreachable").to_owned(),
+    }
+}
+
+fn site_badge_color(index: usize, cx: &App) -> Hsla {
+    let palette = [
+        cx.theme().warning,
+        cx.theme().foreground,
+        cx.theme().chart_2,
+        cx.theme().danger,
+        cx.theme().muted_foreground,
+        cx.theme().success,
+        cx.theme().primary,
+    ];
+    palette[index % palette.len()]
+}
+
+fn render_sites_section(view: &MainView, narrow: bool, cx: &mut Context<MainView>) -> AnyElement {
+    const FILTERS: [(SiteFilter, &str, &str); 4] = [
+        (SiteFilter::All, "test-filter-all", "test.sites.filter.all"),
+        (
+            SiteFilter::Proxy,
+            "test-filter-proxy",
+            "test.sites.filter.proxy",
+        ),
+        (
+            SiteFilter::Direct,
+            "test-filter-direct",
+            "test.sites.filter.direct",
+        ),
+        (
+            SiteFilter::Custom,
+            "test-filter-custom",
+            "test.sites.filter.custom",
+        ),
+    ];
+
+    let lang = view.lang();
+    let state = view.test_page.read(cx);
+    let active_filter = state.site_filter;
+    let mask = state.mask_ip;
+    let all_sites = state.all_sites();
+    let results = state.site_results.clone();
+    let in_flight = state.in_flight_sites.clone();
+    let hovered_id = state.hovered_site_id.clone();
+
+    let ok_count = all_sites
+        .iter()
+        .filter(|site| results.get(&site.id).is_some_and(|res| res.ok))
+        .count();
+    let summary = i18n::fmt(
+        lang,
+        "test.sites.summary",
+        &[
+            ("ok", &ok_count.to_string()),
+            ("total", &all_sites.len().to_string()),
+        ],
+    );
+
+    let filter_pills =
+        h_flex()
+            .items_center()
+            .gap_1()
+            .children(FILTERS.map(|(filter, id, key)| {
+                let active = active_filter == filter;
+                Button::new(id)
+                    .debug_selector(move || id.into())
+                    .xsmall()
+                    .ghost()
+                    .label(tr(lang, key))
+                    .h(px(22.))
+                    .px_2()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(transparent_black())
+                    .selected(active)
+                    .when(!active, |btn| btn.text_color(cx.theme().muted_foreground))
+                    .when(active, |btn| {
+                        btn.bg(cx.theme().group_box)
+                            .border_color(cx.theme().list_active_border.opacity(0.8))
+                            .text_color(cx.theme().accent_foreground)
+                            .font_semibold()
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.test_page.update(cx, |page, cx| {
+                            if page.site_filter != filter {
+                                page.site_filter = filter;
+                                cx.notify();
+                            }
+                        });
+                    }))
+            }));
+
+    let add_site_btn = attach_kubai_button_icon(
+        Button::new("test-add-site")
+            .debug_selector(|| "test-add-site".into())
+            .small()
+            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+            .outline()
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_add_test_site_dialog(window, cx);
+            })),
+        view.kubai_icons.clone(),
+        KubaiIconSlot::Toolbar(ToolbarIconSlot::TestAddSite),
+        KubaiLineIcon::Plus,
+        px(13.),
+        Some(tr(lang, "test.sites.add").into()),
+        false,
+        false,
+    );
+
+    let bar = section_bar(cx)
+        .child(
+            h_flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2p5()
+                .child(
+                    div()
+                        .font_semibold()
+                        .text_color(cx.theme().foreground)
+                        .child(tr(lang, "test.sites.title")),
+                )
+                .child(
+                    div()
+                        .font_features(appearance::tabular_nums())
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(summary),
+                )
+                .child(filter_pills),
+        )
+        .child(add_site_btn);
+
+    let filtered: Vec<(usize, NetworkTestSite, SiteRouteKind, String)> = all_sites
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, site)| {
+            let (route_kind, route_label) =
+                effective_site_route(&site, results.get(&site.id), view);
+            let keep = match active_filter {
+                SiteFilter::All => true,
+                SiteFilter::Proxy => {
+                    matches!(route_kind, SiteRouteKind::Proxy | SiteRouteKind::Tailscale)
+                }
+                SiteFilter::Direct => route_kind == SiteRouteKind::Direct,
+                SiteFilter::Custom => site.custom,
+            };
+            keep.then_some((index, site, route_kind, route_label))
+        })
+        .collect();
+
+    let grid: AnyElement = if filtered.is_empty() {
+        EmptyState::new(
+            IconName::Globe,
+            tr(lang, "test.sites.empty"),
+            tr(lang, "test.sites.empty_desc"),
+        )
+        .into_any_element()
+    } else {
+        let cols = if narrow { 2 } else { 4 };
+        let dark = cx.theme().is_dark();
+        let soft_border = cx.theme().border.opacity(if dark { 0.5 } else { 0.65 });
+        let mut rows = v_flex().w_full();
+        for chunk in filtered.chunks(cols) {
+            let mut row = h_flex().w_full().items_stretch();
+            for (col_ix, (orig_ix, site, route_kind, route_label)) in chunk.iter().enumerate() {
+                let is_last_col = col_ix + 1 == cols;
+                let res = results.get(&site.id);
+                let site_probing = in_flight.contains(&site.id);
+                let is_hovered = hovered_id.as_deref() == Some(site.id.as_str());
+                row = row.child(render_site_cell(
+                    *orig_ix,
+                    site,
+                    *route_kind,
+                    route_label,
+                    res,
+                    site_probing,
+                    is_hovered,
+                    is_last_col,
+                    mask,
+                    soft_border,
+                    lang,
+                    cx,
+                ));
+            }
+            for pad_ix in chunk.len()..cols {
+                let is_last_col = pad_ix + 1 == cols;
+                row = row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .border_b_1()
+                        .border_color(soft_border)
+                        .when(!is_last_col, |el| el.border_r_1().border_color(soft_border)),
+                );
+            }
+            rows = rows.child(row);
+        }
+        rows.into_any_element()
+    };
+
+    v_flex().w_full().child(bar).child(grid).into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_site_cell(
+    color_index: usize,
+    site: &NetworkTestSite,
+    route_kind: SiteRouteKind,
+    route_label: &str,
+    result: Option<&SiteProbeResult>,
+    probing: bool,
+    is_hovered: bool,
+    is_last_col: bool,
+    mask: bool,
+    soft_border: Hsla,
+    lang: Lang,
+    cx: &mut Context<MainView>,
+) -> AnyElement {
+    let dark = cx.theme().is_dark();
+    let mono = cx.theme().mono_font_family.clone();
+    let badge_color = site_badge_color(color_index, cx);
+    let (route_text, route_color) = match route_kind {
+        SiteRouteKind::Direct => (tr(lang, "test.route.direct"), cx.theme().success),
+        SiteRouteKind::Proxy => (tr(lang, "test.route.proxy"), cx.theme().primary),
+        SiteRouteKind::Tailscale => (tr(lang, "test.route.tailscale"), cx.theme().chart_2),
+        SiteRouteKind::Rule => (tr(lang, "test.route.rule"), cx.theme().warning),
+        SiteRouteKind::Unknown => (tr(lang, "test.route.unknown"), cx.theme().muted_foreground),
+    };
+    let route_sublabel = match route_kind {
+        SiteRouteKind::Rule => {
+            if route_label.is_empty() {
+                tr(lang, "test.route.live_desc").to_owned()
+            } else {
+                format!("{} ({route_label})", tr(lang, "test.route.live_desc"))
+            }
+        }
+        SiteRouteKind::Proxy | SiteRouteKind::Tailscale if mask => "••••••".to_owned(),
+        _ if route_label.is_empty() => "—".to_owned(),
+        _ => route_label.to_owned(),
+    };
+
+    let site_id_for_hover = site.id.clone();
+    let site_for_retest = site.clone();
+    let site_id_for_del = site.id.clone();
+    let site_name_for_del = site.name.clone();
+    let site_url_tip = site.url.clone();
+    let host = site_host(&site.url);
+    let show_actions = is_hovered || probing;
+
+    let (latency_text, latency_color) = if probing && result.is_none() {
+        (
+            tr(lang, "test.retesting").to_owned(),
+            cx.theme().muted_foreground,
+        )
+    } else if let Some(res) = result {
+        if let Some(ms) = res.latest_ms {
+            (format!("{ms} ms"), appearance::delay_color(ms, cx))
+        } else if res.error.is_some() || !res.history_ms.is_empty() {
+            (
+                format_site_error_label(res.error.as_deref(), lang),
+                cx.theme().danger,
+            )
+        } else {
+            ("—".to_owned(), cx.theme().muted_foreground)
+        }
+    } else {
+        ("—".to_owned(), cx.theme().muted_foreground)
+    };
+
+    let bars = appearance::delay_bar_colors(cx);
+    let history_len = result.map_or(0, |res| res.history_ms.len());
+    let leading_untested = SITE_PROBE_HISTORY_LIMIT.saturating_sub(history_len);
+    let mut dots = h_flex().items_center().gap(px(3.));
+    for dot_ix in 0..SITE_PROBE_HISTORY_LIMIT {
+        let (dot_color, dot_tip) = if dot_ix < leading_untested {
+            (
+                bars.untested.opacity(0.45),
+                tr(lang, "test.sites.untested").to_owned(),
+            )
+        } else {
+            let sample = result
+                .and_then(|res| res.history_ms.get(dot_ix - leading_untested))
+                .copied()
+                .flatten();
+            match sample {
+                Some(ms) if ms <= 120 => (bars.low, format!("{ms} ms")),
+                Some(ms) => (bars.slow, format!("{ms} ms")),
+                None => (bars.failed, tr(lang, "test.sites.failed").to_owned()),
+            }
+        };
+        let dot_id = SharedString::from(format!("site-dot-{}-{dot_ix}", site.id));
+        dots = dots.child(
+            div()
+                .id(dot_id)
+                .size(px(6.))
+                .rounded_full()
+                .bg(dot_color)
+                .tooltip(move |window, cx| Tooltip::new(dot_tip.clone()).build(window, cx)),
+        );
+    }
+
+    let mut actions = h_flex().flex_shrink_0().items_center().gap(px(3.));
+    if show_actions {
+        let retest_id = SharedString::from(format!("test-site-retest-{}", site.id));
+        actions = actions.child(
+            Button::new(retest_id)
+                .xsmall()
+                .outline()
+                .w(px(22.))
+                .h(px(22.))
+                .icon(IconName::RotateCw)
+                .loading(probing)
+                .disabled(probing)
+                .tooltip(tr(lang, "test.sites.retest"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.trigger_test_page_single_site(site_for_retest.clone(), cx);
+                })),
+        );
+        if site.custom {
+            let del_id = SharedString::from(format!("test-site-del-{}", site.id));
+            actions = actions.child(
+                Button::new(del_id)
+                    .xsmall()
+                    .outline()
+                    .w(px(22.))
+                    .h(px(22.))
+                    .icon(IconName::Close)
+                    .text_color(cx.theme().danger)
+                    .tooltip(tr(lang, "test.sites.remove"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.remove_custom_test_site(
+                            site_id_for_del.clone(),
+                            site_name_for_del.clone(),
+                            window,
+                            cx,
+                        );
+                    })),
+            );
+        }
+    }
+
+    let cell_id = SharedString::from(format!("test-site-cell-{}", site.id));
+    let name_id = SharedString::from(format!("test-site-name-{}", site.id));
+    v_flex()
+        .id(cell_id)
+        .flex_1()
+        .min_w_0()
+        .px(px(15.))
+        .py(px(12.))
+        .gap(px(8.))
+        .border_b_1()
+        .border_color(soft_border)
+        .when(!is_last_col, |el| el.border_r_1().border_color(soft_border))
+        .hover(|style| style.bg(cx.theme().list_hover))
+        .on_hover(cx.listener(move |this, hovered, _, cx| {
+            let id = site_id_for_hover.clone();
+            this.test_page.update(cx, |page, cx| {
+                if *hovered {
+                    if page.hovered_site_id.as_deref() != Some(id.as_str()) {
+                        page.hovered_site_id = Some(id);
+                        cx.notify();
+                    }
+                } else if page.hovered_site_id.as_deref() == Some(id.as_str()) {
+                    page.hovered_site_id = None;
+                    cx.notify();
+                }
+            });
+        }))
+        .child(
+            h_flex()
+                .w_full()
+                .min_h(px(22.))
+                .items_center()
+                .justify_between()
+                .gap_1p5()
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .size(px(20.))
+                                .rounded(px(5.))
+                                .bg(badge_color.opacity(if dark { 0.18 } else { 0.12 }))
+                                .text_color(badge_color)
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::BOLD)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(site_initial(&site.name)),
+                        )
+                        .child(
+                            div()
+                                .id(name_id)
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .font_semibold()
+                                .text_color(cx.theme().foreground)
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(site_url_tip.clone()).build(window, cx)
+                                })
+                                .child(site.name.clone()),
+                        )
+                        .child(semantic_pill(route_text, route_color, cx)),
+                )
+                .child(actions),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_1p5()
+                .child(
+                    div()
+                        .font_family(mono)
+                        .font_features(appearance::tabular_nums())
+                        .text_size(px(12.))
+                        .font_semibold()
+                        .text_color(latency_color)
+                        .child(latency_text),
+                )
+                .child(dots),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .text_size(px(11.))
+                .text_color(cx.theme().muted_foreground)
+                .child(div().truncate().child(route_sublabel))
+                .child(div().truncate().child(host)),
+        )
+        .into_any_element()
+}
+
+fn render_route_probe_tab(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
+    let lang = view.lang();
+    let dark = cx.theme().is_dark();
+    let hairline = cx.theme().border;
+    let soft_border = cx.theme().border.opacity(if dark { 0.5 } else { 0.65 });
+    let mono = cx.theme().mono_font_family.clone();
+    let state = view.test_page.read(cx);
+    let probe_input = state.probe_input.clone();
+    let probing = state.route_probing;
+    let mask = state.mask_ip;
+    let result = state.route_probe_result.clone();
+
+    let run_label = if probing {
+        tr(lang, "test.probe.running")
+    } else {
+        tr(lang, "test.probe.run")
+    };
+    let run_btn = attach_kubai_button_icon(
+        Button::new("test-route-probe-run")
+            .debug_selector(|| "test-route-probe-run".into())
+            .small()
+            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+            .primary()
+            .disabled(probing)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.run_test_page_route_probe(cx);
+            })),
+        view.kubai_icons.clone(),
+        KubaiIconSlot::Toolbar(ToolbarIconSlot::TestProbeRun),
+        KubaiLineIcon::Search,
+        px(13.),
+        Some(run_label.into()),
+        probing,
+        probing,
+    );
+
+    let result_card: AnyElement = match result {
+        Some(res) => {
+            let (status_text, status_color) = if probing {
+                (
+                    tr(lang, "test.probe.running").to_owned(),
+                    cx.theme().muted_foreground,
+                )
+            } else if let (Some(code), Some(ms)) = (res.status_code, res.latency_ms) {
+                let color = if code >= 500 {
+                    cx.theme().danger
+                } else {
+                    appearance::delay_color(ms, cx)
+                };
+                (format!("HTTP {code} · {ms} ms"), color)
+            } else if let Some(err) = res.error {
+                let display_err = match err.as_str() {
+                    ERROR_PROXY_UNAVAILABLE => tr(lang, "test.proxy.unavailable").to_owned(),
+                    ERROR_TIMEOUT => tr(lang, "test.sites.timeout").to_owned(),
+                    ERROR_CONNECT_FAILED => tr(lang, "test.sites.unreachable").to_owned(),
+                    _ => err,
+                };
+                (display_err, cx.theme().danger)
+            } else {
+                ("—".to_owned(), cx.theme().muted_foreground)
+            };
+            let target_text = if mask {
+                mask_sensitive_text(&res.target)
+            } else {
+                res.target
+            };
+            let rule_text = if mask {
+                mask_sensitive_text(&res.matched_rule)
+            } else {
+                res.matched_rule
+            };
+            let chain_text =
+                if res.route_kind == SiteRouteKind::Rule || res.outbound_chain.trim().is_empty() {
+                    tr(lang, "test.probe.live_chain").to_owned()
+                } else if mask
+                    && !matches!(
+                        res.route_kind,
+                        SiteRouteKind::Direct | SiteRouteKind::Unknown
+                    )
+                    && !res.outbound_chain.eq_ignore_ascii_case("DIRECT")
+                    && res.outbound_chain != "—"
+                {
+                    "••••••".to_owned()
+                } else {
+                    res.outbound_chain
+                };
+
+            let probe_row = |label: &str, value: String, color: Hsla, last: bool| {
+                h_flex()
+                    .w_full()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .text_size(px(12.5))
+                    .when(!last, |el| el.border_b_1().border_color(soft_border))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(label.to_owned()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono.clone())
+                            .font_features(appearance::tabular_nums())
+                            .font_semibold()
+                            .text_color(color)
+                            .child(value),
+                    )
+            };
+
+            v_flex()
+                .w_full()
+                .rounded(px(10.))
+                .bg(cx.theme().group_box)
+                .border_1()
+                .border_color(hairline)
+                .overflow_hidden()
+                .child(probe_row(
+                    tr(lang, "test.probe.target"),
+                    target_text,
+                    cx.theme().foreground,
+                    false,
+                ))
+                .child(probe_row(
+                    tr(lang, "test.probe.rule"),
+                    rule_text,
+                    cx.theme().foreground,
+                    false,
+                ))
+                .child(probe_row(
+                    tr(lang, "test.probe.chain"),
+                    chain_text,
+                    cx.theme().foreground,
+                    false,
+                ))
+                .child(probe_row(
+                    tr(lang, "test.probe.status"),
+                    status_text,
+                    status_color,
+                    true,
+                ))
+                .into_any_element()
+        }
+        None => div()
+            .w_full()
+            .px(px(16.))
+            .py(px(18.))
+            .rounded(px(10.))
+            .bg(cx.theme().group_box)
+            .border_1()
+            .border_color(hairline)
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child(tr(lang, "test.probe.empty_hint"))
+            .into_any_element(),
+    };
+
+    v_flex()
+        .w_full()
+        .child(
+            section_bar(cx)
+                .child(
+                    div()
+                        .font_semibold()
+                        .text_color(cx.theme().foreground)
+                        .child(tr(lang, "test.probe.title")),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr(lang, "test.probe.subtitle")),
+                ),
+        )
+        .child(
+            v_flex()
+                .w_full()
+                .p(px(18.))
+                .gap(px(14.))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                .child(gpui_kit::Styled::h(
+                                    Input::new(&probe_input).small().cleanable(true),
+                                    px(metrics::TOOLBAR_CONTROL_HEIGHT),
+                                )),
+                        )
+                        .child(run_btn),
+                )
+                .child(result_card),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn distinguishes_timeout_http_error_unreachable_and_proxy_offline_labels() {
+        assert_eq!(
+            format_site_error_label(Some(ERROR_TIMEOUT), Lang::En),
+            "Timeout"
+        );
+        assert_eq!(
+            format_site_error_label(Some(ERROR_TIMEOUT), Lang::ZhCn),
+            "超时"
+        );
+        assert_eq!(
+            format_site_error_label(Some("HTTP 503"), Lang::En),
+            "HTTP 503"
+        );
+        assert_eq!(
+            format_site_error_label(Some(ERROR_CONNECT_FAILED), Lang::En),
+            "Unreachable"
+        );
+        assert_eq!(
+            format_site_error_label(Some(ERROR_CONNECT_FAILED), Lang::ZhCn),
+            "不可达"
+        );
+        assert_eq!(
+            format_site_error_label(Some(ERROR_PROXY_UNAVAILABLE), Lang::En),
+            "No Proxy"
+        );
+        assert_eq!(
+            format_site_error_label(Some(ERROR_PROXY_UNAVAILABLE), Lang::ZhCn),
+            "无活跃代理"
+        );
+    }
+}

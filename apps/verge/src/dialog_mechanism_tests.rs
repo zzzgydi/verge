@@ -632,6 +632,7 @@ fn all_pages_render_at_minimum_window_size(cx: &mut TestAppContext) {
         crate::ui::Page::Rules,
         crate::ui::Page::Connections,
         crate::ui::Page::Profiles,
+        crate::ui::Page::Test,
         crate::ui::Page::Logs,
         crate::ui::Page::Settings,
     ] {
@@ -664,6 +665,7 @@ fn all_pages_render_at_minimum_window_size(cx: &mut TestAppContext) {
             crate::ui::Page::Connections => "connections-topbar",
             crate::ui::Page::Profiles => "profiles-topbar",
             crate::ui::Page::Rules => "rules-topbar",
+            crate::ui::Page::Test => "test-topbar",
             crate::ui::Page::Logs => "logs-topbar",
             crate::ui::Page::Settings => "settings-topbar",
         };
@@ -690,7 +692,7 @@ fn all_pages_render_at_minimum_window_size(cx: &mut TestAppContext) {
         );
         let corner_mask = cx
             .debug_bounds("content-pane-corner-mask")
-            .expect("content-pane renders four-corner mask on all 7 pages");
+            .expect("content-pane renders four-corner mask on all 8 pages");
         assert!(
             (corner_mask.left() - pane.left()).abs() <= gpui_kit::px(2.)
                 && (corner_mask.right() - pane.right()).abs() <= gpui_kit::px(2.)
@@ -4863,11 +4865,22 @@ fn navigation_shortcuts_follow_sidebar_including_ai(cx: &mut TestAppContext) {
         Root::new(view, window, cx)
     });
     let view = holder.borrow().clone().unwrap();
+    assert_eq!(crate::view::navigation::ENTRIES.len(), 8);
+    assert_eq!(crate::view::navigation::ENTRIES[5].0, crate::ui::Page::Test);
     for (index, (page, _, _)) in crate::view::navigation::ENTRIES.iter().enumerate() {
         cx.simulate_keystrokes(&format!("cmd-{}", index + 1));
         cx.run_until_parked();
         assert_eq!(cx.update(|_, cx| view.read(cx).state.page), *page);
     }
+    let test_nav = cx
+        .debug_bounds("nav-Test")
+        .expect("sidebar must render nav-Test entry");
+    cx.simulate_click(test_nav.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).state.page),
+        crate::ui::Page::Test
+    );
 }
 
 #[gpui_kit::test]
@@ -8069,4 +8082,393 @@ fn settings_topbar_github_button_and_updates_homepage_row_render(cx: &mut TestAp
         cx.debug_bounds("settings-app-homepage").is_some(),
         "Settings -> Updates -> App Update must render the Project Homepage row"
     );
+}
+
+#[gpui_kit::test]
+fn test_page_topbar_privacy_filters_add_dialog_and_route_probe_idle(cx: &mut TestAppContext) {
+    use crate::domain::{
+        IpEndpointInfo, OutboundIpPair, RuleEntry, RunMode, SiteProbeResult, SiteRouteKind,
+    };
+    use crate::pages::test::{SiteFilter, TestTab};
+    use crate::ui::Page;
+    use gpui_kit::{Modifiers, point, px, size};
+
+    let (_, holder, cx) = setup(cx);
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1100.), px(720.)));
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.mode = Some(RunMode::Rule);
+            v.state.rules = vec![
+                RuleEntry {
+                    kind: "DOMAIN-SUFFIX".into(),
+                    payload: "github.com".into(),
+                    proxy: "Proxy".into(),
+                    size: -1,
+                },
+                RuleEntry {
+                    kind: "MATCH".into(),
+                    payload: String::new(),
+                    proxy: "DIRECT".into(),
+                    size: -1,
+                },
+            ];
+            v.test_page.update(cx, |page, cx| {
+                page.direct_outbound = Some(OutboundIpPair {
+                    ipv4: Some(IpEndpointInfo {
+                        ip: "203.0.113.10".into(),
+                        country: Some("China".into()),
+                        country_code: Some("CN".into()),
+                        city: Some("Shanghai".into()),
+                        isp: Some("China Telecom".into()),
+                        asn: Some("AS4134".into()),
+                        latency_ms: Some(18),
+                        error: None,
+                    }),
+                    ipv6: Some(IpEndpointInfo {
+                        ip: "2001:db8::1".into(),
+                        country: None,
+                        country_code: Some("CN".into()),
+                        city: None,
+                        isp: None,
+                        asn: None,
+                        latency_ms: Some(22),
+                        error: None,
+                    }),
+                    error: None,
+                });
+                let mut github_res = SiteProbeResult::new("github");
+                github_res.record_probe(Some(82), true, None, SiteRouteKind::Proxy, "Proxy".into());
+                page.site_results.insert("github".into(), github_res);
+                cx.notify();
+            });
+            v.navigate(Page::Test, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // 1. Full-bleed 56px topbar flush to page-content.
+    let page_content = cx
+        .debug_bounds("page-content")
+        .expect("Page::Test must mount page-content");
+    let topbar = cx
+        .debug_bounds("test-topbar")
+        .expect("Page::Test must mount flush test-topbar");
+    assert!((topbar.left() - page_content.left()).abs() <= px(1.));
+    assert!((topbar.right() - page_content.right()).abs() <= px(1.));
+    assert_eq!(
+        topbar.size.height,
+        px(crate::appearance::metrics::FULL_BLEED_HEADER_HEIGHT),
+        "test-topbar height must be 56px"
+    );
+    assert!(cx.debug_bounds("test-tab-overview").is_some());
+    assert!(cx.debug_bounds("test-tab-route").is_some());
+    assert!(cx.debug_bounds("test-retest-all").is_some());
+
+    // 2. Privacy mask button toggles IP masking state and hides raw IP copy buttons.
+    assert!(!cx.read_entity(&view, |v, cx| v.test_page.read(cx).mask_ip));
+    assert!(
+        cx.debug_bounds("test-copy-direct-v4").is_some(),
+        "IPv4 copy button must mount when unmasked"
+    );
+    assert!(
+        cx.debug_bounds("test-copy-direct-v6").is_some(),
+        "IPv6 copy button must mount when unmasked"
+    );
+    let mask_btn = cx
+        .debug_bounds("test-mask-ip")
+        .expect("test-mask-ip button must render in topbar");
+    cx.simulate_click(mask_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.read_entity(&view, |v, cx| v.test_page.read(cx).mask_ip));
+    assert!(
+        cx.debug_bounds("test-copy-direct-v4").is_none(),
+        "IPv4 copy button must be hidden in privacy mode"
+    );
+    assert!(
+        cx.debug_bounds("test-copy-direct-v6").is_none(),
+        "IPv6 copy button must be hidden in privacy mode"
+    );
+    let mask_btn = cx
+        .debug_bounds("test-mask-ip")
+        .expect("test-mask-ip button must stay mounted after toggle");
+    cx.simulate_click(mask_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(!cx.read_entity(&view, |v, cx| v.test_page.read(cx).mask_ip));
+    assert!(
+        cx.debug_bounds("test-copy-direct-v4").is_some(),
+        "IPv4 copy button must return after exiting privacy mode"
+    );
+
+    // 3. Route filter pills (Proxy / Direct / Custom / All).
+    for (selector, expected) in [
+        ("test-filter-proxy", SiteFilter::Proxy),
+        ("test-filter-direct", SiteFilter::Direct),
+        ("test-filter-custom", SiteFilter::Custom),
+        ("test-filter-all", SiteFilter::All),
+    ] {
+        let pill = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing site filter pill {selector}"));
+        cx.simulate_click(pill.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_entity(&view, |v, cx| v.test_page.read(cx).site_filter),
+            expected,
+            "clicking {selector} must select {expected:?}"
+        );
+    }
+
+    // 4. "+ Add Site" opens native dialog and closes cleanly on Cancel.
+    assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+    let add_btn = cx
+        .debug_bounds("test-add-site")
+        .expect("test-add-site button must render on Overview tab");
+    cx.simulate_click(add_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.update(|window, cx| window.has_active_dialog(cx)),
+        "clicking test-add-site must open native dialog"
+    );
+    assert!(
+        cx.debug_bounds("test-add-site-confirm").is_some(),
+        "Add Custom Site dialog must render confirm button"
+    );
+    let cancel_btn = cx
+        .debug_bounds("test-add-site-cancel")
+        .expect("Add Custom Site dialog must render cancel button");
+    cx.simulate_click(cancel_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|window, cx| window.has_active_dialog(cx)),
+        "clicking cancel must close Add Custom Site dialog"
+    );
+
+    // 5. Switch to "Route Probe" tab and verify clean render + 0 idle frame scheduling.
+    let route_tab = cx
+        .debug_bounds("test-tab-route")
+        .expect("test-tab-route tab button must render");
+    cx.simulate_click(route_tab.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_entity(&view, |v, cx| v.test_page.read(cx).active_tab),
+        TestTab::RouteProbe
+    );
+    assert!(
+        cx.debug_bounds("test-route-probe-run").is_some(),
+        "Route Probe tab must render probe run button"
+    );
+    assert!(
+        cx.debug_bounds("test-add-site").is_none(),
+        "Overview-only site section must unmount on Route Probe tab"
+    );
+
+    // Move pointer off interactive buttons and drain any one-shot hover/focus callbacks.
+    cx.simulate_mouse_move(point(px(0.), px(0.)), None, Modifiers::default());
+    cx.run_until_parked();
+    let icons = cx.read_entity(&view, |v, _| v.kubai_icons.clone());
+    for _ in 0..8 {
+        let frames = cx.update(|window, app| {
+            icons.update(app, |icons, _| icons.advance_test_clock_ms(200.0));
+            window.simulate_next_frame(app)
+        });
+        cx.run_until_parked();
+        if frames == 0 {
+            break;
+        }
+    }
+    assert_eq!(
+        cx.update(|window, app| window.simulate_next_frame(app)),
+        0,
+        "idle Page::Test Route Probe tab must schedule 0 frames"
+    );
+    assert_eq!(
+        cx.update(|window, app| window.simulate_next_frame(app)),
+        0,
+        "idle Page::Test Route Probe tab must remain at 0 frames on consecutive ticks"
+    );
+}
+
+#[gpui_kit::test]
+fn test_page_generations_prevent_overwrite_invalidate_on_switch_and_refresh_routes(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::{
+        NetworkSettings, ProfileId, ProxyGroup, ProxySnapshot, RuleEntry, RunMode, SiteRouteKind,
+    };
+    use crate::network_test::SingleSiteProbeSample;
+    use crate::ui::Page;
+    use std::sync::Arc;
+
+    let (_, holder, cx) = setup(cx);
+    let view = holder.borrow().clone().unwrap();
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.selected_profile = Some(ProfileId::parse("profile-a").unwrap());
+            v.state.mode = Some(RunMode::Rule);
+            v.state.network_settings = Some(NetworkSettings {
+                tun_enabled: true,
+                dns_enabled: true,
+                ipv6_enabled: false,
+            });
+            v.navigate(Page::Test, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("test-direct-tun-subtitle").is_some(),
+        "TUN enabled must show honest TUN routing notice on Direct Outbound column"
+    );
+
+    // 1. Bulk vs single-site independent generation: newer single-site retest must never be
+    // overwritten by stale bulk sample or cleared by bulk batch cleanup.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.test_page.update(cx, |page, _| {
+                page.batch_sites_probing = true;
+                let bulk_gen = 0;
+                let github_bulk_gen = page.next_site_gen("builtin-github");
+                let google_bulk_gen = page.next_site_gen("builtin-google");
+                page.in_flight_sites.insert("builtin-github".into());
+                page.in_flight_sites.insert("builtin-google".into());
+
+                // Single-site probe starts for github with a higher site_gen.
+                let github_single_gen = page.next_site_gen("builtin-github");
+                assert!(github_single_gen > github_bulk_gen);
+
+                // Stale bulk sample for github arrives -> must be dropped.
+                let stale_applied = page.apply_site_sample_if_current(
+                    SingleSiteProbeSample {
+                        site_id: "builtin-github".into(),
+                        latency_ms: Some(999),
+                        ok: true,
+                        error: None,
+                        route_kind: SiteRouteKind::Unknown,
+                        route_label: String::new(),
+                    },
+                    github_bulk_gen,
+                );
+                assert!(!stale_applied);
+                assert!(page.in_flight_sites.contains("builtin-github"));
+
+                // Bulk finishes google and cleans up -> must NOT clear github's in_flight state.
+                assert!(page.apply_site_sample_if_current(
+                    SingleSiteProbeSample {
+                        site_id: "builtin-google".into(),
+                        latency_ms: Some(55),
+                        ok: true,
+                        error: None,
+                        route_kind: SiteRouteKind::Unknown,
+                        route_label: String::new(),
+                    },
+                    google_bulk_gen,
+                ));
+                assert!(page.finish_bulk_batch_if_current(
+                    bulk_gen,
+                    &[
+                        ("builtin-github".into(), github_bulk_gen),
+                        ("builtin-google".into(), google_bulk_gen),
+                    ],
+                ));
+                assert!(!page.batch_sites_probing);
+                assert!(
+                    page.in_flight_sites.contains("builtin-github"),
+                    "bulk completion must not clear a newer single-site probe in flight"
+                );
+
+                // Fresh single-site sample lands cleanly.
+                assert!(page.apply_site_sample_if_current(
+                    SingleSiteProbeSample {
+                        site_id: "builtin-github".into(),
+                        latency_ms: Some(42),
+                        ok: true,
+                        error: None,
+                        route_kind: SiteRouteKind::Unknown,
+                        route_label: String::new(),
+                    },
+                    github_single_gen,
+                ));
+                assert!(!page.in_flight_sites.contains("builtin-github"));
+                assert_eq!(
+                    page.site_results
+                        .get("builtin-github")
+                        .and_then(|res| res.latest_ms),
+                    Some(42)
+                );
+            });
+        });
+    });
+
+    // 2. Async rules & proxies arrival refreshes cached site route labels without locking stale Unknown.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.rules = vec![
+                RuleEntry {
+                    kind: "DOMAIN-SUFFIX".into(),
+                    payload: "github.com".into(),
+                    proxy: "Proxy".into(),
+                    size: -1,
+                },
+                RuleEntry {
+                    kind: "RULE-SET".into(),
+                    payload: "google".into(),
+                    proxy: "Proxy".into(),
+                    size: 100,
+                },
+                RuleEntry {
+                    kind: "MATCH".into(),
+                    payload: String::new(),
+                    proxy: "DIRECT".into(),
+                    size: -1,
+                },
+            ];
+            v.state.rules_revision += 1;
+            v.state.proxies = Arc::new(ProxySnapshot {
+                groups: vec![ProxyGroup {
+                    name: "Proxy".into(),
+                    kind: "Selector".into(),
+                    selected: Some("Tokyo-01".into()),
+                    members: vec!["Tokyo-01".into(), "Singapore-01".into()],
+                }],
+                proxies: Default::default(),
+            });
+            v.state.proxy_revision += 1;
+            v.sync_proxies(cx);
+        });
+    });
+    cx.run_until_parked();
+
+    cx.read_entity(&view, |v, cx| {
+        let page = v.test_page.read(cx);
+        let gh = page.site_results.get("builtin-github").unwrap();
+        assert_eq!(gh.route_kind, SiteRouteKind::Proxy);
+        assert_eq!(gh.route_label, "Tokyo-01");
+        let google = page.site_results.get("builtin-google").unwrap();
+        assert_eq!(google.route_kind, SiteRouteKind::Rule);
+    });
+
+    // 3. Switching active profile, mode, or proxy selection invalidates in-flight probes.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.test_page.update(cx, |page, _| {
+                page.direct_probing = true;
+                page.route_probing = true;
+                page.in_flight_sites.insert("builtin-github".into());
+            });
+            v.state.mode = Some(RunMode::Direct);
+            v.sync_proxies(cx);
+        });
+    });
+    cx.read_entity(&view, |v, cx| {
+        let page = v.test_page.read(cx);
+        assert!(!page.direct_probing);
+        assert!(!page.route_probing);
+        assert!(page.in_flight_sites.is_empty());
+        let gh = page.site_results.get("builtin-github").unwrap();
+        assert_eq!(gh.route_kind, SiteRouteKind::Direct);
+        assert_eq!(gh.route_label, "DIRECT");
+    });
 }

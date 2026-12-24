@@ -33,6 +33,7 @@ actions!(
         GoToProfiles,
         GoToConnections,
         GoToRules,
+        GoToTest,
         GoToLogs,
         GoToSettings,
         RefreshPage
@@ -133,6 +134,7 @@ pub struct MainView {
     pub log_layout: pages::logs::LogLayout,
     pub log_drawer: pages::logs::LogDrawerState,
     pub proxy_page: Entity<pages::proxies::ProxyPage>,
+    pub test_page: Entity<pages::test::TestPageState>,
     pub rule_scroll: VirtualListScrollHandle,
     pub rule_layout: pages::rules::RuleLayout,
     /// 各数据页的本地筛选条件和输入框。
@@ -229,6 +231,18 @@ impl MainView {
         let proxy_page = cx.new(|cx| {
             pages::proxies::ProxyPage::new(actions.clone(), kubai_icons.clone(), window, cx)
         });
+        let test_page = cx.new(|cx| pages::test::TestPageState::new(window, cx));
+        let test_page_subscription = cx.observe(&test_page, |_, _, cx| cx.notify());
+        let test_probe_input = test_page.read(cx).probe_input.clone();
+        let test_probe_subscription = cx.subscribe_in(
+            &test_probe_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.run_test_page_route_probe(cx);
+                }
+            },
+        );
         let connections_table = cx.new(|cx| {
             TableState::new(ConnectionsDelegate::new(actions), window, cx)
                 .col_selectable(false)
@@ -401,6 +415,7 @@ impl MainView {
             log_layout: pages::logs::LogLayout::default(),
             log_drawer: pages::logs::LogDrawerState::default(),
             proxy_page,
+            test_page,
             rule_scroll: VirtualListScrollHandle::new(),
             rule_layout: Default::default(),
             filters: pages::filters::PageFilters::new(window, cx),
@@ -424,6 +439,8 @@ impl MainView {
                 log_limit_subscription,
                 settings_search_subscription,
                 mcp_port_subscription,
+                test_page_subscription,
+                test_probe_subscription,
                 column_subscription,
                 sheet_subscription,
                 kubai_icons_subscription,
@@ -444,7 +461,7 @@ impl MainView {
         search.update(cx, |input, cx| {
             input.set_placeholder(tr(lang, "proxies.search_global"), window, cx)
         });
-        let fields: [(Entity<InputState>, &'static str); 11] = [
+        let fields: [(Entity<InputState>, &'static str); 12] = [
             (self.profile_id.clone(), "placeholder.profile_id"),
             (self.profile_name.clone(), "placeholder.profile_name"),
             (
@@ -465,6 +482,10 @@ impl MainView {
             (self.filters.connection_search.clone(), "connections.search"),
             (self.filters.log_search.clone(), "logs.search"),
             (self.filters.log_exclude.clone(), "logs.exclude"),
+            (
+                self.test_page.read(cx).probe_input.clone(),
+                "test.probe.placeholder",
+            ),
         ];
         for (input, key) in fields {
             input.update(cx, |input, cx| {
@@ -913,6 +934,7 @@ impl MainView {
         if proxies_changed {
             self.sync_connections(cx);
         }
+        self.sync_test_page(cx);
     }
 
     /// 应用实时事件批，并在 AI 成功执行写操作时弹出温和轻提示。
@@ -1299,6 +1321,18 @@ impl MainView {
         if page == Page::Connections {
             self.sync_connections(cx);
         }
+        if page == Page::Test {
+            if self.state.rules.is_empty() {
+                self.dispatch(UiAction::RefreshRules, cx);
+            }
+            if self.state.proxies.groups.is_empty() {
+                self.dispatch(UiAction::RefreshProxies, cx);
+            }
+            self.sync_test_page(cx);
+            if self.test_page.read(cx).should_auto_probe_on_enter() {
+                self.trigger_test_page_full_probe(cx);
+            }
+        }
         self.refresh_current_page(cx);
     }
 
@@ -1338,6 +1372,7 @@ impl MainView {
             }
             Page::Logs => self.dispatch(UiAction::RefreshLogSettings, cx),
             Page::Connections => {}
+            Page::Test => {}
         }
     }
 
@@ -1422,6 +1457,7 @@ impl Render for MainView {
             Page::Profiles => pages::profiles::render(self, window, cx),
             Page::Connections => pages::connections::render(self, window, cx),
             Page::Rules => pages::rules::render(self, cx),
+            Page::Test => pages::test::render(self, window, cx),
             Page::Logs => pages::logs::render(self, window, cx),
             Page::Settings => pages::settings::render(self, window, cx),
         };
@@ -1477,11 +1513,18 @@ impl Render for MainView {
                 }),
             )
             .on_action(cx.listener(|this, _: &GoToRules, _, cx| this.navigate(Page::Rules, cx)))
+            .on_action(cx.listener(|this, _: &GoToTest, _, cx| this.navigate(Page::Test, cx)))
             .on_action(cx.listener(|this, _: &GoToLogs, _, cx| this.navigate(Page::Logs, cx)))
             .on_action(
                 cx.listener(|this, _: &GoToSettings, _, cx| this.navigate(Page::Settings, cx)),
             )
-            .on_action(cx.listener(|this, _: &RefreshPage, _, cx| this.refresh_current_page(cx)))
+            .on_action(cx.listener(|this, _: &RefreshPage, _, cx| {
+                if this.state.page == Page::Test {
+                    this.trigger_test_page_full_probe(cx);
+                } else {
+                    this.refresh_current_page(cx);
+                }
+            }))
             .size_full()
             .bg(cx.theme().sidebar)
             .text_size(px(crate::appearance::metrics::BODY))

@@ -7,6 +7,7 @@ pub mod profiles;
 pub mod proxies;
 pub mod rules;
 pub mod settings;
+pub mod test;
 
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, StyledExt as _, skeleton::Skeleton, text::TextView,

@@ -56,6 +56,10 @@ pub enum ToolbarIconSlot {
     ConnectionsDetailCopyRule,
     ConnectionsDetailPinRoute,
     ConnectionsDetailClose,
+    TestMaskIp,
+    TestRetestAll,
+    TestAddSite,
+    TestProbeRun,
 }
 
 /// Semantic slot identifier for per-proxy-group toolbar and header actions.
