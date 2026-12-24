@@ -17,7 +17,7 @@ use gpui_kit::component::{
     v_flex, v_virtual_list,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
-use std::{borrow::Cow, collections::HashSet, rc::Rc};
+use std::{borrow::Cow, rc::Rc};
 
 const RULE_ROW_HEIGHT: f32 = 38.;
 const PROVIDER_ROW_HEIGHT: f32 = 48.;
@@ -145,17 +145,20 @@ struct SpectrumSegment {
     category: TargetCategory,
     count: usize,
     single_target: Option<String>,
-    distinct_targets: usize,
-    sample_targets: Vec<String>,
 }
 
 fn compute_spectrum(rules: &[RuleEntry]) -> Vec<SpectrumSegment> {
     if rules.is_empty() {
         return Vec::new();
     }
+    #[derive(Clone, Copy)]
+    enum BucketTarget<'a> {
+        Empty,
+        Single(&'a str),
+        Multiple,
+    }
     let mut counts = [0usize; 5];
-    let mut seen: [HashSet<&str>; 5] = Default::default();
-    let mut samples: [Vec<String>; 5] = Default::default();
+    let mut targets = [BucketTarget::Empty; 5];
 
     for rule in rules {
         let bucket = match classify_target(&rule.proxy) {
@@ -166,9 +169,13 @@ fn compute_spectrum(rules: &[RuleEntry]) -> Vec<SpectrumSegment> {
             TargetCategory::Pass => 4,
         };
         counts[bucket] += 1;
-        if seen[bucket].insert(rule.proxy.as_str()) && samples[bucket].len() < 3 {
-            samples[bucket].push(rule.proxy.clone());
-        }
+        targets[bucket] = match targets[bucket] {
+            BucketTarget::Empty => BucketTarget::Single(rule.proxy.as_str()),
+            BucketTarget::Single(existing) if existing == rule.proxy.as_str() => {
+                BucketTarget::Single(existing)
+            }
+            _ => BucketTarget::Multiple,
+        };
     }
 
     TargetCategory::ALL
@@ -179,19 +186,14 @@ fn compute_spectrum(rules: &[RuleEntry]) -> Vec<SpectrumSegment> {
             if count == 0 {
                 return None;
             }
-            let distinct_targets = seen[bucket].len();
-            let sample_targets = std::mem::take(&mut samples[bucket]);
-            let single_target = if distinct_targets == 1 {
-                sample_targets.first().cloned()
-            } else {
-                None
+            let single_target = match targets[bucket] {
+                BucketTarget::Single(target) => Some(target.to_owned()),
+                BucketTarget::Empty | BucketTarget::Multiple => None,
             };
             Some(SpectrumSegment {
                 category,
                 count,
                 single_target,
-                distinct_targets,
-                sample_targets,
             })
         })
         .collect()
@@ -254,8 +256,6 @@ pub struct RuleLayout {
     kind_options: Vec<(String, String)>,
     target_options: Vec<(String, String)>,
     spectrum: Vec<SpectrumSegment>,
-    rule_count: usize,
-    provider_count: usize,
 }
 
 impl RuleLayout {
@@ -288,31 +288,29 @@ impl RuleLayout {
         if self.key.as_ref() == Some(&key) {
             return;
         }
-        let prepared = filter.prepare();
-        let category_filter = self.category_filter;
-        let rules: Vec<usize> = state
-            .rules
-            .iter()
-            .enumerate()
-            .filter(|(_, rule)| {
-                prepared.matches(rule)
-                    && category_filter
-                        .is_none_or(|category| classify_target(&rule.proxy) == category)
-            })
-            .map(|(ix, _)| ix)
-            .collect();
-        let providers: Vec<usize> = state
-            .providers
-            .iter()
-            .enumerate()
-            .filter(|(_, provider)| matches_provider_query(provider, &filter.query))
-            .map(|(ix, _)| ix)
-            .collect();
-        self.rule_count = rules.len();
-        self.provider_count = providers.len();
         let rows: Vec<RuleRow> = match self.active_tab {
-            RulesTab::Rules => rules.into_iter().map(RuleRow::Rule).collect(),
-            RulesTab::Providers => providers.into_iter().map(RuleRow::Provider).collect(),
+            RulesTab::Rules => {
+                let prepared = filter.prepare();
+                let category_filter = self.category_filter;
+                state
+                    .rules
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, rule)| {
+                        prepared.matches(rule)
+                            && category_filter
+                                .is_none_or(|category| classify_target(&rule.proxy) == category)
+                    })
+                    .map(|(ix, _)| RuleRow::Rule(ix))
+                    .collect()
+            }
+            RulesTab::Providers => state
+                .providers
+                .iter()
+                .enumerate()
+                .filter(|(_, provider)| matches_provider_query(provider, &filter.query))
+                .map(|(ix, _)| RuleRow::Provider(ix))
+                .collect(),
         };
         self.sizes = Rc::new(rows.iter().map(|row| size(px(0.), row.height())).collect());
         self.rows = Rc::new(rows);
@@ -357,16 +355,7 @@ fn percent(count: usize, total: usize) -> usize {
 fn segment_tooltip(lang: Lang, segment: &SpectrumSegment, total: usize) -> String {
     let label = tr(lang, segment.category.label_key());
     let pct = percent(segment.count, total);
-    if segment.sample_targets.is_empty() {
-        format!("{label} · {} ({pct}%)", segment.count)
-    } else {
-        let preview = segment.sample_targets.join(", ");
-        if segment.distinct_targets > segment.sample_targets.len() {
-            format!("{label} · {} ({pct}%) — {preview}…", segment.count)
-        } else {
-            format!("{label} · {} ({pct}%) — {preview}", segment.count)
-        }
-    }
+    format!("{label} · {} ({pct}%)", segment.count)
 }
 
 pub fn render(view: &mut MainView, cx: &mut Context<MainView>) -> AnyElement {
@@ -461,16 +450,6 @@ fn render_topbar(
     let is_rules_tab = current == RulesTab::Rules;
     let total_rules = view.state.rules.len();
     let total_providers = view.state.providers.len();
-    let (matched, total) = if is_rules_tab {
-        (view.rule_layout.rule_count, total_rules)
-    } else {
-        (view.rule_layout.provider_count, total_providers)
-    };
-    let has_active_filter = if is_rules_tab {
-        view.filters.active(Page::Rules) || view.rule_layout.category_filter.is_some()
-    } else {
-        !view.filters.rules.query.trim().is_empty()
-    };
 
     let tabs = h_flex()
         .id("rules-tab-group")
@@ -527,10 +506,7 @@ fn render_topbar(
         .debug_selector(|| "rules-tab-band".into())
         .items_center()
         .gap_2()
-        .child(tabs)
-        .when(has_active_filter, |row| {
-            row.child(filters::count(matched, total, cx))
-        });
+        .child(tabs);
 
     let refresh_btn = crate::kubai_icons::attach_kubai_button_icon(
         Button::new("refresh-rules")
@@ -1404,7 +1380,14 @@ mod tests {
         assert_eq!(spectrum[0].category, TargetCategory::Proxy);
         assert_eq!(spectrum[0].count, 3);
         assert_eq!(spectrum[0].single_target, None);
-        assert_eq!(spectrum[0].distinct_targets, 2);
+        assert_eq!(
+            segment_tooltip(Lang::ZhCn, &spectrum[0], rules.len()),
+            format!("{} · 3 (50%)", tr(Lang::ZhCn, "rules.spectrum.proxy"))
+        );
+        assert!(
+            !segment_tooltip(Lang::En, &spectrum[0], rules.len()).contains('—'),
+            "spectrum tooltip must omit proxy group names"
+        );
 
         assert_eq!(spectrum[1].category, TargetCategory::Direct);
         assert_eq!(spectrum[1].count, 1);
@@ -1594,6 +1577,12 @@ mod tests {
             let spectrum_after = cx.debug_bounds("rules-spectrum-band").unwrap();
             assert_eq!(kind_after.size.width, kind_before.size.width);
             assert_eq!(target_after.size.width, target_before.size.width);
+            let tab_band = cx.debug_bounds("rules-tab-band").unwrap();
+            let tab_group = cx.debug_bounds("rules-tab-group").unwrap();
+            assert!(
+                (tab_band.size.width - tab_group.size.width).abs() <= px(1.),
+                "rules topbar must not render a filter count pill beside the tab switcher at {window_size:?}: band={tab_band:?}, group={tab_group:?}"
+            );
             assert!(
                 spectrum_after.top() < target_after.bottom()
                     && target_after.top() < spectrum_after.bottom(),

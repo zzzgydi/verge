@@ -1816,6 +1816,10 @@ fn grouped_child_dividers_group_header_metric_order_and_no_filter_clear_button(
             share.right() <= pin.left(),
             "percentage+progress bar must appear to the left of action buttons in {mode:?}: {share:?} vs {pin:?}"
         );
+        assert!(
+            (share.size.width - px(cards::GROUP_SHARE_WIDTH)).abs() <= px(1.),
+            "group share column width must match GROUP_SHARE_WIDTH in {mode:?}: {share:?}"
+        );
 
         for (child_selector, divider_selector) in [
             ("connection-child-c1", "connection-child-divider-c1"),
@@ -1849,6 +1853,62 @@ fn grouped_child_dividers_group_header_metric_order_and_no_filter_clear_button(
     assert!(
         cx.debug_bounds("clear-connections-filter").is_none(),
         "connections filter bar must not render a standalone Clear button"
+    );
+
+    // 3) Secondary filter toolbar controls must all share TOOLBAR_CONTROL_HEIGHT and align vertically.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_connections_sort(ConnectionSortKey::Download, cx);
+        });
+    });
+    cx.run_until_parked();
+    let network = cx
+        .debug_bounds("connections-network")
+        .expect("protocol dropdown must render");
+    for selector in [
+        "connections-outbound-filter",
+        "connections-network",
+        "connections-radar-group-switcher",
+        "connections-expand-all",
+        "connections-sort",
+        "connections-sort-dir",
+        "connections-count",
+        "connections-inspector-toggle",
+    ] {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} must render on secondary toolbar"));
+        assert!(
+            (bounds.size.height - px(metrics::TOOLBAR_CONTROL_HEIGHT)).abs() <= px(1.),
+            "{selector} height {:?} must equal TOOLBAR_CONTROL_HEIGHT ({}px)",
+            bounds.size.height,
+            metrics::TOOLBAR_CONTROL_HEIGHT
+        );
+        assert!(
+            (bounds.top() - network.top()).abs() <= px(1.)
+                && (bounds.bottom() - network.bottom()).abs() <= px(1.),
+            "{selector} must vertically align with protocol dropdown: {bounds:?} vs {network:?}"
+        );
+    }
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_connections_layout(ConnectionLayout::Stream, cx);
+        });
+    });
+    cx.run_until_parked();
+    let stream_network = cx.debug_bounds("connections-network").unwrap();
+    let stream_group = cx
+        .debug_bounds("connections-group-switcher")
+        .expect("stream group switcher must render");
+    assert!(
+        (stream_group.size.height - px(metrics::TOOLBAR_CONTROL_HEIGHT)).abs() <= px(1.),
+        "stream group switcher height {:?} must equal TOOLBAR_CONTROL_HEIGHT",
+        stream_group.size.height
+    );
+    assert!(
+        (stream_group.top() - stream_network.top()).abs() <= px(1.)
+            && (stream_group.bottom() - stream_network.bottom()).abs() <= px(1.),
+        "stream group switcher must vertically align with protocol dropdown: {stream_group:?} vs {stream_network:?}"
     );
 }
 

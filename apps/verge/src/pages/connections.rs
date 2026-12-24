@@ -2017,7 +2017,22 @@ fn render_secondary_toolbar(
                     cx,
                 ))
                 .when(!narrow, |el| {
-                    el.child(filters::count(filtered_count, total_for_tab, cx))
+                    el.child(
+                        h_flex()
+                            .debug_selector(|| "connections-count".into())
+                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .items_center()
+                            .px_2()
+                            .rounded(px(6.))
+                            .bg(cx.theme().muted)
+                            .border_1()
+                            .border_color(cx.theme().border.opacity(0.75))
+                            .text_xs()
+                            .font_medium()
+                            .font_features(appearance::tabular_nums())
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{filtered_count} / {total_for_tab}")),
+                    )
                 })
                 .child(inspector_toggle_button(
                     view.kubai_icons.clone(),
@@ -2043,10 +2058,11 @@ fn outbound_filter_pills(
     ];
     h_flex()
         .id("connections-outbound-filter")
-        .h(px(26.))
+        .debug_selector(|| "connections-outbound-filter".into())
+        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
         .p(px(2.))
         .gap(px(2.))
-        .rounded(px(7.))
+        .rounded(px(8.))
         .bg(cx.theme().muted)
         .border_1()
         .border_color(cx.theme().border)
@@ -2078,7 +2094,7 @@ fn outbound_filter_pills(
                 .xsmall()
                 .h_full()
                 .px_2()
-                .rounded(px(5.))
+                .rounded(px(6.))
                 .border_1()
                 .border_color(gpui_kit::transparent_black())
                 .selected(active)
@@ -2313,10 +2329,11 @@ fn radar_group_switcher(
     ];
     h_flex()
         .id("connections-radar-group-switcher")
-        .h(px(26.))
+        .debug_selector(|| "connections-radar-group-switcher".into())
+        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
         .p(px(2.))
         .gap(px(2.))
-        .rounded(px(7.))
+        .rounded(px(8.))
         .bg(cx.theme().muted)
         .border_1()
         .border_color(cx.theme().border)
@@ -2334,7 +2351,7 @@ fn radar_group_switcher(
                 .label(tr(lang, label_key))
                 .h_full()
                 .px_2()
-                .rounded(px(5.))
+                .rounded(px(6.))
                 .border_1()
                 .border_color(gpui_kit::transparent_black())
                 .selected(active)
@@ -2364,10 +2381,11 @@ fn stream_group_switcher(
     ];
     h_flex()
         .id("connections-group-switcher")
-        .h(px(26.))
+        .debug_selector(|| "connections-group-switcher".into())
+        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
         .p(px(2.))
         .gap(px(2.))
-        .rounded(px(7.))
+        .rounded(px(8.))
         .bg(cx.theme().muted)
         .border_1()
         .border_color(cx.theme().border)
@@ -2388,7 +2406,7 @@ fn stream_group_switcher(
                 .label(tr(lang, label_key))
                 .h_full()
                 .px_2()
-                .rounded(px(5.))
+                .rounded(px(6.))
                 .border_1()
                 .border_color(gpui_kit::transparent_black())
                 .selected(active)
@@ -2439,8 +2457,8 @@ fn inspector_toggle_button(
         Button::new("connections-inspector-toggle")
             .debug_selector(|| "connections-inspector-toggle".into())
             .xsmall()
-            .h(px(26.))
-            .when(narrow, |btn| btn.w(px(26.)))
+            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+            .when(narrow, |btn| btn.w(px(metrics::TOOLBAR_CONTROL_HEIGHT)))
             .outline()
             .selected(open)
             .when(open, |btn| {
@@ -2498,8 +2516,8 @@ fn expand_all_button(
             .debug_selector(|| "connections-expand-all".into())
             .xsmall()
             .outline()
-            .h(px(26.))
-            .w(px(26.))
+            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+            .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
             .tooltip(tip)
             .accessibility_label(tip)
             .on_click(cx.listener(move |view, _, _, cx| {
@@ -2535,7 +2553,7 @@ fn sort_controls(
                     .debug_selector(|| "connections-sort".into())
                     .xsmall()
                     .outline()
-                    .h(px(26.))
+                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                     .tooltip(tr(lang, "connections.sort.label")),
                 icons.clone(),
                 crate::kubai_icons::KubaiIconSlot::Toolbar(
@@ -2575,8 +2593,8 @@ fn sort_controls(
                     .debug_selector(|| "connections-sort-dir".into())
                     .xsmall()
                     .outline()
-                    .h(px(26.))
-                    .w(px(26.))
+                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                    .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                     .icon(if descending {
                         IconName::ArrowDown
                     } else {

@@ -30,6 +30,7 @@ pub const RADAR_GROUP_HEIGHT: f32 = 62.;
 pub const STREAM_GROUP_HEIGHT: f32 = 46.;
 pub const GROUP_CHILD_HEIGHT: f32 = 54.;
 pub const GROUP_CHILD_INDENT: f32 = 32.;
+pub const GROUP_SHARE_WIDTH: f32 = 70.;
 
 #[derive(Clone, Debug)]
 pub enum CardListItem {
@@ -813,7 +814,7 @@ fn render_group_header(
                     el.child(
                         v_flex()
                             .debug_selector(move || format!("connection-group-share-{group_ix}"))
-                            .w(px(88.))
+                            .w(px(GROUP_SHARE_WIDTH))
                             .flex_shrink_0()
                             .gap_1()
                             .items_end()
@@ -827,7 +828,7 @@ fn render_group_header(
                             .child(bandwidth_share_bar(
                                 group.share_ratio,
                                 accent,
-                                Some(88.),
+                                Some(GROUP_SHARE_WIDTH),
                                 cx,
                             )),
                     )
