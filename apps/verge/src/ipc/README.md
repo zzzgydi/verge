@@ -4,13 +4,11 @@
 release or feature revision. Generation **11** adds Tailscale settings and the GUI-only
 connection probe. Older clients reject unknown fields in `CoreNetworkSettings`.
 Restart both the daemon and GUI after updating. Existing network settings load
-with Tailscale disabled. Generation 10 removed the built-in AI commands.
-Generation 9 added AI custom instructions. Generation 8 removed
-the required AI `timeout_seconds` and `max_tool_steps` configuration fields. Old GUI
-and daemon binaries must not mix: fully restart Verge after upgrading. Existing
-on-disk AI settings accept and ignore the retired fields; the next AI save omits
-them and retains the key. Generation 7 removed encrypted-backup commands and
-responses. Do not accept older generations.
+with Tailscale disabled. Generation 10 removed the legacy built-in AI commands; external AI assistants now
+integrate through the local Streamable HTTP + OAuth 2.1 MCP server (see
+`docs/cli-and-mcp.md`). Generation 7 removed encrypted-backup commands and
+responses. Old GUI and daemon binaries must not mix: fully restart Verge after
+upgrading. Do not accept older generations.
 
 The GUI and daemon run separately. A window can reconnect to a daemon left running
 by an earlier build. A changed wire generation fails the handshake so requests
@@ -57,44 +55,3 @@ The GUI preserves its window and drafts after an unexpected EOF, retries the sam
 Each socket session owns its reader, writer, subscriptions and command failure state. GUI requests are bounded to 32 queued/pending items and use nonblocking sends. On disconnect, pending UI operations are cleared and old responses are fenced out; fresh reads and subscriptions replace state. Unconfirmed writes are never replayed. Reopening a loading editor is required after a failed load; an already loaded draft remains editable.
 
 Disk logs use a bounded local socket and writer thread. All GUI/daemon writers lock a shared file before opening and appending to the active log, so rotation cannot strand another writer on an old inode. Current log plus three archives are capped at 2 MiB each. Abrupt process exit may lose the final buffered log bytes.
-
-AI uses the `ai_chat_v1` capability on generation 9. Commands cover configuration,
-provider testing, starting/cancelling a turn, clearing history and querying state.
-Responses identify the operation without echoing the request or its key. Only
-connections that request AI receive AI snapshots; snapshots are coalesced at the
-100 ms daemon tick, revisions suppress stale results, and final state remains
-queryable after reconnection. Disconnect cancels the active turn; the GUI never
-automatically repeats inference. Provider IO and config reads/writes run on a worker. AI keys stay in the local
-`settings.json` file under `ai` and are never returned in snapshots or settings
-exports. Shared settings writes lock and reload the file before updating their
-own fields. The AI worker reads only `settings.json.ai`.
-
-`ai_chat_ux_v2` adds `Retry`, which regenerates the last turn without appending
-a second user question. New GUIs gate this command. `AiSnapshot.operation` and
-per-message evidence are additive, defaulted fields; old snapshots remain readable.
-Provider tests retain chat evidence. Drafts are consumed only after an accepted
-command response; saving and testing are sequenced after successful persistence.
-
-`ChatMessage.reasoning` is an optional, default-empty provider reasoning stream;
-older readers ignore it. It is UI evidence, not next-turn model history.
-`ProviderConfig.system_prompt` defaults to empty and is omitted when empty.
-`ai_custom_prompt_v1` advertises support for saving/appending nonempty custom
-instructions; the GUI rejects such saves when the daemon lacks support instead
-of silently losing them. Although the new prompt defaults to empty on disk, a
-nonempty field is incompatible with generation 8's strict readers, so the wire
-generation advances to 9. Built-in tool
-permissions and confirmation checks do not depend on model instructions.
-
-
-`ai_actions_v1` adds `Approve { id, digest }` and `Dismiss { id }` on generation 7.
-`AiSnapshot.proposals` is additive and defaults to an empty list. The GUI gates
-both commands; the dispatcher rejects confirmation from non-UI actors. Only a
-locally created proposal can be consumed. Its random ID and digest bind the
-operation, parameters, exact candidate, captured state and five-minute expiry;
-consumption is single-use. The provider tool schema exposes proposal preparation,
-never confirmation. Clear, retry, a new turn, provider changes and failed/cancelled
-turns invalidate pending proposals. Reconnection queries their state without
-replaying writes. Diagnostic IO, script compilation and validation run on AI
-workers; confirmed writes use the daemon's serialized config/runtime transaction
-path and report applied, rejected, restored or recovery-failed outcomes. Raw
-compiler/controller errors are not sent to the model or proposal UI.

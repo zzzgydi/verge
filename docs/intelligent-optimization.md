@@ -1,8 +1,10 @@
 # Intelligent optimization
 
-Overview exposes **Check network** and **Optimize** outside the scrolling area.
-The network-check sheet separates results, history and observation preferences.
-Checks and node recovery do not require a model, API key, or kernel modification.
+Overview exposes a unified **Diagnostics** entry point in the fixed topbar and at
+the bottom of the health rail, opening the 450px hairline Diagnostics sheet.
+The sheet separates live findings, history and observation preferences.
+Diagnostics, node recovery, and Smart Failover run locally and deterministically
+without requiring an external model, API key, or kernel modification.
 
 ## Results and next steps
 
@@ -18,8 +20,8 @@ nodes are not reported healthy. History is read-only and explicitly historical.
 
 When probes have not been permitted, **Test nodes** opens a contextual permission
 prompt. **Allow and test now** persists permission and starts the check in one
-daemon command; dismissing the prompt never grants permission. Background settings
-and optional AI consent remain separate from the local result.
+daemon command; dismissing the prompt never grants permission. Background
+observation settings remain separate from the local result.
 Opening comparison brings the group picker and next action to the top, ahead of
 long result lists. Group choice is explicit and resets for a new report or a newly
 opened comparison; a failed node alone does not identify a unique editable group.
@@ -85,26 +87,27 @@ open. Controller APIs have no compare-and-swap, so external controllers can stil
 race the final read/write boundary. Interface addresses do not uniquely identify
 Wi-Fi networks; same-address gateway/AP changes are not comprehensively detected.
 
-## Background and AI
+## Background observation and Smart Failover
 
-Background observation, active probing and automatic model analysis are separate
-opt-ins, all off by default. The daemon checks every 10–20 minutes and, when active
-probes are allowed, rotates through selected nodes, one per run. The background
-cursor survives restarts and daily budget resets; manual checks use a separate
-rotating cursor. Individual reports still mark incomplete coverage, and topology
-changes can change which node comes next. The daemon waits 60 seconds
-after observed interface changes/wake gaps, and can schedule a check after an error
-burst. Budgets of 144 background checks and 10 automatic analyses per UTC day survive
-restart. This release does not issue unattended Selector writes. Automatic groups
-can still react to explicitly permitted probes as described above.
+Background observation, active probing, and Smart Failover are separate opt-ins,
+all off by default. When observation is enabled, the daemon checks every 10–20
+minutes and, when active probes are allowed, rotates through selected nodes, one
+per run. The background cursor survives restarts and daily budget resets; manual
+checks use a separate rotating cursor. Individual reports still mark incomplete
+coverage, and topology changes can change which node comes next. The daemon waits
+60 seconds after observed interface changes/wake gaps, and can schedule a check
+after an error burst. A daily budget of 144 background checks per UTC day survives
+restart. Automatic groups can still react to explicitly permitted probes as
+described above.
 
-Manual AI analysis requires confirmation of the data scope. Automatic analysis uses
-the separately enabled permission only on abnormal reports. Both reuse the provider
-configured on Intelligence, with a 30-second maximum model timeout and no tools.
-Only check codes, states, anonymous per-report node indices, probe timings, outcome
-codes and report timestamps are sent. No node/group names, raw logs, browsing domains
-or configuration are uploaded. Provider fees may apply. Model failure does not erase
-local results, and model output cannot authorize changes.
+When Smart Failover is explicitly enabled in **Settings → Automation**, the daemon
+monitors configured Selector groups using dual-target probes, enforces consecutive
+failure thresholds and cooldown windows, switches only via the verified
+write-and-readback path (auto-rolling back on failed verification), and records
+events that can be reverted from the UI or MCP. If you want an external AI
+assistant to inspect diagnostic reports or assist with troubleshooting, connect it
+through Verge's local Streamable HTTP + OAuth 2.1 MCP server
+([Local CLI & MCP Server](cli-and-mcp.md)).
 
 `optimization.json` stores settings, budgets and up to 24 anonymized reports for
 seven days in the existing app data directory. An unfinished
@@ -124,7 +127,6 @@ MIHOMO_BIN=/path/to/pinned/mihomo MACOSX_DEPLOYMENT_TARGET=15.0 \
   cargo test -p verge optimization_failed_probe_restores_selection_on_pinned_mihomo --locked -- --ignored
 ```
 
-Still future work: per-group unattended delegation, latency hysteresis and cooldown
-policies, comprehensive OS-network/DNS diagnosis, richer historical trends, real
-long-running power/traffic measurements and Jev shadow comparisons. Jev is not a
-dependency of the local health path.
+Still future work: latency hysteresis and expanded cooldown policies,
+comprehensive OS-network/DNS diagnosis, richer historical trends, and
+long-running power/traffic measurements.

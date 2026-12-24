@@ -67,7 +67,7 @@ window is 960 x 640; also review at 1280 x 800. There is no mobile layout or Web
 - Keep the top and left window frame connected. All pages sit inside one rounded
   main content surface, with 8px of frame visible on the right and bottom.
 - One stable sidebar contains Overview, Proxies, Profiles, Rules, Connections,
-  Logs, Intelligence and Settings in that order. Selection uses a quiet tint and
+  Logs, and Settings in that order. Selection uses a quiet tint and
   readable label. Collapsing retains icon alignment and accessible labels.
 - Each page uses the shared single-line `PageHeader`: title left, relevant actions
   right. Filters occupy a separate compact row. Headers stay outside body scrolling.
@@ -95,7 +95,7 @@ screen without scrolling.
    `Direct`, `Offline`, and `—` — never fabricated `0 ms`), and Active
    Connections (with `Mihomo` memory, clickable to Connections). Live `1Hz`
    updates retain bounded telemetry state inside `Telemetry` and
-   `TelemetryKpiStrip` without directly notifying `MainView` (GPUI 0.3.8 still
+   `TelemetryKpiStrip` without directly notifying `MainView` (gpui 0.3.0 still
    walks uncached ancestor views when a child entity repaints, so `MainView`
    keeps Home sync cheap and side-effect-free).
 3. **Band 2 (Middle, `flex_1`, `min_h 220px`, `1px` bottom hairline) — Full-width traffic waveform + integrated `44px` vertical health rail (first-priority vertical compression zone)**:
@@ -152,7 +152,6 @@ screen without scrolling.
 | Rules | Full-bleed `1px` hairline layout inside `content-pane`: fixed topbar (`PageHeader` with match count, search, type/target filters, clear, and Kubai refresh), a segmented R2 switcher separating Routing Rules from Providers (with per-provider update and bounded Update All), a clickable `8px` concentric-radius R3 target spectrum bar (no `overflow_hidden` corner clipping) with synced legend filtering, and a virtualized hairline table with monospaced priority numbers (`#001`), type badges, monospaced payloads, semantic exit pills, full-value tooltips, and clipboard copy with feedback. |
 | Connections | Full-bleed C1 × C3 hairline workbench sharing Overview and Proxies' flush `content-pane` canvas (`1px` `border` dividers, zero nested cards). Fixed three-band header: topbar (title, Active/Closed segmented counts, live search, drag region, three-view switcher for Aggregated Radar / Stream / Table, Kubai Pause/Resume, Close All or Clear Closed), optional full-bleed Pin Route undo banner, compact 4-cell tabular summary strip (live download `chart_1`, live upload `chart_2`, total traffic, Proxy/Direct/Tailscale outbound split), and secondary filter/tool band (All/Proxy/Direct/Tailscale quick-filter pills, protocol filter, Radar/Stream aggregation switcher, sort controls, and Inspector toggle). Master-Detail body pairs a virtualized list (C3 Aggregated Radar by domain/chain/process with `2.5px` semantic left rails and concentric rounded bandwidth share bars, C1 Connection Stream with optional domain/chain grouping, or full-bleed `DataTable` preserving user column widths and sorting) with a collapsible `296px` right live inspector supporting Group Aggregate and Single Connection views, safe selection fallback, smooth interruptible collapse/expand (`reduce_motion` and 0-frame idle convergence), and automatic fallback to the details Sheet below `840px` content width (`960 x 640` with expanded sidebar). |
 | Logs | Full-bleed unified `content-pane` surface divided by `1px` hairlines: fixed `PageHeader` topbar (title, match count, include/exclude search, clear), fixed quick-filter level pill strip with live tabular counts and semantic dots (`All`, `Problems`, `ERROR`, `WARNING`, `INFO`, `DEBUG`, plus dynamic extra levels), virtualized two-axis monospace log stream with `1px` row hairlines, `2.5px` left severity accents for error/warning, line numbers, level capsules and zero inline copy buttons. Clicking an unselected row smoothly slides open a `312px` right inspector drawer (`240px` overlay below `760px` content width; `180ms` ease-out open / `140ms` close, interruptible, 0% idle CPU, respecting reduced motion, window blur and page switch) showing structured metadata when parsed cleanly, wrapped selectable monospace payload, and a fixed bottom `Copy full log` action; clicking the selected row again smoothly closes the drawer. |
-| Intelligence | A bounded reading column, restrained welcome actions and a stable composer. Assistant text has no enclosing card; user messages and confirmation groups use subtle grouping. Keep reasoning separate, Stop visible, and changes explicitly confirmed. |
 | Settings | Full-bleed S1 hairline workspace sharing the flush `content-pane` canvas (`1px` `border` dividers, zero nested cards): fixed `56px` `PageHeader` topbar with real-time cross-category search and inline match highlighting; `192px` left navigation rail with 7 pure Kubai Line icon + label entries (`General`, `Network`, `Tailscale`, `Automation`, `MCP`, `Updates`, `System` — no secondary group headers or trailing status badges) using a `3px` primary left rail + `group_box` active fill (folding to a compact horizontal scrollable strip below `760px` content width); right scrollable frameless hairline stream where each section pairs a `group_box` header band (`title` + 1-line subtitle) with `1px` hairline rows (`label` + plain description left, `28px`-aligned `Switch` / `Segmented` / `Input` / `Button` controls right, subtle hover fill, and right/bottom scroll clearance). |
 
 Sheets and dialogs follow the same palette, typography and radii. Reuse GPUI Kit
@@ -167,7 +166,7 @@ controls and Root-owned overlay behavior. Do not duplicate global overlay layers
 - Normal text meets WCAG AA 4.5:1 on normal, selected, hovered and pressed surfaces.
   Selection and status cannot rely on color alone. Keep visible keyboard focus,
   tooltips for truncated values, and accessible names on icon-only actions.
-- Preserve Command-1 through Command-8 navigation, Command-R refresh, proxy arrow
+- Preserve Command-1 through Command-7 and Command-, navigation, Command-R refresh, proxy arrow
   navigation, Enter/Space actions and Command-C copy. Respect reduced motion;
   never animate changing traffic numbers or page layouts for decoration.
 - Hover must preserve selection. Incoming delay values and their semantic colors
@@ -180,7 +179,7 @@ page-specific styling, and do not change business logic to simplify a mockup.
 Keep inputs, scroll handles and feature entities retained; keep lists virtualized.
 Update declared row geometry and hit regions together when dimensions change.
 
-Render the actual GPUI interface, not an HTML approximation. Review all eight pages
+Render the actual GPUI interface, not an HTML approximation. Review all seven pages
 in light and dark themes at both window sizes. Include populated, loading, empty,
 long-name, error and selected states; exercise scrolling, filters, keyboard paths
 and confirmations. Use synthetic preview data without accessing user credentials

@@ -44,7 +44,8 @@ component APIs and platform setup.
   Explicit delay results override snapshot values; a newer test failure supersedes
   an older successful delay. These are latest observations,
   not a new health check. Do not issue backend requests from render.
-- Check Network and Optimize preserve distinct entry points and the independent
+- Overview exposes a unified Diagnostics entry point in the fixed topbar and health
+  rail, opening the 450px hairline Diagnostics Sheet backed by the independent
   report entity. Local checks remain available without probe consent. Active probes
   require opt-in because Mihomo shared health records may affect automatic routing.
 - Reports lead with a specific verdict and next action. Group latest probe results
@@ -54,16 +55,11 @@ component APIs and platform setup.
   and exit-IP impact and require confirmation. Keep errors visible across tabs and
   retain terminal check failures in historical reports. A sole report can be cleared.
 
-## Intelligence And Forms
+## Forms And Settings
 
-- Provider reasoning stays separate from answers: expand while thinking, collapse
-  on the first answer text, and retain manual reopening during subsequent chunks.
-  Providers without reasoning fields get no synthetic reasoning section.
-- Keep Stop visible during reasoning and tool calls. Welcome shortcuts start real
-  requests, preserve drafts and never bypass confirmation of configuration changes.
-- AI settings has a multiline appended system prompt, Restore Default and a fixed
-  Save/Test footer. Other settings use bounded forms and row separators rather than
-  nested cards. Input/action groups fill their control column.
+- Settings uses bounded forms and hairline row separators rather than nested cards.
+- Input/action groups fill their control column and keep validation feedback near
+  affected controls.
 
 ## Validation
 

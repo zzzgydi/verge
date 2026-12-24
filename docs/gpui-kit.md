@@ -43,8 +43,10 @@ compile-guarded stubs under `crates/gpui-fast-stubs/` to avoid an
 those stubs are never compiled into `verge`.
 
 Default features include components and the standard icon assets. Verge's custom
-asset source adds its logo and the selected `RefreshCw` icon, then falls back to `gpui_kit::assets::Assets`; it does
-not register the complete `AllAssets` icon catalog. `test-support` is enabled only
+`Assets` source (`apps/verge/src/assets.rs`) serves `branding/logo.svg` and the
+complete Kubai Line monochrome static SVG icon set (`apps/verge/src/kubai_icons/`),
+resolving all referenced application and component icons to Kubai Line and falling
+back to `gpui_kit::assets::Assets` only for non-overridden paths. `test-support` is enabled only
 for development tests. YAML and JavaScript grammars enable syntax highlighting in
 `EditorState`; declaring a language without its grammar feature renders plain text.
 No JavaScript shell or webview is enabled.
