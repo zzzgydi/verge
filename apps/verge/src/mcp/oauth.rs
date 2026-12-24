@@ -647,17 +647,41 @@ fn render_waiting_page(
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>等待在 Verge 中确认授权 / Waiting for Verge</title>
   <style>
-    :root {{ color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
-    body {{ margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0f1115; color: #eceff4; padding: 24px; }}
-    @media (prefers-color-scheme: light) {{ body {{ background: #f5f6f8; color: #161922; }} .card {{ background: #ffffff; border-color: #e2e5ec; }} .meta {{ border-color: #e2e5ec; background: #fafbfc; }} .fallback {{ background: #2563eb; color: #ffffff; }} }}
-    .card {{ width: 100%; max-width: 460px; background: #171b22; border: 1px solid #2b313d; border-radius: 16px; padding: 24px; box-shadow: 0 18px 48px rgba(0,0,0,0.22); }}
-    h1 {{ margin: 0 0 8px; font-size: 20px; }}
-    p {{ margin: 0 0 14px; font-size: 14px; line-height: 1.55; opacity: 0.86; }}
-    .client {{ font-weight: 600; color: #60a5fa; }}
-    .meta {{ padding: 12px 14px; border: 1px solid #2b313d; border-radius: 10px; background: #1d222b; font-size: 13px; margin: 14px 0 18px; }}
+    :root {{
+      color-scheme: light dark;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --bg: #f3f5fb;
+      --card: #fdfeff;
+      --meta-bg: #eef0f7;
+      --text: #161922;
+      --muted: #5b6478;
+      --accent: #7c3aed;
+      --border: #e2e5ec;
+      --shadow: 0 18px 48px rgba(22, 25, 34, 0.08);
+    }}
+    @media (prefers-color-scheme: dark) {{
+      :root {{
+        --bg: #0f1115;
+        --card: #171b22;
+        --meta-bg: #1d222b;
+        --text: #eceff4;
+        --muted: #9aa4b6;
+        --accent: #a78bfa;
+        --border: #2b313d;
+        --shadow: 0 18px 48px rgba(0, 0, 0, 0.36);
+      }}
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{ margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--text); padding: 24px; }}
+    .card {{ width: 100%; max-width: 460px; background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 24px; box-shadow: var(--shadow); }}
+    h1 {{ margin: 0 0 8px; font-size: 20px; color: var(--text); }}
+    p {{ margin: 0 0 14px; font-size: 14px; line-height: 1.55; color: var(--muted); }}
+    p strong {{ color: var(--text); }}
+    .client {{ font-weight: 600; color: var(--accent); }}
+    .meta {{ padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--meta-bg); color: var(--text); font-size: 13px; margin: 14px 0 18px; }}
     .meta div {{ margin: 4px 0; }}
-    .status {{ font-size: 14px; font-weight: 600; margin-top: 8px; }}
-    .fallback {{ display: none; margin-top: 16px; text-align: center; padding: 10px 14px; border-radius: 10px; background: #2563eb; color: #ffffff; text-decoration: none; font-size: 14px; font-weight: 600; }}
+    .status {{ font-size: 14px; font-weight: 600; margin-top: 8px; color: var(--text); }}
+    .fallback {{ display: none; margin-top: 16px; text-align: center; padding: 10px 14px; border-radius: 10px; background: #7c3aed; color: #ffffff; text-decoration: none; font-size: 14px; font-weight: 600; }}
   </style>
 </head>
 <body>
@@ -810,4 +834,33 @@ fn oauth_error_json(status: StatusCode, error: &str, description: &str) -> HttpB
             "error_description": description
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_waiting_page;
+
+    #[test]
+    fn waiting_page_defaults_to_light_theme_tokens_and_overrides_in_dark_media_query() {
+        let html = render_waiting_page(
+            "req-1",
+            "tok-1",
+            "Test <Client>",
+            &["read:status".to_string(), "write:proxies".to_string()],
+            "nonce-1",
+        );
+
+        assert!(html.contains("--bg: #f3f5fb;"));
+        assert!(html.contains("--card: #fdfeff;"));
+        assert!(html.contains("--meta-bg: #eef0f7;"));
+        assert!(html.contains("--text: #161922;"));
+        assert!(html.contains("@media (prefers-color-scheme: dark)"));
+        assert!(
+            !html.contains("@media (prefers-color-scheme: light)"),
+            "light theme must be the base :root token set rather than an earlier media query"
+        );
+        assert!(html.contains("background: var(--card);"));
+        assert!(html.contains("background: var(--meta-bg);"));
+        assert!(html.contains("Test &lt;Client&gt;"));
+    }
 }

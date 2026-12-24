@@ -138,6 +138,10 @@ impl MainView {
             let _observation = &observation;
             let state = draft.read(cx);
             let mut content = v_form()
+                .pl(px(4.))
+                .pr(px(18.))
+                .pt(px(2.))
+                .pb(px(6.))
                 .child(
                     div()
                         .p_3()
@@ -186,6 +190,7 @@ impl MainView {
                     .child(
                         h_flex()
                             .justify_end()
+                            .items_center()
                             .gap_2()
                             .child(div().w(px(96.)).child(
                                 Input::new(&state.interval).disabled(!state.settings.guard_enabled),

@@ -713,14 +713,14 @@ fn build_general_section(
                 .description(tr(lang, "settings.reset_default.desc"))
                 .keywords(&["reset", "default", "restore", "重置", "恢复默认"])
                 .child(
-                    h_flex().gap_2().children(
+                    h_flex().flex_wrap().justify_end().gap_2().children(
                         [
                             (
                                 SettingsScope::Appearance,
-                                tr(lang, "settings.scope.appearance"),
+                                tr(lang, "settings.reset.appearance"),
                             ),
-                            (SettingsScope::Network, tr(lang, "settings.scope.network")),
-                            (SettingsScope::System, tr(lang, "settings.scope.system")),
+                            (SettingsScope::Network, tr(lang, "settings.reset.network")),
+                            (SettingsScope::System, tr(lang, "settings.reset.system")),
                         ]
                         .map(|(scope, label)| {
                             Button::new(format!("reset-scope-{scope:?}"))

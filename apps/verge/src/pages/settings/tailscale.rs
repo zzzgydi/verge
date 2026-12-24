@@ -645,20 +645,22 @@ impl MainView {
                 .title(title)
                 .width(rems(30.).to_pixels(window.rem_size()))
                 .child(
-                    dialog_v_form()
-                        .child(
-                            form_field()
-                                .label(tr(lang, "ts.remote.dialog.name"))
-                                .required(true)
-                                .child(Input::new(&name_input)),
-                        )
-                        .child(
-                            form_field()
-                                .label(tr(lang, "ts.target"))
-                                .required(true)
-                                .description(tr(lang, "ts.target_hint"))
-                                .child(Input::new(&addr_input)),
-                        ),
+                    div().px(px(4.)).py(px(2.)).child(
+                        dialog_v_form()
+                            .child(
+                                form_field()
+                                    .label(tr(lang, "ts.remote.dialog.name"))
+                                    .required(true)
+                                    .child(Input::new(&name_input)),
+                            )
+                            .child(
+                                form_field()
+                                    .label(tr(lang, "ts.target"))
+                                    .required(true)
+                                    .description(tr(lang, "ts.target_hint"))
+                                    .child(Input::new(&addr_input)),
+                            ),
+                    ),
                 )
                 .footer(
                     h_flex()

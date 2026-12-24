@@ -44,6 +44,8 @@ impl MainView {
             let content =
                 if dns {
                     v_form()
+                        .px(px(4.))
+                        .py(px(4.))
                         .child(
                             field().label(tr(lang, "network.dns")).child(
                                 div()
@@ -65,6 +67,8 @@ impl MainView {
                         .child(Textarea::new(&state.dns).h(px(240.)))
                 } else {
                     v_form()
+                        .px(px(4.))
+                        .py(px(4.))
                         .child(
                             field().label(tr(lang, "network.controller.enable")).child(
                                 Switch::new("dialog-controller-enabled")
@@ -196,6 +200,8 @@ fn copy_input(
 ) -> impl IntoElement {
     let copy = input.clone();
     h_flex()
+        .w_full()
+        .items_center()
         .gap_2()
         .child(Input::new(input).disabled(disabled))
         .child(

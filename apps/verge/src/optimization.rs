@@ -15,7 +15,8 @@ pub(crate) fn run_readonly_check(context: &checks::Context) -> Result<Report, Ap
 pub(crate) use checks::proxy_severity;
 pub use failover::{
     DEFAULT_COOLDOWN_SECS, DEFAULT_FAILURE_THRESHOLD, FailoverEvent, FailoverPolicy,
-    MAX_COOLDOWN_SECS, MAX_FAILURE_THRESHOLD, MIN_COOLDOWN_SECS, MIN_FAILURE_THRESHOLD,
+    MAX_COOLDOWN_SECS, MAX_FAILURE_THRESHOLD, MAX_TARGET_GROUPS, MIN_COOLDOWN_SECS,
+    MIN_FAILURE_THRESHOLD,
 };
 pub use service::Service;
 

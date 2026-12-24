@@ -8,7 +8,7 @@ use crate::{
     view::MainView,
 };
 use gpui_kit::component::{
-    Disableable as _, IconName, Sizable as _, WindowExt as _,
+    Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState},
@@ -177,6 +177,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
             ),
     );
     let owner = cx.entity();
+    let current_log_level = settings.log_level.clone();
     section = section.row(
         field()
             .label(tr(lang, "network.log"))
@@ -186,29 +187,33 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                     Button::new("core-log-level")
                         .small()
                         .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
-                        .label(settings.log_level.clone())
-                        .icon(IconName::ChevronDown)
                         .outline()
+                        .dropdown_caret(true)
+                        .label(settings.log_level.clone())
                         .disabled(busy)
                         .dropdown_menu(move |menu, _, _| {
                             let mut menu = menu;
                             for level in ["silent", "error", "warning", "info", "debug"] {
                                 let owner = owner.clone();
-                                menu = menu.item(PopupMenuItem::new(level).on_click(
-                                    move |_, _, cx| {
-                                        owner.update(cx, |this, cx| {
-                                            if let Some(mut settings) =
-                                                this.state.core_network_settings.clone()
-                                            {
-                                                settings.log_level = level.into();
-                                                this.dispatch(
-                                                    UiAction::UpdateCoreNetworkSettings(settings),
-                                                    cx,
-                                                );
-                                            }
-                                        });
-                                    },
-                                ));
+                                let checked = current_log_level == level;
+                                menu =
+                                    menu.item(PopupMenuItem::new(level).checked(checked).on_click(
+                                        move |_, _, cx| {
+                                            owner.update(cx, |this, cx| {
+                                                if let Some(mut settings) =
+                                                    this.state.core_network_settings.clone()
+                                                {
+                                                    settings.log_level = level.into();
+                                                    this.dispatch(
+                                                        UiAction::UpdateCoreNetworkSettings(
+                                                            settings,
+                                                        ),
+                                                        cx,
+                                                    );
+                                                }
+                                            });
+                                        },
+                                    ));
                             }
                             menu
                         }),
@@ -216,9 +221,11 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
             ),
     );
     let proxy_env = resolve_proxy_env_command(view.state.runtime_settings.as_ref());
-    let proxy_env_tooltip = proxy_env
-        .clone()
-        .unwrap_or_else(|| tr(lang, "proxy_env.unavailable").to_owned());
+    let proxy_env_tooltip = if proxy_env.is_some() {
+        tr(lang, "proxy_env.copy")
+    } else {
+        tr(lang, "proxy_env.unavailable")
+    };
     let copy_env_disabled = busy || proxy_env.is_none();
     section = section.row(
         field()
@@ -239,6 +246,27 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                     .justify_end()
                     .items_center()
                     .gap_2()
+                    .child(
+                        Button::new("copy-proxy-env")
+                            .debug_selector(|| "copy-proxy-env".to_string())
+                            .small()
+                            .w(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .icon(IconName::Copy)
+                            .accessibility_label(tr(lang, "proxy_env.copy"))
+                            .tooltip(proxy_env_tooltip)
+                            .outline()
+                            .disabled(copy_env_disabled)
+                            .on_click(move |_, window, cx| {
+                                if let Some(command) = proxy_env.clone() {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(command));
+                                    window.push_notification(
+                                        Notification::success(tr(lang, "proxy_env.copied")),
+                                        cx,
+                                    );
+                                }
+                            }),
+                    )
                     .child(div().w(px(84.)).flex_shrink_0().child(gpui_kit::Styled::h(
                         Input::new(&view.network_form.port).small().disabled(busy),
                         px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT),
@@ -279,31 +307,15 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                                     ),
                                 }
                             })),
-                    )
-                    .child(
-                        Button::new("copy-proxy-env")
-                            .debug_selector(|| "copy-proxy-env".to_string())
-                            .small()
-                            .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .icon(IconName::Copy)
-                            .label(tr(lang, "proxy_env.copy"))
-                            .accessibility_label(tr(lang, "proxy_env.copy"))
-                            .tooltip(proxy_env_tooltip)
-                            .outline()
-                            .disabled(copy_env_disabled)
-                            .on_click(move |_, window, cx| {
-                                if let Some(command) = proxy_env.clone() {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(command));
-                                    window.push_notification(
-                                        Notification::success(tr(lang, "proxy_env.copied")),
-                                        cx,
-                                    );
-                                }
-                            }),
                     ),
             ),
     );
     let controller = settings.external_controller;
+    let controller_label = if controller.enabled {
+        controller.address
+    } else {
+        tr(lang, "network.disabled").to_owned()
+    };
     section = section.row(
         field()
             .label(tr(lang, "network.controller"))
@@ -314,12 +326,14 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                     Button::new("external-controller-options")
                         .small()
                         .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
-                        .label(if controller.enabled {
-                            controller.address
-                        } else {
-                            tr(lang, "network.disabled").into()
-                        })
-                        .icon(IconName::ChevronRight)
+                        .accessibility_label(controller_label.clone())
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(controller_label)
+                                .child(Icon::new(IconName::ChevronRight).xsmall()),
+                        )
                         .ghost()
                         .disabled(busy)
                         .on_click(cx.listener(|this, _, window, cx| {
