@@ -115,10 +115,10 @@ pub enum ConnectionSortKey {
     Process,
     Rule,
     Chains,
-    DownloadRate,
     UploadRate,
-    Download,
+    DownloadRate,
     Upload,
+    Download,
     Start,
     Target,
 }
@@ -131,10 +131,10 @@ impl ConnectionSortKey {
         Self::Process,
         Self::Rule,
         Self::Chains,
-        Self::DownloadRate,
         Self::UploadRate,
-        Self::Download,
+        Self::DownloadRate,
         Self::Upload,
+        Self::Download,
         Self::Start,
         Self::Default,
     ];
@@ -1058,6 +1058,47 @@ impl ConnectionsDelegate {
         }
     }
 
+    #[cfg(test)]
+    pub fn closed_count(&self) -> usize {
+        self.closed.len()
+    }
+
+    #[cfg(test)]
+    pub fn closed_entry_at(&self, index: usize) -> Option<&ClosedConnection> {
+        self.closed.get(index)
+    }
+
+    pub fn seed_closed(&mut self, connections: &[crate::domain::ClosedConnectionEntry]) -> bool {
+        if connections.is_empty() {
+            return false;
+        }
+        let mut existing_ids: HashSet<String> = self
+            .closed
+            .iter()
+            .map(|item| item.connection.id.clone())
+            .collect();
+        let now = chrono::Utc::now().timestamp();
+        let mut added = false;
+        for entry in connections {
+            if existing_ids.insert(entry.connection.id.clone()) {
+                self.closed.push(ClosedConnection {
+                    connection: entry.connection.clone(),
+                    closed_at: entry.closed_at.unwrap_or(now),
+                });
+                added = true;
+            }
+        }
+        if !added {
+            return false;
+        }
+        self.closed.truncate(MAX_CLOSED_CONNECTIONS);
+        if self.tab == ConnectionTab::Closed {
+            self.rebuild_choices();
+            self.rebuild_rows();
+        }
+        true
+    }
+
     pub fn toggle_group(&mut self, key: &str) {
         if !self.expanded_groups.remove(key) {
             self.expanded_groups.insert(key.to_owned());
@@ -1853,9 +1894,9 @@ fn render_summary_strip(
                                 .text_color(cx.theme().muted_foreground)
                                 .truncate()
                                 .child(format!(
-                                    "↓ {} · ↑ {}",
-                                    format::bytes(down_total),
-                                    format::bytes(up_total)
+                                    "↑ {} · ↓ {}",
+                                    format::bytes(up_total),
+                                    format::bytes(down_total)
                                 )),
                         ),
                 ),
@@ -2855,6 +2896,7 @@ impl MainView {
     }
 
     pub fn clear_closed_connections(&mut self, cx: &mut Context<Self>) {
+        self.state.closed_connections.clear();
         self.connections_table.update(cx, |table, cx| {
             table.delegate_mut().clear_closed();
             sync_table_selected_row(table, cx);

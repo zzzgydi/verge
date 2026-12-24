@@ -768,6 +768,8 @@ pub struct UiState {
     /// 最近一条通过实时通道收到的 MCP 写操作记录（供 GUI 轻提示展示）。
     pub latest_mcp_activity: Option<crate::domain::McpAuditEntry>,
     pub connections: Option<Arc<ConnectionSnapshot>>,
+    /// 从 daemon 初始快照加载的近期已关闭连接历史（最新在前）。
+    pub closed_connections: Vec<crate::domain::ClosedConnectionEntry>,
     pub logs: VecDeque<LogEvent>,
     /// Monotonic sequence for incremental log layout, including buffer eviction.
     pub log_revision: u64,

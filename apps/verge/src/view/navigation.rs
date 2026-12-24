@@ -2,6 +2,8 @@ use super::*;
 use crate::kubai_icons::{KubaiIconSlot, KubaiLineIcon, kubai_line_icon};
 use gpui_kit::component::tooltip::Tooltip;
 
+const SIDEBAR_SPARKLINE_SAMPLES: usize = 36;
+
 fn compact_rate(bytes_per_second: u64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = KIB * 1024.0;
@@ -34,6 +36,7 @@ struct RenderedTrafficState {
     tooltip_text: String,
     has_down: bool,
     has_up: bool,
+    sparkline: Vec<(u64, u64)>,
 }
 
 impl Default for RenderedTrafficState {
@@ -48,6 +51,7 @@ impl Default for RenderedTrafficState {
             tooltip_text: String::new(),
             has_down: false,
             has_up: false,
+            sparkline: Vec::new(),
         }
     }
 }
@@ -108,7 +112,7 @@ impl SidebarTrafficStrip {
         };
         let down_full = down_raw.map_or_else(|| "—".into(), crate::format::rate);
         let up_full = up_raw.map_or_else(|| "—".into(), crate::format::rate);
-        let tooltip_text = format!("↓ {down_full} · ↑ {up_full}");
+        let tooltip_text = format!("↑ {up_full} · ↓ {down_full}");
         let (down_text, up_text) = if self.collapsed {
             (
                 down_raw.map_or_else(|| "—".into(), compact_rate),
@@ -116,6 +120,20 @@ impl SidebarTrafficStrip {
             )
         } else {
             (down_full, up_full)
+        };
+        let sparkline = if self.collapsed || offline {
+            Vec::new()
+        } else {
+            let recent = snapshot.recent_samples(SIDEBAR_SPARKLINE_SAMPLES);
+            if recent.iter().all(|&(up, down)| up == 0 && down == 0) {
+                Vec::new()
+            } else if recent.len() < SIDEBAR_SPARKLINE_SAMPLES {
+                let mut padded = vec![(0, 0); SIDEBAR_SPARKLINE_SAMPLES - recent.len()];
+                padded.extend(recent);
+                padded
+            } else {
+                recent
+            }
         };
         RenderedTrafficState {
             visible: self.visible,
@@ -127,6 +145,7 @@ impl SidebarTrafficStrip {
             tooltip_text,
             has_down: down_raw.is_some(),
             has_up: up_raw.is_some(),
+            sparkline,
         }
     }
 
@@ -179,6 +198,11 @@ impl SidebarTrafficStrip {
             self.rendered.offline,
         )
     }
+
+    #[cfg(test)]
+    pub(crate) fn has_sparkline_samples(&self) -> bool {
+        !self.rendered.sparkline.is_empty()
+    }
 }
 
 impl Render for SidebarTrafficStrip {
@@ -202,8 +226,7 @@ impl Render for SidebarTrafficStrip {
         } else {
             cx.theme().muted_foreground
         };
-        let surface = cx.theme().group_box.opacity(if dark { 0.55 } else { 0.65 });
-        let border = cx.theme().border.opacity(if dark { 0.7 } else { 0.8 });
+        let hairline = cx.theme().border.opacity(if dark { 0.65 } else { 0.75 });
 
         if self.rendered.collapsed {
             return v_flex()
@@ -212,41 +235,12 @@ impl Render for SidebarTrafficStrip {
                 .w_full()
                 .overflow_hidden()
                 .px(px(4.))
-                .py(px(6.))
+                .pt(px(8.))
+                .pb(px(2.))
                 .gap(px(3.))
-                .rounded(px(8.))
-                .bg(surface)
-                .border_1()
-                .border_color(border)
+                .border_t_1()
+                .border_color(hairline)
                 .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(10.))
-                                .line_height(px(13.))
-                                .font_semibold()
-                                .text_color(down_accent)
-                                .child("↓"),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(mono.clone())
-                                .font_features(crate::appearance::tabular_nums())
-                                .text_size(px(10.5))
-                                .line_height(px(13.))
-                                .font_medium()
-                                .text_color(down_color)
-                                .child(down_text),
-                        ),
-                )
                 .child(
                     h_flex()
                         .w_full()
@@ -266,7 +260,7 @@ impl Render for SidebarTrafficStrip {
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .font_family(mono)
+                                .font_family(mono.clone())
                                 .font_features(crate::appearance::tabular_nums())
                                 .text_size(px(10.5))
                                 .line_height(px(13.))
@@ -275,106 +269,221 @@ impl Render for SidebarTrafficStrip {
                                 .child(up_text),
                         ),
                 )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.))
+                                .line_height(px(13.))
+                                .font_semibold()
+                                .text_color(down_accent)
+                                .child("↓"),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(mono)
+                                .font_features(crate::appearance::tabular_nums())
+                                .text_size(px(10.5))
+                                .line_height(px(13.))
+                                .font_medium()
+                                .text_color(down_color)
+                                .child(down_text),
+                        ),
+                )
                 .into_any_element();
         }
+
+        let sparkline_samples = self.rendered.sparkline.clone();
+        let baseline_color = cx.theme().border.opacity(if dark { 0.45 } else { 0.6 });
+        let sparkline = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let plot = Bounds::new(
+                    bounds.origin + point(px(1.), px(2.)),
+                    bounds.size - size(px(2.), px(4.)),
+                );
+                if plot.size.width <= px(0.) || plot.size.height <= px(0.) {
+                    return;
+                }
+                if sparkline_samples.len() < 2 {
+                    let mut baseline = PathBuilder::stroke(px(1.));
+                    baseline.move_to(point(plot.left(), plot.bottom()));
+                    baseline.line_to(point(plot.right(), plot.bottom()));
+                    if let Ok(path) = baseline.build() {
+                        window.paint_path(path, baseline_color);
+                    }
+                    return;
+                }
+                let peak = sparkline_samples
+                    .iter()
+                    .map(|&(up, down)| up.max(down))
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
+                let maximum = (peak as f64) * 1.1;
+                let down_values: Vec<f64> = sparkline_samples
+                    .iter()
+                    .map(|&(_, down)| down as f64)
+                    .collect();
+                let up_values: Vec<f64> =
+                    sparkline_samples.iter().map(|&(up, _)| up as f64).collect();
+                let series = [
+                    (&down_values, down_accent, false),
+                    (&up_values, up_accent, true),
+                ];
+                for (values, color, _) in series {
+                    let mut area = PathBuilder::fill();
+                    pages::home::telemetry::chart::curve(
+                        &mut area,
+                        values,
+                        plot,
+                        maximum,
+                        SIDEBAR_SPARKLINE_SAMPLES,
+                        true,
+                    );
+                    if let Ok(path) = area.build() {
+                        let fill = linear_gradient(
+                            180.,
+                            linear_color_stop(color.opacity(if dark { 0.16 } else { 0.10 }), 0.),
+                            linear_color_stop(color.opacity(0.0), 1.),
+                        );
+                        window.paint_path(path, fill);
+                    }
+                }
+                for (values, color, upload) in series {
+                    let mut line = pages::home::telemetry::chart::sparkline_stroke(upload);
+                    pages::home::telemetry::chart::curve(
+                        &mut line,
+                        values,
+                        plot,
+                        maximum,
+                        SIDEBAR_SPARKLINE_SAMPLES,
+                        false,
+                    );
+                    if let Ok(path) = line.build() {
+                        window.paint_path(path, color);
+                    }
+                }
+            },
+        )
+        .size_full();
 
         v_flex()
             .id("sidebar-traffic")
             .debug_selector(|| "sidebar-traffic".into())
             .w_full()
             .overflow_hidden()
-            .px(px(11.))
-            .py(px(8.))
-            .gap(px(5.))
-            .rounded(px(8.))
-            .bg(surface)
-            .border_1()
-            .border_color(border)
+            .px(px(8.))
+            .pt(px(8.))
+            .pb(px(2.))
+            .gap(px(6.))
+            .border_t_1()
+            .border_color(hairline)
             .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
             .child(
-                h_flex()
+                div()
+                    .id("sidebar-traffic-sparkline")
+                    .debug_selector(|| "sidebar-traffic-sparkline".into())
                     .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .items_center()
-                            .gap(px(5.))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .line_height(px(15.))
-                                    .font_semibold()
-                                    .text_color(down_accent)
-                                    .child("↓"),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(11.5))
-                                    .line_height(px(15.))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(tr(lang, "home.download")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .font_family(mono.clone())
-                            .font_features(crate::appearance::tabular_nums())
-                            .text_size(px(11.5))
-                            .line_height(px(15.))
-                            .font_medium()
-                            .text_color(down_color)
-                            .child(down_text),
-                    ),
+                    .h(px(26.))
+                    .child(sparkline),
             )
             .child(
-                h_flex()
+                v_flex()
                     .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
+                    .gap(px(3.))
                     .child(
                         h_flex()
-                            .min_w_0()
+                            .w_full()
                             .items_center()
-                            .gap(px(5.))
+                            .justify_between()
+                            .gap_2()
                             .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .line_height(px(15.))
-                                    .font_semibold()
-                                    .text_color(up_accent)
-                                    .child("↑"),
+                                h_flex()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .line_height(px(15.))
+                                            .font_semibold()
+                                            .text_color(up_accent)
+                                            .child("↑"),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .line_height(px(15.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(tr(lang, "home.upload")),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .min_w_0()
-                                    .truncate()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .font_family(mono.clone())
+                                    .font_features(crate::appearance::tabular_nums())
                                     .text_size(px(11.5))
                                     .line_height(px(15.))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(tr(lang, "home.upload")),
+                                    .font_medium()
+                                    .text_color(up_color)
+                                    .child(up_text),
                             ),
                     )
                     .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .font_family(mono)
-                            .font_features(crate::appearance::tabular_nums())
-                            .text_size(px(11.5))
-                            .line_height(px(15.))
-                            .font_medium()
-                            .text_color(up_color)
-                            .child(up_text),
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .line_height(px(15.))
+                                            .font_semibold()
+                                            .text_color(down_accent)
+                                            .child("↓"),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .line_height(px(15.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(tr(lang, "home.download")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .font_family(mono)
+                                    .font_features(crate::appearance::tabular_nums())
+                                    .text_size(px(11.5))
+                                    .line_height(px(15.))
+                                    .font_medium()
+                                    .text_color(down_color)
+                                    .child(down_text),
+                            ),
                     ),
             )
             .into_any_element()

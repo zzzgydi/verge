@@ -1,6 +1,6 @@
 use gpui_kit::{Bounds, PathBuilder, Pixels, Point, point, px};
 
-pub(super) fn series_stroke(upload: bool) -> PathBuilder {
+pub(crate) fn series_stroke(upload: bool) -> PathBuilder {
     let line = PathBuilder::stroke(px(2.));
     if upload {
         line.dash_array(&[px(6.), px(4.)])
@@ -9,17 +9,32 @@ pub(super) fn series_stroke(upload: bool) -> PathBuilder {
     }
 }
 
-pub(super) fn last_point(
+pub(crate) fn sparkline_stroke(upload: bool) -> PathBuilder {
+    if upload {
+        PathBuilder::stroke(px(1.25)).dash_array(&[px(3.), px(2.5)])
+    } else {
+        PathBuilder::stroke(px(1.4))
+    }
+}
+
+pub(crate) fn last_point_scrolled(
     values: &[f64],
     bounds: Bounds<Pixels>,
     maximum: f64,
     capacity: usize,
+    scroll_progress: f32,
 ) -> Option<Point<Pixels>> {
-    let &last = values.last()?;
     if values.len() < 2 || capacity < 2 {
         return None;
     }
-    let y = bounds.bottom() - bounds.size.height * (last / maximum) as f32;
+    let maximum = maximum.max(1.);
+    let curves = segments(values);
+    let [c0, c1, c2, c3] = *curves.last()?;
+    let u = f64::from(scroll_progress.clamp(0., 1.));
+    let inv = 1. - u;
+    let value =
+        inv.powi(3) * c0 + 3. * inv.powi(2) * u * c1 + 3. * inv * u * u * c2 + u.powi(3) * c3;
+    let y = bounds.bottom() - bounds.size.height * (value / maximum).clamp(0., 1.) as f32;
     Some(point(bounds.right(), y))
 }
 
@@ -96,7 +111,7 @@ fn segments(values: &[f64]) -> Vec<[f64; 4]> {
         .collect()
 }
 
-pub(super) fn curve(
+pub(crate) fn curve(
     path: &mut PathBuilder,
     values: &[f64],
     bounds: Bounds<Pixels>,
@@ -104,11 +119,26 @@ pub(super) fn curve(
     capacity: usize,
     fill: bool,
 ) {
-    if values.len() < 2 {
+    curve_scrolled(path, values, bounds, maximum, capacity, 1., fill);
+}
+
+pub(crate) fn curve_scrolled(
+    path: &mut PathBuilder,
+    values: &[f64],
+    bounds: Bounds<Pixels>,
+    maximum: f64,
+    capacity: usize,
+    scroll_progress: f32,
+    fill: bool,
+) {
+    if values.len() < 2 || capacity < 2 {
         return;
     }
+    let maximum = maximum.max(1.);
+    let scroll = scroll_progress.clamp(0., 1.);
     let step = bounds.size.width / (capacity - 1) as f32;
-    let first_x = bounds.left() + step * (capacity - values.len()) as f32;
+    let last_x = bounds.right() + step * (1. - scroll);
+    let first_x = last_x - step * (values.len() - 1) as f32;
     let y = |value: f64| bounds.bottom() - bounds.size.height * (value / maximum) as f32;
     path.move_to(point(first_x, y(values[0])));
     for (i, controls) in segments(values).into_iter().enumerate() {
@@ -120,7 +150,7 @@ pub(super) fn curve(
         );
     }
     if fill {
-        path.line_to(point(bounds.right(), bounds.bottom()));
+        path.line_to(point(last_x, bounds.bottom()));
         path.line_to(point(first_x, bounds.bottom()));
         path.close();
     }
@@ -135,7 +165,8 @@ pub(super) fn plot_bounds(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Axis, segments};
+    use super::{Axis, last_point_scrolled, segments};
+    use gpui_kit::{Bounds, point, px, size};
 
     #[test]
     fn smooth_curve_preserves_samples_and_never_overshoots() {
@@ -174,5 +205,21 @@ mod tests {
         assert_eq!(axis.unit, "KB/s");
         assert_eq!(axis.label(1.), "50");
         assert_eq!(axis.label(0.5), "25");
+    }
+
+    #[test]
+    fn scrolled_last_point_is_continuous_across_sample_boundaries() {
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(390.), px(100.)));
+        let before = vec![10., 20., 60., 40.];
+        let after = vec![20., 60., 40., 80.];
+        let end_before = last_point_scrolled(&before, bounds, 100., 40, 1.0).unwrap();
+        let start_after = last_point_scrolled(&after, bounds, 100., 40, 0.0).unwrap();
+        let mid_after = last_point_scrolled(&after, bounds, 100., 40, 0.5).unwrap();
+        let end_after = last_point_scrolled(&after, bounds, 100., 40, 1.0).unwrap();
+
+        assert_eq!(end_before.x, bounds.right());
+        assert!((f32::from(end_before.y) - f32::from(start_after.y)).abs() < 1e-4);
+        assert!(mid_after.y < start_after.y && mid_after.y > end_after.y);
+        assert!((f32::from(end_after.y) - 20.0).abs() < 1e-4);
     }
 }

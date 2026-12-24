@@ -76,6 +76,7 @@ pub struct MainView {
     pub optimization_panel: Entity<pages::home::optimization::Panel>,
     pub optimization_overlay: pages::home::optimization::OverlayState,
     pub telemetry: Entity<pages::home::telemetry::Telemetry>,
+    pub traffic_chart: Entity<pages::home::telemetry::TrafficChartView>,
     pub telemetry_kpi: Entity<pages::home::telemetry::TelemetryKpiStrip>,
     pub sidebar_traffic: Entity<navigation::SidebarTrafficStrip>,
     pub pipeline_beam: Entity<pages::home::pipeline_beam::PipelineBeam>,
@@ -210,6 +211,8 @@ impl MainView {
             cx.new(|cx| crate::kubai_icons::KubaiIcons::new(initial_window_active, cx));
         let kubai_icons_subscription = cx.observe(&kubai_icons, |_, _, cx| cx.notify());
         let telemetry = cx.new(|_| pages::home::telemetry::Telemetry::new());
+        let traffic_chart =
+            cx.new(|cx| pages::home::telemetry::TrafficChartView::new(telemetry.clone(), cx));
         let telemetry_kpi = cx.new(|cx| {
             pages::home::telemetry::TelemetryKpiStrip::new(
                 telemetry.clone(),
@@ -341,6 +344,7 @@ impl MainView {
             optimization_panel: cx.new(|_| pages::home::optimization::Panel::default()),
             optimization_overlay,
             telemetry,
+            traffic_chart,
             telemetry_kpi,
             sidebar_traffic,
             pipeline_beam,
@@ -1192,6 +1196,64 @@ impl MainView {
         }
     }
 
+    /// 用守护进程握手快照填充领域态，让首帧即具备完整流量曲线与已关闭连接历史。
+    pub fn apply_initial_snapshot(
+        &mut self,
+        initial: crate::ipc::InitialSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.daemon_capabilities = initial.capabilities;
+        self.state.last_pinned_rule = None;
+        self.script_reconnected(cx);
+        self.state.profiles = initial.profiles;
+        self.state.selected_profile = initial.selected_profile;
+        self.state.application_settings = Some(initial.application_settings);
+        self.state.runtime_settings = initial.runtime_settings;
+        if let Some(enabled) = initial.global_script_enabled {
+            self.profiles_page.script_enabled.insert(None, enabled);
+        }
+        if let Some(id) = self.state.selected_profile.clone()
+            && let Some(enabled) = initial.active_profile_script_enabled
+        {
+            self.profiles_page.script_enabled.insert(Some(id), enabled);
+        }
+        self.state.closed_connections = initial.closed_connections;
+        if !self.state.closed_connections.is_empty() {
+            let closed = self.state.closed_connections.clone();
+            self.connections_table.update(cx, |table, cx| {
+                if table.delegate_mut().seed_closed(&closed) {
+                    pages::connections::sync_table_selected_row(table, cx);
+                    cx.notify();
+                }
+            });
+        }
+        if !initial.traffic_history.is_empty()
+            || initial.traffic_peak_up > 0
+            || initial.traffic_peak_down > 0
+            || initial.traffic_total_up > 0
+            || initial.traffic_total_down > 0
+        {
+            if let Some(last) = initial.traffic_history.last() {
+                self.state.traffic = Some(last.clone());
+            }
+            self.telemetry.update(cx, |telemetry, cx| {
+                telemetry.seed_initial(
+                    &initial.traffic_history,
+                    initial.traffic_peak_up,
+                    initial.traffic_peak_down,
+                    initial.traffic_total_up,
+                    initial.traffic_total_down,
+                    cx,
+                );
+            });
+        }
+        self.sync_theme(window, cx);
+        self.sync_form_inputs(window, cx);
+        self.sync_connections(cx);
+        self.sync_proxies(cx);
+    }
+
     /// 切换页面，并触发该页需要的首批数据加载。
     pub fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
         let changing_page = self.state.page != page;
@@ -1213,6 +1275,9 @@ impl MainView {
         self.optimization_overlay.close(cx.reduce_motion());
         self.pipeline_beam.update(cx, |beam, cx| {
             beam.set_on_home(page == Page::Home, cx);
+        });
+        self.traffic_chart.update(cx, |chart, cx| {
+            chart.set_on_home(page == Page::Home, cx);
         });
         self.telemetry_kpi.update(cx, |kpi, cx| {
             kpi.set_on_home(page == Page::Home, cx);
@@ -1343,6 +1408,9 @@ impl Render for MainView {
         if !is_home {
             self.pipeline_beam.update(cx, |beam, cx| {
                 beam.set_on_home(false, cx);
+            });
+            self.traffic_chart.update(cx, |chart, cx| {
+                chart.set_on_home(false, cx);
             });
             self.telemetry_kpi.update(cx, |kpi, cx| {
                 kpi.set_on_home(false, cx);

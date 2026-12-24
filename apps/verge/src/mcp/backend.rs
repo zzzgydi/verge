@@ -91,6 +91,8 @@ pub struct McpConnectionEntry {
     pub rule: String,
     pub rule_payload: String,
     pub chains: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -100,6 +102,8 @@ pub struct McpConnectionsOutput {
     pub total_connections: usize,
     pub matched_connections: usize,
     pub connections: Vec<McpConnectionEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_connections: Option<Vec<McpConnectionEntry>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -887,6 +891,7 @@ pub trait McpBackend: Send + Sync + 'static {
         host: Option<String>,
         chain: Option<String>,
         limit: usize,
+        include_closed: bool,
     ) -> BoxFutureResult<McpConnectionsOutput>;
     fn rules(&self, query: Option<String>, limit: usize) -> BoxFutureResult<McpRulesOutput>;
     fn rules_summary(&self) -> BoxFutureResult<McpRulesSummaryOutput>;

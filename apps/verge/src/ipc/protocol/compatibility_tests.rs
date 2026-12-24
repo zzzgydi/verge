@@ -206,6 +206,12 @@ fn welcome_handles_optional_capabilities_and_unknown_additions() {
         panic!("expected welcome")
     };
     assert!(initial.capabilities.is_empty());
+    assert!(initial.traffic_history.is_empty());
+    assert_eq!(initial.traffic_peak_up, 0);
+    assert_eq!(initial.traffic_peak_down, 0);
+    assert_eq!(initial.traffic_total_up, 0);
+    assert_eq!(initial.traffic_total_down, 0);
+    assert!(initial.closed_connections.is_empty());
     assert_eq!(
         *initial.application_settings.settings.system_proxy,
         crate::domain::SystemProxySettings::default()

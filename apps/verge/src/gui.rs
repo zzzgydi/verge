@@ -245,27 +245,8 @@ pub fn run() {
                                 if view.state.connection_notice.take().is_some() {
                                     window.push_notification(Notification::info(tr(view.lang(), "connection.recovered")).autohide(false), cx);
                                 }
-                                view.state.daemon_capabilities = initial.capabilities;
-                                view.state.last_pinned_rule = None;
-                                view.script_reconnected(cx);
-                                view.state.profiles = initial.profiles;
-                                view.state.selected_profile = initial.selected_profile;
-                                view.state.application_settings =
-                                    Some(initial.application_settings);
-                                view.state.runtime_settings = initial.runtime_settings;
-                                if let Some(enabled) = initial.global_script_enabled {
-                                    view.profiles_page.script_enabled.insert(None, enabled);
-                                }
-                                if let Some(id) = view.state.selected_profile.clone()
-                                    && let Some(enabled) = initial.active_profile_script_enabled
-                                {
-                                    view.profiles_page.script_enabled.insert(Some(id), enabled);
-                                }
+                                view.apply_initial_snapshot(initial, window, cx);
                                 set_app_menus(view.lang(), cx);
-                                view.sync_theme(window, cx);
-                                view.sync_form_inputs(window, cx);
-                                view.sync_connections(cx);
-                                view.sync_proxies(cx);
                                 // 增量补齐：RefreshHome 同时建立实时订阅，
                                 // 后续变更全部走 Response / RealtimeBatch。
                                 view.refresh_after_connect(cx);

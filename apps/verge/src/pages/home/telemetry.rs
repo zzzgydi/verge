@@ -1,5 +1,5 @@
 //! Bounded realtime telemetry entities updated without directly notifying `MainView`.
-mod chart;
+pub(crate) mod chart;
 use super::number_flow::{NumberFlowState, render_number_flow};
 use crate::appearance::{self, metrics};
 use crate::kubai_icons::{
@@ -16,10 +16,18 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use std::collections::VecDeque;
+use std::time::Duration;
 #[cfg(not(test))]
 use std::time::Instant;
 
 const HISTORY_SAMPLES: usize = 40;
+const HISTORY_BUFFER_CAP: usize = HISTORY_SAMPLES + 1;
+const SAMPLE_INTERVAL_MS: f64 = 1_000.0;
+const SAMPLE_STALE_TIMEOUT_MS: f64 = 1_500.0;
+const FRAME_INTERVAL_MS: u64 = 50;
+const SCALE_UP_DAMPING_LAMBDA: f64 = 10.0;
+const SCALE_DOWN_DAMPING_LAMBDA: f64 = 5.0;
+const SCALE_SETTLE_REL_EPS: f64 = 0.005;
 const MAX_NESTED_ROUTE_DEPTH: usize = 16;
 
 fn is_group_kind(kind: &str) -> bool {
@@ -190,10 +198,16 @@ pub fn format_primary_latency(
 
 pub struct Telemetry {
     history: VecDeque<TrafficEvent>,
+    session_peak_up: u64,
+    session_peak_down: u64,
     memory: Option<MemoryEvent>,
     connections: Option<usize>,
     totals: Option<(u64, u64)>,
     traffic_revision: u64,
+    seed_revision: u64,
+    live_traffic_revision: u64,
+    last_traffic_was_seed: bool,
+    kpi_revision: u64,
     reconnecting: bool,
     language: Lang,
 }
@@ -201,11 +215,17 @@ pub struct Telemetry {
 impl Telemetry {
     pub fn new() -> Self {
         Self {
-            history: VecDeque::new(),
+            history: VecDeque::with_capacity(HISTORY_BUFFER_CAP),
+            session_peak_up: 0,
+            session_peak_down: 0,
             memory: None,
             connections: None,
             totals: None,
             traffic_revision: 0,
+            seed_revision: 0,
+            live_traffic_revision: 0,
+            last_traffic_was_seed: false,
+            kpi_revision: 0,
             reconnecting: false,
             language: Lang::En,
         }
@@ -218,16 +238,74 @@ impl Telemetry {
         }
     }
 
+    pub fn language(&self) -> Lang {
+        self.language
+    }
+
+    pub fn seed_initial(
+        &mut self,
+        history: &[TrafficEvent],
+        peak_up: u64,
+        peak_down: u64,
+        total_up: u64,
+        total_down: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        if peak_up > self.session_peak_up {
+            self.session_peak_up = peak_up;
+            changed = true;
+        }
+        if peak_down > self.session_peak_down {
+            self.session_peak_down = peak_down;
+            changed = true;
+        }
+        if (total_up > 0 || total_down > 0) && self.totals.is_none() {
+            self.totals = Some((total_down, total_up));
+            changed = true;
+        }
+        if !history.is_empty() {
+            self.history.clear();
+            if history.len() >= HISTORY_BUFFER_CAP {
+                let start = history.len() - HISTORY_BUFFER_CAP;
+                self.history.extend(history[start..].iter().cloned());
+            } else {
+                let pad = HISTORY_BUFFER_CAP - history.len();
+                for _ in 0..pad {
+                    self.history.push_back(TrafficEvent { up: 0, down: 0 });
+                }
+                self.history.extend(history.iter().cloned());
+            }
+            for sample in history {
+                self.session_peak_up = self.session_peak_up.max(sample.up);
+                self.session_peak_down = self.session_peak_down.max(sample.down);
+            }
+            self.reconnecting = false;
+            self.traffic_revision = self.traffic_revision.wrapping_add(1);
+            self.seed_revision = self.seed_revision.wrapping_add(1);
+            self.last_traffic_was_seed = true;
+            changed = true;
+        }
+        if changed {
+            self.kpi_revision = self.kpi_revision.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
     pub fn apply(&mut self, events: &[RealtimeEvent], cx: &mut Context<Self>) {
         let mut changed = false;
         for event in events {
             match event {
                 RealtimeEvent::Traffic(traffic) => {
-                    if self.history.len() == HISTORY_SAMPLES {
+                    if self.history.len() == HISTORY_BUFFER_CAP {
                         self.history.pop_front();
                     }
                     self.history.push_back(traffic.clone());
+                    self.session_peak_up = self.session_peak_up.max(traffic.up);
+                    self.session_peak_down = self.session_peak_down.max(traffic.down);
                     self.traffic_revision = self.traffic_revision.wrapping_add(1);
+                    self.live_traffic_revision = self.live_traffic_revision.wrapping_add(1);
+                    self.last_traffic_was_seed = false;
                     self.reconnecting = false;
                     changed = true;
                 }
@@ -250,12 +328,29 @@ impl Telemetry {
             }
         }
         if changed {
+            self.kpi_revision = self.kpi_revision.wrapping_add(1);
             cx.notify();
         }
     }
 
     pub fn traffic_revision(&self) -> u64 {
         self.traffic_revision
+    }
+
+    fn seed_revision(&self) -> u64 {
+        self.seed_revision
+    }
+
+    fn live_traffic_revision(&self) -> u64 {
+        self.live_traffic_revision
+    }
+
+    fn last_traffic_was_seed(&self) -> bool {
+        self.last_traffic_was_seed
+    }
+
+    pub fn kpi_revision(&self) -> u64 {
+        self.kpi_revision
     }
 
     pub fn is_reconnecting(&self) -> bool {
@@ -271,11 +366,50 @@ impl Telemetry {
     }
 
     pub fn download_peak(&self) -> Option<u64> {
-        self.history.iter().map(|sample| sample.down).max()
+        let window_max = self.history.iter().map(|sample| sample.down).max();
+        match window_max {
+            Some(max) => Some(max.max(self.session_peak_down)),
+            None if self.session_peak_down > 0 => Some(self.session_peak_down),
+            None => None,
+        }
     }
 
     pub fn upload_peak(&self) -> Option<u64> {
-        self.history.iter().map(|sample| sample.up).max()
+        let window_max = self.history.iter().map(|sample| sample.up).max();
+        match window_max {
+            Some(max) => Some(max.max(self.session_peak_up)),
+            None if self.session_peak_up > 0 => Some(self.session_peak_up),
+            None => None,
+        }
+    }
+
+    pub(crate) fn recent_samples(&self, max_len: usize) -> Vec<(u64, u64)> {
+        let len = self.history.len();
+        let start = len.saturating_sub(max_len);
+        self.history
+            .iter()
+            .skip(start)
+            .map(|sample| (sample.up, sample.down))
+            .collect()
+    }
+
+    fn visible_peak(&self) -> u64 {
+        self.history
+            .iter()
+            .map(|sample| sample.up.max(sample.down))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn has_nonzero_waveform(&self) -> bool {
+        self.history
+            .iter()
+            .any(|sample| sample.up > 0 || sample.down > 0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_len(&self) -> usize {
+        self.history.len()
     }
 
     pub fn totals(&self) -> Option<(u64, u64)> {
@@ -304,7 +438,7 @@ impl Telemetry {
                 ("unit", axis.unit),
             ],
         );
-        for upload in [false, true] {
+        for upload in [true, false] {
             let values: Vec<_> = self
                 .history
                 .iter()
@@ -342,16 +476,315 @@ impl Telemetry {
     }
 }
 
-impl Render for Telemetry {
+/// 独立的 Home 流量曲线渲染与 20fps 平滑左滑动画实体。
+/// 仅观察 `Telemetry` 的真实样本变化；自身 20fps 定时器只通知本视图重绘，
+/// 绝不唤醒 `Telemetry`、`TelemetryKpiStrip` 或 `SidebarTrafficStrip`。
+pub struct TrafficChartView {
+    telemetry: Entity<Telemetry>,
+    last_seed_revision: u64,
+    last_live_traffic_revision: u64,
+    last_language: Lang,
+    last_reconnecting: bool,
+    on_home: bool,
+    last_sample_at_ms: Option<f64>,
+    last_frame_at_ms: Option<f64>,
+    displayed_maximum: Option<f64>,
+    scroll_timer: Option<Task<()>>,
+    _telemetry_subscription: Subscription,
+    #[cfg(not(test))]
+    epoch: Instant,
+    #[cfg(test)]
+    test_time_ms: f64,
+    #[cfg(test)]
+    scroll_frames_scheduled: usize,
+}
+
+impl TrafficChartView {
+    pub fn new(telemetry: Entity<Telemetry>, cx: &mut Context<Self>) -> Self {
+        let (
+            initial_seed_revision,
+            initial_live_revision,
+            initial_language,
+            initial_reconnecting,
+            initial_displayed_maximum,
+        ) = {
+            let snapshot = telemetry.read(cx);
+            let displayed = (!snapshot.history.is_empty())
+                .then(|| chart::Axis::new(snapshot.visible_peak()).maximum);
+            (
+                snapshot.seed_revision(),
+                snapshot.live_traffic_revision(),
+                snapshot.language(),
+                snapshot.is_reconnecting(),
+                displayed,
+            )
+        };
+        let subscription = cx.observe(&telemetry, |this, telemetry, cx| {
+            let snapshot = telemetry.read(cx);
+            let seed_revision = snapshot.seed_revision();
+            let live_revision = snapshot.live_traffic_revision();
+            let language = snapshot.language();
+            let reconnecting = snapshot.is_reconnecting();
+            let last_was_seed = snapshot.last_traffic_was_seed();
+            let peak = snapshot.visible_peak();
+            let now_ms = this.now_ms();
+            let mut changed = false;
+            if seed_revision != this.last_seed_revision {
+                this.last_seed_revision = seed_revision;
+                this.displayed_maximum = Some(chart::Axis::new(peak).maximum);
+                this.last_sample_at_ms = None;
+                this.last_frame_at_ms = Some(now_ms);
+                this.scroll_timer = None;
+                changed = true;
+            }
+            if live_revision != this.last_live_traffic_revision {
+                this.last_live_traffic_revision = live_revision;
+                if !last_was_seed {
+                    this.last_sample_at_ms = Some(now_ms);
+                }
+                this.scroll_timer = None;
+                changed = true;
+            }
+            if reconnecting != this.last_reconnecting {
+                this.last_reconnecting = reconnecting;
+                if reconnecting {
+                    this.scroll_timer = None;
+                }
+                changed = true;
+            }
+            if language != this.last_language {
+                this.last_language = language;
+                changed = true;
+            }
+            if changed {
+                cx.notify();
+            }
+        });
+        Self {
+            telemetry,
+            last_seed_revision: initial_seed_revision,
+            last_live_traffic_revision: initial_live_revision,
+            last_language: initial_language,
+            last_reconnecting: initial_reconnecting,
+            on_home: true,
+            last_sample_at_ms: None,
+            last_frame_at_ms: None,
+            displayed_maximum: initial_displayed_maximum,
+            scroll_timer: None,
+            _telemetry_subscription: subscription,
+            #[cfg(not(test))]
+            epoch: Instant::now(),
+            #[cfg(test)]
+            test_time_ms: 0.0,
+            #[cfg(test)]
+            scroll_frames_scheduled: 0,
+        }
+    }
+
+    fn now_ms(&self) -> f64 {
+        #[cfg(test)]
+        {
+            self.test_time_ms
+        }
+        #[cfg(not(test))]
+        {
+            self.epoch.elapsed().as_secs_f64() * 1000.0
+        }
+    }
+
+    pub fn set_on_home(&mut self, on_home: bool, cx: &mut Context<Self>) {
+        if self.on_home == on_home {
+            return;
+        }
+        self.on_home = on_home;
+        if !on_home {
+            self.scroll_timer = None;
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn scroll_progress_at(&self, telemetry: &Telemetry, now_ms: f64, reduce_motion: bool) -> f32 {
+        if reduce_motion
+            || telemetry.reconnecting
+            || telemetry.history.len() < 2
+            || !telemetry.has_nonzero_waveform()
+        {
+            return 1.0;
+        }
+        match self.last_sample_at_ms {
+            Some(last_at) => {
+                ((now_ms - last_at).max(0.0) / SAMPLE_INTERVAL_MS).clamp(0.0, 1.0) as f32
+            }
+            None => 1.0,
+        }
+    }
+
+    fn sample_displayed_maximum(
+        &mut self,
+        target_maximum: f64,
+        now_ms: f64,
+        reduce_motion: bool,
+    ) -> f64 {
+        let dt_ms = self
+            .last_frame_at_ms
+            .map(|prev| (now_ms - prev).max(0.0))
+            .unwrap_or(0.0);
+        self.last_frame_at_ms = Some(now_ms);
+        if reduce_motion {
+            self.displayed_maximum = Some(target_maximum);
+            return target_maximum;
+        }
+        let Some(current) = self.displayed_maximum else {
+            self.displayed_maximum = Some(target_maximum);
+            return target_maximum;
+        };
+        let eps = target_maximum.max(1.0) * SCALE_SETTLE_REL_EPS;
+        if (current - target_maximum).abs() <= eps {
+            self.displayed_maximum = Some(target_maximum);
+            return target_maximum;
+        }
+        if dt_ms <= 0.0 {
+            return current;
+        }
+        let lambda = if target_maximum > current {
+            SCALE_UP_DAMPING_LAMBDA
+        } else {
+            SCALE_DOWN_DAMPING_LAMBDA
+        };
+        let alpha = 1.0 - (-lambda * (dt_ms / 1000.0)).exp();
+        let next = current + (target_maximum - current) * alpha;
+        let settled = if (next - target_maximum).abs() <= eps {
+            target_maximum
+        } else {
+            next
+        };
+        self.displayed_maximum = Some(settled);
+        settled
+    }
+
+    fn should_continue_scrolling(
+        &self,
+        telemetry: &Telemetry,
+        now_ms: f64,
+        target_maximum: f64,
+        displayed_maximum: f64,
+        reduce_motion: bool,
+    ) -> bool {
+        if !self.on_home || reduce_motion || telemetry.reconnecting || telemetry.history.len() < 2 {
+            return false;
+        }
+        let Some(last_at) = self.last_sample_at_ms else {
+            return false;
+        };
+        let elapsed = (now_ms - last_at).max(0.0);
+        if elapsed >= SAMPLE_STALE_TIMEOUT_MS {
+            return false;
+        }
+        let eps = target_maximum.max(1.0) * SCALE_SETTLE_REL_EPS;
+        let scale_moving = (displayed_maximum - target_maximum).abs() > eps;
+        let wave_moving = telemetry.has_nonzero_waveform() && elapsed < SAMPLE_INTERVAL_MS;
+        wave_moving || scale_moving
+    }
+
+    fn arm_scroll_timer(&mut self, cx: &mut Context<Self>) {
+        if self.scroll_timer.is_some() {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.scroll_frames_scheduled += 1;
+        }
+        let timer = cx
+            .background_executor()
+            .timer(Duration::from_millis(FRAME_INTERVAL_MS));
+        self.scroll_timer = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |chart, cx| {
+                chart.scroll_timer = None;
+                #[cfg(test)]
+                {
+                    chart.test_time_ms += FRAME_INTERVAL_MS as f64;
+                }
+                if chart.on_home
+                    && !cx.reduce_motion()
+                    && !chart.telemetry.read(cx).is_reconnecting()
+                {
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_test_clock_ms(&mut self, delta_ms: f64) {
+        self.test_time_ms += delta_ms;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_scroll_timer(&self) -> bool {
+        self.scroll_timer.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_frames_scheduled(&self) -> usize {
+        self.scroll_frames_scheduled
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_scroll_progress(&self, reduce_motion: bool, cx: &App) -> f32 {
+        let telemetry = self.telemetry.read(cx);
+        self.scroll_progress_at(telemetry, self.now_ms(), reduce_motion)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn displayed_maximum(&self) -> Option<f64> {
+        self.displayed_maximum
+    }
+}
+
+impl Render for TrafficChartView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let lang = self.language;
-        let axis = chart::Axis::new(
-            self.history
-                .iter()
-                .map(|t| t.up.max(t.down))
-                .max()
-                .unwrap_or(0),
-        );
+        let reduce_motion = cx.reduce_motion();
+        let now_ms = self.now_ms();
+        let (lang, axis, samples, summary, is_empty, scroll_progress) = {
+            let telemetry = self.telemetry.read(cx);
+            let axis = chart::Axis::new(telemetry.visible_peak());
+            let scroll_progress = self.scroll_progress_at(telemetry, now_ms, reduce_motion);
+            let summary = telemetry.chart_summary(&axis);
+            (
+                telemetry.language,
+                axis,
+                telemetry.history.clone(),
+                summary,
+                telemetry.history.is_empty(),
+                scroll_progress,
+            )
+        };
+        let mut displayed_maximum =
+            self.sample_displayed_maximum(axis.maximum, now_ms, reduce_motion);
+        let continue_scrolling = {
+            let telemetry = self.telemetry.read(cx);
+            self.should_continue_scrolling(
+                telemetry,
+                now_ms,
+                axis.maximum,
+                displayed_maximum,
+                reduce_motion,
+            )
+        };
+        if continue_scrolling {
+            self.arm_scroll_timer(cx);
+        } else {
+            self.scroll_timer = None;
+            if self
+                .last_sample_at_ms
+                .is_some_and(|at| (now_ms - at).max(0.0) >= SAMPLE_STALE_TIMEOUT_MS)
+            {
+                self.displayed_maximum = Some(axis.maximum);
+                displayed_maximum = axis.maximum;
+            }
+        }
         let ticks = [1., 0.5, 0.].map(|fraction| axis.label(fraction));
         let tick_width = ticks
             .iter()
@@ -372,8 +805,7 @@ impl Render for Telemetry {
                         + px(2.),
                 )
             });
-        let maximum = axis.maximum;
-        let samples = self.history.clone();
+        let maximum = displayed_maximum;
         let colors = [cx.theme().chart_1, cx.theme().chart_2];
         let dark = cx.theme().is_dark();
         let grid_color = cx.theme().border.opacity(if dark { 0.5 } else { 0.75 });
@@ -403,26 +835,60 @@ impl Render for Telemetry {
                     samples.iter().map(|sample| sample.down as f64).collect(),
                     samples.iter().map(|sample| sample.up as f64).collect(),
                 ];
-                // Paint translucent gradient fills before strokes so neither series obscures the other.
-                for (values, color) in series.iter().zip(colors) {
-                    let mut area = PathBuilder::fill();
-                    chart::curve(&mut area, values, bounds, maximum, HISTORY_SAMPLES, true);
-                    if let Ok(path) = area.build() {
-                        let fill = linear_gradient(
-                            180.,
-                            linear_color_stop(color.opacity(if dark { 0.22 } else { 0.14 }), 0.),
-                            linear_color_stop(color.opacity(0.0), 1.),
+                let curve_mask = Bounds::new(
+                    point(bounds.left(), bounds.top() - px(2.)),
+                    size(bounds.size.width, bounds.size.height + px(4.)),
+                );
+                window.with_content_mask(Some(ContentMask { bounds: curve_mask }), |window| {
+                    // Paint translucent gradient fills before strokes so neither series obscures the other.
+                    for (values, color) in series.iter().zip(colors) {
+                        let mut area = PathBuilder::fill();
+                        chart::curve_scrolled(
+                            &mut area,
+                            values,
+                            bounds,
+                            maximum,
+                            HISTORY_SAMPLES,
+                            scroll_progress,
+                            true,
                         );
-                        window.paint_path(path, fill);
+                        if let Ok(path) = area.build() {
+                            let fill = linear_gradient(
+                                180.,
+                                linear_color_stop(
+                                    color.opacity(if dark { 0.22 } else { 0.14 }),
+                                    0.,
+                                ),
+                                linear_color_stop(color.opacity(0.0), 1.),
+                            );
+                            window.paint_path(path, fill);
+                        }
                     }
-                }
+                    for (index, (values, color)) in series.iter().zip(colors).enumerate() {
+                        let mut line = chart::series_stroke(index == 1);
+                        chart::curve_scrolled(
+                            &mut line,
+                            values,
+                            bounds,
+                            maximum,
+                            HISTORY_SAMPLES,
+                            scroll_progress,
+                            false,
+                        );
+                        if let Ok(path) = line.build() {
+                            window.paint_path(path, color);
+                        }
+                    }
+                });
                 for (index, (values, color)) in series.iter().zip(colors).enumerate() {
-                    let mut line = chart::series_stroke(index == 1);
-                    chart::curve(&mut line, values, bounds, maximum, HISTORY_SAMPLES, false);
-                    if let Ok(path) = line.build() {
-                        window.paint_path(path, color);
-                    }
-                    if let Some(end) = chart::last_point(values, bounds, maximum, HISTORY_SAMPLES) {
+                    let _ = index;
+                    if let Some(end) = chart::last_point_scrolled(
+                        values,
+                        bounds,
+                        maximum,
+                        HISTORY_SAMPLES,
+                        scroll_progress,
+                    ) {
                         let halo = Bounds::new(end - point(px(5.), px(5.)), size(px(10.), px(10.)));
                         window.paint_quad(
                             gpui_kit::fill(halo, color.opacity(0.24)).corner_radii(px(5.)),
@@ -470,7 +936,7 @@ impl Render for Telemetry {
                                 Tooltip::new(tr(lang, "home.chart_scale")).build(window, cx)
                             }),
                     )
-                    .child(h_flex().gap_3().children([false, true].map(|upload| {
+                    .child(h_flex().gap_3().children([true, false].map(|upload| {
                         let color = colors[usize::from(upload)];
                         h_flex()
                             .gap_1()
@@ -504,7 +970,7 @@ impl Render for Telemetry {
                 h_flex()
                     .id("traffic-chart")
                     .role(Role::Image)
-                    .aria_label(self.chart_summary(&axis))
+                    .aria_label(summary)
                     .debug_selector(|| "home-traffic-chart".into())
                     .flex_1()
                     .min_h(px(metrics::OVERVIEW_CHART_MIN_HEIGHT))
@@ -534,7 +1000,7 @@ impl Render for Telemetry {
                             .min_w_0()
                             .h_full()
                             .child(chart)
-                            .when(self.history.is_empty(), |this| {
+                            .when(is_empty, |this| {
                                 this.child(
                                     div()
                                         .absolute()
@@ -565,6 +1031,7 @@ impl Render for Telemetry {
 
 pub struct TelemetryKpiStrip {
     telemetry: Entity<Telemetry>,
+    last_kpi_revision: u64,
     view: WeakEntity<MainView>,
     kubai_icons: Entity<KubaiIcons>,
     lang: Lang,
@@ -593,7 +1060,13 @@ impl TelemetryKpiStrip {
         kubai_icons: Entity<KubaiIcons>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let subscription = cx.observe(&telemetry, |this, _, cx| {
+        let initial_kpi_revision = telemetry.read(cx).kpi_revision();
+        let subscription = cx.observe(&telemetry, |this, telemetry, cx| {
+            let revision = telemetry.read(cx).kpi_revision();
+            if revision == this.last_kpi_revision {
+                return;
+            }
+            this.last_kpi_revision = revision;
             if !this.on_home {
                 this.snap_all();
                 return;
@@ -602,6 +1075,7 @@ impl TelemetryKpiStrip {
         });
         Self {
             telemetry,
+            last_kpi_revision: initial_kpi_revision,
             view,
             kubai_icons,
             lang: Lang::En,
@@ -953,12 +1427,12 @@ impl Render for TelemetryKpiStrip {
                         .w_full()
                         .items_stretch()
                         .child(
-                            download_cell
+                            upload_cell
                                 .border_r_1()
                                 .border_color(hairline)
                                 .test_support(),
                         )
-                        .child(upload_cell.test_support()),
+                        .child(download_cell.test_support()),
                 )
                 .child(
                     h_flex()
@@ -981,13 +1455,13 @@ impl Render for TelemetryKpiStrip {
                 .w_full()
                 .items_stretch()
                 .child(
-                    download_cell
+                    upload_cell
                         .border_r_1()
                         .border_color(hairline)
                         .test_support(),
                 )
                 .child(
-                    upload_cell
+                    download_cell
                         .border_r_1()
                         .border_color(hairline)
                         .test_support(),
@@ -1055,7 +1529,7 @@ fn kpi_cell(
 
 #[cfg(test)]
 mod tests {
-    use super::{HISTORY_SAMPLES, Telemetry};
+    use super::{HISTORY_BUFFER_CAP, Telemetry};
     use crate::domain::{ConnectionSnapshot, RealtimeEvent, TrafficEvent};
     use gpui_kit::{AppContext as _, TestAppContext};
 
@@ -1095,7 +1569,7 @@ mod tests {
                     "第 2 个采样"
                 }));
                 assert!(summary.contains(if lang == Lang::En {
-                    "upload is dashed"
+                    "Upload is dashed"
                 } else {
                     "上传为虚线"
                 }));
@@ -1108,7 +1582,8 @@ mod tests {
         cx.update(gpui_kit::init);
         let (_, cx) = cx.add_window_view(|window, cx| {
             let telemetry = cx.new(|_| Telemetry::new());
-            gpui_kit::component::Root::new(telemetry, window, cx)
+            let chart = cx.new(|cx| super::TrafficChartView::new(telemetry, cx));
+            gpui_kit::component::Root::new(chart, window, cx)
         });
         cx.run_until_parked();
         cx.update(|window, _| {
@@ -1135,9 +1610,98 @@ mod tests {
             for up in 0..10_000 {
                 telemetry.apply(&[RealtimeEvent::Traffic(TrafficEvent { up, down: 0 })], cx);
             }
-            assert_eq!(telemetry.history.len(), HISTORY_SAMPLES);
-            assert_eq!(telemetry.history.front().unwrap().up, 9_960);
+            assert_eq!(telemetry.history.len(), HISTORY_BUFFER_CAP);
+            assert_eq!(telemetry.history.front().unwrap().up, 9_959);
             assert_eq!(telemetry.history.back().unwrap().up, 9_999);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn seed_initial_pads_short_history_and_truncates_long_history(cx: &mut TestAppContext) {
+        let telemetry = cx.new(|_| Telemetry::new());
+        let chart = cx.new(|cx| super::TrafficChartView::new(telemetry.clone(), cx));
+        telemetry.update(cx, |t, cx| {
+            let short = vec![
+                TrafficEvent { up: 100, down: 200 },
+                TrafficEvent { up: 300, down: 400 },
+            ];
+            t.seed_initial(&short, 500, 800, 10_000, 20_000, cx);
+            assert_eq!(t.history_len(), HISTORY_BUFFER_CAP);
+            assert_eq!(t.history.front(), Some(&TrafficEvent { up: 0, down: 0 }));
+            assert_eq!(t.latest_upload(), Some(300));
+            assert_eq!(t.latest_download(), Some(400));
+            assert_eq!(t.upload_peak(), Some(500));
+            assert_eq!(t.download_peak(), Some(800));
+            assert_eq!(t.totals(), Some((20_000, 10_000)));
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(chart.read(cx).current_scroll_progress(false, cx), 1.0);
+        });
+        telemetry.update(cx, |t, cx| {
+            let long: Vec<TrafficEvent> = (0..60)
+                .map(|i| TrafficEvent {
+                    up: i * 10,
+                    down: i * 20,
+                })
+                .collect();
+            t.seed_initial(&long, 999, 1_999, 0, 0, cx);
+            assert_eq!(t.history_len(), HISTORY_BUFFER_CAP);
+            assert_eq!(t.history.front().unwrap().up, 190);
+            assert_eq!(t.history.back().unwrap().up, 590);
+            assert_eq!(t.upload_peak(), Some(999));
+            assert_eq!(t.download_peak(), Some(1_999));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn scroll_progress_is_linear_and_damps_scale_smoothly(cx: &mut TestAppContext) {
+        let telemetry = cx.new(|_| Telemetry::new());
+        let chart = cx.new(|cx| super::TrafficChartView::new(telemetry.clone(), cx));
+        telemetry.update(cx, |t, cx| {
+            t.apply(
+                &[RealtimeEvent::Traffic(TrafficEvent {
+                    up: 1_000,
+                    down: 2_000,
+                })],
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        chart.update(cx, |c, _| c.advance_test_clock_ms(1_000.0));
+        telemetry.update(cx, |t, cx| {
+            t.apply(
+                &[RealtimeEvent::Traffic(TrafficEvent {
+                    up: 10_000,
+                    down: 50_000,
+                })],
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!((chart.read(cx).current_scroll_progress(false, cx) - 0.0).abs() < 1e-6);
+        });
+        chart.update(cx, |c, _| c.advance_test_clock_ms(250.0));
+        cx.update(|cx| {
+            assert!((chart.read(cx).current_scroll_progress(false, cx) - 0.25).abs() < 1e-6);
+        });
+        chart.update(cx, |c, _| c.advance_test_clock_ms(250.0));
+        cx.update(|cx| {
+            assert!((chart.read(cx).current_scroll_progress(false, cx) - 0.5).abs() < 1e-6);
+            assert_eq!(chart.read(cx).current_scroll_progress(true, cx), 1.0);
+        });
+        chart.update(cx, |c, _| c.advance_test_clock_ms(600.0));
+        cx.update(|cx| {
+            assert!((chart.read(cx).current_scroll_progress(false, cx) - 1.0).abs() < 1e-6);
+        });
+        chart.update(cx, |c, _| {
+            let first = c.sample_displayed_maximum(10_000.0, 2_000.0, false);
+            assert_eq!(first, 10_000.0);
+            let mid = c.sample_displayed_maximum(100_000.0, 2_050.0, false);
+            assert!(mid > 10_000.0 && mid < 100_000.0);
+            let snapped = c.sample_displayed_maximum(100_000.0, 2_100.0, true);
+            assert_eq!(snapped, 100_000.0);
         });
     }
 

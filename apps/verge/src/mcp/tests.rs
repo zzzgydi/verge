@@ -155,8 +155,9 @@ impl McpBackend for MockBackend {
     fn connections(
         &self,
         host: Option<String>,
-        _chain: Option<String>,
+        chain: Option<String>,
         limit: usize,
+        include_closed: bool,
     ) -> BoxFutureResult<McpConnectionsOutput> {
         let mut items = vec![
             McpConnectionEntry {
@@ -170,6 +171,7 @@ impl McpBackend for MockBackend {
                 rule: "DOMAIN-SUFFIX".into(),
                 rule_payload: "github.com".into(),
                 chains: vec!["PROXY".into(), "HK-01".into()],
+                closed: false,
             },
             McpConnectionEntry {
                 id: "conn-2".into(),
@@ -182,14 +184,69 @@ impl McpBackend for MockBackend {
                 rule: "MATCH".into(),
                 rule_payload: String::new(),
                 chains: vec!["DIRECT".into()],
+                closed: false,
             },
         ];
-        if let Some(h) = host {
-            let q = h.to_ascii_lowercase();
-            items.retain(|item| item.host.to_ascii_lowercase().contains(&q));
-        }
-        let matched = items.len();
+        let host_q = host.map(|v| v.to_ascii_lowercase());
+        let chain_q = chain.map(|v| v.to_ascii_lowercase());
+        let matches = |item: &McpConnectionEntry| {
+            if let Some(ref q) = host_q
+                && !item.host.to_ascii_lowercase().contains(q)
+                && !item.destination.to_ascii_lowercase().contains(q)
+            {
+                return false;
+            }
+            if let Some(ref c) = chain_q
+                && !item
+                    .chains
+                    .iter()
+                    .any(|entry| entry.to_ascii_lowercase().contains(c))
+            {
+                return false;
+            }
+            true
+        };
+        items.retain(&matches);
+        let active_matched = items.len();
         items.truncate(limit);
+        let remaining_limit = limit.saturating_sub(items.len());
+        let (closed_connections, closed_matched) = if include_closed {
+            let mut closed = vec![
+                McpConnectionEntry {
+                    id: "closed-1".into(),
+                    network: "tcp".into(),
+                    host: "failed.github.com".into(),
+                    destination: "140.82.121.9:443".into(),
+                    upload: 64,
+                    download: 0,
+                    start: "2026-12-23T23:59:58Z".into(),
+                    rule: "DOMAIN-SUFFIX".into(),
+                    rule_payload: "github.com".into(),
+                    chains: vec!["PROXY".into(), "JP-02".into()],
+                    closed: true,
+                },
+                McpConnectionEntry {
+                    id: "closed-2".into(),
+                    network: "udp".into(),
+                    host: "dns.google".into(),
+                    destination: "8.8.8.8:443".into(),
+                    upload: 32,
+                    download: 64,
+                    start: "2026-12-23T23:59:59Z".into(),
+                    rule: "MATCH".into(),
+                    rule_payload: String::new(),
+                    chains: vec!["DIRECT".into()],
+                    closed: true,
+                },
+            ];
+            closed.retain(&matches);
+            let count = closed.len();
+            closed.truncate(remaining_limit);
+            (Some(closed), count)
+        } else {
+            (None, 0)
+        };
+        let matched = active_matched + closed_matched;
         Box::pin(async move {
             Ok(McpConnectionsOutput {
                 upload_total: 640,
@@ -197,6 +254,7 @@ impl McpBackend for MockBackend {
                 total_connections: 2,
                 matched_connections: matched,
                 connections: items,
+                closed_connections,
             })
         })
     }
@@ -1735,6 +1793,89 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     assert_eq!(activities.lock().unwrap().len(), 54);
     let cleared = handle.clear_audit_log();
     assert!(cleared.recent_calls.is_empty());
+
+    handle.shutdown();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn verge_connections_include_closed_is_backward_compatible_and_supports_filters() {
+    let dir = temp_data_dir("mcp-conn-closed");
+    let store = FileMcpStore::open(&dir).unwrap();
+    let backend = Arc::new(MockBackend::new());
+    let mut handle = McpServerHandle::new_for_test(
+        store,
+        Arc::new(|_, _| Err("not used".into())),
+        backend,
+        None,
+        None,
+        None,
+    );
+    let port = handle.start_on_port(0).unwrap();
+    handle
+        .shared_state()
+        .update_settings(McpSettings {
+            enabled: true,
+            port,
+            access_mode: McpAccessMode::ReadOnly,
+            static_token_enabled: true,
+        })
+        .unwrap();
+    let token = handle
+        .shared_state()
+        .ensure_static_token()
+        .unwrap()
+        .expect("static token");
+    let client = http_client();
+
+    // Default call (no include_closed) omits closed_connections and keeps active connections clean.
+    let default_resp = post_mcp(
+        &client,
+        port,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "verge_connections", "arguments": { "host": "github", "limit": 10 } }
+        }),
+    );
+    assert_eq!(default_resp.status(), 200);
+    let default_json = resp_json(default_resp);
+    let default_sc = &default_json["result"]["structuredContent"];
+    assert!(default_sc.get("closed_connections").is_none());
+    assert_eq!(default_sc["connections"].as_array().unwrap().len(), 1);
+    assert!(default_sc["connections"][0].get("closed").is_none());
+
+    // include_closed=true returns filtered closed_connections marked with closed=true.
+    let closed_resp = post_mcp(
+        &client,
+        port,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "verge_connections",
+                "arguments": {
+                    "host": "github",
+                    "chain": "jp-02",
+                    "limit": 5,
+                    "include_closed": true
+                }
+            }
+        }),
+    );
+    assert_eq!(closed_resp.status(), 200);
+    let closed_json = resp_json(closed_resp);
+    let closed_sc = &closed_json["result"]["structuredContent"];
+    assert_eq!(closed_sc["connections"].as_array().unwrap().len(), 0);
+    let closed_items = closed_sc["closed_connections"].as_array().unwrap();
+    assert_eq!(closed_items.len(), 1);
+    assert_eq!(closed_items[0]["id"], "closed-1");
+    assert_eq!(closed_items[0]["host"], "failed.github.com");
+    assert_eq!(closed_items[0]["closed"], true);
 
     handle.shutdown();
     let _ = fs::remove_dir_all(dir);

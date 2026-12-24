@@ -734,6 +734,228 @@ fn daemon_mcp_profiles_redacts_subscription_url_and_merge_apply_blocks_sensitive
 }
 
 #[test]
+fn daemon_sliding_windows_bound_traffic_60s_and_closed_connections_150_and_reset_on_restart() {
+    use crate::domain::{Connection, ConnectionSnapshot, TrafficEvent};
+
+    fn make_conn(id: usize, host: &str, chain: &str) -> Connection {
+        Connection {
+            id: format!("conn-{id}"),
+            network: "tcp".into(),
+            host: host.into(),
+            destination: format!("10.0.0.{}:443", (id % 250) + 1),
+            process: "curl".into(),
+            upload: 100 + id as u64,
+            download: 200 + id as u64,
+            start: "2026-12-24T00:00:00Z".into(),
+            rule: "DOMAIN-SUFFIX".into(),
+            rule_payload: "example.com".into(),
+            chains: vec!["PROXY".into(), chain.into()],
+            ..Default::default()
+        }
+    }
+
+    let (mut backend, dir) = super::tests::test_backend("sliding-windows");
+
+    // 1. 60s traffic sliding window: push 75 samples, keep latest 60, track peak and totals.
+    for i in 1..=75u64 {
+        let up = if i == 5 { 99_999 } else { i * 10 };
+        let down = if i == 10 { 222_222 } else { i * 20 };
+        backend.record_traffic_sample(TrafficEvent { up, down });
+    }
+    let snapshot = backend.initial_snapshot();
+    assert_eq!(snapshot.traffic_history.len(), super::TRAFFIC_HISTORY_CAP);
+    assert_eq!(snapshot.traffic_history.first().unwrap().up, 160);
+    assert_eq!(snapshot.traffic_history.last().unwrap().up, 750);
+    assert_eq!(snapshot.traffic_peak_up, 99_999);
+    assert_eq!(snapshot.traffic_peak_down, 222_222);
+    // Totals come strictly from authoritative /connections snapshots, never double-counted with /traffic.
+    assert_eq!(snapshot.traffic_total_up, 0);
+    assert_eq!(snapshot.traffic_total_down, 0);
+
+    // 2. 150 closed connections sliding window via consecutive snapshot diffs (newest first).
+    for batch in 0..160usize {
+        let active = vec![make_conn(batch, &format!("h{batch}.example.com"), "HK-01")];
+        backend.record_connections_snapshot(&ConnectionSnapshot {
+            connection_count: active.len(),
+            connections: active,
+            download_total: (batch as u64 + 1) * 1_000,
+            upload_total: (batch as u64 + 1) * 500,
+        });
+    }
+    // Close the final active connection (159) as well.
+    backend.record_connections_snapshot(&ConnectionSnapshot {
+        connection_count: 0,
+        connections: Vec::new(),
+        download_total: 200_000,
+        upload_total: 100_000,
+    });
+    // Additional /traffic samples after /connections must NOT double-add onto cumulative totals.
+    backend.record_traffic_sample(TrafficEvent {
+        up: 5_000,
+        down: 12_000,
+    });
+    let snapshot = backend.initial_snapshot();
+    assert_eq!(snapshot.traffic_total_up, 100_000);
+    assert_eq!(snapshot.traffic_total_down, 200_000);
+    assert_eq!(
+        snapshot.closed_connections.len(),
+        super::CLOSED_CONNECTIONS_CAP
+    );
+    assert_eq!(snapshot.closed_connections[0].connection.id, "conn-159");
+    assert!(
+        snapshot.closed_connections[0]
+            .closed_at
+            .is_some_and(|ts| ts > 0)
+    );
+    assert_eq!(snapshot.closed_connections[149].connection.id, "conn-10");
+
+    // 3. Core restart resets traffic sliding window, peaks, totals, and active baseline while retaining closed history.
+    backend.reset_core_telemetry();
+    let after_reset = backend.initial_snapshot();
+    assert!(after_reset.traffic_history.is_empty());
+    assert_eq!(after_reset.traffic_peak_up, 0);
+    assert_eq!(after_reset.traffic_peak_down, 0);
+    assert_eq!(after_reset.traffic_total_up, 0);
+    assert_eq!(after_reset.traffic_total_down, 0);
+    assert_eq!(
+        after_reset.closed_connections.len(),
+        super::CLOSED_CONNECTIONS_CAP
+    );
+
+    backend.shutdown();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn mcp_connections_redacts_sensitive_fields_and_enforces_combined_limit() {
+    use crate::domain::{ClosedConnectionEntry, Connection, ConnectionSnapshot};
+
+    let make_conn = |id: &str, host: &str, dest: &str, payload: &str, chain: &str| Connection {
+        id: id.into(),
+        network: "tcp".into(),
+        host: host.into(),
+        destination: dest.into(),
+        upload: 10,
+        download: 20,
+        start: "2026-12-24T00:00:00Z".into(),
+        rule: "DOMAIN".into(),
+        rule_payload: payload.into(),
+        chains: vec!["PROXY".into(), chain.into()],
+        ..Default::default()
+    };
+
+    let active = vec![
+        make_conn(
+            "a1",
+            "https://sub.example.com/feed?token=topsecret123&ok=1",
+            "alice:hunter2@proxy.example.com:8080",
+            "api.example.com/v1?api_key=leak999",
+            "/Users/alice/bin/app",
+        ),
+        make_conn("a2", "b.example.com", "1.1.1.1:443", "ctrl-sec-42", "HK-01"),
+        make_conn("a3", "c.example.com", "1.1.1.2:443", "example.com", "HK-01"),
+    ];
+    let closed: Vec<ClosedConnectionEntry> = (1..=4)
+        .map(|i| ClosedConnectionEntry {
+            connection: make_conn(
+                &format!("c{i}"),
+                &format!("closed{i}.example.com/sub?secret=closedsec{i}"),
+                "2.2.2.2:443",
+                "example.com",
+                "JP-01",
+            ),
+            closed_at: Some(1_700_000_000 + i as i64),
+        })
+        .collect();
+    let sensitive = vec!["/Users/alice".to_owned()];
+
+    // 1) Shared limit: 3 active + 4 closed with limit=5 -> 3 active + 2 closed = 5 total.
+    let out = super::mcp::build_mcp_connections_output(
+        ConnectionSnapshot {
+            upload_total: 100,
+            download_total: 200,
+            connection_count: active.len(),
+            connections: active.clone(),
+        },
+        closed.clone(),
+        None,
+        None,
+        5,
+        true,
+        "ctrl-sec-42",
+        &sensitive,
+    );
+    let returned_closed = out.closed_connections.as_ref().unwrap();
+    assert_eq!(out.connections.len(), 3);
+    assert_eq!(returned_closed.len(), 2);
+    assert!(out.connections.len() + returned_closed.len() <= 5);
+    assert_eq!(out.matched_connections, 7);
+
+    let serialized = serde_json::to_string(&out).unwrap();
+    for secret in [
+        "topsecret123",
+        "hunter2",
+        "leak999",
+        "ctrl-sec-42",
+        "/Users/alice",
+        "closedsec1",
+        "closedsec2",
+    ] {
+        assert!(
+            !serialized.contains(secret),
+            "MCP connections output leaked sensitive value {secret}: {serialized}"
+        );
+    }
+    assert!(out.connections[0].host.contains("token=[REDACTED]"));
+    assert!(out.connections[0].destination.contains("[REDACTED]@"));
+    assert!(
+        out.connections[0]
+            .rule_payload
+            .contains("api_key=[REDACTED]")
+    );
+
+    // 2) Active fills entire limit (limit=2): closed receives 0 entries so total <= limit.
+    let capped = super::mcp::build_mcp_connections_output(
+        ConnectionSnapshot {
+            upload_total: 100,
+            download_total: 200,
+            connection_count: active.len(),
+            connections: active.clone(),
+        },
+        closed.clone(),
+        None,
+        None,
+        2,
+        true,
+        "ctrl-sec-42",
+        &sensitive,
+    );
+    assert_eq!(capped.connections.len(), 2);
+    assert_eq!(capped.closed_connections.as_ref().unwrap().len(), 0);
+    assert_eq!(capped.matched_connections, 7);
+
+    // 3) Filtering cannot act as an oracle for redacted secret tokens.
+    let oracle = super::mcp::build_mcp_connections_output(
+        ConnectionSnapshot {
+            upload_total: 100,
+            download_total: 200,
+            connection_count: active.len(),
+            connections: active,
+        },
+        closed,
+        Some("topsecret123".into()),
+        None,
+        10,
+        true,
+        "ctrl-sec-42",
+        &sensitive,
+    );
+    assert_eq!(oracle.matched_connections, 0);
+    assert!(oracle.connections.is_empty());
+    assert!(oracle.closed_connections.as_ref().unwrap().is_empty());
+}
+
+#[test]
 fn daemon_mcp_v3_system_proxy_dns_yaml_tailscale_app_settings_and_geodata() {
     let (mut backend, dir) = super::tests::test_backend("mcp-v3-core");
     backend.config.helper_socket = unique_sock("mcp-v3-helper");

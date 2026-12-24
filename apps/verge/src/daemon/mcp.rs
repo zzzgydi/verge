@@ -70,6 +70,7 @@ pub(super) enum DaemonMcpTask {
         host: Option<String>,
         chain: Option<String>,
         limit: usize,
+        include_closed: bool,
         reply: oneshot::Sender<Result<McpConnectionsOutput, AppError>>,
     },
     Rules {
@@ -360,11 +361,13 @@ impl McpBackend for DaemonMcpBackend {
         host: Option<String>,
         chain: Option<String>,
         limit: usize,
+        include_closed: bool,
     ) -> BoxFutureResult<McpConnectionsOutput> {
         self.dispatch(|reply| DaemonMcpTask::Connections {
             host,
             chain,
             limit,
+            include_closed,
             reply,
         })
     }
@@ -863,6 +866,7 @@ pub(super) fn handle_task(
             host,
             chain,
             limit,
+            include_closed,
             reply,
         } => {
             if limit == 0 || limit > MAX_CONNECTIONS_LIMIT {
@@ -877,62 +881,26 @@ pub(super) fn handle_task(
                 return;
             }
             let config = backend.config.clone();
+            let secret = backend.config.secret.clone();
+            let sensitive_values = backend.sensitive_values();
+            let closed_snapshot: Vec<crate::domain::ClosedConnectionEntry> = if include_closed {
+                backend.closed_connections.iter().cloned().collect()
+            } else {
+                Vec::new()
+            };
             thread::spawn(move || {
                 let result = config.build_runtime().and_then(|mut runtime| {
                     let snapshot = runtime.connections()?;
-                    let host_q = host
-                        .as_deref()
-                        .map(|v| v.trim().to_ascii_lowercase())
-                        .filter(|v| !v.is_empty());
-                    let chain_q = chain
-                        .as_deref()
-                        .map(|v| v.trim().to_ascii_lowercase())
-                        .filter(|v| !v.is_empty());
-                    let total_connections =
-                        snapshot.connection_count.max(snapshot.connections.len());
-                    let filtered: Vec<McpConnectionEntry> = snapshot
-                        .connections
-                        .into_iter()
-                        .filter(|conn| {
-                            if let Some(ref h) = host_q {
-                                let ok = conn.host.to_ascii_lowercase().contains(h)
-                                    || conn.destination.to_ascii_lowercase().contains(h);
-                                if !ok {
-                                    return false;
-                                }
-                            }
-                            if let Some(ref c) = chain_q {
-                                let ok = conn
-                                    .chains
-                                    .iter()
-                                    .any(|item| item.to_ascii_lowercase().contains(c));
-                                if !ok {
-                                    return false;
-                                }
-                            }
-                            true
-                        })
-                        .map(|conn| McpConnectionEntry {
-                            id: conn.id,
-                            network: conn.network,
-                            host: conn.host,
-                            destination: conn.destination,
-                            upload: conn.upload,
-                            download: conn.download,
-                            start: conn.start,
-                            rule: conn.rule,
-                            rule_payload: conn.rule_payload,
-                            chains: conn.chains,
-                        })
-                        .collect();
-                    let matched_connections = filtered.len();
-                    Ok(McpConnectionsOutput {
-                        upload_total: snapshot.upload_total,
-                        download_total: snapshot.download_total,
-                        total_connections,
-                        matched_connections,
-                        connections: filtered.into_iter().take(limit).collect(),
-                    })
+                    Ok(build_mcp_connections_output(
+                        snapshot,
+                        closed_snapshot,
+                        host,
+                        chain,
+                        limit,
+                        include_closed,
+                        &secret,
+                        &sensitive_values,
+                    ))
                 });
                 let _ = reply.send(result);
             });
@@ -6077,5 +6045,126 @@ fn parse_geodata_kind(raw: &str) -> Result<(GeoDataKind, &'static str), AppError
                 "unsupported GeoData kind '{other}'; expected 'geoip', 'geosite', or 'country'"
             ),
         )),
+    }
+}
+
+fn redact_connection_field(value: &str, secret: &str, sensitive_refs: &[&str]) -> String {
+    let redacted =
+        crate::application::redact_sensitive_text(value, secret, sensitive_refs).into_owned();
+    if !redacted.contains("://") && (redacted.contains('?') || redacted.contains('@')) {
+        let synthetic = format!("https://{redacted}");
+        if let std::borrow::Cow::Owned(cleaned) =
+            crate::application::redact_sensitive_text(&synthetic, secret, sensitive_refs)
+        {
+            return cleaned
+                .strip_prefix("https://")
+                .unwrap_or(&cleaned)
+                .to_owned();
+        }
+    }
+    redacted
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_mcp_connections_output(
+    snapshot: crate::domain::ConnectionSnapshot,
+    closed_snapshot: Vec<crate::domain::ClosedConnectionEntry>,
+    host: Option<String>,
+    chain: Option<String>,
+    limit: usize,
+    include_closed: bool,
+    secret: &str,
+    sensitive_values: &[String],
+) -> McpConnectionsOutput {
+    let sensitive_refs: Vec<&str> = sensitive_values
+        .iter()
+        .filter(|value| !value.is_empty())
+        .map(String::as_str)
+        .collect();
+    let host_q = host
+        .as_deref()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+    let chain_q = chain
+        .as_deref()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+    let total_connections = snapshot.connection_count.max(snapshot.connections.len());
+    let active_ids: std::collections::HashSet<String> = if include_closed {
+        snapshot
+            .connections
+            .iter()
+            .map(|conn| conn.id.clone())
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+    let to_entry = |conn: crate::domain::Connection, closed: bool| McpConnectionEntry {
+        id: conn.id,
+        network: conn.network,
+        host: redact_connection_field(&conn.host, secret, &sensitive_refs),
+        destination: redact_connection_field(&conn.destination, secret, &sensitive_refs),
+        upload: conn.upload,
+        download: conn.download,
+        start: conn.start,
+        rule: redact_connection_field(&conn.rule, secret, &sensitive_refs),
+        rule_payload: redact_connection_field(&conn.rule_payload, secret, &sensitive_refs),
+        chains: conn
+            .chains
+            .iter()
+            .map(|item| redact_connection_field(item, secret, &sensitive_refs))
+            .collect(),
+        closed,
+    };
+    let matches_filters = |entry: &McpConnectionEntry| {
+        if let Some(ref query) = host_q {
+            let ok = entry.host.to_ascii_lowercase().contains(query)
+                || entry.destination.to_ascii_lowercase().contains(query);
+            if !ok {
+                return false;
+            }
+        }
+        if let Some(ref query) = chain_q {
+            let ok = entry
+                .chains
+                .iter()
+                .any(|item| item.to_ascii_lowercase().contains(query));
+            if !ok {
+                return false;
+            }
+        }
+        true
+    };
+    let active_matched: Vec<McpConnectionEntry> = snapshot
+        .connections
+        .into_iter()
+        .map(|conn| to_entry(conn, false))
+        .filter(&matches_filters)
+        .collect();
+    let active_matched_count = active_matched.len();
+    let connections: Vec<McpConnectionEntry> = active_matched.into_iter().take(limit).collect();
+    let remaining_limit = limit.saturating_sub(connections.len());
+    let (closed_connections, closed_matched_count) = if include_closed {
+        let closed_matched: Vec<McpConnectionEntry> = closed_snapshot
+            .into_iter()
+            .filter(|entry| !active_ids.contains(&entry.connection.id))
+            .map(|entry| to_entry(entry.connection, true))
+            .filter(&matches_filters)
+            .collect();
+        let count = closed_matched.len();
+        (
+            Some(closed_matched.into_iter().take(remaining_limit).collect()),
+            count,
+        )
+    } else {
+        (None, 0)
+    };
+    McpConnectionsOutput {
+        upload_total: snapshot.upload_total,
+        download_total: snapshot.download_total,
+        total_connections,
+        matched_connections: active_matched_count + closed_matched_count,
+        connections,
+        closed_connections,
     }
 }

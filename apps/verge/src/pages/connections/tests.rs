@@ -1227,6 +1227,30 @@ fn toolbar_sort_and_table_header_sort_stay_unified_across_all_columns(cx: &mut T
     let table = cx.update(|_, cx| view.read(cx).connections_table.clone());
 
     // 1) All 8 sortable columns map cleanly between table header sort and ConnectionSortKey.
+    let upload_rate_ix = ConnectionSortKey::ALL
+        .iter()
+        .position(|&key| key == ConnectionSortKey::UploadRate)
+        .unwrap();
+    let download_rate_ix = ConnectionSortKey::ALL
+        .iter()
+        .position(|&key| key == ConnectionSortKey::DownloadRate)
+        .unwrap();
+    let upload_ix = ConnectionSortKey::ALL
+        .iter()
+        .position(|&key| key == ConnectionSortKey::Upload)
+        .unwrap();
+    let download_ix = ConnectionSortKey::ALL
+        .iter()
+        .position(|&key| key == ConnectionSortKey::Download)
+        .unwrap();
+    assert!(
+        upload_rate_ix < download_rate_ix,
+        "UploadRate must precede DownloadRate in sort menu"
+    );
+    assert!(
+        upload_ix < download_ix,
+        "Upload must precede Download in sort menu"
+    );
     for (col_ix, expected_key) in [
         (0usize, ConnectionSortKey::Process),
         (1, ConnectionSortKey::Target),

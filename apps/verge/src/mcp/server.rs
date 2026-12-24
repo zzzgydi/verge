@@ -134,6 +134,9 @@ struct ConnectionsArgs {
     chain: Option<String>,
     /// Maximum number of connections to return (1..=500, default 50).
     limit: Option<usize>,
+    /// Include recently closed connections from daemon memory (default false).
+    #[serde(default)]
+    include_closed: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -512,7 +515,7 @@ fn build_tools() -> Vec<Tool> {
         .annotate(read_annotations("Verge Proxies", false)),
         Tool::new(
             "verge_connections",
-            "List active Mihomo connections with optional host, proxy chain, and limit filters.",
+            "List active Mihomo connections with optional host, proxy chain, limit, and include_closed filters.",
             schema_for_type::<ConnectionsArgs>(),
         )
         .with_output_schema::<McpConnectionsOutput>()
@@ -1299,12 +1302,19 @@ impl VergeMcpHandler {
             "verge_connections" => {
                 let parsed: ConnectionsArgs = parse_args(args)?;
                 let limit = parsed.limit.unwrap_or(DEFAULT_CONNECTIONS_LIMIT);
+                let include_closed = parsed.include_closed.unwrap_or(false);
                 let out = self
                     .backend
-                    .connections(parsed.host, parsed.chain, limit)
+                    .connections(parsed.host, parsed.chain, limit, include_closed)
                     .await?;
                 let count = out.connections.len();
-                Ok((to_json_value(out)?, format!("Listed {count} connections")))
+                let summary = if include_closed {
+                    let closed_count = out.closed_connections.as_ref().map_or(0, Vec::len);
+                    format!("Listed {count} active and {closed_count} closed connections")
+                } else {
+                    format!("Listed {count} connections")
+                };
+                Ok((to_json_value(out)?, summary))
             }
             "verge_rules" => {
                 let parsed: RulesArgs = parse_args(args)?;

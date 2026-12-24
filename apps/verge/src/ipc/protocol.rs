@@ -5,7 +5,8 @@
 //! 订阅、窗口激活、重复实例）与批量实时事件转发。
 
 use crate::domain::{
-    ApplicationSettingsSnapshot, Profile, ProfileId, RealtimeEvent, RuntimeSettings,
+    ApplicationSettingsSnapshot, ClosedConnectionEntry, Profile, ProfileId, RealtimeEvent,
+    RuntimeSettings, TrafficEvent,
 };
 use crate::ui::{UiRequestEnvelope, UiResponseEnvelope};
 use serde::{Deserialize, Serialize};
@@ -87,6 +88,18 @@ pub struct InitialSnapshot {
     pub global_script_enabled: Option<bool>,
     #[serde(default)]
     pub active_profile_script_enabled: Option<bool>,
+    #[serde(default)]
+    pub traffic_history: Vec<TrafficEvent>,
+    #[serde(default)]
+    pub traffic_peak_up: u64,
+    #[serde(default)]
+    pub traffic_peak_down: u64,
+    #[serde(default)]
+    pub traffic_total_up: u64,
+    #[serde(default)]
+    pub traffic_total_down: u64,
+    #[serde(default)]
+    pub closed_connections: Vec<ClosedConnectionEntry>,
 }
 
 impl Default for InitialSnapshot {
@@ -104,6 +117,12 @@ impl Default for InitialSnapshot {
             runtime_settings: None,
             global_script_enabled: None,
             active_profile_script_enabled: None,
+            traffic_history: Vec::new(),
+            traffic_peak_up: 0,
+            traffic_peak_down: 0,
+            traffic_total_up: 0,
+            traffic_total_down: 0,
+            closed_connections: Vec::new(),
         }
     }
 }

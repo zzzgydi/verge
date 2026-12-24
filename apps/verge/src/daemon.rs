@@ -21,9 +21,9 @@ use crate::application::{
 use crate::config::{FileProfileStore, FileSettingsStore, UpdateScheduler, UpdateTrigger};
 use crate::domain::{
     AppCommand, AppCommandOutput, AppCommandResult, AppError, ApplicationSettings,
-    ApplicationSettingsSnapshot, ErrorCode, LogEvent, Profile, RealtimeEvent, RuntimeCommand,
-    RuntimeCommandOutput, RuntimeSettings, SystemProxyCommand, SystemProxyCommandResult,
-    TrafficEvent,
+    ApplicationSettingsSnapshot, ClosedConnectionEntry, Connection, ConnectionSnapshot, ErrorCode,
+    LogEvent, Profile, RealtimeEvent, RuntimeCommand, RuntimeCommandOutput, RuntimeSettings,
+    SystemProxyCommand, SystemProxyCommandResult, TrafficEvent,
 };
 use crate::ipc::{
     ClientMessage, InitialSnapshot, IpcServer, IpcServerEvent, PROTOCOL_VERSION, ServerError,
@@ -43,6 +43,9 @@ use crate::platform::{
     redirect_stderr_to_log,
 };
 use crate::ui::{UiRequest, UiRequestEnvelope, UiResponse, UiResponseEnvelope};
+
+const TRAFFIC_HISTORY_CAP: usize = 60;
+const CLOSED_CONNECTIONS_CAP: usize = 150;
 
 #[derive(Clone)]
 struct BackendConfig {
@@ -231,6 +234,18 @@ struct Backend {
     last_update_poll: Instant,
     /// 最近一次流量事件，用于守护进程托盘速度文字的更新。
     last_traffic: Option<TrafficEvent>,
+    /// 后台持续维护的 60 秒流量滑动窗口，用于 GUI 开窗首帧即满曲线。
+    traffic_history: std::collections::VecDeque<TrafficEvent>,
+    /// 当前内核会话的峰值上传/下载速率（B/s）。
+    traffic_peak_up: u64,
+    traffic_peak_down: u64,
+    /// 当前内核会话的累计上传/下载字节数。
+    traffic_total_up: u64,
+    traffic_total_down: u64,
+    /// 上一帧活跃连接列表，用于轻量 diff 捕捉关窗期间断开的连接。
+    last_active_connections: Vec<Connection>,
+    /// 后台维护的近期已关闭连接滑动窗口（最新在前，上限 150 条）。
+    closed_connections: std::collections::VecDeque<ClosedConnectionEntry>,
     /// 全局快捷键注册同步请求通道（守护主线程消费；测试中 None 表示未接线）。
     hotkey_sync: Option<Sender<Option<String>>>,
     /// 应用自身运行事件的有界缓冲（引擎状态、IPC、错误等），
@@ -333,6 +348,13 @@ impl Backend {
             startup_updates_pending: true,
             last_update_poll: Instant::now(),
             last_traffic: None,
+            traffic_history: std::collections::VecDeque::with_capacity(TRAFFIC_HISTORY_CAP),
+            traffic_peak_up: 0,
+            traffic_peak_down: 0,
+            traffic_total_up: 0,
+            traffic_total_down: 0,
+            last_active_connections: Vec::new(),
+            closed_connections: std::collections::VecDeque::with_capacity(CLOSED_CONNECTIONS_CAP),
             hotkey_sync: None,
             app_log_buffer: std::collections::VecDeque::new(),
             recent_logs: std::collections::VecDeque::new(),
@@ -409,6 +431,7 @@ impl Backend {
         self.supervisor_log_cursor = 0;
         self.last_supervisor_generation = 0;
         self.realtime_logs_for_generation = false;
+        self.reset_core_telemetry();
         self.refresh_sensitive_values();
         self.runtime_error = None;
         self.startup_updates_pending = true;
@@ -445,6 +468,7 @@ impl Backend {
                 errors.extend(failure.cleanup_errors);
             }
         }
+        self.reset_core_telemetry();
         let phase = Instant::now();
         self.profiles.set_tun_device(None);
         if let Some(lease) = self.tun_lease.take()
@@ -2009,6 +2033,61 @@ impl Backend {
         }
     }
 
+    fn reset_core_telemetry(&mut self) {
+        self.last_traffic = None;
+        self.traffic_history.clear();
+        self.traffic_peak_up = 0;
+        self.traffic_peak_down = 0;
+        self.traffic_total_up = 0;
+        self.traffic_total_down = 0;
+        self.last_active_connections.clear();
+    }
+
+    fn record_traffic_sample(&mut self, traffic: TrafficEvent) {
+        self.traffic_peak_up = self.traffic_peak_up.max(traffic.up);
+        self.traffic_peak_down = self.traffic_peak_down.max(traffic.down);
+        if self.traffic_history.len() == TRAFFIC_HISTORY_CAP {
+            self.traffic_history.pop_front();
+        }
+        self.traffic_history.push_back(traffic.clone());
+        self.last_traffic = Some(traffic);
+    }
+
+    fn record_connections_snapshot(&mut self, snapshot: &ConnectionSnapshot) {
+        self.traffic_total_up = snapshot.upload_total;
+        self.traffic_total_down = snapshot.download_total;
+        if !self.last_active_connections.is_empty() {
+            let active_ids: std::collections::HashSet<&str> = snapshot
+                .connections
+                .iter()
+                .map(|conn| conn.id.as_str())
+                .collect();
+            let newly_closed: Vec<Connection> = self
+                .last_active_connections
+                .iter()
+                .filter(|conn| !active_ids.contains(conn.id.as_str()))
+                .cloned()
+                .collect();
+            if !newly_closed.is_empty() {
+                let closed_at = chrono::Utc::now().timestamp();
+                let new_ids: std::collections::HashSet<&str> =
+                    newly_closed.iter().map(|conn| conn.id.as_str()).collect();
+                self.closed_connections
+                    .retain(|existing| !new_ids.contains(existing.connection.id.as_str()));
+                for conn in newly_closed.into_iter().rev() {
+                    self.closed_connections.push_front(ClosedConnectionEntry {
+                        connection: conn,
+                        closed_at: Some(closed_at),
+                    });
+                }
+                while self.closed_connections.len() > CLOSED_CONNECTIONS_CAP {
+                    self.closed_connections.pop_back();
+                }
+            }
+        }
+        self.last_active_connections = snapshot.connections.clone();
+    }
+
     fn sensitive_values(&self) -> Vec<String> {
         let mut sensitive: Vec<String> = env::var("HOME").into_iter().collect();
         for profile in self.profiles.list() {
@@ -2038,15 +2117,20 @@ impl Backend {
     }
 
     fn sync_supervisor_logs(&mut self) {
-        let Some(engine) = &self.engine else {
+        let Some((generation, lines, next_cursor)) = self.engine.as_ref().map(|engine| {
+            let generation = engine.supervisor.generation();
+            let (lines, next_cursor) = engine.supervisor.logs_since(self.supervisor_log_cursor);
+            (generation, lines, next_cursor)
+        }) else {
             return;
         };
-        let generation = engine.supervisor.generation();
         if generation != self.last_supervisor_generation {
+            if self.last_supervisor_generation > 0 {
+                self.reset_core_telemetry();
+            }
             self.last_supervisor_generation = generation;
             self.realtime_logs_for_generation = false;
         }
-        let (lines, next_cursor) = engine.supervisor.logs_since(self.supervisor_log_cursor);
         self.supervisor_log_cursor = next_cursor;
         let realtime_active = self.realtime_logs_for_generation;
         for line in lines {
@@ -2124,7 +2208,9 @@ impl Backend {
                     let mut realtime_logs = Vec::new();
                     for event in &events {
                         if let RealtimeEvent::Traffic(traffic) = event {
-                            self.last_traffic = Some(traffic.clone());
+                            self.record_traffic_sample(traffic.clone());
+                        } else if let RealtimeEvent::Connections(snapshot) = event {
+                            self.record_connections_snapshot(snapshot);
                         } else if let RealtimeEvent::Log(log) = event {
                             realtime_logs.push(log.clone());
                         }
@@ -2179,6 +2265,12 @@ impl Backend {
                 .selected()
                 .and_then(|id| self.profiles.script(Some(id)).ok())
                 .map(|script| script.active.is_some()),
+            traffic_history: self.traffic_history.iter().cloned().collect(),
+            traffic_peak_up: self.traffic_peak_up,
+            traffic_peak_down: self.traffic_peak_down,
+            traffic_total_up: self.traffic_total_up,
+            traffic_total_down: self.traffic_total_down,
+            closed_connections: self.closed_connections.iter().cloned().collect(),
         };
         if self.config.channel.is_dev() {
             snapshot.capabilities.push("dev_instance_v1".into());

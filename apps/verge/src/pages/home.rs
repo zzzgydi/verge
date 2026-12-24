@@ -767,7 +767,7 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
-                .child(view.telemetry.clone()),
+                .child(view.traffic_chart.clone()),
         )
         .child(health_rail(view, hairline, cx));
 
