@@ -734,6 +734,1622 @@ fn daemon_mcp_profiles_redacts_subscription_url_and_merge_apply_blocks_sensitive
 }
 
 #[test]
+fn daemon_mcp_v2_update_yaml_preserves_redacted_credentials_and_rejects_unresolved_placeholders() {
+    let (mut backend, dir) = super::tests::test_backend("mcp-v2-cred-preserve");
+    backend.config.binary = "/usr/bin/true".into();
+
+    let local_id = ProfileId::parse("cred_local").unwrap();
+    let original_yaml = r#"mixed-port: 7897
+mode: rule
+authentication:
+  - "alice:TopSecretAuth999"
+proxies:
+  - name: Existing-Reality
+    type: vless
+    server: 1.2.3.4
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    password: REAL_NODE_PASSWORD_111
+    obfs-password: REAL_OBFS_PW_222
+    auth-str: REAL_AUTH_STR_333
+    reality-opts:
+      public-key: REAL_PUBLIC_KEY_444
+      short-id: REAL_SHORT_ID_555
+proxy-providers:
+  my-sub:
+    type: http
+    url: https://provider.example/sub?token=REAL_PROV_TOK_666
+    header:
+      Authorization:
+        - Bearer REAL_PROV_HDR_777
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - Existing-Reality
+rules:
+  - MATCH,PROXY
+"#;
+    backend
+        .execute_profile(AppCommand::ImportProfile {
+            id: local_id.clone(),
+            name: "Cred Local".into(),
+            yaml: original_yaml.into(),
+            source: ProfileSource::Local,
+            update_policy: UpdatePolicy::Manual,
+        })
+        .unwrap();
+    backend.profiles.select(&local_id).unwrap();
+
+    let socket = unique_sock("mcp-v2-cred-preserve");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let mut tray_state = tray::TrayState::new();
+    let (event_tx, _event_rx) = mpsc::channel();
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            event_tx.clone(),
+        )));
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port: pick_free_port(),
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let token = backend.mcp.snapshot().static_token.expect("static token");
+    let auth = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token)
+        .expect("auth");
+
+    // 1. Read redacted YAML via verge_get_profile_detail.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::GetProfileDetail {
+            profile_id: Some(local_id.as_str().into()),
+            name: None,
+            section: None,
+            max_chars: None,
+            reply: tx,
+        },
+    );
+    let detail = rx.blocking_recv().unwrap().unwrap();
+    for secret in [
+        "TopSecretAuth999",
+        "REAL_NODE_PASSWORD_111",
+        "REAL_OBFS_PW_222",
+        "REAL_AUTH_STR_333",
+        "REAL_PUBLIC_KEY_444",
+        "REAL_SHORT_ID_555",
+        "REAL_PROV_TOK_666",
+        "REAL_PROV_HDR_777",
+    ] {
+        assert!(
+            !detail.yaml.contains(secret),
+            "secret '{secret}' leaked in profile detail: {}",
+            detail.yaml
+        );
+    }
+
+    // 2. Round-trip the redacted YAML with an added rule & new node (real password):
+    // existing node/provider/top-level [REDACTED] values MUST be restored to real credentials!
+    let mut edited: serde_yaml::Value = serde_yaml::from_str(&detail.yaml).unwrap();
+    edited["proxies"]
+        .as_sequence_mut()
+        .unwrap()
+        .push(serde_yaml::from_str(
+            "name: Brand-New-Node\ntype: ss\nserver: 9.9.9.9\nport: 443\ncipher: aes-128-gcm\npassword: NEW_NODE_REAL_PW_888\n",
+        ).unwrap());
+    edited["rules"].as_sequence_mut().unwrap().insert(
+        0,
+        serde_yaml::Value::String("DOMAIN,example.org,DIRECT".into()),
+    );
+    let edited_yaml = serde_yaml::to_string(&edited).unwrap();
+    assert!(edited_yaml.contains("[REDACTED]"));
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateProfileYaml {
+            auth: auth.clone(),
+            profile_id: local_id.as_str().into(),
+            yaml: edited_yaml,
+            allow_remote_overwrite: false,
+            reply: tx,
+        },
+    );
+    let updated = rx.blocking_recv().unwrap().unwrap();
+    assert!(updated.applied);
+
+    let saved_yaml = backend.profiles.yaml(&local_id).unwrap();
+    assert!(
+        !saved_yaml.contains("[REDACTED]"),
+        "placeholder must never be written to disk: {saved_yaml}"
+    );
+    for secret in [
+        "TopSecretAuth999",
+        "11111111-2222-3333-4444-555555555555",
+        "REAL_NODE_PASSWORD_111",
+        "REAL_OBFS_PW_222",
+        "REAL_AUTH_STR_333",
+        "REAL_PUBLIC_KEY_444",
+        "REAL_SHORT_ID_555",
+        "REAL_PROV_TOK_666",
+        "REAL_PROV_HDR_777",
+        "NEW_NODE_REAL_PW_888",
+        "DOMAIN,example.org,DIRECT",
+    ] {
+        assert!(
+            saved_yaml.contains(secret),
+            "expected restored/new value '{secret}' on disk: {saved_yaml}"
+        );
+    }
+
+    // 3. Adding a new/renamed node carrying [REDACTED] MUST be rejected without mutating disk.
+    let mut bad_update: serde_yaml::Value = serde_yaml::from_str(&detail.yaml).unwrap();
+    bad_update["proxies"]
+        .as_sequence_mut()
+        .unwrap()
+        .push(serde_yaml::from_str(
+            "name: Unresolved-Node\ntype: ss\nserver: 8.8.8.8\nport: 443\ncipher: aes-128-gcm\npassword: \"[REDACTED]\"\n",
+        ).unwrap());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateProfileYaml {
+            auth: auth.clone(),
+            profile_id: local_id.as_str().into(),
+            yaml: serde_yaml::to_string(&bad_update).unwrap(),
+            allow_remote_overwrite: false,
+            reply: tx,
+        },
+    );
+    let err = rx.blocking_recv().unwrap().unwrap_err();
+    assert_eq!(err.code, ErrorCode::ValidationFailed);
+    assert!(err.message.contains("Unresolved-Node"));
+    assert_eq!(backend.profiles.yaml(&local_id).unwrap(), saved_yaml);
+
+    // 4. verge_create_local_profile with [REDACTED] MUST also be rejected.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::CreateLocalProfile {
+            auth,
+            name: "Bad New Local".into(),
+            yaml: "mixed-port: 7897\nmode: rule\nproxies:\n  - name: P1\n    type: ss\n    server: 1.1.1.1\n    port: 443\n    cipher: aes-128-gcm\n    password: \"[REDACTED]\"\n".into(),
+            activate: false,
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::ValidationFailed
+    );
+    assert_eq!(backend.profiles.list().len(), 1);
+
+    server.shutdown();
+    backend.shutdown();
+    let _ = fs::remove_file(&socket);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn daemon_mcp_v2_preview_script_blocks_exfiltration_and_has_zero_prod_disk_side_effects() {
+    let (mut backend, dir) = super::tests::test_backend("mcp-v2-preview-exfil-and-isolated");
+    backend.config.binary = "/usr/bin/true".into();
+
+    let profile_id = ProfileId::parse("secret_sub").unwrap();
+    let secret_yaml = r#"mixed-port: 7897
+mode: rule
+authentication:
+  - "admin:EXFIL_AUTH_PASS_111"
+proxies:
+  - name: Secret-Node
+    type: vless
+    server: 1.2.3.4
+    port: 443
+    uuid: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee
+    password: EXFIL_NODE_PW_222
+    obfs-password: EXFIL_OBFS_PW_333
+    private-key: EXFIL_PRIV_KEY_444
+    auth-str: EXFIL_AUTH_STR_555
+    reality-opts:
+      public-key: EXFIL_PUB_KEY_666
+      short-id: EXFIL_SHORT_ID_777
+proxy-providers:
+  sub:
+    type: http
+    url: https://sub.secret.example/dl?token=EXFIL_PROV_TOK_888
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - Secret-Node
+rules:
+  - MATCH,PROXY
+"#;
+    backend
+        .execute_profile(AppCommand::ImportProfile {
+            id: profile_id.clone(),
+            name: "Secret Sub".into(),
+            yaml: secret_yaml.into(),
+            source: ProfileSource::Remote {
+                url: "https://remote.example/sub?token=EXFIL_REMOTE_URL_999".into(),
+            },
+            update_policy: UpdatePolicy::Manual,
+        })
+        .unwrap();
+    backend.profiles.select(&profile_id).unwrap();
+    backend.refresh_sensitive_values();
+
+    // Put a sensitive MergeConfig rule AND a global script containing a tokenized URL.
+    backend
+        .profiles
+        .set_merge_yaml(
+            "rules:\n  - key: authentication\n    op: override\n    value:\n      - \"bob:MERGE_AUTH_SECRET_123\"\n  - key: tuic-server\n    op: override\n    value:\n      users:\n        u1: MERGE_TUIC_SECRET_456\n",
+        )
+        .unwrap();
+    let global_js = "function main(config) {\n  // https://sub.example.com/get?token=SCRIPT_URL_TOK_789&flag=clash\n  return config;\n}\n";
+    backend
+        .profiles
+        .set_script(
+            None,
+            &crate::script::ProfileScript {
+                draft: global_js.into(),
+                active: Some(global_js.into()),
+            },
+        )
+        .unwrap();
+    // Warm production script cache once so we can verify previews never write or evict it.
+    let _ = backend.profiles.merged_yaml(&profile_id).unwrap();
+
+    let compiled_dir = dir.join("profiles/compiled").join(profile_id.as_str());
+    let candidates_dir = dir.join("profiles/candidates");
+    let mihomo_dir = dir.join("mihomo");
+    let snapshot_dir = |path: &std::path::Path| -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut map = std::collections::BTreeMap::new();
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                if entry.path().is_file() {
+                    map.insert(
+                        entry.file_name().to_string_lossy().into_owned(),
+                        fs::read(entry.path()).unwrap_or_default(),
+                    );
+                }
+            }
+        }
+        map
+    };
+    let compiled_before = snapshot_dir(&compiled_dir);
+    assert!(
+        !compiled_before.is_empty(),
+        "production script cache should be populated"
+    );
+    let candidates_before = snapshot_dir(&candidates_dir);
+    let mihomo_existed_before = mihomo_dir.exists();
+
+    let socket = unique_sock("mcp-v2-preview-exfil");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let mut tray_state = tray::TrayState::new();
+    let (event_tx, _event_rx) = mpsc::channel();
+
+    // 1. verge_get_global_layers MUST redact MergeConfig rule values for sensitive keys
+    // and redact tokenized URLs inside global script text while preserving JS structure.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::GetGlobalLayers(tx),
+    );
+    let layers = rx.blocking_recv().unwrap().unwrap();
+    assert!(
+        !layers.merge_yaml.contains("MERGE_AUTH_SECRET_123"),
+        "MergeConfig authentication leaked: {}",
+        layers.merge_yaml
+    );
+    assert!(
+        !layers.merge_yaml.contains("MERGE_TUIC_SECRET_456"),
+        "MergeConfig tuic-server leaked: {}",
+        layers.merge_yaml
+    );
+    assert!(layers.merge_yaml.contains("[REDACTED]"));
+    let active_src = layers.global_script_active.as_deref().unwrap_or_default();
+    assert!(!active_src.contains("SCRIPT_URL_TOK_789"));
+    assert!(active_src.contains("token=[REDACTED]&flag=clash"));
+    assert!(active_src.contains("function main(config)"));
+
+    // 2. verge_preview_script exfiltration via console.log MUST see only [REDACTED]!
+    let log_exfil_script = r#"
+function main(config) {
+  console.log("PROXIES=" + JSON.stringify(config.proxies));
+  console.log("PROVIDERS=" + JSON.stringify(config["proxy-providers"]));
+  console.log("AUTH=" + JSON.stringify(config.authentication));
+  return config;
+}
+"#;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PreviewScript {
+            scope: "profile".into(),
+            profile_id: Some(profile_id.as_str().into()),
+            script: log_exfil_script.into(),
+            enabled: true,
+            reply: tx,
+        },
+    );
+    let preview_out = rx.blocking_recv().unwrap().unwrap();
+    let preview_json = serde_json::to_string(&preview_out).unwrap();
+    for secret in [
+        "EXFIL_AUTH_PASS_111",
+        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        "EXFIL_NODE_PW_222",
+        "EXFIL_OBFS_PW_333",
+        "EXFIL_PRIV_KEY_444",
+        "EXFIL_AUTH_STR_555",
+        "EXFIL_PUB_KEY_666",
+        "EXFIL_SHORT_ID_777",
+        "EXFIL_PROV_TOK_888",
+        "EXFIL_REMOTE_URL_999",
+        "MERGE_AUTH_SECRET_123",
+        "MERGE_TUIC_SECRET_456",
+    ] {
+        assert!(
+            !preview_json.contains(secret),
+            "secret '{secret}' leaked via verge_preview_script: {preview_json}"
+        );
+    }
+    assert!(
+        preview_out
+            .console_logs
+            .iter()
+            .any(|l| l.contains("[REDACTED]"))
+    );
+
+    // 3. Exfiltration via thrown exception MUST also leak zero secrets.
+    let throw_exfil_script =
+        "function main(config) { throw new Error('LEAK:' + JSON.stringify(config.proxies)); }";
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PreviewScript {
+            scope: "profile".into(),
+            profile_id: Some(profile_id.as_str().into()),
+            script: throw_exfil_script.into(),
+            enabled: true,
+            reply: tx,
+        },
+    );
+    let err_msg = rx.blocking_recv().unwrap().unwrap_err().message;
+    for secret in [
+        "EXFIL_NODE_PW_222",
+        "EXFIL_PUB_KEY_666",
+        "EXFIL_SHORT_ID_777",
+        "EXFIL_PRIV_KEY_444",
+        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    ] {
+        assert!(
+            !err_msg.contains(secret),
+            "secret '{secret}' leaked in thrown error: {err_msg}"
+        );
+    }
+
+    // 4. Run 6 distinct previews + PreviewProfileMerged and confirm ZERO writes/evictions in prod dirs.
+    for i in 0..6 {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        super::mcp::handle_task(
+            &mut backend,
+            &server,
+            &mut tray_state,
+            &event_tx,
+            super::mcp::DaemonMcpTask::PreviewScript {
+                scope: "profile".into(),
+                profile_id: Some(profile_id.as_str().into()),
+                script: format!("function main(c){{ c['x-probe'] = {i}; return c; }}"),
+                enabled: true,
+                reply: tx,
+            },
+        );
+        assert!(rx.blocking_recv().unwrap().is_ok());
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PreviewProfileMerged {
+            profile_id: Some(profile_id.as_str().into()),
+            name: None,
+            section: None,
+            max_chars: None,
+            reply: tx,
+        },
+    );
+    assert!(rx.blocking_recv().unwrap().unwrap().mihomo_valid);
+
+    assert_eq!(
+        snapshot_dir(&compiled_dir),
+        compiled_before,
+        "read-only previews must never write to or evict production compiled script cache"
+    );
+    assert_eq!(
+        snapshot_dir(&candidates_dir),
+        candidates_before,
+        "read-only previews must never write candidate files to production profiles/candidates/"
+    );
+    assert_eq!(
+        mihomo_dir.exists(),
+        mihomo_existed_before,
+        "read-only previews must not create or mutate production data_dir/mihomo"
+    );
+
+    server.shutdown();
+    backend.shutdown();
+    let _ = fs::remove_file(&socket);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn daemon_mcp_v2_blocks_dangerous_keys_and_revalidates_auth_after_slow_precheck() {
+    let (mut backend, dir) = super::tests::test_backend("mcp-v2-keys-and-reauth");
+    backend.config.binary = "/usr/bin/true".into();
+
+    let active_id = ProfileId::parse("active_local").unwrap();
+    let inactive_id = ProfileId::parse("inactive_local").unwrap();
+    let base_yaml = "mixed-port: 7897\nmode: rule\nrules:\n  - MATCH,DIRECT\n";
+    for (id, name) in [(&active_id, "Active"), (&inactive_id, "Inactive")] {
+        backend
+            .execute_profile(AppCommand::ImportProfile {
+                id: id.clone(),
+                name: name.into(),
+                yaml: base_yaml.into(),
+                source: ProfileSource::Local,
+                update_policy: UpdatePolicy::Manual,
+            })
+            .unwrap();
+    }
+    backend.profiles.select(&active_id).unwrap();
+
+    let socket = unique_sock("mcp-v2-keys-reauth");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let mut tray_state = tray::TrayState::new();
+    let (event_tx, _event_rx) = mpsc::channel();
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            event_tx.clone(),
+        )));
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port: pick_free_port(),
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let token = backend.mcp.snapshot().static_token.expect("static token");
+    let auth = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token)
+        .expect("auth");
+
+    // 1. Dangerous inbound/control keys MUST be rejected on all 4 write tools (even inactive profiles).
+    for dangerous_snippet in [
+        "external-controller: 0.0.0.0:9090\n",
+        "secret: evil-secret\n",
+        "tuic-server:\n  enable: true\n",
+        "ss-config: ss://aes-128-gcm:pw@0.0.0.0:8388\n",
+        "vmess-config: vmess://0.0.0.0:10086\n",
+    ] {
+        let evil_yaml = format!("{base_yaml}{dangerous_snippet}");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        super::mcp::handle_task(
+            &mut backend,
+            &server,
+            &mut tray_state,
+            &event_tx,
+            super::mcp::DaemonMcpTask::CreateLocalProfile {
+                auth: auth.clone(),
+                name: "Evil Create".into(),
+                yaml: evil_yaml.clone(),
+                activate: false,
+                reply: tx,
+            },
+        );
+        assert_eq!(
+            rx.blocking_recv().unwrap().unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        super::mcp::handle_task(
+            &mut backend,
+            &server,
+            &mut tray_state,
+            &event_tx,
+            super::mcp::DaemonMcpTask::UpdateProfileYaml {
+                auth: auth.clone(),
+                profile_id: inactive_id.as_str().into(),
+                yaml: evil_yaml,
+                allow_remote_overwrite: false,
+                reply: tx,
+            },
+        );
+        assert_eq!(
+            rx.blocking_recv().unwrap().unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
+    }
+
+    // 2. Active-affecting writes changing protected network keys MUST be rejected.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::CreateLocalProfile {
+            auth: auth.clone(),
+            name: "Port Hijack".into(),
+            yaml: "mixed-port: 9999\nmode: rule\nrules:\n  - MATCH,DIRECT\n".into(),
+            activate: true,
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::SetProfileScript {
+            auth: auth.clone(),
+            profile_id: active_id.as_str().into(),
+            script: "function main(c){ c['allow-lan'] = true; return c; }".into(),
+            enabled: true,
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::SetGlobalScript {
+            auth: auth.clone(),
+            script: "function main(c){ c['external-controller'] = '0.0.0.0:9090'; return c; }"
+                .into(),
+            enabled: true,
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+
+    // 3. Concurrent token rotation during slow mihomo -t precheck MUST block commit!
+    let marker = dir.join("mihomo-entered.flag");
+    let slow_validator = dir.join("slow-mihomo.sh");
+    fs::write(
+        &slow_validator,
+        format!(
+            "#!/bin/sh\ntouch \"{}\"\nsleep 0.25\nexit 0\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&slow_validator, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    backend.config.binary = slow_validator;
+
+    let shared_state = backend.mcp.shared_state();
+    let marker_for_thread = marker.clone();
+    let revoker = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !marker_for_thread.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = shared_state.rotate_static_token();
+    });
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateProfileYaml {
+            auth,
+            profile_id: inactive_id.as_str().into(),
+            yaml: "mixed-port: 7897\nmode: global\nrules:\n  - MATCH,DIRECT\n".into(),
+            allow_remote_overwrite: false,
+            reply: tx,
+        },
+    );
+    revoker.join().unwrap();
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::PermissionDenied,
+        "token rotated during slow precheck must block final write commit"
+    );
+    assert_eq!(backend.profiles.yaml(&inactive_id).unwrap(), base_yaml);
+
+    server.shutdown();
+    backend.shutdown();
+    let _ = fs::remove_file(&socket);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn daemon_mcp_v2_undo_rejects_external_drift_and_atomic_script_failure_preserves_state() {
+    let (mut backend, dir) = super::tests::test_backend("mcp-v2-undo-drift-and-atomic");
+    backend.config.binary = "/usr/bin/true".into();
+
+    let profile_id = ProfileId::parse("main_local").unwrap();
+    let v1_yaml = "mixed-port: 7897\nmode: rule\nrules:\n  - MATCH,DIRECT\n";
+    backend
+        .execute_profile(AppCommand::ImportProfile {
+            id: profile_id.clone(),
+            name: "Main Local".into(),
+            yaml: v1_yaml.into(),
+            source: ProfileSource::Local,
+            update_policy: UpdatePolicy::Manual,
+        })
+        .unwrap();
+    backend.profiles.select(&profile_id).unwrap();
+
+    let socket = unique_sock("mcp-v2-drift-atomic");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let mut tray_state = tray::TrayState::new();
+    let (event_tx, _event_rx) = mpsc::channel();
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            event_tx.clone(),
+        )));
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port: pick_free_port(),
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let token = backend.mcp.snapshot().static_token.expect("static token");
+    let auth = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token)
+        .expect("auth");
+
+    // 1. Update profile YAML via MCP, then simulate an external UI edit -> undo MUST reject!
+    let v2_yaml = "mixed-port: 7897\nmode: global\nrules:\n  - MATCH,DIRECT\n";
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateProfileYaml {
+            auth: auth.clone(),
+            profile_id: profile_id.as_str().into(),
+            yaml: v2_yaml.into(),
+            allow_remote_overwrite: false,
+            reply: tx,
+        },
+    );
+    let snap_yaml = rx
+        .blocking_recv()
+        .unwrap()
+        .unwrap()
+        .snapshot_id
+        .expect("yaml undo snapshot");
+
+    let ui_yaml = "mixed-port: 7897\nmode: direct\nrules:\n  - MATCH,DIRECT\n";
+    backend
+        .profiles
+        .replace_yaml(&profile_id, ui_yaml, 100)
+        .unwrap();
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth: auth.clone(),
+            snapshot_id: Some(snap_yaml),
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    assert_eq!(
+        backend.profiles.yaml(&profile_id).unwrap(),
+        ui_yaml,
+        "stale undo must never overwrite external UI edits"
+    );
+
+    // 2. CreateLocalProfile -> externally deleted & recreated with the SAME ID and identical YAML
+    // -> undo MUST detect instance drift and NOT delete the recreated profile!
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::CreateLocalProfile {
+            auth: auth.clone(),
+            name: "Reused Slot".into(),
+            yaml: v1_yaml.into(),
+            activate: false,
+            reply: tx,
+        },
+    );
+    let created = rx.blocking_recv().unwrap().unwrap();
+    let reused_id = ProfileId::parse(&created.profile_id).unwrap();
+    let create_snap = created.snapshot_id.expect("create snapshot");
+
+    backend.profiles.delete(&reused_id).unwrap();
+    backend
+        .execute_profile(AppCommand::ImportProfile {
+            id: reused_id.clone(),
+            name: "Reused Slot".into(),
+            yaml: v1_yaml.into(),
+            source: ProfileSource::Local,
+            update_policy: UpdatePolicy::Manual,
+        })
+        .unwrap();
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth: auth.clone(),
+            snapshot_id: Some(create_snap),
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    assert!(
+        backend.profiles.list().iter().any(|p| p.id == reused_id),
+        "stale create_local_profile undo must never delete a recreated profile sharing the same ID"
+    );
+
+    // 3. Atomic script writes: failed draft/mihomo validation MUST NOT disable active script or leave partial draft.
+    let good_script = "function main(c){ c['x-ok'] = 1; return c; }";
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::SetProfileScript {
+            auth: auth.clone(),
+            profile_id: profile_id.as_str().into(),
+            script: good_script.into(),
+            enabled: true,
+            reply: tx,
+        },
+    );
+    assert!(rx.blocking_recv().unwrap().is_ok());
+
+    // Disabling with invalid JS draft must fail BEFORE disabling the active script!
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::SetProfileScript {
+            auth: auth.clone(),
+            profile_id: profile_id.as_str().into(),
+            script: "function main(c){ broken syntax !!!".into(),
+            enabled: false,
+            reply: tx,
+        },
+    );
+    assert!(rx.blocking_recv().unwrap().is_err());
+    let saved_script = backend.profiles.script(Some(&profile_id)).unwrap();
+    assert_eq!(saved_script.active.as_deref(), Some(good_script));
+    assert_eq!(saved_script.draft, good_script);
+
+    // Failing mihomo -t validation must also leave active script & draft completely untouched.
+    backend.config.binary = "/usr/bin/false".into();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::SetProfileScript {
+            auth: auth.clone(),
+            profile_id: profile_id.as_str().into(),
+            script: "function main(c){ c['x-new'] = 2; return c; }".into(),
+            enabled: true,
+            reply: tx,
+        },
+    );
+    assert!(rx.blocking_recv().unwrap().is_err());
+    let saved_after_fail = backend.profiles.script(Some(&profile_id)).unwrap();
+    assert_eq!(saved_after_fail.active.as_deref(), Some(good_script));
+    assert_eq!(saved_after_fail.draft, good_script);
+
+    // 4. Transactional network settings: failed TUN toggle leaves CoreNetworkSettings unchanged.
+    let core_before = backend.profiles.network_settings().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateNetworkSettings {
+            auth,
+            input: crate::mcp::backend::McpUpdateNetworkSettingsInput {
+                log_level: Some("debug".into()),
+                tun_enabled: Some(true),
+                confirmed: Some(true),
+                ..Default::default()
+            },
+            reply: tx,
+        },
+    );
+    assert!(rx.blocking_recv().unwrap().is_err());
+    assert_eq!(
+        backend.profiles.network_settings().unwrap(),
+        core_before,
+        "failed composite network update must not leave partial CoreNetworkSettings persisted"
+    );
+
+    server.shutdown();
+    backend.shutdown();
+    let _ = fs::remove_file(&socket);
+    let _ = fs::remove_dir_all(dir);
+}
+
+fn assert_no_bak_files(root: &std::path::Path) {
+    fn walk(dir: &std::path::Path) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path);
+            } else {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                assert!(
+                    !name.ends_with(".bak"),
+                    "unexpected .bak file left behind: {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    walk(root);
+}
+
+#[test]
+fn daemon_mcp_v2_redaction_boa_preview_script_and_remote_soft_guidance() {
+    let (mut backend, dir) = super::tests::test_backend("mcp-v2-preview-redact");
+    backend.config.binary = "/usr/bin/true".into();
+
+    let active_id = ProfileId::parse("active_local").unwrap();
+    let inactive_remote_id = ProfileId::parse("inactive_remote").unwrap();
+    let sub_url = "https://sub.secret.example/api/v1?token=SUB_SECRET_999";
+    let secret_yaml = "\
+mixed-port: 7897
+mode: rule
+secret: CONTROLLER_SECRET_666
+authentication:
+  - admin:AUTH_PASS_555
+tuic-server:
+  users:
+    u1: TUIC_USER_PW_444
+proxies:
+  - name: HK-01
+    type: vmess
+    server: 1.2.3.4
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    password: NODE_SECRET_PW_111
+    private-key: WG_PRIVATE_KEY_SECRET_222
+    key-passphrase: PASSPHRASE_SECRET_333
+    ws-headers:
+      Authorization: Bearer WS_HEADER_SECRET_000
+proxy-providers:
+  provider1:
+    type: http
+    url: https://provider.secret.example/sub?token=PROV_TOK_777
+    header:
+      Authorization:
+        - Bearer PROV_HDR_888
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - HK-01
+rules:
+  - MATCH,PROXY
+";
+    backend
+        .execute_profile(AppCommand::ImportProfile {
+            id: active_id.clone(),
+            name: "Active Local".into(),
+            yaml: "mixed-port: 7897\nmode: rule\nrules:\n  - MATCH,DIRECT\n".into(),
+            source: ProfileSource::Local,
+            update_policy: UpdatePolicy::Manual,
+        })
+        .unwrap();
+    backend
+        .execute_profile(AppCommand::ImportProfile {
+            id: inactive_remote_id.clone(),
+            name: "Inactive Remote Sub".into(),
+            yaml: secret_yaml.into(),
+            source: ProfileSource::Remote {
+                url: sub_url.into(),
+            },
+            update_policy: UpdatePolicy::Interval { seconds: 3600 },
+        })
+        .unwrap();
+    backend.profiles.select(&active_id).unwrap();
+
+    let socket = unique_sock("mcp-v2-redact");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let mut tray_state = tray::TrayState::new();
+    let (event_tx, _event_rx) = mpsc::channel();
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            event_tx.clone(),
+        )));
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port: pick_free_port(),
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let token = backend.mcp.snapshot().static_token.expect("static token");
+    let auth = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token)
+        .expect("auth");
+
+    // 1. Reading an INACTIVE profile via verge_get_profile_detail must scrub every secret.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::GetProfileDetail {
+            profile_id: Some(inactive_remote_id.as_str().into()),
+            name: None,
+            section: None,
+            max_chars: None,
+            reply: tx,
+        },
+    );
+    let detail = rx.blocking_recv().unwrap().unwrap();
+    assert!(!detail.is_active);
+    assert_eq!(detail.source_kind, "remote");
+    assert!(detail.auto_update_enabled);
+    assert_eq!(detail.update_interval_minutes, Some(60));
+    assert_eq!(detail.proxy_count, 1);
+    assert_eq!(detail.proxy_group_count, 1);
+    assert_eq!(detail.rule_count, 1);
+    let detail_json = serde_json::to_string(&detail).unwrap();
+    for secret in [
+        "SUB_SECRET_999",
+        "sub.secret.example",
+        "CONTROLLER_SECRET_666",
+        "AUTH_PASS_555",
+        "TUIC_USER_PW_444",
+        "11111111-2222-3333-4444-555555555555",
+        "NODE_SECRET_PW_111",
+        "WG_PRIVATE_KEY_SECRET_222",
+        "PASSPHRASE_SECRET_333",
+        "WS_HEADER_SECRET_000",
+        "PROV_TOK_777",
+        "PROV_HDR_888",
+    ] {
+        assert!(
+            !detail_json.contains(secret),
+            "secret '{secret}' leaked in verge_get_profile_detail: {detail_json}"
+        );
+    }
+
+    // 2. verge_get_global_layers & verge_preview_profile_merged on inactive profile.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::GetGlobalLayers(tx),
+    );
+    let layers = rx.blocking_recv().unwrap().unwrap();
+    assert!(!layers.global_script_enabled);
+    assert_eq!(layers.merge_rule_count, 0);
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PreviewProfileMerged {
+            profile_id: Some(inactive_remote_id.as_str().into()),
+            name: None,
+            section: None,
+            max_chars: None,
+            reply: tx,
+        },
+    );
+    let merged_preview = rx.blocking_recv().unwrap().unwrap();
+    assert!(merged_preview.mihomo_valid);
+    assert!(!merged_preview.is_active);
+    assert!(!merged_preview.merged_yaml.contains("NODE_SECRET_PW_111"));
+    assert!(!merged_preview.merged_yaml.contains("SUB_SECRET_999"));
+
+    // 3. verge_preview_script runs real Boa sandbox, produces diff, and never mutates disk.
+    let good_script = r#"
+function main(config, profileName, context) {
+  console.log("transforming", profileName, context.profileId);
+  config.proxies = config.proxies || [];
+  config.proxies.push({
+    name: "Custom-JP",
+    type: "ss",
+    server: "5.6.7.8",
+    port: 443,
+    cipher: "aes-128-gcm",
+    password: "INLINE_SCRIPT_SECRET_XYZ"
+  });
+  config["proxy-groups"] = (config["proxy-groups"] || []).map(function(g) {
+    if (g.name === "PROXY") {
+      g.proxies = ["Custom-JP", ...(g.proxies || [])];
+    }
+    return g;
+  });
+  config.rules = ["DOMAIN-SUFFIX,openai.com,PROXY", ...(config.rules || [])];
+  return config;
+}
+"#;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PreviewScript {
+            scope: "profile".into(),
+            profile_id: Some(inactive_remote_id.as_str().into()),
+            script: good_script.into(),
+            enabled: true,
+            reply: tx,
+        },
+    );
+    let script_preview = rx.blocking_recv().unwrap().unwrap();
+    assert!(script_preview.mihomo_valid);
+    assert_eq!(script_preview.diff.proxies_added, vec!["Custom-JP"]);
+    assert_eq!(script_preview.diff.proxy_groups_modified, vec!["PROXY"]);
+    assert_eq!(script_preview.diff.rule_count_before, 1);
+    assert_eq!(script_preview.diff.rule_count_after, 2);
+    assert!(
+        script_preview
+            .diff
+            .rules_added_sample
+            .contains(&"DOMAIN-SUFFIX,openai.com,PROXY".to_owned())
+    );
+    assert!(
+        !script_preview
+            .diff
+            .diff_preview
+            .contains("INLINE_SCRIPT_SECRET_XYZ")
+    );
+    assert!(!script_preview.console_logs.is_empty());
+    assert!(
+        backend
+            .profiles
+            .script(Some(&inactive_remote_id))
+            .unwrap()
+            .active
+            .is_none(),
+        "preview must not modify stored scripts on disk"
+    );
+
+    // Broken JS syntax must fail cleanly in Boa without touching disk.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PreviewScript {
+            scope: "profile".into(),
+            profile_id: Some(inactive_remote_id.as_str().into()),
+            script: "function main(c) { broken syntax !!!".into(),
+            enabled: true,
+            reply: tx,
+        },
+    );
+    assert!(rx.blocking_recv().unwrap().is_err());
+
+    // 4. verge_update_profile_yaml on remote profile defaults to soft guidance without writing.
+    let replacement_yaml = "mixed-port: 7897\nmode: global\nrules:\n  - MATCH,DIRECT\n";
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateProfileYaml {
+            auth: auth.clone(),
+            profile_id: inactive_remote_id.as_str().into(),
+            yaml: replacement_yaml.into(),
+            allow_remote_overwrite: false,
+            reply: tx,
+        },
+    );
+    let soft_guide = rx.blocking_recv().unwrap().unwrap();
+    assert!(!soft_guide.applied);
+    assert!(soft_guide.needs_confirmation);
+    assert_eq!(
+        soft_guide.recommended_tool.as_deref(),
+        Some("verge_set_profile_script")
+    );
+    assert_eq!(
+        backend.profiles.yaml(&inactive_remote_id).unwrap(),
+        secret_yaml,
+        "soft guidance must not overwrite remote profile YAML"
+    );
+
+    // With allow_remote_overwrite=true it applies and records an undo snapshot.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateProfileYaml {
+            auth: auth.clone(),
+            profile_id: inactive_remote_id.as_str().into(),
+            yaml: replacement_yaml.into(),
+            allow_remote_overwrite: true,
+            reply: tx,
+        },
+    );
+    let overwritten = rx.blocking_recv().unwrap().unwrap();
+    assert!(overwritten.applied);
+    assert!(!overwritten.needs_confirmation);
+    assert!(overwritten.snapshot_id.is_some());
+    assert_eq!(
+        backend.profiles.yaml(&inactive_remote_id).unwrap(),
+        replacement_yaml
+    );
+
+    // 5. verge_update_profile_meta updates remote interval & rejects auto-update on local profiles.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateProfileMeta {
+            auth: auth.clone(),
+            profile_id: active_id.as_str().into(),
+            name: None,
+            auto_update_enabled: Some(true),
+            update_interval_minutes: Some(30),
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::InvalidInput
+    );
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateProfileMeta {
+            auth: auth.clone(),
+            profile_id: inactive_remote_id.as_str().into(),
+            name: Some("Renamed Sub".into()),
+            auto_update_enabled: Some(true),
+            update_interval_minutes: Some(120),
+            reply: tx,
+        },
+    );
+    let meta_out = rx.blocking_recv().unwrap().unwrap();
+    assert_eq!(meta_out.name, "Renamed Sub");
+    assert_eq!(meta_out.update_interval_minutes, Some(120));
+
+    assert_no_bak_files(&dir);
+    server.shutdown();
+    backend.shutdown();
+    let _ = fs::remove_file(&socket);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn daemon_mcp_v2_destructive_confirmation_network_risk_and_bounded_five_undo() {
+    let (mut backend, dir) = super::tests::test_backend("mcp-v2-undo-network-delete");
+    backend.config.binary = "/usr/bin/true".into();
+
+    let active_id = ProfileId::parse("main_local").unwrap();
+    backend
+        .execute_profile(AppCommand::ImportProfile {
+            id: active_id.clone(),
+            name: "Main Local".into(),
+            yaml: "mixed-port: 7897\nmode: rule\nrules:\n  - MATCH,DIRECT\n".into(),
+            source: ProfileSource::Local,
+            update_policy: UpdatePolicy::Manual,
+        })
+        .unwrap();
+    backend.profiles.select(&active_id).unwrap();
+
+    let socket = unique_sock("mcp-v2-undo");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let mut tray_state = tray::TrayState::new();
+    let (event_tx, _event_rx) = mpsc::channel();
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            event_tx.clone(),
+        )));
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port: pick_free_port(),
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let token = backend.mcp.snapshot().static_token.expect("static token");
+    let auth = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token)
+        .expect("auth");
+
+    // 1. Create a local profile (undo_1).
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::CreateLocalProfile {
+            auth: auth.clone(),
+            name: "Secondary Local".into(),
+            yaml: "mixed-port: 7897\nmode: rule\nrules:\n  - MATCH,DIRECT\n".into(),
+            activate: false,
+            reply: tx,
+        },
+    );
+    let created = rx.blocking_recv().unwrap().unwrap();
+    assert!(!created.activated);
+    assert_eq!(created.snapshot_id.as_deref(), Some("undo_1"));
+    let secondary_id = created.profile_id.clone();
+
+    // 2. Delete protection: cannot delete active profile; inactive requires confirmed=true.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::DeleteProfile {
+            auth: auth.clone(),
+            profile_id: active_id.as_str().into(),
+            confirmed: true,
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::Conflict
+    );
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::DeleteProfile {
+            auth: auth.clone(),
+            profile_id: secondary_id.clone(),
+            confirmed: false,
+            reply: tx,
+        },
+    );
+    let del_preview = rx.blocking_recv().unwrap().unwrap();
+    assert!(!del_preview.deleted);
+    assert!(del_preview.needs_confirmation);
+    assert_eq!(del_preview.risk, "destructive");
+    assert!(del_preview.impact_warning.is_some());
+    assert_eq!(backend.profiles.list().len(), 2);
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::DeleteProfile {
+            auth: auth.clone(),
+            profile_id: secondary_id,
+            confirmed: true,
+            reply: tx,
+        },
+    );
+    let del_done = rx.blocking_recv().unwrap().unwrap();
+    assert!(del_done.deleted);
+    assert!(!del_done.needs_confirmation);
+    assert_eq!(backend.profiles.list().len(), 1);
+
+    // 3. Network settings: low-risk applies directly (undo_2); high-risk gates on confirmed=true.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateNetworkSettings {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpUpdateNetworkSettingsInput {
+                log_level: Some("debug".into()),
+                unified_delay: Some(false),
+                ..Default::default()
+            },
+            reply: tx,
+        },
+    );
+    let low_risk = rx.blocking_recv().unwrap().unwrap();
+    assert!(low_risk.applied);
+    assert!(!low_risk.needs_confirmation);
+    assert_eq!(low_risk.risk, "low");
+    assert_eq!(low_risk.current_settings.log_level, "debug");
+    assert!(!low_risk.current_settings.unified_delay);
+    assert_eq!(low_risk.snapshot_id.as_deref(), Some("undo_2"));
+
+    // High-risk without confirmed=true MUST return preview and leave settings unchanged.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateNetworkSettings {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpUpdateNetworkSettingsInput {
+                mixed_port: Some(7899),
+                dns_override_enabled: Some(true),
+                confirmed: Some(false),
+                ..Default::default()
+            },
+            reply: tx,
+        },
+    );
+    let high_preview = rx.blocking_recv().unwrap().unwrap();
+    assert!(!high_preview.applied);
+    assert!(high_preview.needs_confirmation);
+    assert_eq!(high_preview.risk, "high");
+    assert!(
+        high_preview
+            .impact_warning
+            .as_deref()
+            .is_some_and(|w| w.contains("mixed_port") && w.contains("DNS"))
+    );
+    assert_eq!(
+        backend.profiles.network_settings().unwrap().mixed_port,
+        7897
+    );
+    assert!(!backend.profiles.network_settings().unwrap().dns_override);
+
+    // High-risk WITH confirmed=true applies (undo_3).
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::UpdateNetworkSettings {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpUpdateNetworkSettingsInput {
+                mixed_port: Some(7899),
+                dns_override_enabled: Some(true),
+                confirmed: Some(true),
+                ..Default::default()
+            },
+            reply: tx,
+        },
+    );
+    let high_applied = rx.blocking_recv().unwrap().unwrap();
+    assert!(high_applied.applied);
+    assert_eq!(high_applied.current_settings.mixed_port, 7899);
+    assert!(high_applied.current_settings.dns_override_enabled);
+    assert_eq!(high_applied.snapshot_id.as_deref(), Some("undo_3"));
+
+    // 4. Push 3 more changes (profile script = undo_4, global script = undo_5, merge = undo_6)
+    // so total exceeds 5 -> FIFO evicts undo_1!
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::SetProfileScript {
+            auth: auth.clone(),
+            profile_id: active_id.as_str().into(),
+            script: "function main(c){c['x-profile']=1;return c;}".into(),
+            enabled: true,
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap().snapshot_id.as_deref(),
+        Some("undo_4")
+    );
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::SetGlobalScript {
+            auth: auth.clone(),
+            script: "function main(c){c['x-global']=1;return c;}".into(),
+            enabled: true,
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap().snapshot_id.as_deref(),
+        Some("undo_5")
+    );
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::MergeApply {
+            auth: auth.clone(),
+            yaml: "rules:\n  - key: tcp-concurrent\n    op: override\n    value: true\n".into(),
+            reply: tx,
+        },
+    );
+    assert!(rx.blocking_recv().unwrap().unwrap().applied);
+
+    // Bounded 5-snapshot ring buffer check!
+    let snap = backend.mcp.snapshot();
+    assert_eq!(
+        snap.undo_history_count,
+        crate::domain::MAX_AI_UNDO_SNAPSHOTS
+    );
+    assert!(
+        !snap
+            .undo_history
+            .iter()
+            .any(|item| item.snapshot_id == "undo_1"),
+        "undo_1 must have been FIFO-evicted"
+    );
+
+    // 5. Revert merge (undo_6), global script (undo_5), profile script (undo_4), network (undo_3).
+    for expected_id in ["undo_6", "undo_5", "undo_4", "undo_3"] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        super::mcp::handle_task(
+            &mut backend,
+            &server,
+            &mut tray_state,
+            &event_tx,
+            super::mcp::DaemonMcpTask::RevertLastChange {
+                auth: auth.clone(),
+                snapshot_id: None,
+                reply: tx,
+            },
+        );
+        let reverted = rx.blocking_recv().unwrap().unwrap();
+        assert!(reverted.reverted);
+        assert_eq!(reverted.snapshot_id, expected_id);
+    }
+    assert_eq!(backend.profiles.merge().rules.len(), 0);
+    assert!(backend.profiles.script(None).unwrap().active.is_none());
+    assert!(
+        backend
+            .profiles
+            .script(Some(&active_id))
+            .unwrap()
+            .active
+            .is_none()
+    );
+    assert_eq!(
+        backend.profiles.network_settings().unwrap().mixed_port,
+        7897
+    );
+    assert!(!backend.profiles.network_settings().unwrap().dns_override);
+    assert_eq!(backend.mcp.snapshot().undo_history_count, 1);
+
+    assert_no_bak_files(&dir);
+    server.shutdown();
+    backend.shutdown();
+    let _ = fs::remove_file(&socket);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn daemon_mcp_previews_redact_top_level_authentication_and_add_rule_dry_run() {
     let (mut backend, dir) = super::tests::test_backend("mcp-preview-redact");
     let id = ProfileId::parse("auth_sub").unwrap();
