@@ -41,7 +41,6 @@ pub enum ToolbarIconSlot {
     HomeKpiUpload,
     ProxiesRefresh,
     ProxiesTestAll,
-    ProxiesPopoverTestGroup,
     ProfilesRefresh,
     ProfilesImport,
     RulesRefresh,

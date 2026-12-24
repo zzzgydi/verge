@@ -331,6 +331,9 @@ fn mode_selector_sized(
                 .border_color(gpui_kit::transparent_black())
                 .disabled(disabled)
                 .selected(active)
+                .when(!active, |button| {
+                    button.text_color(cx.theme().muted_foreground)
+                })
                 .when(active, |button| {
                     button
                         .bg(cx.theme().group_box)

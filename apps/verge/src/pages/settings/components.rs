@@ -251,7 +251,8 @@ impl RenderOnce for SettingRow {
                 .child(label_column)
                 .child(
                     h_flex()
-                        .w(px(310.))
+                        .min_w(px(220.))
+                        .max_w(px(310.))
                         .flex_shrink_0()
                         .items_center()
                         .justify_end()
@@ -260,10 +261,7 @@ impl RenderOnce for SettingRow {
                 );
         }
 
-        let hover_bg =
-            cx.theme()
-                .list_hover
-                .opacity(if cx.theme().is_dark() { 0.55 } else { 0.72 });
+        let hover_bg = cx.theme().list_hover;
         h_flex()
             .w_full()
             .pl(px(24.))
@@ -271,13 +269,15 @@ impl RenderOnce for SettingRow {
             .py(px(12.))
             .gap_4()
             .items_center()
+            .bg(cx.theme().background)
             .border_b_1()
             .border_color(cx.theme().border.opacity(0.65))
             .hover(move |style| style.bg(hover_bg))
             .child(label_column)
             .child(
                 h_flex()
-                    .w(px(320.))
+                    .min_w(px(220.))
+                    .max_w(px(320.))
                     .flex_shrink_0()
                     .items_center()
                     .justify_end()
@@ -322,11 +322,15 @@ pub(super) fn segmented_option(
         .border_color(gpui_kit::transparent_black())
         .label(label)
         .selected(active)
+        .when(!active, |button| {
+            button.text_color(cx.theme().muted_foreground)
+        })
         .when(active, |button| {
             button
                 .bg(cx.theme().group_box)
                 .text_color(cx.theme().accent_foreground)
                 .border_color(cx.theme().list_active_border.opacity(0.75))
+                .shadow(crate::appearance::elevated_pill_shadows(cx))
                 .font_medium()
         })
 }
@@ -483,7 +487,7 @@ impl RenderOnce for SettingsSection {
                     .pr(px(38.))
                     .py(px(14.))
                     .gap(px(2.))
-                    .bg(cx.theme().group_box)
+                    .bg(cx.theme().table_head)
                     .border_b_1()
                     .border_color(border)
                     .child(
@@ -507,6 +511,8 @@ impl RenderOnce for SettingsSection {
                                     let badge_debug_id = badge_debug_id.clone();
                                     header.child(
                                         crate::pages::components::tag_pill(label, false, cx)
+                                            .bg(cx.theme().background)
+                                            .border_color(border)
                                             .debug_selector(move || badge_debug_id.to_string()),
                                     )
                                 })

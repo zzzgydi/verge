@@ -23,7 +23,7 @@ pub fn tabular_nums() -> FontFeatures {
 
 pub fn delay_neutral(cx: &App) -> Hsla {
     rgb(if cx.theme().is_dark() {
-        0xa6aac0
+        0xaeb3ca
     } else {
         0x4e5368
     })
@@ -58,7 +58,7 @@ pub fn delay_bar_colors(cx: &App) -> DelayBarColors {
         low: pick(0x4ade80, 0x10b981),
         slow: pick(0xfbbf24, 0xf59e0b),
         failed: pick(0xfb7185, 0xf43f5e),
-        untested: pick(0x6b728c, 0x9aa2b8),
+        untested: pick(0x6e7692, 0x9aa2b8),
     }
 }
 
@@ -182,9 +182,9 @@ pub fn emblem_surface(cx: &App) -> Background {
 /// Recessed well fill inside elevated cards (eliminates double-boxed borders).
 pub fn well_background(cx: &App) -> Hsla {
     if cx.theme().is_dark() {
-        rgb(0x13141b).into()
+        rgb(0x151822).into()
     } else {
-        rgb(0xf6f7fb).into()
+        rgb(0xf4f6fc).into()
     }
 }
 
@@ -199,24 +199,27 @@ pub fn apply(mode: ThemeMode, cx: &mut App) {
     theme.radius = px(6.);
     theme.radius_lg = px(metrics::PANEL_RADIUS);
     let c = &mut theme.colors;
-    c.background = color(0x111218, 0xf6f7fb);
-    c.foreground = color(0xf3f4f8, 0x131520);
-    c.border = color(0x262936, 0xe2e5ef);
-    c.muted = color(0x1d1f2a, 0xebedf5);
-    c.muted_foreground = color(0x989cb2, 0x565b70);
-    c.group_box = color(0x171922, 0xffffff);
+    c.background = color(0x11131a, 0xfdfeff);
+    c.foreground = color(0xf3f5fa, 0x131622);
+    c.border = color(0x262b3b, 0xe1e5f0);
+    c.input = color(0x2e3447, 0xd4dae8);
+    c.muted = color(0x181b26, 0xeef0f7);
+    c.muted_foreground = color(0x9ea3ba, 0x555b70);
+    c.group_box = color(0x202433, 0xffffff);
     c.group_box_foreground = c.foreground;
-    c.title_bar = color(0x0c0d12, 0xeef0f6);
+    c.accordion = c.background;
+    c.skeleton = c.muted;
+    c.title_bar = color(0x0b0d13, 0xf3f5fb);
     c.title_bar_border = c.title_bar;
     c.status_bar = c.background;
     c.status_bar_border = c.border;
     c.sidebar = c.title_bar;
     c.sidebar_border = c.border;
     c.sidebar_foreground = c.muted_foreground;
-    c.sidebar_accent = color(0x231d33, 0xefe9fc);
+    c.sidebar_accent = color(0x231d36, 0xeae2fc);
     c.sidebar_accent_foreground = color(0xdec2ff, BRAND_PURPLE);
-    c.accent = c.sidebar_accent;
-    c.accent_foreground = c.sidebar_accent_foreground;
+    c.accent = color(0x251e3a, 0xefe9fd);
+    c.accent_foreground = color(0xdec2ff, BRAND_PURPLE);
     c.primary = color(0xc490ff, BRAND_PURPLE);
     c.primary_foreground = color(0x160a26, 0xffffff);
     c.primary_hover = color(0xd2a8ff, 0x7c3aed);
@@ -229,48 +232,66 @@ pub fn apply(mode: ThemeMode, cx: &mut App) {
     c.button_primary_active = c.primary_active;
     c.button = c.group_box;
     c.button_foreground = c.foreground;
-    c.button_hover = c.muted;
-    c.button_active = c.muted;
+    c.button_hover = color(0x272c3e, 0xf3f5fb);
+    c.button_active = color(0x2e3448, 0xeef0f7);
     c.secondary = c.muted;
     c.secondary_foreground = c.foreground;
-    c.secondary_hover = c.muted;
-    c.secondary_active = c.muted;
+    c.secondary_hover = color(0x202433, 0xe5e8f3);
+    c.secondary_active = color(0x272c3e, 0xdce0ee);
     c.button_secondary = c.secondary;
     c.button_secondary_foreground = c.secondary_foreground;
     c.button_secondary_hover = c.secondary_hover;
     c.button_secondary_active = c.secondary_active;
-    c.input = c.border;
-    c.list = c.group_box;
-    c.list_active = color(0x231d33, 0xf1ecfd);
-    c.list_active_border = color(0x7c54b8, 0xc0a8f5);
-    c.list_hover = color(0x1e202c, 0xf1f3f9);
-    c.table = c.group_box;
-    c.table_head = color(0x151720, 0xf8f9fc);
-    c.table_even = color(0x14161e, 0xf9fafd);
+    c.list = c.background;
+    c.list_head = c.secondary;
+    c.list_even = color(0x141720, 0xf8f9fd);
+    c.list_active = color(0x251e3a, 0xefeafd);
+    c.list_active_border = color(0x845ec2, 0xbca3f5);
+    c.list_hover = color(0x1b1f2c, 0xf3f5fb);
+    c.list_highlight_foreground = c.primary;
+    c.table = c.background;
+    c.table_head = c.secondary;
+    c.table_head_foreground = c.muted_foreground;
+    c.table_foot = c.secondary;
+    c.table_foot_foreground = c.muted_foreground;
+    c.table_even = c.list_even;
     c.table_active = c.list_active;
     c.table_active_border = c.list_active_border;
     c.table_hover = c.list_hover;
     c.table_row_border = c.border;
+    c.description_list_label = c.table_head;
+    c.description_list_label_foreground = c.muted_foreground;
     c.popover = c.group_box;
     c.popover_foreground = c.foreground;
     c.ring = c.primary;
     c.caret = c.primary;
+    c.drag_border = c.primary;
+    c.drop_target = c.primary.opacity(if dark { 0.2 } else { 0.14 });
     c.link = c.primary;
     c.link_hover = c.primary_hover;
     c.link_active = c.primary_active;
     c.progress_bar = c.primary;
     c.slider_bar = c.primary;
-    c.switch = color(0x3a3e52, 0xcfd4e3);
+    c.slider_thumb = rgb(0xffffff).into();
+    c.switch = color(0x3b4158, 0xcbd1e2);
     c.switch_thumb = rgb(0xffffff).into();
     c.selection = c.primary.opacity(0.22);
-    c.tab_active = c.accent;
+    c.tab = gpui_kit::transparent_black();
+    c.tab_foreground = c.muted_foreground;
+    c.tab_bar = c.muted;
+    c.tab_bar_segmented = c.muted;
+    c.tab_active = c.group_box;
     c.tab_active_foreground = c.accent_foreground;
+    c.scrollbar_thumb = color(0x4a5068, 0xb8bfd1).opacity(0.75);
+    c.scrollbar_thumb_hover = color(0x5f6682, 0x9aa3b8);
+    c.window_border = c.border;
     // Semantic text must remain legible on neutral and tinted surfaces.
     c.success = color(0x4ade80, 0x0f6e3c);
     c.warning = color(0xfbbf24, 0x854d0e);
-    c.danger = color(0xfb7185, 0xbe123c);
+    c.danger = color(0xfd7c90, 0xbe123c);
     c.chart_1 = c.primary;
     c.chart_2 = color(0x60a5fa, 0x0369a1);
+    c.chart_grid = c.border.opacity(0.6);
     theme.tokens = theme.colors.into();
     Theme::sync_base(cx);
 }
@@ -312,7 +333,13 @@ mod tests {
                     [0., 0.04, 0.06, 0.08]
                 };
                 for fg in [t.success, t.warning, t.danger, neutral] {
-                    for surface in [t.group_box, t.background, t.list_active, t.list_hover] {
+                    for surface in [
+                        t.group_box,
+                        t.background,
+                        t.table_head,
+                        t.list_active,
+                        t.list_hover,
+                    ] {
                         for alpha in opacities {
                             let background =
                                 Rgba::from(surface).blend(Rgba::from(fg.opacity(alpha)));
@@ -334,7 +361,15 @@ mod tests {
                 apply(mode, cx);
                 let t = cx.theme();
                 for fg in [t.foreground, t.muted_foreground, t.primary, t.chart_2] {
-                    for bg in [t.group_box, t.background, t.list_active, t.list_hover] {
+                    for bg in [
+                        t.group_box,
+                        t.background,
+                        t.table_head,
+                        t.popover,
+                        t.sidebar,
+                        t.list_active,
+                        t.list_hover,
+                    ] {
                         assert!(contrast(fg, bg) >= 4.5, "{mode:?}: {fg:?} on {bg:?}");
                     }
                 }
@@ -355,10 +390,19 @@ mod tests {
             assert!(cx.theme().is_dark());
             assert!(contrast(cx.theme().foreground, well_background(cx)) >= 4.5);
             assert!(contrast(cx.theme().muted_foreground, well_background(cx)) >= 4.5);
+            assert!(cx.theme().table_head.l > cx.theme().background.l);
+            assert!(cx.theme().background.l > cx.theme().sidebar.l);
+            assert!(cx.theme().popover.l > cx.theme().table_head.l);
             apply(ThemeMode::Light, cx);
             assert!(!cx.theme().is_dark());
             assert!(contrast(cx.theme().foreground, well_background(cx)) >= 4.5);
             assert!(contrast(cx.theme().muted_foreground, well_background(cx)) >= 4.5);
+            assert_eq!(cx.theme().background, Hsla::from(rgb(0xfdfeff)));
+            assert_eq!(cx.theme().table_head, Hsla::from(rgb(0xeef0f7)));
+            assert_eq!(cx.theme().secondary, Hsla::from(rgb(0xeef0f7)));
+            assert!(cx.theme().background.l > cx.theme().table_head.l);
+            assert!(cx.theme().background.l > cx.theme().sidebar.l);
+            assert!(cx.theme().popover.l >= cx.theme().background.l);
         });
     }
 
