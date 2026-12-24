@@ -2,8 +2,11 @@ use std::collections::VecDeque;
 
 use crate::{
     domain::{
-        CoreNetworkSettings, MAX_AI_UNDO_SNAPSHOTS, McpUndoSnapshotSummary, Profile, ProfileId,
+        CoreNetworkSettings, MAX_AI_UNDO_SNAPSHOTS, McpUndoSnapshotSummary, NetworkSceneRule,
+        Profile, ProfileId, SystemProxySettings, TailRemoteTarget, TailscaleSettings,
+        ThemePreference,
     },
+    optimization::FailoverPolicy,
     script::ProfileScript,
 };
 
@@ -36,6 +39,26 @@ pub enum McpUndoPayload {
         previous_core: CoreNetworkSettings,
         previous_system_proxy_enabled: bool,
         previous_tun_enabled: bool,
+    },
+    SystemProxy {
+        previous_settings: SystemProxySettings,
+        previous_enabled: bool,
+    },
+    Automation {
+        previous_observe: bool,
+        previous_active_probes: bool,
+        previous_failover_policy: FailoverPolicy,
+        previous_network_scenes: Vec<NetworkSceneRule>,
+    },
+    TailscaleSettings {
+        previous_tailscale: TailscaleSettings,
+    },
+    AppSettings {
+        previous_theme: ThemePreference,
+        previous_language: String,
+        previous_log_limit: u16,
+        previous_global_hotkey: Option<String>,
+        previous_tailremote_targets: Vec<TailRemoteTarget>,
     },
 }
 
@@ -73,6 +96,45 @@ impl McpUndoPayload {
                 previous_merge_yaml,
             } => previous_merge_yaml.len(),
             Self::NetworkSettings { previous_core, .. } => previous_core.dns_yaml.len() + 512,
+            Self::SystemProxy {
+                previous_settings, ..
+            } => {
+                previous_settings.host.len()
+                    + previous_settings.pac_script.len()
+                    + previous_settings
+                        .bypass
+                        .iter()
+                        .map(String::len)
+                        .sum::<usize>()
+                    + 128
+            }
+            Self::Automation {
+                previous_failover_policy,
+                previous_network_scenes,
+                ..
+            } => {
+                previous_failover_policy
+                    .target_groups
+                    .iter()
+                    .map(String::len)
+                    .sum::<usize>()
+                    + previous_network_scenes.len() * 256
+                    + 128
+            }
+            Self::TailscaleSettings { previous_tailscale } => {
+                previous_tailscale.hostname.len() + previous_tailscale.subnets.len() * 48 + 128
+            }
+            Self::AppSettings {
+                previous_language,
+                previous_global_hotkey,
+                previous_tailremote_targets,
+                ..
+            } => {
+                previous_language.len()
+                    + previous_global_hotkey.as_ref().map_or(0, String::len)
+                    + previous_tailremote_targets.len() * 192
+                    + 128
+            }
         }
     }
 }

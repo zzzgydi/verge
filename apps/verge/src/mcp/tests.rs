@@ -20,20 +20,28 @@ use crate::{
 use super::{
     McpServerHandle,
     backend::{
-        BoxFutureResult, McpActiveProfileSummary, McpAddRuleOutput, McpBackend,
+        BoxFutureResult, McpActiveProfileSummary, McpAddRuleOutput, McpAppSettingsOutput,
+        McpAppUpdateStatusOutput, McpAutoProxyStatus, McpAutomationOutput, McpBackend,
         McpCloseConnectionsOutput, McpConnectionEntry, McpConnectionsOutput,
         McpCreateLocalProfileOutput, McpDelayTestOutput, McpDeleteProfileOutput,
         McpDiagnosticsReportOutput, McpDoctorFinding, McpDoctorOutput, McpExplainRuleOutput,
-        McpGlobalLayersOutput, McpGroupDelayItem, McpGroupDelayOutput, McpLogItem, McpLogsOutput,
-        McpMergeApplyOutput, McpMergeKeyChange, McpMergePreviewOutput,
-        McpMergedProfilePreviewOutput, McpNetworkSettingsSummary, McpPreviewScriptOutput,
+        McpExternalControllerSummary, McpFailoverPolicy, McpGlobalLayersOutput, McpGroupDelayItem,
+        McpGroupDelayOutput, McpHelperStatus, McpLogItem, McpLogsOutput, McpMergeApplyOutput,
+        McpMergeKeyChange, McpMergePreviewOutput, McpMergedProfilePreviewOutput,
+        McpNetworkSceneStatus, McpNetworkSettingsSummary, McpPreviewScriptOutput,
         McpProfileDetailOutput, McpProfileSummary, McpProfilesOutput, McpProxiesOutput,
-        McpProxyGroupSummary, McpProxyNodeSummary, McpRevertChangeOutput, McpRuleCountBucket,
-        McpRuleItem, McpRulesOutput, McpRulesSummaryOutput, McpScriptDiffSummary,
-        McpSelectFastestProxyOutput, McpSelectProxyOutput, McpSetModeOutput, McpSetScriptOutput,
-        McpStatusOutput, McpSwitchProfileOutput, McpTailscaleStatusOutput,
+        McpProxyGroupSummary, McpProxyNodeSummary, McpProxyProtocolStatus, McpRevertChangeOutput,
+        McpRevertFailoverOutput, McpRuleCountBucket, McpRuleItem, McpRulesOutput,
+        McpRulesSummaryOutput, McpScriptDiffSummary, McpSelectFastestProxyOutput,
+        McpSelectProxyOutput, McpSetModeOutput, McpSetScriptOutput, McpStatusOutput,
+        McpSwitchProfileOutput, McpSystemProxyOutput, McpSystemProxyServiceStatus,
+        McpSystemProxySettingsSummary, McpSystemProxyStateSummary, McpTailscaleSettingsSummary,
+        McpTailscaleStatusOutput, McpUpdateAppSettingsInput, McpUpdateAppSettingsOutput,
+        McpUpdateAutomationInput, McpUpdateAutomationOutput, McpUpdateGeoDataOutput,
         McpUpdateNetworkSettingsInput, McpUpdateNetworkSettingsOutput, McpUpdateProfileMetaOutput,
-        McpUpdateProfileOutput, McpUpdateProfileYamlOutput,
+        McpUpdateProfileOutput, McpUpdateProfileYamlOutput, McpUpdateSystemProxyInput,
+        McpUpdateSystemProxyOutput, McpUpdateTailscaleSettingsInput,
+        McpUpdateTailscaleSettingsOutput,
     },
     security::{
         CimdClientMetadata, pkce_s256_challenge, validate_cimd_client_id_url,
@@ -107,6 +115,14 @@ impl McpBackend for MockBackend {
                 name: "Primary Subscription".into(),
             }),
             profile_count: 2,
+            app_version: Some("0.2.0".into()),
+            data_directory: "/tmp/verge-mock".into(),
+            helper_status: McpHelperStatus::NotInstalled,
+            external_controller: McpExternalControllerSummary {
+                enabled: false,
+                address: "127.0.0.1:9097".into(),
+                has_secret: false,
+            },
         };
         Box::pin(async move { Ok(out) })
     }
@@ -295,7 +311,15 @@ impl McpBackend for MockBackend {
                 state: "authorized".into(),
                 hostname: Some("verge-mac".into()),
                 exit_node: None,
-                dns_domains: vec!["10.10.0.0/16".into()],
+                subnets: vec!["10.10.0.0/16".into()],
+                settings: McpTailscaleSettingsSummary {
+                    enabled: true,
+                    hostname: "verge-mac".into(),
+                    route_ips: true,
+                    magic_dns: true,
+                    subnets: vec!["10.10.0.0/16".into()],
+                    exit_node: None,
+                },
                 has_login_url: false,
                 detail: Some("tailnet_ipv4=100.64.0.12".into()),
             })
@@ -644,12 +668,14 @@ impl McpBackend for MockBackend {
 
     fn get_global_layers(&self) -> BoxFutureResult<McpGlobalLayersOutput> {
         Box::pin(async move {
+            let dns_yaml = "enable: true\nenhanced-mode: fake-ip\n".to_owned();
             Ok(McpGlobalLayersOutput {
                 merge_yaml: "rules: []\n".into(),
                 merge_rule_count: 0,
                 global_script_enabled: false,
                 global_script_active: None,
                 global_script_draft: String::new(),
+                dns_yaml: dns_yaml.clone(),
                 network_settings: McpNetworkSettingsSummary {
                     mixed_port: 7897,
                     allow_lan: false,
@@ -657,6 +683,7 @@ impl McpBackend for MockBackend {
                     unified_delay: true,
                     log_level: "info".into(),
                     dns_override_enabled: false,
+                    dns_yaml,
                     system_proxy_enabled: true,
                     tun_enabled: false,
                 },
@@ -902,6 +929,9 @@ impl McpBackend for MockBackend {
                     unified_delay: input.unified_delay.unwrap_or(true),
                     log_level: input.log_level.unwrap_or_else(|| "info".into()),
                     dns_override_enabled: input.dns_override_enabled.unwrap_or(false),
+                    dns_yaml: input
+                        .dns_yaml
+                        .unwrap_or_else(|| "enable: true\nenhanced-mode: fake-ip\n".into()),
                     system_proxy_enabled: input.system_proxy_enabled.unwrap_or(true),
                     tun_enabled: input.tun_enabled.unwrap_or(false),
                 },
@@ -928,6 +958,264 @@ impl McpBackend for MockBackend {
                 target: "network".into(),
                 remaining_snapshots: 4,
                 summary: "Reverted last change".into(),
+            })
+        })
+    }
+
+    fn get_system_proxy(&self) -> BoxFutureResult<McpSystemProxyOutput> {
+        Box::pin(async move {
+            Ok(McpSystemProxyOutput {
+                settings: McpSystemProxySettingsSummary {
+                    host: "127.0.0.1".into(),
+                    bypass: vec!["corp.local".into()],
+                    effective_bypass: vec![
+                        "localhost".into(),
+                        "127.0.0.1".into(),
+                        "corp.local".into(),
+                    ],
+                    use_default_bypass: true,
+                    validate_bypass: true,
+                    pac_mode: false,
+                    pac_script: "function FindProxyForURL(u,h){return 'DIRECT';}".into(),
+                    guard_enabled: false,
+                    guard_interval_secs: 30,
+                },
+                state: McpSystemProxyStateSummary {
+                    enabled: true,
+                    recovery_pending: false,
+                    services: vec![McpSystemProxyServiceStatus {
+                        service: "Wi-Fi".into(),
+                        http: McpProxyProtocolStatus {
+                            enabled: true,
+                            host: "127.0.0.1".into(),
+                            port: 7897,
+                        },
+                        https: McpProxyProtocolStatus {
+                            enabled: true,
+                            host: "127.0.0.1".into(),
+                            port: 7897,
+                        },
+                        socks: McpProxyProtocolStatus {
+                            enabled: true,
+                            host: "127.0.0.1".into(),
+                            port: 7897,
+                        },
+                        auto_proxy: McpAutoProxyStatus {
+                            enabled: false,
+                            url: None,
+                        },
+                        bypass: vec!["localhost".into(), "corp.local".into()],
+                        partial_enabled: false,
+                    }],
+                },
+            })
+        })
+    }
+
+    fn update_system_proxy(
+        &self,
+        _auth: AuthContext,
+        input: McpUpdateSystemProxyInput,
+    ) -> BoxFutureResult<McpUpdateSystemProxyOutput> {
+        let high_risk = input.enabled.is_some()
+            || input.host.is_some()
+            || input.pac_mode.is_some()
+            || input.pac_script.is_some()
+            || input.use_default_bypass == Some(false)
+            || input.bypass.as_ref().is_some_and(Vec::is_empty);
+        let confirmed = input.confirmed.unwrap_or(false);
+        let needs_confirmation = high_risk && !confirmed;
+        let current_fut = self.get_system_proxy();
+        Box::pin(async move {
+            let current = current_fut.await?;
+            Ok(McpUpdateSystemProxyOutput {
+                applied: !needs_confirmation,
+                needs_confirmation,
+                risk: if high_risk { "high" } else { "low" }.into(),
+                impact_warning: high_risk.then(|| "High-impact system proxy change".into()),
+                changes_summary: vec!["system proxy updated".into()],
+                current,
+                snapshot_id: (!needs_confirmation).then(|| "undo_sp".into()),
+                summary: if needs_confirmation {
+                    "Confirmation required".into()
+                } else {
+                    "System proxy updated".into()
+                },
+            })
+        })
+    }
+
+    fn get_automation(&self) -> BoxFutureResult<McpAutomationOutput> {
+        Box::pin(async move {
+            Ok(McpAutomationOutput {
+                observe_enabled: true,
+                active_probes_enabled: true,
+                failover_policy: McpFailoverPolicy {
+                    enabled: true,
+                    target_groups: vec!["PROXY".into()],
+                    failure_threshold: 3,
+                    cooldown_secs: 300,
+                },
+                recent_failover_events: Vec::new(),
+                network_scenes: Vec::new(),
+                network_scene_status: McpNetworkSceneStatus {
+                    primary_service: Some("Wi-Fi".into()),
+                    primary_interface: Some("en0".into()),
+                    wifi_ssid: Some("Office-5G".into()),
+                    matched_scene_id: None,
+                    matched_scene_name: None,
+                    last_applied_at: None,
+                    last_error: None,
+                },
+            })
+        })
+    }
+
+    fn update_automation(
+        &self,
+        _auth: AuthContext,
+        _input: McpUpdateAutomationInput,
+    ) -> BoxFutureResult<McpUpdateAutomationOutput> {
+        let current_fut = self.get_automation();
+        Box::pin(async move {
+            let current = current_fut.await?;
+            Ok(McpUpdateAutomationOutput {
+                applied: true,
+                needs_confirmation: false,
+                risk: "low".into(),
+                impact_warning: None,
+                changes_summary: vec!["automation updated".into()],
+                current,
+                snapshot_id: Some("undo_auto".into()),
+                summary: "Automation updated".into(),
+            })
+        })
+    }
+
+    fn revert_failover(
+        &self,
+        _auth: AuthContext,
+        event_id: String,
+    ) -> BoxFutureResult<McpRevertFailoverOutput> {
+        Box::pin(async move {
+            Ok(McpRevertFailoverOutput {
+                event_id,
+                group: "PROXY".into(),
+                restored_node: "HK-01".into(),
+                summary: "Reverted failover event".into(),
+            })
+        })
+    }
+
+    fn update_tailscale_settings(
+        &self,
+        _auth: AuthContext,
+        input: McpUpdateTailscaleSettingsInput,
+    ) -> BoxFutureResult<McpUpdateTailscaleSettingsOutput> {
+        let high_risk = input.enabled.is_some()
+            || input.exit_node.is_some()
+            || input.clear_exit_node == Some(true);
+        let confirmed = input.confirmed.unwrap_or(false);
+        let needs_confirmation = high_risk && !confirmed;
+        Box::pin(async move {
+            Ok(McpUpdateTailscaleSettingsOutput {
+                applied: !needs_confirmation,
+                needs_confirmation,
+                risk: if high_risk { "high" } else { "low" }.into(),
+                impact_warning: high_risk.then(|| "Tailscale high-impact change".into()),
+                changes_summary: vec!["tailscale updated".into()],
+                settings: McpTailscaleSettingsSummary {
+                    enabled: input.enabled.unwrap_or(true),
+                    hostname: input.hostname.unwrap_or_else(|| "verge-mac".into()),
+                    route_ips: input.route_ips.unwrap_or(true),
+                    magic_dns: input.magic_dns.unwrap_or(true),
+                    subnets: input.subnets.unwrap_or_else(|| vec!["10.10.0.0/16".into()]),
+                    exit_node: if input.clear_exit_node == Some(true) {
+                        None
+                    } else {
+                        input.exit_node
+                    },
+                },
+                snapshot_id: (!needs_confirmation).then(|| "undo_ts".into()),
+                summary: if needs_confirmation {
+                    "Confirmation required".into()
+                } else {
+                    "Tailscale settings updated".into()
+                },
+            })
+        })
+    }
+
+    fn get_app_settings(&self) -> BoxFutureResult<McpAppSettingsOutput> {
+        Box::pin(async move {
+            Ok(McpAppSettingsOutput {
+                theme: "system".into(),
+                language: "en".into(),
+                log_limit: 500,
+                launch_at_login: false,
+                global_hotkey: None,
+                tailremote_targets: Vec::new(),
+                app_version: Some("0.2.0".into()),
+                data_directory: "/tmp/verge-mock".into(),
+                helper_status: McpHelperStatus::NotInstalled,
+                external_controller: McpExternalControllerSummary {
+                    enabled: false,
+                    address: "127.0.0.1:9097".into(),
+                    has_secret: false,
+                },
+            })
+        })
+    }
+
+    fn update_app_settings(
+        &self,
+        _auth: AuthContext,
+        _input: McpUpdateAppSettingsInput,
+    ) -> BoxFutureResult<McpUpdateAppSettingsOutput> {
+        let current_fut = self.get_app_settings();
+        Box::pin(async move {
+            let current = current_fut.await?;
+            Ok(McpUpdateAppSettingsOutput {
+                applied: true,
+                changes_summary: vec!["theme updated".into()],
+                current,
+                snapshot_id: Some("undo_app".into()),
+                summary: "App settings updated".into(),
+            })
+        })
+    }
+
+    fn check_app_update(&self) -> BoxFutureResult<McpAppUpdateStatusOutput> {
+        Box::pin(async move {
+            Ok(McpAppUpdateStatusOutput {
+                current_version: Some("0.2.0".into()),
+                latest_version: "0.2.1".into(),
+                update_available: true,
+                asset_url: "https://github.com/zzzgydi/verge/releases/download/v0.2.1/Verge-macos-arm64.zip".into(),
+                note: "Read-only version check".into(),
+            })
+        })
+    }
+
+    fn update_geodata(
+        &self,
+        _auth: AuthContext,
+        kind: String,
+        confirmed: bool,
+    ) -> BoxFutureResult<McpUpdateGeoDataOutput> {
+        Box::pin(async move {
+            Ok(McpUpdateGeoDataOutput {
+                updated: confirmed,
+                needs_confirmation: !confirmed,
+                risk: "high".into(),
+                kind,
+                impact_warning: (!confirmed).then(|| "Core reload warning".into()),
+                changes_summary: vec!["Update GeoData".into()],
+                summary: if confirmed {
+                    "GeoData updated".into()
+                } else {
+                    "Confirmation required".into()
+                },
             })
         })
     }
@@ -1074,7 +1362,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     assert_eq!(tools_resp.status(), 200);
     let tools_json = resp_json(tools_resp);
     let tools = tools_json["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 33);
+    assert_eq!(tools.len(), 43);
     for tool in tools {
         assert!(
             tool["inputSchema"].is_object(),
@@ -1086,7 +1374,13 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
         );
         assert!(tool["annotations"]["readOnlyHint"].is_boolean());
     }
-    for destructive_name in ["verge_delete_profile", "verge_update_network_settings"] {
+    for destructive_name in [
+        "verge_delete_profile",
+        "verge_update_network_settings",
+        "verge_update_system_proxy",
+        "verge_update_tailscale_settings",
+        "verge_update_geodata",
+    ] {
         let found = tools
             .iter()
             .find(|tool| tool["name"] == destructive_name)
@@ -1094,6 +1388,23 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
         assert_eq!(
             found["annotations"]["destructiveHint"], true,
             "{destructive_name} must carry destructiveHint=true"
+        );
+    }
+    for forbidden_name in [
+        "verge_install_helper",
+        "verge_uninstall_helper",
+        "verge_quit_application",
+        "verge_restart_application",
+        "verge_update_mihomo",
+        "verge_update_application",
+        "verge_update_mcp_settings",
+        "verge_rotate_mcp_token",
+        "verge_reset_settings",
+        "verge_export_diagnostics",
+    ] {
+        assert!(
+            !tools.iter().any(|tool| tool["name"] == forbidden_name),
+            "security redline tool {forbidden_name} must never be exposed"
         );
     }
 
@@ -1165,6 +1476,10 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
                 "script": "function main(c){return c;}"
             }),
         ),
+        (100, "verge_get_system_proxy", json!({})),
+        (101, "verge_get_automation", json!({})),
+        (102, "verge_get_app_settings", json!({})),
+        (103, "verge_check_app_update", json!({})),
     ] {
         let resp = post_mcp(
             &client,
@@ -1255,6 +1570,28 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
             json!({ "log_level": "debug" }),
         ),
         (127, "verge_revert_last_change", json!({})),
+        (
+            128,
+            "verge_update_system_proxy",
+            json!({ "add_bypass": ["internal.corp"] }),
+        ),
+        (
+            129,
+            "verge_update_automation",
+            json!({ "observe_enabled": true }),
+        ),
+        (130, "verge_revert_failover", json!({ "event_id": "ev-1" })),
+        (
+            131,
+            "verge_update_tailscale_settings",
+            json!({ "hostname": "verge-work" }),
+        ),
+        (132, "verge_update_app_settings", json!({ "theme": "dark" })),
+        (
+            133,
+            "verge_update_geodata",
+            json!({ "kind": "geoip", "confirmed": true }),
+        ),
     ] {
         let resp = post_mcp(
             &client,
@@ -1274,16 +1611,16 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
             "write tool {name} error: {body}"
         );
     }
-    // All read + write tool calls are broadcast in real time; 16 of them are successful writes.
+    // All read + write tool calls are broadcast in real time; 22 of them are successful writes.
     {
         let recorded = activities.lock().unwrap();
-        assert_eq!(recorded.len(), 33);
+        assert_eq!(recorded.len(), 43);
         assert_eq!(
             recorded
                 .iter()
                 .filter(|entry| entry.write_action && entry.ok)
                 .count(),
-            16
+            22
         );
     }
 
@@ -1395,7 +1732,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     let snap = handle.snapshot();
     assert!(!snap.recent_calls.is_empty());
     // Failed write + 4 resources + 6 prompts also emitted real-time McpActivity events.
-    assert_eq!(activities.lock().unwrap().len(), 44);
+    assert_eq!(activities.lock().unwrap().len(), 54);
     let cleared = handle.clear_audit_log();
     assert!(cleared.recent_calls.is_empty());
 
@@ -1471,6 +1808,24 @@ fn http_enforces_read_only_mode_on_v2_write_tools_and_soft_confirmation_skips_wr
             json!({ "log_level": "debug" }),
         ),
         (8, "verge_revert_last_change", json!({})),
+        (
+            9,
+            "verge_update_system_proxy",
+            json!({ "add_bypass": ["a.local"] }),
+        ),
+        (
+            10,
+            "verge_update_automation",
+            json!({ "observe_enabled": true }),
+        ),
+        (11, "verge_revert_failover", json!({ "event_id": "ev-1" })),
+        (
+            12,
+            "verge_update_tailscale_settings",
+            json!({ "hostname": "verge-ro" }),
+        ),
+        (13, "verge_update_app_settings", json!({ "theme": "dark" })),
+        (14, "verge_update_geodata", json!({ "kind": "geoip" })),
     ] {
         let resp = post_mcp(
             &client,
@@ -1524,6 +1879,70 @@ fn http_enforces_read_only_mode_on_v2_write_tools_and_soft_confirmation_skips_wr
         assert!(
             !recorded[0].write_action,
             "soft-confirmation preview must not trigger write toast"
+        );
+    }
+
+    // Soft-confirmation previews on system proxy, tailscale, and geodata also skip write toast.
+    activities.lock().unwrap().clear();
+    for (id, name, args) in [
+        (
+            100,
+            "verge_update_system_proxy",
+            json!({ "pac_mode": true }),
+        ),
+        (
+            101,
+            "verge_update_tailscale_settings",
+            json!({ "exit_node": "100.64.1.1" }),
+        ),
+        (102, "verge_update_geodata", json!({ "kind": "geosite" })),
+    ] {
+        let resp = post_mcp(
+            &client,
+            port,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            }),
+        );
+        assert_eq!(resp.status(), 200);
+        let body = resp_json(resp);
+        assert_eq!(
+            body["result"]["structuredContent"]["needs_confirmation"],
+            true
+        );
+    }
+    {
+        let recorded = activities.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        assert!(recorded.iter().all(|entry| !entry.write_action));
+    }
+
+    // Unknown/forbidden fields on verge_update_app_settings MUST be rejected at schema boundary.
+    for (id, forbidden_args) in [
+        (110, json!({ "launch_at_login": true })),
+        (111, json!({ "external_controller": { "enabled": true } })),
+        (112, json!({ "mcp": { "enabled": false } })),
+    ] {
+        let resp = post_mcp(
+            &client,
+            port,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": "verge_update_app_settings", "arguments": forbidden_args }
+            }),
+        );
+        assert_eq!(resp.status(), 200);
+        let body = resp_json(resp);
+        assert_eq!(
+            body["result"]["isError"], true,
+            "forbidden app settings field must be rejected: {body}"
         );
     }
 

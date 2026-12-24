@@ -349,7 +349,7 @@ impl From<PreferenceFailure> for AppError {
     }
 }
 
-fn save_proxy_preferences<P: crate::platform::SystemProxyPlatform>(
+pub(super) fn save_proxy_preferences<P: crate::platform::SystemProxyPlatform>(
     proxy: &mut PlatformSystemProxy<P>,
     store: &mut FileSettingsStore,
     settings: &SystemProxySettings,

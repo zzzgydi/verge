@@ -272,6 +272,15 @@ pub(super) fn deferred(event: &DaemonEvent, operation: Option<(u64, u64)>) -> bo
             IpcServerEvent::Connected { .. } | IpcServerEvent::Disconnected { .. },
         )
         | DaemonEvent::Tray(TrayCommand::ShowMainWindow | TrayCommand::Quit) => false,
+        DaemonEvent::McpCommit(commit)
+            if matches!(
+                commit.as_ref(),
+                super::mcp::DaemonMcpCommit::FinishSystemProxy { .. }
+                    | super::mcp::DaemonMcpCommit::FinishRevertSystemProxy { .. }
+            ) =>
+        {
+            false
+        }
         DaemonEvent::Ipc(IpcServerEvent::Request { envelope, .. }) => !matches!(
             envelope.request,
             UiRequest::Profile(AppCommand::QuitApplication)

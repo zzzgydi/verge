@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, mpsc::Sender},
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use sha2::{Digest, Sha256};
@@ -16,26 +16,37 @@ use crate::{
     },
     domain::{
         AppCommand, AppCommandOutput, AppError, CommandActor, CommandApproval, CommandContext,
-        CommandRisk, ErrorCode, NetworkSettings, Profile, ProfileId, ProfileSource, RunMode,
-        RuntimeCommand, SystemProxyCommand, SystemProxyState, TailscaleStatus, UpdatePolicy,
-        explain_rule, parse_explain_target, parse_pin_rule_spec,
+        CommandRisk, ErrorCode, GeoDataKind, GlobalHotkeySpec, HelperStatus, NetworkSceneAction,
+        NetworkSceneMatch, NetworkSceneRule, NetworkSettings, Profile, ProfileId, ProfileSource,
+        RunMode, RuntimeCommand, SystemProxyCommand, SystemProxySettings, SystemProxyState,
+        TailRemoteTarget, TailscaleSettings, TailscaleStatus, ThemePreference, UpdatePolicy,
+        explain_rule, parse_explain_target, parse_pin_rule_spec, tailremote_url,
+        validate_network_scenes,
     },
     mcp::backend::{
-        BoxFutureResult, McpActiveProfileSummary, McpAddRuleOutput, McpBackend,
+        BoxFutureResult, McpActiveProfileSummary, McpAddRuleOutput, McpAppSettingsOutput,
+        McpAppUpdateStatusOutput, McpAutoProxyStatus, McpAutomationOutput, McpBackend,
         McpCloseConnectionsOutput, McpConnectionEntry, McpConnectionsOutput,
         McpCreateLocalProfileOutput, McpDelayTestOutput, McpDeleteProfileOutput,
-        McpDiagnosticsReportOutput, McpDoctorOutput, McpExplainRuleOutput, McpFailoverEventSummary,
-        McpGlobalLayersOutput, McpGroupDelayItem, McpGroupDelayOutput, McpLogItem, McpLogsOutput,
-        McpMergeApplyOutput, McpMergeKeyChange, McpMergePreviewOutput,
-        McpMergedProfilePreviewOutput, McpNetworkSettingsSummary, McpPreviewScriptOutput,
-        McpProfileDetailOutput, McpProfileSummary, McpProfilesOutput, McpProxiesOutput,
-        McpProxyGroupSummary, McpProxyNodeSummary, McpRevertChangeOutput, McpRuleItem,
-        McpRulesOutput, McpRulesSummaryOutput, McpRuntimeAuditSummary, McpScriptDiffSummary,
+        McpDiagnosticsReportOutput, McpDoctorOutput, McpExplainRuleOutput,
+        McpExternalControllerSummary, McpFailoverEventSummary, McpFailoverPolicy,
+        McpGlobalLayersOutput, McpGroupDelayItem, McpGroupDelayOutput, McpHelperStatus, McpLogItem,
+        McpLogsOutput, McpMergeApplyOutput, McpMergeKeyChange, McpMergePreviewOutput,
+        McpMergedProfilePreviewOutput, McpNetworkScene, McpNetworkSceneAction,
+        McpNetworkSceneMatcher, McpNetworkSceneStatus, McpNetworkSettingsSummary,
+        McpPreviewScriptOutput, McpProfileDetailOutput, McpProfileSummary, McpProfilesOutput,
+        McpProxiesOutput, McpProxyGroupSummary, McpProxyNodeSummary, McpProxyProtocolStatus,
+        McpRevertChangeOutput, McpRevertFailoverOutput, McpRuleItem, McpRulesOutput,
+        McpRulesSummaryOutput, McpRuntimeAuditSummary, McpScriptDiffSummary,
         McpSelectFastestProxyOutput, McpSelectProxyOutput, McpSetModeOutput, McpSetScriptOutput,
-        McpStatusOutput, McpSwitchProfileOutput, McpTailscaleStatusOutput,
-        McpUpdateNetworkSettingsInput, McpUpdateNetworkSettingsOutput, McpUpdateProfileMetaOutput,
-        McpUpdateProfileOutput, McpUpdateProfileYamlOutput, build_rules_summary,
-        summarize_report_for_mcp,
+        McpStatusOutput, McpSwitchProfileOutput, McpSystemProxyOutput, McpSystemProxyServiceStatus,
+        McpSystemProxySettingsSummary, McpSystemProxyStateSummary, McpTailRemoteTarget,
+        McpTailscaleSettingsSummary, McpTailscaleStatusOutput, McpUpdateAppSettingsInput,
+        McpUpdateAppSettingsOutput, McpUpdateAutomationInput, McpUpdateAutomationOutput,
+        McpUpdateGeoDataOutput, McpUpdateNetworkSettingsInput, McpUpdateNetworkSettingsOutput,
+        McpUpdateProfileMetaOutput, McpUpdateProfileOutput, McpUpdateProfileYamlOutput,
+        McpUpdateSystemProxyInput, McpUpdateSystemProxyOutput, McpUpdateTailscaleSettingsInput,
+        McpUpdateTailscaleSettingsOutput, build_rules_summary, summarize_report_for_mcp,
     },
     mcp::state::AuthContext,
     mcp::undo::McpUndoPayload,
@@ -214,6 +225,41 @@ pub(super) enum DaemonMcpTask {
         snapshot_id: Option<String>,
         reply: oneshot::Sender<Result<McpRevertChangeOutput, AppError>>,
     },
+    GetSystemProxy(oneshot::Sender<Result<McpSystemProxyOutput, AppError>>),
+    UpdateSystemProxy {
+        auth: AuthContext,
+        input: McpUpdateSystemProxyInput,
+        reply: oneshot::Sender<Result<McpUpdateSystemProxyOutput, AppError>>,
+    },
+    GetAutomation(oneshot::Sender<Result<McpAutomationOutput, AppError>>),
+    UpdateAutomation {
+        auth: AuthContext,
+        input: McpUpdateAutomationInput,
+        reply: oneshot::Sender<Result<McpUpdateAutomationOutput, AppError>>,
+    },
+    RevertFailover {
+        auth: AuthContext,
+        event_id: String,
+        reply: oneshot::Sender<Result<McpRevertFailoverOutput, AppError>>,
+    },
+    UpdateTailscaleSettings {
+        auth: AuthContext,
+        input: McpUpdateTailscaleSettingsInput,
+        reply: oneshot::Sender<Result<McpUpdateTailscaleSettingsOutput, AppError>>,
+    },
+    GetAppSettings(oneshot::Sender<Result<McpAppSettingsOutput, AppError>>),
+    UpdateAppSettings {
+        auth: AuthContext,
+        input: McpUpdateAppSettingsInput,
+        reply: oneshot::Sender<Result<McpUpdateAppSettingsOutput, AppError>>,
+    },
+    CheckAppUpdate(oneshot::Sender<Result<McpAppUpdateStatusOutput, AppError>>),
+    UpdateGeoData {
+        auth: AuthContext,
+        kind: String,
+        confirmed: bool,
+        reply: oneshot::Sender<Result<McpUpdateGeoDataOutput, AppError>>,
+    },
 }
 
 pub(super) enum DaemonMcpCommit {
@@ -232,6 +278,37 @@ pub(super) enum DaemonMcpCommit {
         profile_name: String,
         yaml: String,
         reply: oneshot::Sender<Result<McpUpdateProfileOutput, AppError>>,
+    },
+    ApplyGeoData {
+        auth: AuthContext,
+        kind: GeoDataKind,
+        kind_label: &'static str,
+        asset: String,
+        result: Result<(std::path::PathBuf, String), AppError>,
+        reply: oneshot::Sender<Result<McpUpdateGeoDataOutput, AppError>>,
+    },
+    FinishSystemProxy {
+        auth: AuthContext,
+        settings: crate::config::FileSettingsStore,
+        session: super::system_proxy::ProxySession,
+        refreshed_services: Option<Vec<String>>,
+        previous_settings: SystemProxySettings,
+        previous_enabled: bool,
+        is_high_impact: bool,
+        changes_summary: Vec<String>,
+        result: Result<McpSystemProxyStateSummary, AppError>,
+        reply: oneshot::Sender<Result<McpUpdateSystemProxyOutput, AppError>>,
+    },
+    FinishRevertSystemProxy {
+        auth: AuthContext,
+        snapshot_id: String,
+        change_kind: String,
+        target: String,
+        settings: crate::config::FileSettingsStore,
+        session: super::system_proxy::ProxySession,
+        refreshed_services: Option<Vec<String>>,
+        result: Result<(), AppError>,
+        reply: oneshot::Sender<Result<McpRevertChangeOutput, AppError>>,
     },
 }
 
@@ -619,6 +696,80 @@ impl McpBackend for DaemonMcpBackend {
             reply,
         })
     }
+
+    fn get_system_proxy(&self) -> BoxFutureResult<McpSystemProxyOutput> {
+        self.dispatch(DaemonMcpTask::GetSystemProxy)
+    }
+
+    fn update_system_proxy(
+        &self,
+        auth: AuthContext,
+        input: McpUpdateSystemProxyInput,
+    ) -> BoxFutureResult<McpUpdateSystemProxyOutput> {
+        self.dispatch(|reply| DaemonMcpTask::UpdateSystemProxy { auth, input, reply })
+    }
+
+    fn get_automation(&self) -> BoxFutureResult<McpAutomationOutput> {
+        self.dispatch(DaemonMcpTask::GetAutomation)
+    }
+
+    fn update_automation(
+        &self,
+        auth: AuthContext,
+        input: McpUpdateAutomationInput,
+    ) -> BoxFutureResult<McpUpdateAutomationOutput> {
+        self.dispatch(|reply| DaemonMcpTask::UpdateAutomation { auth, input, reply })
+    }
+
+    fn revert_failover(
+        &self,
+        auth: AuthContext,
+        event_id: String,
+    ) -> BoxFutureResult<McpRevertFailoverOutput> {
+        self.dispatch(|reply| DaemonMcpTask::RevertFailover {
+            auth,
+            event_id,
+            reply,
+        })
+    }
+
+    fn update_tailscale_settings(
+        &self,
+        auth: AuthContext,
+        input: McpUpdateTailscaleSettingsInput,
+    ) -> BoxFutureResult<McpUpdateTailscaleSettingsOutput> {
+        self.dispatch(|reply| DaemonMcpTask::UpdateTailscaleSettings { auth, input, reply })
+    }
+
+    fn get_app_settings(&self) -> BoxFutureResult<McpAppSettingsOutput> {
+        self.dispatch(DaemonMcpTask::GetAppSettings)
+    }
+
+    fn update_app_settings(
+        &self,
+        auth: AuthContext,
+        input: McpUpdateAppSettingsInput,
+    ) -> BoxFutureResult<McpUpdateAppSettingsOutput> {
+        self.dispatch(|reply| DaemonMcpTask::UpdateAppSettings { auth, input, reply })
+    }
+
+    fn check_app_update(&self) -> BoxFutureResult<McpAppUpdateStatusOutput> {
+        self.dispatch(DaemonMcpTask::CheckAppUpdate)
+    }
+
+    fn update_geodata(
+        &self,
+        auth: AuthContext,
+        kind: String,
+        confirmed: bool,
+    ) -> BoxFutureResult<McpUpdateGeoDataOutput> {
+        self.dispatch(|reply| DaemonMcpTask::UpdateGeoData {
+            auth,
+            kind,
+            confirmed,
+            reply,
+        })
+    }
 }
 
 pub(super) fn handle_task(
@@ -648,6 +799,12 @@ pub(super) fn handle_task(
                 .tun_lease
                 .as_ref()
                 .is_some_and(|lease| lease.connected());
+            let app_version = super::current_app_version();
+            let data_directory = backend.config.data_dir.display().to_string();
+            let external_controller = external_controller_summary(core_network.as_ref());
+            let helper_socket = backend.config.helper_socket.clone();
+            let sensitive = backend.sensitive_values();
+            let secret = backend.config.secret.clone();
             thread::spawn(move || {
                 let result = {
                     let mut core_version = None;
@@ -663,6 +820,11 @@ pub(super) fn handle_task(
                             mode = Some(format_run_mode(m));
                         }
                     }
+                    let helper_status = format_helper_status(
+                        probe_helper_status(&helper_socket),
+                        &secret,
+                        &sensitive,
+                    );
                     Ok(McpStatusOutput {
                         core_running: core_version.is_some() || mode.is_some(),
                         core_version,
@@ -674,6 +836,10 @@ pub(super) fn handle_task(
                         tun_enabled,
                         active_profile,
                         profile_count,
+                        app_version,
+                        data_directory,
+                        helper_status,
+                        external_controller,
                     })
                 };
                 let _ = reply.send(result);
@@ -928,13 +1094,15 @@ pub(super) fn handle_task(
                 .network_settings()
                 .map(|net| *net.tailscale)
                 .unwrap_or_default();
+            let settings_summary = tailscale_settings_summary(&ts_settings);
             if !ts_settings.enabled {
                 let _ = reply.send(Ok(McpTailscaleStatusOutput {
                     enabled: false,
                     state: "disabled".into(),
-                    hostname: None,
-                    exit_node: None,
-                    dns_domains: Vec::new(),
+                    hostname: Some(settings_summary.hostname.clone()),
+                    exit_node: settings_summary.exit_node.clone(),
+                    subnets: settings_summary.subnets.clone(),
+                    settings: settings_summary,
                     has_login_url: false,
                     detail: Some("Tailscale outbound is disabled in Verge settings".into()),
                 }));
@@ -948,13 +1116,9 @@ pub(super) fn handle_task(
                 )
             });
             thread::spawn(move || {
-                let hostname = Some(ts_settings.hostname.clone());
-                let exit_node = ts_settings.exit_node.map(|ip| ip.to_string());
-                let dns_domains = ts_settings
-                    .subnets
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect();
+                let hostname = Some(settings_summary.hostname.clone());
+                let exit_node = settings_summary.exit_node.clone();
+                let subnets = settings_summary.subnets.clone();
                 let output = match config
                     .build_runtime()
                     .and_then(|runtime| probe_tailscale(runtime, tailscale))
@@ -966,7 +1130,8 @@ pub(super) fn handle_task(
                                 state: "unchecked".into(),
                                 hostname,
                                 exit_node,
-                                dns_domains,
+                                subnets,
+                                settings: settings_summary,
                                 has_login_url: false,
                                 detail: None,
                             },
@@ -975,7 +1140,8 @@ pub(super) fn handle_task(
                                 state: "sign_in_required".into(),
                                 hostname,
                                 exit_node,
-                                dns_domains,
+                                subnets,
+                                settings: settings_summary,
                                 has_login_url: true,
                                 detail: Some(
                                     "Tailscale requires sign-in via the Verge Settings page".into(),
@@ -986,7 +1152,8 @@ pub(super) fn handle_task(
                                 state: "awaiting_approval".into(),
                                 hostname,
                                 exit_node,
-                                dns_domains,
+                                subnets,
+                                settings: settings_summary,
                                 has_login_url: false,
                                 detail: Some("Waiting for Tailnet administrator approval".into()),
                             },
@@ -995,7 +1162,8 @@ pub(super) fn handle_task(
                                 state: "authorized".into(),
                                 hostname,
                                 exit_node,
-                                dns_domains,
+                                subnets,
+                                settings: settings_summary,
                                 has_login_url: false,
                                 detail: ipv4.map(|ip| format!("tailnet_ipv4={ip}")),
                             },
@@ -1004,7 +1172,8 @@ pub(super) fn handle_task(
                                 state: "unconfirmed".into(),
                                 hostname,
                                 exit_node,
-                                dns_domains,
+                                subnets,
+                                settings: settings_summary,
                                 has_login_url: false,
                                 detail: None,
                             },
@@ -1014,7 +1183,8 @@ pub(super) fn handle_task(
                             state: "unknown".into(),
                             hostname,
                             exit_node,
-                            dns_domains,
+                            subnets,
+                            settings: settings_summary,
                             has_login_url: false,
                             detail: None,
                         },
@@ -1024,7 +1194,8 @@ pub(super) fn handle_task(
                         state: "unavailable".into(),
                         hostname,
                         exit_node,
-                        dns_domains,
+                        subnets,
+                        settings: settings_summary,
                         has_login_url: false,
                         detail: Some(err.message),
                     },
@@ -1727,6 +1898,7 @@ pub(super) fn handle_task(
                 )?;
                 let global_script = backend.profiles.script(None)?;
                 let network_settings = current_network_settings_summary(backend)?;
+                let dns_yaml = network_settings.dns_yaml.clone();
                 let undo_history_count = backend.mcp.snapshot().undo_history_count;
                 Ok(McpGlobalLayersOutput {
                     merge_yaml,
@@ -1736,6 +1908,7 @@ pub(super) fn handle_task(
                         .active
                         .map(|src| backend.redact_log_text(&src)),
                     global_script_draft: backend.redact_log_text(&global_script.draft),
+                    dns_yaml,
                     network_settings,
                     undo_history_count,
                 })
@@ -2393,8 +2566,216 @@ pub(super) fn handle_task(
             snapshot_id,
             reply,
         } => {
-            let result = handle_revert_last_change(backend, server, tray_state, &auth, snapshot_id);
+            if let Err(err) = backend.mcp.shared_state().revalidate_write(&auth) {
+                let _ = reply.send(Err(err));
+                return;
+            }
+            let entry = match backend
+                .mcp
+                .shared_state()
+                .get_undo_snapshot(snapshot_id.as_deref())
+            {
+                Some(entry) => entry,
+                None => {
+                    let _ = reply.send(Err(AppError::new(
+                        ErrorCode::NotFound,
+                        match snapshot_id {
+                            Some(id) => {
+                                format!("Undo snapshot '{id}' not found or already evicted")
+                            }
+                            None => "No AI change snapshots available to revert".into(),
+                        },
+                    )));
+                    return;
+                }
+            };
+            if let McpUndoPayload::SystemProxy {
+                previous_settings,
+                previous_enabled,
+            } = entry.payload.clone()
+            {
+                start_revert_system_proxy_job(
+                    backend,
+                    event_tx,
+                    auth,
+                    entry.id,
+                    entry.change_kind,
+                    entry.target,
+                    entry.after_fingerprint,
+                    previous_settings,
+                    previous_enabled,
+                    reply,
+                );
+                return;
+            }
+            let result = handle_revert_last_change(backend, server, tray_state, &auth, entry);
             let _ = reply.send(result);
+        }
+        DaemonMcpTask::GetSystemProxy(reply) => {
+            spawn_get_system_proxy(backend, reply);
+        }
+        DaemonMcpTask::UpdateSystemProxy { auth, input, reply } => {
+            handle_update_system_proxy_task(backend, event_tx, auth, input, reply);
+        }
+        DaemonMcpTask::GetAutomation(reply) => {
+            let _ = reply.send(Ok(build_automation_output(backend)));
+        }
+        DaemonMcpTask::UpdateAutomation { auth, input, reply } => {
+            let result = handle_update_automation(backend, tray_state, &auth, input);
+            let _ = reply.send(result);
+        }
+        DaemonMcpTask::RevertFailover {
+            auth,
+            event_id,
+            reply,
+        } => {
+            let result = handle_revert_failover(backend, server, tray_state, &auth, event_id);
+            let _ = reply.send(result);
+        }
+        DaemonMcpTask::UpdateTailscaleSettings { auth, input, reply } => {
+            let result = handle_update_tailscale_settings(backend, tray_state, &auth, input);
+            let _ = reply.send(result);
+        }
+        DaemonMcpTask::GetAppSettings(reply) => {
+            let snapshot = backend.settings_snapshot();
+            let core_network = backend.profiles.network_settings().ok();
+            let external_controller = external_controller_summary(core_network.as_ref());
+            let helper_socket = backend.config.helper_socket.clone();
+            let sensitive = backend.sensitive_values();
+            let secret = backend.config.secret.clone();
+            thread::spawn(move || {
+                let helper_status =
+                    format_helper_status(probe_helper_status(&helper_socket), &secret, &sensitive);
+                let out = build_app_settings_output(snapshot, helper_status, external_controller);
+                let _ = reply.send(Ok(out));
+            });
+        }
+        DaemonMcpTask::UpdateAppSettings { auth, input, reply } => {
+            let result = handle_update_app_settings(backend, tray_state, &auth, input);
+            let _ = reply.send(result);
+        }
+        DaemonMcpTask::CheckAppUpdate(reply) => {
+            let current_version = super::current_app_version();
+            thread::spawn(move || {
+                let result = super::ReqwestArtifactFetcher::new(
+                    Duration::from_secs(10),
+                    1024 * 1024,
+                    ["api.github.com".to_owned()],
+                )
+                .and_then(|mut fetcher| {
+                    super::check_app_update(&mut fetcher, current_version.as_deref())
+                })
+                .map(|status| McpAppUpdateStatusOutput {
+                    current_version: status.current_version,
+                    latest_version: status.latest_version,
+                    update_available: status.update_available,
+                    asset_url: status.asset_url,
+                    note: "Read-only version check; downloading or installing updates must be triggered manually in Verge Settings."
+                        .into(),
+                });
+                let _ = reply.send(result);
+            });
+        }
+        DaemonMcpTask::UpdateGeoData {
+            auth,
+            kind,
+            confirmed,
+            reply,
+        } => {
+            let parsed = match parse_geodata_kind(&kind) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                    return;
+                }
+            };
+            let (geo_kind, kind_label) = parsed;
+            if let Err(err) = backend.mcp.shared_state().revalidate_write(&auth) {
+                let _ = reply.send(Err(err));
+                return;
+            }
+            if !confirmed {
+                let _ = reply.send(Ok(McpUpdateGeoDataOutput {
+                    updated: false,
+                    needs_confirmation: true,
+                    risk: "high".into(),
+                    kind: kind_label.into(),
+                    impact_warning: Some(
+                        "更新 Geo 数据库会短暂重载内核并可能中断当前连接。请向用户确认后再传入 confirmed: true 重新调用。"
+                            .into(),
+                    ),
+                    changes_summary: vec![format!(
+                        "下载官方 GeoData ({kind_label}) 并重载 Mihomo 内核"
+                    )],
+                    summary: "Confirmation required before updating GeoData and reloading Mihomo core"
+                        .into(),
+                }));
+                return;
+            }
+            if backend.optimization.verifying() {
+                let _ = reply.send(Err(crate::optimization::error("optimization.verifying")));
+                return;
+            }
+            if backend.geo_job_running {
+                let _ = reply.send(Err(AppError::new(
+                    ErrorCode::Conflict,
+                    "A Geo update is already running",
+                )));
+                return;
+            }
+            if backend.profiles.selected().is_none() {
+                let _ = reply.send(Err(AppError::new(
+                    ErrorCode::NotFound,
+                    "select a profile before updating Geo data",
+                )));
+                return;
+            }
+            if backend.engine.is_none() {
+                let _ = reply.send(Err(backend.runtime_unavailable()));
+                return;
+            }
+            let (asset, _) = match crate::application::geodata::geo_asset(
+                geo_kind,
+                &backend.config.data_dir.join("mihomo"),
+            ) {
+                Ok(res) => res,
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                    return;
+                }
+            };
+            backend.geo_job_running = true;
+            let staging = backend.config.data_dir.join("updates/geodata");
+            let commit_tx = event_tx.clone();
+            thread::spawn(move || {
+                let result = super::ReqwestArtifactFetcher::new(
+                    Duration::from_secs(60),
+                    64 * 1024 * 1024,
+                    [
+                        "github.com",
+                        "release-assets.githubusercontent.com",
+                        "objects.githubusercontent.com",
+                    ]
+                    .map(str::to_owned),
+                )
+                .and_then(|mut fetcher| {
+                    crate::application::geodata::download_geo_candidate(
+                        &mut fetcher,
+                        asset,
+                        &staging,
+                    )
+                });
+                let _ = commit_tx.send(DaemonEvent::McpCommit(Box::new(
+                    DaemonMcpCommit::ApplyGeoData {
+                        auth,
+                        kind: geo_kind,
+                        kind_label,
+                        asset: asset.to_owned(),
+                        result,
+                        reply,
+                    },
+                )));
+            });
         }
     }
 }
@@ -2480,6 +2861,152 @@ pub(super) fn handle_commit(
                 })
             })();
             let _ = reply.send(result);
+        }
+        DaemonMcpCommit::ApplyGeoData {
+            auth,
+            kind,
+            kind_label,
+            asset,
+            result,
+            reply,
+        } => {
+            backend.geo_job_running = false;
+            let outcome = match result {
+                Ok((candidate, digest)) => {
+                    let applied = (|| {
+                        backend.mcp.shared_state().revalidate_write(&auth)?;
+                        backend.optimization.invalidate();
+                        backend.apply_geo_candidate(kind, &asset, &candidate, &digest)?;
+                        tray_state.invalidate();
+                        Ok(McpUpdateGeoDataOutput {
+                            updated: true,
+                            needs_confirmation: false,
+                            risk: "high".into(),
+                            kind: kind_label.into(),
+                            impact_warning: None,
+                            changes_summary: vec![format!(
+                                "已更新 GeoData ({kind_label}: {asset}) 并重载 Mihomo 内核"
+                            )],
+                            summary: format!(
+                                "Updated GeoData ({kind_label}) and reloaded Mihomo core"
+                            ),
+                        })
+                    })();
+                    let _ = std::fs::remove_file(&candidate);
+                    applied
+                }
+                Err(err) => Err(err),
+            };
+            let _ = reply.send(outcome);
+        }
+        DaemonMcpCommit::FinishSystemProxy {
+            auth,
+            settings,
+            session,
+            refreshed_services,
+            previous_settings,
+            previous_enabled,
+            is_high_impact,
+            changes_summary,
+            result,
+            reply,
+        } => {
+            backend.settings = settings;
+            backend.proxy_session = session;
+            backend.proxy_job_running = false;
+            if let Some(services) = refreshed_services
+                && !backend.explicit_services
+                && !services.is_empty()
+            {
+                backend.config.services = services.clone();
+                backend.system_proxy.set_managed_services(services);
+            }
+            backend.refresh_pac_script();
+            tray_state.invalidate();
+            let outcome = (|| {
+                backend.mcp.shared_state().revalidate_write(&auth)?;
+                let state_summary = result?;
+                let settings_snapshot = (*backend.settings.get().system_proxy).clone();
+                let verge_enabled = verge_system_proxy_enabled(backend);
+                let after_fingerprint = compute_system_proxy_fingerprint_from_parts(
+                    &settings_snapshot,
+                    verge_enabled,
+                    &state_summary,
+                )?;
+                let snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
+                    "system_proxy",
+                    "system_proxy",
+                    format!("Updated system proxy ({})", changes_summary.join(", ")),
+                    after_fingerprint,
+                    McpUndoPayload::SystemProxy {
+                        previous_settings,
+                        previous_enabled,
+                    },
+                );
+                let current = McpSystemProxyOutput {
+                    settings: summarize_system_proxy_settings(
+                        &settings_snapshot,
+                        backend.redact_log_text(&settings_snapshot.pac_script),
+                    ),
+                    state: state_summary,
+                };
+                Ok(McpUpdateSystemProxyOutput {
+                    applied: true,
+                    needs_confirmation: false,
+                    risk: if is_high_impact { "high" } else { "low" }.into(),
+                    impact_warning: is_high_impact.then(|| {
+                        "已应用高风险系统代理变更；如出现连通性问题可调用 verge_revert_last_change 还原。"
+                            .into()
+                    }),
+                    summary: format!("Updated system proxy: {}", changes_summary.join(", ")),
+                    changes_summary,
+                    current,
+                    snapshot_id,
+                })
+            })();
+            let _ = reply.send(outcome);
+        }
+        DaemonMcpCommit::FinishRevertSystemProxy {
+            auth,
+            snapshot_id,
+            change_kind,
+            target,
+            settings,
+            session,
+            refreshed_services,
+            result,
+            reply,
+        } => {
+            backend.settings = settings;
+            backend.proxy_session = session;
+            backend.proxy_job_running = false;
+            if let Some(services) = refreshed_services
+                && !backend.explicit_services
+                && !services.is_empty()
+            {
+                backend.config.services = services.clone();
+                backend.system_proxy.set_managed_services(services);
+            }
+            backend.refresh_pac_script();
+            tray_state.invalidate();
+            let outcome = (|| {
+                backend.mcp.shared_state().revalidate_write(&auth)?;
+                result?;
+                let remaining_snapshots = backend
+                    .mcp
+                    .shared_state()
+                    .remove_undo_snapshot(&snapshot_id);
+                broadcast_profiles_list(backend, server);
+                Ok(McpRevertChangeOutput {
+                    reverted: true,
+                    snapshot_id,
+                    change_kind,
+                    target,
+                    remaining_snapshots,
+                    summary: "Reverted system proxy settings to previous snapshot".into(),
+                })
+            })();
+            let _ = reply.send(outcome);
         }
     }
 }
@@ -2747,6 +3274,7 @@ fn current_network_settings_summary(
     backend: &mut Backend,
 ) -> Result<McpNetworkSettingsSummary, AppError> {
     let core = backend.profiles.network_settings()?;
+    let dns_yaml = redact_dns_yaml(backend, &core.dns_yaml);
     let system_proxy_enabled = backend
         .system_proxy
         .state()
@@ -2767,6 +3295,7 @@ fn current_network_settings_summary(
         unified_delay: core.unified_delay,
         log_level: core.log_level,
         dns_override_enabled: core.dns_override,
+        dns_yaml,
         system_proxy_enabled,
         tun_enabled,
     })
@@ -2960,22 +3489,9 @@ fn handle_revert_last_change(
     server: &Arc<crate::ipc::IpcServer>,
     tray_state: &mut tray::TrayState,
     auth: &AuthContext,
-    snapshot_id: Option<String>,
+    entry: crate::mcp::undo::McpUndoEntry,
 ) -> Result<McpRevertChangeOutput, AppError> {
     backend.mcp.shared_state().revalidate_write(auth)?;
-    let entry = backend
-        .mcp
-        .shared_state()
-        .get_undo_snapshot(snapshot_id.as_deref())
-        .ok_or_else(|| {
-            AppError::new(
-                ErrorCode::NotFound,
-                match snapshot_id {
-                    Some(id) => format!("Undo snapshot '{id}' not found or already evicted"),
-                    None => "No AI change snapshots available to revert".into(),
-                },
-            )
-        })?;
     let current_fingerprint = compute_current_undo_target_fingerprint(backend, &entry.payload)?;
     if current_fingerprint.as_deref() != Some(entry.after_fingerprint.as_str()) {
         return Err(AppError::new(
@@ -3077,6 +3593,50 @@ fn handle_revert_last_change(
             )?;
             "Reverted network settings to previous snapshot".into()
         }
+        McpUndoPayload::SystemProxy { .. } => {
+            unreachable!("SystemProxy undo runs through isolated worker thread")
+        }
+        McpUndoPayload::Automation {
+            previous_observe,
+            previous_active_probes,
+            previous_failover_policy,
+            previous_network_scenes,
+        } => {
+            apply_automation_transactional(
+                backend,
+                *previous_observe,
+                *previous_active_probes,
+                previous_failover_policy,
+                previous_network_scenes,
+            )?;
+            "Reverted automation settings to previous snapshot".into()
+        }
+        McpUndoPayload::TailscaleSettings { previous_tailscale } => {
+            let mut core = backend.profiles.network_settings()?;
+            *core.tailscale = previous_tailscale.clone();
+            backend.update_core_network(core)?;
+            "Reverted Tailscale settings to previous snapshot".into()
+        }
+        McpUndoPayload::AppSettings {
+            previous_theme,
+            previous_language,
+            previous_log_limit,
+            previous_global_hotkey,
+            previous_tailremote_targets,
+        } => {
+            let current_hotkey = backend.settings.get().global_hotkey.clone();
+            let mut next = backend.settings.get().clone();
+            next.theme = *previous_theme;
+            next.language = previous_language.clone();
+            next.log_limit = *previous_log_limit;
+            next.global_hotkey = previous_global_hotkey.clone();
+            next.tailremote_targets = previous_tailremote_targets.clone();
+            backend.settings.update(next)?;
+            if &current_hotkey != previous_global_hotkey {
+                backend.queue_hotkey_sync(previous_global_hotkey.as_deref());
+            }
+            "Reverted application settings to previous snapshot".into()
+        }
     };
 
     let remaining_snapshots = backend.mcp.shared_state().remove_undo_snapshot(&entry.id);
@@ -3123,12 +3683,15 @@ fn apply_network_settings_transactional(
         backend.update_core_network(target_core.clone())?;
     }
     if system_proxy_changed
-        && let Err(err) = backend.execute_system_proxy(SystemProxyCommand::SetEnabled {
+        && let Err(mut err) = backend.execute_system_proxy(SystemProxyCommand::SetEnabled {
             enabled: target_system_proxy,
         })
     {
-        if core_changed {
-            let _ = backend.update_core_network(before_core);
+        if core_changed && let Err(rollback_err) = backend.update_core_network(before_core) {
+            err.message.push_str(&format!(
+                "; rollback of core network settings failed: {}",
+                rollback_err.message
+            ));
         }
         return Err(err);
     }
@@ -3143,14 +3706,23 @@ fn apply_network_settings_transactional(
                 ipv6_enabled: target_core.ipv6,
             });
         rt_net.tun_enabled = target_tun;
-        if let Err(err) = backend.set_tun_network(&rt_net) {
-            if system_proxy_changed {
-                let _ = backend.execute_system_proxy(SystemProxyCommand::SetEnabled {
-                    enabled: before_system_proxy,
-                });
+        if let Err(mut err) = backend.set_tun_network(&rt_net) {
+            if system_proxy_changed
+                && let Err(rollback_err) =
+                    backend.execute_system_proxy(SystemProxyCommand::SetEnabled {
+                        enabled: before_system_proxy,
+                    })
+            {
+                err.message.push_str(&format!(
+                    "; rollback of system proxy state failed: {}",
+                    rollback_err.message
+                ));
             }
-            if core_changed {
-                let _ = backend.update_core_network(before_core);
+            if core_changed && let Err(rollback_err) = backend.update_core_network(before_core) {
+                err.message.push_str(&format!(
+                    "; rollback of core network settings failed: {}",
+                    rollback_err.message
+                ));
             }
             return Err(err);
         }
@@ -3261,6 +3833,52 @@ fn compute_network_settings_fingerprint(backend: &mut Backend) -> Result<String,
     )
 }
 
+fn compute_system_proxy_fingerprint(backend: &mut Backend) -> Result<String, AppError> {
+    let settings = (*backend.settings.get().system_proxy).clone();
+    let verge_enabled = verge_system_proxy_enabled(backend);
+    let state_summary = probe_system_proxy_state(
+        &mut backend.system_proxy,
+        backend.settings.system_proxy_enabled(),
+    );
+    compute_system_proxy_fingerprint_from_parts(&settings, verge_enabled, &state_summary)
+}
+
+pub(super) fn compute_system_proxy_fingerprint_from_parts(
+    settings: &SystemProxySettings,
+    verge_enabled: bool,
+    state_summary: &McpSystemProxyStateSummary,
+) -> Result<String, AppError> {
+    sha256_json("system_proxy:v2", &(settings, verge_enabled, state_summary))
+}
+
+fn compute_automation_fingerprint(backend: &Backend) -> Result<String, AppError> {
+    let opt = backend.optimization.snapshot();
+    let scenes = &backend.settings.get().network_scenes;
+    sha256_json(
+        "automation:v1",
+        &(opt.observe, opt.active_probes, &opt.failover_policy, scenes),
+    )
+}
+
+fn compute_tailscale_settings_fingerprint(backend: &Backend) -> Result<String, AppError> {
+    let core = backend.profiles.network_settings()?;
+    sha256_json("tailscale_settings:v1", &core.tailscale)
+}
+
+fn compute_app_settings_fingerprint(backend: &Backend) -> Result<String, AppError> {
+    let settings = backend.settings.get();
+    sha256_json(
+        "app_settings:v1",
+        &(
+            settings.theme,
+            &settings.language,
+            settings.log_limit,
+            &settings.global_hotkey,
+            &settings.tailremote_targets,
+        ),
+    )
+}
+
 fn compute_current_undo_target_fingerprint(
     backend: &mut Backend,
     payload: &McpUndoPayload,
@@ -3282,6 +3900,12 @@ fn compute_current_undo_target_fingerprint(
         McpUndoPayload::NetworkSettings { .. } => {
             compute_network_settings_fingerprint(backend).map(Some)
         }
+        McpUndoPayload::SystemProxy { .. } => compute_system_proxy_fingerprint(backend).map(Some),
+        McpUndoPayload::Automation { .. } => compute_automation_fingerprint(backend).map(Some),
+        McpUndoPayload::TailscaleSettings { .. } => {
+            compute_tailscale_settings_fingerprint(backend).map(Some)
+        }
+        McpUndoPayload::AppSettings { .. } => compute_app_settings_fingerprint(backend).map(Some),
     }
 }
 
@@ -3712,4 +4336,1746 @@ fn select_fastest_candidate_blocking(
             )
         })?;
     Ok((best.0, best.1, candidates_considered))
+}
+
+fn probe_helper_status(socket: &std::path::Path) -> HelperStatus {
+    let client = super::MacHelperClient::new(socket);
+    match client.status() {
+        status @ HelperStatus::Ready { .. } => match client.capabilities() {
+            Ok(c)
+                if c.protocol_version == verge_helper_protocol::PROTOCOL_VERSION
+                    && c.tun_fd_lease =>
+            {
+                status
+            }
+            _ => HelperStatus::Incompatible {
+                message: "Repair the helper to enable TUN descriptor leases".into(),
+            },
+        },
+        status => status,
+    }
+}
+
+fn format_helper_status(
+    status: HelperStatus,
+    secret: &str,
+    sensitive: &[String],
+) -> McpHelperStatus {
+    match status {
+        HelperStatus::NotInstalled => McpHelperStatus::NotInstalled,
+        HelperStatus::Ready { protocol_version } => McpHelperStatus::Ready { protocol_version },
+        HelperStatus::Incompatible { message } => {
+            let refs: Vec<&str> = sensitive
+                .iter()
+                .filter(|v| !v.is_empty())
+                .map(String::as_str)
+                .collect();
+            McpHelperStatus::Incompatible {
+                message: crate::application::redact_sensitive_text(&message, secret, &refs)
+                    .into_owned(),
+            }
+        }
+    }
+}
+
+fn external_controller_summary(
+    core: Option<&crate::domain::CoreNetworkSettings>,
+) -> McpExternalControllerSummary {
+    let controller = core
+        .map(|net| net.external_controller.clone())
+        .unwrap_or_default();
+    McpExternalControllerSummary {
+        enabled: controller.enabled,
+        address: controller.address,
+        has_secret: !controller.secret.trim().is_empty(),
+    }
+}
+
+fn redact_dns_yaml(backend: &Backend, raw_dns_yaml: &str) -> String {
+    let sensitive = backend.sensitive_values();
+    let sensitive_refs: Vec<&str> = sensitive
+        .iter()
+        .filter(|v| !v.is_empty())
+        .map(String::as_str)
+        .collect();
+    crate::config::redact_dns_yaml_str(
+        raw_dns_yaml,
+        &backend.config.secret,
+        &sensitive_refs,
+        DEFAULT_PROFILE_YAML_MAX_CHARS,
+    )
+    .unwrap_or_else(|_| {
+        let url_scrubbed = crate::config::redact_dns_urls_in_text(raw_dns_yaml);
+        backend.redact_log_text(&url_scrubbed)
+    })
+}
+
+fn tailscale_settings_summary(ts: &TailscaleSettings) -> McpTailscaleSettingsSummary {
+    McpTailscaleSettingsSummary {
+        enabled: ts.enabled,
+        hostname: ts.hostname.clone(),
+        route_ips: ts.route_ips,
+        magic_dns: ts.magic_dns,
+        subnets: ts.subnets.iter().map(ToString::to_string).collect(),
+        exit_node: ts.exit_node.map(|ip| ip.to_string()),
+    }
+}
+
+fn verge_system_proxy_enabled(backend: &Backend) -> bool {
+    backend.settings.system_proxy_enabled() || backend.proxy_session.target.is_some()
+}
+
+pub(super) fn redact_pac_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return "[REDACTED_URL]".into();
+    };
+    let Some(host_str) = parsed.host_str() else {
+        return "[REDACTED_URL]".into();
+    };
+    let is_loopback = match parsed.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    let has_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
+    let has_query = parsed.query().is_some();
+    if is_loopback && !has_userinfo && !has_query {
+        return trimmed.to_owned();
+    }
+    let mut out = format!("{}://{host_str}", parsed.scheme());
+    if let Some(port) = parsed.port() {
+        out.push_str(&format!(":{port}"));
+    }
+    let has_path = !matches!(parsed.path(), "" | "/");
+    if has_path {
+        out.push_str("/[REDACTED]");
+    } else if parsed.path() == "/" {
+        out.push('/');
+    }
+    if has_query || (has_userinfo && !has_path) {
+        out.push_str("?[REDACTED]");
+    }
+    out
+}
+
+fn summarize_system_proxy_settings(
+    sp: &SystemProxySettings,
+    pac_script_redacted: String,
+) -> McpSystemProxySettingsSummary {
+    McpSystemProxySettingsSummary {
+        host: sp.host.clone(),
+        bypass: sp.bypass.clone(),
+        effective_bypass: sp.effective_bypass(),
+        use_default_bypass: sp.use_default_bypass,
+        validate_bypass: sp.validate_bypass,
+        pac_mode: sp.pac_mode,
+        pac_script: pac_script_redacted,
+        guard_enabled: sp.guard_enabled,
+        guard_interval_secs: sp.guard_interval_secs,
+    }
+}
+
+pub(super) fn summarize_system_proxy_state(live: SystemProxyState) -> McpSystemProxyStateSummary {
+    let enabled = live.unified_enabled();
+    let services = live
+        .services
+        .into_iter()
+        .map(|svc| {
+            let manual_enabled_count = [svc.web.enabled, svc.secure_web.enabled, svc.socks.enabled]
+                .into_iter()
+                .filter(|v| *v)
+                .count();
+            let auto_valid = svc.auto_proxy.enabled
+                && svc
+                    .auto_proxy
+                    .url
+                    .as_deref()
+                    .is_some_and(|url| !url.is_empty());
+            let partial_enabled = if svc.auto_proxy.enabled {
+                !auto_valid || manual_enabled_count > 0
+            } else {
+                manual_enabled_count > 0 && manual_enabled_count < 3
+            };
+            McpSystemProxyServiceStatus {
+                service: svc.service,
+                http: McpProxyProtocolStatus {
+                    enabled: svc.web.enabled,
+                    host: svc.web.endpoint.host,
+                    port: svc.web.endpoint.port,
+                },
+                https: McpProxyProtocolStatus {
+                    enabled: svc.secure_web.enabled,
+                    host: svc.secure_web.endpoint.host,
+                    port: svc.secure_web.endpoint.port,
+                },
+                socks: McpProxyProtocolStatus {
+                    enabled: svc.socks.enabled,
+                    host: svc.socks.endpoint.host,
+                    port: svc.socks.endpoint.port,
+                },
+                auto_proxy: McpAutoProxyStatus {
+                    enabled: svc.auto_proxy.enabled,
+                    url: svc.auto_proxy.url.map(|u| redact_pac_url(&u)),
+                },
+                bypass: svc.bypass,
+                partial_enabled,
+            }
+        })
+        .collect();
+    McpSystemProxyStateSummary {
+        enabled,
+        recovery_pending: live.recovery_pending,
+        services,
+    }
+}
+
+fn probe_system_proxy_state<P: crate::platform::SystemProxyPlatform>(
+    proxy: &mut crate::application::PlatformSystemProxy<P>,
+    persisted_enabled: bool,
+) -> McpSystemProxyStateSummary {
+    match proxy.state() {
+        Ok(live) => summarize_system_proxy_state(live),
+        Err(_) => McpSystemProxyStateSummary {
+            enabled: persisted_enabled,
+            recovery_pending: proxy.recovery_pending(),
+            services: Vec::new(),
+        },
+    }
+}
+
+fn isolated_platform_system_proxy(
+    recovery_path: &std::path::Path,
+    helper_socket: &std::path::Path,
+    services: Vec<String>,
+) -> Result<
+    crate::application::PlatformSystemProxy<
+        crate::platform::MacSystemProxy<crate::platform::SystemProxyRunner>,
+    >,
+    AppError,
+> {
+    crate::application::PlatformSystemProxy::new(
+        crate::platform::MacSystemProxy::system_with_helper(recovery_path, helper_socket),
+        services,
+    )
+}
+
+fn spawn_get_system_proxy(
+    backend: &Backend,
+    reply: oneshot::Sender<Result<McpSystemProxyOutput, AppError>>,
+) {
+    let sp = (*backend.settings.get().system_proxy).clone();
+    let pac_script_redacted = backend.redact_log_text(&sp.pac_script);
+    let persisted_enabled = backend.settings.system_proxy_enabled();
+    let services = backend.system_proxy.managed_services().to_vec();
+    let recovery_path = backend.config.recovery_path.clone();
+    let helper_socket = backend.config.helper_socket.clone();
+    let settings = summarize_system_proxy_settings(&sp, pac_script_redacted);
+    thread::spawn(move || {
+        let state = match isolated_platform_system_proxy(&recovery_path, &helper_socket, services) {
+            Ok(mut proxy) => probe_system_proxy_state(&mut proxy, persisted_enabled),
+            Err(_) => McpSystemProxyStateSummary {
+                enabled: persisted_enabled,
+                recovery_pending: false,
+                services: Vec::new(),
+            },
+        };
+        let _ = reply.send(Ok(McpSystemProxyOutput { settings, state }));
+    });
+}
+
+fn is_wildcard_all_bypass_entry(entry: &str) -> bool {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if matches!(trimmed, "0.0.0.0/0" | "::/0") {
+        return true;
+    }
+    trimmed.contains('*') && trimmed.chars().all(|ch| matches!(ch, '*' | '.'))
+}
+
+fn resolve_active_mixed_port(
+    backend: &Backend,
+    target_settings: &SystemProxySettings,
+) -> Result<u16, AppError> {
+    if backend.engine.is_none() {
+        return Err(backend.runtime_unavailable());
+    }
+    let selected = backend
+        .profiles
+        .selected()
+        .ok_or_else(|| backend.runtime_unavailable())?;
+    let port = backend.profiles.system_proxy_mixed_endpoint(selected)?.port;
+    if !target_settings.pac_mode {
+        target_settings.endpoint(port)?;
+    }
+    Ok(port)
+}
+
+pub(super) fn apply_system_proxy_worker<P: crate::platform::SystemProxyPlatform>(
+    proxy: &mut crate::application::PlatformSystemProxy<P>,
+    settings_store: &mut crate::config::FileSettingsStore,
+    session: &mut super::system_proxy::ProxySession,
+    data_dir: &std::path::Path,
+    target_settings: &SystemProxySettings,
+    target_enabled: bool,
+    mixed_port: Option<u16>,
+) -> Result<(), AppError> {
+    target_settings.validate()?;
+    let before_app_settings = settings_store.get().clone();
+    let before_settings = (*before_app_settings.system_proxy).clone();
+    let before_enabled = settings_store.system_proxy_enabled() || session.target.is_some();
+    let settings_changed = target_settings != &before_settings;
+    let enabled_changed = target_enabled != before_enabled;
+    let had_pac = session.pac.is_some();
+
+    let build_target = |session: &mut super::system_proxy::ProxySession| -> Result<
+        crate::domain::SystemProxyTarget,
+        AppError,
+    > {
+        let port = mixed_port.ok_or_else(|| {
+            AppError::new(
+                ErrorCode::CoreUnavailable,
+                "Mihomo core is not running; cannot apply active system proxy",
+            )
+        })?;
+        if target_settings.pac_mode {
+            let script = target_settings.render_pac(port);
+            if let Some(pac) = &session.pac {
+                pac.set_script(script);
+            } else {
+                session.pac = Some(crate::platform::PacServer::start(script)?);
+            }
+            Ok(crate::domain::SystemProxyTarget::Pac {
+                url: session.pac.as_ref().unwrap().url(),
+            })
+        } else {
+            Ok(crate::domain::SystemProxyTarget::Manual {
+                endpoint: target_settings.endpoint(port)?,
+                bypass: target_settings.effective_bypass(),
+            })
+        }
+    };
+
+    if enabled_changed && target_enabled {
+        let target = build_target(session)?;
+        if settings_changed
+            && let Err(err) = super::system_proxy::save_proxy_preferences(
+                proxy,
+                settings_store,
+                target_settings,
+                None,
+                data_dir,
+            )
+            .map_err(AppError::from)
+        {
+            if !had_pac && session.target.is_none() {
+                session.pac = None;
+            }
+            return Err(err);
+        }
+        match super::system_proxy::enable_and_remember(proxy, settings_store, &target) {
+            Ok(_) => {
+                session.target = Some(target);
+                if !target_settings.pac_mode {
+                    session.pac = None;
+                }
+            }
+            Err(mut err) => {
+                if !had_pac && session.target.is_none() {
+                    session.pac = None;
+                }
+                if settings_changed
+                    && let Err(rollback_err) = settings_store.update(before_app_settings)
+                {
+                    err.message.push_str(&format!(
+                        "; rollback of system_proxy settings failed: {}",
+                        rollback_err.message
+                    ));
+                }
+                return Err(err);
+            }
+        }
+    } else if enabled_changed && !target_enabled {
+        if settings_changed {
+            super::system_proxy::save_proxy_preferences(
+                proxy,
+                settings_store,
+                target_settings,
+                None,
+                data_dir,
+            )
+            .map_err(AppError::from)?;
+        }
+        if let Err(mut err) =
+            super::system_proxy::disable_and_remember(proxy, settings_store, session)
+        {
+            if settings_changed
+                && let Err(rollback_err) = settings_store.update(before_app_settings)
+            {
+                err.message.push_str(&format!(
+                    "; rollback of system_proxy settings failed: {}",
+                    rollback_err.message
+                ));
+            }
+            return Err(err);
+        }
+    } else if settings_changed {
+        let target = if session.target.is_some() {
+            Some(build_target(session)?)
+        } else {
+            None
+        };
+        if let Err(err) = super::system_proxy::save_proxy_preferences(
+            proxy,
+            settings_store,
+            target_settings,
+            target.as_ref(),
+            data_dir,
+        )
+        .map_err(AppError::from)
+        {
+            if !had_pac && session.target.is_none() {
+                session.pac = None;
+            }
+            return Err(err);
+        }
+        session.target = target;
+        if !target_settings.pac_mode {
+            session.pac = None;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_revert_system_proxy_job(
+    backend: &mut Backend,
+    event_tx: &Sender<DaemonEvent>,
+    auth: AuthContext,
+    snapshot_id: String,
+    change_kind: String,
+    target: String,
+    expected_after_fingerprint: String,
+    previous_settings: SystemProxySettings,
+    previous_enabled: bool,
+    reply: oneshot::Sender<Result<McpRevertChangeOutput, AppError>>,
+) {
+    if backend.proxy_job_running {
+        let _ = reply.send(Err(AppError::new(
+            ErrorCode::Conflict,
+            "System proxy is already switching",
+        )));
+        return;
+    }
+    if backend.optimization.verifying() {
+        let _ = reply.send(Err(crate::optimization::error("optimization.verifying")));
+        return;
+    }
+    if backend.config.channel.is_dev() {
+        let _ = reply.send(Err(crate::identity::dev_restriction()));
+        return;
+    }
+    let current_settings = (*backend.settings.get().system_proxy).clone();
+    let current_enabled = verge_system_proxy_enabled(backend);
+    let settings_changed = previous_settings != current_settings;
+    let enabled_changed = previous_enabled != current_enabled;
+    let needs_port = (enabled_changed && previous_enabled)
+        || (!enabled_changed && settings_changed && backend.proxy_session.target.is_some());
+    let mixed_port = if needs_port {
+        match resolve_active_mixed_port(backend, &previous_settings) {
+            Ok(port) => Some(port),
+            Err(err) => {
+                let _ = reply.send(Err(err));
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut session = std::mem::take(&mut backend.proxy_session);
+    let mut settings_store = backend.settings.clone();
+    backend.proxy_job_running = true;
+    backend.optimization.invalidate();
+
+    let explicit_services = backend.explicit_services;
+    let mut managed_services = backend.system_proxy.managed_services().to_vec();
+    let recovery_path = backend.config.recovery_path.clone();
+    let helper_socket = backend.config.helper_socket.clone();
+    let data_dir = backend.config.data_dir.clone();
+    let mcp_state = backend.mcp.shared_state();
+    let commit_tx = event_tx.clone();
+
+    thread::spawn(move || {
+        let mut refreshed_services = None;
+        let result = (|| -> Result<(), AppError> {
+            mcp_state.revalidate_write(&auth)?;
+            let mut proxy = isolated_platform_system_proxy(
+                &recovery_path,
+                &helper_socket,
+                managed_services.clone(),
+            )?;
+            let current_state_summary =
+                probe_system_proxy_state(&mut proxy, settings_store.system_proxy_enabled());
+            let current_fingerprint = compute_system_proxy_fingerprint_from_parts(
+                &current_settings,
+                current_enabled,
+                &current_state_summary,
+            )?;
+            if current_fingerprint != expected_after_fingerprint {
+                return Err(AppError::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "Cannot revert snapshot '{snapshot_id}' ({change_kind}): target '{target}' has changed since the AI write (e.g. edited via Verge UI, refreshed from subscription, or recreated with the same ID)"
+                    ),
+                ));
+            }
+            if !explicit_services && previous_enabled && !current_enabled {
+                let mut probe = crate::platform::MacSystemProxy::system_with_helper(
+                    &recovery_path,
+                    &helper_socket,
+                );
+                if let Ok(active) = probe.active_network_services()
+                    && !active.is_empty()
+                {
+                    managed_services = active.clone();
+                    proxy.set_managed_services(active.clone());
+                    refreshed_services = Some(active);
+                }
+            }
+            mcp_state.revalidate_write(&auth)?;
+            apply_system_proxy_worker(
+                &mut proxy,
+                &mut settings_store,
+                &mut session,
+                &data_dir,
+                &previous_settings,
+                previous_enabled,
+                mixed_port,
+            )
+        })();
+        session.last_guard = Some(Instant::now());
+        let _ = commit_tx.send(DaemonEvent::McpCommit(Box::new(
+            DaemonMcpCommit::FinishRevertSystemProxy {
+                auth,
+                snapshot_id,
+                change_kind,
+                target,
+                settings: settings_store,
+                session,
+                refreshed_services,
+                result,
+                reply,
+            },
+        )));
+    });
+}
+
+fn handle_update_system_proxy_task(
+    backend: &mut Backend,
+    event_tx: &Sender<DaemonEvent>,
+    auth: AuthContext,
+    input: McpUpdateSystemProxyInput,
+    reply: oneshot::Sender<Result<McpUpdateSystemProxyOutput, AppError>>,
+) {
+    if let Err(err) = backend.mcp.shared_state().revalidate_write(&auth) {
+        let _ = reply.send(Err(err));
+        return;
+    }
+    let any_field = input.enabled.is_some()
+        || input.host.is_some()
+        || input.bypass.is_some()
+        || input.add_bypass.is_some()
+        || input.remove_bypass.is_some()
+        || input.use_default_bypass.is_some()
+        || input.validate_bypass.is_some()
+        || input.pac_mode.is_some()
+        || input.pac_script.is_some()
+        || input.guard_enabled.is_some()
+        || input.guard_interval_secs.is_some();
+    if !any_field {
+        let _ = reply.send(Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "Specify at least one system proxy field to update",
+        )));
+        return;
+    }
+    if input.bypass.is_some() && (input.add_bypass.is_some() || input.remove_bypass.is_some()) {
+        let _ = reply.send(Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "Cannot combine 'bypass' with 'add_bypass' or 'remove_bypass'",
+        )));
+        return;
+    }
+    if let (Some(add_list), Some(remove_list)) = (&input.add_bypass, &input.remove_bypass) {
+        let remove_set: BTreeSet<&str> = remove_list.iter().map(String::as_str).collect();
+        if add_list
+            .iter()
+            .any(|item| remove_set.contains(item.as_str()))
+        {
+            let _ = reply.send(Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "An entry cannot appear in both 'add_bypass' and 'remove_bypass'",
+            )));
+            return;
+        }
+    }
+    if backend.config.channel.is_dev() {
+        let _ = reply.send(Err(crate::identity::dev_restriction()));
+        return;
+    }
+
+    let current_settings = (*backend.settings.get().system_proxy).clone();
+    let current_enabled = verge_system_proxy_enabled(backend);
+    let mut next_settings = current_settings.clone();
+    if let Some(host) = input.host {
+        next_settings.host = host.trim().to_owned();
+    }
+    if let Some(use_default_bypass) = input.use_default_bypass {
+        next_settings.use_default_bypass = use_default_bypass;
+    }
+    if let Some(validate_bypass) = input.validate_bypass {
+        next_settings.validate_bypass = validate_bypass;
+    }
+    if let Some(pac_mode) = input.pac_mode {
+        next_settings.pac_mode = pac_mode;
+    }
+    if let Some(pac_script) = input.pac_script {
+        next_settings.pac_script = pac_script;
+    }
+    if let Some(guard_enabled) = input.guard_enabled {
+        next_settings.guard_enabled = guard_enabled;
+    }
+    if let Some(guard_interval_secs) = input.guard_interval_secs {
+        next_settings.guard_interval_secs = guard_interval_secs;
+    }
+    match input.bypass {
+        Some(list) => {
+            next_settings.bypass = list;
+        }
+        None => {
+            if let Some(remove_list) = input.remove_bypass {
+                let remove_set: BTreeSet<&str> = remove_list.iter().map(String::as_str).collect();
+                next_settings
+                    .bypass
+                    .retain(|entry| !remove_set.contains(entry.as_str()));
+            }
+            if let Some(add_list) = input.add_bypass {
+                for entry in add_list {
+                    if !next_settings.bypass.contains(&entry) {
+                        next_settings.bypass.push(entry);
+                    }
+                }
+            }
+        }
+    };
+    if let Err(err) = next_settings.validate() {
+        let _ = reply.send(Err(err));
+        return;
+    }
+
+    let next_enabled = input.enabled.unwrap_or(current_enabled);
+    let mut changes_summary = Vec::new();
+    let mut high_impact_reasons = Vec::new();
+
+    if next_enabled != current_enabled {
+        changes_summary.push(format!("enabled: {} -> {}", current_enabled, next_enabled));
+        high_impact_reasons.push("开关系统代理可能导致当前网络连接及本 AI 会话短暂中断");
+    }
+    if next_settings.host != current_settings.host {
+        changes_summary.push(format!(
+            "host: {} -> {}",
+            current_settings.host, next_settings.host
+        ));
+        high_impact_reasons.push("修改代理主机 host 可能影响所有系统代理连接");
+    }
+    if next_settings.pac_mode != current_settings.pac_mode {
+        changes_summary.push(format!(
+            "pac_mode: {} -> {}",
+            current_settings.pac_mode, next_settings.pac_mode
+        ));
+        high_impact_reasons.push("切换 PAC / 手动代理模式可能导致当前网络连接短暂中断");
+    }
+    if next_settings.pac_script != current_settings.pac_script {
+        changes_summary.push("pac_script: updated".into());
+        high_impact_reasons.push("修改 PAC 脚本会改变系统代理路由逻辑，可能导致网络连接中断");
+    }
+    if next_settings.use_default_bypass != current_settings.use_default_bypass {
+        changes_summary.push(format!(
+            "use_default_bypass: {} -> {}",
+            current_settings.use_default_bypass, next_settings.use_default_bypass
+        ));
+        if !next_settings.use_default_bypass {
+            high_impact_reasons
+                .push("关闭默认绕过列表可能使 localhost 与局域网流量经过代理并中断连接");
+        }
+    }
+    let introduced_wildcard_all = next_settings.bypass.iter().any(|entry| {
+        is_wildcard_all_bypass_entry(entry) && !current_settings.bypass.contains(entry)
+    });
+    let cleared_all_custom_bypass =
+        !current_settings.bypass.is_empty() && next_settings.bypass.is_empty();
+    let empty_effective_bypass = next_settings.effective_bypass().is_empty();
+    if next_settings.bypass != current_settings.bypass {
+        changes_summary.push(format!(
+            "bypass: {} -> {} entries",
+            current_settings.bypass.len(),
+            next_settings.bypass.len()
+        ));
+        if introduced_wildcard_all {
+            high_impact_reasons
+                .push("绕过列表引入全通配项（如 `*` / `*.*`）会导致几乎所有流量绕过系统代理");
+        }
+        if cleared_all_custom_bypass || empty_effective_bypass {
+            high_impact_reasons.push("清空全部自定义代理绕过列表可能使原有直连地址改为走代理");
+        }
+    }
+    if next_settings.validate_bypass != current_settings.validate_bypass {
+        changes_summary.push(format!(
+            "validate_bypass: {} -> {}",
+            current_settings.validate_bypass, next_settings.validate_bypass
+        ));
+    }
+    if next_settings.guard_enabled != current_settings.guard_enabled {
+        changes_summary.push(format!(
+            "guard_enabled: {} -> {}",
+            current_settings.guard_enabled, next_settings.guard_enabled
+        ));
+    }
+    if next_settings.guard_interval_secs != current_settings.guard_interval_secs {
+        changes_summary.push(format!(
+            "guard_interval_secs: {} -> {}",
+            current_settings.guard_interval_secs, next_settings.guard_interval_secs
+        ));
+    }
+
+    let confirmed = input.confirmed.unwrap_or(false);
+    let is_high_impact = !high_impact_reasons.is_empty();
+    let impact_warning = is_high_impact.then(|| {
+        format!(
+            "{}。请先向用户展示改动并确认后再传入 confirmed: true 重新调用。",
+            high_impact_reasons.join("；")
+        )
+    });
+
+    if (is_high_impact && !confirmed) || changes_summary.is_empty() {
+        let pac_script_redacted = backend.redact_log_text(&current_settings.pac_script);
+        let settings_summary =
+            summarize_system_proxy_settings(&current_settings, pac_script_redacted);
+        let persisted_enabled = backend.settings.system_proxy_enabled();
+        let services = backend.system_proxy.managed_services().to_vec();
+        let recovery_path = backend.config.recovery_path.clone();
+        let helper_socket = backend.config.helper_socket.clone();
+        let needs_confirmation = is_high_impact && !confirmed;
+        thread::spawn(move || {
+            let state =
+                match isolated_platform_system_proxy(&recovery_path, &helper_socket, services) {
+                    Ok(mut proxy) => probe_system_proxy_state(&mut proxy, persisted_enabled),
+                    Err(_) => McpSystemProxyStateSummary {
+                        enabled: persisted_enabled,
+                        recovery_pending: false,
+                        services: Vec::new(),
+                    },
+                };
+            let current = McpSystemProxyOutput {
+                settings: settings_summary,
+                state,
+            };
+            let output = if needs_confirmation {
+                McpUpdateSystemProxyOutput {
+                    applied: false,
+                    needs_confirmation: true,
+                    risk: "high".into(),
+                    impact_warning,
+                    changes_summary,
+                    current,
+                    snapshot_id: None,
+                    summary: "High-impact system proxy change requires user confirmation".into(),
+                }
+            } else {
+                McpUpdateSystemProxyOutput {
+                    applied: true,
+                    needs_confirmation: false,
+                    risk: "low".into(),
+                    impact_warning: None,
+                    changes_summary,
+                    current,
+                    snapshot_id: None,
+                    summary: "No system proxy settings changed".into(),
+                }
+            };
+            let _ = reply.send(Ok(output));
+        });
+        return;
+    }
+
+    if backend.proxy_job_running {
+        let _ = reply.send(Err(AppError::new(
+            ErrorCode::Conflict,
+            "System proxy is already switching",
+        )));
+        return;
+    }
+    if backend.optimization.verifying() {
+        let _ = reply.send(Err(crate::optimization::error("optimization.verifying")));
+        return;
+    }
+    let settings_changed = next_settings != current_settings;
+    let enabled_changed = next_enabled != current_enabled;
+    let needs_port = (enabled_changed && next_enabled)
+        || (!enabled_changed && settings_changed && backend.proxy_session.target.is_some());
+    let mixed_port = if needs_port {
+        match resolve_active_mixed_port(backend, &next_settings) {
+            Ok(port) => Some(port),
+            Err(err) => {
+                let _ = reply.send(Err(err));
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut session = std::mem::take(&mut backend.proxy_session);
+    let mut settings_store = backend.settings.clone();
+    backend.proxy_job_running = true;
+    backend.optimization.invalidate();
+
+    let explicit_services = backend.explicit_services;
+    let mut managed_services = backend.system_proxy.managed_services().to_vec();
+    let recovery_path = backend.config.recovery_path.clone();
+    let helper_socket = backend.config.helper_socket.clone();
+    let data_dir = backend.config.data_dir.clone();
+    let mcp_state = backend.mcp.shared_state();
+    let commit_tx = event_tx.clone();
+
+    thread::spawn(move || {
+        let mut refreshed_services = None;
+        let result = (|| -> Result<McpSystemProxyStateSummary, AppError> {
+            mcp_state.revalidate_write(&auth)?;
+            if !explicit_services && next_enabled && !current_enabled {
+                let mut probe = crate::platform::MacSystemProxy::system_with_helper(
+                    &recovery_path,
+                    &helper_socket,
+                );
+                if let Ok(active) = probe.active_network_services()
+                    && !active.is_empty()
+                {
+                    managed_services = active.clone();
+                    refreshed_services = Some(active);
+                }
+            }
+            let mut proxy =
+                isolated_platform_system_proxy(&recovery_path, &helper_socket, managed_services)?;
+            mcp_state.revalidate_write(&auth)?;
+            apply_system_proxy_worker(
+                &mut proxy,
+                &mut settings_store,
+                &mut session,
+                &data_dir,
+                &next_settings,
+                next_enabled,
+                mixed_port,
+            )?;
+            Ok(probe_system_proxy_state(
+                &mut proxy,
+                settings_store.system_proxy_enabled(),
+            ))
+        })();
+        session.last_guard = Some(Instant::now());
+        let _ = commit_tx.send(DaemonEvent::McpCommit(Box::new(
+            DaemonMcpCommit::FinishSystemProxy {
+                auth,
+                settings: settings_store,
+                session,
+                refreshed_services,
+                previous_settings: current_settings,
+                previous_enabled: current_enabled,
+                is_high_impact,
+                changes_summary,
+                result,
+                reply,
+            },
+        )));
+    });
+}
+
+fn domain_scene_to_mcp(rule: &NetworkSceneRule) -> McpNetworkScene {
+    let matcher = match &rule.matcher {
+        NetworkSceneMatch::SsidExact { value } => McpNetworkSceneMatcher::SsidExact {
+            value: value.clone(),
+        },
+        NetworkSceneMatch::SsidPrefix { value } => McpNetworkSceneMatcher::SsidPrefix {
+            value: value.clone(),
+        },
+        NetworkSceneMatch::ServiceName { value } => McpNetworkSceneMatcher::ServiceName {
+            value: value.clone(),
+        },
+    };
+    McpNetworkScene {
+        id: rule.id.clone(),
+        name: rule.name.clone(),
+        enabled: rule.enabled,
+        matcher,
+        action: McpNetworkSceneAction {
+            mode: rule.action.mode.map(format_run_mode),
+            select_group: rule.action.select_group.clone(),
+            select_node: rule.action.select_node.clone(),
+            system_proxy: rule.action.system_proxy,
+        },
+    }
+}
+
+fn mcp_scene_to_domain(scene: McpNetworkScene) -> Result<NetworkSceneRule, AppError> {
+    let matcher = match scene.matcher {
+        McpNetworkSceneMatcher::SsidExact { value } => NetworkSceneMatch::SsidExact { value },
+        McpNetworkSceneMatcher::SsidPrefix { value } => NetworkSceneMatch::SsidPrefix { value },
+        McpNetworkSceneMatcher::ServiceName { value } => NetworkSceneMatch::ServiceName { value },
+    };
+    let mode = match scene.action.mode {
+        Some(raw) => Some(crate::cli::ops::parse_run_mode(&raw)?),
+        None => None,
+    };
+    let rule = NetworkSceneRule {
+        id: scene.id,
+        name: scene.name,
+        enabled: scene.enabled,
+        matcher,
+        action: NetworkSceneAction {
+            mode,
+            select_group: scene.action.select_group,
+            select_node: scene.action.select_node,
+            system_proxy: scene.action.system_proxy,
+        },
+    };
+    rule.validate()?;
+    Ok(rule)
+}
+
+fn build_automation_output(backend: &Backend) -> McpAutomationOutput {
+    let opt = backend.optimization.snapshot();
+    let scene_status = backend.scene_engine.status();
+    let network_scenes = backend
+        .settings
+        .get()
+        .network_scenes
+        .iter()
+        .map(domain_scene_to_mcp)
+        .collect();
+    McpAutomationOutput {
+        observe_enabled: opt.observe,
+        active_probes_enabled: opt.active_probes,
+        failover_policy: McpFailoverPolicy {
+            enabled: opt.failover_policy.enabled,
+            target_groups: opt.failover_policy.target_groups,
+            failure_threshold: opt.failover_policy.failure_threshold,
+            cooldown_secs: opt.failover_policy.cooldown_secs,
+        },
+        recent_failover_events: opt
+            .failover_history
+            .into_iter()
+            .map(|event| McpFailoverEventSummary {
+                id: event.id,
+                timestamp: event.timestamp,
+                group: event.group,
+                from_node: event.previous,
+                to_node: event.selected,
+                reason: event.reason,
+            })
+            .collect(),
+        network_scenes,
+        network_scene_status: McpNetworkSceneStatus {
+            primary_service: scene_status.context.primary_service,
+            primary_interface: scene_status.context.primary_interface,
+            wifi_ssid: scene_status.context.wifi_ssid,
+            matched_scene_id: scene_status.matched_rule_id,
+            matched_scene_name: scene_status.matched_rule_name,
+            last_applied_at: scene_status.last_applied_at,
+            last_error: scene_status.last_error,
+        },
+    }
+}
+
+fn apply_automation_transactional(
+    backend: &mut Backend,
+    target_observe: bool,
+    target_active_probes: bool,
+    target_policy: &crate::optimization::FailoverPolicy,
+    target_scenes: &[NetworkSceneRule],
+) -> Result<(), AppError> {
+    target_policy.validate()?;
+    validate_network_scenes(target_scenes)?;
+    let before_opt = backend.optimization.snapshot();
+    let was_busy = before_opt.busy();
+    let before_observe = before_opt.observe;
+    let before_probes = before_opt.active_probes;
+    let before_policy = before_opt.failover_policy;
+    let before_scenes = backend.settings.get().network_scenes.clone();
+
+    let observe_changed = target_observe != before_observe;
+    let probes_changed = target_active_probes != before_probes;
+    let policy_changed = target_policy != &before_policy;
+    let scenes_changed = target_scenes != before_scenes.as_slice();
+
+    if (observe_changed || probes_changed || policy_changed) && was_busy {
+        return Err(crate::optimization::error("optimization.busy"));
+    }
+
+    let mut applied_observe = false;
+    let mut applied_probes = false;
+    let mut applied_policy = false;
+
+    let res: Result<(), AppError> = (|| {
+        if observe_changed {
+            let ctx = backend.optimization_context();
+            backend.optimization.handle(
+                crate::optimization::Command::Configure {
+                    observe: target_observe,
+                },
+                ctx,
+            )?;
+            applied_observe = true;
+        }
+        if probes_changed {
+            let ctx = backend.optimization_context();
+            backend.optimization.handle(
+                crate::optimization::Command::SetActiveProbes {
+                    enabled: target_active_probes,
+                },
+                ctx,
+            )?;
+            applied_probes = true;
+        }
+        if policy_changed {
+            let ctx = backend.optimization_context();
+            backend.optimization.handle(
+                crate::optimization::Command::ConfigureFailover {
+                    policy: target_policy.clone(),
+                },
+                ctx,
+            )?;
+            applied_policy = true;
+        }
+        if scenes_changed {
+            let mut next_settings = backend.settings.get().clone();
+            next_settings.network_scenes = target_scenes.to_vec();
+            backend.settings.update(next_settings)?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = res {
+        if applied_policy {
+            let ctx = backend.optimization_context();
+            let _ = backend.optimization.handle(
+                crate::optimization::Command::ConfigureFailover {
+                    policy: before_policy,
+                },
+                ctx,
+            );
+        }
+        if applied_probes {
+            let ctx = backend.optimization_context();
+            let _ = backend.optimization.handle(
+                crate::optimization::Command::SetActiveProbes {
+                    enabled: before_probes,
+                },
+                ctx,
+            );
+        }
+        if applied_observe {
+            let ctx = backend.optimization_context();
+            let _ = backend.optimization.handle(
+                crate::optimization::Command::Configure {
+                    observe: before_observe,
+                },
+                ctx,
+            );
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn handle_update_automation(
+    backend: &mut Backend,
+    tray_state: &mut tray::TrayState,
+    auth: &AuthContext,
+    input: McpUpdateAutomationInput,
+) -> Result<McpUpdateAutomationOutput, AppError> {
+    backend.mcp.shared_state().revalidate_write(auth)?;
+    let any_field = input.observe_enabled.is_some()
+        || input.active_probes_enabled.is_some()
+        || input.failover_policy.is_some()
+        || input.network_scenes.is_some()
+        || input.upsert_scene.is_some()
+        || input.delete_scene_id.is_some();
+    if !any_field {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "Specify at least one automation field to update",
+        ));
+    }
+    if input.network_scenes.is_some()
+        && (input.upsert_scene.is_some() || input.delete_scene_id.is_some())
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "Cannot combine 'network_scenes' with 'upsert_scene' or 'delete_scene_id'",
+        ));
+    }
+    if let (Some(upsert), Some(delete_id)) = (&input.upsert_scene, &input.delete_scene_id)
+        && upsert.id == delete_id.trim()
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "Cannot upsert and delete the same network scene id in one call",
+        ));
+    }
+
+    let before_opt = backend.optimization.snapshot();
+    let before_observe = before_opt.observe;
+    let before_probes = before_opt.active_probes;
+    let before_policy = before_opt.failover_policy;
+    let before_scenes = backend.settings.get().network_scenes.clone();
+
+    let next_observe = input.observe_enabled.unwrap_or(before_observe);
+    let next_probes = input.active_probes_enabled.unwrap_or(before_probes);
+    let mut next_policy = before_policy.clone();
+    if let Some(patch) = input.failover_policy {
+        if let Some(enabled) = patch.enabled {
+            next_policy.enabled = enabled;
+        }
+        if let Some(target_groups) = patch.target_groups {
+            next_policy.target_groups = target_groups;
+        }
+        if let Some(failure_threshold) = patch.failure_threshold {
+            next_policy.failure_threshold = failure_threshold;
+        }
+        if let Some(cooldown_secs) = patch.cooldown_secs {
+            next_policy.cooldown_secs = cooldown_secs;
+        }
+    }
+    next_policy.validate()?;
+
+    let next_scenes = match input.network_scenes {
+        Some(scenes) => scenes
+            .into_iter()
+            .map(mcp_scene_to_domain)
+            .collect::<Result<Vec<_>, _>>()?,
+        None => {
+            let mut scenes = before_scenes.clone();
+            if let Some(delete_id) = input.delete_scene_id {
+                let trimmed = delete_id.trim();
+                if trimmed.is_empty() {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "delete_scene_id must be non-empty",
+                    ));
+                }
+                let before_len = scenes.len();
+                scenes.retain(|rule| rule.id != trimmed);
+                if scenes.len() == before_len {
+                    return Err(AppError::new(
+                        ErrorCode::NotFound,
+                        format!("Network scene '{trimmed}' not found"),
+                    ));
+                }
+            }
+            if let Some(upsert) = input.upsert_scene {
+                let rule = mcp_scene_to_domain(upsert)?;
+                if let Some(existing) = scenes.iter_mut().find(|item| item.id == rule.id) {
+                    *existing = rule;
+                } else {
+                    scenes.push(rule);
+                }
+            }
+            scenes
+        }
+    };
+    validate_network_scenes(&next_scenes)?;
+
+    let mut changes_summary = Vec::new();
+    if next_observe != before_observe {
+        changes_summary.push(format!(
+            "observe_enabled: {} -> {}",
+            before_observe, next_observe
+        ));
+    }
+    if next_probes != before_probes {
+        changes_summary.push(format!(
+            "active_probes_enabled: {} -> {}",
+            before_probes, next_probes
+        ));
+    }
+    if next_policy != before_policy {
+        changes_summary.push(format!(
+            "failover_policy: enabled={}, groups={}, threshold={}, cooldown={}s",
+            next_policy.enabled,
+            next_policy.target_groups.len(),
+            next_policy.failure_threshold,
+            next_policy.cooldown_secs
+        ));
+    }
+    if next_scenes != before_scenes {
+        changes_summary.push(format!(
+            "network_scenes: {} -> {} rule(s)",
+            before_scenes.len(),
+            next_scenes.len()
+        ));
+    }
+
+    let before_scenes_by_id: BTreeMap<&str, &NetworkSceneRule> = before_scenes
+        .iter()
+        .map(|rule| (rule.id.as_str(), rule))
+        .collect();
+    let touches_system_proxy_scene = next_scenes.iter().any(|rule| {
+        rule.action.system_proxy.is_some()
+            && before_scenes_by_id.get(rule.id.as_str()) != Some(&rule)
+    });
+    let confirmed = input.confirmed.unwrap_or(false);
+    let impact_warning = touches_system_proxy_scene.then(|| {
+        "新增或修改包含 system_proxy 动作的网络场景规则会在切换网络时自动开关系统代理，可能导致当前网络连接短暂中断。请先向用户展示改动并确认后再传入 confirmed: true 重新调用。"
+            .into()
+    });
+    if touches_system_proxy_scene && !confirmed {
+        return Ok(McpUpdateAutomationOutput {
+            applied: false,
+            needs_confirmation: true,
+            risk: "high".into(),
+            impact_warning,
+            changes_summary,
+            current: build_automation_output(backend),
+            snapshot_id: None,
+            summary:
+                "High-impact network scene change (system_proxy action) requires user confirmation"
+                    .into(),
+        });
+    }
+
+    if changes_summary.is_empty() {
+        return Ok(McpUpdateAutomationOutput {
+            applied: true,
+            needs_confirmation: false,
+            risk: "low".into(),
+            impact_warning: None,
+            changes_summary,
+            current: build_automation_output(backend),
+            snapshot_id: None,
+            summary: "No automation settings changed".into(),
+        });
+    }
+
+    backend.mcp.shared_state().revalidate_write(auth)?;
+    apply_automation_transactional(
+        backend,
+        next_observe,
+        next_probes,
+        &next_policy,
+        &next_scenes,
+    )?;
+
+    let after_fingerprint = compute_automation_fingerprint(backend)?;
+    let snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
+        "automation",
+        "automation",
+        format!("Updated automation ({})", changes_summary.join(", ")),
+        after_fingerprint,
+        McpUndoPayload::Automation {
+            previous_observe: before_observe,
+            previous_active_probes: before_probes,
+            previous_failover_policy: before_policy,
+            previous_network_scenes: before_scenes,
+        },
+    );
+    tray_state.invalidate();
+    Ok(McpUpdateAutomationOutput {
+        applied: true,
+        needs_confirmation: false,
+        risk: if touches_system_proxy_scene {
+            "high"
+        } else {
+            "low"
+        }
+        .into(),
+        impact_warning: touches_system_proxy_scene.then(|| {
+            "已应用包含系统代理切换动作的网络场景变更；如出现异常可调用 verge_revert_last_change 还原。"
+                .into()
+        }),
+        summary: format!("Updated automation: {}", changes_summary.join(", ")),
+        changes_summary,
+        current: build_automation_output(backend),
+        snapshot_id,
+    })
+}
+
+fn handle_revert_failover(
+    backend: &mut Backend,
+    server: &Arc<crate::ipc::IpcServer>,
+    tray_state: &mut tray::TrayState,
+    auth: &AuthContext,
+    event_id: String,
+) -> Result<McpRevertFailoverOutput, AppError> {
+    backend.mcp.shared_state().revalidate_write(auth)?;
+    let event_meta = backend
+        .optimization
+        .snapshot()
+        .failover_history
+        .into_iter()
+        .find(|e| e.id == event_id);
+    let ctx = backend.optimization_context();
+    backend.optimization.handle(
+        crate::optimization::Command::RevertFailover {
+            event_id: event_id.clone(),
+        },
+        ctx,
+    )?;
+    tray_state.invalidate();
+    if backend.engine.is_some() {
+        let mut proxies_resp = backend.execute(UiRequest::Runtime(RuntimeCommand::ListProxyGroups));
+        backend.order_proxy_groups(&mut proxies_resp);
+        tray::send_response(server, proxies_resp);
+    }
+    let (group, restored_node) = event_meta
+        .map(|e| (e.group, e.previous))
+        .unwrap_or_default();
+    Ok(McpRevertFailoverOutput {
+        event_id: event_id.clone(),
+        summary: format!("Reverted failover event '{event_id}' ({group} -> {restored_node})"),
+        group,
+        restored_node,
+    })
+}
+
+fn handle_update_tailscale_settings(
+    backend: &mut Backend,
+    tray_state: &mut tray::TrayState,
+    auth: &AuthContext,
+    input: McpUpdateTailscaleSettingsInput,
+) -> Result<McpUpdateTailscaleSettingsOutput, AppError> {
+    backend.mcp.shared_state().revalidate_write(auth)?;
+    let any_field = input.enabled.is_some()
+        || input.hostname.is_some()
+        || input.route_ips.is_some()
+        || input.magic_dns.is_some()
+        || input.subnets.is_some()
+        || input.exit_node.is_some()
+        || input.clear_exit_node.is_some();
+    if !any_field {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "Specify at least one Tailscale setting to update",
+        ));
+    }
+    if input.clear_exit_node == Some(true)
+        && input
+            .exit_node
+            .as_deref()
+            .is_some_and(|raw| !raw.trim().is_empty())
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "Cannot specify both non-empty 'exit_node' and 'clear_exit_node: true'",
+        ));
+    }
+
+    let current_core = backend.profiles.network_settings()?;
+    let current_ts = (*current_core.tailscale).clone();
+    let mut next_ts = current_ts.clone();
+
+    if let Some(enabled) = input.enabled {
+        next_ts.enabled = enabled;
+    }
+    if let Some(hostname) = input.hostname {
+        next_ts.hostname = hostname.trim().to_ascii_lowercase();
+    }
+    if let Some(route_ips) = input.route_ips {
+        next_ts.route_ips = route_ips;
+    }
+    if let Some(magic_dns) = input.magic_dns {
+        next_ts.magic_dns = magic_dns;
+    }
+    if let Some(subnets) = input.subnets {
+        let parsed: Vec<ipnet::IpNet> = subnets
+            .into_iter()
+            .map(|raw| {
+                raw.trim().parse::<ipnet::IpNet>().map_err(|_| {
+                    AppError::new(
+                        ErrorCode::ValidationFailed,
+                        format!("invalid Tailscale subnet CIDR: '{raw}'"),
+                    )
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        next_ts.subnets = parsed;
+    }
+    if input.clear_exit_node == Some(true) {
+        next_ts.exit_node = None;
+    } else if let Some(raw_exit) = input.exit_node {
+        let trimmed = raw_exit.trim();
+        if trimmed.is_empty() {
+            next_ts.exit_node = None;
+        } else {
+            let ip: std::net::Ipv4Addr = trimmed.parse().map_err(|_| {
+                AppError::new(
+                    ErrorCode::ValidationFailed,
+                    format!("invalid Tailscale exit_node IPv4 address: '{trimmed}'"),
+                )
+            })?;
+            next_ts.exit_node = Some(ip);
+        }
+    }
+
+    let mut next_core = current_core.clone();
+    *next_core.tailscale = next_ts.clone();
+    next_ts.validate()?;
+    next_core.validate()?;
+
+    let mut changes_summary = Vec::new();
+    let mut high_impact_reasons = Vec::new();
+
+    if next_ts.enabled != current_ts.enabled {
+        changes_summary.push(format!(
+            "enabled: {} -> {}",
+            current_ts.enabled, next_ts.enabled
+        ));
+        if next_ts.enabled {
+            high_impact_reasons.push(
+                "开启 Tailscale 会重建代理出站并可能短暂影响连接；首次登录 Tailscale 仍需用户在 Verge 设置页通过浏览器完成认证",
+            );
+        } else {
+            high_impact_reasons.push("关闭 Tailscale 会断开所有经由 Tailnet 的代理连接");
+        }
+    }
+    if next_ts.hostname != current_ts.hostname {
+        changes_summary.push(format!(
+            "hostname: {} -> {}",
+            current_ts.hostname, next_ts.hostname
+        ));
+    }
+    if next_ts.route_ips != current_ts.route_ips {
+        changes_summary.push(format!(
+            "route_ips: {} -> {}",
+            current_ts.route_ips, next_ts.route_ips
+        ));
+    }
+    if next_ts.magic_dns != current_ts.magic_dns {
+        changes_summary.push(format!(
+            "magic_dns: {} -> {}",
+            current_ts.magic_dns, next_ts.magic_dns
+        ));
+    }
+    if next_ts.subnets != current_ts.subnets {
+        changes_summary.push(format!(
+            "subnets: {} -> {} route(s)",
+            current_ts.subnets.len(),
+            next_ts.subnets.len()
+        ));
+    }
+    if next_ts.exit_node != current_ts.exit_node {
+        changes_summary.push(format!(
+            "exit_node: {:?} -> {:?}",
+            current_ts.exit_node.map(|ip| ip.to_string()),
+            next_ts.exit_node.map(|ip| ip.to_string())
+        ));
+        high_impact_reasons
+            .push("修改 Tailscale 出口节点 exit_node 会影响全流量出口并可能导致现有连接中断");
+    }
+
+    let confirmed = input.confirmed.unwrap_or(false);
+    let is_high_impact = !high_impact_reasons.is_empty();
+    let impact_warning = is_high_impact.then(|| {
+        format!(
+            "{}。请先向用户展示改动并确认后再传入 confirmed: true 重新调用。",
+            high_impact_reasons.join("；")
+        )
+    });
+
+    if is_high_impact && !confirmed {
+        return Ok(McpUpdateTailscaleSettingsOutput {
+            applied: false,
+            needs_confirmation: true,
+            risk: "high".into(),
+            impact_warning,
+            changes_summary,
+            settings: tailscale_settings_summary(&current_ts),
+            snapshot_id: None,
+            summary: "High-impact Tailscale change requires user confirmation".into(),
+        });
+    }
+
+    if changes_summary.is_empty() {
+        return Ok(McpUpdateTailscaleSettingsOutput {
+            applied: true,
+            needs_confirmation: false,
+            risk: "low".into(),
+            impact_warning: None,
+            changes_summary,
+            settings: tailscale_settings_summary(&current_ts),
+            snapshot_id: None,
+            summary: "No Tailscale settings changed".into(),
+        });
+    }
+
+    backend.mcp.shared_state().revalidate_write(auth)?;
+    backend.update_core_network(next_core)?;
+    let after_fingerprint = compute_tailscale_settings_fingerprint(backend)?;
+    let snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
+        "tailscale_settings",
+        "tailscale",
+        format!(
+            "Updated Tailscale settings ({})",
+            changes_summary.join(", ")
+        ),
+        after_fingerprint,
+        McpUndoPayload::TailscaleSettings {
+            previous_tailscale: current_ts,
+        },
+    );
+    tray_state.invalidate();
+    let saved_ts = backend
+        .profiles
+        .network_settings()
+        .map(|net| *net.tailscale)
+        .unwrap_or(next_ts);
+    Ok(McpUpdateTailscaleSettingsOutput {
+        applied: true,
+        needs_confirmation: false,
+        risk: if is_high_impact { "high" } else { "low" }.into(),
+        impact_warning: is_high_impact.then(|| {
+            "已应用 Tailscale 高风险变更；如出现连通性问题可调用 verge_revert_last_change 还原。"
+                .into()
+        }),
+        summary: format!("Updated Tailscale settings: {}", changes_summary.join(", ")),
+        changes_summary,
+        settings: tailscale_settings_summary(&saved_ts),
+        snapshot_id,
+    })
+}
+
+fn format_theme(theme: ThemePreference) -> String {
+    match theme {
+        ThemePreference::System => "system".into(),
+        ThemePreference::Light => "light".into(),
+        ThemePreference::Dark => "dark".into(),
+    }
+}
+
+fn parse_theme(raw: &str) -> Result<ThemePreference, AppError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "system" => Ok(ThemePreference::System),
+        "light" => Ok(ThemePreference::Light),
+        "dark" => Ok(ThemePreference::Dark),
+        other => Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!("unsupported theme '{other}'; expected 'system', 'light', or 'dark'"),
+        )),
+    }
+}
+
+fn build_app_settings_output(
+    snapshot: crate::domain::ApplicationSettingsSnapshot,
+    helper_status: McpHelperStatus,
+    external_controller: McpExternalControllerSummary,
+) -> McpAppSettingsOutput {
+    McpAppSettingsOutput {
+        theme: format_theme(snapshot.settings.theme),
+        language: snapshot.settings.language,
+        log_limit: snapshot.settings.log_limit,
+        launch_at_login: snapshot.settings.launch_at_login,
+        global_hotkey: snapshot.settings.global_hotkey,
+        tailremote_targets: snapshot
+            .settings
+            .tailremote_targets
+            .into_iter()
+            .map(|target| McpTailRemoteTarget {
+                id: target.id,
+                name: target.name,
+                address: target.address,
+            })
+            .collect(),
+        app_version: snapshot.app_version,
+        data_directory: snapshot.data_directory,
+        helper_status,
+        external_controller,
+    }
+}
+
+fn handle_update_app_settings(
+    backend: &mut Backend,
+    tray_state: &mut tray::TrayState,
+    auth: &AuthContext,
+    input: McpUpdateAppSettingsInput,
+) -> Result<McpUpdateAppSettingsOutput, AppError> {
+    backend.mcp.shared_state().revalidate_write(auth)?;
+    let any_field = input.theme.is_some()
+        || input.language.is_some()
+        || input.log_limit.is_some()
+        || input.global_hotkey.is_some()
+        || input.clear_global_hotkey.is_some()
+        || input.tailremote_targets.is_some();
+    if !any_field {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "Specify at least one app setting to update",
+        ));
+    }
+    if input.clear_global_hotkey == Some(true)
+        && input
+            .global_hotkey
+            .as_deref()
+            .is_some_and(|raw| !raw.trim().is_empty())
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "Cannot specify both non-empty 'global_hotkey' and 'clear_global_hotkey: true'",
+        ));
+    }
+
+    let previous = backend.settings.get().clone();
+    let mut next = previous.clone();
+
+    if let Some(theme) = input.theme {
+        next.theme = parse_theme(&theme)?;
+    }
+    if let Some(language) = input.language {
+        next.language = language.trim().to_owned();
+    }
+    if let Some(log_limit) = input.log_limit {
+        next.log_limit = log_limit;
+    }
+    if input.clear_global_hotkey == Some(true) {
+        next.global_hotkey = None;
+    } else if let Some(raw_hotkey) = input.global_hotkey {
+        let trimmed = raw_hotkey.trim();
+        if trimmed.is_empty() {
+            next.global_hotkey = None;
+        } else {
+            if backend.config.channel.is_dev() {
+                return Err(crate::identity::dev_restriction());
+            }
+            next.global_hotkey = Some(GlobalHotkeySpec::parse(trimmed)?.normalized());
+        }
+    }
+    if let Some(targets) = input.tailremote_targets {
+        let normalized: Vec<TailRemoteTarget> = targets
+            .into_iter()
+            .map(|target| {
+                let address = tailremote_url(&target.address)
+                    .map_err(|key| AppError::new(ErrorCode::ValidationFailed, key))?;
+                Ok(TailRemoteTarget {
+                    id: target.id.trim().to_owned(),
+                    name: target.name.trim().to_owned(),
+                    address,
+                })
+            })
+            .collect::<Result<_, AppError>>()?;
+        next.tailremote_targets = normalized;
+    }
+    next.validate()?;
+
+    let mut changes_summary = Vec::new();
+    if next.theme != previous.theme {
+        changes_summary.push(format!(
+            "theme: {} -> {}",
+            format_theme(previous.theme),
+            format_theme(next.theme)
+        ));
+    }
+    if next.language != previous.language {
+        changes_summary.push(format!(
+            "language: {} -> {}",
+            previous.language, next.language
+        ));
+    }
+    if next.log_limit != previous.log_limit {
+        changes_summary.push(format!(
+            "log_limit: {} -> {}",
+            previous.log_limit, next.log_limit
+        ));
+    }
+    if next.global_hotkey != previous.global_hotkey {
+        changes_summary.push(format!(
+            "global_hotkey: {:?} -> {:?}",
+            previous.global_hotkey, next.global_hotkey
+        ));
+    }
+    if next.tailremote_targets != previous.tailremote_targets {
+        changes_summary.push(format!(
+            "tailremote_targets: {} -> {} target(s)",
+            previous.tailremote_targets.len(),
+            next.tailremote_targets.len()
+        ));
+    }
+
+    let build_current = |backend: &mut Backend| {
+        let snapshot = backend.settings_snapshot();
+        let core_network = backend.profiles.network_settings().ok();
+        let external_controller = external_controller_summary(core_network.as_ref());
+        let sensitive = backend.sensitive_values();
+        let helper_status = format_helper_status(
+            probe_helper_status(&backend.config.helper_socket),
+            &backend.config.secret,
+            &sensitive,
+        );
+        build_app_settings_output(snapshot, helper_status, external_controller)
+    };
+
+    if changes_summary.is_empty() {
+        return Ok(McpUpdateAppSettingsOutput {
+            applied: true,
+            changes_summary,
+            current: build_current(backend),
+            snapshot_id: None,
+            summary: "No application settings changed".into(),
+        });
+    }
+
+    backend.mcp.shared_state().revalidate_write(auth)?;
+    backend.settings.update(next.clone())?;
+    if next.global_hotkey != previous.global_hotkey {
+        backend.queue_hotkey_sync(next.global_hotkey.as_deref());
+    }
+    let after_fingerprint = compute_app_settings_fingerprint(backend)?;
+    let snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
+        "app_settings",
+        "app_settings",
+        format!("Updated app settings ({})", changes_summary.join(", ")),
+        after_fingerprint,
+        McpUndoPayload::AppSettings {
+            previous_theme: previous.theme,
+            previous_language: previous.language,
+            previous_log_limit: previous.log_limit,
+            previous_global_hotkey: previous.global_hotkey,
+            previous_tailremote_targets: previous.tailremote_targets,
+        },
+    );
+    tray_state.invalidate();
+    Ok(McpUpdateAppSettingsOutput {
+        applied: true,
+        summary: format!("Updated app settings: {}", changes_summary.join(", ")),
+        changes_summary,
+        current: build_current(backend),
+        snapshot_id,
+    })
+}
+
+fn parse_geodata_kind(raw: &str) -> Result<(GeoDataKind, &'static str), AppError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "geoip" => Ok((GeoDataKind::GeoIp, "geoip")),
+        "geosite" => Ok((GeoDataKind::GeoSite, "geosite")),
+        "country" => Ok((GeoDataKind::Country, "country")),
+        other => Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!(
+                "unsupported GeoData kind '{other}'; expected 'geoip', 'geosite', or 'country'"
+            ),
+        )),
+    }
 }

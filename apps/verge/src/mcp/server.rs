@@ -26,16 +26,21 @@ use crate::{
 
 use super::{
     backend::{
-        McpAddRuleOutput, McpBackend, McpCloseConnectionsOutput, McpConnectionsOutput,
-        McpCreateLocalProfileOutput, McpDelayTestOutput, McpDeleteProfileOutput,
-        McpDiagnosticsReportOutput, McpDoctorOutput, McpExplainRuleOutput, McpGlobalLayersOutput,
-        McpGroupDelayOutput, McpLogsOutput, McpMergeApplyOutput, McpMergePreviewOutput,
-        McpMergedProfilePreviewOutput, McpPreviewScriptOutput, McpProfileDetailOutput,
-        McpProfilesOutput, McpProxiesOutput, McpRevertChangeOutput, McpRulesOutput,
+        McpAddRuleOutput, McpAppSettingsOutput, McpAppUpdateStatusOutput, McpAutomationOutput,
+        McpBackend, McpCloseConnectionsOutput, McpConnectionsOutput, McpCreateLocalProfileOutput,
+        McpDelayTestOutput, McpDeleteProfileOutput, McpDiagnosticsReportOutput, McpDoctorOutput,
+        McpExplainRuleOutput, McpFailoverPolicyPatch, McpGlobalLayersOutput, McpGroupDelayOutput,
+        McpLogsOutput, McpMergeApplyOutput, McpMergePreviewOutput, McpMergedProfilePreviewOutput,
+        McpNetworkScene, McpPreviewScriptOutput, McpProfileDetailOutput, McpProfilesOutput,
+        McpProxiesOutput, McpRevertChangeOutput, McpRevertFailoverOutput, McpRulesOutput,
         McpSelectFastestProxyOutput, McpSelectProxyOutput, McpSetModeOutput, McpSetScriptOutput,
-        McpStatusOutput, McpSwitchProfileOutput, McpTailscaleStatusOutput,
+        McpStatusOutput, McpSwitchProfileOutput, McpSystemProxyOutput, McpTailRemoteTarget,
+        McpTailscaleStatusOutput, McpUpdateAppSettingsInput, McpUpdateAppSettingsOutput,
+        McpUpdateAutomationInput, McpUpdateAutomationOutput, McpUpdateGeoDataOutput,
         McpUpdateNetworkSettingsInput, McpUpdateNetworkSettingsOutput, McpUpdateProfileMetaOutput,
-        McpUpdateProfileOutput, McpUpdateProfileYamlOutput,
+        McpUpdateProfileOutput, McpUpdateProfileYamlOutput, McpUpdateSystemProxyInput,
+        McpUpdateSystemProxyOutput, McpUpdateTailscaleSettingsInput,
+        McpUpdateTailscaleSettingsOutput,
     },
     state::{AuthContext, McpSharedState},
 };
@@ -71,6 +76,12 @@ pub fn is_write_tool(name: &str) -> bool {
             | "verge_delete_profile"
             | "verge_update_network_settings"
             | "verge_revert_last_change"
+            | "verge_update_system_proxy"
+            | "verge_update_automation"
+            | "verge_revert_failover"
+            | "verge_update_tailscale_settings"
+            | "verge_update_app_settings"
+            | "verge_update_geodata"
     )
 }
 
@@ -360,6 +371,108 @@ struct RevertLastChangeArgs {
     snapshot_id: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct UpdateSystemProxyArgs {
+    /// Toggle OS system proxy on or off. High-impact: requires confirmed=true after user confirmation.
+    enabled: Option<bool>,
+    /// Proxy host IP or hostname (default 127.0.0.1). High-impact: requires confirmed=true when changed.
+    host: Option<String>,
+    /// Replace the entire custom bypass list (mutually exclusive with add_bypass / remove_bypass). Clearing a non-empty list requires confirmed=true.
+    bypass: Option<Vec<String>>,
+    /// Incrementally append custom bypass entries without clearing existing ones (mutually exclusive with bypass). Low-risk: applies directly.
+    add_bypass: Option<Vec<String>>,
+    /// Incrementally remove specific custom bypass entries (mutually exclusive with bypass). Low-risk: applies directly.
+    remove_bypass: Option<Vec<String>>,
+    /// Prepend Verge's default local/LAN bypass list. Setting to false is high-impact and requires confirmed=true.
+    use_default_bypass: Option<bool>,
+    /// Validate bypass entries against standard host/CIDR/wildcard syntax.
+    validate_bypass: Option<bool>,
+    /// Toggle PAC auto-proxy mode instead of manual HTTP/HTTPS/SOCKS proxy. High-impact: requires confirmed=true when changed.
+    pac_mode: Option<bool>,
+    /// Custom PAC JavaScript template (supports %proxy_host% and %mixed-port%). High-impact: requires confirmed=true when changed.
+    pac_script: Option<String>,
+    /// Enable background system proxy guard to restore unexpected external changes. Low-risk: applies directly.
+    guard_enabled: Option<bool>,
+    /// System proxy guard polling interval in seconds (1..=86400). Low-risk: applies directly.
+    guard_interval_secs: Option<u64>,
+    /// Set true only after showing the returned impact preview to the user for high-impact changes (enabled, host, pac_mode, pac_script, use_default_bypass=false, or clearing bypass).
+    confirmed: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct UpdateAutomationArgs {
+    /// Toggle Network Doctor background observation.
+    observe_enabled: Option<bool>,
+    /// Toggle active connectivity probes in Network Doctor / smart failover.
+    active_probes_enabled: Option<bool>,
+    /// Partial update for smart failover policy (`enabled`, `target_groups`, `failure_threshold`, `cooldown_secs`).
+    failover_policy: Option<McpFailoverPolicyPatch>,
+    /// Replace the entire network scenes list (max 32 rules; mutually exclusive with upsert_scene / delete_scene_id).
+    network_scenes: Option<Vec<McpNetworkScene>>,
+    /// Add or update a single network scene by `id` without touching other scenes (mutually exclusive with network_scenes).
+    upsert_scene: Option<McpNetworkScene>,
+    /// Delete a single network scene by `id` without touching other scenes (mutually exclusive with network_scenes).
+    delete_scene_id: Option<String>,
+    /// Set true only after presenting the impact warning to the user when adding or modifying a network scene whose action sets `system_proxy`.
+    confirmed: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RevertFailoverArgs {
+    /// Failover event ID from `verge_get_automation` or `verge_doctor` to revert back to its original node.
+    event_id: String,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct UpdateTailscaleSettingsArgs {
+    /// Enable or disable Verge's managed Tailscale outbound. High-impact: requires confirmed=true (first-time sign-in requires browser authentication in Verge Settings).
+    enabled: Option<bool>,
+    /// Tailscale device hostname label (1..=63 ASCII letters/digits/hyphens).
+    hostname: Option<String>,
+    /// Route Tailscale CGNAT IPs (100.64.0.0/10) through Tailscale.
+    route_ips: Option<bool>,
+    /// Enable MagicDNS resolution for Tailnet hosts.
+    magic_dns: Option<bool>,
+    /// CIDR subnets accepted and routed through Tailscale (e.g. `["10.10.0.0/16"]`).
+    subnets: Option<Vec<String>>,
+    /// Tailnet IPv4 exit node (e.g. `"100.64.1.1"`), or empty string `""` to clear. High-impact: requires confirmed=true when changed.
+    exit_node: Option<String>,
+    /// Set true to clear the configured exit node (mutually exclusive with a non-empty exit_node). High-impact when clearing an active exit node.
+    clear_exit_node: Option<bool>,
+    /// Set true only after presenting the impact warning to the user for toggling `enabled` or changing `exit_node`.
+    confirmed: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct UpdateAppSettingsArgs {
+    /// UI theme preference: `"system"`, `"light"`, or `"dark"`.
+    theme: Option<String>,
+    /// UI language locale (e.g. `"en"`, `"zh-CN"`).
+    language: Option<String>,
+    /// GUI log viewer ring limit (100..=5000).
+    log_limit: Option<u16>,
+    /// Global show/hide window hotkey (e.g. `"CmdOrCtrl+Shift+V"`), or empty string `""` to disable.
+    global_hotkey: Option<String>,
+    /// Set true to clear/disable the global hotkey (mutually exclusive with a non-empty global_hotkey).
+    clear_global_hotkey: Option<bool>,
+    /// Saved TailRemote HTTPS `.ts.net` desktop bookmarks (up to 64 entries).
+    tailremote_targets: Option<Vec<McpTailRemoteTarget>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct UpdateGeoDataArgs {
+    /// Geo database kind to download and reload: `"geoip"`, `"geosite"`, or `"country"`.
+    kind: String,
+    /// Set true only after informing the user that updating GeoData reloads Mihomo core and may briefly interrupt connections.
+    confirmed: Option<bool>,
+}
+
 fn read_annotations(title: &str, open_world: bool) -> ToolAnnotations {
     ToolAnnotations::with_title(title)
         .read_only(true)
@@ -385,7 +498,7 @@ fn build_tools() -> Vec<Tool> {
     vec![
         Tool::new(
             "verge_status",
-            "Get Verge core status, Mihomo version, run mode, listen ports, system proxy/TUN status, and active profile summary (redacted).",
+            "Get Verge core status, Mihomo version, app version, helper_status, data directory, redacted external_controller summary (never exposes secret), run mode, listen ports, system proxy/TUN status, and active profile summary.",
             schema_for_type::<EmptyArgs>(),
         )
         .with_output_schema::<McpStatusOutput>()
@@ -427,7 +540,7 @@ fn build_tools() -> Vec<Tool> {
         .annotate(read_annotations("Verge Network Doctor", false)),
         Tool::new(
             "verge_tailscale_status",
-            "Inspect Verge Tailscale routing/connection status and non-sensitive node summary (never exposes auth keys).",
+            "Inspect Verge Tailscale routing/connection status and full persisted Tailscale settings (`enabled`, `hostname`, `route_ips`, `magic_dns`, `subnets`, `exit_node`) even when disabled (never exposes auth keys).",
             schema_for_type::<EmptyArgs>(),
         )
         .with_output_schema::<McpTailscaleStatusOutput>()
@@ -539,7 +652,7 @@ fn build_tools() -> Vec<Tool> {
         .annotate(read_annotations("Get Profile Detail", false)),
         Tool::new(
             "verge_get_global_layers",
-            "Read the global MergeConfig YAML (redacted), global JS script content and enabled state, non-secret network settings summary, and bounded undo history count.",
+            "Read the global MergeConfig YAML (redacted), global JS script content and enabled state, persisted redacted `dns_yaml` (even when DNS override is disabled), non-secret network settings summary, and bounded undo history count.",
             schema_for_type::<EmptyArgs>(),
         )
         .with_output_schema::<McpGlobalLayersOutput>()
@@ -609,11 +722,81 @@ fn build_tools() -> Vec<Tool> {
         .annotate(write_annotations("Update Network Settings", true, true, false)),
         Tool::new(
             "verge_revert_last_change",
-            "Revert the most recent (or specified `snapshot_id`) AI-triggered config, script, merge, or network change from Verge's bounded 5-snapshot ring buffer.",
+            "Revert the most recent (or specified `snapshot_id`) AI-triggered config, script, merge, network, system proxy, automation, Tailscale, or app settings change from Verge's bounded 5-snapshot ring buffer.",
             schema_for_type::<RevertLastChangeArgs>(),
         )
         .with_output_schema::<McpRevertChangeOutput>()
         .annotate(write_annotations("Revert Last AI Change", false, false, false)),
+        Tool::new(
+            "verge_get_system_proxy",
+            "Read full SystemProxySettings (`host`, `bypass`, `effective_bypass`, `use_default_bypass`, `validate_bypass`, `pac_mode`, `pac_script`, `guard_enabled`, `guard_interval_secs`) and live per-interface SystemProxyState (`enabled`, `recovery_pending`, `services[]` with HTTP/HTTPS/SOCKS/AutoProxy PAC URL, bypass, and partial_enabled).",
+            schema_for_type::<EmptyArgs>(),
+        )
+        .with_output_schema::<McpSystemProxyOutput>()
+        .annotate(read_annotations("Get System Proxy", false)),
+        Tool::new(
+            "verge_update_system_proxy",
+            "Update Verge system proxy settings or toggle OS system proxy. Prefer `add_bypass`/`remove_bypass` for incremental bypass edits (applies directly without clearing existing entries). High-impact changes (`enabled`, `host`, `pac_mode`, `pac_script`, `use_default_bypass: false`, introducing wildcard-all bypass entries such as `*` or `*.*`, or clearing all bypasses via `bypass: []` or `remove_bypass`) require `confirmed: true` after showing the returned impact preview. Records a bounded undo snapshot.",
+            schema_for_type::<UpdateSystemProxyArgs>(),
+        )
+        .with_output_schema::<McpUpdateSystemProxyOutput>()
+        .annotate(write_annotations("Update System Proxy", true, true, false)),
+        Tool::new(
+            "verge_get_automation",
+            "Read Network Doctor automation settings (`observe_enabled`, `active_probes_enabled`), smart `failover_policy`, `recent_failover_events`, configured `network_scenes[]`, and live `network_scene_status` (primary service/interface, Wi-Fi SSID, matched scene, last error).",
+            schema_for_type::<EmptyArgs>(),
+        )
+        .with_output_schema::<McpAutomationOutput>()
+        .annotate(read_annotations("Get Automation Settings", false)),
+        Tool::new(
+            "verge_update_automation",
+            "Update Network Doctor switches (`observe_enabled`, `active_probes_enabled`), smart `failover_policy`, and `network_scenes` (full replace or safe incremental `upsert_scene` / `delete_scene_id`, max 32 scenes). Adding or modifying a network scene whose action sets `system_proxy` requires `confirmed: true` after showing the returned impact preview. Validates via domain rules, saves atomically, and records a bounded undo snapshot.",
+            schema_for_type::<UpdateAutomationArgs>(),
+        )
+        .with_output_schema::<McpUpdateAutomationOutput>()
+        .annotate(write_annotations("Update Automation Settings", false, true, false)),
+        Tool::new(
+            "verge_revert_failover",
+            "Revert an automatic smart failover event by `event_id`, switching the affected proxy group back to its original node.",
+            schema_for_type::<RevertFailoverArgs>(),
+        )
+        .with_output_schema::<McpRevertFailoverOutput>()
+        .annotate(write_annotations("Revert Failover Event", false, false, false)),
+        Tool::new(
+            "verge_update_tailscale_settings",
+            "Update Verge's Tailscale settings (`enabled`, `hostname`, `route_ips`, `magic_dns`, `subnets`, `exit_node` / `clear_exit_node`). Toggling `enabled` or changing `exit_node` requires `confirmed: true` after showing the returned impact preview (first-time sign-in still requires browser auth in Verge Settings). Records a bounded undo snapshot.",
+            schema_for_type::<UpdateTailscaleSettingsArgs>(),
+        )
+        .with_output_schema::<McpUpdateTailscaleSettingsOutput>()
+        .annotate(write_annotations("Update Tailscale Settings", true, true, false)),
+        Tool::new(
+            "verge_get_app_settings",
+            "Read non-sensitive Verge application preferences (`theme`, `language`, `log_limit`, read-only `launch_at_login`, `global_hotkey`, `tailremote_targets`), `app_version`, `data_directory`, `helper_status`, and redacted `external_controller` summary (never exposes `secret`).",
+            schema_for_type::<EmptyArgs>(),
+        )
+        .with_output_schema::<McpAppSettingsOutput>()
+        .annotate(read_annotations("Get App Settings", false)),
+        Tool::new(
+            "verge_update_app_settings",
+            "Update safe Verge UI/app preferences (`theme`, `language`, `log_limit`, `global_hotkey`/`clear_global_hotkey`, `tailremote_targets`). Strictly forbids modifying `launch_at_login`, `mcp`, `external_controller`, or resetting settings scopes. Records a bounded undo snapshot.",
+            schema_for_type::<UpdateAppSettingsArgs>(),
+        )
+        .with_output_schema::<McpUpdateAppSettingsOutput>()
+        .annotate(write_annotations("Update App Settings", false, true, false)),
+        Tool::new(
+            "verge_check_app_update",
+            "Read-only check comparing the current Verge version against the latest GitHub Release (never downloads or installs updates).",
+            schema_for_type::<EmptyArgs>(),
+        )
+        .with_output_schema::<McpAppUpdateStatusOutput>()
+        .annotate(read_annotations("Check App Update", true)),
+        Tool::new(
+            "verge_update_geodata",
+            "Download and apply official GeoIP, GeoSite, or Country GeoData and reload Mihomo core (`kind`: \"geoip\" | \"geosite\" | \"country\"). Requires `confirmed: true` after informing the user that reloading the core may briefly interrupt active connections.",
+            schema_for_type::<UpdateGeoDataArgs>(),
+        )
+        .with_output_schema::<McpUpdateGeoDataOutput>()
+        .annotate(write_annotations("Update GeoData", true, true, true)),
     ]
 }
 
@@ -732,11 +915,12 @@ impl ServerHandler for VergeMcpHandler {
             .with_server_info(Implementation::new("verge", env!("CARGO_PKG_VERSION")))
             .with_instructions(
                 "Verge local proxy diagnostics and configuration MCP server. Follow these operating rules:\n\
-1. Always inspect first (`verge_profiles`, `verge_get_profile_detail`, `verge_get_global_layers`) to check redacted configuration and determine whether the target profile is `local` or `remote`.\n\
+1. Always inspect first (`verge_status`, `verge_profiles`, `verge_get_profile_detail`, `verge_get_global_layers`, `verge_get_system_proxy`, `verge_get_automation`, `verge_get_app_settings`) to check redacted configuration and runtime state. When troubleshooting unavailable TUN mode, check `verge_status.helper_status` first. Before editing DNS overrides, read the existing persisted `dns_yaml` via `verge_get_global_layers`.\n\
 2. Choose the right editing layer: edit `local` profiles directly via `verge_update_profile_yaml` (keep `[REDACTED]` / `[REDACTED_URL]` on existing nodes/providers/keys so Verge auto-preserves their real credentials on disk, and supply real credentials only for newly added or renamed nodes/providers); for `remote` subscriptions prefer `verge_set_profile_script` so subscription refreshes never overwrite user changes; for cross-profile rules or overrides use `verge_add_rule`, `verge_merge_apply`, or `verge_set_global_script`.\n\
-3. Always validate JS transforms with `verge_preview_script` (Boa sandbox + `mihomo -t` + redacted diff) before calling `verge_set_profile_script` or `verge_set_global_script`.\n\
-4. For destructive or connectivity-affecting changes (`verge_delete_profile`, `verge_update_network_settings` changing port/system proxy/TUN/DNS/LAN, or remote YAML overwrite), call first without `confirmed: true` / `allow_remote_overwrite: true` to inspect the structured impact preview (`needs_confirmation: true`), explain the exact changes and potential disconnect or irreversibility risk to the user in chat, and only re-call with `confirmed: true` / `allow_remote_overwrite: true` after explicit user approval.\n\
-5. After any write succeeds, summarize concisely what changed, whether Mihomo reloaded, and remind the user they can undo recent changes via `verge_revert_last_change` (bounded 5-snapshot history; profile deletion is irreversible).",
+3. Prefer incremental, non-destructive tools when adjusting lists: for system proxy bypass edits, call `verge_get_system_proxy` then `verge_update_system_proxy` with `add_bypass`/`remove_bypass` so existing user entries are never accidentally cleared; for Wi-Fi network scenes and smart failover, use `verge_get_automation` + `verge_update_automation` (`upsert_scene` / `delete_scene_id`) and `verge_revert_failover`.\n\
+4. Always validate JS transforms with `verge_preview_script` (Boa sandbox + `mihomo -t` + redacted diff) before calling `verge_set_profile_script` or `verge_set_global_script`.\n\
+5. For destructive or connectivity-affecting changes (`verge_delete_profile`, high-impact `verge_update_network_settings`, high-impact `verge_update_system_proxy`, high-impact `verge_update_tailscale_settings`, `verge_update_geodata`, or remote YAML overwrite), call first without `confirmed: true` / `allow_remote_overwrite: true` to inspect the structured impact preview (`needs_confirmation: true`), explain the exact changes and potential disconnect or irreversibility risk to the user in chat, and only re-call with `confirmed: true` / `allow_remote_overwrite: true` after explicit user approval.\n\
+6. After any write succeeds, summarize concisely what changed, whether Mihomo reloaded, and remind the user they can undo recent changes via `verge_revert_last_change` (bounded 5-snapshot history; profile deletion and GeoData updates are not undone via `verge_revert_last_change`).",
             )
     }
 
@@ -1482,6 +1666,137 @@ impl VergeMcpHandler {
                 let out = self
                     .backend
                     .revert_last_change(auth.clone(), snapshot_id)
+                    .await?;
+                let summary = out.summary.clone();
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_get_system_proxy" => {
+                let _: EmptyArgs = parse_args(args)?;
+                let out = self.backend.get_system_proxy().await?;
+                let summary = format!(
+                    "Loaded system proxy state (enabled={}, services={})",
+                    out.state.enabled,
+                    out.state.services.len()
+                );
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_update_system_proxy" => {
+                let parsed: UpdateSystemProxyArgs = parse_args(args)?;
+                let input = McpUpdateSystemProxyInput {
+                    enabled: parsed.enabled,
+                    host: parsed.host,
+                    bypass: parsed.bypass,
+                    add_bypass: parsed.add_bypass,
+                    remove_bypass: parsed.remove_bypass,
+                    use_default_bypass: parsed.use_default_bypass,
+                    validate_bypass: parsed.validate_bypass,
+                    pac_mode: parsed.pac_mode,
+                    pac_script: parsed.pac_script,
+                    guard_enabled: parsed.guard_enabled,
+                    guard_interval_secs: parsed.guard_interval_secs,
+                    confirmed: parsed.confirmed,
+                };
+                let out = self
+                    .backend
+                    .update_system_proxy(auth.clone(), input)
+                    .await?;
+                let summary = out.summary.clone();
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_get_automation" => {
+                let _: EmptyArgs = parse_args(args)?;
+                let out = self.backend.get_automation().await?;
+                let summary = format!(
+                    "Loaded automation state (failover={}, scenes={})",
+                    out.failover_policy.enabled,
+                    out.network_scenes.len()
+                );
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_update_automation" => {
+                let parsed: UpdateAutomationArgs = parse_args(args)?;
+                let input = McpUpdateAutomationInput {
+                    observe_enabled: parsed.observe_enabled,
+                    active_probes_enabled: parsed.active_probes_enabled,
+                    failover_policy: parsed.failover_policy,
+                    network_scenes: parsed.network_scenes,
+                    upsert_scene: parsed.upsert_scene,
+                    delete_scene_id: parsed.delete_scene_id,
+                    confirmed: parsed.confirmed,
+                };
+                let out = self.backend.update_automation(auth.clone(), input).await?;
+                let summary = out.summary.clone();
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_revert_failover" => {
+                let parsed: RevertFailoverArgs = parse_args(args)?;
+                let event_id = parsed.event_id.trim().to_owned();
+                if event_id.is_empty() {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "event_id must be non-empty",
+                    ));
+                }
+                let out = self.backend.revert_failover(auth.clone(), event_id).await?;
+                let summary = out.summary.clone();
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_update_tailscale_settings" => {
+                let parsed: UpdateTailscaleSettingsArgs = parse_args(args)?;
+                let input = McpUpdateTailscaleSettingsInput {
+                    enabled: parsed.enabled,
+                    hostname: parsed.hostname,
+                    route_ips: parsed.route_ips,
+                    magic_dns: parsed.magic_dns,
+                    subnets: parsed.subnets,
+                    exit_node: parsed.exit_node,
+                    clear_exit_node: parsed.clear_exit_node,
+                    confirmed: parsed.confirmed,
+                };
+                let out = self
+                    .backend
+                    .update_tailscale_settings(auth.clone(), input)
+                    .await?;
+                let summary = out.summary.clone();
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_get_app_settings" => {
+                let _: EmptyArgs = parse_args(args)?;
+                let out = self.backend.get_app_settings().await?;
+                Ok((to_json_value(out)?, "Loaded application settings".into()))
+            }
+            "verge_update_app_settings" => {
+                let parsed: UpdateAppSettingsArgs = parse_args(args)?;
+                let input = McpUpdateAppSettingsInput {
+                    theme: parsed.theme,
+                    language: parsed.language,
+                    log_limit: parsed.log_limit,
+                    global_hotkey: parsed.global_hotkey,
+                    clear_global_hotkey: parsed.clear_global_hotkey,
+                    tailremote_targets: parsed.tailremote_targets,
+                };
+                let out = self
+                    .backend
+                    .update_app_settings(auth.clone(), input)
+                    .await?;
+                let summary = out.summary.clone();
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_check_app_update" => {
+                let _: EmptyArgs = parse_args(args)?;
+                let out = self.backend.check_app_update().await?;
+                let summary = format!(
+                    "Checked app update (latest={}, available={})",
+                    out.latest_version, out.update_available
+                );
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_update_geodata" => {
+                let parsed: UpdateGeoDataArgs = parse_args(args)?;
+                let confirmed = parsed.confirmed.unwrap_or(false);
+                let out = self
+                    .backend
+                    .update_geodata(auth.clone(), parsed.kind, confirmed)
                     .await?;
                 let summary = out.summary.clone();
                 Ok((to_json_value(out)?, summary))

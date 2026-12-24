@@ -16,6 +16,21 @@ pub struct McpActiveProfileSummary {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum McpHelperStatus {
+    NotInstalled,
+    Ready { protocol_version: u32 },
+    Incompatible { message: String },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpExternalControllerSummary {
+    pub enabled: bool,
+    pub address: String,
+    pub has_secret: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct McpStatusOutput {
     pub core_running: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -34,6 +49,11 @@ pub struct McpStatusOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_profile: Option<McpActiveProfileSummary>,
     pub profile_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
+    pub data_directory: String,
+    pub helper_status: McpHelperStatus,
+    pub external_controller: McpExternalControllerSummary,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -191,6 +211,17 @@ pub struct McpDoctorOutput {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpTailscaleSettingsSummary {
+    pub enabled: bool,
+    pub hostname: String,
+    pub route_ips: bool,
+    pub magic_dns: bool,
+    pub subnets: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_node: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct McpTailscaleStatusOutput {
     pub enabled: bool,
     pub state: String,
@@ -198,7 +229,8 @@ pub struct McpTailscaleStatusOutput {
     pub hostname: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_node: Option<String>,
-    pub dns_domains: Vec<String>,
+    pub subnets: Vec<String>,
+    pub settings: McpTailscaleSettingsSummary,
     pub has_login_url: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -356,6 +388,7 @@ pub struct McpNetworkSettingsSummary {
     pub unified_delay: bool,
     pub log_level: String,
     pub dns_override_enabled: bool,
+    pub dns_yaml: String,
     pub system_proxy_enabled: bool,
     pub tun_enabled: bool,
 }
@@ -391,6 +424,7 @@ pub struct McpGlobalLayersOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub global_script_active: Option<String>,
     pub global_script_draft: String,
+    pub dns_yaml: String,
     pub network_settings: McpNetworkSettingsSummary,
     pub undo_history_count: usize,
 }
@@ -558,6 +592,293 @@ pub struct McpRevertChangeOutput {
     pub summary: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpSystemProxySettingsSummary {
+    pub host: String,
+    pub bypass: Vec<String>,
+    pub effective_bypass: Vec<String>,
+    pub use_default_bypass: bool,
+    pub validate_bypass: bool,
+    pub pac_mode: bool,
+    pub pac_script: String,
+    pub guard_enabled: bool,
+    pub guard_interval_secs: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpProxyProtocolStatus {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpAutoProxyStatus {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpSystemProxyServiceStatus {
+    pub service: String,
+    pub http: McpProxyProtocolStatus,
+    pub https: McpProxyProtocolStatus,
+    pub socks: McpProxyProtocolStatus,
+    pub auto_proxy: McpAutoProxyStatus,
+    pub bypass: Vec<String>,
+    pub partial_enabled: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpSystemProxyStateSummary {
+    pub enabled: bool,
+    pub recovery_pending: bool,
+    pub services: Vec<McpSystemProxyServiceStatus>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpSystemProxyOutput {
+    pub settings: McpSystemProxySettingsSummary,
+    pub state: McpSystemProxyStateSummary,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpUpdateSystemProxyInput {
+    pub enabled: Option<bool>,
+    pub host: Option<String>,
+    pub bypass: Option<Vec<String>>,
+    pub add_bypass: Option<Vec<String>>,
+    pub remove_bypass: Option<Vec<String>>,
+    pub use_default_bypass: Option<bool>,
+    pub validate_bypass: Option<bool>,
+    pub pac_mode: Option<bool>,
+    pub pac_script: Option<String>,
+    pub guard_enabled: Option<bool>,
+    pub guard_interval_secs: Option<u64>,
+    pub confirmed: Option<bool>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpUpdateSystemProxyOutput {
+    pub applied: bool,
+    pub needs_confirmation: bool,
+    pub risk: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impact_warning: Option<String>,
+    pub changes_summary: Vec<String>,
+    pub current: McpSystemProxyOutput,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpFailoverPolicy {
+    pub enabled: bool,
+    pub target_groups: Vec<String>,
+    pub failure_threshold: u8,
+    pub cooldown_secs: u64,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpFailoverPolicyPatch {
+    pub enabled: Option<bool>,
+    pub target_groups: Option<Vec<String>>,
+    pub failure_threshold: Option<u8>,
+    pub cooldown_secs: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum McpNetworkSceneMatcher {
+    SsidExact { value: String },
+    SsidPrefix { value: String },
+    ServiceName { value: String },
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpNetworkSceneAction {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub select_group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub select_node: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_proxy: Option<bool>,
+}
+
+const fn default_scene_enabled() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpNetworkScene {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_scene_enabled")]
+    pub enabled: bool,
+    pub matcher: McpNetworkSceneMatcher,
+    pub action: McpNetworkSceneAction,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpNetworkSceneStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_service: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_interface: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wifi_ssid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_scene_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_scene_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_applied_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpAutomationOutput {
+    pub observe_enabled: bool,
+    pub active_probes_enabled: bool,
+    pub failover_policy: McpFailoverPolicy,
+    pub recent_failover_events: Vec<McpFailoverEventSummary>,
+    pub network_scenes: Vec<McpNetworkScene>,
+    pub network_scene_status: McpNetworkSceneStatus,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpUpdateAutomationInput {
+    pub observe_enabled: Option<bool>,
+    pub active_probes_enabled: Option<bool>,
+    pub failover_policy: Option<McpFailoverPolicyPatch>,
+    pub network_scenes: Option<Vec<McpNetworkScene>>,
+    pub upsert_scene: Option<McpNetworkScene>,
+    pub delete_scene_id: Option<String>,
+    pub confirmed: Option<bool>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpUpdateAutomationOutput {
+    pub applied: bool,
+    pub needs_confirmation: bool,
+    pub risk: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impact_warning: Option<String>,
+    pub changes_summary: Vec<String>,
+    pub current: McpAutomationOutput,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpRevertFailoverOutput {
+    pub event_id: String,
+    pub group: String,
+    pub restored_node: String,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpUpdateTailscaleSettingsInput {
+    pub enabled: Option<bool>,
+    pub hostname: Option<String>,
+    pub route_ips: Option<bool>,
+    pub magic_dns: Option<bool>,
+    pub subnets: Option<Vec<String>>,
+    pub exit_node: Option<String>,
+    pub clear_exit_node: Option<bool>,
+    pub confirmed: Option<bool>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpUpdateTailscaleSettingsOutput {
+    pub applied: bool,
+    pub needs_confirmation: bool,
+    pub risk: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impact_warning: Option<String>,
+    pub changes_summary: Vec<String>,
+    pub settings: McpTailscaleSettingsSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpTailRemoteTarget {
+    pub id: String,
+    pub name: String,
+    pub address: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpAppSettingsOutput {
+    pub theme: String,
+    pub language: String,
+    pub log_limit: u16,
+    pub launch_at_login: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub global_hotkey: Option<String>,
+    pub tailremote_targets: Vec<McpTailRemoteTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
+    pub data_directory: String,
+    pub helper_status: McpHelperStatus,
+    pub external_controller: McpExternalControllerSummary,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpUpdateAppSettingsInput {
+    pub theme: Option<String>,
+    pub language: Option<String>,
+    pub log_limit: Option<u16>,
+    pub global_hotkey: Option<String>,
+    pub clear_global_hotkey: Option<bool>,
+    pub tailremote_targets: Option<Vec<McpTailRemoteTarget>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpUpdateAppSettingsOutput {
+    pub applied: bool,
+    pub changes_summary: Vec<String>,
+    pub current: McpAppSettingsOutput,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpAppUpdateStatusOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_version: Option<String>,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub asset_url: String,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpUpdateGeoDataOutput {
+    pub updated: bool,
+    pub needs_confirmation: bool,
+    pub risk: String,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impact_warning: Option<String>,
+    pub changes_summary: Vec<String>,
+    pub summary: String,
+}
+
 pub trait McpBackend: Send + Sync + 'static {
     fn status(&self) -> BoxFutureResult<McpStatusOutput>;
     fn proxies(&self) -> BoxFutureResult<McpProxiesOutput>;
@@ -698,6 +1019,41 @@ pub trait McpBackend: Send + Sync + 'static {
         auth: AuthContext,
         snapshot_id: Option<String>,
     ) -> BoxFutureResult<McpRevertChangeOutput>;
+    fn get_system_proxy(&self) -> BoxFutureResult<McpSystemProxyOutput>;
+    fn update_system_proxy(
+        &self,
+        auth: AuthContext,
+        input: McpUpdateSystemProxyInput,
+    ) -> BoxFutureResult<McpUpdateSystemProxyOutput>;
+    fn get_automation(&self) -> BoxFutureResult<McpAutomationOutput>;
+    fn update_automation(
+        &self,
+        auth: AuthContext,
+        input: McpUpdateAutomationInput,
+    ) -> BoxFutureResult<McpUpdateAutomationOutput>;
+    fn revert_failover(
+        &self,
+        auth: AuthContext,
+        event_id: String,
+    ) -> BoxFutureResult<McpRevertFailoverOutput>;
+    fn update_tailscale_settings(
+        &self,
+        auth: AuthContext,
+        input: McpUpdateTailscaleSettingsInput,
+    ) -> BoxFutureResult<McpUpdateTailscaleSettingsOutput>;
+    fn get_app_settings(&self) -> BoxFutureResult<McpAppSettingsOutput>;
+    fn update_app_settings(
+        &self,
+        auth: AuthContext,
+        input: McpUpdateAppSettingsInput,
+    ) -> BoxFutureResult<McpUpdateAppSettingsOutput>;
+    fn check_app_update(&self) -> BoxFutureResult<McpAppUpdateStatusOutput>;
+    fn update_geodata(
+        &self,
+        auth: AuthContext,
+        kind: String,
+        confirmed: bool,
+    ) -> BoxFutureResult<McpUpdateGeoDataOutput>;
 }
 
 pub fn summarize_report_for_mcp(

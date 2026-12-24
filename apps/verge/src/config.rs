@@ -381,14 +381,109 @@ fn is_merge_rule_for_sensitive_key(map: &serde_yaml::Mapping) -> bool {
         .is_some_and(is_sensitive_preview_key)
 }
 
+fn is_dns_url_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "https" | "http" | "tls" | "h3" | "quic" | "doh" | "dot" | "doq"
+    )
+}
+
+pub(crate) fn redact_dns_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (scheme, _) = trimmed.split_once("://")?;
+    if !is_dns_url_scheme(scheme) {
+        return None;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return Some("[REDACTED_URL]".into());
+    };
+    let Some(host) = parsed.host_str() else {
+        return Some("[REDACTED_URL]".into());
+    };
+    let has_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
+    let has_query = parsed.query().is_some();
+    let path = parsed.path();
+    let standard_path = matches!(path, "" | "/" | "/dns-query" | "/dns-query/");
+    let sensitive_fragment = parsed.fragment().is_some_and(|frag| {
+        let lower = frag.to_ascii_lowercase();
+        lower.contains("token")
+            || lower.contains("secret")
+            || lower.contains("key")
+            || lower.contains("pass")
+            || lower.contains("auth")
+    });
+    if !has_userinfo && !has_query && standard_path && !sensitive_fragment {
+        return Some(trimmed.to_owned());
+    }
+    let mut out = format!("{}://{host}", parsed.scheme());
+    if let Some(port) = parsed.port() {
+        out.push_str(&format!(":{port}"));
+    }
+    if !standard_path {
+        out.push_str("/[REDACTED]");
+    } else if path == "/dns-query" || path == "/dns-query/" {
+        out.push_str("/dns-query");
+    } else if path == "/" {
+        out.push('/');
+    }
+    if has_query || (has_userinfo && standard_path) {
+        out.push_str("?[REDACTED]");
+    }
+    if let Some(fragment) = parsed.fragment()
+        && !fragment.is_empty()
+        && !sensitive_fragment
+    {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    Some(out)
+}
+
+pub(crate) fn redact_dns_urls_in_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.split_inclusive('\n') {
+        let mut cursor = 0;
+        while cursor < line.len() {
+            let rest = &line[cursor..];
+            if let Some(delim_idx) = rest.find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '[' | ']' | '{' | '}')
+            }) {
+                let token = &rest[..delim_idx];
+                if let Some(redacted) = redact_dns_url(token) {
+                    out.push_str(&redacted);
+                } else {
+                    out.push_str(token);
+                }
+                let ch = rest[delim_idx..].chars().next().unwrap();
+                out.push(ch);
+                cursor += delim_idx + ch.len_utf8();
+            } else {
+                if let Some(redacted) = redact_dns_url(rest) {
+                    out.push_str(&redacted);
+                } else {
+                    out.push_str(rest);
+                }
+                break;
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn redact_yaml_value(value: &serde_yaml::Value) -> serde_yaml::Value {
+    redact_yaml_value_in_context(value, false)
+}
+
+fn redact_yaml_value_in_context(value: &serde_yaml::Value, dns_context: bool) -> serde_yaml::Value {
     match value {
         serde_yaml::Value::Mapping(map) => {
             let sensitive_merge_rule = is_merge_rule_for_sensitive_key(map);
             let mut redacted = serde_yaml::Mapping::with_capacity(map.len());
             for (key, val) in map {
                 let key_name = yaml_key_as_str(key);
-                let next_key = redact_yaml_value(key);
+                let next_key = redact_yaml_value_in_context(key, dns_context);
+                let child_dns_context =
+                    dns_context || key_name.is_some_and(|name| name.eq_ignore_ascii_case("dns"));
                 let next_val = if key_name.is_some_and(is_sensitive_preview_key)
                     || (sensitive_merge_rule && key_name == Some("value"))
                 {
@@ -404,20 +499,32 @@ pub(crate) fn redact_yaml_value(value: &serde_yaml::Value) -> serde_yaml::Value 
                         _ => serde_yaml::Value::String("[REDACTED]".into()),
                     }
                 } else {
-                    redact_yaml_value(val)
+                    redact_yaml_value_in_context(val, child_dns_context)
                 };
                 redacted.insert(next_key, next_val);
             }
             serde_yaml::Value::Mapping(redacted)
         }
-        serde_yaml::Value::Sequence(items) => {
-            serde_yaml::Value::Sequence(items.iter().map(redact_yaml_value).collect())
-        }
+        serde_yaml::Value::Sequence(items) => serde_yaml::Value::Sequence(
+            items
+                .iter()
+                .map(|item| redact_yaml_value_in_context(item, dns_context))
+                .collect(),
+        ),
         serde_yaml::Value::Tagged(tagged) => {
             serde_yaml::Value::Tagged(Box::new(serde_yaml::value::TaggedValue {
                 tag: tagged.tag.clone(),
-                value: redact_yaml_value(&tagged.value),
+                value: redact_yaml_value_in_context(&tagged.value, dns_context),
             }))
+        }
+        serde_yaml::Value::String(text) if dns_context => {
+            if let Some(redacted) = redact_dns_url(text) {
+                serde_yaml::Value::String(redacted)
+            } else if text.contains("://") && (text.contains('@') || text.contains('?')) {
+                serde_yaml::Value::String("[REDACTED_URL]".into())
+            } else {
+                serde_yaml::Value::String(text.clone())
+            }
         }
         serde_yaml::Value::String(text)
             if text.contains("://") && (text.contains('@') || text.contains('?')) =>
@@ -704,6 +811,30 @@ pub(crate) fn redact_merge_yaml_str(
     }
     let (redacted, _, _, _) = redact_yaml_str(raw, secret, extra_sensitive, None, max_chars)?;
     Ok(redacted)
+}
+
+pub(crate) fn redact_dns_yaml_str(
+    raw: &str,
+    secret: &str,
+    extra_sensitive: &[&str],
+    max_chars: usize,
+) -> Result<String, AppError> {
+    if raw.trim().is_empty() {
+        return Ok(String::new());
+    }
+    let parsed = parse_yaml_mapping(raw)?;
+    let redacted_value = redact_yaml_value_in_context(&parsed, true);
+    let rendered = serde_yaml::to_string(&redacted_value).map_err(storage_error)?;
+    let scrubbed =
+        crate::application::redact_sensitive_text(&rendered, secret, extra_sensitive).into_owned();
+    let total_chars = scrubbed.chars().count();
+    if total_chars <= max_chars {
+        return Ok(scrubbed);
+    }
+    let truncated: String = scrubbed.chars().take(max_chars).collect();
+    Ok(format!(
+        "{truncated}\n# ... (truncated at {max_chars} of {total_chars} chars)"
+    ))
 }
 
 pub(crate) fn parse_yaml_mapping(raw: &str) -> Result<serde_yaml::Value, AppError> {
@@ -3608,5 +3739,50 @@ proxies:
         assert!(total > 200);
         assert!(yaml.contains("increase `max_chars`"));
         assert!(!yaml.contains("pass `section`"));
+    }
+
+    #[test]
+    fn redact_dns_yaml_preserves_scheme_host_and_scrubs_path_query_userinfo() {
+        let raw = r#"
+enable: true
+enhanced-mode: fake-ip
+nameserver:
+  - https://1.1.1.1/dns-query
+  - https://dns.alidns.com/dns-query#h3=true
+  - https://dns.nextdns.io/abc123/MacBook-Pro
+  - https://freedns.controld.com/p987654
+  - https://user:pass@doh.example.com/dns-query?token=leaked
+  - tls://dns.alidns.com:853
+  - tls://user:pass@dot.example.com:853/tenant-secret?k=1
+  - h3://dns.controld.com/p112233
+  - quic://dns.adguard-dns.com:853/my-secret-id
+  - 223.5.5.5
+"#;
+        let redacted = redact_dns_yaml_str(raw, "", &[], 65_536).unwrap();
+        assert!(redacted.contains("https://1.1.1.1/dns-query"));
+        assert!(redacted.contains("https://dns.alidns.com/dns-query#h3=true"));
+        assert!(redacted.contains("tls://dns.alidns.com:853"));
+        assert!(redacted.contains("223.5.5.5"));
+        assert!(redacted.contains("https://dns.nextdns.io/[REDACTED]"));
+        assert!(redacted.contains("https://freedns.controld.com/[REDACTED]"));
+        assert!(redacted.contains("https://doh.example.com/dns-query?[REDACTED]"));
+        assert!(redacted.contains("tls://dot.example.com:853/[REDACTED]?[REDACTED]"));
+        assert!(redacted.contains("h3://dns.controld.com/[REDACTED]"));
+        assert!(redacted.contains("quic://dns.adguard-dns.com:853/[REDACTED]"));
+        for secret in [
+            "abc123",
+            "MacBook-Pro",
+            "p987654",
+            "user:pass",
+            "token=leaked",
+            "tenant-secret",
+            "p112233",
+            "my-secret-id",
+        ] {
+            assert!(
+                !redacted.contains(secret),
+                "DNS secret '{secret}' leaked: {redacted}"
+            );
+        }
     }
 }
