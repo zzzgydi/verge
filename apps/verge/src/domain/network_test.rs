@@ -56,6 +56,15 @@ pub struct MultiSourceProbe {
     pub error: Option<String>,
 }
 
+impl MultiSourceProbe {
+    pub fn deterministic_route_tag(&self) -> Option<&str> {
+        match self.route_tag.as_str() {
+            "DIRECT" | "PROXY" | "TAILSCALE" => Some(self.route_tag.as_str()),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SiteRouteKind {
@@ -65,6 +74,35 @@ pub enum SiteRouteKind {
     Rule,
     #[default]
     Unknown,
+}
+
+impl SiteRouteKind {
+    pub fn is_deterministic(self) -> bool {
+        matches!(self, Self::Direct | Self::Proxy | Self::Tailscale)
+    }
+
+    pub fn multi_source_tag(self) -> Option<&'static str> {
+        match self {
+            Self::Direct => Some("DIRECT"),
+            Self::Proxy => Some("PROXY"),
+            Self::Tailscale => Some("TAILSCALE"),
+            Self::Rule | Self::Unknown => None,
+        }
+    }
+
+    pub fn card_node_label(self, route_label: &str, mask: bool) -> Option<String> {
+        match self {
+            Self::Proxy | Self::Tailscale => {
+                if mask {
+                    Some("••••••".to_owned())
+                } else {
+                    let trimmed = route_label.trim();
+                    (!trimmed.is_empty() && trimmed != "—").then(|| trimmed.to_owned())
+                }
+            }
+            Self::Direct | Self::Rule | Self::Unknown => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -874,5 +912,53 @@ mod tests {
         let unloaded = classify_route(&[], &proxies, Some(RunMode::Rule), "https://github.com");
         assert_eq!(unloaded.route_kind, SiteRouteKind::Unknown);
         assert!(unloaded.route_label.is_empty());
+    }
+
+    #[test]
+    fn hides_non_deterministic_route_badges_and_noise_labels() {
+        assert!(SiteRouteKind::Direct.is_deterministic());
+        assert!(SiteRouteKind::Proxy.is_deterministic());
+        assert!(SiteRouteKind::Tailscale.is_deterministic());
+        assert!(!SiteRouteKind::Rule.is_deterministic());
+        assert!(!SiteRouteKind::Unknown.is_deterministic());
+
+        assert_eq!(SiteRouteKind::Direct.multi_source_tag(), Some("DIRECT"));
+        assert_eq!(SiteRouteKind::Proxy.multi_source_tag(), Some("PROXY"));
+        assert_eq!(
+            SiteRouteKind::Tailscale.multi_source_tag(),
+            Some("TAILSCALE")
+        );
+        assert_eq!(SiteRouteKind::Rule.multi_source_tag(), None);
+        assert_eq!(SiteRouteKind::Unknown.multi_source_tag(), None);
+
+        assert_eq!(
+            SiteRouteKind::Proxy.card_node_label("Singapore-01", false),
+            Some("Singapore-01".into())
+        );
+        assert_eq!(
+            SiteRouteKind::Proxy.card_node_label("Singapore-01", true),
+            Some("••••••".into())
+        );
+        assert_eq!(SiteRouteKind::Proxy.card_node_label("—", false), None);
+        assert_eq!(SiteRouteKind::Direct.card_node_label("DIRECT", false), None);
+        assert_eq!(
+            SiteRouteKind::Rule.card_node_label("PROCESS-NAME", false),
+            None
+        );
+        assert_eq!(SiteRouteKind::Unknown.card_node_label("", false), None);
+
+        let rule_probe = MultiSourceProbe {
+            name: "Cloudflare".into(),
+            route_tag: "RULE".into(),
+            ..MultiSourceProbe::default()
+        };
+        assert_eq!(rule_probe.deterministic_route_tag(), None);
+
+        let proxy_probe = MultiSourceProbe {
+            name: "IPinfo.io".into(),
+            route_tag: "PROXY".into(),
+            ..MultiSourceProbe::default()
+        };
+        assert_eq!(proxy_probe.deterministic_route_tag(), Some("PROXY"));
     }
 }

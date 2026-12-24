@@ -38,6 +38,10 @@ use crate::ui::CoreStatus;
 use crate::view::MainView;
 
 const TEST_NARROW_BREAKPOINT: f32 = 820.0;
+const OUTBOUND_BAR_HEIGHT: f32 = 36.0;
+const IPV4_ROW_HEIGHT: f32 = 96.0;
+const IPV6_ROW_HEIGHT: f32 = 68.0;
+const MULTI_SOURCE_CELL_HEIGHT: f32 = 56.0;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum TestTab {
@@ -245,12 +249,11 @@ impl TestPageState {
                 _ => continue,
             };
             let resolved = classify_route(rules, proxies, mode, target);
-            source.route_tag = match resolved.route_kind {
-                SiteRouteKind::Direct => "DIRECT".into(),
-                SiteRouteKind::Proxy => "PROXY".into(),
-                SiteRouteKind::Tailscale => "TAILSCALE".into(),
-                SiteRouteKind::Rule | SiteRouteKind::Unknown => "RULE".into(),
-            };
+            source.route_tag = resolved
+                .route_kind
+                .multi_source_tag()
+                .unwrap_or_default()
+                .to_owned();
         }
     }
 
@@ -1011,18 +1014,30 @@ fn render_ip_outbound_section(
     };
 
     let direct_col = v_flex()
-        .flex_1()
-        .min_w_0()
-        .when(!narrow, |col| col.border_r_1().border_color(hairline))
-        .when(narrow, |col| col.border_b_1().border_color(hairline))
+        .when(!narrow, |col| {
+            col.flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .border_r_1()
+                .border_color(hairline)
+        })
+        .when(narrow, |col| {
+            col.w_full().border_b_1().border_color(hairline)
+        })
         .child(
             section_bar(cx)
+                .debug_selector(|| "test-direct-header-bar".into())
+                .h(px(OUTBOUND_BAR_HEIGHT))
+                .py(px(0.))
+                .overflow_hidden()
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .items_center()
                         .gap_2()
                         .child(
                             div()
+                                .whitespace_nowrap()
                                 .font_semibold()
                                 .text_color(cx.theme().foreground)
                                 .child(tr(lang, "test.direct.title")),
@@ -1034,7 +1049,11 @@ fn render_ip_outbound_section(
                         .when(tun_enabled, |el| {
                             el.debug_selector(|| "test-direct-tun-subtitle".into())
                         })
+                        .min_w_0()
+                        .truncate()
+                        .whitespace_nowrap()
                         .text_size(px(11.5))
+                        .line_height(px(16.))
                         .text_color(direct_subtitle_color)
                         .child(direct_subtitle),
                 ),
@@ -1049,23 +1068,33 @@ fn render_ip_outbound_section(
         ));
 
     let proxy_col = v_flex()
-        .flex_1()
-        .min_w_0()
+        .when(!narrow, |col| col.flex_1().min_w_0().overflow_hidden())
+        .when(narrow, |col| col.w_full())
         .child(
             section_bar(cx)
+                .debug_selector(|| "test-proxy-header-bar".into())
+                .h(px(OUTBOUND_BAR_HEIGHT))
+                .py(px(0.))
+                .overflow_hidden()
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .items_center()
                         .gap_2()
                         .child(
                             div()
+                                .whitespace_nowrap()
                                 .font_semibold()
                                 .text_color(cx.theme().foreground)
                                 .child(tr(lang, "test.proxy.title")),
                         )
                         .child(semantic_pill("PROXY", cx.theme().primary, cx)),
                 )
-                .child(neutral_pill(proxy_node_label, cx)),
+                .child(
+                    neutral_pill(proxy_node_label, cx)
+                        .min_w_0()
+                        .whitespace_nowrap(),
+                ),
         )
         .child(render_ip_rows(
             "proxy",
@@ -1078,6 +1107,7 @@ fn render_ip_outbound_section(
 
     let container = if narrow {
         v_flex()
+            .debug_selector(|| "test-outbound-section".into())
             .w_full()
             .border_b_1()
             .border_color(hairline)
@@ -1085,6 +1115,7 @@ fn render_ip_outbound_section(
             .child(proxy_col)
     } else {
         h_flex()
+            .debug_selector(|| "test-outbound-section".into())
             .w_full()
             .items_stretch()
             .border_b_1()
@@ -1142,10 +1173,14 @@ fn render_ipv4_row(
 ) -> Div {
     let mono = cx.theme().mono_font_family.clone();
     let mut row = v_flex()
+        .debug_selector(move || format!("test-{prefix}-ipv4-row"))
         .w_full()
+        .h(px(IPV4_ROW_HEIGHT))
         .px(px(18.))
-        .py(px(13.))
+        .py(px(11.))
         .gap(px(5.))
+        .justify_center()
+        .overflow_hidden()
         .border_b_1()
         .border_color(soft_border);
 
@@ -1160,6 +1195,7 @@ fn render_ipv4_row(
                     .unwrap_or_default()
             };
             h_flex()
+                .flex_shrink_0()
                 .items_center()
                 .gap_2()
                 .when_some(ep.latency_ms, |el, ms| {
@@ -1168,16 +1204,24 @@ fn render_ipv4_row(
                             .font_family(mono.clone())
                             .font_features(appearance::tabular_nums())
                             .text_size(px(11.5))
+                            .line_height(px(16.))
+                            .whitespace_nowrap()
                             .font_semibold()
                             .text_color(appearance::delay_color(ms, cx))
                             .child(format!("{ms} ms")),
                     )
                 })
-                .when(!flag.is_empty(), |el| el.child(div().text_sm().child(flag)))
+                .when(!flag.is_empty(), |el| {
+                    el.child(div().text_sm().line_height(px(16.)).child(flag))
+                })
                 .into_any_element()
         }
         None if probing => div()
+            .min_w_0()
+            .truncate()
+            .whitespace_nowrap()
             .text_size(px(11.5))
+            .line_height(px(16.))
             .text_color(cx.theme().muted_foreground)
             .child(tr(lang, "test.ip.probing"))
             .into_any_element(),
@@ -1187,11 +1231,15 @@ fn render_ipv4_row(
     row = row.child(
         h_flex()
             .w_full()
+            .h(px(20.))
             .items_center()
             .justify_between()
+            .gap_2()
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_size(px(11.))
+                    .line_height(px(16.))
                     .font_semibold()
                     .text_color(cx.theme().muted_foreground)
                     .child("IPv4"),
@@ -1207,13 +1255,21 @@ fn render_ipv4_row(
             let copy_id = SharedString::from(copy_selector.clone());
             row = row.child(
                 h_flex()
+                    .w_full()
+                    .h(px(24.))
+                    .min_w_0()
+                    .overflow_hidden()
                     .items_center()
                     .gap_2()
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
+                            .whitespace_nowrap()
                             .font_family(mono)
                             .font_features(appearance::tabular_nums())
                             .text_size(px(16.5))
+                            .line_height(px(22.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(cx.theme().foreground)
                             .child(display_ip),
@@ -1224,6 +1280,7 @@ fn render_ipv4_row(
                                 .debug_selector(move || copy_selector.clone())
                                 .xsmall()
                                 .ghost()
+                                .flex_shrink_0()
                                 .label(tr(lang, "common.copy"))
                                 .text_color(cx.theme().muted_foreground)
                                 .on_click(move |_, window, cx| {
@@ -1260,34 +1317,68 @@ fn render_ipv4_row(
             };
             row = row.child(
                 h_flex()
-                    .flex_wrap()
-                    .gap_x(px(12.))
-                    .gap_y(px(4.))
+                    .w_full()
+                    .h(px(18.))
+                    .min_w_0()
+                    .overflow_hidden()
+                    .items_center()
+                    .gap(px(12.))
                     .text_size(px(11.5))
+                    .line_height(px(16.))
                     .text_color(cx.theme().muted_foreground)
                     .child(
-                        h_flex().gap_1().child(tr(lang, "test.ip.location")).child(
-                            div()
-                                .font_medium()
-                                .text_color(cx.theme().foreground)
-                                .child(location_text),
-                        ),
+                        h_flex()
+                            .min_w_0()
+                            .flex_shrink_0()
+                            .max_w(px(160.))
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .child(tr(lang, "test.ip.location")),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .whitespace_nowrap()
+                                    .font_medium()
+                                    .text_color(cx.theme().foreground)
+                                    .child(location_text),
+                            ),
                     )
                     .child(
-                        h_flex().gap_1().child("ASN").child(
-                            div()
-                                .font_medium()
-                                .text_color(cx.theme().foreground)
-                                .child(asn_text),
-                        ),
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1()
+                            .child(div().flex_shrink_0().whitespace_nowrap().child("ASN"))
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .font_medium()
+                                    .text_color(cx.theme().foreground)
+                                    .child(asn_text),
+                            ),
                     )
                     .child(
-                        h_flex().gap_1().child("ISP").child(
-                            div()
-                                .font_medium()
-                                .text_color(cx.theme().foreground)
-                                .child(isp_text),
-                        ),
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1()
+                            .child(div().flex_shrink_0().whitespace_nowrap().child("ISP"))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .whitespace_nowrap()
+                                    .font_medium()
+                                    .text_color(cx.theme().foreground)
+                                    .child(isp_text),
+                            ),
                     ),
             );
         }
@@ -1302,19 +1393,33 @@ fn render_ipv4_row(
                 "—".to_owned()
             };
             let is_err = !probing && pair_error.is_some();
-            row = row.child(
-                div()
-                    .text_size(if is_err { px(12.5) } else { px(16.5) })
-                    .when(!is_err, |el| {
-                        el.font_family(mono).font_weight(FontWeight::BOLD)
-                    })
-                    .text_color(if is_err {
-                        cx.theme().muted_foreground
-                    } else {
-                        cx.theme().muted_foreground.opacity(0.75)
-                    })
-                    .child(message),
-            );
+            row = row
+                .child(
+                    h_flex()
+                        .w_full()
+                        .h(px(24.))
+                        .min_w_0()
+                        .overflow_hidden()
+                        .items_center()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .whitespace_nowrap()
+                                .text_size(if is_err { px(12.5) } else { px(16.5) })
+                                .line_height(px(22.))
+                                .when(!is_err, |el| {
+                                    el.font_family(mono).font_weight(FontWeight::BOLD)
+                                })
+                                .text_color(if is_err {
+                                    cx.theme().muted_foreground
+                                } else {
+                                    cx.theme().muted_foreground.opacity(0.75)
+                                })
+                                .child(message),
+                        ),
+                )
+                .child(div().w_full().h(px(18.)));
         }
     }
     row
@@ -1329,7 +1434,15 @@ fn render_ipv6_row(
     cx: &App,
 ) -> Div {
     let mono = cx.theme().mono_font_family.clone();
-    let mut row = v_flex().w_full().px(px(18.)).py(px(13.)).gap(px(5.));
+    let mut row = v_flex()
+        .debug_selector(move || format!("test-{prefix}-ipv6-row"))
+        .w_full()
+        .h(px(IPV6_ROW_HEIGHT))
+        .px(px(18.))
+        .py(px(11.))
+        .gap(px(4.))
+        .justify_center()
+        .overflow_hidden();
 
     let right_head = match info {
         Some(ep) => {
@@ -1342,6 +1455,7 @@ fn render_ipv6_row(
                     .unwrap_or_default()
             };
             h_flex()
+                .flex_shrink_0()
                 .items_center()
                 .gap_2()
                 .when_some(ep.latency_ms, |el, ms| {
@@ -1350,21 +1464,33 @@ fn render_ipv6_row(
                             .font_family(mono.clone())
                             .font_features(appearance::tabular_nums())
                             .text_size(px(11.5))
+                            .line_height(px(16.))
+                            .whitespace_nowrap()
                             .font_semibold()
                             .text_color(appearance::delay_color(ms, cx))
                             .child(format!("{ms} ms")),
                     )
                 })
-                .when(!flag.is_empty(), |el| el.child(div().text_sm().child(flag)))
+                .when(!flag.is_empty(), |el| {
+                    el.child(div().text_sm().line_height(px(16.)).child(flag))
+                })
                 .into_any_element()
         }
         None if probing => div()
+            .min_w_0()
+            .truncate()
+            .whitespace_nowrap()
             .text_size(px(11.5))
+            .line_height(px(16.))
             .text_color(cx.theme().muted_foreground)
             .child(tr(lang, "test.ip.probing"))
             .into_any_element(),
         None => div()
+            .min_w_0()
+            .truncate()
+            .whitespace_nowrap()
             .text_size(px(11.5))
+            .line_height(px(16.))
             .text_color(cx.theme().muted_foreground)
             .child(tr(lang, "test.ip.ipv6_unavailable"))
             .into_any_element(),
@@ -1373,11 +1499,15 @@ fn render_ipv6_row(
     row = row.child(
         h_flex()
             .w_full()
+            .h(px(20.))
             .items_center()
             .justify_between()
+            .gap_2()
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_size(px(11.))
+                    .line_height(px(16.))
                     .font_semibold()
                     .text_color(cx.theme().muted_foreground)
                     .child("IPv6"),
@@ -1393,15 +1523,21 @@ fn render_ipv6_row(
             let copy_id = SharedString::from(copy_selector.clone());
             row = row.child(
                 h_flex()
+                    .w_full()
+                    .h(px(22.))
+                    .min_w_0()
+                    .overflow_hidden()
                     .items_center()
                     .gap_2()
                     .child(
                         div()
                             .min_w_0()
                             .truncate()
+                            .whitespace_nowrap()
                             .font_family(mono)
                             .font_features(appearance::tabular_nums())
                             .text_size(px(13.5))
+                            .line_height(px(18.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(cx.theme().foreground)
                             .child(display_ip),
@@ -1412,6 +1548,7 @@ fn render_ipv6_row(
                                 .debug_selector(move || copy_selector.clone())
                                 .xsmall()
                                 .ghost()
+                                .flex_shrink_0()
                                 .label(tr(lang, "common.copy"))
                                 .text_color(cx.theme().muted_foreground)
                                 .on_click(move |_, window, cx| {
@@ -1429,12 +1566,15 @@ fn render_ipv6_row(
         }
         None => {
             row = row.child(
-                div()
-                    .font_family(mono)
-                    .text_size(px(13.5))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(cx.theme().muted_foreground.opacity(0.65))
-                    .child("—"),
+                h_flex().w_full().h(px(22.)).items_center().child(
+                    div()
+                        .font_family(mono)
+                        .text_size(px(13.5))
+                        .line_height(px(18.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(cx.theme().muted_foreground.opacity(0.65))
+                        .child("—"),
+                ),
             );
         }
     }
@@ -1470,7 +1610,7 @@ fn render_multi_source_strip(
             .into_iter()
             .map(|name| MultiSourceProbe {
                 name: name.into(),
-                route_tag: "RULE".into(),
+                route_tag: String::new(),
                 ..MultiSourceProbe::default()
             })
             .collect()
@@ -1484,12 +1624,14 @@ fn render_multi_source_strip(
         .enumerate()
         .map(|(index, source)| {
             let is_last = index + 1 == total;
-            let pill_color = match source.route_tag.as_str() {
-                "PROXY" => cx.theme().primary,
-                "TAILSCALE" => cx.theme().chart_2,
-                "RULE" => cx.theme().warning,
-                _ => cx.theme().success,
-            };
+            let route_pill = source.deterministic_route_tag().map(|tag| {
+                let color = match tag {
+                    "PROXY" => cx.theme().primary,
+                    "TAILSCALE" => cx.theme().chart_2,
+                    _ => cx.theme().success,
+                };
+                (tag.to_owned(), color)
+            });
             let value_text = if source.name == "DNS" {
                 if probing && source.colo.is_none() && source.error.is_none() {
                     format!("{dns_status} · {}", tr(lang, "test.verify.probing"))
@@ -1547,10 +1689,12 @@ fn render_multi_source_strip(
             };
 
             h_flex()
-                .flex_1()
-                .min_w_0()
+                .debug_selector(move || format!("test-multi-source-cell-{index}"))
+                .when(!narrow, |el| el.flex_1().min_w_0())
+                .when(narrow, |el| el.w_full().flex_shrink_0())
+                .h(px(MULTI_SOURCE_CELL_HEIGHT))
                 .px(px(16.))
-                .py(px(9.))
+                .overflow_hidden()
                 .items_center()
                 .justify_between()
                 .gap_2()
@@ -1562,27 +1706,39 @@ fn render_multi_source_strip(
                 })
                 .child(
                     v_flex()
+                        .flex_1()
                         .min_w_0()
                         .gap(px(2.))
                         .child(
                             h_flex()
+                                .h(px(18.))
                                 .items_center()
                                 .gap_1p5()
                                 .child(
                                     div()
+                                        .whitespace_nowrap()
                                         .text_size(px(11.5))
+                                        .line_height(px(16.))
                                         .font_semibold()
                                         .text_color(cx.theme().foreground)
                                         .child(source.name),
                                 )
-                                .child(semantic_pill(source.route_tag, pill_color, cx)),
+                                .when_some(route_pill, |row, (tag, color)| {
+                                    row.child(semantic_pill(tag, color, cx).debug_selector(
+                                        move || format!("test-multi-route-badge-{index}"),
+                                    ))
+                                }),
                         )
                         .child(
                             div()
+                                .h(px(16.))
+                                .min_w_0()
                                 .truncate()
+                                .whitespace_nowrap()
                                 .font_family(mono.clone())
                                 .font_features(appearance::tabular_nums())
                                 .text_size(px(11.5))
+                                .line_height(px(16.))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(value_text),
                         ),
@@ -1594,6 +1750,7 @@ fn render_multi_source_strip(
 
     let strip = if narrow {
         v_flex()
+            .debug_selector(|| "test-multi-source-strip".into())
             .w_full()
             .border_b_1()
             .border_color(hairline)
@@ -1601,6 +1758,7 @@ fn render_multi_source_strip(
             .children(cells)
     } else {
         h_flex()
+            .debug_selector(|| "test-multi-source-strip".into())
             .w_full()
             .items_stretch()
             .border_b_1()
@@ -1803,35 +1961,47 @@ fn render_sites_section(view: &MainView, narrow: bool, cx: &mut Context<MainView
         let cols = if narrow { 2 } else { 4 };
         let dark = cx.theme().is_dark();
         let soft_border = cx.theme().border.opacity(if dark { 0.5 } else { 0.65 });
-        let mut rows = v_flex().w_full();
-        for chunk in filtered.chunks(cols) {
+        let mut rows = v_flex()
+            .debug_selector(|| "test-sites-grid".into())
+            .w_full();
+        for (row_ix, chunk) in filtered.chunks(cols).enumerate() {
             let mut row = h_flex().w_full().items_stretch();
             for (col_ix, (orig_ix, site, route_kind, route_label)) in chunk.iter().enumerate() {
                 let is_last_col = col_ix + 1 == cols;
                 let res = results.get(&site.id);
                 let site_probing = in_flight.contains(&site.id);
                 let is_hovered = hovered_id.as_deref() == Some(site.id.as_str());
-                row = row.child(render_site_cell(
-                    *orig_ix,
-                    site,
-                    *route_kind,
-                    route_label,
-                    res,
-                    site_probing,
-                    is_hovered,
-                    is_last_col,
-                    mask,
-                    soft_border,
-                    lang,
-                    cx,
-                ));
+                row = row.child(
+                    div()
+                        .debug_selector(move || format!("test-site-slot-{row_ix}-{col_ix}"))
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .border_b_1()
+                        .border_color(soft_border)
+                        .when(!is_last_col, |el| el.border_r_1().border_color(soft_border))
+                        .child(render_site_cell(
+                            *orig_ix,
+                            site,
+                            *route_kind,
+                            route_label,
+                            res,
+                            site_probing,
+                            is_hovered,
+                            mask,
+                            lang,
+                            cx,
+                        )),
+                );
             }
             for pad_ix in chunk.len()..cols {
                 let is_last_col = pad_ix + 1 == cols;
                 row = row.child(
                     div()
+                        .debug_selector(move || format!("test-site-slot-{row_ix}-{pad_ix}"))
                         .flex_1()
                         .min_w_0()
+                        .overflow_hidden()
                         .border_b_1()
                         .border_color(soft_border)
                         .when(!is_last_col, |el| el.border_r_1().border_color(soft_border)),
@@ -1854,34 +2024,20 @@ fn render_site_cell(
     result: Option<&SiteProbeResult>,
     probing: bool,
     is_hovered: bool,
-    is_last_col: bool,
     mask: bool,
-    soft_border: Hsla,
     lang: Lang,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
     let dark = cx.theme().is_dark();
     let mono = cx.theme().mono_font_family.clone();
     let badge_color = site_badge_color(color_index, cx);
-    let (route_text, route_color) = match route_kind {
-        SiteRouteKind::Direct => (tr(lang, "test.route.direct"), cx.theme().success),
-        SiteRouteKind::Proxy => (tr(lang, "test.route.proxy"), cx.theme().primary),
-        SiteRouteKind::Tailscale => (tr(lang, "test.route.tailscale"), cx.theme().chart_2),
-        SiteRouteKind::Rule => (tr(lang, "test.route.rule"), cx.theme().warning),
-        SiteRouteKind::Unknown => (tr(lang, "test.route.unknown"), cx.theme().muted_foreground),
+    let route_badge = match route_kind {
+        SiteRouteKind::Direct => Some((tr(lang, "test.route.direct"), cx.theme().success)),
+        SiteRouteKind::Proxy => Some((tr(lang, "test.route.proxy"), cx.theme().primary)),
+        SiteRouteKind::Tailscale => Some((tr(lang, "test.route.tailscale"), cx.theme().chart_2)),
+        SiteRouteKind::Rule | SiteRouteKind::Unknown => None,
     };
-    let route_sublabel = match route_kind {
-        SiteRouteKind::Rule => {
-            if route_label.is_empty() {
-                tr(lang, "test.route.live_desc").to_owned()
-            } else {
-                format!("{} ({route_label})", tr(lang, "test.route.live_desc"))
-            }
-        }
-        SiteRouteKind::Proxy | SiteRouteKind::Tailscale if mask => "••••••".to_owned(),
-        _ if route_label.is_empty() => "—".to_owned(),
-        _ => route_label.to_owned(),
-    };
+    let node_sublabel = route_kind.card_node_label(route_label, mask);
 
     let site_id_for_hover = site.id.clone();
     let site_for_retest = site.clone();
@@ -1985,16 +2141,54 @@ fn render_site_cell(
 
     let cell_id = SharedString::from(format!("test-site-cell-{}", site.id));
     let name_id = SharedString::from(format!("test-site-name-{}", site.id));
+    let site_id_for_badge = site.id.clone();
+    let site_id_for_node = site.id.clone();
+    let footer = match node_sublabel {
+        Some(node_label) => h_flex()
+            .w_full()
+            .h(px(16.))
+            .min_w_0()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .text_size(px(11.))
+            .line_height(px(16.))
+            .text_color(cx.theme().muted_foreground)
+            .child(
+                div()
+                    .debug_selector(move || format!("test-site-node-{site_id_for_node}"))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .whitespace_nowrap()
+                    .child(node_label),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .truncate()
+                    .whitespace_nowrap()
+                    .child(host),
+            ),
+        None => h_flex()
+            .w_full()
+            .h(px(16.))
+            .min_w_0()
+            .items_center()
+            .text_size(px(11.))
+            .line_height(px(16.))
+            .text_color(cx.theme().muted_foreground)
+            .child(div().min_w_0().truncate().whitespace_nowrap().child(host)),
+    };
+
     v_flex()
         .id(cell_id)
-        .flex_1()
+        .size_full()
         .min_w_0()
         .px(px(15.))
         .py(px(12.))
         .gap(px(8.))
-        .border_b_1()
-        .border_color(soft_border)
-        .when(!is_last_col, |el| el.border_r_1().border_color(soft_border))
         .hover(|style| style.bg(cx.theme().list_hover))
         .on_hover(cx.listener(move |this, hovered, _, cx| {
             let id = site_id_for_hover.clone();
@@ -2013,7 +2207,7 @@ fn render_site_cell(
         .child(
             h_flex()
                 .w_full()
-                .min_h(px(22.))
+                .h(px(22.))
                 .items_center()
                 .justify_between()
                 .gap_1p5()
@@ -2042,6 +2236,7 @@ fn render_site_cell(
                                 .id(name_id)
                                 .min_w_0()
                                 .truncate()
+                                .whitespace_nowrap()
                                 .text_size(px(12.5))
                                 .font_semibold()
                                 .text_color(cx.theme().foreground)
@@ -2050,38 +2245,37 @@ fn render_site_cell(
                                 })
                                 .child(site.name.clone()),
                         )
-                        .child(semantic_pill(route_text, route_color, cx)),
+                        .when_some(route_badge, |row, (label, color)| {
+                            row.child(semantic_pill(label, color, cx).debug_selector(move || {
+                                format!("test-site-route-badge-{site_id_for_badge}")
+                            }))
+                        }),
                 )
                 .child(actions),
         )
         .child(
             h_flex()
                 .w_full()
+                .h(px(18.))
                 .items_center()
                 .justify_between()
                 .gap_1p5()
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
+                        .whitespace_nowrap()
                         .font_family(mono)
                         .font_features(appearance::tabular_nums())
                         .text_size(px(12.))
+                        .line_height(px(16.))
                         .font_semibold()
                         .text_color(latency_color)
                         .child(latency_text),
                 )
-                .child(dots),
+                .child(dots.flex_shrink_0()),
         )
-        .child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .text_size(px(11.))
-                .text_color(cx.theme().muted_foreground)
-                .child(div().truncate().child(route_sublabel))
-                .child(div().truncate().child(host)),
-        )
+        .child(footer)
         .into_any_element()
 }
 
@@ -2294,8 +2488,9 @@ fn render_route_probe_tab(view: &MainView, cx: &mut Context<MainView>) -> AnyEle
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ::core::prelude::v1::test;
 
-    #[::core::prelude::v1::test]
+    #[test]
     fn distinguishes_timeout_http_error_unreachable_and_proxy_offline_labels() {
         assert_eq!(
             format_site_error_label(Some(ERROR_TIMEOUT), Lang::En),
@@ -2325,5 +2520,286 @@ mod tests {
             format_site_error_label(Some(ERROR_PROXY_UNAVAILABLE), Lang::ZhCn),
             "无活跃代理"
         );
+    }
+
+    #[gpui_kit::test]
+    fn test_page_upper_section_is_stable_and_site_grid_and_badges_are_clean(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::domain::ProxyGroup;
+        use crate::ui::Page;
+        use gpui_kit::component::Root;
+        use std::{cell::RefCell, rc::Rc, sync::mpsc};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (tx, _rx) = mpsc::sync_channel(32);
+        let holder = Rc::new(RefCell::new(None));
+        let copy = holder.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| MainView::new(tx, window, cx));
+            *copy.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = holder.borrow().clone().unwrap();
+        let test_page = cx.update(|_, cx| view.read(cx).test_page.clone());
+        cx.simulate_resize(size(px(1200.), px(800.)));
+
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.state.mode = Some(RunMode::Rule);
+                v.state.rules = vec![
+                    RuleEntry {
+                        kind: "DOMAIN-SUFFIX".into(),
+                        payload: "github.com".into(),
+                        proxy: "Proxy".into(),
+                        size: -1,
+                    },
+                    RuleEntry {
+                        kind: "DOMAIN-SUFFIX".into(),
+                        payload: "apple.com".into(),
+                        proxy: "DIRECT".into(),
+                        size: -1,
+                    },
+                    RuleEntry {
+                        kind: "PROCESS-NAME".into(),
+                        payload: "curl".into(),
+                        proxy: "DIRECT".into(),
+                        size: -1,
+                    },
+                    RuleEntry {
+                        kind: "MATCH".into(),
+                        payload: String::new(),
+                        proxy: "Proxy".into(),
+                        size: -1,
+                    },
+                ];
+                v.state.rules_revision += 1;
+                v.state.proxies = Arc::new(ProxySnapshot {
+                    groups: vec![ProxyGroup {
+                        name: "Proxy".into(),
+                        kind: "Selector".into(),
+                        selected: Some("🇸🇬 15 新加坡-专线".into()),
+                        members: vec!["🇸🇬 15 新加坡-专线".into()],
+                    }],
+                    proxies: Default::default(),
+                });
+                v.state.proxy_revision += 1;
+                v.navigate(Page::Test, cx);
+                v.sync_test_page(cx);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+
+        let direct_bar = cx.debug_bounds("test-direct-header-bar").unwrap();
+        let proxy_bar = cx.debug_bounds("test-proxy-header-bar").unwrap();
+        assert!((direct_bar.top() - proxy_bar.top()).abs() < px(0.5));
+        assert!((direct_bar.bottom() - proxy_bar.bottom()).abs() < px(0.5));
+        assert!((direct_bar.size.height - px(OUTBOUND_BAR_HEIGHT)).abs() < px(0.5));
+        assert!((proxy_bar.size.height - px(OUTBOUND_BAR_HEIGHT)).abs() < px(0.5));
+
+        let initial_outbound = cx.debug_bounds("test-outbound-section").unwrap();
+        let initial_multi = cx.debug_bounds("test-multi-source-strip").unwrap();
+        let initial_grid = cx.debug_bounds("test-sites-grid").unwrap();
+
+        let assert_zero_jitter = |cx: &mut VisualTestContext, stage: &str| {
+            let outbound = cx.debug_bounds("test-outbound-section").unwrap();
+            let multi = cx.debug_bounds("test-multi-source-strip").unwrap();
+            let grid = cx.debug_bounds("test-sites-grid").unwrap();
+            let multi_cell = cx.debug_bounds("test-multi-source-cell-0").unwrap();
+            assert!(
+                (outbound.size.height - initial_outbound.size.height).abs() < px(0.5),
+                "{stage}: outbound height shifted from {:?} to {:?}",
+                initial_outbound.size.height,
+                outbound.size.height
+            );
+            assert!(
+                (multi.size.height - initial_multi.size.height).abs() < px(0.5),
+                "{stage}: multi-source strip height shifted from {:?} to {:?}",
+                initial_multi.size.height,
+                multi.size.height
+            );
+            assert!(
+                (multi_cell.size.height - px(MULTI_SOURCE_CELL_HEIGHT)).abs() < px(0.5),
+                "{stage}: multi-source cell height {:?} != {MULTI_SOURCE_CELL_HEIGHT}",
+                multi_cell.size.height
+            );
+            assert!(
+                (grid.top() - initial_grid.top()).abs() < px(0.5),
+                "{stage}: sites grid top shifted from {:?} to {:?}",
+                initial_grid.top(),
+                grid.top()
+            );
+        };
+
+        // Stage 1: Probing started.
+        cx.update(|_, cx| {
+            test_page.update(cx, |page, cx| {
+                page.direct_probing = true;
+                page.proxy_probing = true;
+                page.multi_probing = true;
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert_zero_jitter(cx, "probing");
+
+        // Stage 2: Direct IPv4 arrives with long ISP name; Proxy still probing.
+        cx.update(|_, cx| {
+            test_page.update(cx, |page, cx| {
+                page.direct_probing = false;
+                page.direct_outbound = Some(OutboundIpPair {
+                    ipv4: Some(IpEndpointInfo {
+                        ip: "203.0.113.42".into(),
+                        country: Some("China".into()),
+                        country_code: Some("CN".into()),
+                        city: Some("Shanghai".into()),
+                        asn: Some("AS4134".into()),
+                        isp: Some(
+                            "China Telecom Very Long Autonomous System Backbone Network Co., Ltd."
+                                .into(),
+                        ),
+                        latency_ms: Some(45),
+                        error: None,
+                    }),
+                    ipv6: None,
+                    error: None,
+                });
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert_zero_jitter(cx, "direct_ipv4_loaded");
+
+        // Stage 3: Proxy IPv4 + IPv6 and multi-source probes arrive.
+        cx.update(|_, cx| {
+            test_page.update(cx, |page, cx| {
+                page.proxy_probing = false;
+                page.multi_probing = false;
+                page.proxy_outbound = Some(OutboundIpPair {
+                    ipv4: Some(IpEndpointInfo {
+                        ip: "198.51.100.7".into(),
+                        country: Some("Singapore".into()),
+                        country_code: Some("SG".into()),
+                        city: Some("Singapore".into()),
+                        asn: Some("AS16509".into()),
+                        isp: Some("Amazon Data Services Singapore".into()),
+                        latency_ms: Some(118),
+                        error: None,
+                    }),
+                    ipv6: Some(IpEndpointInfo {
+                        ip: "2406:da18:88a:3304:abcd:ef01:2345:6789".into(),
+                        country: Some("Singapore".into()),
+                        country_code: Some("SG".into()),
+                        city: Some("Singapore".into()),
+                        asn: Some("AS16509".into()),
+                        isp: Some("Amazon Data Services Singapore".into()),
+                        latency_ms: Some(122),
+                        error: None,
+                    }),
+                    error: None,
+                });
+                page.multi_sources = vec![
+                    MultiSourceProbe {
+                        name: "Cloudflare".into(),
+                        ip: Some("198.51.100.7".into()),
+                        location: Some("SG".into()),
+                        colo: Some("SIN".into()),
+                        route_tag: "RULE".into(),
+                        latency_ms: Some(90),
+                        error: None,
+                    },
+                    MultiSourceProbe {
+                        name: "IPinfo.io".into(),
+                        ip: Some("198.51.100.7".into()),
+                        location: Some("SG".into()),
+                        colo: None,
+                        route_tag: "PROXY".into(),
+                        latency_ms: Some(110),
+                        error: None,
+                    },
+                    MultiSourceProbe {
+                        name: "DNS".into(),
+                        ip: None,
+                        location: None,
+                        colo: Some("SIN".into()),
+                        route_tag: "RULE".into(),
+                        latency_ms: Some(85),
+                        error: None,
+                    },
+                ];
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert_zero_jitter(cx, "all_loaded");
+
+        // Stage 4: Mask IP toggle keeps heights stable too.
+        cx.update(|_, cx| {
+            test_page.update(cx, |page, cx| {
+                page.mask_ip = true;
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert_zero_jitter(cx, "masked");
+
+        // Deterministic-only route badges & clean cards.
+        assert!(
+            cx.debug_bounds("test-site-route-badge-builtin-github")
+                .is_some()
+        );
+        assert!(cx.debug_bounds("test-site-node-builtin-github").is_some());
+        assert!(
+            cx.debug_bounds("test-site-route-badge-builtin-apple")
+                .is_some()
+        );
+        assert!(cx.debug_bounds("test-site-node-builtin-apple").is_none());
+        assert!(
+            cx.debug_bounds("test-site-route-badge-builtin-google")
+                .is_none()
+        );
+        assert!(cx.debug_bounds("test-site-node-builtin-google").is_none());
+        assert!(cx.debug_bounds("test-multi-route-badge-0").is_none());
+        assert!(cx.debug_bounds("test-multi-route-badge-1").is_some());
+        assert!(cx.debug_bounds("test-multi-route-badge-2").is_none());
+
+        // 4-column site grid alignment: row 0 (4 cards) and row 1 (3 cards + 1 empty pad) align column-for-column.
+        let grid = cx.debug_bounds("test-sites-grid").unwrap();
+        let slot_pairs = [
+            ("test-site-slot-0-0", "test-site-slot-1-0"),
+            ("test-site-slot-0-1", "test-site-slot-1-1"),
+            ("test-site-slot-0-2", "test-site-slot-1-2"),
+            ("test-site-slot-0-3", "test-site-slot-1-3"),
+        ];
+        for (col, (top_sel, bottom_sel)) in slot_pairs.into_iter().enumerate() {
+            let top = cx.debug_bounds(top_sel).unwrap();
+            let bottom = cx.debug_bounds(bottom_sel).unwrap();
+            assert!(
+                (top.left() - bottom.left()).abs() < px(0.5),
+                "col {col} left mismatch: {:?} vs {:?}",
+                top.left(),
+                bottom.left()
+            );
+            assert!(
+                (top.right() - bottom.right()).abs() < px(0.5),
+                "col {col} right mismatch: {:?} vs {:?}",
+                top.right(),
+                bottom.right()
+            );
+            assert!(
+                (top.size.width - bottom.size.width).abs() < px(0.5),
+                "col {col} width mismatch: {:?} vs {:?}",
+                top.size.width,
+                bottom.size.width
+            );
+        }
+        let col0 = cx.debug_bounds("test-site-slot-0-0").unwrap();
+        let col3 = cx.debug_bounds("test-site-slot-0-3").unwrap();
+        assert!((col0.left() - grid.left()).abs() < px(0.5));
+        assert!((col3.right() - grid.right()).abs() < px(0.5));
     }
 }

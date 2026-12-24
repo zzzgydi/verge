@@ -9,7 +9,7 @@ use crate::{
     ui::UiAction,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     menu::{ContextMenuExt as _, PopupMenuItem},
@@ -830,8 +830,10 @@ fn card(group: usize, member: usize, page: &ProxyPage, cx: &mut Context<ProxyPag
             Button::new(SharedString::from(format!("delay-{group}-{member}")))
                 .debug_selector(move || format!("delay-{group}-{member}"))
                 .accessibility_label(format!("{}: {}", proxy, delay_view.label))
-                .w(px(80.))
+                .small()
+                .min_w(px(90.))
                 .h(px(metrics::COMPACT_CONTROL))
+                .px(px(10.))
                 .flex_shrink_0()
                 .rounded(px(6.))
                 .border_1()
@@ -839,7 +841,7 @@ fn card(group: usize, member: usize, page: &ProxyPage, cx: &mut Context<ProxyPag
                 .custom(delay_view.button_style(cx))
                 // Keep the foreground on the content as well: pointer/disabled styles
                 // must never replace the color of a newly received measurement.
-                .child(delay_view.content(effective_pending))
+                .child(delay_view.content(effective_pending, group, member))
                 .disabled(detail.is_none())
                 .loading(effective_pending)
                 .when_some(failure_tooltip, |this, tip| this.tooltip(tip))
@@ -972,16 +974,36 @@ impl DelayPresentation {
         Self { label, color, icon }
     }
 
-    pub(super) fn content(&self, pending: bool) -> AnyElement {
+    pub(super) fn content(&self, pending: bool, group: usize, member: usize) -> AnyElement {
         h_flex()
+            .debug_selector(move || format!("delay-content-{group}-{member}"))
+            .flex_shrink_0()
             .gap_1()
             .items_center()
+            .justify_center()
             .when_some(self.icon.filter(|_| !pending), |row, icon| {
-                row.child(Icon::new(icon).size(px(12.)).text_color(self.color))
+                row.child(
+                    h_flex()
+                        .debug_selector(move || format!("delay-icon-{group}-{member}"))
+                        .flex_shrink_0()
+                        .px(px(1.))
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(icon)
+                                .size(px(12.))
+                                .flex_shrink_0()
+                                .text_color(self.color),
+                        ),
+                )
             })
             .child(
                 div()
+                    .debug_selector(move || format!("delay-label-{group}-{member}"))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .text_size(px(12.))
+                    .line_height(px(16.))
                     .font_semibold()
                     .font_features(appearance::tabular_nums())
                     .text_color(self.color)

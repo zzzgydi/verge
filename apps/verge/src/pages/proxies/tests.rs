@@ -2169,3 +2169,155 @@ fn trailing_toolbar_actions_match_exact_width_and_edges_in_both_languages(cx: &m
         cx.run_until_parked();
     }
 }
+
+#[gpui_kit::test]
+fn delay_button_keeps_spinner_signal_icon_and_label_unclipped_in_both_languages(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::{ApplicationSettings, ApplicationSettingsSnapshot};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder = Rc::new(RefCell::new(None));
+    let copy = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *copy.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    let page = cx.update(|_, cx| view.read(cx).proxy_page.clone());
+    cx.simulate_resize(size(px(1200.), px(800.)));
+
+    for language in ["zh-CN", "en"] {
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.state.page = Page::Proxies;
+                view.state.mode = Some(RunMode::Rule);
+                view.state.proxies = Arc::new(snapshot());
+                view.state.application_settings = Some(ApplicationSettingsSnapshot {
+                    settings: ApplicationSettings {
+                        language: language.into(),
+                        ..Default::default()
+                    },
+                    data_directory: "/tmp/verge-proxies-delay-button-test".into(),
+                    app_version: None,
+                    network_scene_status: Default::default(),
+                });
+                view.sync_proxies(cx);
+                cx.notify();
+            });
+            page.update(cx, |page, cx| {
+                page.pending.clear();
+                page.delays.clear();
+                page.delay_errors.clear();
+                page.pending.insert("Node 000".into());
+                page.delays.insert("Node 001".into(), 179);
+                page.delays.insert("Node 002".into(), 1024);
+                page.delays.insert("Node 003".into(), 0);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+
+        let member_selectors = [
+            (
+                "delay-0-0",
+                "delay-content-0-0",
+                "delay-label-0-0",
+                "delay-icon-0-0",
+            ),
+            (
+                "delay-0-1",
+                "delay-content-0-1",
+                "delay-label-0-1",
+                "delay-icon-0-1",
+            ),
+            (
+                "delay-0-2",
+                "delay-content-0-2",
+                "delay-label-0-2",
+                "delay-icon-0-2",
+            ),
+            (
+                "delay-0-3",
+                "delay-content-0-3",
+                "delay-label-0-3",
+                "delay-icon-0-3",
+            ),
+        ];
+        for (member, (button_sel, content_sel, label_sel, icon_sel)) in
+            member_selectors.into_iter().enumerate()
+        {
+            let button = cx
+                .debug_bounds(button_sel)
+                .unwrap_or_else(|| panic!("{language}: missing delay button for member {member}"));
+            let content = cx
+                .debug_bounds(content_sel)
+                .unwrap_or_else(|| panic!("{language}: missing delay content for member {member}"));
+            let label = cx
+                .debug_bounds(label_sel)
+                .unwrap_or_else(|| panic!("{language}: missing delay label for member {member}"));
+
+            assert!(
+                button.size.width >= px(90.),
+                "{language}: member {member} delay button width {:?} must be >= 90px",
+                button.size.width
+            );
+            assert!(
+                button.size.height >= px(crate::appearance::metrics::COMPACT_CONTROL),
+                "{language}: member {member} delay button height {:?} must be >= COMPACT_CONTROL",
+                button.size.height
+            );
+            assert!(
+                content.right() <= button.right() - px(8.),
+                "{language}: member {member} content right {:?} clipped inside button right {:?}",
+                content.right(),
+                button.right()
+            );
+            assert!(
+                label.right() <= button.right() - px(8.),
+                "{language}: member {member} label right {:?} clipped inside button right {:?}",
+                label.right(),
+                button.right()
+            );
+
+            if member == 0 {
+                assert!(
+                    cx.debug_bounds("delay-icon-0-0").is_none(),
+                    "{language}: pending delay button uses Button spinner, not static signal icon"
+                );
+                assert!(
+                    label.left() >= button.left() + px(24.),
+                    "{language}: pending spinner needs full left room before label ({:?} vs {:?})",
+                    label.left(),
+                    button.left()
+                );
+            } else {
+                let icon = cx.debug_bounds(icon_sel).unwrap_or_else(|| {
+                    panic!("{language}: missing signal/status icon for member {member}")
+                });
+                assert!(
+                    icon.left() >= button.left() + px(8.),
+                    "{language}: member {member} icon left {:?} clipped inside button left {:?}",
+                    icon.left(),
+                    button.left()
+                );
+                assert!(
+                    icon.size.width >= px(13.5),
+                    "{language}: member {member} icon box {:?} must include 1px horizontal breathing room",
+                    icon.size.width
+                );
+                assert!(
+                    icon.right() <= label.left() + px(0.5),
+                    "{language}: member {member} icon {:?} must not overlap label {:?}",
+                    icon.right(),
+                    label.left()
+                );
+            }
+        }
+    }
+}
