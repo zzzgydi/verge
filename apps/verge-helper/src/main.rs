@@ -1,13 +1,17 @@
+#[cfg(unix)]
 use std::{
     env,
     os::unix::net::UnixListener,
     path::{Path, PathBuf},
 };
 
+#[cfg(unix)]
 use verge_helper::{
-    MacTun, prepare_socket_path, restrict_socket, serve_connection, shared_tun_backend,
+    ConnectionLimiter, MAX_CONCURRENT_CONNECTIONS, MacTun, prepare_socket_path, restrict_socket,
+    serve_connection, shared_tun_backend,
 };
 
+#[cfg(unix)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut arguments = env::args().skip(1);
     if arguments.next().as_deref() != Some("--socket") {
@@ -37,16 +41,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Active leases hold their connection open and release the device on disconnect.
     let tun = shared_tun_backend(MacTun::default());
+    let limiter = ConnectionLimiter::new(MAX_CONCURRENT_CONNECTIONS);
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
+                let Some(permit) = limiter.try_acquire() else {
+                    eprintln!(
+                        "helper connection limit reached ({MAX_CONCURRENT_CONNECTIONS}), rejecting peer"
+                    );
+                    drop(stream);
+                    continue;
+                };
                 let tun = tun.clone();
-                std::thread::spawn(move || {
-                    let _ = serve_connection(stream, allowed_uid, &tun);
-                });
+                if let Err(error) = std::thread::Builder::new()
+                    .name("verge-helper-conn".into())
+                    .spawn(move || {
+                        let _permit = permit;
+                        let _ = serve_connection(stream, allowed_uid, &tun);
+                    })
+                {
+                    eprintln!("helper failed to spawn connection thread: {error}");
+                }
             }
             Err(error) => eprintln!("helper accept failed: {error}"),
         }
     }
     Ok(())
+}
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("verge-helper is only supported on macOS");
+    std::process::exit(1);
 }

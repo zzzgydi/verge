@@ -138,9 +138,16 @@ impl MacHelperClient {
         match self.exchange(&HelperRequest::Ping {
             protocol_version: PROTOCOL_VERSION,
         }) {
-            Ok(HelperResponse::Pong { protocol_version }) => {
+            Ok(HelperResponse::Pong { protocol_version })
+                if protocol_version == PROTOCOL_VERSION =>
+            {
                 HelperStatus::Ready { protocol_version }
             }
+            Ok(HelperResponse::Pong { protocol_version }) => HelperStatus::Incompatible {
+                message: format!(
+                    "helper protocol version {protocol_version} is incompatible (expected {PROTOCOL_VERSION}); repair to upgrade"
+                ),
+            },
             Ok(HelperResponse::Error { message, .. }) => HelperStatus::Incompatible { message },
             Ok(response) => HelperStatus::Incompatible {
                 message: format!("unexpected helper response: {response:?}"),

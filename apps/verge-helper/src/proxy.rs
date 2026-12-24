@@ -1,6 +1,8 @@
 //! Atomic macOS SystemConfiguration proxy writer for the root helper.
 //! Applies all requested services in a single SCPreferences lock/commit/apply transaction.
-use super::HelperFailure;
+use std::time::{Duration, Instant};
+
+use super::{HelperFailure, validate_pac_url};
 use core_foundation::{
     array::CFArray,
     base::{CFRelease, CFType, TCFType},
@@ -41,12 +43,21 @@ impl Drop for LockGuard {
     }
 }
 
+const SC_PREFERENCES_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const SC_PREFERENCES_LOCK_POLL: Duration = Duration::from_millis(25);
+
 pub(super) fn apply(services: &[SystemProxyServicePatch]) -> Result<(), HelperFailure> {
     if unsafe { libc::geteuid() } != 0 {
         return Err(HelperFailure::new(
             "system_proxy_unsupported",
             "System proxy atomic apply requires root privileges",
         ));
+    }
+    for patch in services {
+        if let Some(url) = &patch.auto_proxy_url {
+            validate_pac_url(url)
+                .map_err(|message| HelperFailure::new("invalid_proxy_config", message))?;
+        }
     }
     let session_name = CFString::new("Verge helper system proxy");
     // SAFETY: session_name stays alive for the call; null allocator/prefsID use defaults.
@@ -64,12 +75,20 @@ pub(super) fn apply(services: &[SystemProxyServicePatch]) -> Result<(), HelperFa
         ));
     }
     let prefs = PrefsGuard(raw_prefs);
-    // SAFETY: wait=1 acquires the exclusive lock on SystemConfiguration preferences.
-    if unsafe { SCPreferencesLock(prefs.0, 1) } == 0 {
-        return Err(HelperFailure::new(
-            "system_proxy_failed",
-            "Could not lock network preferences",
-        ));
+    let lock_deadline = Instant::now() + SC_PREFERENCES_LOCK_TIMEOUT;
+    loop {
+        // SAFETY: wait=0 attempts non-blocking exclusive acquisition so a stuck peer
+        // cannot hold the helper's global backend mutex indefinitely.
+        if unsafe { SCPreferencesLock(prefs.0, 0) } != 0 {
+            break;
+        }
+        if Instant::now() >= lock_deadline {
+            return Err(HelperFailure::new(
+                "system_proxy_failed",
+                "Timed out waiting to lock network preferences",
+            ));
+        }
+        std::thread::sleep(SC_PREFERENCES_LOCK_POLL);
     }
     let _lock = LockGuard(prefs.0);
     // SAFETY: SCNetworkServiceCopyAll returns a +1 CFArray of SCNetworkServiceRef.
@@ -123,7 +142,8 @@ pub(super) fn apply(services: &[SystemProxyServicePatch]) -> Result<(), HelperFa
         let mut dict = if raw_dict.is_null() {
             CFMutableDictionary::<CFString, CFType>::new()
         } else {
-            let existing = unsafe { CFDictionary::<CFString, CFType>::wrap_under_get_rule(raw_dict) };
+            let existing =
+                unsafe { CFDictionary::<CFString, CFType>::wrap_under_get_rule(raw_dict) };
             CFMutableDictionary::from(&existing)
         };
         update_protocol(&mut dict, "HTTP", &patch.web);
@@ -154,7 +174,10 @@ pub(super) fn apply(services: &[SystemProxyServicePatch]) -> Result<(), HelperFa
         {
             return Err(HelperFailure::new(
                 "system_proxy_failed",
-                format!("failed to stage proxy configuration for '{}'", patch.service),
+                format!(
+                    "failed to stage proxy configuration for '{}'",
+                    patch.service
+                ),
             ));
         }
     }

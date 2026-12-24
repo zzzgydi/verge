@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 #[cfg(target_os = "macos")]
 mod dns;
 mod lease;
@@ -7,17 +9,84 @@ mod proxy;
 use std::{
     collections::HashMap,
     fs,
-    io::{BufRead, BufReader, Read, Write},
-    net::Ipv4Addr,
+    io::{Read, Write},
+    net::{Ipv4Addr, Ipv6Addr},
     os::unix::{fs::PermissionsExt, net::UnixStream},
     path::Path,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard, TryLockError,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 pub use verge_helper_protocol::{
-    HelperRequest, HelperResponse, MAX_REQUEST_BYTES, PROTOCOL_VERSION, SystemProxyProtocolPatch,
-    SystemProxyServicePatch, TunConfig,
+    FrameBoundaryError, HelperRequest, HelperResponse, MAX_REQUEST_BYTES, PROTOCOL_VERSION,
+    SystemProxyProtocolPatch, SystemProxyServicePatch, TunConfig, validate_frame_payload,
 };
+
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 16;
+const MAX_REQUEST_FRAME_BYTES: usize = MAX_REQUEST_BYTES as usize;
+const MAX_PAC_URL_BYTES: usize = 2048;
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const REQUEST_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const OPERATION_DEADLINE: Duration = Duration::from_secs(10);
+#[cfg(target_os = "macos")]
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Bounded concurrency limiter for IPC client connections.
+#[derive(Clone, Debug)]
+pub struct ConnectionLimiter {
+    active: Arc<AtomicUsize>,
+    max: usize,
+}
+
+/// RAII permit that releases one connection slot when dropped.
+#[derive(Debug)]
+pub struct ConnectionPermit {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl ConnectionLimiter {
+    pub fn new(max: usize) -> Self {
+        Self {
+            active: Arc::new(AtomicUsize::new(0)),
+            max,
+        }
+    }
+
+    pub fn try_acquire(&self) -> Option<ConnectionPermit> {
+        let mut current = self.active.load(Ordering::Acquire);
+        loop {
+            if current >= self.max {
+                return None;
+            }
+            match self.active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(ConnectionPermit {
+                        active: Arc::clone(&self.active),
+                    });
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+}
 
 /// helper 内部的结构化错误，按 code 映射为协议 Error 响应。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -61,6 +130,43 @@ pub trait TunBackend: Send {
             "Descriptor leases unavailable",
         ))
     }
+    /// 创建并配置绑定到唯一 `lease_id` 的 utun 设备。
+    fn create_lease(
+        &mut self,
+        _lease_id: u64,
+        config: &ValidatedTun,
+    ) -> Result<String, HelperFailure> {
+        self.enable_tun(config)
+    }
+    /// 仅当 `(lease_id, device)` 仍为当前活跃租约时复制 utun 描述符。
+    fn lease_descriptor(
+        &self,
+        _lease_id: u64,
+        device: &str,
+    ) -> Result<std::os::fd::OwnedFd, HelperFailure> {
+        self.descriptor(device)
+    }
+    /// 仅当 `(lease_id, device)` 仍为当前活跃租约时建立临时 DNS 会话。
+    fn lease_dns_session(
+        &self,
+        _lease_id: u64,
+        device: &str,
+    ) -> Result<Box<dyn std::any::Any>, HelperFailure> {
+        self.dns_session(device)
+    }
+    /// 仅当 `(lease_id, device)` 仍为当前活跃租约时激活路由。
+    fn activate_lease(
+        &mut self,
+        _lease_id: u64,
+        device: &str,
+        ipv6: bool,
+    ) -> Result<(), HelperFailure> {
+        self.activate(device, ipv6)
+    }
+    /// 仅当 `(lease_id, device)` 仍为当前活跃租约时拆除设备。
+    fn release_lease(&mut self, _lease_id: u64, device: &str) -> Result<(), HelperFailure> {
+        self.disable_tun(Some(device))
+    }
     /// 创建并配置 utun 设备，返回实际设备名（如 `utun4`）。
     /// 入参已在校验入口完成逐字段校验。
     fn enable_tun(&mut self, config: &ValidatedTun) -> Result<String, HelperFailure>;
@@ -85,12 +191,74 @@ pub fn shared_tun_backend(backend: impl TunBackend + 'static) -> SharedTunBacken
 }
 
 pub fn serve_connection(
-    mut stream: UnixStream,
+    stream: UnixStream,
     allowed_uid: u32,
     tun: &SharedTunBackend,
 ) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(15)))?;
-    stream.set_write_timeout(Some(std::time::Duration::from_secs(3)))?;
+    serve_connection_with_timeouts(
+        stream,
+        allowed_uid,
+        tun,
+        REQUEST_READ_TIMEOUT,
+        OPERATION_DEADLINE,
+    )
+}
+
+enum FrameReadError {
+    TimedOut,
+    Boundary(FrameBoundaryError),
+}
+
+fn read_request_frame(
+    stream: &mut UnixStream,
+    deadline: Instant,
+) -> std::io::Result<Result<Vec<u8>, FrameReadError>> {
+    let mut buffer = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(Err(FrameReadError::TimedOut));
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        match stream.read(&mut byte) {
+            Ok(0) => {
+                return Ok(Err(FrameReadError::Boundary(
+                    FrameBoundaryError::MissingNewline,
+                )));
+            }
+            Ok(_) => {
+                buffer.push(byte[0]);
+                if byte[0] == b'\n' {
+                    return Ok(Ok(buffer));
+                }
+                if buffer.len() >= MAX_REQUEST_FRAME_BYTES {
+                    return Ok(Err(FrameReadError::Boundary(FrameBoundaryError::TooLarge)));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(Err(FrameReadError::TimedOut));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn serve_connection_with_timeouts(
+    mut stream: UnixStream,
+    allowed_uid: u32,
+    tun: &SharedTunBackend,
+    read_timeout: Duration,
+    operation_timeout: Duration,
+) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(read_timeout))?;
+    stream.set_write_timeout(Some(REQUEST_WRITE_TIMEOUT))?;
     let peer_uid = peer_uid(&stream)?;
     if peer_uid != allowed_uid && peer_uid != 0 {
         return write_response(
@@ -101,11 +269,43 @@ pub fn serve_connection(
             },
         );
     }
-    let mut line = String::new();
-    BufReader::with_capacity(1, stream.try_clone()?)
-        .take(MAX_REQUEST_BYTES)
-        .read_line(&mut line)?;
-    let request = match serde_json::from_str::<HelperRequest>(&line) {
+    let started = Instant::now();
+    let read_deadline = started + read_timeout;
+    let operation_deadline = started + operation_timeout;
+    let raw_frame = match read_request_frame(&mut stream, read_deadline)? {
+        Ok(frame) => frame,
+        Err(FrameReadError::TimedOut) => {
+            return write_response(
+                &mut stream,
+                &HelperResponse::Error {
+                    code: "request_timeout".into(),
+                    message: "request read timed out".into(),
+                },
+            );
+        }
+        Err(FrameReadError::Boundary(error)) => {
+            return write_response(
+                &mut stream,
+                &HelperResponse::Error {
+                    code: "invalid_request".into(),
+                    message: error.to_string(),
+                },
+            );
+        }
+    };
+    let payload = match validate_frame_payload(&raw_frame) {
+        Ok(payload) => payload,
+        Err(error) => {
+            return write_response(
+                &mut stream,
+                &HelperResponse::Error {
+                    code: "invalid_request".into(),
+                    message: error.to_string(),
+                },
+            );
+        }
+    };
+    let request = match serde_json::from_str::<HelperRequest>(payload) {
         Ok(request) => request,
         Err(error) => {
             return write_response(
@@ -118,13 +318,17 @@ pub fn serve_connection(
         }
     };
     if let HelperRequest::LeaseTun { ipv6 } = request {
-        return lease::serve(stream, tun, ipv6);
+        return lease::serve_with_timeout(stream, tun, ipv6, operation_timeout);
     }
-    let response = handle_request(request, tun);
+    let response = handle_request(request, tun, operation_deadline);
     write_response(&mut stream, &response)
 }
 
-fn handle_request(request: HelperRequest, tun: &SharedTunBackend) -> HelperResponse {
+fn handle_request(
+    request: HelperRequest,
+    tun: &SharedTunBackend,
+    deadline: Instant,
+) -> HelperResponse {
     match request {
         HelperRequest::Ping { protocol_version } if protocol_version == PROTOCOL_VERSION => {
             HelperResponse::Pong { protocol_version }
@@ -133,31 +337,28 @@ fn handle_request(request: HelperRequest, tun: &SharedTunBackend) -> HelperRespo
             code: "protocol_mismatch".into(),
             message: format!("helper protocol version is {PROTOCOL_VERSION}"),
         },
-        HelperRequest::GetCapabilities => {
-            let backend = lock_tun(tun);
-            HelperResponse::Capabilities {
+        HelperRequest::GetCapabilities => match try_lock_tun_until(tun, deadline) {
+            Ok(backend) => HelperResponse::Capabilities {
                 protocol_version: PROTOCOL_VERSION,
                 tun_lifecycle: backend.tun_lifecycle_supported(),
                 tun_fd_lease: backend.tun_fd_lease_supported(),
                 system_proxy: backend.system_proxy_supported(),
-            }
-        }
+            },
+            Err(failure) => failure_response(failure),
+        },
         HelperRequest::LeaseTun { .. } => unreachable!("handled by lease connection"),
-        HelperRequest::EnableTun { config } => {
-            match validate_tun_config(&config)
-                .map_err(validated_failure)
-                .and_then(|validated| lock_tun(tun).enable_tun(&validated))
-            {
-                Ok(device) => HelperResponse::TunEnabled { device },
-                Err(failure) => failure_response(failure),
-            }
-        }
+        HelperRequest::EnableTun { .. } => HelperResponse::Error {
+            code: "unsupported".into(),
+            message: "legacy enable_tun is disabled; use lease_tun for connection-bound TUN leases"
+                .into(),
+        },
         HelperRequest::DisableTun { device } => {
             let result = match &device {
                 Some(device) => parse_utun_unit(device)
                     .map(|_| ())
-                    .and_then(|()| lock_tun(tun).disable_tun(Some(device))),
-                None => lock_tun(tun).disable_tun(None),
+                    .and_then(|()| try_lock_tun_until(tun, deadline)?.disable_tun(Some(device))),
+                None => try_lock_tun_until(tun, deadline)
+                    .and_then(|mut backend| backend.disable_tun(None)),
             };
             match result {
                 Ok(()) => HelperResponse::TunDisabled,
@@ -167,7 +368,7 @@ fn handle_request(request: HelperRequest, tun: &SharedTunBackend) -> HelperRespo
         HelperRequest::ApplySystemProxy { services } => {
             match validate_proxy_patches(&services)
                 .map_err(|message| HelperFailure::new("invalid_proxy_config", message))
-                .and_then(|()| lock_tun(tun).apply_system_proxy(&services))
+                .and_then(|()| try_lock_tun_until(tun, deadline)?.apply_system_proxy(&services))
             {
                 Ok(()) => HelperResponse::SystemProxyApplied,
                 Err(failure) => failure_response(failure),
@@ -176,8 +377,31 @@ fn handle_request(request: HelperRequest, tun: &SharedTunBackend) -> HelperRespo
     }
 }
 
+#[cfg(test)]
 fn lock_tun(tun: &SharedTunBackend) -> MutexGuard<'_, dyn TunBackend + 'static> {
     tun.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn try_lock_tun_until(
+    tun: &SharedTunBackend,
+    deadline: Instant,
+) -> Result<MutexGuard<'_, dyn TunBackend + 'static>, HelperFailure> {
+    loop {
+        match tun.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(HelperFailure::new(
+                        "request_timeout",
+                        "helper backend lock timed out",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(5).min(remaining));
+            }
+        }
+    }
 }
 
 fn failure_response(failure: HelperFailure) -> HelperResponse {
@@ -299,19 +523,16 @@ fn validate_proxy_patches(services: &[SystemProxyServicePatch]) -> Result<(), St
                 return Err(format!("invalid {name} proxy host"));
             }
             if protocol.enabled && (protocol.host.is_empty() || protocol.port == 0) {
-                return Err(format!("enabled {name} proxy requires non-empty host and port"));
+                return Err(format!(
+                    "enabled {name} proxy requires non-empty host and port"
+                ));
             }
             if !protocol.enabled && (!protocol.host.is_empty() != (protocol.port != 0)) {
                 return Err(format!("partial disabled {name} proxy endpoint"));
             }
         }
         if let Some(url) = &patch.auto_proxy_url {
-            if url.is_empty()
-                || url.chars().any(|c| c.is_control() || c.is_whitespace())
-                || url.starts_with('-')
-            {
-                return Err("invalid auto proxy URL".into());
-            }
+            validate_pac_url(url)?;
         } else if patch.auto_proxy_enabled {
             return Err("enabled auto proxy requires a URL".into());
         }
@@ -329,6 +550,98 @@ fn validate_proxy_patches(services: &[SystemProxyServicePatch]) -> Result<(), St
     Ok(())
 }
 
+pub(crate) fn validate_pac_url(url: &str) -> Result<(), String> {
+    if url.is_empty()
+        || url.len() > MAX_PAC_URL_BYTES
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+        || url.starts_with('-')
+    {
+        return Err("invalid auto proxy URL".into());
+    }
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .ok_or_else(|| "auto proxy URL must use http:// or https:// scheme".to_owned())?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return Err("auto proxy URL has an invalid host".into());
+    }
+    let (host, port_text) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6_host, suffix)) = after_open.split_once(']') else {
+            return Err("auto proxy URL has an unclosed IPv6 host".into());
+        };
+        if ipv6_host.parse::<Ipv6Addr>().is_err() {
+            return Err("auto proxy URL has an invalid IPv6 host".into());
+        }
+        let port = if suffix.is_empty() {
+            None
+        } else if let Some(port) = suffix.strip_prefix(':') {
+            Some(port)
+        } else {
+            return Err("auto proxy URL has invalid characters after IPv6 host".into());
+        };
+        (ipv6_host, port)
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return Err("auto proxy URL has an invalid host".into());
+        }
+        let (host, port) = match authority.split_once(':') {
+            Some((host, port)) => {
+                if port.contains(':') {
+                    return Err("auto proxy URL has an invalid host or port".into());
+                }
+                (host, Some(port))
+            }
+            None => (authority, None),
+        };
+        validate_pac_hostname(host)?;
+        (host, port)
+    };
+    if host.is_empty() {
+        return Err("auto proxy URL requires a non-empty host".into());
+    }
+    if let Some(port_text) = port_text {
+        if port_text.is_empty() || !port_text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err("auto proxy URL has an invalid port".into());
+        }
+        let port = port_text
+            .parse::<u16>()
+            .map_err(|_| "auto proxy URL port is out of range".to_owned())?;
+        if port == 0 {
+            return Err("auto proxy URL port must be non-zero".into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_pac_hostname(host: &str) -> Result<(), String> {
+    if host.is_empty() || host.len() > 253 {
+        return Err("auto proxy URL requires a valid host".into());
+    }
+    if host
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    {
+        return host
+            .parse::<Ipv4Addr>()
+            .map(|_| ())
+            .map_err(|_| "auto proxy URL has an invalid IPv4 host".to_owned());
+    }
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err("auto proxy URL has an invalid hostname".into());
+        }
+    }
+    Ok(())
+}
+
 /// macOS 真实后端：以 PF_SYSTEM/SYSPROTO_CONTROL 创建 utun（需要 root），
 /// 再用参数校验过的固定 ifconfig/route 命令集完成配置。
 /// 只管理本进程创建的设备；进程持有的 fd 关闭即销毁设备。
@@ -338,6 +651,7 @@ pub struct MacTun {
 }
 
 struct TunDevice {
+    lease_id: Option<u64>,
     fd: i32,
     routes: Vec<(String, bool)>,
 }
@@ -349,19 +663,12 @@ impl Drop for TunDevice {
     }
 }
 
-impl TunBackend for MacTun {
-    fn tun_fd_lease_supported(&self) -> bool {
-        self.tun_lifecycle_supported()
-    }
-    fn system_proxy_supported(&self) -> bool {
-        self.tun_lifecycle_supported()
-    }
-    fn tun_lifecycle_supported(&self) -> bool {
-        // utun 创建需要 root；非 root 运行时如实上报不支持。
-        cfg!(target_os = "macos") && current_uid() == 0
-    }
-
-    fn enable_tun(&mut self, config: &ValidatedTun) -> Result<String, HelperFailure> {
+impl MacTun {
+    fn create_device(
+        &mut self,
+        lease_id: Option<u64>,
+        config: &ValidatedTun,
+    ) -> Result<String, HelperFailure> {
         if !self.devices.is_empty() {
             return Err(HelperFailure::new(
                 "tun_conflict",
@@ -380,18 +687,93 @@ impl TunBackend for MacTun {
         }
         if let Err(failure) = configure_utun(&created.name, config) {
             // 配置失败：drop 关闭 fd，销毁刚创建的设备，不留半成品。
-            drop(created.into_device());
+            drop(created.into_device(lease_id));
             return Err(failure);
         }
         let name = created.name.clone();
-        self.devices.insert(name.clone(), created.into_device());
+        self.devices
+            .insert(name.clone(), created.into_device(lease_id));
         Ok(name)
+    }
+
+    fn verify_lease_owner(&self, lease_id: u64, device: &str) -> Result<&TunDevice, HelperFailure> {
+        let state = self
+            .devices
+            .get(device)
+            .ok_or_else(|| HelperFailure::new("tun_not_managed", "Unknown lease"))?;
+        if state.lease_id != Some(lease_id) {
+            return Err(HelperFailure::new(
+                "tun_not_managed",
+                "Lease does not own this TUN device",
+            ));
+        }
+        Ok(state)
+    }
+
+    fn verify_lease_owner_mut(
+        &mut self,
+        lease_id: u64,
+        device: &str,
+    ) -> Result<&mut TunDevice, HelperFailure> {
+        let state = self
+            .devices
+            .get_mut(device)
+            .ok_or_else(|| HelperFailure::new("tun_not_managed", "Unknown lease"))?;
+        if state.lease_id != Some(lease_id) {
+            return Err(HelperFailure::new(
+                "tun_not_managed",
+                "Lease does not own this TUN device",
+            ));
+        }
+        Ok(state)
+    }
+}
+
+impl TunBackend for MacTun {
+    fn tun_fd_lease_supported(&self) -> bool {
+        self.tun_lifecycle_supported()
+    }
+    fn system_proxy_supported(&self) -> bool {
+        self.tun_lifecycle_supported()
+    }
+    fn tun_lifecycle_supported(&self) -> bool {
+        // utun 创建需要 root；非 root 运行时如实上报不支持。
+        cfg!(target_os = "macos") && current_uid() == 0
+    }
+
+    fn create_lease(
+        &mut self,
+        lease_id: u64,
+        config: &ValidatedTun,
+    ) -> Result<String, HelperFailure> {
+        self.create_device(Some(lease_id), config)
+    }
+
+    fn enable_tun(&mut self, config: &ValidatedTun) -> Result<String, HelperFailure> {
+        self.create_device(None, config)
+    }
+
+    fn lease_dns_session(
+        &self,
+        lease_id: u64,
+        device: &str,
+    ) -> Result<Box<dyn std::any::Any>, HelperFailure> {
+        self.verify_lease_owner(lease_id, device)?;
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Box::new(dns::DnsLease::activate(device, lease_id)?))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (lease_id, device);
+            Err(HelperFailure::new("tun_unsupported", "macOS only"))
+        }
     }
 
     fn dns_session(&self, device: &str) -> Result<Box<dyn std::any::Any>, HelperFailure> {
         #[cfg(target_os = "macos")]
         {
-            Ok(Box::new(dns::DnsLease::activate(device)?))
+            Ok(Box::new(dns::DnsLease::activate(device, 0)?))
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -399,6 +781,20 @@ impl TunBackend for MacTun {
             Err(HelperFailure::new("tun_unsupported", "macOS only"))
         }
     }
+
+    fn lease_descriptor(
+        &self,
+        lease_id: u64,
+        device: &str,
+    ) -> Result<std::os::fd::OwnedFd, HelperFailure> {
+        use std::os::fd::BorrowedFd;
+        let state = self.verify_lease_owner(lease_id, device)?;
+        // SAFETY: the stored device owns this descriptor throughout cloning.
+        unsafe { BorrowedFd::borrow_raw(state.fd) }
+            .try_clone_to_owned()
+            .map_err(|_| HelperFailure::new("tun_fd_failed", "Cannot duplicate TUN descriptor"))
+    }
+
     fn descriptor(&self, device: &str) -> Result<std::os::fd::OwnedFd, HelperFailure> {
         use std::os::fd::BorrowedFd;
         let device = self
@@ -410,6 +806,17 @@ impl TunBackend for MacTun {
             .try_clone_to_owned()
             .map_err(|_| HelperFailure::new("tun_fd_failed", "Cannot duplicate TUN descriptor"))
     }
+
+    fn activate_lease(
+        &mut self,
+        lease_id: u64,
+        device: &str,
+        ipv6: bool,
+    ) -> Result<(), HelperFailure> {
+        let state = self.verify_lease_owner_mut(lease_id, device)?;
+        lease::activate(device, ipv6, &mut state.routes)
+    }
+
     fn activate(&mut self, device: &str, ipv6: bool) -> Result<(), HelperFailure> {
         let state = self
             .devices
@@ -417,9 +824,29 @@ impl TunBackend for MacTun {
             .ok_or_else(|| HelperFailure::new("tun_not_managed", "Unknown lease"))?;
         lease::activate(device, ipv6, &mut state.routes)
     }
+
+    fn release_lease(&mut self, lease_id: u64, device: &str) -> Result<(), HelperFailure> {
+        self.verify_lease_owner(lease_id, device)?;
+        let owned = self.devices.remove(device).ok_or_else(|| {
+            HelperFailure::new("tun_not_managed", "Device is not managed by this helper")
+        })?;
+        let result = lease::deactivate(device);
+        drop(owned);
+        result
+    }
+
     fn disable_tun(&mut self, device: Option<&str>) -> Result<(), HelperFailure> {
         match device {
             Some(name) => {
+                let state = self.devices.get(name).ok_or_else(|| {
+                    HelperFailure::new("tun_not_managed", "Device is not managed by this helper")
+                })?;
+                if state.lease_id.is_some() {
+                    return Err(HelperFailure::new(
+                        "tun_lease_active",
+                        "Active TUN lease is owned by its lease connection and cannot be disabled externally",
+                    ));
+                }
                 let device = self.devices.remove(name).ok_or_else(|| {
                     HelperFailure::new("tun_not_managed", "Device is not managed by this helper")
                 })?;
@@ -431,12 +858,26 @@ impl TunBackend for MacTun {
                 result
             }
             None => {
-                let names = self.devices.keys().cloned().collect::<Vec<_>>();
+                let mut has_active_lease = false;
+                let mut non_leased = Vec::new();
+                for (name, state) in &self.devices {
+                    if state.lease_id.is_some() {
+                        has_active_lease = true;
+                    } else {
+                        non_leased.push(name.clone());
+                    }
+                }
                 let mut failure = None;
-                for name in names {
+                for name in non_leased {
                     if let Err(error) = self.disable_tun(Some(&name)) {
                         failure = Some(error);
                     }
+                }
+                if has_active_lease {
+                    return Err(HelperFailure::new(
+                        "tun_lease_active",
+                        "Active TUN lease is owned by its lease connection and cannot be disabled externally",
+                    ));
                 }
                 failure.map_or(Ok(()), Err)
             }
@@ -453,10 +894,7 @@ impl TunBackend for MacTun {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = services;
-            Err(HelperFailure::new(
-                "system_proxy_unsupported",
-                "macOS only",
-            ))
+            Err(HelperFailure::new("system_proxy_unsupported", "macOS only"))
         }
     }
 }
@@ -467,8 +905,9 @@ struct CreatedUtun {
 }
 
 impl CreatedUtun {
-    fn into_device(self) -> TunDevice {
+    fn into_device(self, lease_id: Option<u64>) -> TunDevice {
         TunDevice {
+            lease_id,
             fd: self.fd,
             routes: Vec::new(),
         }
@@ -629,7 +1068,8 @@ fn create_utun(_unit: Option<u32>) -> Result<CreatedUtun, HelperFailure> {
 /// 参数全部来自 ValidatedTun（结构化值），直接 exec、不经过 shell。
 #[cfg(target_os = "macos")]
 fn configure_utun(device: &str, config: &ValidatedTun) -> Result<(), HelperFailure> {
-    run_fixed(
+    let batch_deadline = Instant::now() + OPERATION_DEADLINE;
+    run_fixed_until(
         "/sbin/ifconfig",
         &[
             device.to_owned(),
@@ -642,9 +1082,10 @@ fn configure_utun(device: &str, config: &ValidatedTun) -> Result<(), HelperFailu
             config.mtu.to_string(),
             "up".into(),
         ],
+        batch_deadline,
     )?;
     for (network, prefix) in &config.routes {
-        run_fixed(
+        run_fixed_until(
             "/sbin/route",
             &[
                 "-n".into(),
@@ -654,6 +1095,7 @@ fn configure_utun(device: &str, config: &ValidatedTun) -> Result<(), HelperFailu
                 "-interface".into(),
                 device.to_owned(),
             ],
+            batch_deadline,
         )?;
     }
     Ok(())
@@ -669,10 +1111,25 @@ fn configure_utun(_device: &str, _config: &ValidatedTun) -> Result<(), HelperFai
 
 #[cfg(target_os = "macos")]
 fn run_fixed(program: &'static str, args: &[String]) -> Result<(), HelperFailure> {
-    use std::{
-        process::Stdio,
-        time::{Duration, Instant},
-    };
+    run_fixed_until(program, args, Instant::now() + COMMAND_TIMEOUT)
+}
+
+#[cfg(target_os = "macos")]
+fn run_fixed_until(
+    program: &'static str,
+    args: &[String],
+    batch_deadline: Instant,
+) -> Result<(), HelperFailure> {
+    use std::process::Stdio;
+    if batch_deadline
+        .saturating_duration_since(Instant::now())
+        .is_zero()
+    {
+        return Err(HelperFailure::new(
+            "tun_configure_failed",
+            "Network command batch timed out",
+        ));
+    }
     let mut child = std::process::Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -680,7 +1137,7 @@ fn run_fixed(program: &'static str, args: &[String]) -> Result<(), HelperFailure
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| HelperFailure::new("tun_configure_failed", "Cannot start network command"))?;
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = (Instant::now() + COMMAND_TIMEOUT).min(batch_deadline);
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
@@ -745,7 +1202,7 @@ fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
 
 #[cfg(not(target_os = "macos"))]
 fn peer_uid(_stream: &UnixStream) -> std::io::Result<u32> {
-    current_uid()
+    Ok(current_uid())
 }
 
 #[cfg(test)]
@@ -950,21 +1407,24 @@ mod tests {
     }
 
     #[test]
-    fn enable_and_disable_tun_round_trip_through_the_backend() {
+    fn legacy_enable_tun_is_rejected_and_disable_tun_dispatches() {
         let fixture = fake_backend(true);
         let uid = current_uid();
-        assert_eq!(
+        assert!(matches!(
             exchange(
                 &HelperRequest::EnableTun {
-                    config: TunConfig::verge_default(),
+                    config: TunConfig {
+                        routes: vec!["0.0.0.0/0".into()],
+                        ..TunConfig::verge_default()
+                    },
                 },
                 uid,
                 &fixture.tun,
             ),
-            HelperResponse::TunEnabled {
-                device: "utun4".into()
-            }
-        );
+            HelperResponse::Error { code, message }
+                if code == "unsupported" && message.contains("lease_tun")
+        ));
+        assert!(fixture.calls.lock().unwrap().is_empty());
         assert_eq!(
             exchange(
                 &HelperRequest::DisableTun { device: None },
@@ -975,10 +1435,7 @@ mod tests {
         );
         assert_eq!(
             fixture.calls.lock().unwrap().as_slice(),
-            [
-                "enable:None:198.18.0.1".to_owned(),
-                "disable:None".to_owned()
-            ]
+            ["disable:None".to_owned()]
         );
     }
 
@@ -1021,10 +1478,7 @@ mod tests {
             },
         ] {
             assert!(
-                matches!(
-                    exchange(&HelperRequest::EnableTun { config }, uid, &fixture.tun),
-                    HelperResponse::Error { code, .. } if code == "invalid_tun_config"
-                ),
+                validate_tun_config(&config).is_err(),
                 "config must be rejected"
             );
         }
@@ -1046,20 +1500,20 @@ mod tests {
     fn backend_failures_map_to_structured_error_responses() {
         let fixture = fake_backend(true);
         *fixture.failure.lock().unwrap() = Some(HelperFailure::new(
-            "tun_create_failed",
+            "tun_not_managed",
             "operation not permitted",
         ));
         assert!(fixture.calls.lock().unwrap().is_empty());
         assert!(matches!(
             exchange(
-                &HelperRequest::EnableTun {
-                    config: TunConfig::verge_default(),
+                &HelperRequest::DisableTun {
+                    device: Some("utun4".into()),
                 },
                 current_uid(),
                 &fixture.tun,
             ),
             HelperResponse::Error { code, message }
-                if code == "tun_create_failed" && message == "operation not permitted"
+                if code == "tun_not_managed" && message == "operation not permitted"
         ));
     }
 
@@ -1071,8 +1525,8 @@ mod tests {
         let tun = fixture.tun.clone();
         let handle = std::thread::spawn(move || serve_connection(server, uid, &tun).unwrap());
         let oversized = format!(
-            "{{\"type\":\"enable_tun\",\"config\":{{\"device\":null,\"address\":\"{}\",\"netmask\":\"255.255.0.0\",\"mtu\":9000,\"routes\":[]}}}}",
-            "1".repeat(usize::try_from(MAX_REQUEST_BYTES).unwrap())
+            "{{\"type\":\"get_capabilities\"}}{}",
+            " ".repeat(usize::try_from(MAX_REQUEST_BYTES).unwrap())
         );
         client.write_all(oversized.as_bytes()).unwrap();
         client.write_all(b"\n").unwrap();
@@ -1083,6 +1537,184 @@ mod tests {
             serde_json::from_str::<HelperResponse>(&response).unwrap(),
             HelperResponse::Error { code, .. } if code == "invalid_request"
         ));
+    }
+
+    #[test]
+    fn truncated_request_without_newline_is_rejected() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let fixture = fake_backend(true);
+        let uid = current_uid();
+        let tun = fixture.tun.clone();
+        let handle = std::thread::spawn(move || serve_connection(server, uid, &tun).unwrap());
+        client
+            .write_all(b"{\"type\":\"get_capabilities\"}")
+            .unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = String::new();
+        BufReader::new(client).read_line(&mut response).unwrap();
+        handle.join().unwrap();
+        assert!(matches!(
+            serde_json::from_str::<HelperResponse>(&response).unwrap(),
+            HelperResponse::Error { code, .. } if code == "invalid_request"
+        ));
+    }
+
+    #[test]
+    fn slow_client_hits_total_request_read_deadline() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let fixture = fake_backend(true);
+        let uid = current_uid();
+        let tun = fixture.tun.clone();
+        let handle = std::thread::spawn(move || {
+            serve_connection_with_timeouts(
+                server,
+                uid,
+                &tun,
+                Duration::from_millis(120),
+                Duration::from_millis(300),
+            )
+            .unwrap()
+        });
+        for byte in b"{\"type\":" {
+            let _ = client.write_all(&[*byte]);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let mut response = String::new();
+        BufReader::new(client).read_line(&mut response).unwrap();
+        handle.join().unwrap();
+        assert!(matches!(
+            serde_json::from_str::<HelperResponse>(&response).unwrap(),
+            HelperResponse::Error { code, .. } if code == "request_timeout"
+        ));
+    }
+
+    #[test]
+    fn contended_backend_lock_hits_operation_deadline() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let fixture = fake_backend(true);
+        let uid = current_uid();
+        let tun = fixture.tun.clone();
+        let held_guard = fixture.tun.lock().unwrap();
+        let handle = std::thread::spawn(move || {
+            serve_connection_with_timeouts(
+                server,
+                uid,
+                &tun,
+                Duration::from_secs(1),
+                Duration::from_millis(120),
+            )
+            .unwrap()
+        });
+        client
+            .write_all(b"{\"type\":\"get_capabilities\"}\n")
+            .unwrap();
+        let mut response = String::new();
+        BufReader::new(client).read_line(&mut response).unwrap();
+        drop(held_guard);
+        handle.join().unwrap();
+        assert!(matches!(
+            serde_json::from_str::<HelperResponse>(&response).unwrap(),
+            HelperResponse::Error { code, .. } if code == "request_timeout"
+        ));
+    }
+
+    #[test]
+    fn connection_limiter_enforces_upper_bound_and_releases_on_drop() {
+        let limiter = ConnectionLimiter::new(2);
+        let first = limiter.try_acquire().unwrap();
+        let second = limiter.try_acquire().unwrap();
+        assert_eq!(limiter.active_count(), 2);
+        assert!(limiter.try_acquire().is_none());
+        drop(first);
+        assert_eq!(limiter.active_count(), 1);
+        let third = limiter.try_acquire().unwrap();
+        assert_eq!(limiter.active_count(), 2);
+        drop(second);
+        drop(third);
+        assert_eq!(limiter.active_count(), 0);
+    }
+
+    #[test]
+    fn pac_url_validation_allows_only_valid_http_and_https_urls() {
+        for valid in [
+            "http://127.0.0.1:30000/proxy.pac",
+            "http://localhost/proxy.pac",
+            "https://pac.corp.example/path/proxy.pac?v=1",
+            "http://[::1]:8080/proxy.pac",
+            "https://[::1]/proxy.pac",
+        ] {
+            assert!(validate_pac_url(valid).is_ok(), "should accept {valid}");
+        }
+        for invalid in [
+            "",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/javascript,alert(1)",
+            "ftp://127.0.0.1/proxy.pac",
+            "http://",
+            "http:///proxy.pac",
+            "http://:8080/proxy.pac",
+            "http://127.0.0.1:/proxy.pac",
+            "http://127.0.0.1:0/proxy.pac",
+            "http://127.0.0.1:70000/proxy.pac",
+            "http://127.0.0.1:abc/proxy.pac",
+            "http://999.0.0.1/proxy.pac",
+            "http://-bad.example/proxy.pac",
+            "http://bad..example/proxy.pac",
+            "http://[::1]:0/proxy.pac",
+            "http://[not-ipv6]/proxy.pac",
+            "http://user:pass@127.0.0.1:8080/proxy.pac",
+            "http://127.0.0.1 /proxy.pac",
+            "http://127.0.0.1/proxy.pac\n",
+            "-http://127.0.0.1/proxy.pac",
+        ] {
+            assert!(
+                validate_pac_url(invalid).is_err(),
+                "should reject {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn mac_tun_lease_operations_enforce_exact_lease_id_and_device_binding() {
+        use std::os::fd::IntoRawFd;
+
+        let mut backend = MacTun::default();
+        let (stream1, _peer1) = UnixStream::pair().unwrap();
+        backend.devices.insert(
+            "utun7".into(),
+            TunDevice {
+                lease_id: Some(1),
+                fd: stream1.into_raw_fd(),
+                routes: Vec::new(),
+            },
+        );
+        // Simulate lease 1 being replaced by lease 2 on the same utun name.
+        let (stream2, _peer2) = UnixStream::pair().unwrap();
+        backend.devices.insert(
+            "utun7".into(),
+            TunDevice {
+                lease_id: Some(2),
+                fd: stream2.into_raw_fd(),
+                routes: Vec::new(),
+            },
+        );
+
+        assert_eq!(
+            backend.lease_descriptor(1, "utun7").unwrap_err().code,
+            "tun_not_managed"
+        );
+        assert_eq!(
+            backend.activate_lease(1, "utun7", false).unwrap_err().code,
+            "tun_not_managed"
+        );
+        assert_eq!(
+            backend.release_lease(1, "utun7").unwrap_err().code,
+            "tun_not_managed"
+        );
+        // Lease 2 must still own utun7 undisturbed.
+        assert!(backend.lease_descriptor(2, "utun7").is_ok());
+        assert_eq!(backend.devices.get("utun7").unwrap().lease_id, Some(2));
     }
 
     #[test]
@@ -1099,5 +1731,66 @@ mod tests {
             "tun_not_managed"
         );
         backend.disable_tun(None).unwrap();
+    }
+
+    #[test]
+    fn mac_tun_disable_tun_refuses_to_tear_down_active_leased_device() {
+        use std::os::fd::IntoRawFd;
+
+        let mut backend = MacTun::default();
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        backend.devices.insert(
+            "utun7".into(),
+            TunDevice {
+                lease_id: Some(42),
+                fd: stream.into_raw_fd(),
+                routes: Vec::new(),
+            },
+        );
+
+        assert_eq!(
+            backend.disable_tun(Some("utun7")).unwrap_err().code,
+            "tun_lease_active"
+        );
+        assert_eq!(
+            backend.disable_tun(None).unwrap_err().code,
+            "tun_lease_active"
+        );
+        assert_eq!(backend.devices.get("utun7").unwrap().lease_id, Some(42));
+    }
+
+    #[test]
+    fn lease_tun_hits_bounded_lock_timeout_when_backend_lock_is_contended() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let fixture = fake_backend(true);
+        let uid = current_uid();
+        let tun = fixture.tun.clone();
+        let held_guard = fixture.tun.lock().unwrap();
+        let handle = std::thread::spawn(move || {
+            serve_connection_with_timeouts(
+                server,
+                uid,
+                &tun,
+                Duration::from_secs(1),
+                Duration::from_millis(120),
+            )
+            .unwrap()
+        });
+        client
+            .write_all(b"{\"type\":\"lease_tun\",\"ipv6\":false}\n")
+            .unwrap();
+        assert!(
+            verge_helper_protocol::descriptor::receive(&client)
+                .unwrap()
+                .is_none()
+        );
+        let mut response = String::new();
+        BufReader::new(client).read_line(&mut response).unwrap();
+        drop(held_guard);
+        handle.join().unwrap();
+        assert!(matches!(
+            serde_json::from_str::<HelperResponse>(&response).unwrap(),
+            HelperResponse::Error { code, .. } if code == "request_timeout"
+        ));
     }
 }

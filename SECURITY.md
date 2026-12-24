@@ -27,8 +27,10 @@ Verge handles network traffic routing, system proxy/TUN configuration, and local
 ### 1. Privileged TUN Helper (`verge-helper`)
 
 - Verge never runs the GPUI interface or the Mihomo proxy core as `root`.
-- `verge-helper` communicates over a narrow, versioned local protocol (`crates/verge-helper-protocol`) and leases `utun` descriptors to an unprivileged Mihomo process.
-- Helper binaries are SHA-256 verified before installation, and installing/removing the helper or enabling TUN requires explicit user confirmation and macOS administrator authorization.
+- `verge-helper` communicates over a narrow, versioned local protocol (`crates/verge-helper-protocol`) and leases connection-bound `utun` descriptors (with per-lease identity binding) to an unprivileged Mihomo process.
+- Installing, repairing, or uninstalling `verge-helper` requires explicit user confirmation and macOS administrator authorization. During installation, the helper binary is staged in a root-owned private directory with stripped ACLs/extended attributes and SHA-256 verified before atomic publication.
+- Once installed, runtime TUN leasing and atomic system proxy updates do not prompt for administrator authorization on every toggle. Instead, `/var/run/verge-helper.sock` is restricted to mode `0600` owned by the installing user and enforces kernel peer-UID authentication (`getpeereid`) allowing only that UID (and `root`).
+- **Trust boundary:** `verge-helper` authenticates callers by account UID rather than per-process code signing or foreground user prompts. Other unprivileged, unsandboxed processes running under the same macOS user account can connect to `/var/run/verge-helper.sock` and invoke its exposed IPC operations (connection-bound TUN leases and validated `http://`/`https://` system proxy / PAC writes), while other local accounts are blocked by both socket permissions and `getpeereid`.
 
 ### 2. Local Streamable HTTP + OAuth 2.1 MCP Server
 

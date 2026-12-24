@@ -1,15 +1,28 @@
 use super::*;
-use std::{os::fd::AsFd, time::Duration};
+use std::{os::fd::AsFd, sync::atomic::AtomicU64};
 
-pub(super) fn serve(
+static NEXT_LEASE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_lease_id() -> u64 {
+    NEXT_LEASE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(super) fn serve(stream: UnixStream, tun: &SharedTunBackend, ipv6: bool) -> std::io::Result<()> {
+    serve_with_timeout(stream, tun, ipv6, OPERATION_DEADLINE)
+}
+
+pub(super) fn serve_with_timeout(
     mut stream: UnixStream,
     tun: &SharedTunBackend,
     ipv6: bool,
+    lock_timeout: Duration,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(60)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let lease_id = next_lease_id();
     let prepared = (|| {
-        let mut backend = lock_tun(tun);
+        let mut backend = try_lock_tun_until(tun, Instant::now() + lock_timeout)?;
         if !backend.tun_fd_lease_supported() {
             return Err(HelperFailure::new(
                 "tun_unsupported",
@@ -20,12 +33,12 @@ pub(super) fn serve(
         config.routes.clear();
         // Mihomo derives its TUN address from fake-ip-range with a /30 prefix.
         config.netmask = "255.255.255.252".into();
-        let device =
-            backend.enable_tun(&validate_tun_config(&config).map_err(validated_failure)?)?;
-        match backend.descriptor(&device) {
+        let validated = validate_tun_config(&config).map_err(validated_failure)?;
+        let device = backend.create_lease(lease_id, &validated)?;
+        match backend.lease_descriptor(lease_id, &device) {
             Ok(fd) => Ok((device, fd)),
             Err(error) => {
-                let _ = backend.disable_tun(Some(&device));
+                let _ = backend.release_lease(lease_id, &device);
                 Err(error)
             }
         }
@@ -59,9 +72,9 @@ pub(super) fn serve(
             ));
         }
         let result = (|| {
-            let mut backend = lock_tun(tun);
-            backend.activate(&device, ipv6)?;
-            dns = Some(backend.dns_session(&device)?);
+            let mut backend = try_lock_tun_until(tun, Instant::now() + lock_timeout)?;
+            backend.activate_lease(lease_id, &device, ipv6)?;
+            dns = Some(backend.lease_dns_session(lease_id, &device)?);
             Ok::<_, HelperFailure>(())
         })();
         match result {
@@ -82,7 +95,8 @@ pub(super) fn serve(
         Ok(())
     })();
     drop(dns);
-    let cleanup = lock_tun(tun).disable_tun(Some(&device));
+    let cleanup = try_lock_tun_until(tun, Instant::now() + lock_timeout)
+        .and_then(|mut backend| backend.release_lease(lease_id, &device));
     match cleanup {
         Ok(()) => {
             let _ = write_response(&mut stream, &HelperResponse::TunDisabled);
@@ -100,8 +114,9 @@ pub(super) fn activate(
     ipv6: bool,
     owned: &mut Vec<(String, bool)>,
 ) -> Result<(), HelperFailure> {
+    let batch_deadline = Instant::now() + OPERATION_DEADLINE;
     if ipv6 {
-        run_fixed(
+        run_fixed_until(
             "/sbin/ifconfig",
             &[
                 device.into(),
@@ -109,6 +124,7 @@ pub(super) fn activate(
                 "fdfe:dcba:9876::1/126".into(),
                 "alias".into(),
             ],
+            batch_deadline,
         )?;
     }
     for (route, v6) in [
@@ -120,7 +136,7 @@ pub(super) fn activate(
         if v6 && !ipv6 {
             continue;
         }
-        run_fixed(
+        run_fixed_until(
             "/sbin/route",
             &[
                 "-n".into(),
@@ -130,6 +146,7 @@ pub(super) fn activate(
                 "-interface".into(),
                 device.into(),
             ],
+            batch_deadline,
         )?;
         owned.push((route.into(), v6));
     }
@@ -154,7 +171,10 @@ pub(super) fn deactivate(_: &str) -> Result<(), HelperFailure> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::{AsFd, OwnedFd};
+    use std::{
+        io::{BufRead, BufReader},
+        os::fd::{AsFd, OwnedFd},
+    };
     struct Fake {
         calls: Arc<Mutex<Vec<&'static str>>>,
         fd: Option<OwnedFd>,
@@ -259,5 +279,202 @@ mod tests {
             };
             assert_eq!(*calls.lock().unwrap(), expected);
         }
+    }
+
+    struct LeaseScopedFake {
+        active: Option<(u64, String, OwnedFd)>,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl TunBackend for LeaseScopedFake {
+        fn tun_lifecycle_supported(&self) -> bool {
+            true
+        }
+        fn tun_fd_lease_supported(&self) -> bool {
+            true
+        }
+        fn enable_tun(&mut self, _: &ValidatedTun) -> Result<String, HelperFailure> {
+            unreachable!("lease path must call create_lease")
+        }
+        fn create_lease(
+            &mut self,
+            lease_id: u64,
+            _: &ValidatedTun,
+        ) -> Result<String, HelperFailure> {
+            if self.active.is_some() {
+                return Err(HelperFailure::new("tun_conflict", "already active"));
+            }
+            let (source, _peer) = UnixStream::pair().unwrap();
+            self.active = Some((lease_id, "utun7".into(), source.into()));
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("create:{lease_id}"));
+            Ok("utun7".into())
+        }
+        fn lease_descriptor(&self, lease_id: u64, device: &str) -> Result<OwnedFd, HelperFailure> {
+            match &self.active {
+                Some((owner, name, fd)) if *owner == lease_id && name == device => {
+                    Ok(fd.as_fd().try_clone_to_owned().unwrap())
+                }
+                _ => Err(HelperFailure::new("tun_not_managed", "lease mismatch")),
+            }
+        }
+        fn activate_lease(
+            &mut self,
+            lease_id: u64,
+            device: &str,
+            _: bool,
+        ) -> Result<(), HelperFailure> {
+            match &self.active {
+                Some((owner, name, _)) if *owner == lease_id && name == device => {
+                    self.events
+                        .lock()
+                        .unwrap()
+                        .push(format!("activate:{lease_id}"));
+                    Ok(())
+                }
+                _ => Err(HelperFailure::new("tun_not_managed", "lease mismatch")),
+            }
+        }
+        fn lease_dns_session(
+            &self,
+            lease_id: u64,
+            device: &str,
+        ) -> Result<Box<dyn std::any::Any>, HelperFailure> {
+            match &self.active {
+                Some((owner, name, _)) if *owner == lease_id && name == device => {
+                    self.events.lock().unwrap().push(format!("dns:{lease_id}"));
+                    Ok(Box::new(()))
+                }
+                _ => Err(HelperFailure::new("tun_not_managed", "lease mismatch")),
+            }
+        }
+        fn release_lease(&mut self, lease_id: u64, device: &str) -> Result<(), HelperFailure> {
+            match &self.active {
+                Some((owner, name, _)) if *owner == lease_id && name == device => {
+                    self.active = None;
+                    self.events
+                        .lock()
+                        .unwrap()
+                        .push(format!("release:{lease_id}"));
+                    Ok(())
+                }
+                _ => Err(HelperFailure::new("tun_not_managed", "lease mismatch")),
+            }
+        }
+        fn disable_tun(&mut self, _: Option<&str>) -> Result<(), HelperFailure> {
+            self.active = None;
+            self.events.lock().unwrap().push("disable_all".into());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn stale_lease_cannot_activate_or_release_reused_utun_device() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let tun = shared_tun_backend(LeaseScopedFake {
+            active: None,
+            events: events.clone(),
+        });
+
+        let (mut client1, server1) = UnixStream::pair().unwrap();
+        let tun1 = tun.clone();
+        let worker1 = std::thread::spawn(move || serve(server1, &tun1, false));
+        let fd1 = verge_helper_protocol::descriptor::receive(&client1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            response(&mut client1),
+            HelperResponse::TunEnabled {
+                device: "utun7".into()
+            }
+        );
+
+        // Simulate external teardown and a new lease acquiring the same utun7 name.
+        lock_tun(&tun).disable_tun(None).unwrap();
+
+        let (mut client2, server2) = UnixStream::pair().unwrap();
+        let tun2 = tun.clone();
+        let worker2 = std::thread::spawn(move || serve(server2, &tun2, false));
+        let fd2 = verge_helper_protocol::descriptor::receive(&client2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            response(&mut client2),
+            HelperResponse::TunEnabled {
+                device: "utun7".into()
+            }
+        );
+
+        // Stale lease 1 tries to activate and then exits: must fail and must NOT touch lease 2.
+        drop(fd1);
+        client1.write_all(b"R").unwrap();
+        assert!(matches!(
+            response(&mut client1),
+            HelperResponse::Error { code, .. } if code == "tun_not_managed"
+        ));
+        assert!(matches!(
+            response(&mut client1),
+            HelperResponse::Error { code, .. } if code == "tun_not_managed"
+        ));
+        worker1.join().unwrap().unwrap();
+
+        // Lease 2 is still intact and can activate and release cleanly.
+        client2.write_all(b"R").unwrap();
+        assert_eq!(
+            response(&mut client2),
+            HelperResponse::TunEnabled {
+                device: "utun7".into()
+            }
+        );
+        drop(fd2);
+        client2.write_all(b"Q").unwrap();
+        assert_eq!(response(&mut client2), HelperResponse::TunDisabled);
+        worker2.join().unwrap().unwrap();
+
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 6);
+        assert!(recorded[0].starts_with("create:"));
+        assert_eq!(recorded[1], "disable_all");
+        assert!(recorded[2].starts_with("create:"));
+        assert_ne!(recorded[0], recorded[2]);
+        let second_id = recorded[2].strip_prefix("create:").unwrap();
+        assert_eq!(recorded[3], format!("activate:{second_id}"));
+        assert_eq!(recorded[4], format!("dns:{second_id}"));
+        assert_eq!(recorded[5], format!("release:{second_id}"));
+    }
+
+    #[test]
+    fn lease_activation_hits_bounded_lock_timeout_when_backend_lock_is_contended() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let tun = shared_tun_backend(LeaseScopedFake {
+            active: None,
+            events: events.clone(),
+        });
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let tun_worker = tun.clone();
+        let worker = std::thread::spawn(move || {
+            serve_with_timeout(server, &tun_worker, false, Duration::from_millis(120))
+        });
+        let fd = verge_helper_protocol::descriptor::receive(&client)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            response(&mut client),
+            HelperResponse::TunEnabled {
+                device: "utun7".into()
+            }
+        );
+        let held_guard = tun.lock().unwrap();
+        drop(fd);
+        client.write_all(b"R").unwrap();
+        assert!(matches!(
+            response(&mut client),
+            HelperResponse::Error { code, .. } if code == "request_timeout"
+        ));
+        drop(held_guard);
+        assert_eq!(response(&mut client), HelperResponse::TunDisabled);
+        worker.join().unwrap().unwrap();
     }
 }

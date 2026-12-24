@@ -1,9 +1,49 @@
+#[cfg(unix)]
 pub mod descriptor;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const MAX_REQUEST_BYTES: u64 = 16 * 1024;
+
+/// Errors returned when validating a newline-delimited IPC request frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrameBoundaryError {
+    MissingNewline,
+    TooLarge,
+    EmbeddedNewline,
+    InvalidUtf8,
+}
+
+impl std::fmt::Display for FrameBoundaryError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingNewline => formatter.write_str("request frame must end with a newline"),
+            Self::TooLarge => formatter.write_str("request frame exceeds maximum allowed size"),
+            Self::EmbeddedNewline => {
+                formatter.write_str("request frame contains an unexpected newline")
+            }
+            Self::InvalidUtf8 => formatter.write_str("request frame is not valid UTF-8"),
+        }
+    }
+}
+
+impl std::error::Error for FrameBoundaryError {}
+
+/// Validate strict newline-delimited framing within `MAX_REQUEST_BYTES` and
+/// return the UTF-8 payload without its terminating `\n`.
+pub fn validate_frame_payload(bytes: &[u8]) -> Result<&str, FrameBoundaryError> {
+    if bytes.len() as u64 > MAX_REQUEST_BYTES {
+        return Err(FrameBoundaryError::TooLarge);
+    }
+    let Some(payload) = bytes.strip_suffix(b"\n") else {
+        return Err(FrameBoundaryError::MissingNewline);
+    };
+    if payload.contains(&b'\n') {
+        return Err(FrameBoundaryError::EmbeddedNewline);
+    }
+    std::str::from_utf8(payload).map_err(|_| FrameBoundaryError::InvalidUtf8)
+}
 
 /// 单个协议（HTTP / HTTPS / SOCKS）的系统代理期望状态。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -187,5 +227,42 @@ mod tests {
         assert_eq!(config.netmask, "255.255.0.0");
         assert!(config.mtu > 0);
         assert_eq!(config.routes, ["198.18.0.0/16"]);
+    }
+
+    #[test]
+    fn protocol_version_is_v2() {
+        assert_eq!(PROTOCOL_VERSION, 2);
+    }
+
+    #[test]
+    fn frame_payload_validation_enforces_newline_and_size_boundaries() {
+        let valid = b"{\"type\":\"get_capabilities\"}\n";
+        assert_eq!(
+            validate_frame_payload(valid).unwrap(),
+            "{\"type\":\"get_capabilities\"}"
+        );
+        assert_eq!(
+            validate_frame_payload(b"{\"type\":\"get_capabilities\"}"),
+            Err(FrameBoundaryError::MissingNewline)
+        );
+        assert_eq!(
+            validate_frame_payload(
+                b"{\"type\":\"get_capabilities\"}\n{\"type\":\"get_capabilities\"}\n"
+            ),
+            Err(FrameBoundaryError::EmbeddedNewline)
+        );
+        assert_eq!(
+            validate_frame_payload(&[0xff, b'\n']),
+            Err(FrameBoundaryError::InvalidUtf8)
+        );
+        let mut oversized = vec![b' '; usize::try_from(MAX_REQUEST_BYTES).unwrap()];
+        oversized.push(b'\n');
+        assert_eq!(
+            validate_frame_payload(&oversized),
+            Err(FrameBoundaryError::TooLarge)
+        );
+        let exact_limit = vec![b' '; usize::try_from(MAX_REQUEST_BYTES).unwrap() - 1];
+        let exact_frame = [exact_limit.as_slice(), b"\n"].concat();
+        assert!(validate_frame_payload(&exact_frame).is_ok());
     }
 }

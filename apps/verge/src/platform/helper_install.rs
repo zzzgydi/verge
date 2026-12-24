@@ -101,8 +101,15 @@ pub fn discover_bundled_helper(resources: &Path) -> Result<HelperBundle, AppErro
 
 /// 允许连接 helper 的 UID 取当前真实用户。
 pub fn current_uid() -> u32 {
-    // SAFETY: getuid has no preconditions.
-    unsafe { libc::getuid() }
+    #[cfg(unix)]
+    {
+        // SAFETY: getuid has no preconditions.
+        unsafe { libc::getuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
 }
 
 /// 安装器：全部特权动作经注入的 runner 执行（osascript 提权）。
@@ -230,6 +237,24 @@ fn normalize_sha256_hex(raw: &str) -> Result<String, AppError> {
 
 fn verify_bundle_source(bundle: &HelperBundle) -> Result<String, AppError> {
     let expected = normalize_sha256_hex(&bundle.expected_sha256)?;
+    let metadata = fs::symlink_metadata(&bundle.binary).map_err(|error| {
+        AppError::new(
+            ErrorCode::PlatformFailed,
+            format!(
+                "cannot inspect bundled helper {}: {error}",
+                bundle.binary.display()
+            ),
+        )
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!(
+                "bundled helper {} must be a regular file, not a symlink",
+                bundle.binary.display()
+            ),
+        ));
+    }
     let bytes = fs::read(&bundle.binary).map_err(|error| {
         AppError::new(
             ErrorCode::PlatformFailed,
@@ -250,7 +275,11 @@ fn verify_bundle_source(bundle: &HelperBundle) -> Result<String, AppError> {
 }
 
 /// 在单条提权脚本内用安全单引号字面量直接写出 LaunchDaemon plist，不经过用户可写暂存目录。
-fn plist_write_command(helper: &Path, plist: &Path, uid: u32) -> Result<String, AppError> {
+fn plist_write_command(
+    helper: &Path,
+    target_shell_expr: &str,
+    uid: u32,
+) -> Result<String, AppError> {
     let uid_text = uid.to_string();
     if uid_text.is_empty() || !uid_text.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(AppError::new(
@@ -272,50 +301,114 @@ fn plist_write_command(helper: &Path, plist: &Path, uid: u32) -> Result<String, 
         }
         quoted_lines.push(format!("'{line}'"));
     }
-    let quoted_plist = shell_quote(plist)?;
     Ok(format!(
-        "/usr/bin/printf '%s\\n' {} > {quoted_plist}",
+        "/usr/bin/printf '%s\\n' {} > {target_shell_expr}",
         quoted_lines.join(" ")
     ))
 }
 
+fn validate_directory_command(quoted_dir: &str, check_root_owner: bool) -> String {
+    let mut checks = vec![
+        format!("[ ! -L {quoted_dir} ]"),
+        format!("( [ -d {quoted_dir} ] || /bin/mkdir -p -m 755 {quoted_dir} )"),
+        format!("[ -d {quoted_dir} ]"),
+        format!("[ ! -L {quoted_dir} ]"),
+    ];
+    if check_root_owner {
+        checks.push(format!(
+            "[ \"$(/usr/bin/stat -f '%u' {quoted_dir})\" -eq 0 ]"
+        ));
+    }
+    checks.push(format!(
+        "[ \"$((0$(/usr/bin/stat -f '%Lp' {quoted_dir}) & 022))\" -eq 0 ]"
+    ));
+    checks.join(" && ")
+}
+
 /// 原子安装脚本：固定命令模板，路径参数经 `shell_quote` 校验后单引号包裹。
-/// 在单次管理员授权内依次清理残留、拷贝二进制、设置 root:wheel 0755 权限、
-/// 由 root 用 `/usr/bin/shasum -a 256` 复核已落盘文件摘要、直接内联写入 plist、
-/// bootstrap + kickstart；任一安装步骤失败时在同一特权会话内删除落盘文件并退出非零。
+/// 在单次管理员授权内依次校验目标目录、在同卷 root 独占 0700 暂存目录以纯字节流写入
+/// 新建普通文件（拒绝 symlink、不继承源 ACL/xattr）、设置 root:wheel 0755 并清除 ACL/xattr、
+/// 先在暂存目录内执行 `/usr/bin/shasum -a 256` 复核摘要（不通过立即退出，不破坏已有生产文件）、
+/// 在暂存目录内联写出 0644 plist，最后通过原子 `mv -f` 发布并执行 launchctl 重载。
 fn install_script(
     layout: &HelperInstallLayout,
     source: &Path,
     expected_sha256: &str,
     uid: u32,
 ) -> Result<String, AppError> {
+    build_install_script(layout, source, expected_sha256, uid, true)
+}
+
+fn build_install_script(
+    layout: &HelperInstallLayout,
+    source: &Path,
+    expected_sha256: &str,
+    uid: u32,
+    privileged: bool,
+) -> Result<String, AppError> {
     let expected = normalize_sha256_hex(expected_sha256)?;
     let helper = layout.helper_binary();
     let plist = layout.daemon_plist();
+    let staging_template = layout.install_dir.join(".verge-install.XXXXXX");
     let quoted_install_dir = shell_quote(&layout.install_dir)?;
     let quoted_daemons_dir = shell_quote(&layout.daemons_dir)?;
+    let quoted_staging_template = shell_quote(&staging_template)?;
     let quoted_source = shell_quote(source)?;
     let quoted_helper = shell_quote(&helper)?;
     let quoted_plist = shell_quote(&plist)?;
-    let write_plist = plist_write_command(&helper, &plist, uid)?;
-    let install_steps = [
-        format!("/bin/mkdir -p {quoted_install_dir}"),
-        format!("/bin/mkdir -p {quoted_daemons_dir}"),
-        format!("/usr/bin/ditto {quoted_source} {quoted_helper}"),
-        format!("/usr/sbin/chown root:wheel {quoted_helper}"),
-        format!("/bin/chmod 755 {quoted_helper}"),
+    let write_staged_plist = plist_write_command(&helper, "\"$STAGING/verge-helper.plist\"", uid)?;
+    let mut steps = vec![
+        validate_directory_command(&quoted_install_dir, privileged),
+        validate_directory_command(&quoted_daemons_dir, privileged),
+        format!("[ -f {quoted_source} ]"),
+        format!("[ ! -L {quoted_source} ]"),
+        "umask 077".to_owned(),
+        format!("STAGING=\"$(/usr/bin/mktemp -d {quoted_staging_template})\""),
+        "/bin/chmod 0700 \"$STAGING\"".to_owned(),
+        "/bin/chmod -N \"$STAGING\"".to_owned(),
+    ];
+    if privileged {
+        steps.push("/usr/sbin/chown root:wheel \"$STAGING\"".to_owned());
+    }
+    steps.push(format!(
+        "/bin/cat < {quoted_source} > \"$STAGING/verge-helper\""
+    ));
+    if privileged {
+        steps.push("/usr/sbin/chown root:wheel \"$STAGING/verge-helper\"".to_owned());
+    }
+    steps.extend([
+        "/bin/chmod 0755 \"$STAGING/verge-helper\"".to_owned(),
+        "/bin/chmod -N \"$STAGING/verge-helper\"".to_owned(),
+        "[ -z \"$(/bin/ls -led \"$STAGING/verge-helper\" | /usr/bin/sed '1d')\" ]".to_owned(),
+        "/usr/bin/xattr -c \"$STAGING/verge-helper\"".to_owned(),
         format!(
-            "[ \"$(/usr/bin/shasum -a 256 {quoted_helper} | /usr/bin/cut -d ' ' -f 1)\" = '{expected}' ]"
+            "[ \"$(/usr/bin/shasum -a 256 \"$STAGING/verge-helper\" | /usr/bin/cut -d ' ' -f 1)\" = '{expected}' ]"
         ),
-        write_plist,
-        format!("/usr/sbin/chown root:wheel {quoted_plist}"),
-        format!("/bin/chmod 644 {quoted_plist}"),
-        format!("/bin/launchctl bootstrap system {quoted_plist}"),
-        format!("/bin/launchctl kickstart -k system/{HELPER_LABEL}"),
-    ]
-    .join(" && ");
+        write_staged_plist,
+    ]);
+    if privileged {
+        steps.push("/usr/sbin/chown root:wheel \"$STAGING/verge-helper.plist\"".to_owned());
+    }
+    steps.extend([
+        "/bin/chmod 0644 \"$STAGING/verge-helper.plist\"".to_owned(),
+        "/bin/chmod -N \"$STAGING/verge-helper.plist\"".to_owned(),
+        "[ -z \"$(/bin/ls -led \"$STAGING/verge-helper.plist\" | /usr/bin/sed '1d')\" ]".to_owned(),
+        "/usr/bin/xattr -c \"$STAGING/verge-helper.plist\"".to_owned(),
+        format!("[ ! -d {quoted_helper} ]"),
+        format!("[ ! -d {quoted_plist} ]"),
+        format!("/bin/mv -f \"$STAGING/verge-helper\" {quoted_helper}"),
+        format!("/bin/mv -f \"$STAGING/verge-helper.plist\" {quoted_plist}"),
+    ]);
+    if privileged {
+        steps.extend([
+            format!("(/bin/launchctl bootout system/{HELPER_LABEL} || true)"),
+            format!("/bin/launchctl bootstrap system {quoted_plist}"),
+            format!("/bin/launchctl kickstart -k system/{HELPER_LABEL}"),
+        ]);
+    }
     Ok(format!(
-        "/bin/launchctl bootout system/{HELPER_LABEL} || true; /bin/rm -f {quoted_plist} && /bin/rm -f {quoted_helper} && {{ {install_steps}; }} || {{ rc=$?; /bin/launchctl bootout system/{HELPER_LABEL} || true; /bin/rm -f {quoted_plist} {quoted_helper} || true; exit $rc; }}"
+        "STAGING=\"\"; trap 'rc=$?; [ -n \"$STAGING\" ] && /bin/rm -rf \"$STAGING\"; exit $rc' EXIT; {}",
+        steps.join(" && ")
     ))
 }
 
@@ -487,7 +580,7 @@ pub fn shell_quote(path: &Path) -> Result<String, AppError> {
     Ok(format!("'{value}'"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::{
         collections::VecDeque,
@@ -604,52 +697,125 @@ mod tests {
         let install = &scripts[0];
         assert!(install.starts_with("do shell script \""));
         assert!(install.ends_with("\" with administrator privileges"));
-        let helper = layout_in(&dir).helper_binary();
-        let plist = layout_in(&dir).daemon_plist();
+        let layout = layout_in(&dir);
+        let helper = layout.helper_binary();
+        let plist = layout.daemon_plist();
+        let raw_script =
+            install_script(&layout, &bundle.binary, &bundle.expected_sha256, 501).unwrap();
+        assert!(
+            !raw_script.contains("ditto"),
+            "install script must never invoke ditto"
+        );
+        assert!(!install.contains("ditto"));
+        assert!(
+            !raw_script.contains("chmod -N \"$STAGING/verge-helper\" || true"),
+            "install script must not ignore chmod -N failures"
+        );
+        assert!(
+            !raw_script.contains("chmod -N \"$STAGING/verge-helper.plist\" || true"),
+            "install script must not ignore chmod -N failures on plist"
+        );
         for fragment in [
-            format!("/bin/launchctl bootout system/{HELPER_LABEL} || true;"),
-            format!("/bin/rm -f '{}'", plist.display()),
-            format!("/bin/rm -f '{}'", helper.display()),
-            format!("/bin/mkdir -p '{}'", layout_in(&dir).install_dir.display()),
-            format!("/bin/mkdir -p '{}'", layout_in(&dir).daemons_dir.display()),
-            format!("ditto '{}' '{}'", bundle.binary.display(), helper.display()),
-            format!("/usr/sbin/chown root:wheel '{}'", helper.display()),
-            format!("/bin/chmod 755 '{}'", helper.display()),
+            "trap 'rc=$?; [ -n \"$STAGING\" ] && /bin/rm -rf \"$STAGING\"; exit $rc' EXIT;"
+                .to_owned(),
+            format!("[ ! -L '{}' ]", layout.install_dir.display()),
+            format!("[ ! -L '{}' ]", layout.daemons_dir.display()),
+            format!("/usr/bin/stat -f '%u' '{}'", layout.install_dir.display()),
+            format!("/usr/bin/stat -f '%Lp' '{}'", layout.install_dir.display()),
+            format!("/usr/bin/stat -f '%u' '{}'", layout.daemons_dir.display()),
+            format!("/usr/bin/stat -f '%Lp' '{}'", layout.daemons_dir.display()),
             format!(
-                "/usr/bin/shasum -a 256 '{}' | /usr/bin/cut -d ' ' -f 1",
-                helper.display()
+                "[ -f '{}' ] && [ ! -L '{}' ]",
+                bundle.binary.display(),
+                bundle.binary.display()
             ),
+            format!(
+                "/usr/bin/mktemp -d '{}/.verge-install.XXXXXX'",
+                layout.install_dir.display()
+            ),
+            "/bin/chmod 0700 \"$STAGING\"".to_owned(),
+            "/bin/chmod -N \"$STAGING\"".to_owned(),
+            format!(
+                "/bin/cat < '{}' > \"$STAGING/verge-helper\"",
+                bundle.binary.display()
+            ),
+            "/usr/sbin/chown root:wheel \"$STAGING/verge-helper\"".to_owned(),
+            "/bin/chmod 0755 \"$STAGING/verge-helper\"".to_owned(),
+            "/bin/chmod -N \"$STAGING/verge-helper\"".to_owned(),
+            "[ -z \"$(/bin/ls -led \"$STAGING/verge-helper\" | /usr/bin/sed '1d')\" ]".to_owned(),
+            "/usr/bin/xattr -c \"$STAGING/verge-helper\"".to_owned(),
+            "/usr/bin/shasum -a 256 \"$STAGING/verge-helper\" | /usr/bin/cut -d ' ' -f 1"
+                .to_owned(),
             format!("'{}'", bundle.expected_sha256),
-            "/usr/bin/printf '%s\\\\n'".to_owned(),
+            "/usr/bin/printf '%s\\n'".to_owned(),
             format!("<string>{HELPER_LABEL}</string>"),
             format!("<string>{HELPER_SOCKET_PATH}</string>"),
             format!("<string>{}</string>", helper.display()),
             "<string>501</string>".to_owned(),
-            format!("> '{}'", plist.display()),
-            format!("/bin/chmod 644 '{}'", plist.display()),
+            "> \"$STAGING/verge-helper.plist\"".to_owned(),
+            "/usr/sbin/chown root:wheel \"$STAGING/verge-helper.plist\"".to_owned(),
+            "/bin/chmod 0644 \"$STAGING/verge-helper.plist\"".to_owned(),
+            "/bin/chmod -N \"$STAGING/verge-helper.plist\"".to_owned(),
+            "[ -z \"$(/bin/ls -led \"$STAGING/verge-helper.plist\" | /usr/bin/sed '1d')\" ]"
+                .to_owned(),
+            format!(
+                "/bin/mv -f \"$STAGING/verge-helper\" '{}'",
+                helper.display()
+            ),
+            format!(
+                "/bin/mv -f \"$STAGING/verge-helper.plist\" '{}'",
+                plist.display()
+            ),
+            format!("(/bin/launchctl bootout system/{HELPER_LABEL} || true)"),
             format!("/bin/launchctl bootstrap system '{}'", plist.display()),
             format!("/bin/launchctl kickstart -k system/{HELPER_LABEL}"),
-            "|| { rc=$?;".to_owned(),
         ] {
             assert!(
-                install.contains(&fragment),
+                raw_script.contains(&fragment),
                 "install script misses {fragment}"
             );
         }
-        // 落盘后 SHA-256 校验必须位于 chmod 755 之后、launchctl bootstrap 之前，彻底消除 TOCTOU。
-        let chmod_pos = install
-            .find(&format!("/bin/chmod 755 '{}'", helper.display()))
+        // 校验必须在暂存目录内完成，且严格先于原子 mv 发布与 launchctl 重载。
+        let cat_pos = raw_script.find("/bin/cat <").unwrap();
+        let chmod_pos = raw_script
+            .find("/bin/chmod 0755 \"$STAGING/verge-helper\"")
             .unwrap();
-        let shasum_pos = install.find("/usr/bin/shasum -a 256").unwrap();
-        let plist_pos = install.find("/usr/bin/printf").unwrap();
-        let bootstrap_pos = install.find("/bin/launchctl bootstrap system").unwrap();
-        assert!(chmod_pos < shasum_pos && shasum_pos < plist_pos && plist_pos < bootstrap_pos);
+        let xattr_pos = raw_script
+            .find("/usr/bin/xattr -c \"$STAGING/verge-helper\"")
+            .unwrap();
+        let shasum_pos = raw_script.find("/usr/bin/shasum -a 256").unwrap();
+        let mv_helper_pos = raw_script
+            .find(&format!(
+                "/bin/mv -f \"$STAGING/verge-helper\" '{}'",
+                helper.display()
+            ))
+            .unwrap();
+        let mv_plist_pos = raw_script
+            .find(&format!(
+                "/bin/mv -f \"$STAGING/verge-helper.plist\" '{}'",
+                plist.display()
+            ))
+            .unwrap();
+        let bootout_pos = raw_script.find("/bin/launchctl bootout").unwrap();
+        let bootstrap_pos = raw_script.find("/bin/launchctl bootstrap system").unwrap();
+        assert!(
+            cat_pos < chmod_pos
+                && chmod_pos < xattr_pos
+                && xattr_pos < shasum_pos
+                && shasum_pos < mv_helper_pos
+                && mv_helper_pos < mv_plist_pos
+                && mv_plist_pos < bootout_pos
+                && bootout_pos < bootstrap_pos
+        );
         // 绝不向用户可写目录写入任何暂存 plist。
         assert!(!dir.0.join("staging").exists());
     }
 
     #[test]
-    fn post_install_shasum_and_inline_plist_script_executes_and_rolls_back_on_mismatch() {
+    #[cfg(target_os = "macos")]
+    fn staged_install_verifies_before_atomic_publish_and_preserves_existing_files_on_failure() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
         let dir = TestDir::new();
         let layout = layout_in(&dir);
         let helper = layout.helper_binary();
@@ -658,40 +824,114 @@ mod tests {
         fs::write(&source, b"authentic-helper-bytes").unwrap();
         let expected = hex::encode(Sha256::digest(b"authentic-helper-bytes"));
 
-        let quoted_install_dir = shell_quote(&layout.install_dir).unwrap();
-        let quoted_daemons_dir = shell_quote(&layout.daemons_dir).unwrap();
-        let quoted_source = shell_quote(&source).unwrap();
-        let quoted_helper = shell_quote(&helper).unwrap();
-        let quoted_plist = shell_quote(&plist).unwrap();
-        let write_plist = plist_write_command(&helper, &plist, 501).unwrap();
+        let has_leftover_staging = || {
+            fs::read_dir(&layout.install_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".verge-install.")
+                })
+        };
 
-        // 1) 匹配摘要：落盘校验通过并直接写出完整合法 plist。
-        let ok_script = format!(
-            "{{ /bin/mkdir -p {quoted_install_dir} && /bin/mkdir -p {quoted_daemons_dir} && /usr/bin/ditto {quoted_source} {quoted_helper} && /bin/chmod 755 {quoted_helper} && [ \"$(/usr/bin/shasum -a 256 {quoted_helper} | /usr/bin/cut -d ' ' -f 1)\" = '{expected}' ] && {write_plist}; }} || {{ rc=$?; /bin/rm -f {quoted_plist} {quoted_helper} || true; exit $rc; }}"
-        );
+        // 1) 匹配摘要：在私有暂存目录校验通过后原子发布二进制与 plist，且退出时清掉暂存目录。
+        let ok_script = build_install_script(&layout, &source, &expected, 501, false).unwrap();
         let status = std::process::Command::new("/bin/sh")
             .args(["-c", &ok_script])
             .status()
             .unwrap();
         assert!(status.success());
+        assert_eq!(fs::read(&helper).unwrap(), b"authentic-helper-bytes");
+        assert_eq!(
+            fs::metadata(&helper).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(&plist).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
         let written = fs::read_to_string(&plist).unwrap();
         assert_eq!(
             written,
             daemon_plist(&helper, Path::new(HELPER_SOCKET_PATH), 501).unwrap()
         );
+        assert!(!has_leftover_staging());
 
-        // 2) 摘要不一致（模拟 TOCTOU 篡改）：立即删除已拷贝二进制与 plist 并返回非零。
+        // 2) 摘要不一致（模拟 TOCTOU 篡改）：立即失败且绝不覆盖或破坏已有生产二进制与 plist。
         fs::write(&source, b"tampered-helper-bytes").unwrap();
-        let bad_script = format!(
-            "{{ /bin/rm -f {quoted_plist} {quoted_helper} && /usr/bin/ditto {quoted_source} {quoted_helper} && /bin/chmod 755 {quoted_helper} && [ \"$(/usr/bin/shasum -a 256 {quoted_helper} | /usr/bin/cut -d ' ' -f 1)\" = '{expected}' ] && {write_plist}; }} || {{ rc=$?; /bin/rm -f {quoted_plist} {quoted_helper} || true; exit $rc; }}"
-        );
+        let bad_script = build_install_script(&layout, &source, &expected, 501, false).unwrap();
         let bad_status = std::process::Command::new("/bin/sh")
             .args(["-c", &bad_script])
             .status()
             .unwrap();
         assert!(!bad_status.success());
-        assert!(!helper.exists(), "mismatched binary must be removed");
-        assert!(!plist.exists(), "plist must not be left behind on mismatch");
+        assert_eq!(
+            fs::read(&helper).unwrap(),
+            b"authentic-helper-bytes",
+            "existing helper binary must remain intact on digest mismatch"
+        );
+        assert_eq!(
+            fs::read_to_string(&plist).unwrap(),
+            written,
+            "existing plist must remain intact on digest mismatch"
+        );
+        assert!(!has_leftover_staging());
+
+        // 3) 符号链接来源（模拟提权后被替换为 symlink）：拒绝执行且保留已有生产文件。
+        let real_target = dir.0.join("symlink-target");
+        fs::write(&real_target, b"authentic-helper-bytes").unwrap();
+        let symlink_source = dir.0.join("verge-helper-link");
+        symlink(&real_target, &symlink_source).unwrap();
+        let symlink_script =
+            build_install_script(&layout, &symlink_source, &expected, 501, false).unwrap();
+        let symlink_status = std::process::Command::new("/bin/sh")
+            .args(["-c", &symlink_script])
+            .status()
+            .unwrap();
+        assert!(!symlink_status.success());
+        assert_eq!(fs::read(&helper).unwrap(), b"authentic-helper-bytes");
+        assert_eq!(fs::read_to_string(&plist).unwrap(), written);
+        assert!(!has_leftover_staging());
+
+        // 4) 目标目录被授予组写权限（0775）：拒绝安装且不破坏已有文件。
+        fs::set_permissions(&layout.daemons_dir, fs::Permissions::from_mode(0o775)).unwrap();
+        fs::write(&source, b"authentic-helper-bytes").unwrap();
+        let writable_dir_script =
+            build_install_script(&layout, &source, &expected, 501, false).unwrap();
+        let writable_status = std::process::Command::new("/bin/sh")
+            .args(["-c", &writable_dir_script])
+            .status()
+            .unwrap();
+        assert!(!writable_status.success());
+        assert_eq!(fs::read(&helper).unwrap(), b"authentic-helper-bytes");
+        assert_eq!(fs::read_to_string(&plist).unwrap(), written);
+        assert!(!has_leftover_staging());
+    }
+
+    #[test]
+    fn install_rejects_symlink_source_before_any_privileged_call() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TestDir::new();
+        let target = dir.0.join("real-helper");
+        fs::write(&target, b"verge-helper-binary").unwrap();
+        let link = dir.0.join("verge-helper-symlink");
+        symlink(&target, &link).unwrap();
+        let bundle = HelperBundle {
+            binary: link,
+            expected_sha256: hex::encode(Sha256::digest(b"verge-helper-binary")),
+        };
+        let mut installer = make_installer(FakeRunner::default(), &dir);
+
+        let error = installer.install(&bundle).unwrap_err();
+
+        assert_eq!(error.code, ErrorCode::ValidationFailed);
+        assert!(error.message.contains("symlink"));
+        assert!(installer.runner.calls.is_empty());
     }
 
     #[test]

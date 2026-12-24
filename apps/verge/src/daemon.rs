@@ -1567,17 +1567,31 @@ impl Backend {
     fn helper_status(&self) -> crate::domain::HelperStatus {
         let client = MacHelperClient::new(&self.config.helper_socket);
         match client.status() {
-            status @ crate::domain::HelperStatus::Ready { .. } => match client.capabilities() {
-                Ok(c)
-                    if c.protocol_version == verge_helper_protocol::PROTOCOL_VERSION
-                        && c.tun_fd_lease =>
-                {
-                    status
+            status @ crate::domain::HelperStatus::Ready { protocol_version }
+                if protocol_version == verge_helper_protocol::PROTOCOL_VERSION =>
+            {
+                match client.capabilities() {
+                    Ok(c)
+                        if c.protocol_version == verge_helper_protocol::PROTOCOL_VERSION
+                            && c.tun_fd_lease =>
+                    {
+                        status
+                    }
+                    _ => crate::domain::HelperStatus::Incompatible {
+                        message:
+                            "Repair the helper to upgrade protocol and enable TUN descriptor leases"
+                                .into(),
+                    },
                 }
-                _ => crate::domain::HelperStatus::Incompatible {
-                    message: "Repair the helper to enable TUN descriptor leases".into(),
-                },
-            },
+            }
+            crate::domain::HelperStatus::Ready { protocol_version } => {
+                crate::domain::HelperStatus::Incompatible {
+                    message: format!(
+                        "helper protocol version {protocol_version} is outdated (expected {}); repair to upgrade",
+                        verge_helper_protocol::PROTOCOL_VERSION
+                    ),
+                }
+            }
             status => status,
         }
     }
@@ -1585,7 +1599,10 @@ impl Backend {
     /// 安装/修复特权 helper：只在非就绪状态时执行；非 .app 运行给可读错误。
     /// 安装本身即“清残留 + 重装”，覆盖 NotInstalled 与 Incompatible 两种修复路径。
     fn install_helper(&mut self) -> Result<crate::domain::HelperStatus, AppError> {
-        if let status @ crate::domain::HelperStatus::Ready { .. } = self.helper_status() {
+        if let status @ crate::domain::HelperStatus::Ready { protocol_version } =
+            self.helper_status()
+            && protocol_version == verge_helper_protocol::PROTOCOL_VERSION
+        {
             return Ok(status);
         }
         let resources = platform_bundled_resources().ok_or_else(|| {
@@ -5363,6 +5380,49 @@ mod tests {
             status.output,
             AppCommandOutput::HelperStatus(crate::domain::HelperStatus::NotInstalled)
         ));
+        let _ = fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn v1_helper_is_reported_incompatible_and_install_helper_does_not_skip_reinstall() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            os::unix::net::UnixListener,
+        };
+
+        let (mut backend, data_dir) = test_backend("helper-v1-incompatible");
+        let socket = PathBuf::from(format!("/tmp/verge-helper-v1-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                BufReader::new(&stream).read_line(&mut request).unwrap();
+                let response = verge_helper_protocol::HelperResponse::Error {
+                    code: "protocol_mismatch".into(),
+                    message: "helper protocol version is 1".into(),
+                };
+                serde_json::to_writer(&mut stream, &response).unwrap();
+                stream.write_all(b"\n").unwrap();
+            }
+        });
+        backend.config.helper_socket = socket.clone();
+
+        assert!(matches!(
+            backend.helper_status(),
+            crate::domain::HelperStatus::Incompatible { .. }
+        ));
+        // Must NOT short-circuit as Ready; proceeds to reinstall check (fails outside Verge.app).
+        let error = backend
+            .execute_profile(AppCommand::InstallHelper)
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::PlatformFailed);
+        assert!(error.message.contains("packaged Verge.app"));
+
+        server.join().unwrap();
+        let _ = fs::remove_file(&socket);
         let _ = fs::remove_dir_all(data_dir);
     }
 

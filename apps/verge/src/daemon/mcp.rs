@@ -4309,16 +4309,28 @@ fn select_fastest_candidate_blocking(
 fn probe_helper_status(socket: &std::path::Path) -> HelperStatus {
     let client = super::MacHelperClient::new(socket);
     match client.status() {
-        status @ HelperStatus::Ready { .. } => match client.capabilities() {
-            Ok(c)
-                if c.protocol_version == verge_helper_protocol::PROTOCOL_VERSION
-                    && c.tun_fd_lease =>
-            {
-                status
+        status @ HelperStatus::Ready { protocol_version }
+            if protocol_version == verge_helper_protocol::PROTOCOL_VERSION =>
+        {
+            match client.capabilities() {
+                Ok(c)
+                    if c.protocol_version == verge_helper_protocol::PROTOCOL_VERSION
+                        && c.tun_fd_lease =>
+                {
+                    status
+                }
+                _ => HelperStatus::Incompatible {
+                    message:
+                        "Repair the helper to upgrade protocol and enable TUN descriptor leases"
+                            .into(),
+                },
             }
-            _ => HelperStatus::Incompatible {
-                message: "Repair the helper to enable TUN descriptor leases".into(),
-            },
+        }
+        HelperStatus::Ready { protocol_version } => HelperStatus::Incompatible {
+            message: format!(
+                "helper protocol version {protocol_version} is outdated (expected {}); repair to upgrade",
+                verge_helper_protocol::PROTOCOL_VERSION
+            ),
         },
         status => status,
     }

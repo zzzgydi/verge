@@ -14,7 +14,7 @@ use system_configuration_sys::dynamic_store::{
 
 pub(super) struct DnsLease(SCDynamicStoreRef);
 impl DnsLease {
-    pub fn activate(device: &str) -> Result<Self, HelperFailure> {
+    pub fn activate(device: &str, lease_id: u64) -> Result<Self, HelperFailure> {
         let name = CFString::new("Verge TUN DNS lease");
         // SAFETY: no callback/context, borrowed CF arguments remain alive for the call.
         let store = unsafe {
@@ -33,7 +33,7 @@ impl DnsLease {
         }
         let lease = Self(store);
         let key = CFString::new(&format!(
-            "State:/Network/Service/com.zzzgydi.verge.{device}/DNS"
+            "State:/Network/Service/com.zzzgydi.verge.{device}.{lease_id}/DNS"
         ));
         let value = resolver();
         // This API refuses existing keys; it never overwrites another session's DNS.
