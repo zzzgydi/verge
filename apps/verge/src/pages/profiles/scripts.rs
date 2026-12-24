@@ -118,8 +118,8 @@ impl MainView {
             return;
         }
         self.stash_active_editor_draft(cx);
-        self.profiles_page.yaml_loaded_baseline = None;
-        self.profiles_page.merge_loaded_baseline = None;
+        self.reset_inline_yaml_baseline();
+        self.reset_inline_merge_baseline();
         match &scope {
             Some(id) => {
                 self.profiles_page.target = Some(super::ProfileInspectTarget::Profile(id.clone()));

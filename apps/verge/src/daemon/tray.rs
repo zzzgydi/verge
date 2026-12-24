@@ -258,12 +258,50 @@ pub(super) fn execute(
     match result {
         Ok(state) => state,
         Err(error) => {
-            backend.log_app("error", format!("托盘操作失败: {}", error.message));
-            std::thread::spawn(move || {
-                let _ = crate::platform::MacNotifier::new(ProcessRunner)
-                    .notify("Verge", &error.message);
-            });
+            notify_error(backend, &error);
             None
+        }
+    }
+}
+
+pub(super) fn notify_error(backend: &mut Backend, error: &AppError) {
+    backend.log_app("error", format!("托盘操作失败: {}", error.message));
+    let message = error.message.clone();
+    std::thread::spawn(move || {
+        let _ = crate::platform::MacNotifier::new(ProcessRunner).notify("Verge", &message);
+    });
+}
+
+pub(super) fn finish_profile_update(
+    backend: &mut Backend,
+    server: &IpcServer,
+    id: crate::domain::ProfileId,
+    result: Result<AppCommandResult, AppError>,
+) {
+    let error = result.as_ref().err().cloned();
+    send_response(
+        server,
+        UiResponse::Profile {
+            request: AppCommand::UpdateRemoteProfile { id },
+            result,
+        },
+    );
+    if let Some(error) = error {
+        notify_error(backend, &error);
+        return;
+    }
+    for command in [AppCommand::ListProfiles, AppCommand::GetRuntimeSettings] {
+        send_response(server, backend.execute(UiRequest::Profile(command)));
+    }
+    if server.primary().is_some() {
+        for command in [
+            RuntimeCommand::GetMode,
+            RuntimeCommand::ListProxyGroups,
+            RuntimeCommand::ListRules,
+        ] {
+            let mut response = backend.execute(UiRequest::Runtime(command));
+            backend.order_proxy_groups(&mut response);
+            send_response(server, response);
         }
     }
 }

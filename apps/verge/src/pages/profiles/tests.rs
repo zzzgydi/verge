@@ -1827,3 +1827,74 @@ fn navigating_to_profiles_preloads_global_merge_status_before_opening_editor(
         assert!(!super::global_merge_active(v));
     });
 }
+
+#[gpui_kit::test]
+fn cached_editor_dirty_tracks_large_multi_chunk_rope_edits_without_stale_state(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (view, rx, cx) = setup(cx);
+    let id = ProfileId::parse("large-sub").unwrap();
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = crate::ui::Page::Profiles;
+            v.state.selected_profile = Some(id.clone());
+            v.state.profiles = vec![
+                Profile::new(
+                    id.clone(),
+                    "Large Sub",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    0,
+                    None,
+                )
+                .unwrap(),
+            ];
+            cx.notify();
+        });
+    });
+    let baseline = "proxies:\n".to_owned() + &"  - { name: n, type: direct }\n".repeat(4000);
+    cx.update(|window, cx| view.update(cx, |v, cx| v.open_inline_yaml(id.clone(), window, cx)));
+    let req = rx.try_recv().unwrap();
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            deliver(
+                v,
+                response(
+                    &req,
+                    Ok(AppCommandOutput::ProfileYaml {
+                        id: id.clone(),
+                        yaml: baseline.clone(),
+                    }),
+                ),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(!view.read(cx).is_inline_yaml_dirty(&id, cx));
+    });
+
+    let mut edited = baseline.clone();
+    edited.push_str("mode: rule\n");
+    cx.update(|window, cx| {
+        let editor = view.read(cx).yaml_editor.clone();
+        editor.update(cx, |ed, cx| ed.set_value(edited.clone(), window, cx));
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(view.read(cx).is_inline_yaml_dirty(&id, cx));
+    });
+
+    // Reverting to baseline clears cached dirty state.
+    cx.update(|window, cx| {
+        let editor = view.read(cx).yaml_editor.clone();
+        editor.update(cx, |ed, cx| ed.set_value(baseline.clone(), window, cx));
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(!view.read(cx).is_inline_yaml_dirty(&id, cx));
+    });
+}

@@ -2346,6 +2346,29 @@ impl UpdateScheduler {
             .collect()
     }
 
+    pub fn claim_due_available(
+        &mut self,
+        store: &FileProfileStore,
+        now: i64,
+        trigger: UpdateTrigger,
+    ) -> Result<Vec<ProfileUpdateJob>, AppError> {
+        if trigger == UpdateTrigger::Manual {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "manual updates must claim a specific profile",
+            ));
+        }
+        let due = store
+            .due_updates(now)
+            .into_iter()
+            .filter(|profile| !self.in_flight.contains(&profile.id))
+            .cloned()
+            .collect::<Vec<_>>();
+        due.iter()
+            .map(|profile| self.claim(profile, trigger))
+            .collect()
+    }
+
     pub fn finish(&mut self, id: &ProfileId) {
         self.in_flight.remove(id);
     }
@@ -3784,5 +3807,49 @@ nameserver:
                 "DNS secret '{secret}' leaked: {redacted}"
             );
         }
+    }
+
+    #[test]
+    fn claim_due_available_skips_in_flight_without_leaking_claims() {
+        let dir = TestDir::new("claim-due-available");
+        let mut store = FileProfileStore::open(dir.0.clone()).unwrap();
+        for id in ["sub-a", "sub-b"] {
+            let profile = Profile::new(
+                ProfileId::parse(id).unwrap(),
+                id,
+                ProfileSource::Remote {
+                    url: format!("https://example.com/{id}.yaml"),
+                },
+                UpdatePolicy::Interval { seconds: 60 },
+                100,
+                None,
+            )
+            .unwrap();
+            store.import(profile, "mixed-port: 7890\n").unwrap();
+        }
+        let id_a = ProfileId::parse("sub-a").unwrap();
+        let id_b = ProfileId::parse("sub-b").unwrap();
+        let mut scheduler = UpdateScheduler::default();
+        let manual = scheduler.claim_manual(&store, &id_a).unwrap();
+        assert_eq!(manual.id, id_a);
+
+        let available = scheduler
+            .claim_due_available(&store, 200, UpdateTrigger::Scheduled)
+            .unwrap();
+        assert_eq!(available.len(), 1);
+        assert_eq!(available[0].id, id_b);
+
+        // Re-claiming while both are in flight returns empty instead of erroring.
+        let second = scheduler
+            .claim_due_available(&store, 200, UpdateTrigger::Scheduled)
+            .unwrap();
+        assert!(second.is_empty());
+
+        scheduler.finish(&id_a);
+        scheduler.finish(&id_b);
+        let after_finish = scheduler
+            .claim_due_available(&store, 200, UpdateTrigger::Scheduled)
+            .unwrap();
+        assert_eq!(after_finish.len(), 2);
     }
 }

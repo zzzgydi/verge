@@ -27,6 +27,8 @@ fn copy_editor_value(lang: Lang, editor: &Entity<EditorState>, window: &mut Wind
 
 impl MainView {
     fn begin_yaml_load(&mut self, id: ProfileId, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_inline_editor_dirty_subscriptions(cx);
+        self.profiles_page.yaml_dirty = false;
         self.script_editor = None;
         let lang = self.lang();
         self.sheet_state.update(cx, |state, cx| {
@@ -39,6 +41,7 @@ impl MainView {
         self.yaml_editor.update(cx, |editor, cx| {
             editor.set_value(tr(lang, "sheet.yaml.loading"), window, cx)
         });
+        self.refresh_inline_yaml_dirty(cx);
         self.load_profile_sheet(UiAction::LoadProfileYaml(id), window, cx);
     }
 
@@ -65,6 +68,7 @@ impl MainView {
             return;
         }
         self.stash_active_editor_draft(cx);
+        self.ensure_inline_editor_dirty_subscriptions(cx);
         self.profiles_page.target = Some(super::ProfileInspectTarget::Profile(id.clone()));
         self.profiles_page.subview = super::ProfileDetailSubview::Yaml;
         if let Some(draft) = self
@@ -74,7 +78,7 @@ impl MainView {
             .cloned()
         {
             self.script_editor = None;
-            self.profiles_page.merge_loaded_baseline = None;
+            self.reset_inline_merge_baseline();
             self.profiles_page.yaml_loaded_baseline = Some((id, draft.baseline));
             self.sheet_state.update(cx, |state, cx| {
                 *state = SheetState::default();
@@ -82,9 +86,10 @@ impl MainView {
             });
             self.yaml_editor
                 .update(cx, |editor, cx| editor.set_value(draft.content, window, cx));
+            self.refresh_inline_yaml_dirty(cx);
         } else {
-            self.profiles_page.yaml_loaded_baseline = None;
-            self.profiles_page.merge_loaded_baseline = None;
+            self.reset_inline_yaml_baseline();
+            self.reset_inline_merge_baseline();
             self.begin_yaml_load(id, window, cx);
         }
         cx.notify();
@@ -251,6 +256,7 @@ impl MainView {
                         .is_some_and(|(cur, _)| cur == id)
                     {
                         self.profiles_page.yaml_loaded_baseline = Some((id.clone(), yaml.clone()));
+                        self.refresh_inline_yaml_dirty(cx);
                     }
                 }
                 AppCommand::UpdateMergeConfig { yaml } => {
@@ -259,6 +265,7 @@ impl MainView {
                         .remove(&super::ProfileDraftKey::GlobalMerge);
                     if self.profiles_page.merge_loaded_baseline.is_some() {
                         self.profiles_page.merge_loaded_baseline = Some(yaml.clone());
+                        self.refresh_inline_merge_dirty(cx);
                     }
                 }
                 AppCommand::DeleteProfile { id } => {
@@ -291,6 +298,7 @@ impl MainView {
                 match result {
                     Ok(result) => {
                         if let AppCommandOutput::ProfileYaml { yaml, .. } = &result.output {
+                            self.ensure_inline_editor_dirty_subscriptions(cx);
                             self.sheet_state.update(cx, |state, cx| {
                                 state.pending_yaml = None;
                                 cx.notify();
@@ -300,6 +308,7 @@ impl MainView {
                             self.yaml_editor.update(cx, |editor, cx| {
                                 editor.set_value(yaml.clone(), window, cx)
                             });
+                            self.refresh_inline_yaml_dirty(cx);
                         }
                     }
                     Err(error) => self.fail_yaml_sheet(error, window, cx),
@@ -308,6 +317,7 @@ impl MainView {
             AppCommand::GetMergeConfig if self.sheet_state.read(cx).pending_merge => match result {
                 Ok(result) => {
                     if let AppCommandOutput::MergeConfigYaml { yaml } = &result.output {
+                        self.ensure_inline_editor_dirty_subscriptions(cx);
                         self.sheet_state.update(cx, |state, cx| {
                             state.pending_merge = false;
                             cx.notify();
@@ -315,6 +325,7 @@ impl MainView {
                         self.profiles_page.merge_loaded_baseline = Some(yaml.clone());
                         self.merge_editor
                             .update(cx, |editor, cx| editor.set_value(yaml.clone(), window, cx));
+                        self.refresh_inline_merge_dirty(cx);
                     }
                 }
                 Err(error) => self.fail_merge_sheet(error, window, cx),
@@ -372,6 +383,7 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reset_inline_yaml_baseline();
         self.sheet_state.update(cx, |state, cx| {
             state.pending_yaml = None;
             cx.notify();
@@ -383,9 +395,12 @@ impl MainView {
                 cx,
             )
         });
+        self.refresh_inline_yaml_dirty(cx);
     }
 
     fn begin_merge_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_inline_editor_dirty_subscriptions(cx);
+        self.profiles_page.merge_dirty = false;
         self.script_editor = None;
         let lang = self.lang();
         self.sheet_state.update(cx, |state, cx| {
@@ -398,6 +413,7 @@ impl MainView {
         self.merge_editor.update(cx, |editor, cx| {
             editor.set_value(tr(lang, "sheet.merge.loading"), window, cx)
         });
+        self.refresh_inline_merge_dirty(cx);
         self.load_profile_sheet(UiAction::LoadMergeConfig, window, cx);
     }
 
@@ -417,6 +433,7 @@ impl MainView {
             return;
         }
         self.stash_active_editor_draft(cx);
+        self.ensure_inline_editor_dirty_subscriptions(cx);
         self.profiles_page.target = Some(super::ProfileInspectTarget::GlobalMerge);
         self.profiles_page.subview = super::ProfileDetailSubview::Overview;
         if let Some(draft) = self
@@ -426,7 +443,7 @@ impl MainView {
             .cloned()
         {
             self.script_editor = None;
-            self.profiles_page.yaml_loaded_baseline = None;
+            self.reset_inline_yaml_baseline();
             self.profiles_page.merge_loaded_baseline = Some(draft.baseline);
             self.sheet_state.update(cx, |state, cx| {
                 *state = SheetState::default();
@@ -434,9 +451,10 @@ impl MainView {
             });
             self.merge_editor
                 .update(cx, |editor, cx| editor.set_value(draft.content, window, cx));
+            self.refresh_inline_merge_dirty(cx);
         } else {
-            self.profiles_page.yaml_loaded_baseline = None;
-            self.profiles_page.merge_loaded_baseline = None;
+            self.reset_inline_yaml_baseline();
+            self.reset_inline_merge_baseline();
             self.begin_merge_load(window, cx);
         }
         cx.notify();
@@ -580,6 +598,7 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reset_inline_merge_baseline();
         self.sheet_state.update(cx, |state, cx| {
             state.pending_merge = false;
             cx.notify();
@@ -591,6 +610,7 @@ impl MainView {
                 cx,
             )
         });
+        self.refresh_inline_merge_dirty(cx);
     }
 
     fn begin_merged_load(&mut self, id: ProfileId, window: &mut Window, cx: &mut Context<Self>) {
@@ -625,8 +645,8 @@ impl MainView {
             return;
         }
         self.stash_active_editor_draft(cx);
-        self.profiles_page.yaml_loaded_baseline = None;
-        self.profiles_page.merge_loaded_baseline = None;
+        self.reset_inline_yaml_baseline();
+        self.reset_inline_merge_baseline();
         self.profiles_page.target = Some(super::ProfileInspectTarget::Profile(id.clone()));
         self.profiles_page.subview = super::ProfileDetailSubview::Merged;
         self.begin_merged_load(id, window, cx);
@@ -761,8 +781,8 @@ impl MainView {
             return;
         }
         self.stash_active_editor_draft(cx);
-        self.profiles_page.yaml_loaded_baseline = None;
-        self.profiles_page.merge_loaded_baseline = None;
+        self.reset_inline_yaml_baseline();
+        self.reset_inline_merge_baseline();
         self.profiles_page.target = Some(super::ProfileInspectTarget::RuntimeConfig);
         self.profiles_page.subview = super::ProfileDetailSubview::Overview;
         self.begin_runtime_load(window, cx);

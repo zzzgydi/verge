@@ -38,7 +38,10 @@
 //! 显式触发最可控。新版启动失败的在线检测/自动回滚超出本期范围；数据目录
 //! 保留的 `previous/Verge.app` 是人工恢复兜底。
 
-use std::{fmt, fs, path::Path};
+use std::{
+    fmt, fs,
+    path::{Path, PathBuf},
+};
 
 use crate::domain::{AppError, AppUpdateStatus, ErrorCode};
 use crate::platform::{
@@ -355,6 +358,110 @@ pub struct AppUpdateOutcome {
     pub restart_required: bool,
 }
 
+/// 下载、校验并解压完成的候选应用包，等待主循环执行备份与替换。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StagedAppUpdate {
+    pub version: String,
+    pub staged_app: PathBuf,
+    pub download_dir: PathBuf,
+    pub extracted_dir: PathBuf,
+}
+
+/// 后台阶段：拉取最新 release、校验版本与 SHA-256、解压并通过深度签名与同源身份校验。
+pub fn stage_application_update<F, A, S>(
+    fetcher: &mut F,
+    archiver: &mut A,
+    signer: &mut S,
+    current_bundle: &Path,
+    staging_dir: &Path,
+) -> Result<StagedAppUpdate, AppError>
+where
+    F: ArtifactFetcher,
+    A: BundleArchiver,
+    S: CodeSignVerifier,
+{
+    let current_version = SemanticVersion::parse(&bundle_short_version(current_bundle)?)?;
+    let release = parse_latest_release(&fetcher.fetch(APP_RELEASE_API_URL)?)?;
+    if release.version <= current_version {
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            format!(
+                "the installed version {current_version} is already up to date (latest: {})",
+                release.version
+            ),
+        ));
+    }
+    let digest_text = fetcher.fetch(&release.sha256_url)?;
+    let expected_sha256 = parse_sha256_sidecar(&String::from_utf8_lossy(&digest_text))?;
+
+    let download_dir = staging_dir.join("download");
+    let extracted_dir = staging_dir.join("staged");
+    let archive = download_dir.join(APP_ASSET_NAME);
+    fs::create_dir_all(&download_dir).map_err(storage_error)?;
+    let bytes = fetcher.fetch(&release.asset_url)?;
+    fs::write(&archive, bytes).map_err(storage_error)?;
+    let actual_sha256 = hex::encode(Sha256::digest(&fs::read(&archive).map_err(storage_error)?));
+    if actual_sha256 != expected_sha256 {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!(
+                "update archive digest mismatch: expected {expected_sha256}, got {actual_sha256}"
+            ),
+        ));
+    }
+
+    archiver.remove_tree(&extracted_dir)?;
+    archiver.extract_zip(&archive, &extracted_dir)?;
+    let staged_app = extracted_dir.join(APP_BUNDLE_NAME);
+    validate_staged_bundle(&staged_app, &release.version)?;
+
+    signer.verify_bundle(&staged_app)?;
+    let staged_identity = signer.signing_identity(&staged_app)?;
+    let current_identity = signer.signing_identity(current_bundle)?;
+    if staged_identity != current_identity {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!(
+                "signing identity mismatch: update is signed as '{staged_identity}', current installation as '{current_identity}'"
+            ),
+        ));
+    }
+
+    Ok(StagedAppUpdate {
+        version: release.version.to_string(),
+        staged_app,
+        download_dir,
+        extracted_dir,
+    })
+}
+
+/// 提交阶段：备份当前 `.app` 到 `previous/`、原子替换并清理临时下载目录。
+pub fn install_staged_application_update<A, R>(
+    archiver: &mut A,
+    runner: &mut R,
+    current_bundle: &Path,
+    staging_dir: &Path,
+    staged: &StagedAppUpdate,
+    uid: u32,
+) -> Result<AppUpdateOutcome, AppError>
+where
+    A: BundleArchiver,
+    R: CommandRunner,
+{
+    let previous_dir = staging_dir.join("previous");
+    archiver.remove_tree(&previous_dir)?;
+    archiver.copy_tree(current_bundle, &previous_dir.join(APP_BUNDLE_NAME))?;
+
+    swap_bundle(archiver, runner, current_bundle, &staged.staged_app, uid)?;
+
+    archiver.remove_tree(&staged.download_dir)?;
+    archiver.remove_tree(&staged.extracted_dir)?;
+    Ok(AppUpdateOutcome {
+        version: staged.version.clone(),
+        restart_required: true,
+    })
+}
+
 /// 应用更新事务：下载 → 摘要校验 → 解压 → 结构/版本校验 → 签名深度校验与
 /// 同源身份比较 → 备份当前 .app → 原子替换。任何失败不破坏现有安装。
 ///
@@ -376,71 +483,8 @@ where
     S: CodeSignVerifier,
     R: CommandRunner,
 {
-    let current_version = SemanticVersion::parse(&bundle_short_version(current_bundle)?)?;
-    let release = parse_latest_release(&fetcher.fetch(APP_RELEASE_API_URL)?)?;
-    if release.version <= current_version {
-        return Err(AppError::new(
-            ErrorCode::Conflict,
-            format!(
-                "the installed version {current_version} is already up to date (latest: {})",
-                release.version
-            ),
-        ));
-    }
-    let digest_text = fetcher.fetch(&release.sha256_url)?;
-    let expected_sha256 = parse_sha256_sidecar(&String::from_utf8_lossy(&digest_text))?;
-
-    // 下载与摘要校验（先写文件再校验，失败时目标 .app 尚未被触碰）。
-    let download_dir = staging_dir.join("download");
-    let extracted_dir = staging_dir.join("staged");
-    let archive = download_dir.join(APP_ASSET_NAME);
-    fs::create_dir_all(&download_dir).map_err(storage_error)?;
-    let bytes = fetcher.fetch(&release.asset_url)?;
-    fs::write(&archive, bytes).map_err(storage_error)?;
-    let actual_sha256 = hex::encode(Sha256::digest(&fs::read(&archive).map_err(storage_error)?));
-    if actual_sha256 != expected_sha256 {
-        return Err(AppError::new(
-            ErrorCode::ValidationFailed,
-            format!(
-                "update archive digest mismatch: expected {expected_sha256}, got {actual_sha256}"
-            ),
-        ));
-    }
-
-    // 解压到 staged，并校验 bundle 结构与内嵌版本。
-    archiver.remove_tree(&extracted_dir)?;
-    archiver.extract_zip(&archive, &extracted_dir)?;
-    let staged_app = extracted_dir.join(APP_BUNDLE_NAME);
-    validate_staged_bundle(&staged_app, &release.version)?;
-
-    // 签名：深度校验候选 + 同源身份比较（ad-hoc 只替换 ad-hoc，正式签名同理）。
-    signer.verify_bundle(&staged_app)?;
-    let staged_identity = signer.signing_identity(&staged_app)?;
-    let current_identity = signer.signing_identity(current_bundle)?;
-    if staged_identity != current_identity {
-        return Err(AppError::new(
-            ErrorCode::ValidationFailed,
-            format!(
-                "signing identity mismatch: update is signed as '{staged_identity}', current installation as '{current_identity}'"
-            ),
-        ));
-    }
-
-    // 备份当前 .app 到数据目录 previous/（人工恢复兜底）。
-    let previous_dir = staging_dir.join("previous");
-    archiver.remove_tree(&previous_dir)?;
-    archiver.copy_tree(current_bundle, &previous_dir.join(APP_BUNDLE_NAME))?;
-
-    // 原子替换：可写直接 rename，不可写走管理员授权脚本（脚本自带回滚）。
-    swap_bundle(archiver, runner, current_bundle, &staged_app, uid)?;
-
-    // 清理下载与解压目录；previous/ 保留。
-    archiver.remove_tree(&download_dir)?;
-    archiver.remove_tree(&extracted_dir)?;
-    Ok(AppUpdateOutcome {
-        version: release.version.to_string(),
-        restart_required: true,
-    })
+    let staged = stage_application_update(fetcher, archiver, signer, current_bundle, staging_dir)?;
+    install_staged_application_update(archiver, runner, current_bundle, staging_dir, &staged, uid)
 }
 
 /// 校验解压出的 bundle：必须含主可执行，且 Info.plist 版本与 release 一致。

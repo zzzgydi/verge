@@ -10,15 +10,18 @@ use std::{
 };
 
 use crate::application::app_update::{
-    APP_EXECUTABLE_NAME, DittoArchiver, MacCodesign, check_app_update, update_application_bundle,
+    APP_EXECUTABLE_NAME, BundleArchiver, DittoArchiver, MacCodesign, StagedAppUpdate,
+    check_app_update, install_staged_application_update, stage_application_update,
 };
 use crate::application::{
-    ApplicationLifecycle, CommandBus, MihomoRuntime, PlatformSystemProxy, ProfileCommandHandler,
-    ProfileFetcher, ProfileUpdateCoordinator, ReqwestArtifactFetcher, ReqwestProfileFetcher,
-    RuntimeCommandHandler, RuntimeCredentials, SupervisorControl, SystemProxyCommandHandler,
-    SystemProxyControl, download_mihomo_candidate,
+    ApplicationLifecycle, CommandBus, ConfigCommandHandler, MihomoRuntime, PlatformSystemProxy,
+    ProfileCommandHandler, ProfileFetcher, ProfileUpdateCoordinator, ReqwestArtifactFetcher,
+    ReqwestProfileFetcher, RuntimeCommandHandler, RuntimeCredentials, SupervisorControl,
+    SystemProxyCommandHandler, SystemProxyControl, download_mihomo_candidate,
 };
-use crate::config::{FileProfileStore, FileSettingsStore, UpdateScheduler, UpdateTrigger};
+use crate::config::{
+    FileProfileStore, FileSettingsStore, ProfileUpdateJob, UpdateScheduler, UpdateTrigger,
+};
 use crate::domain::{
     AppCommand, AppCommandOutput, AppCommandResult, AppError, ApplicationSettings,
     ApplicationSettingsSnapshot, ClosedConnectionEntry, Connection, ConnectionSnapshot, ErrorCode,
@@ -29,7 +32,7 @@ use crate::ipc::{
     ClientMessage, InitialSnapshot, IpcServer, IpcServerEvent, PROTOCOL_VERSION, ServerError,
 };
 use crate::mihomo::{
-    CoreSupervisor, MihomoClient, MihomoConfig, RealtimeOptions, SidecarManifest,
+    CoreSupervisor, MihomoClient, MihomoConfig, RealtimeOptions, SidecarManifest, SidecarTarget,
     TcpControllerTransport, cleanup_legacy_managed_sidecar, install_verified_artifact,
     managed_sidecar_path, resolve_sidecar_binary,
 };
@@ -47,6 +50,43 @@ use crate::ui::{UiRequest, UiRequestEnvelope, UiResponse, UiResponseEnvelope};
 
 const TRAFFIC_HISTORY_CAP: usize = 60;
 const CLOSED_CONNECTIONS_CAP: usize = 150;
+
+fn profile_worker_fetcher() -> Result<ReqwestProfileFetcher, AppError> {
+    ReqwestProfileFetcher::new(Duration::from_secs(20), 8 * 1024 * 1024)
+}
+
+fn app_update_check_fetcher() -> Result<ReqwestArtifactFetcher, AppError> {
+    ReqwestArtifactFetcher::new(
+        Duration::from_secs(10),
+        1024 * 1024,
+        ["api.github.com".to_owned()],
+    )
+}
+
+fn app_update_download_fetcher() -> Result<ReqwestArtifactFetcher, AppError> {
+    ReqwestArtifactFetcher::new(
+        Duration::from_secs(300),
+        512 * 1024 * 1024,
+        [
+            "api.github.com".to_owned(),
+            "github.com".to_owned(),
+            "release-assets.githubusercontent.com".to_owned(),
+            "objects.githubusercontent.com".to_owned(),
+        ],
+    )
+}
+
+fn mihomo_download_fetcher() -> Result<ReqwestArtifactFetcher, AppError> {
+    ReqwestArtifactFetcher::new(
+        Duration::from_secs(60),
+        64 * 1024 * 1024,
+        [
+            "github.com".to_owned(),
+            "release-assets.githubusercontent.com".to_owned(),
+            "objects.githubusercontent.com".to_owned(),
+        ],
+    )
+}
 
 #[derive(Clone)]
 struct BackendConfig {
@@ -530,15 +570,87 @@ impl Backend {
         {
             self.stop_tun_after_failure()?;
         }
-        if self.engine.is_some()
-            && (self.last_update_poll.elapsed() >= Duration::from_secs(60)
-                || self.startup_updates_pending)
-        {
-            self.update_due_profiles()?;
-            self.last_update_poll = Instant::now();
-            self.startup_updates_pending = false;
-        }
         Ok(())
+    }
+
+    /// 检查到期订阅并标记 `in_flight`；无到期项时直接早退，避免空跑全量哈希与代理同步。
+    fn claim_due_profile_updates(&mut self) -> Result<Vec<ProfileUpdateJob>, AppError> {
+        if self.engine.is_none()
+            || (!self.startup_updates_pending
+                && self.last_update_poll.elapsed() < Duration::from_secs(60))
+        {
+            return Ok(Vec::new());
+        }
+        let trigger = if self.startup_updates_pending {
+            UpdateTrigger::Startup
+        } else {
+            UpdateTrigger::Scheduled
+        };
+        self.last_update_poll = Instant::now();
+        self.startup_updates_pending = false;
+        let now = unix_timestamp()?;
+        if self.profiles.due_updates(now).is_empty() {
+            return Ok(Vec::new());
+        }
+        self.update_scheduler
+            .claim_due_available(&self.profiles, now, trigger)
+    }
+
+    /// 在守护主循环串行提交后台拉取完成的远程订阅内容，确保配置校验、写盘与重载原子一致。
+    fn commit_remote_profile_update(
+        &mut self,
+        job: &ProfileUpdateJob,
+        fetched: Result<String, AppError>,
+    ) -> Result<AppCommandResult, AppError> {
+        let now = unix_timestamp()?;
+        let previous_digest = self.profiles.preview_digest().ok();
+        let changes_runtime = self.profiles.selected() == Some(&job.id);
+        let update_result: Result<(), AppError> = match fetched {
+            Ok(yaml) => {
+                if let Some(engine) = &mut self.engine {
+                    let mut core =
+                        SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
+                    let credentials = RuntimeCredentials {
+                        controller: self.config.controller,
+                        secret: self.config.secret.clone(),
+                    };
+                    ConfigCommandHandler::with_runtime_credentials(
+                        &mut self.profiles,
+                        &mut core,
+                        credentials,
+                    )
+                    .update_profile_yaml(&job.id, &yaml, now)
+                    .map_err(|failure| failure.cause)
+                } else {
+                    self.validate_offline_yaml(&job.id, &yaml)
+                        .and_then(|()| self.profiles.replace_yaml(&job.id, &yaml, now))
+                }
+            }
+            Err(cause) => Err(cause),
+        };
+        if let Err(cause) = update_result {
+            if let Err(persistence) = self.profiles.mark_update_failed(&job.id, now, &cause) {
+                return Err(AppError::new(
+                    cause.code,
+                    format!(
+                        "{}; failed to persist update status: {}",
+                        cause.message, persistence.message
+                    ),
+                ));
+            }
+            return Err(cause);
+        }
+        if self.profiles.preview_digest().ok() != previous_digest {
+            self.optimization.invalidate();
+        }
+        if changes_runtime {
+            self.synchronize_owned_proxy()?;
+        }
+        self.refresh_sensitive_values();
+        Ok(AppCommandResult {
+            output: AppCommandOutput::None,
+            summary: "Profile command completed".into(),
+        })
     }
 
     fn poll_network_scenes(&mut self) -> ScenePollOutcome {
@@ -576,50 +688,6 @@ impl Backend {
             applied: true,
             system_proxy_changed: matched.action.system_proxy.is_some(),
         }
-    }
-
-    fn update_due_profiles(&mut self) -> Result<(), AppError> {
-        let previous = self.profiles.preview_digest().ok();
-        let Some(engine) = &mut self.engine else {
-            return Ok(());
-        };
-        let trigger = if self.startup_updates_pending {
-            UpdateTrigger::Startup
-        } else {
-            UpdateTrigger::Scheduled
-        };
-        let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
-        let credentials = RuntimeCredentials {
-            controller: self.config.controller,
-            secret: self.config.secret.clone(),
-        };
-        let results = ProfileUpdateCoordinator::new(
-            &mut self.profiles,
-            &mut core,
-            &mut self.update_scheduler,
-            &mut self.profile_fetcher,
-            Some(credentials),
-        )
-        .update_due(unix_timestamp()?, trigger)?;
-        for (id, outcome) in results {
-            if let Err(failure) = outcome {
-                let message = self.redact_text(&failure.cause.message);
-                self.log_app(
-                    "warning",
-                    format!("订阅自动更新失败（{}）: {message}", id.as_str()),
-                );
-            }
-        }
-        if self.profiles.preview_digest().ok() != previous {
-            self.optimization.invalidate();
-        }
-        if let Err(error) = self.synchronize_owned_proxy() {
-            self.log_app(
-                "error",
-                format!("订阅更新后同步系统代理失败: {}", error.message),
-            );
-        }
-        Ok(())
     }
 
     fn execute(&mut self, request: UiRequest) -> UiResponse {
@@ -1825,19 +1893,27 @@ impl Backend {
         let target = manifest.target(sidecar_target()?)?.clone();
         let staging = self.config.data_dir.join("updates/mihomo");
         let candidate = download_mihomo_candidate(&mut self.artifact_fetcher, &target, &staging)?;
+        self.apply_mihomo_candidate(&candidate, &target.executable_sha256, manifest.version)
+    }
+
+    fn apply_mihomo_candidate(
+        &mut self,
+        candidate: &std::path::Path,
+        executable_sha256: &str,
+        version: String,
+    ) -> Result<String, AppError> {
         let managed_binary = managed_sidecar_path(&self.config.data_dir);
         let old_binary = self.config.binary.clone();
 
         self.shutdown();
-        let install =
-            match install_verified_artifact(&candidate, &managed_binary, &target.executable_sha256)
-            {
-                Ok(install) => install,
-                Err(error) => {
-                    let _ = self.start_selected();
-                    return Err(error);
-                }
-            };
+        let install = match install_verified_artifact(candidate, &managed_binary, executable_sha256)
+        {
+            Ok(install) => install,
+            Err(error) => {
+                let _ = self.start_selected();
+                return Err(error);
+            }
+        };
         self.config.binary = managed_binary;
         if let Err(error) = self.start_selected() {
             self.shutdown();
@@ -1858,7 +1934,7 @@ impl Backend {
         install.commit()?;
         cleanup_legacy_managed_sidecar(&self.config.data_dir);
         let _ = fs::remove_file(candidate);
-        Ok(manifest.version)
+        Ok(version)
     }
 
     /// 应用设置快照：附带运行实例版本（非 .app 运行为 None，UI 据此提示）。
@@ -1884,7 +1960,8 @@ impl Backend {
 
     /// 检查应用自身更新（只读；非 .app 运行时当前版本为 None，不会误报可更新）。
     fn check_app_update(&mut self) -> Result<crate::domain::AppUpdateStatus, AppError> {
-        check_app_update(&mut self.app_fetcher, current_app_version().as_deref())
+        let mut fetcher = app_update_check_fetcher()?;
+        check_app_update(&mut fetcher, current_app_version().as_deref())
     }
 
     /// 应用自身更新事务：非 .app 运行直接给可读错误，其余见
@@ -1899,15 +1976,31 @@ impl Backend {
         self.log_app("info", "开始下载并校验应用更新…");
         let mut archiver = DittoArchiver::new(ProcessRunner);
         let mut signer = MacCodesign;
-        let mut runner = ProcessRunner;
         let staging = self.config.data_dir.join("updates/app");
-        let outcome = update_application_bundle(
+        let staged = stage_application_update(
             &mut self.app_fetcher,
             &mut archiver,
             &mut signer,
-            &mut runner,
             &bundle,
             &staging,
+        )?;
+        self.apply_staged_app_update(&bundle, &staging, &staged)
+    }
+
+    fn apply_staged_app_update(
+        &mut self,
+        bundle: &std::path::Path,
+        staging: &std::path::Path,
+        staged: &StagedAppUpdate,
+    ) -> Result<String, AppError> {
+        let mut archiver = DittoArchiver::new(ProcessRunner);
+        let mut runner = ProcessRunner;
+        let outcome = install_staged_application_update(
+            &mut archiver,
+            &mut runner,
+            bundle,
+            staging,
+            staged,
             current_uid(),
         )?;
         self.log_app(
@@ -2647,6 +2740,257 @@ fn run_daemon_backend(
                     ClientMessage::Response(UiResponseEnvelope::for_request(&envelope, response)),
                 );
             }
+            DaemonEvent::MihomoDownloaded {
+                conn_id,
+                envelope,
+                version,
+                target,
+                result,
+            } => {
+                backend.geo_job_running = false;
+                let Some(command_bus) = command_buses.get_mut(&conn_id) else {
+                    if let Ok(candidate) = result {
+                        let _ = fs::remove_file(candidate);
+                    }
+                    continue;
+                };
+                let result = result.and_then(|candidate| {
+                    backend.optimization.invalidate();
+                    let applied = backend.apply_mihomo_candidate(
+                        &candidate,
+                        &target.executable_sha256,
+                        version,
+                    );
+                    let _ = fs::remove_file(candidate);
+                    applied.map(|version| AppCommandResult {
+                        output: AppCommandOutput::MihomoUpdated { version },
+                        summary: "Mihomo updated and health checked".into(),
+                    })
+                });
+                if result.is_ok() {
+                    tray_state.invalidate();
+                }
+                let response = UiResponse::Profile {
+                    request: AppCommand::UpdateMihomo,
+                    result,
+                };
+                finish_queued_ipc_operation(
+                    &mut backend,
+                    &server,
+                    command_bus,
+                    &event_tx,
+                    conn_id,
+                    envelope,
+                    response,
+                    &mut isolated_jobs,
+                );
+            }
+            DaemonEvent::AppUpdateChecked {
+                conn_id,
+                envelope,
+                result,
+            } => {
+                let Some(command_bus) = command_buses.get_mut(&conn_id) else {
+                    continue;
+                };
+                let response = UiResponse::Profile {
+                    request: AppCommand::CheckAppUpdate,
+                    result: result.map(|status| AppCommandResult {
+                        output: AppCommandOutput::AppUpdateStatus(status),
+                        summary: "Application update status loaded".into(),
+                    }),
+                };
+                finish_queued_ipc_operation(
+                    &mut backend,
+                    &server,
+                    command_bus,
+                    &event_tx,
+                    conn_id,
+                    envelope,
+                    response,
+                    &mut isolated_jobs,
+                );
+            }
+            DaemonEvent::AppUpdateStaged {
+                conn_id,
+                envelope,
+                bundle,
+                staging,
+                result,
+            } => {
+                backend.geo_job_running = false;
+                let Some(command_bus) = command_buses.get_mut(&conn_id) else {
+                    if let Ok(staged) = result {
+                        let mut archiver = DittoArchiver::new(ProcessRunner);
+                        let _ = archiver.remove_tree(&staged.download_dir);
+                        let _ = archiver.remove_tree(&staged.extracted_dir);
+                    }
+                    continue;
+                };
+                let result = result.and_then(|staged| {
+                    backend.optimization.invalidate();
+                    let applied = backend.apply_staged_app_update(&bundle, &staging, &staged);
+                    if applied.is_err() {
+                        let mut archiver = DittoArchiver::new(ProcessRunner);
+                        let _ = archiver.remove_tree(&staged.download_dir);
+                        let _ = archiver.remove_tree(&staged.extracted_dir);
+                    }
+                    applied.map(|version| AppCommandResult {
+                        output: AppCommandOutput::ApplicationUpdated {
+                            version,
+                            restart_required: true,
+                        },
+                        summary: "Application updated; restart to apply".into(),
+                    })
+                });
+                let response = UiResponse::Profile {
+                    request: AppCommand::UpdateApplication,
+                    result,
+                };
+                finish_queued_ipc_operation(
+                    &mut backend,
+                    &server,
+                    command_bus,
+                    &event_tx,
+                    conn_id,
+                    envelope,
+                    response,
+                    &mut isolated_jobs,
+                );
+            }
+            DaemonEvent::RemoteProfileFetched {
+                origin,
+                job,
+                result,
+            } => {
+                backend.update_scheduler.finish(&job.id);
+                match origin {
+                    ProfileFetchOrigin::Ipc { conn_id, envelope } => {
+                        let Some(command_bus) = command_buses.get_mut(&conn_id) else {
+                            backend
+                                .pending_provider_ops
+                                .remove(&(conn_id, envelope.operation_id));
+                            continue;
+                        };
+                        let commit = if backend.optimization.verifying() {
+                            Err(crate::optimization::error("optimization.verifying"))
+                        } else {
+                            backend.commit_remote_profile_update(&job, result)
+                        };
+                        if commit.is_ok() {
+                            tray_state.invalidate();
+                        }
+                        let response = UiResponse::Profile {
+                            request: AppCommand::UpdateRemoteProfile { id: job.id },
+                            result: commit,
+                        };
+                        finish_queued_ipc_operation(
+                            &mut backend,
+                            &server,
+                            command_bus,
+                            &event_tx,
+                            conn_id,
+                            envelope,
+                            response,
+                            &mut isolated_jobs,
+                        );
+                    }
+                    ProfileFetchOrigin::Tray => {
+                        let commit = if backend.optimization.verifying() {
+                            Err(crate::optimization::error("optimization.verifying"))
+                        } else {
+                            backend.commit_remote_profile_update(&job, result)
+                        };
+                        if commit.is_ok() {
+                            tray_state.invalidate();
+                        }
+                        tray::finish_profile_update(&mut backend, &server, job.id, commit);
+                    }
+                    ProfileFetchOrigin::Scheduled => {
+                        if backend.optimization.verifying() {
+                            continue;
+                        }
+                        match backend.commit_remote_profile_update(&job, result) {
+                            Ok(_) => {
+                                tray_state.invalidate();
+                                tray::send_response(
+                                    &server,
+                                    backend.execute(UiRequest::Profile(AppCommand::ListProfiles)),
+                                );
+                            }
+                            Err(error) => {
+                                let message = backend.redact_text(&error.message);
+                                backend.log_app(
+                                    "warning",
+                                    format!("订阅自动更新失败（{}）: {message}", job.id.as_str()),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            DaemonEvent::RemoteProfileImported {
+                conn_id,
+                envelope,
+                id,
+                name,
+                url,
+                update_policy,
+                user_agent,
+                result,
+            } => {
+                let Some(command_bus) = command_buses.get_mut(&conn_id) else {
+                    backend
+                        .pending_provider_ops
+                        .remove(&(conn_id, envelope.operation_id));
+                    continue;
+                };
+                let commit = if backend.optimization.verifying() {
+                    Err(crate::optimization::error("optimization.verifying"))
+                } else {
+                    result.and_then(|yaml| {
+                        let now = unix_timestamp()?;
+                        let profile = Profile::new(
+                            id.clone(),
+                            &name,
+                            crate::domain::ProfileSource::Remote { url: url.clone() },
+                            update_policy.clone(),
+                            now,
+                            user_agent.clone(),
+                        )?;
+                        backend.profiles.import(profile, &yaml)?;
+                        backend.optimization.invalidate();
+                        backend.refresh_sensitive_values();
+                        Ok(AppCommandResult {
+                            output: AppCommandOutput::None,
+                            summary: "Profile command completed".into(),
+                        })
+                    })
+                };
+                if commit.is_ok() {
+                    tray_state.invalidate();
+                }
+                let response = UiResponse::Profile {
+                    request: AppCommand::ImportRemoteProfile {
+                        id,
+                        name,
+                        url,
+                        update_policy,
+                        user_agent,
+                    },
+                    result: commit,
+                };
+                finish_queued_ipc_operation(
+                    &mut backend,
+                    &server,
+                    command_bus,
+                    &event_tx,
+                    conn_id,
+                    envelope,
+                    response,
+                    &mut isolated_jobs,
+                );
+            }
             DaemonEvent::WorkerDone {
                 conn_id,
                 envelope,
@@ -2725,6 +3069,24 @@ fn run_daemon_backend(
                         command,
                         Err(error),
                     );
+                }
+            }
+            DaemonEvent::Tray(TrayCommand::UpdateCurrentProfile) => {
+                let claimed = (|| {
+                    if backend.optimization.verifying() {
+                        return Err(crate::optimization::error("optimization.verifying"));
+                    }
+                    let id =
+                        backend.profiles.selected().cloned().ok_or_else(|| {
+                            AppError::new(ErrorCode::NotFound, "no active profile")
+                        })?;
+                    backend
+                        .update_scheduler
+                        .claim_manual(&backend.profiles, &id)
+                })();
+                match claimed {
+                    Ok(job) => spawn_remote_profile_fetch(job, ProfileFetchOrigin::Tray, &event_tx),
+                    Err(error) => tray::notify_error(&mut backend, &error),
                 }
             }
             DaemonEvent::Tray(command) => {
@@ -2831,6 +3193,23 @@ fn run_daemon_backend(
                     backend.log_app("error", format!("内核轮询失败: {}", error.message));
                     backend.fail_runtime(error);
                     tray_state.invalidate();
+                }
+                match backend.claim_due_profile_updates() {
+                    Ok(jobs) => {
+                        for job in jobs {
+                            spawn_remote_profile_fetch(
+                                job,
+                                ProfileFetchOrigin::Scheduled,
+                                &event_tx,
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        backend.log_app(
+                            "warning",
+                            format!("调度订阅自动更新失败: {}", error.message),
+                        );
+                    }
                 }
                 if let Some(result) = backend.guard_system_proxy() {
                     if let Err(error) = &result {
@@ -3170,6 +3549,268 @@ fn handle_daemon_request(
                         envelope,
                         kind,
                         asset: asset.into(),
+                        result,
+                    });
+                });
+            }
+        }
+        return None;
+    }
+    if let UiRequest::Profile(AppCommand::UpdateRemoteProfile { id }) = &request {
+        let id = id.clone();
+        let prepare = command_bus
+            .authorize(envelope.operation_id, envelope.context, risk)
+            .and_then(|()| backend.check_dev_request(&request))
+            .and_then(|()| {
+                backend
+                    .update_scheduler
+                    .claim_manual(&backend.profiles, &id)
+            });
+        match prepare {
+            Err(error) => {
+                command_bus.complete(envelope.operation_id, risk, false, last_in_operation);
+                let _ = server.send(
+                    conn_id,
+                    ClientMessage::Response(UiResponseEnvelope::for_request(
+                        &envelope,
+                        failed_response(request, error),
+                    )),
+                );
+            }
+            Ok(job) => {
+                if !last_in_operation {
+                    backend
+                        .pending_provider_ops
+                        .entry((conn_id, envelope.operation_id))
+                        .or_default();
+                }
+                spawn_remote_profile_fetch(
+                    job,
+                    ProfileFetchOrigin::Ipc { conn_id, envelope },
+                    event_tx,
+                );
+            }
+        }
+        return None;
+    }
+    if let UiRequest::Profile(AppCommand::ImportRemoteProfile {
+        id,
+        name,
+        url,
+        update_policy,
+        user_agent,
+    }) = &request
+    {
+        let id = id.clone();
+        let name = name.clone();
+        let url = url.clone();
+        let update_policy = update_policy.clone();
+        let user_agent = user_agent.clone();
+        let prepare = command_bus
+            .authorize(envelope.operation_id, envelope.context, risk)
+            .and_then(|()| backend.check_dev_request(&request))
+            .and_then(|()| {
+                if backend.profiles.list().iter().any(|item| item.id == id) {
+                    return Err(AppError::new(ErrorCode::Conflict, "profile already exists"));
+                }
+                let now = unix_timestamp()?;
+                Profile::new(
+                    id.clone(),
+                    &name,
+                    crate::domain::ProfileSource::Remote { url: url.clone() },
+                    update_policy.clone(),
+                    now,
+                    user_agent.clone(),
+                )
+                .map(|_| ())
+            });
+        match prepare {
+            Err(error) => {
+                command_bus.complete(envelope.operation_id, risk, false, last_in_operation);
+                let _ = server.send(
+                    conn_id,
+                    ClientMessage::Response(UiResponseEnvelope::for_request(
+                        &envelope,
+                        failed_response(request, error),
+                    )),
+                );
+            }
+            Ok(()) => {
+                if !last_in_operation {
+                    backend
+                        .pending_provider_ops
+                        .entry((conn_id, envelope.operation_id))
+                        .or_default();
+                }
+                let tx = event_tx.clone();
+                std::thread::spawn(move || {
+                    let result = profile_worker_fetcher()
+                        .and_then(|mut fetcher| fetcher.fetch(&url, user_agent.as_deref()));
+                    let _ = tx.send(DaemonEvent::RemoteProfileImported {
+                        conn_id,
+                        envelope,
+                        id,
+                        name,
+                        url,
+                        update_policy,
+                        user_agent,
+                        result,
+                    });
+                });
+            }
+        }
+        return None;
+    }
+    if matches!(&request, UiRequest::Profile(AppCommand::CheckAppUpdate)) {
+        let prepare = command_bus
+            .authorize(envelope.operation_id, envelope.context, risk)
+            .and_then(|()| backend.check_dev_request(&request));
+        match prepare {
+            Err(error) => {
+                command_bus.complete(envelope.operation_id, risk, false, last_in_operation);
+                let _ = server.send(
+                    conn_id,
+                    ClientMessage::Response(UiResponseEnvelope::for_request(
+                        &envelope,
+                        failed_response(request, error),
+                    )),
+                );
+            }
+            Ok(()) => {
+                if !last_in_operation {
+                    backend
+                        .pending_provider_ops
+                        .entry((conn_id, envelope.operation_id))
+                        .or_default();
+                }
+                let current_version = current_app_version();
+                let tx = event_tx.clone();
+                std::thread::spawn(move || {
+                    let result = app_update_check_fetcher().and_then(|mut fetcher| {
+                        check_app_update(&mut fetcher, current_version.as_deref())
+                    });
+                    let _ = tx.send(DaemonEvent::AppUpdateChecked {
+                        conn_id,
+                        envelope,
+                        result,
+                    });
+                });
+            }
+        }
+        return None;
+    }
+    if matches!(&request, UiRequest::Profile(AppCommand::UpdateMihomo)) {
+        let prepare = command_bus
+            .authorize(envelope.operation_id, envelope.context, risk)
+            .and_then(|()| backend.check_dev_request(&request))
+            .and_then(|()| {
+                if backend.geo_job_running {
+                    return Err(AppError::new(
+                        ErrorCode::Conflict,
+                        "Another update job is already running",
+                    ));
+                }
+                let manifest = SidecarManifest::load(&backend.config.manifest)?;
+                let target = manifest.target(sidecar_target()?)?.clone();
+                Ok((manifest.version, target))
+            });
+        match prepare {
+            Err(error) => {
+                command_bus.complete(envelope.operation_id, risk, false, last_in_operation);
+                let _ = server.send(
+                    conn_id,
+                    ClientMessage::Response(UiResponseEnvelope::for_request(
+                        &envelope,
+                        failed_response(request, error),
+                    )),
+                );
+            }
+            Ok((version, target)) => {
+                backend.geo_job_running = true;
+                if !last_in_operation {
+                    backend
+                        .pending_provider_ops
+                        .entry((conn_id, envelope.operation_id))
+                        .or_default();
+                }
+                let staging = backend.config.data_dir.join("updates/mihomo");
+                let worker_target = target.clone();
+                let tx = event_tx.clone();
+                std::thread::spawn(move || {
+                    let result = mihomo_download_fetcher().and_then(|mut fetcher| {
+                        download_mihomo_candidate(&mut fetcher, &worker_target, &staging)
+                    });
+                    let _ = tx.send(DaemonEvent::MihomoDownloaded {
+                        conn_id,
+                        envelope,
+                        version,
+                        target,
+                        result,
+                    });
+                });
+            }
+        }
+        return None;
+    }
+    if matches!(&request, UiRequest::Profile(AppCommand::UpdateApplication)) {
+        let prepare = command_bus
+            .authorize(envelope.operation_id, envelope.context, risk)
+            .and_then(|()| backend.check_dev_request(&request))
+            .and_then(|()| {
+                if backend.geo_job_running {
+                    return Err(AppError::new(
+                        ErrorCode::Conflict,
+                        "Another update job is already running",
+                    ));
+                }
+                current_app_bundle().ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::PlatformFailed,
+                        "application update requires a packaged Verge.app; build one with apps/verge/scripts/build-macos-app.sh first",
+                    )
+                })
+            });
+        match prepare {
+            Err(error) => {
+                command_bus.complete(envelope.operation_id, risk, false, last_in_operation);
+                let _ = server.send(
+                    conn_id,
+                    ClientMessage::Response(UiResponseEnvelope::for_request(
+                        &envelope,
+                        failed_response(request, error),
+                    )),
+                );
+            }
+            Ok(bundle) => {
+                backend.geo_job_running = true;
+                backend.log_app("info", "开始下载并校验应用更新…");
+                if !last_in_operation {
+                    backend
+                        .pending_provider_ops
+                        .entry((conn_id, envelope.operation_id))
+                        .or_default();
+                }
+                let staging = backend.config.data_dir.join("updates/app");
+                let worker_bundle = bundle.clone();
+                let worker_staging = staging.clone();
+                let tx = event_tx.clone();
+                std::thread::spawn(move || {
+                    let result = app_update_download_fetcher().and_then(|mut fetcher| {
+                        let mut archiver = DittoArchiver::new(ProcessRunner);
+                        let mut signer = MacCodesign;
+                        stage_application_update(
+                            &mut fetcher,
+                            &mut archiver,
+                            &mut signer,
+                            &worker_bundle,
+                            &worker_staging,
+                        )
+                    });
+                    let _ = tx.send(DaemonEvent::AppUpdateStaged {
+                        conn_id,
+                        envelope,
+                        bundle,
+                        staging,
                         result,
                     });
                 });
@@ -3517,6 +4158,33 @@ fn spawn_gui_process() -> std::io::Result<()> {
     Ok(())
 }
 
+/// 远程订阅后台下载任务的触发来源。
+enum ProfileFetchOrigin {
+    Ipc {
+        conn_id: u64,
+        envelope: UiRequestEnvelope,
+    },
+    Tray,
+    Scheduled,
+}
+
+fn spawn_remote_profile_fetch(
+    job: ProfileUpdateJob,
+    origin: ProfileFetchOrigin,
+    event_tx: &Sender<DaemonEvent>,
+) {
+    let tx = event_tx.clone();
+    std::thread::spawn(move || {
+        let result = profile_worker_fetcher()
+            .and_then(|mut fetcher| fetcher.fetch(&job.url, job.user_agent.as_deref()));
+        let _ = tx.send(DaemonEvent::RemoteProfileFetched {
+            origin,
+            job,
+            result,
+        });
+    });
+}
+
 /// 守护进程事件队列的统一事件。
 enum DaemonEvent {
     ProxyCompleted(Box<proxy_job::Completion>),
@@ -3526,6 +4194,40 @@ enum DaemonEvent {
         kind: crate::domain::GeoDataKind,
         asset: String,
         result: Result<(PathBuf, String), AppError>,
+    },
+    MihomoDownloaded {
+        conn_id: u64,
+        envelope: UiRequestEnvelope,
+        version: String,
+        target: SidecarTarget,
+        result: Result<PathBuf, AppError>,
+    },
+    AppUpdateChecked {
+        conn_id: u64,
+        envelope: UiRequestEnvelope,
+        result: Result<crate::domain::AppUpdateStatus, AppError>,
+    },
+    AppUpdateStaged {
+        conn_id: u64,
+        envelope: UiRequestEnvelope,
+        bundle: PathBuf,
+        staging: PathBuf,
+        result: Result<StagedAppUpdate, AppError>,
+    },
+    RemoteProfileFetched {
+        origin: ProfileFetchOrigin,
+        job: ProfileUpdateJob,
+        result: Result<String, AppError>,
+    },
+    RemoteProfileImported {
+        conn_id: u64,
+        envelope: UiRequestEnvelope,
+        id: crate::domain::ProfileId,
+        name: String,
+        url: String,
+        update_policy: crate::domain::UpdatePolicy,
+        user_agent: Option<String>,
+        result: Result<String, AppError>,
     },
     Ipc(IpcServerEvent),
     WorkerDone {
@@ -3647,6 +4349,29 @@ fn finish_provider_update(
     isolated_jobs: &mut usize,
 ) {
     backend.provider_update_jobs = backend.provider_update_jobs.saturating_sub(1);
+    finish_queued_ipc_operation(
+        backend,
+        server,
+        command_bus,
+        event_tx,
+        conn_id,
+        envelope,
+        response,
+        isolated_jobs,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_queued_ipc_operation(
+    backend: &mut Backend,
+    server: &Arc<IpcServer>,
+    command_bus: &mut CommandBus,
+    event_tx: &Sender<DaemonEvent>,
+    conn_id: u64,
+    envelope: UiRequestEnvelope,
+    response: UiResponse,
+    isolated_jobs: &mut usize,
+) {
     let queued = backend
         .pending_provider_ops
         .remove(&(conn_id, envelope.operation_id))
@@ -5037,6 +5762,61 @@ mod tests {
             .unwrap();
         assert_eq!(backend.settings.get().log_limit, 800);
         assert_eq!(backend.settings.get().tailremote_targets, targets);
+
+        let _ = fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn commit_remote_profile_update_persists_success_and_failure_off_sync_path() {
+        let (mut backend, data_dir) = test_backend("remote-profile-commit");
+        backend.config.binary = "/usr/bin/true".into();
+        let id = crate::domain::ProfileId::parse("sub-commit").unwrap();
+        let profile = Profile::new(
+            id.clone(),
+            "Sub Commit",
+            crate::domain::ProfileSource::Remote {
+                url: "https://example.com/sub.yaml".into(),
+            },
+            crate::domain::UpdatePolicy::Interval { seconds: 3600 },
+            100,
+            None,
+        )
+        .unwrap();
+        backend
+            .profiles
+            .import(profile, "mixed-port: 7890\nmode: rule\n")
+            .unwrap();
+
+        let job = backend
+            .update_scheduler
+            .claim_manual(&backend.profiles, &id)
+            .unwrap();
+        let ok = backend
+            .commit_remote_profile_update(&job, Ok("mixed-port: 7891\nmode: global\n".into()));
+        backend.update_scheduler.finish(&job.id);
+        assert!(ok.is_ok());
+        assert!(backend.profiles.yaml(&id).unwrap().contains("7891"));
+
+        let job = backend
+            .update_scheduler
+            .claim_manual(&backend.profiles, &id)
+            .unwrap();
+        let err = backend
+            .commit_remote_profile_update(
+                &job,
+                Err(AppError::new(ErrorCode::CoreUnavailable, "timeout")),
+            )
+            .unwrap_err();
+        backend.update_scheduler.finish(&job.id);
+        assert_eq!(err.code, ErrorCode::CoreUnavailable);
+        let updated = backend
+            .profiles
+            .list()
+            .iter()
+            .find(|item| item.id == id)
+            .unwrap();
+        assert_eq!(updated.consecutive_failures, 1);
+        assert_eq!(updated.last_error.as_deref(), Some("timeout"));
 
         let _ = fs::remove_dir_all(data_dir);
     }

@@ -20,6 +20,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
+    input::{EditorState, InputEvent},
     menu::{DropdownMenu as _, PopupMenuItem},
     scroll::ScrollableElement as _,
     tooltip::Tooltip,
@@ -66,6 +67,75 @@ pub struct ProfileEditorDraft {
     pub baseline: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RopeSnapshotToken {
+    len: usize,
+    first_chunk_ptr: usize,
+    first_chunk_len: usize,
+    small_head: [u8; 64],
+}
+
+impl Default for RopeSnapshotToken {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            first_chunk_ptr: 0,
+            first_chunk_len: 0,
+            small_head: [0; 64],
+        }
+    }
+}
+
+impl RopeSnapshotToken {
+    fn from_editor(editor: &EditorState) -> Self {
+        let text = editor.text();
+        let len = text.len();
+        let mut first_chunk_ptr = 0;
+        let mut first_chunk_len = 0;
+        let mut small_head = [0u8; 64];
+        if let Some(first) = text.chunks().next() {
+            let bytes = first.as_bytes();
+            first_chunk_ptr = bytes.as_ptr() as usize;
+            first_chunk_len = bytes.len();
+            if len <= small_head.len() {
+                let mut offset = 0;
+                for chunk in text.chunks() {
+                    let bytes = chunk.as_bytes();
+                    let take = bytes.len().min(small_head.len() - offset);
+                    small_head[offset..offset + take].copy_from_slice(&bytes[..take]);
+                    offset += take;
+                    if offset >= small_head.len() {
+                        break;
+                    }
+                }
+            }
+        }
+        Self {
+            len,
+            first_chunk_ptr,
+            first_chunk_len,
+            small_head,
+        }
+    }
+}
+
+fn editor_differs_from_baseline(editor: &EditorState, baseline: &str) -> bool {
+    let text = editor.text();
+    if text.len() != baseline.len() {
+        return true;
+    }
+    let baseline = baseline.as_bytes();
+    let mut offset = 0;
+    for chunk in text.chunks() {
+        let bytes = chunk.as_bytes();
+        if bytes != &baseline[offset..offset + bytes.len()] {
+            return true;
+        }
+        offset += bytes.len();
+    }
+    false
+}
+
 #[derive(Default)]
 pub struct ProfilesPageState {
     pub target: Option<ProfileInspectTarget>,
@@ -74,9 +144,98 @@ pub struct ProfilesPageState {
     pub drafts: HashMap<ProfileDraftKey, ProfileEditorDraft>,
     pub(crate) yaml_loaded_baseline: Option<(ProfileId, String)>,
     pub(crate) merge_loaded_baseline: Option<String>,
+    pub(crate) yaml_dirty: bool,
+    pub(crate) merge_dirty: bool,
+    pub(crate) yaml_token: RopeSnapshotToken,
+    pub(crate) merge_token: RopeSnapshotToken,
+    editor_subscriptions: Vec<Subscription>,
 }
 
 impl MainView {
+    pub(crate) fn ensure_inline_editor_dirty_subscriptions(&mut self, cx: &mut Context<Self>) {
+        if !self.profiles_page.editor_subscriptions.is_empty() {
+            return;
+        }
+        let yaml_change = cx.subscribe(
+            &self.yaml_editor,
+            |this, _editor, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let was_dirty = this.profiles_page.yaml_dirty;
+                    this.refresh_inline_yaml_dirty(cx);
+                    if this.profiles_page.yaml_dirty != was_dirty {
+                        cx.notify();
+                    }
+                }
+            },
+        );
+        let yaml_observe = cx.observe(&self.yaml_editor, |this, editor, cx| {
+            let token = RopeSnapshotToken::from_editor(editor.read(cx));
+            if token != this.profiles_page.yaml_token {
+                let was_dirty = this.profiles_page.yaml_dirty;
+                this.refresh_inline_yaml_dirty(cx);
+                if this.profiles_page.yaml_dirty != was_dirty {
+                    cx.notify();
+                }
+            }
+        });
+        let merge_change = cx.subscribe(
+            &self.merge_editor,
+            |this, _editor, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let was_dirty = this.profiles_page.merge_dirty;
+                    this.refresh_inline_merge_dirty(cx);
+                    if this.profiles_page.merge_dirty != was_dirty {
+                        cx.notify();
+                    }
+                }
+            },
+        );
+        let merge_observe = cx.observe(&self.merge_editor, |this, editor, cx| {
+            let token = RopeSnapshotToken::from_editor(editor.read(cx));
+            if token != this.profiles_page.merge_token {
+                let was_dirty = this.profiles_page.merge_dirty;
+                this.refresh_inline_merge_dirty(cx);
+                if this.profiles_page.merge_dirty != was_dirty {
+                    cx.notify();
+                }
+            }
+        });
+        self.profiles_page.editor_subscriptions =
+            vec![yaml_change, yaml_observe, merge_change, merge_observe];
+    }
+
+    pub(crate) fn refresh_inline_yaml_dirty(&mut self, cx: &App) {
+        let editor = self.yaml_editor.read(cx);
+        self.profiles_page.yaml_token = RopeSnapshotToken::from_editor(editor);
+        self.profiles_page.yaml_dirty = self.sheet_state.read(cx).pending_yaml.is_none()
+            && self
+                .profiles_page
+                .yaml_loaded_baseline
+                .as_ref()
+                .is_some_and(|(_, baseline)| editor_differs_from_baseline(editor, baseline));
+    }
+
+    pub(crate) fn refresh_inline_merge_dirty(&mut self, cx: &App) {
+        let editor = self.merge_editor.read(cx);
+        self.profiles_page.merge_token = RopeSnapshotToken::from_editor(editor);
+        self.profiles_page.merge_dirty = !self.sheet_state.read(cx).pending_merge
+            && self
+                .profiles_page
+                .merge_loaded_baseline
+                .as_ref()
+                .is_some_and(|baseline| editor_differs_from_baseline(editor, baseline));
+    }
+
+    pub(crate) fn reset_inline_yaml_baseline(&mut self) {
+        self.profiles_page.yaml_loaded_baseline = None;
+        self.profiles_page.yaml_dirty = false;
+    }
+
+    pub(crate) fn reset_inline_merge_baseline(&mut self) {
+        self.profiles_page.merge_loaded_baseline = None;
+        self.profiles_page.merge_dirty = false;
+    }
+
     /// 离开当前内联编辑器前，按 `(target/profile_id, editor_kind)` 保留脏草稿，
     /// 防止切项或点击「← 返回」静默丢失未保存编辑。
     pub(crate) fn stash_active_editor_draft(&mut self, cx: &App) {
@@ -108,8 +267,9 @@ impl MainView {
             && let Some((id, baseline)) = self.profiles_page.yaml_loaded_baseline.clone()
         {
             let key = ProfileDraftKey::Yaml(id);
-            let content = self.yaml_editor.read(cx).value().to_string();
-            if content != baseline {
+            let editor = self.yaml_editor.read(cx);
+            if editor_differs_from_baseline(editor, &baseline) {
+                let content = editor.value().to_string();
                 self.profiles_page
                     .drafts
                     .insert(key, ProfileEditorDraft { content, baseline });
@@ -124,8 +284,9 @@ impl MainView {
             && let Some(baseline) = self.profiles_page.merge_loaded_baseline.clone()
         {
             let key = ProfileDraftKey::GlobalMerge;
-            let content = self.merge_editor.read(cx).value().to_string();
-            if content != baseline {
+            let editor = self.merge_editor.read(cx);
+            if editor_differs_from_baseline(editor, &baseline) {
+                let content = editor.value().to_string();
                 self.profiles_page
                     .drafts
                     .insert(key, ProfileEditorDraft { content, baseline });
@@ -139,24 +300,19 @@ impl MainView {
         if self.sheet_state.read(cx).pending_yaml.is_some() {
             return false;
         }
-        self.profiles_page
-            .yaml_loaded_baseline
-            .as_ref()
-            .is_some_and(|(loaded_id, baseline)| {
-                loaded_id == id && self.yaml_editor.read(cx).value().as_str() != baseline.as_str()
-            })
+        self.profiles_page.yaml_dirty
+            && self
+                .profiles_page
+                .yaml_loaded_baseline
+                .as_ref()
+                .is_some_and(|(loaded_id, _)| loaded_id == id)
     }
 
     pub(crate) fn is_inline_merge_dirty(&self, cx: &App) -> bool {
         if self.sheet_state.read(cx).pending_merge {
             return false;
         }
-        self.profiles_page
-            .merge_loaded_baseline
-            .as_ref()
-            .is_some_and(|baseline| {
-                self.merge_editor.read(cx).value().as_str() != baseline.as_str()
-            })
+        self.profiles_page.merge_dirty && self.profiles_page.merge_loaded_baseline.is_some()
     }
 
     pub fn discard_inline_draft(
@@ -168,11 +324,11 @@ impl MainView {
         self.profiles_page.drafts.remove(&key);
         match key {
             ProfileDraftKey::Yaml(id) => {
-                self.profiles_page.yaml_loaded_baseline = None;
+                self.reset_inline_yaml_baseline();
                 self.reload_inline_yaml(id, window, cx);
             }
             ProfileDraftKey::GlobalMerge => {
-                self.profiles_page.merge_loaded_baseline = None;
+                self.reset_inline_merge_baseline();
                 self.reload_inline_merge(window, cx);
             }
             ProfileDraftKey::Script(scope) => {
@@ -184,8 +340,8 @@ impl MainView {
     pub(crate) fn clear_inline_profile_editors(&mut self, cx: &mut Context<Self>) {
         self.stash_active_editor_draft(cx);
         self.script_editor = None;
-        self.profiles_page.yaml_loaded_baseline = None;
-        self.profiles_page.merge_loaded_baseline = None;
+        self.reset_inline_yaml_baseline();
+        self.reset_inline_merge_baseline();
         self.sheet_state.update(cx, |state, cx| {
             *state = SheetState::default();
             cx.notify();
