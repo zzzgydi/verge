@@ -226,7 +226,6 @@ impl Render for SidebarTrafficStrip {
         } else {
             cx.theme().muted_foreground
         };
-        let hairline = cx.theme().border.opacity(if dark { 0.65 } else { 0.75 });
 
         if self.rendered.collapsed {
             return v_flex()
@@ -236,10 +235,8 @@ impl Render for SidebarTrafficStrip {
                 .overflow_hidden()
                 .px(px(4.))
                 .pt(px(8.))
-                .pb(px(2.))
+                .pb(px(16.))
                 .gap(px(3.))
-                .border_t_1()
-                .border_color(hairline)
                 .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
                 .child(
                     h_flex()
@@ -382,10 +379,8 @@ impl Render for SidebarTrafficStrip {
             .overflow_hidden()
             .px(px(8.))
             .pt(px(8.))
-            .pb(px(2.))
+            .pb(px(16.))
             .gap(px(6.))
-            .border_t_1()
-            .border_color(hairline)
             .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
             .child(
                 div()

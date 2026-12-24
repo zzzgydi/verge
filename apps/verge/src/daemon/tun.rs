@@ -297,4 +297,11 @@ impl Backend {
         );
         result
     }
+
+    pub(super) fn stop_tun_for_helper_uninstall(&mut self) -> Result<(), AppError> {
+        self.optimization.invalidate();
+        let result = self.disable_tun();
+        self.log_app("info", "TUN stopped before uninstalling privileged helper");
+        result
+    }
 }

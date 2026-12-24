@@ -973,6 +973,9 @@ impl UiState {
         if matches!(request, UiRequest::Runtime(_)) && error.code == ErrorCode::CoreUnavailable {
             self.core_status = CoreStatus::Offline;
         }
+        if is_helper_user_canceled(request, &error) {
+            return;
+        }
         if is_write_request(request) {
             self.set_error(error);
         } else if !self.last_error_from_write {
@@ -1420,6 +1423,18 @@ fn is_write_request(request: &UiRequest) -> bool {
         UiRequest::Runtime(RuntimeCommand::SelectProxy { .. }) => true,
         _ => request_key(request).ends_with("_write"),
     }
+}
+
+pub(crate) fn is_helper_user_canceled(request: &UiRequest, error: &AppError) -> bool {
+    if !matches!(
+        request,
+        UiRequest::Profile(AppCommand::InstallHelper | AppCommand::UninstallHelper)
+    ) || error.code != ErrorCode::PermissionDenied
+    {
+        return false;
+    }
+    let lower = error.message.to_ascii_lowercase();
+    lower.contains("canceled") || lower.contains("cancelled") || lower.contains("-128")
 }
 
 fn request_key(request: &UiRequest) -> &'static str {
@@ -1941,6 +1956,34 @@ mod tests {
                 ]
             );
             assert_eq!(request_key(&requests[0]), "helper_write");
+        }
+    }
+
+    #[test]
+    fn helper_user_cancel_does_not_pollute_last_error() {
+        for command in [AppCommand::InstallHelper, AppCommand::UninstallHelper] {
+            let mut state = UiState::default();
+            let req = UiRequest::Profile(command.clone());
+            state.begin(&req);
+            state.fail(
+                &req,
+                AppError::new(
+                    ErrorCode::PermissionDenied,
+                    "helper uninstall canceled by user: osascript: User canceled. (-128)",
+                ),
+            );
+            assert!(state.last_error.is_none());
+            assert!(!state.pending.contains("helper_write"));
+
+            state.begin(&req);
+            state.fail(
+                &req,
+                AppError::new(ErrorCode::PlatformFailed, "helper uninstall failed: boom"),
+            );
+            assert_eq!(
+                state.last_error.as_ref().map(|e| e.code),
+                Some(ErrorCode::PlatformFailed)
+            );
         }
     }
 

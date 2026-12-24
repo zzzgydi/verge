@@ -1553,10 +1553,10 @@ impl Backend {
         }
     }
 
-    /// 卸载特权 helper：移除 LaunchDaemon 与二进制（提权脚本在 installer 内）。
+    /// 卸载特权 helper：若 TUN 正在运行则先安全停用，再单次提权移除 LaunchDaemon、二进制与 socket。
     fn uninstall_helper(&mut self) -> Result<crate::domain::HelperStatus, AppError> {
         if self.tun_lease.is_some() {
-            self.stop_tun_after_failure()?;
+            self.stop_tun_for_helper_uninstall()?;
         }
         let mut installer =
             MacHelperInstaller::new(ProcessRunner, HelperInstallLayout::system(), current_uid())?;

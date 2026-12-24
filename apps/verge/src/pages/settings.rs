@@ -943,11 +943,16 @@ fn build_system_section(
     cx: &mut Context<MainView>,
 ) -> SettingsSection {
     let helper = helper_label(lang, view);
+    let helper_busy = view.is_pending(&["helper_write"]);
     let helper_installable = matches!(
         view.state.helper_status,
         Some(HelperStatus::NotInstalled | HelperStatus::Incompatible { .. })
     );
-    let helper_ready = matches!(view.state.helper_status, Some(HelperStatus::Ready { .. }));
+    let helper_uninstallable = !dev
+        && matches!(
+            view.state.helper_status,
+            Some(HelperStatus::Ready { .. } | HelperStatus::Incompatible { .. })
+        );
     let data_directory_open = data_directory.clone();
     let data_directory_copy = data_directory.clone();
 
@@ -1012,6 +1017,7 @@ fn build_system_section(
         )
         .row(
             field()
+                .debug_id("settings-helper")
                 .label(tr(lang, "settings.system.helper"))
                 .keywords(&[
                     "helper",
@@ -1030,27 +1036,29 @@ fn build_system_section(
                         .when(helper_installable, |row| {
                             row.child(
                                 Button::new("install-helper")
-                                    .disabled(dev)
+                                    .debug_selector(|| "install-helper".into())
+                                    .disabled(dev || helper_busy)
                                     .label(tr(lang, "settings.system.helper.install"))
                                     .small()
                                     .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                     .outline()
-                                    .loading(view.is_pending(&["helper_write"]))
+                                    .loading(helper_busy)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.dispatch(UiAction::InstallHelper, cx);
                                     })),
                             )
                         })
-                        .when(helper_ready, |row| {
+                        .when(helper_uninstallable, |row| {
                             row.child(
                                 Button::new("uninstall-helper")
-                                    .disabled(dev)
+                                    .debug_selector(|| "uninstall-helper".into())
+                                    .disabled(helper_busy)
                                     .label(tr(lang, "settings.system.helper.uninstall"))
                                     .small()
                                     .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                     .outline()
                                     .danger()
-                                    .loading(view.is_pending(&["helper_write"]))
+                                    .loading(helper_busy)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.confirm_uninstall_helper(window, cx);
                                     })),

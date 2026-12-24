@@ -164,9 +164,22 @@ impl<R: CommandRunner> MacHelperInstaller<R> {
         Ok(())
     }
 
-    /// 卸载：bootout LaunchDaemon、删除 plist 与二进制（同一条提权路径）。
+    /// 卸载：bootout LaunchDaemon、删除 plist、二进制与 socket（同一条提权路径）。
     pub fn uninstall(&mut self) -> Result<(), AppError> {
-        self.run_privileged(&uninstall_script(&self.layout)?)
+        let script = uninstall_script(&self.layout)?;
+        if let Err(cause) = self.run_privileged(&script) {
+            if is_user_canceled(&cause) {
+                return Err(AppError::new(
+                    ErrorCode::PermissionDenied,
+                    format!("helper uninstall canceled by user: {cause}"),
+                ));
+            }
+            return Err(AppError::new(
+                ErrorCode::PlatformFailed,
+                format!("helper uninstall failed: {cause}"),
+            ));
+        }
+        Ok(())
     }
 
     /// 单条提权执行：委托给自由函数，保持与 helper 安装同一条提权路径。
@@ -391,9 +404,10 @@ fn wait_for_helper_ready(
 /// 卸载/清理脚本：bootout 容忍“未加载”，文件删除幂等。
 fn uninstall_script(layout: &HelperInstallLayout) -> Result<String, AppError> {
     Ok(format!(
-        "/bin/launchctl bootout system/{HELPER_LABEL} || true; /bin/rm -f {} && /bin/rm -f {}",
+        "/bin/launchctl bootout system/{HELPER_LABEL} || true; /bin/rm -f {} && /bin/rm -f {} && /bin/rm -f {}",
         shell_quote(&layout.daemon_plist())?,
         shell_quote(&layout.helper_binary())?,
+        shell_quote(Path::new(HELPER_SOCKET_PATH))?,
     ))
 }
 
@@ -896,6 +910,41 @@ mod tests {
         assert!(scripts[0].contains(&format!("bootout system/{HELPER_LABEL}")));
         assert!(scripts[0].contains(&format!("rm -f '{}'", layout.daemon_plist().display())));
         assert!(scripts[0].contains(&format!("rm -f '{}'", layout.helper_binary().display())));
+        assert!(scripts[0].contains(&format!("rm -f '{HELPER_SOCKET_PATH}'")));
+    }
+
+    #[test]
+    fn canceled_uninstall_returns_permission_denied_without_second_prompt() {
+        let dir = TestDir::new();
+        let mut runner = FakeRunner::default();
+        runner.outputs.push_back(Err(AppError::new(
+            ErrorCode::PlatformFailed,
+            "osascript: User canceled. (-128)",
+        )));
+        let mut installer = make_installer(runner, &dir);
+
+        let error = installer.uninstall().unwrap_err();
+
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert!(error.message.contains("User canceled"));
+        assert_eq!(privileged_scripts(&installer.runner).len(), 1);
+    }
+
+    #[test]
+    fn failed_uninstall_returns_platform_failed_without_second_prompt() {
+        let dir = TestDir::new();
+        let mut runner = FakeRunner::default();
+        runner.outputs.push_back(Err(AppError::new(
+            ErrorCode::PlatformFailed,
+            "uninstall broke",
+        )));
+        let mut installer = make_installer(runner, &dir);
+
+        let error = installer.uninstall().unwrap_err();
+
+        assert_eq!(error.code, ErrorCode::PlatformFailed);
+        assert!(error.message.contains("uninstall broke"));
+        assert_eq!(privileged_scripts(&installer.runner).len(), 1);
     }
 
     #[test]

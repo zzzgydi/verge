@@ -19,7 +19,7 @@ use crate::ipc::{ClientEvent, ConnectError, IpcClient};
 use crate::platform::{
     MacNotifier, ProcessRunner, daemon_socket_path, redirect_stderr_to_log, spawn_daemon,
 };
-use crate::ui::{UiAction, UiResponse};
+use crate::ui::{UiAction, UiRequest, UiResponse};
 use crate::view::{MainView, RefreshPage};
 
 #[cfg(test)]
@@ -278,7 +278,24 @@ pub fn run() {
                                     let optimization_finished = matches!(&envelope.response, UiResponse::Optimization { result: Ok(snapshot), .. }
                                         if (view.state.optimization.phase == crate::optimization::Phase::Verifying && snapshot.phase == crate::optimization::Phase::Idle)
                                             || matches!(&envelope.response, UiResponse::Optimization { command: crate::optimization::Command::RevertFailover { .. }, result: Ok(_) }));
-                                    let refresh_settings = matches!(&envelope.response, UiResponse::Profile { request: AppCommand::ImportApplicationSettings { .. } | AppCommand::ResetApplicationSettingsScope { .. }, result: Ok(_) });
+                                    let refresh_settings = matches!(
+                                        &envelope.response,
+                                        UiResponse::Profile {
+                                            request: AppCommand::ImportApplicationSettings { .. }
+                                                | AppCommand::ResetApplicationSettingsScope { .. }
+                                                | AppCommand::UninstallHelper,
+                                            result: Ok(_)
+                                        }
+                                    ) || matches!(
+                                        &envelope.response,
+                                        UiResponse::Profile {
+                                            request: AppCommand::UninstallHelper,
+                                            result: Err(error)
+                                        } if crate::ui::is_helper_user_canceled(
+                                            &UiRequest::Profile(AppCommand::UninstallHelper),
+                                            error
+                                        )
+                                    );
                                     view.finish_profile_import(&envelope, window, cx);
                                     view.script_response(&envelope, window, cx);
                                     view.details_response(&envelope, window, cx);
@@ -573,6 +590,8 @@ fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
                 AppCommand::UpdateMihomo => Some(tr(lang, "toast.mihomo_updated")),
                 AppCommand::UpdateApplication => Some(tr(lang, "toast.app_updated")),
                 AppCommand::RestartApplication => Some(tr(lang, "toast.app_restarting")),
+                AppCommand::InstallHelper => Some(tr(lang, "toast.helper_installed")),
+                AppCommand::UninstallHelper => Some(tr(lang, "toast.helper_uninstalled")),
                 AppCommand::RotateMcpStaticToken => Some(tr(lang, "mcp.toast.token_rotated")),
                 AppCommand::RevokeMcpClient { .. } => Some(tr(lang, "mcp.toast.client_revoked")),
                 AppCommand::ClearMcpAuditLog => Some(tr(lang, "mcp.toast.audit_cleared")),
@@ -589,6 +608,14 @@ fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
             };
             match result {
                 Ok(_) => success.map(ok),
+                Err(error)
+                    if crate::ui::is_helper_user_canceled(
+                        &UiRequest::Profile(request.clone()),
+                        error,
+                    ) =>
+                {
+                    Some(Notification::info(tr(lang, "toast.helper_canceled")))
+                }
                 // 设置保存/更新检查的成功 toast 免了，但失败必须提示。
                 Err(error)
                     if success.is_some()
@@ -706,3 +733,45 @@ fn sync_system_reduce_motion(cx: &mut App) {
 
 #[cfg(not(target_os = "macos"))]
 fn sync_system_reduce_motion(_cx: &mut App) {}
+
+#[cfg(test)]
+mod tests {
+    use super::toast_for;
+    use crate::domain::{
+        AppCommand, AppCommandOutput, AppCommandResult, AppError, ErrorCode, HelperStatus,
+    };
+    use crate::i18n::Lang;
+    use crate::ui::UiResponse;
+
+    #[test]
+    fn helper_uninstall_toasts_cover_success_cancel_and_error() {
+        let ok = UiResponse::Profile {
+            request: AppCommand::UninstallHelper,
+            result: Ok(AppCommandResult {
+                output: AppCommandOutput::HelperStatus(HelperStatus::NotInstalled),
+                summary: "uninstalled".into(),
+            }),
+        };
+        assert!(toast_for(Lang::ZhCn, &ok).is_some());
+        assert!(toast_for(Lang::En, &ok).is_some());
+
+        let canceled = UiResponse::Profile {
+            request: AppCommand::UninstallHelper,
+            result: Err(AppError::new(
+                ErrorCode::PermissionDenied,
+                "helper uninstall canceled by user: osascript: User canceled. (-128)",
+            )),
+        };
+        assert!(toast_for(Lang::ZhCn, &canceled).is_some());
+        assert!(toast_for(Lang::En, &canceled).is_some());
+
+        let failed = UiResponse::Profile {
+            request: AppCommand::UninstallHelper,
+            result: Err(AppError::new(
+                ErrorCode::PlatformFailed,
+                "helper uninstall failed: boom",
+            )),
+        };
+        assert!(toast_for(Lang::ZhCn, &failed).is_some());
+    }
+}

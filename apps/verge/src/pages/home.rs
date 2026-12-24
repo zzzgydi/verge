@@ -951,9 +951,10 @@ fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
             v_flex()
                 .debug_selector(|| "home-controls".into())
                 .min_w_0()
-                .gap(px(8.))
+                .gap(px(14.))
                 .child(
                     h_flex()
+                        .debug_selector(|| "home-system-proxy-row".into())
                         .w_full()
                         .items_center()
                         .gap_2()

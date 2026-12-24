@@ -7632,3 +7632,191 @@ fn network_and_system_settings_r5_regressions(cx: &mut TestAppContext) {
         "native file picker path must preserve trailing whitespace"
     );
 }
+
+#[gpui_kit::test]
+fn sidebar_spacing_home_proxy_gap_and_helper_uninstall_entry(cx: &mut TestAppContext) {
+    use crate::appearance::metrics;
+    use crate::domain::{
+        AppCommand, ApplicationSettings, ApplicationSettingsSnapshot, CoreNetworkSettings,
+        HelperStatus, NetworkSettings, ProxyEndpoint, RuntimeSettings,
+    };
+    use crate::pages::settings::SettingsCategory;
+    use crate::ui::{CoreStatus, Page, UiRequest};
+    use gpui_kit::{Modifiers, px, size};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder: ViewHolder = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Home;
+            v.state.core_status = CoreStatus::Running;
+            v.state.application_settings = Some(ApplicationSettingsSnapshot {
+                settings: ApplicationSettings {
+                    language: "zh-CN".into(),
+                    ..ApplicationSettings::default()
+                },
+                data_directory: "/tmp/verge-ui-polish-data".into(),
+                app_version: Some("0.1.0".into()),
+                network_scene_status: Default::default(),
+            });
+            v.state.core_network_settings = Some(CoreNetworkSettings::default());
+            v.state.network_settings = Some(NetworkSettings::default());
+            v.state.runtime_settings = Some(RuntimeSettings {
+                system_proxy_services: vec!["Wi-Fi".into()],
+                system_proxy_endpoint: ProxyEndpoint {
+                    host: "127.0.0.1".into(),
+                    port: 7897,
+                },
+                system_proxy_socks_endpoint: Some(ProxyEndpoint {
+                    host: "127.0.0.1".into(),
+                    port: 7897,
+                }),
+                system_proxy_unified: true,
+            });
+            v.state.helper_status = Some(HelperStatus::NotInstalled);
+            v.sync_form_inputs(window, cx);
+        });
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx).bg(cx.theme().background)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1280.), px(800.)));
+    cx.run_until_parked();
+
+    // 1) Home local proxy card: vertical gap between System Proxy and Listen Port is 14px,
+    //    and network capsules stay cleanly inside home-configuration.
+    let sys_proxy_row = cx
+        .debug_bounds("home-system-proxy-row")
+        .expect("home-system-proxy-row must render");
+    let listen_port_row = cx
+        .debug_bounds("home-proxy-endpoint-row")
+        .expect("home-proxy-endpoint-row must render");
+    let home_config = cx
+        .debug_bounds("home-configuration")
+        .expect("home-configuration must render");
+    let net_capsules = cx
+        .debug_bounds("home-network-status")
+        .expect("home-network-status must render");
+    let row_gap = f32::from(listen_port_row.top() - sys_proxy_row.bottom());
+    assert!(
+        (row_gap - 14.0).abs() <= 1.0,
+        "expected ~14px gap between system proxy and listen port rows, got {row_gap}"
+    );
+    assert!(net_capsules.top() >= listen_port_row.bottom());
+    assert!(net_capsules.bottom() <= home_config.bottom());
+
+    // 2) Navigate to Settings -> System: verify sidebar traffic bottom inset in expanded & collapsed states.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.navigate_to_settings_category(SettingsCategory::System, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let sidebar = cx.debug_bounds("verge-sidebar").unwrap();
+    let traffic = cx.debug_bounds("sidebar-traffic").unwrap();
+    let sparkline = cx.debug_bounds("sidebar-traffic-sparkline").unwrap();
+    assert!(traffic.bottom() <= sidebar.bottom() - px(metrics::WINDOW_INSET - 0.5));
+    assert!(
+        f32::from(traffic.bottom() - sparkline.bottom()) >= 48.0,
+        "expanded sidebar traffic must keep generous bottom breathing room below rates"
+    );
+
+    // 3) Settings -> System Privileged Helper buttons across NotInstalled / Incompatible / Ready.
+    assert!(cx.debug_bounds("settings-helper").is_some());
+    let install_btn = cx
+        .debug_bounds("install-helper")
+        .expect("NotInstalled must render install-helper");
+    assert!((f32::from(install_btn.size.height) - metrics::TOOLBAR_CONTROL_HEIGHT).abs() <= 0.5);
+    assert!(cx.debug_bounds("uninstall-helper").is_none());
+
+    // Incompatible shows Install/Repair AND Uninstall side by side at uniform 28px height.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.helper_status = Some(HelperStatus::Incompatible {
+                message: "protocol mismatch".into(),
+            });
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let install_btn = cx
+        .debug_bounds("install-helper")
+        .expect("Incompatible must render install-helper");
+    let uninstall_btn = cx
+        .debug_bounds("uninstall-helper")
+        .expect("Incompatible must render uninstall-helper alongside install-helper");
+    assert!((f32::from(install_btn.size.height) - metrics::TOOLBAR_CONTROL_HEIGHT).abs() <= 0.5);
+    assert!((f32::from(uninstall_btn.size.height) - metrics::TOOLBAR_CONTROL_HEIGHT).abs() <= 0.5);
+    assert!(install_btn.right() <= uninstall_btn.left());
+
+    // Ready hides install-helper and shows uninstall-helper; clicking opens confirmation dialog.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.helper_status = Some(HelperStatus::Ready {
+                protocol_version: 2,
+            });
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("install-helper").is_none());
+    let uninstall_btn = cx
+        .debug_bounds("uninstall-helper")
+        .expect("Ready must render uninstall-helper");
+    assert!((f32::from(uninstall_btn.size.height) - metrics::TOOLBAR_CONTROL_HEIGHT).abs() <= 0.5);
+
+    while rx.try_recv().is_ok() {}
+    cx.simulate_click(uninstall_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.update(|window, cx| window.has_active_dialog(cx)),
+        "clicking uninstall-helper must open confirmation dialog"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "UninstallHelper must not dispatch before dialog confirmation"
+    );
+    cx.update(|window, cx| {
+        window.close_dialog(cx);
+        view.update(cx, |v, cx| {
+            v.dispatch_confirmed(crate::ui::UiAction::UninstallHelper, cx);
+        });
+    });
+    cx.run_until_parked();
+    let mut dispatched = Vec::new();
+    while let Ok(envelope) = rx.try_recv() {
+        dispatched.push(envelope.request);
+    }
+    assert!(
+        dispatched.contains(&UiRequest::Profile(AppCommand::UninstallHelper))
+            && dispatched.contains(&UiRequest::Profile(AppCommand::GetHelperStatus)),
+        "confirmed UninstallHelper must dispatch UninstallHelper and GetHelperStatus, got {dispatched:?}"
+    );
+
+    // Collapsed sidebar keeps traffic strip inside bounds with matching bottom spacing.
+    cx.update(|window, cx| {
+        window.close_dialog(cx);
+        view.update(cx, |v, cx| {
+            v.toggle_sidebar(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let collapsed_sidebar = cx.debug_bounds("verge-sidebar").unwrap();
+    let collapsed_traffic = cx.debug_bounds("sidebar-traffic").unwrap();
+    assert!(
+        collapsed_traffic.bottom() <= collapsed_sidebar.bottom() - px(metrics::WINDOW_INSET - 0.5)
+    );
+    assert!(
+        f32::from(collapsed_traffic.size.height) >= 48.0,
+        "collapsed sidebar traffic must include 16px bottom padding, got {:?}",
+        collapsed_traffic.size.height
+    );
+}
