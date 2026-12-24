@@ -1,3 +1,4 @@
+#[cfg(unix)]
 mod watchdog;
 use std::{
     collections::VecDeque,
@@ -9,7 +10,15 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(unix)]
 pub(crate) use watchdog::run as core_watch_main;
+#[cfg(not(unix))]
+pub(crate) fn core_watch_main() -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "core watchdog is only supported on unix platforms",
+    ))
+}
 
 use crate::domain::{AppError, ErrorCode};
 
@@ -33,7 +42,7 @@ pub use realtime::{RealtimeOptions, RealtimeSubscription};
 pub use sidecar::{
     ArtifactInstall, LEGACY_SIDECAR_BINARY_NAME, SIDECAR_BINARY_NAME, SidecarManifest,
     SidecarTarget, bundled_sidecar_path, cleanup_legacy_managed_sidecar, install_verified_artifact,
-    managed_sidecar_path, resolve_sidecar_binary,
+    managed_sidecar_path, resolve_bundled_manifest, resolve_sidecar_binary,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -98,24 +107,27 @@ fn validate_config_file_with_timeout(
     candidate: &Path,
     timeout: Duration,
 ) -> Result<(), AppError> {
-    use std::os::unix::process::CommandExt;
     if !candidate.is_file() {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
             format!("candidate config does not exist: {}", candidate.display()),
         ));
     }
-    let mut child = Command::new(binary)
+    let mut command = Command::new(binary);
+    command
         .args(["-t", "-d"])
         .arg(working_dir)
         .arg("-f")
         .arg(candidate)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .map_err(core_io_error)?;
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().map_err(core_io_error)?;
     let mut stderr = child.stderr.take().expect("piped validation stderr");
     let reader = thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -124,21 +136,50 @@ fn validate_config_file_with_timeout(
         bytes
     });
     let deadline = Instant::now() + timeout;
-    let observed = loop {
-        match watchdog::exited(&child) {
-            Ok(true) => break Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => break Err(core_io_error(error)),
-            Ok(false) => {}
-        }
-        if Instant::now() >= deadline {
-            break Err(core_error("Mihomo configuration validation timed out"));
-        }
-        thread::sleep(Duration::from_millis(10));
+    #[cfg(unix)]
+    let (observed, cleanup, status) = {
+        let observed = loop {
+            match watchdog::exited(&child) {
+                Ok(true) => break Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => break Err(core_io_error(error)),
+                Ok(false) => {}
+            }
+            if Instant::now() >= deadline {
+                break Err(core_error("Mihomo configuration validation timed out"));
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        // Kill descendants before reaping the leader or joining its output reader.
+        let cleanup = watchdog::kill_group(&child).map_err(core_io_error);
+        let status = child.wait().map_err(core_io_error);
+        (observed, cleanup, status)
     };
-    // Kill descendants before reaping the leader or joining its output reader.
-    let cleanup = watchdog::kill_group(&child).map_err(core_io_error);
-    let status = child.wait().map_err(core_io_error);
+    #[cfg(not(unix))]
+    let (observed, cleanup, status) = {
+        let observed = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(Some(status)),
+                Ok(None) => {}
+                Err(error) => break Err(core_io_error(error)),
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                break Err(core_error("Mihomo configuration validation timed out"));
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        let status = match observed {
+            Ok(Some(status)) => Ok(status),
+            Ok(None) => child.wait().map_err(core_io_error),
+            Err(error) => {
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(error);
+            }
+        };
+        (Ok::<(), AppError>(()), Ok::<(), AppError>(()), status)
+    };
     let stderr = reader.join().unwrap_or_default();
     observed?;
     cleanup?;
@@ -290,10 +331,14 @@ impl LogBuffer {
 pub struct CoreSupervisor {
     config: MihomoConfig,
     config_path: PathBuf,
+    #[cfg(unix)]
     internal_socket: Option<PathBuf>,
     child: Option<Child>,
+    #[cfg(unix)]
     tun_fd: Option<std::os::fd::OwnedFd>,
+    #[cfg(unix)]
     lifeline: Option<std::os::unix::net::UnixStream>,
+    #[cfg(unix)]
     leased_child: bool,
     state: SupervisorState,
     restart_attempts: u32,
@@ -316,10 +361,14 @@ impl CoreSupervisor {
         Ok(Self {
             config,
             config_path,
+            #[cfg(unix)]
             internal_socket: None,
             child: None,
+            #[cfg(unix)]
             tun_fd: None,
+            #[cfg(unix)]
             lifeline: None,
+            #[cfg(unix)]
             leased_child: false,
             state: SupervisorState::Stopped,
             restart_attempts: 0,
@@ -330,10 +379,14 @@ impl CoreSupervisor {
         })
     }
 
-    pub fn set_internal_socket(&mut self, path: PathBuf) {
-        self.internal_socket = Some(path);
+    pub fn set_internal_socket(&mut self, #[allow(unused_variables)] path: PathBuf) {
+        #[cfg(unix)]
+        {
+            self.internal_socket = Some(path);
+        }
     }
 
+    #[cfg(unix)]
     pub(crate) fn set_tun_fd(&mut self, fd: Option<std::os::fd::OwnedFd>) {
         self.tun_fd = fd;
     }
@@ -448,6 +501,7 @@ impl CoreSupervisor {
             .lock()
             .expect("core log buffer mutex poisoned")
             .auth = Default::default();
+        #[cfg(unix)]
         let mut command = if let Some(fd) = &self.tun_fd {
             let (command, lifeline) =
                 watchdog::command(&self.config.binary, fd).map_err(core_io_error)?;
@@ -456,6 +510,8 @@ impl CoreSupervisor {
         } else {
             Command::new(&self.config.binary)
         };
+        #[cfg(not(unix))]
+        let mut command = Command::new(&self.config.binary);
         let mut child = command
             .arg("-d")
             .arg(&self.config.working_dir)
@@ -475,7 +531,10 @@ impl CoreSupervisor {
                 .push(self.logs.attach(stderr, LogStream::Stderr));
         }
         let pid = child.id();
-        self.leased_child = self.tun_fd.is_some();
+        #[cfg(unix)]
+        {
+            self.leased_child = self.tun_fd.is_some();
+        }
         self.child = Some(child);
         self.generation = self.generation.saturating_add(1);
         self.state = SupervisorState::Running { pid };
@@ -493,6 +552,7 @@ impl CoreSupervisor {
         let Some(child) = self.child.as_mut() else {
             return Ok(());
         };
+        #[cfg(unix)]
         if self.leased_child {
             if !watchdog::exited(child).map_err(core_io_error)? {
                 return Ok(());
@@ -503,44 +563,53 @@ impl CoreSupervisor {
             return Ok(());
         };
         self.child = None;
-        self.leased_child = false;
-        self.lifeline = None;
+        #[cfg(unix)]
+        {
+            self.leased_child = false;
+            self.lifeline = None;
+        }
         self.finish_log_readers();
         self.handle_exit(status, now);
         Ok(())
     }
 
     pub fn stop(&mut self) -> Result<(), AppError> {
-        self.lifeline = None;
-        if self.leased_child {
-            let result = self
-                .child
-                .as_mut()
-                .map(|child| watchdog::stop_group(child, self.config.stop_timeout))
-                .transpose()
-                .map_err(core_io_error);
-            result?;
-            self.child = None;
-            self.leased_child = false;
-            self.finish_stop();
-            return Ok(());
+        #[cfg(unix)]
+        {
+            self.lifeline = None;
+            if self.leased_child {
+                let result = self
+                    .child
+                    .as_mut()
+                    .map(|child| watchdog::stop_group(child, self.config.stop_timeout))
+                    .transpose()
+                    .map_err(core_io_error);
+                result?;
+                self.child = None;
+                self.leased_child = false;
+                self.finish_stop();
+                return Ok(());
+            }
         }
         if let Some(mut child) = self.child.take()
             && child.try_wait().map_err(core_io_error)?.is_none()
         {
-            if let Err(error) = request_termination(child.id()) {
-                let _ = child.kill();
-                let _ = child.wait();
-                self.finish_stop();
-                return Err(error);
-            }
-            let deadline = Instant::now() + self.config.stop_timeout;
-            while Instant::now() < deadline {
-                if child.try_wait().map_err(core_io_error)?.is_some() {
+            #[cfg(unix)]
+            {
+                if let Err(error) = request_termination(child.id()) {
+                    let _ = child.kill();
+                    let _ = child.wait();
                     self.finish_stop();
-                    return Ok(());
+                    return Err(error);
                 }
-                thread::sleep(Duration::from_millis(2));
+                let deadline = Instant::now() + self.config.stop_timeout;
+                while Instant::now() < deadline {
+                    if child.try_wait().map_err(core_io_error)?.is_some() {
+                        self.finish_stop();
+                        return Ok(());
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
             }
             child.kill().map_err(core_io_error)?;
             child.wait().map_err(core_io_error)?;
@@ -554,7 +623,10 @@ impl CoreSupervisor {
     }
 
     fn finish_stop(&mut self) {
-        self.lifeline = None;
+        #[cfg(unix)]
+        {
+            self.lifeline = None;
+        }
         self.finish_log_readers();
         self.restart_attempts = 0;
         self.state = SupervisorState::Stopped;
@@ -617,13 +689,6 @@ fn request_termination(pid: u32) -> Result<(), AppError> {
     }
 }
 
-#[cfg(not(unix))]
-fn request_termination(_pid: u32) -> Result<(), AppError> {
-    Err(core_error(
-        "graceful Mihomo termination is not implemented on this platform",
-    ))
-}
-
 fn core_io_error(error: io::Error) -> AppError {
     core_error(error.to_string())
 }
@@ -665,8 +730,12 @@ mod tests {
     }
 
     fn config(directory: &Path) -> MihomoConfig {
+        #[cfg(unix)]
+        let binary = PathBuf::from("/bin/sh");
+        #[cfg(not(unix))]
+        let binary = std::env::current_exe().unwrap();
         MihomoConfig {
-            binary: PathBuf::from("/bin/sh"),
+            binary,
             working_dir: directory.to_owned(),
             controller: "127.0.0.1:9090".parse().unwrap(),
             secret: "test-secret".into(),
@@ -678,6 +747,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn validation_uses_arguments_without_a_shell() {
         let directory = TestDir::new("validation");
         let candidate = directory.0.join("profile with spaces.yaml");
@@ -690,6 +760,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn validation_timeout_reaps_child_and_closes_inherited_output() {
         use std::os::unix::fs::PermissionsExt;
         let directory = TestDir::new("validation-timeout");
@@ -725,6 +796,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn supervisor_recovers_when_leased_watchdog_is_killed_or_stuck() {
         use std::os::{
             fd::AsRawFd,
@@ -842,6 +914,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn supervisor_captures_bounded_logs_and_detects_exit() {
         let directory = TestDir::new("logs");
         let candidate = directory.0.join("config.yaml");
@@ -876,6 +949,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn stop_sends_term_before_forced_kill() {
         let directory = TestDir::new("stop");
         let candidate = directory.0.join("-d");

@@ -336,7 +336,10 @@ impl<T: ControllerTransport> MihomoRuntime<T> {
             secret,
             realtime_options,
             subscriptions: HashMap::new(),
-            sensitive_values: std::env::var("HOME").into_iter().collect(),
+            sensitive_values: std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .into_iter()
+                .collect(),
         })
     }
 
@@ -351,6 +354,7 @@ impl<T: ControllerTransport> MihomoRuntime<T> {
 
     pub fn set_sensitive_values(&mut self, values: impl IntoIterator<Item = String>) {
         self.sensitive_values = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
             .into_iter()
             .chain(values)
             .filter(|value| !value.is_empty())
@@ -1850,17 +1854,45 @@ impl ArtifactFetcher for ReqwestArtifactFetcher {
     }
 }
 
+fn is_zip_sidecar_asset(target: &SidecarTarget) -> bool {
+    target.asset.to_ascii_lowercase().ends_with(".zip")
+        || target
+            .download_url
+            .split(['?', '#'])
+            .next()
+            .is_some_and(|url| url.to_ascii_lowercase().ends_with(".zip"))
+}
+
 pub fn download_mihomo_candidate<F: ArtifactFetcher>(
     fetcher: &mut F,
     target: &SidecarTarget,
     staging_directory: &Path,
 ) -> Result<PathBuf, AppError> {
+    if is_zip_sidecar_asset(target) {
+        return Err(AppError::new(
+            ErrorCode::PlatformFailed,
+            format!(
+                "in-app Mihomo update does not yet extract .zip archives ({}); update Verge or replace the bundled sidecar manually",
+                target.asset
+            ),
+        ));
+    }
     fs::create_dir_all(staging_directory).map_err(profile_fetch_error)?;
     let archive_path = staging_directory.join("mihomo-download.gz");
     let candidate_path = staging_directory.join("verge-mihomo-candidate");
     let archive = fetcher.fetch(&target.download_url)?;
     fs::write(&archive_path, &archive).map_err(profile_fetch_error)?;
     target.verify_archive(&archive_path)?;
+    if archive.starts_with(b"PK\x03\x04") {
+        let _ = fs::remove_file(&archive_path);
+        return Err(AppError::new(
+            ErrorCode::PlatformFailed,
+            format!(
+                "in-app Mihomo update does not yet extract .zip archives ({}); update Verge or replace the bundled sidecar manually",
+                target.asset
+            ),
+        ));
+    }
 
     let mut decoder = flate2::read::GzDecoder::new(Cursor::new(archive));
     let mut executable = Vec::new();
@@ -3034,6 +3066,26 @@ mod tests {
         };
 
         assert!(download_mihomo_candidate(&mut fetcher, &target, &directory.0).is_err());
+        assert!(!directory.0.join("verge-mihomo-candidate").exists());
+    }
+
+    #[test]
+    fn mihomo_download_rejects_zip_archives_without_gzip_decoding() {
+        let directory = TestDir::new("mihomo-download-zip");
+        let zip_bytes = b"PK\x03\x04fake-zip-archive".to_vec();
+        let target = SidecarTarget {
+            asset: "mihomo-windows-amd64-v1.19.36.zip".into(),
+            download_url:
+                "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-windows-amd64-v1.19.36.zip"
+                    .into(),
+            archive_sha256: sha256(&zip_bytes),
+            executable_sha256: sha256(b"mihomo.exe"),
+        };
+        let mut fetcher = FakeArtifactFetcher { bytes: zip_bytes };
+
+        let error = download_mihomo_candidate(&mut fetcher, &target, &directory.0).unwrap_err();
+        assert_eq!(error.code, ErrorCode::PlatformFailed);
+        assert!(error.message.contains(".zip"));
         assert!(!directory.0.join("verge-mihomo-candidate").exists());
     }
 

@@ -30,15 +30,14 @@ impl Backend {
 /// A maintenance connection does not claim/activate the primary GUI. Its single
 /// operation is restricted to stopping a daemon that advertises the Dev identity.
 pub fn stop_dev_daemon() -> Result<(), AppError> {
-    use crate::ipc::{DaemonMessage, frame};
+    use crate::ipc::{DaemonMessage, IpcStream, frame};
     use std::io::{BufReader, BufWriter};
-    use std::os::unix::net::UnixStream;
     if !crate::identity::AppChannel::current().is_dev() {
         return Err(crate::identity::dev_restriction());
     }
     let directory = data_directory()?;
     let socket = daemon_socket_path(&directory);
-    let stream = match UnixStream::connect(&socket) {
+    let stream = match IpcStream::connect(&socket) {
         Ok(stream) => stream,
         Err(e)
             if matches!(
@@ -136,13 +135,13 @@ mod tests {
     use super::*;
     #[test]
     fn rejected_handshake_cannot_quit_a_stable_daemon_with_a_queued_request() {
-        use crate::ipc::{DaemonMessage, frame};
-        use std::os::unix::net::UnixStream;
+        use crate::ipc::{DaemonMessage, IpcStream, frame};
         let (mut backend, dir) = super::super::tests::test_backend("dev-rejected");
-        let socket = PathBuf::from(format!("/tmp/verge-rejected-{}.sock", std::process::id()));
+        let socket = super::super::tests::temp_socket_dir()
+            .join(format!("verge-rejected-{}.sock", std::process::id()));
         let (server, incoming) = IpcServer::bind(&socket).unwrap();
         server.spawn_accept();
-        let mut stream = UnixStream::connect(&socket).unwrap();
+        let mut stream = IpcStream::connect(&socket).unwrap();
         frame::write_message(
             &mut stream,
             &DaemonMessage::Hello {
@@ -192,18 +191,15 @@ mod tests {
     }
     #[test]
     fn maintenance_keeps_primary_gui_and_rejects_other_channels() {
-        use crate::ipc::{DaemonMessage, frame};
-        use std::os::unix::net::UnixStream;
+        use crate::ipc::{DaemonMessage, IpcStream, frame};
         let (mut backend, dir) = super::super::tests::test_backend("dev-handshake");
         backend.config.channel = crate::identity::AppChannel::Dev;
-        let socket = PathBuf::from(format!(
-            "/tmp/verge-dev-handshake-{}.sock",
-            std::process::id()
-        ));
+        let socket = super::super::tests::temp_socket_dir()
+            .join(format!("verge-dev-handshake-{}.sock", std::process::id()));
         let (server, incoming) = IpcServer::bind(&socket).unwrap();
         server.spawn_accept();
         let mut handshake = |channel: &str, maintenance| {
-            let mut stream = UnixStream::connect(&socket).unwrap();
+            let mut stream = IpcStream::connect(&socket).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();

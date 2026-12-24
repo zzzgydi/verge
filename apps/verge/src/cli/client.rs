@@ -1,7 +1,6 @@
 use std::{
     env,
     io::{BufReader, BufWriter, ErrorKind},
-    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -11,7 +10,8 @@ use crate::domain::{
     ErrorCode, RuntimeCommand, RuntimeCommandResult, SystemProxyCommand, SystemProxyCommandResult,
 };
 use crate::ipc::{
-    ClientMessage, DaemonMessage, InitialSnapshot, PROTOCOL_VERSION, frame, protocol::CLI_MCP_V1,
+    ClientMessage, DaemonMessage, InitialSnapshot, IpcStream, PROTOCOL_VERSION, frame,
+    protocol::CLI_MCP_V1,
 };
 use crate::ui::{UiRequest, UiRequestEnvelope, UiResponse};
 
@@ -32,15 +32,15 @@ pub fn resolve_socket_path(explicit: Option<&Path>) -> Result<PathBuf, AppError>
 }
 
 pub struct DaemonClient {
-    reader: BufReader<UnixStream>,
-    writer: BufWriter<UnixStream>,
+    reader: BufReader<IpcStream>,
+    writer: BufWriter<IpcStream>,
     initial: InitialSnapshot,
     next_id: u64,
 }
 
 impl DaemonClient {
     pub fn connect(socket_path: &Path) -> Result<Self, AppError> {
-        let stream = UnixStream::connect(socket_path).map_err(|error| {
+        let stream = IpcStream::connect(socket_path).map_err(|error| {
             if matches!(
                 error.kind(),
                 ErrorKind::NotFound | ErrorKind::ConnectionRefused
@@ -82,11 +82,17 @@ impl DaemonClient {
             },
         )
         .map_err(|e| {
-            AppError::new(ErrorCode::PlatformFailed, format!("IPC handshake failed: {e}"))
+            AppError::new(
+                ErrorCode::PlatformFailed,
+                format!("IPC handshake failed: {e}"),
+            )
         })?;
 
         let initial = match frame::read_message::<ClientMessage>(&mut reader).map_err(|e| {
-            AppError::new(ErrorCode::PlatformFailed, format!("IPC handshake failed: {e}"))
+            AppError::new(
+                ErrorCode::PlatformFailed,
+                format!("IPC handshake failed: {e}"),
+            )
         })? {
             ClientMessage::Welcome {
                 protocol_version,
@@ -170,8 +176,9 @@ impl DaemonClient {
             },
             request,
         };
-        frame::write_message(&mut self.writer, &DaemonMessage::Request(envelope))
-            .map_err(|e| AppError::new(ErrorCode::CoreUnavailable, format!("IPC write failed: {e}")))?;
+        frame::write_message(&mut self.writer, &DaemonMessage::Request(envelope)).map_err(|e| {
+            AppError::new(ErrorCode::CoreUnavailable, format!("IPC write failed: {e}"))
+        })?;
 
         loop {
             match frame::read_message::<ClientMessage>(&mut self.reader).map_err(|e| {

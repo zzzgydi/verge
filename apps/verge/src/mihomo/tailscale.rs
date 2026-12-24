@@ -110,13 +110,13 @@ impl AuthMonitor {
         }
     }
 
-    pub(crate) fn watch(&self, socket: std::path::PathBuf) -> Result<(), AppError> {
+    pub(crate) fn watch(&self, endpoint: ControllerEndpoint, secret: &str) -> Result<(), AppError> {
         if self.0.lock().expect("auth monitor poisoned").watching {
             return Ok(());
         }
         let stream = super::realtime::open_stream(
-            &ControllerEndpoint::Unix(socket),
-            "",
+            &endpoint,
+            secret,
             "/logs?level=debug",
             &RealtimeOptions::default(),
         )?;
@@ -193,12 +193,15 @@ mod tests {
     use super::*;
     #[test]
     fn quiet_core_follows_login_through_approval_and_ip_assignment() {
-        use std::os::unix::net::UnixStream;
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
         use tungstenite::protocol::Role;
-        let (reader, writer) = UnixStream::pair().unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let reader = TcpStream::connect(address).unwrap();
+        let (writer, _) = listener.accept().unwrap();
         let monitor = AuthMonitor::default();
         monitor.start(WebSocket::from_raw_socket(
-            ControllerStream::Unix(reader),
+            ControllerStream::Tcp(reader),
             Role::Client,
             None,
         ));

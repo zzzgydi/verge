@@ -1079,7 +1079,7 @@ pub(super) fn handle_task(
             let config = backend.config.clone();
             let tailscale = backend.engine.as_ref().map(|engine| {
                 (
-                    config.internal_socket(),
+                    config.controller_endpoint(),
                     engine.supervisor.tailscale_monitor(),
                 )
             });

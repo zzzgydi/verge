@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the upstream stable release or explicitly advance the pinned sidecar."""
+"""Check, fetch, or advance the pinned multi-platform Mihomo sidecar release."""
 
 import argparse
 import gzip
@@ -8,10 +8,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 
 REPOSITORY = "https://github.com/MetaCubeX/mihomo"
@@ -19,6 +22,54 @@ TARGET = "aarch64-apple-darwin"
 MAX_EXECUTABLE_SIZE = 128 * 1024 * 1024
 VERSION_RE = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
 SHA256_RE = re.compile(r"sha256:([0-9a-f]{64})\Z")
+
+TARGETS = {
+    "aarch64-apple-darwin": {
+        "platform": "darwin-arm64",
+        "asset_template": "mihomo-darwin-arm64-{tag}.gz",
+        "executable": "verge-mihomo",
+    },
+    "x86_64-unknown-linux-gnu": {
+        "platform": "linux-amd64",
+        "asset_template": "mihomo-linux-amd64-{tag}.gz",
+        "executable": "verge-mihomo",
+    },
+    "aarch64-unknown-linux-gnu": {
+        "platform": "linux-arm64",
+        "asset_template": "mihomo-linux-arm64-{tag}.gz",
+        "executable": "verge-mihomo",
+    },
+    "x86_64-pc-windows-msvc": {
+        "platform": "windows-amd64",
+        "asset_template": "mihomo-windows-amd64-{tag}.zip",
+        "executable": "verge-mihomo.exe",
+    },
+}
+
+PLATFORM_TO_TARGET = {
+    info["platform"]: target for target, info in TARGETS.items()
+}
+
+
+def resolve_target(platform_or_target=None):
+    if platform_or_target:
+        if platform_or_target in TARGETS:
+            return platform_or_target
+        if platform_or_target in PLATFORM_TO_TARGET:
+            return PLATFORM_TO_TARGET[platform_or_target]
+        raise ValueError(f"unsupported Mihomo platform: {platform_or_target}")
+
+    system = platform.system().lower()
+    machine = platform.machine().lower()
+    if system == "darwin" and machine in ("arm64", "aarch64"):
+        return "aarch64-apple-darwin"
+    if system == "linux" and machine in ("x86_64", "amd64"):
+        return "x86_64-unknown-linux-gnu"
+    if system == "linux" and machine in ("aarch64", "arm64"):
+        return "aarch64-unknown-linux-gnu"
+    if system == "windows" and machine in ("amd64", "x86_64"):
+        return "x86_64-pc-windows-msvc"
+    raise ValueError(f"unsupported host platform: {platform.system()} {platform.machine()}")
 
 
 def curl(*args):
@@ -78,37 +129,124 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def update_manifest(manifest_path, manifest, tag):
-    asset = f"mihomo-darwin-arm64-{tag}.gz"
-    archive_digest = upstream_digest(tag, asset)
-    download_url = f"{REPOSITORY}/releases/download/{tag}/{asset}"
-    with tempfile.TemporaryDirectory(prefix="verge-mihomo-") as directory:
-        archive = Path(directory) / asset
-        executable = Path(directory) / "verge-mihomo"
-        subprocess.run(
-            ["curl", "--fail", "--show-error", "--location", "--retry", "3",
-             "--connect-timeout", "20", "--output", str(archive), download_url],
-            check=True, stdout=subprocess.DEVNULL,
-        )
-        if sha256(archive) != archive_digest:
-            raise ValueError("downloaded archive does not match upstream SHA-256")
-        with gzip.open(archive, "rb") as source, executable.open("wb") as destination:
+def extract_archive(archive_path, destination_path):
+    name = archive_path.name
+    if name.endswith(".gz"):
+        with gzip.open(archive_path, "rb") as source, destination_path.open("wb") as destination:
             remaining = MAX_EXECUTABLE_SIZE
             while chunk := source.read(min(1024 * 1024, remaining + 1)):
                 remaining -= len(chunk)
                 if remaining < 0:
                     raise ValueError("extracted Mihomo exceeds 128 MiB")
                 destination.write(chunk)
-        updated = dict(manifest)
-        updated["version"] = tag[1:]
-        updated["release_url"] = f"{REPOSITORY}/releases/tag/{tag}"
-        updated["targets"] = dict(manifest["targets"])
-        updated["targets"][TARGET] = {
-            "asset": asset,
-            "download_url": download_url,
-            "archive_sha256": archive_digest,
-            "executable_sha256": sha256(executable),
-        }
+        return
+    if name.endswith(".zip"):
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            executables = [
+                info for info in zf.infolist()
+                if not info.is_dir() and info.filename.lower().endswith(".exe")
+            ]
+            if len(executables) != 1:
+                raise ValueError(f"expected one .exe inside {name}, found {len(executables)}")
+            with zf.open(executables[0], "r") as source, destination_path.open("wb") as destination:
+                remaining = MAX_EXECUTABLE_SIZE
+                while chunk := source.read(min(1024 * 1024, remaining + 1)):
+                    remaining -= len(chunk)
+                    if remaining < 0:
+                        raise ValueError("extracted Mihomo exceeds 128 MiB")
+                    destination.write(chunk)
+        return
+    raise ValueError(f"unsupported Mihomo archive format: {name}")
+
+
+def download_archive(url, destination):
+    subprocess.run(
+        ["curl", "--fail", "--show-error", "--location", "--retry", "3",
+         "--connect-timeout", "20", "--output", str(destination), url],
+        check=True, stdout=subprocess.DEVNULL,
+    )
+
+
+def fetch_sidecar(manifest, platform_or_target=None, output_path=None, cache_dir=None):
+    target = resolve_target(platform_or_target)
+    entry = manifest["targets"][target]
+    asset = entry["asset"]
+    download_url = entry["download_url"]
+    archive_digest = entry["archive_sha256"]
+    executable_digest = entry["executable_sha256"]
+    executable_name = TARGETS[target]["executable"]
+
+    if output_path is not None:
+        destination = Path(output_path)
+    else:
+        base_cache = Path(
+            cache_dir
+            or os.environ.get("VERGE_MIHOMO_CACHE_DIR")
+            or Path(__file__).resolve().parent.parent / ".cache/mihomo"
+        )
+        destination = base_cache / target / executable_name
+
+    if destination.is_file() and sha256(destination) == executable_digest:
+        print(f"Mihomo v{manifest['version']} is ready: {destination}", file=sys.stderr)
+        return destination
+
+    with tempfile.TemporaryDirectory(prefix="verge-mihomo-") as directory:
+        archive = Path(directory) / asset
+        candidate = Path(directory) / executable_name
+        print(f"Downloading Mihomo v{manifest['version']} for {target}...", file=sys.stderr)
+        download_archive(download_url, archive)
+        if sha256(archive) != archive_digest:
+            raise ValueError("downloaded archive does not match upstream SHA-256")
+        extract_archive(archive, candidate)
+        if sha256(candidate) != executable_digest:
+            raise ValueError("extracted Mihomo does not match manifest SHA-256")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        staged = destination.with_name(f".{destination.name}.tmp-{os.getpid()}")
+        try:
+            shutil.copyfile(candidate, staged)
+            if os.name != "nt":
+                os.chmod(staged, 0o755)
+            os.replace(staged, destination)
+        except BaseException:
+            staged.unlink(missing_ok=True)
+            raise
+    print(f"Installed Mihomo v{manifest['version']}: {destination}", file=sys.stderr)
+    return destination
+
+
+def update_manifest(manifest_path, manifest, tag, targets=None):
+    existing_targets = manifest.get("targets") or {}
+    if targets is None:
+        selected_targets = [
+            target for target in existing_targets if target in TARGETS
+        ] or [TARGET]
+    else:
+        selected_targets = [resolve_target(item) for item in targets]
+
+    updated = dict(manifest)
+    updated["version"] = tag[1:]
+    updated["release_url"] = f"{REPOSITORY}/releases/tag/{tag}"
+    updated["targets"] = dict(existing_targets)
+
+    with tempfile.TemporaryDirectory(prefix="verge-mihomo-") as directory:
+        for target in selected_targets:
+            meta = TARGETS[target]
+            asset = meta["asset_template"].format(tag=tag)
+            archive_digest = upstream_digest(tag, asset)
+            download_url = f"{REPOSITORY}/releases/download/{tag}/{asset}"
+            archive = Path(directory) / asset
+            executable = Path(directory) / f"{target}-{meta['executable']}"
+            download_archive(download_url, archive)
+            if sha256(archive) != archive_digest:
+                raise ValueError(f"downloaded archive {asset} does not match upstream SHA-256")
+            extract_archive(archive, executable)
+            updated["targets"][target] = {
+                "asset": asset,
+                "download_url": download_url,
+                "archive_sha256": archive_digest,
+                "executable_sha256": sha256(executable),
+            }
+
         # Keep the old pin intact until both upstream digest and binary are verified.
         with tempfile.NamedTemporaryFile("w", dir=manifest_path.parent, delete=False) as output:
             staged = Path(output.name)
@@ -116,7 +254,8 @@ def update_manifest(manifest_path, manifest, tag):
                 json.dump(updated, output, indent=2)
                 output.write("\n")
                 output.flush()
-                os.fchmod(output.fileno(), manifest_path.stat().st_mode & 0o777)
+                if os.name != "nt":
+                    os.fchmod(output.fileno(), manifest_path.stat().st_mode & 0o777)
             except BaseException:
                 staged.unlink(missing_ok=True)
                 raise
@@ -126,7 +265,16 @@ def update_manifest(manifest_path, manifest, tag):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("check", "update"))
+    parser.add_argument("action", choices=("check", "update", "fetch"))
+    parser.add_argument(
+        "--platform",
+        help="Platform alias (darwin-arm64, linux-amd64, linux-arm64, windows-amd64) or Rust target triple",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        help="Destination path for fetched verge-mihomo executable",
+    )
     parser.add_argument("--manifest", type=Path,
                         default=Path(os.environ.get("VERGE_MIHOMO_MANIFEST") or
                                      Path(__file__).resolve().parent.parent /
@@ -134,6 +282,14 @@ def main():
     args = parser.parse_args()
     try:
         manifest = json.loads(args.manifest.read_text())
+        if args.action == "fetch":
+            destination = fetch_sidecar(
+                manifest,
+                platform_or_target=args.platform,
+                output_path=args.output,
+            )
+            print(destination)
+            return 0
         pinned = version_parts("v" + manifest["version"])
         tag = latest_release()
         latest = version_parts(tag)
@@ -144,13 +300,15 @@ def main():
             print(f"Mihomo {tag} is available; build still uses pinned v{manifest['version']}. "
                   "Run `make mihomo-upgrade` to verify and pin it.", file=sys.stderr)
         else:
-            update_manifest(args.manifest, manifest, tag)
+            targets = [args.platform] if args.platform else None
+            update_manifest(args.manifest, manifest, tag, targets=targets)
         return 0
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         if args.action == "check":
             print(f"warning: unable to check upstream Mihomo release: {error}", file=sys.stderr)
             return 0
-        print(f"error: Mihomo upgrade failed; pin unchanged: {error}", file=sys.stderr)
+        label = "fetch" if args.action == "fetch" else "upgrade"
+        print(f"error: Mihomo {label} failed: {error}", file=sys.stderr)
         return 1
 
 

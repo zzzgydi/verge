@@ -1173,14 +1173,15 @@ pub(crate) fn with_settings_file<T>(
     update: impl FnOnce(&mut SettingsFile, &Path) -> Result<T, AppError>,
 ) -> Result<T, AppError> {
     use fs2::FileExt;
-    use std::os::unix::fs::OpenOptionsExt;
     fs::create_dir_all(directory).map_err(storage_error)?;
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
+    let mut options = fs::OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options
         .open(directory.join("settings.lock"))
         .map_err(storage_error)?;
     lock.lock_exclusive().map_err(storage_error)?;

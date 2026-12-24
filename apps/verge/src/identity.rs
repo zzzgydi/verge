@@ -47,11 +47,14 @@ impl AppChannel {
                 ));
             }
         }
-        if path.join("control/mihomo.sock").as_os_str().len() >= 104 {
-            return Err(AppError::new(
-                ErrorCode::InvalidInput,
-                "Verge data directory is too long for Unix sockets",
-            ));
+        #[cfg(unix)]
+        {
+            if path.join("control/mihomo.sock").as_os_str().len() >= 104 {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "Verge data directory is too long for Unix sockets",
+                ));
+            }
         }
         Ok(path)
     }
@@ -99,24 +102,28 @@ mod tests {
     use super::*;
     #[test]
     fn channels_have_separate_data_and_credentials() {
-        let home = Path::new("/tmp/verge-channel-home");
-        let stable = AppChannel::Stable.data_directory(home, None).unwrap();
-        let dev = AppChannel::Dev.data_directory(home, None).unwrap();
+        #[cfg(unix)]
+        let home = PathBuf::from("/tmp/verge-channel-home");
+        #[cfg(not(unix))]
+        let home = std::env::temp_dir().join("verge-channel-home");
+        let stable = AppChannel::Stable.data_directory(&home, None).unwrap();
+        let dev = AppChannel::Dev.data_directory(&home, None).unwrap();
         assert_ne!(stable, dev);
         assert_ne!(
             AppChannel::Stable.network_service(),
             AppChannel::Dev.network_service()
         );
         for path in [&stable, &stable.join("child"), stable.parent().unwrap()] {
-            assert!(AppChannel::Dev.data_directory(home, Some(path)).is_err());
+            assert!(AppChannel::Dev.data_directory(&home, Some(path)).is_err());
         }
         assert!(
             AppChannel::Dev
-                .data_directory(home, Some(Path::new("relative")))
+                .data_directory(&home, Some(Path::new("relative")))
                 .is_err()
         );
     }
     #[test]
+    #[cfg(unix)]
     fn dev_rejects_symlinks_into_production_before_writing() {
         let root = std::env::temp_dir().join(format!("verge-identity-{}", std::process::id()));
         let stable = root.join("Library/Application Support/Verge");

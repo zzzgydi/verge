@@ -296,12 +296,12 @@ impl FileProfileStore {
                 tun.insert(Value::String("enable".into()), Value::Bool(false));
             }
         }
+        let mapping = value.as_mapping_mut().expect("runtime root was validated");
+        // Subscription files cannot add a second unprotected control listener.
+        for key in RESERVED_MERGE_KEYS {
+            mapping.remove(Value::String(key.into()));
+        }
         if let Some(socket) = &self.internal_socket {
-            let mapping = value.as_mapping_mut().expect("runtime root was validated");
-            // Subscription files cannot add a second unprotected control listener.
-            for key in RESERVED_MERGE_KEYS {
-                mapping.remove(Value::String(key.into()));
-            }
             mapping.insert(
                 Value::String("external-controller-unix".into()),
                 Value::String(socket.display().to_string()),
@@ -327,6 +327,15 @@ impl FileProfileStore {
                         .map(|c| c.secret.clone())
                         .unwrap_or_default(),
                 ),
+            );
+        } else {
+            mapping.insert(
+                Value::String("external-controller".into()),
+                Value::String(controller.to_string()),
+            );
+            mapping.insert(
+                Value::String("secret".into()),
+                Value::String(secret.to_owned()),
             );
         }
         serde_yaml::to_string(&value).map_err(storage_error)
@@ -536,7 +545,6 @@ mod tests {
 
     #[test]
     fn runtime_uses_single_private_file_and_controls_external_listeners() {
-        use std::os::unix::fs::PermissionsExt;
         let directory = TestDir::new("runtime-network");
         let mut store = FileProfileStore::open(&directory.0).unwrap();
         let id = ProfileId::parse("daily").unwrap();
@@ -549,10 +557,14 @@ mod tests {
         let value: Value = serde_yaml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(value["external-controller"].as_str(), Some(""));
         assert!(value.get("external-controller-tls").is_none());
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         let mut settings = CoreNetworkSettings::default();
         settings.external_controller.enabled = true;
         settings.external_controller.secret = "test-external-secret".into();
@@ -569,6 +581,31 @@ mod tests {
             Some("127.0.0.1:9097")
         );
         assert_eq!(value["secret"].as_str(), Some("test-external-secret"));
+    }
+
+    #[test]
+    fn tcp_controller_mode_keeps_loopback_controller_and_strips_reserved_listeners() {
+        let directory = TestDir::new("runtime-tcp-controller");
+        let mut store = FileProfileStore::open(&directory.0).unwrap();
+        let id = ProfileId::parse("daily").unwrap();
+        store
+            .import(
+                profile("daily", UpdatePolicy::Manual),
+                "external-controller: 0.0.0.0:9999\nexternal-controller-unix: /tmp/bad.sock\nexternal-controller-pipe: \\\\.\\pipe\\bad\nexternal-controller-tls: 0.0.0.0:9998\nsecret: source-secret\n",
+            )
+            .unwrap();
+        let path = store
+            .materialize_runtime(&id, "127.0.0.1:12345".parse().unwrap(), "private-secret")
+            .unwrap();
+        let value: Value = serde_yaml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            value["external-controller"].as_str(),
+            Some("127.0.0.1:12345")
+        );
+        assert_eq!(value["secret"].as_str(), Some("private-secret"));
+        assert!(value.get("external-controller-unix").is_none());
+        assert!(value.get("external-controller-pipe").is_none());
+        assert!(value.get("external-controller-tls").is_none());
     }
 
     #[test]

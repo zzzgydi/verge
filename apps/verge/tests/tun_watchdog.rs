@@ -1,4 +1,5 @@
 //! No utun or privileged actions: socket pairs stand in for the device and lease.
+#![cfg(unix)]
 use std::{
     io::{BufRead, BufReader, Read},
     os::{

@@ -1170,6 +1170,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn unwritable_parent_uses_a_privileged_script_with_builtin_rollback() {
         let fixture_dir = TestDir::new("privileged");
         let install_dir = fixture_dir.0.join("install");
@@ -1227,6 +1228,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn codesign_command_assembly_and_identity_parsing() {
         let app = Path::new("/Applications/Verge.app");
         assert_eq!(

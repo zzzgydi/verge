@@ -2,17 +2,20 @@ mod tun;
 pub(crate) use tun::TunLease;
 mod network_context;
 mod pac;
+#[cfg(target_os = "macos")]
 mod proxy_snapshot;
 pub use network_context::{MacNetworkContextProvider, NetworkContextProvider};
 #[cfg(unix)]
 mod rotating_log;
 pub use pac::PacServer;
+#[cfg(unix)]
+use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::{
     fs,
     fs::File,
     io,
-    io::{BufRead, BufReader, Read, Write},
-    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -20,13 +23,17 @@ use std::{
 use fs2::FileExt;
 
 use crate::domain::{
-    AppError, AutoProxyState, ErrorCode, HelperStatus, ProxyEndpoint, ProxyProtocolState,
-    SystemProxyServiceState, SystemProxyState, SystemProxyTarget,
+    AppError, ErrorCode, HelperStatus, ProxyEndpoint, SystemProxyState, SystemProxyTarget,
 };
+#[cfg(target_os = "macos")]
+use crate::domain::{AutoProxyState, ProxyProtocolState, SystemProxyServiceState};
+#[cfg(unix)]
+use verge_helper_protocol::MAX_REQUEST_BYTES;
+#[cfg(target_os = "macos")]
+use verge_helper_protocol::SystemProxyProtocolPatch;
 pub use verge_helper_protocol::TunConfig;
 use verge_helper_protocol::{
-    HelperRequest, HelperResponse, MAX_REQUEST_BYTES, PROTOCOL_VERSION, SystemProxyProtocolPatch,
-    SystemProxyServicePatch,
+    HelperRequest, HelperResponse, PROTOCOL_VERSION, SystemProxyServicePatch,
 };
 
 mod app_bundle;
@@ -43,6 +50,13 @@ pub use helper_install::{
 mod tray;
 #[cfg(target_os = "macos")]
 pub use tray::{
+    TrayCommand, TrayDirectory, TrayIndicator, TrayMenuState, TrayService, TraySnapshot,
+    TrayUpdateSender,
+};
+#[cfg(not(target_os = "macos"))]
+mod tray_stub;
+#[cfg(not(target_os = "macos"))]
+pub use tray_stub::{
     TrayCommand, TrayDirectory, TrayIndicator, TrayMenuState, TrayService, TraySnapshot,
     TrayUpdateSender,
 };
@@ -101,11 +115,17 @@ impl LoginItemService for UnsupportedLoginItem {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 const NETWORK_SETUP: &str = "/usr/sbin/networksetup";
+#[cfg(target_os = "macos")]
 mod proxy_runner;
+#[cfg(target_os = "macos")]
 pub use proxy_runner::SystemProxyRunner;
+#[cfg(target_os = "macos")]
 use sysproxy::macos::{Networksetup, ProxyType};
+#[cfg(not(target_os = "macos"))]
+#[derive(Default)]
+pub struct SystemProxyRunner;
 const SECURITY: &str = "/usr/bin/security";
 const OSASCRIPT: &str = "/usr/bin/osascript";
 
@@ -246,16 +266,33 @@ impl MacHelperClient {
     }
 
     fn exchange(&self, request: &HelperRequest) -> io::Result<HelperResponse> {
-        let mut stream = UnixStream::connect(&self.socket)?;
-        stream.set_read_timeout(Some(self.timeout))?;
-        stream.set_write_timeout(Some(self.timeout))?;
-        serde_json::to_writer(&mut stream, request)?;
-        stream.write_all(b"\n")?;
-        let mut response = String::new();
-        BufReader::new(stream)
-            .take(MAX_REQUEST_BYTES)
-            .read_line(&mut response)?;
-        serde_json::from_str(&response).map_err(io::Error::other)
+        #[cfg(unix)]
+        {
+            let mut stream = UnixStream::connect(&self.socket)?;
+            stream.set_read_timeout(Some(self.timeout))?;
+            stream.set_write_timeout(Some(self.timeout))?;
+            serde_json::to_writer(&mut stream, request)?;
+            stream.write_all(b"\n")?;
+            let mut response = String::new();
+            BufReader::new(stream)
+                .take(MAX_REQUEST_BYTES)
+                .read_line(&mut response)?;
+            serde_json::from_str(&response).map_err(io::Error::other)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (request, self.timeout);
+            if !self.socket.exists() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "privileged helper is only supported on macOS",
+                ));
+            }
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "privileged helper is only supported on macOS",
+            ))
+        }
     }
 }
 
@@ -483,6 +520,7 @@ impl CommandRunner for ProcessRunner {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub struct MacSystemProxy<R> {
     runner: R,
     read_only: bool,
@@ -491,6 +529,7 @@ pub struct MacSystemProxy<R> {
     helper_socket: Option<PathBuf>,
 }
 
+#[cfg(target_os = "macos")]
 impl MacSystemProxy<SystemProxyRunner> {
     pub fn system(recovery_path: impl Into<PathBuf>) -> Self {
         Self {
@@ -511,6 +550,7 @@ impl MacSystemProxy<SystemProxyRunner> {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
     pub fn new(runner: R, recovery_path: impl Into<PathBuf>) -> Self {
         Self {
@@ -1148,6 +1188,7 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl<R: sysproxy::macos::CommandRunner> SystemProxyPlatform for MacSystemProxy<R> {
     fn configure(
         &mut self,
@@ -1187,6 +1228,131 @@ impl<R: sysproxy::macos::CommandRunner> SystemProxyPlatform for MacSystemProxy<R
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+pub struct MacSystemProxy<R> {
+    _runner: R,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl MacSystemProxy<SystemProxyRunner> {
+    pub fn system(_recovery_path: impl Into<PathBuf>) -> Self {
+        Self {
+            _runner: SystemProxyRunner,
+        }
+    }
+
+    pub fn system_with_helper(
+        _recovery_path: impl Into<PathBuf>,
+        _helper_socket: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            _runner: SystemProxyRunner,
+        }
+    }
+
+    pub fn set_read_only(&mut self) {}
+
+    pub fn active_network_services(&mut self) -> Result<Vec<String>, AppError> {
+        self.list_network_services()
+    }
+
+    pub fn state(&mut self, services: &[String]) -> Result<SystemProxyState, AppError> {
+        let services = services
+            .iter()
+            .map(|service| crate::domain::SystemProxyServiceState {
+                service: service.clone(),
+                web: crate::domain::ProxyProtocolState::default(),
+                secure_web: crate::domain::ProxyProtocolState::default(),
+                socks: crate::domain::ProxyProtocolState::default(),
+                auto_proxy: crate::domain::AutoProxyState::default(),
+                bypass: Vec::new(),
+            })
+            .collect();
+        Ok(SystemProxyState {
+            services,
+            recovery_pending: false,
+        })
+    }
+
+    pub fn recovery_pending(&self) -> bool {
+        false
+    }
+
+    pub fn list_network_services(&mut self) -> Result<Vec<String>, AppError> {
+        Ok(vec!["Default".into()])
+    }
+
+    pub fn remap_endpoints(
+        &mut self,
+        _services: &[String],
+        _old_http: &ProxyEndpoint,
+        _old_socks: Option<&ProxyEndpoint>,
+        _new: &ProxyEndpoint,
+    ) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    pub fn configure(
+        &mut self,
+        _services: &[String],
+        _target: &SystemProxyTarget,
+    ) -> Result<SystemProxyState, AppError> {
+        Err(platform_error(
+            "system proxy is not supported on this platform",
+        ))
+    }
+
+    pub fn disable(&mut self, _services: &[String]) -> Result<SystemProxyState, AppError> {
+        Err(platform_error(
+            "system proxy is not supported on this platform",
+        ))
+    }
+
+    pub fn recover_pending(&mut self) -> Result<SystemProxyState, AppError> {
+        Err(platform_error(
+            "system proxy is not supported on this platform",
+        ))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl SystemProxyPlatform for MacSystemProxy<SystemProxyRunner> {
+    fn configure(
+        &mut self,
+        services: &[String],
+        target: &SystemProxyTarget,
+    ) -> Result<SystemProxyState, AppError> {
+        MacSystemProxy::configure(self, services, target)
+    }
+
+    fn restore_snapshot(&mut self, _state: &SystemProxyState) -> Result<(), AppError> {
+        Err(platform_error(
+            "system proxy is not supported on this platform",
+        ))
+    }
+
+    fn state(&mut self, services: &[String]) -> Result<SystemProxyState, AppError> {
+        MacSystemProxy::state(self, services)
+    }
+
+    fn recovery_pending(&self) -> bool {
+        MacSystemProxy::recovery_pending(self)
+    }
+
+    fn list_network_services(&mut self) -> Result<Vec<String>, AppError> {
+        MacSystemProxy::list_network_services(self)
+    }
+
+    fn disable(&mut self, services: &[String]) -> Result<SystemProxyState, AppError> {
+        MacSystemProxy::disable(self, services)
+    }
+
+    fn recover_pending(&mut self) -> Result<SystemProxyState, AppError> {
+        MacSystemProxy::recover_pending(self)
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn validate_services(services: &[String]) -> Result<(), AppError> {
     if services.is_empty()
         || services
@@ -1201,6 +1367,7 @@ fn validate_services(services: &[String]) -> Result<(), AppError> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 fn write_recovery(path: &Path, state: &SystemProxyState) -> Result<(), AppError> {
     let parent = path
         .parent()
@@ -1215,6 +1382,7 @@ fn write_recovery(path: &Path, state: &SystemProxyState) -> Result<(), AppError>
     fs::rename(temporary, path).map_err(storage_error)
 }
 
+#[cfg(target_os = "macos")]
 fn read_recovery(path: &Path) -> Result<SystemProxyState, AppError> {
     if !path.is_file() {
         return Err(AppError::new(
@@ -1225,6 +1393,7 @@ fn read_recovery(path: &Path) -> Result<SystemProxyState, AppError> {
     serde_json::from_slice(&fs::read(path).map_err(storage_error)?).map_err(storage_error)
 }
 
+#[cfg(target_os = "macos")]
 fn restored_protocol_matches(expected: &ProxyProtocolState, actual: &ProxyProtocolState) -> bool {
     // An empty disabled endpoint only restores the switch. networksetup retains
     // the last saved address, so exact endpoint equality would reject a valid restore.
@@ -1233,6 +1402,7 @@ fn restored_protocol_matches(expected: &ProxyProtocolState, actual: &ProxyProtoc
             || expected.endpoint == actual.endpoint)
 }
 
+#[cfg(target_os = "macos")]
 fn service_patch(state: &SystemProxyServiceState) -> SystemProxyServicePatch {
     SystemProxyServicePatch {
         service: state.service.clone(),
@@ -1257,6 +1427,7 @@ fn service_patch(state: &SystemProxyServiceState) -> SystemProxyServicePatch {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn target_service_patch(
     current: &SystemProxyServiceState,
     target: &SystemProxyTarget,
@@ -1291,6 +1462,7 @@ fn target_service_patch(
     }
 }
 
+#[cfg(target_os = "macos")]
 fn try_helper_apply(helper_socket: Option<&Path>, patches: &[SystemProxyServicePatch]) -> bool {
     if patches.is_empty() {
         return true;
@@ -1303,6 +1475,7 @@ fn try_helper_apply(helper_socket: Option<&Path>, patches: &[SystemProxyServiceP
         .is_ok()
 }
 
+#[cfg(target_os = "macos")]
 fn remove_recovery(path: &Path) -> Result<(), AppError> {
     fs::remove_file(path).map_err(storage_error)
 }
@@ -1315,13 +1488,16 @@ fn platform_error(error: impl std::fmt::Display) -> AppError {
     AppError::new(ErrorCode::PlatformFailed, error.to_string())
 }
 
+#[cfg(target_os = "macos")]
 fn storage_error(error: impl std::fmt::Display) -> AppError {
     AppError::new(ErrorCode::StorageFailed, error.to_string())
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
     mod proxy_performance;
+    #[cfg(target_os = "macos")]
     #[test]
     fn read_only_proxy_never_writes_or_restores_copied_recovery() {
         let dir = TestDir::new();
@@ -1382,6 +1558,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     impl sysproxy::macos::CommandRunner for FakeRunner {
         fn run(&mut self, args: &[&str]) -> std::io::Result<std::process::Output> {
             use std::os::unix::process::ExitStatusExt as _;
@@ -1439,6 +1616,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn helper_client_distinguishes_ready_and_not_installed() {
         use std::os::unix::net::UnixListener;
 
@@ -1466,14 +1644,28 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn helper_client_maps_tun_responses_and_errors() {
-        use std::os::unix::net::UnixListener;
+        use std::os::{
+            fd::{AsFd, OwnedFd},
+            unix::net::UnixListener,
+        };
 
-        struct FakeTun;
+        struct FakeTun {
+            fd: OwnedFd,
+        }
 
         impl verge_helper::TunBackend for FakeTun {
             fn tun_lifecycle_supported(&self) -> bool {
                 true
+            }
+
+            fn tun_fd_lease_supported(&self) -> bool {
+                true
+            }
+
+            fn descriptor(&self, _device: &str) -> Result<OwnedFd, verge_helper::HelperFailure> {
+                Ok(self.fd.as_fd().try_clone_to_owned().unwrap())
             }
 
             fn enable_tun(
@@ -1481,6 +1673,22 @@ mod tests {
                 _config: &verge_helper::ValidatedTun,
             ) -> Result<String, verge_helper::HelperFailure> {
                 Ok("utun4".into())
+            }
+
+            fn activate(
+                &mut self,
+                _device: &str,
+                _ipv6: bool,
+            ) -> Result<(), verge_helper::HelperFailure> {
+                Ok(())
+            }
+
+            fn release_lease(
+                &mut self,
+                _lease_id: u64,
+                _device: &str,
+            ) -> Result<(), verge_helper::HelperFailure> {
+                Ok(())
             }
 
             fn disable_tun(
@@ -1497,11 +1705,12 @@ mod tests {
         let directory = TestDir::new();
         let socket = directory.0.join("helper.sock");
         let listener = UnixListener::bind(&socket).unwrap();
+        let (source, _peer) = UnixStream::pair().unwrap();
         // SAFETY: getuid has no preconditions.
         let uid = unsafe { libc::getuid() };
         let server = std::thread::spawn(move || {
-            let tun = verge_helper::shared_tun_backend(FakeTun);
-            for stream in listener.incoming().take(3) {
+            let tun = verge_helper::shared_tun_backend(FakeTun { fd: source.into() });
+            for stream in listener.incoming().take(5) {
                 verge_helper::serve_connection(stream.unwrap(), uid, &tun).unwrap();
             }
         });
@@ -1510,10 +1719,17 @@ mod tests {
         let capabilities = client.capabilities().unwrap();
         assert_eq!(capabilities.protocol_version, PROTOCOL_VERSION);
         assert!(capabilities.tun_lifecycle);
-        assert_eq!(
-            client.enable_tun(&TunConfig::verge_default()).unwrap(),
-            "utun4"
-        );
+        assert!(capabilities.tun_fd_lease);
+
+        let legacy_error = client.enable_tun(&TunConfig::verge_default()).unwrap_err();
+        assert_eq!(legacy_error.code, ErrorCode::PlatformFailed);
+        assert!(legacy_error.message.contains("lease_tun"));
+
+        let mut lease = TunLease::prepare(&socket, false).unwrap();
+        assert_eq!(lease.device, "utun4");
+        lease.activate().unwrap();
+        lease.release().unwrap();
+
         let error = client.disable_tun(Some("utun9")).unwrap_err();
         assert_eq!(error.code, ErrorCode::PlatformFailed);
         assert!(error.message.contains("not managed"));
@@ -1632,6 +1848,7 @@ mod tests {
         let _ = &mut service;
     }
 
+    #[cfg(target_os = "macos")]
     fn output(enabled: bool, host: &str, port: u16) -> String {
         format!(
             "Enabled: {}\nServer: {host}\nPort: {port}\nAuthenticated Proxy Enabled: 0\n",
@@ -1639,6 +1856,7 @@ mod tests {
         )
     }
 
+    #[cfg(target_os = "macos")]
     fn snapshot_outputs(runner: &mut FakeRunner, services: usize) {
         for index in 0..services {
             runner
@@ -1660,6 +1878,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn disabled_unconfigured_proxy_is_readable_and_restores_without_endpoint() {
         let directory = TestDir::new();
@@ -1684,6 +1903,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn invalid_proxy_snapshot_prevents_mutation_and_recovery_record() {
         for (index, invalid) in [
@@ -1720,6 +1940,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn reads_multiple_services_without_shell_commands() {
         let directory = TestDir::new();
@@ -1733,6 +1954,7 @@ mod tests {
         assert!(!state.recovery_pending);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn discovers_enabled_network_services_and_skips_disabled_entries() {
         let directory = TestDir::new();
@@ -1752,6 +1974,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn network_port_remap_preserves_unrelated_protocols_and_recovery_record() {
         let directory = TestDir::new();
@@ -1792,6 +2015,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn disable_external_proxy_without_recovery_clears_all_protocols() {
         let directory = TestDir::new();
@@ -1818,6 +2042,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn failed_recovery_keeps_record_for_next_start() {
         let directory = TestDir::new();
@@ -1856,6 +2081,7 @@ mod tests {
         assert_eq!(proxy.runner.calls.len(), 8);
     }
 
+    #[cfg(target_os = "macos")]
     fn recovery_fixture() -> SystemProxyState {
         let mut runner = FakeRunner::default();
         snapshot_outputs(&mut runner, 1);
@@ -1865,6 +2091,7 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn recovery_read_failure_retains_record_and_can_retry() {
         let directory = TestDir::new();
@@ -1893,6 +2120,7 @@ mod tests {
         assert!(!recovery.exists());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn recovery_mismatch_retains_record_for_all_proxy_fields() {
         for (index, actual) in [
@@ -1926,6 +2154,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn recovery_of_empty_disabled_endpoint_allows_saved_values() {
         let directory = TestDir::new();
@@ -1945,6 +2174,7 @@ mod tests {
         assert!(!recovery.exists());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn recovery_rejects_invalid_enabled_endpoints() {
         for (host, port) in [("old.local", 0), ("", 8080)] {
@@ -1972,6 +2202,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn snapshot_reads_socks_pac_and_bypass() {
         let directory = TestDir::new();
@@ -2011,6 +2242,7 @@ mod tests {
         assert_eq!(calls[4][1], "-getproxybypassdomains");
     }
 
+    #[cfg(target_os = "macos")]
     fn unified_outputs(runner: &mut FakeRunner, pac: bool) {
         for _ in 0..3 {
             runner
@@ -2026,6 +2258,7 @@ mod tests {
         runner.outputs.push_back(Ok("localhost\n*.local\n".into()));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn unified_proxy_switches_modes_and_preserves_original_recovery() {
         let directory = TestDir::new();
@@ -2100,6 +2333,7 @@ mod tests {
         assert_eq!(writes[11][1], "-setautoproxystate");
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn unified_proxy_rolls_back_when_successful_commands_do_not_change_state() {
         let directory = TestDir::new();
@@ -2128,6 +2362,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn unified_failure_on_second_service_restores_every_protocol() {
         let directory = TestDir::new();

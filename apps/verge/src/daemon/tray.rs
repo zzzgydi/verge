@@ -363,10 +363,26 @@ pub(super) fn execute_inner(
             });
             fs::create_dir_all(&path)
                 .map_err(|e| AppError::new(ErrorCode::StorageFailed, e.to_string()))?;
+            #[cfg(target_os = "macos")]
             let status = std::process::Command::new("/usr/bin/open")
                 .arg(&path)
                 .status()
                 .map_err(|e| AppError::new(ErrorCode::PlatformFailed, e.to_string()))?;
+            #[cfg(target_os = "linux")]
+            let status = std::process::Command::new("xdg-open")
+                .arg(&path)
+                .status()
+                .map_err(|e| AppError::new(ErrorCode::PlatformFailed, e.to_string()))?;
+            #[cfg(target_os = "windows")]
+            let status = std::process::Command::new("explorer")
+                .arg(&path)
+                .status()
+                .map_err(|e| AppError::new(ErrorCode::PlatformFailed, e.to_string()))?;
+            #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+            return Err(AppError::new(
+                ErrorCode::PlatformFailed,
+                "opening directories is not supported on this platform",
+            ));
             return if status.success() {
                 Ok(None)
             } else {
@@ -449,10 +465,10 @@ mod tests {
     #[test]
     fn completed_proxy_write_updates_tray_without_waiting_for_os_refresh() {
         let (backend, directory) = super::super::tests::test_backend("tray-proxy-result");
-        let (server, _) = IpcServer::bind(&PathBuf::from(format!(
-            "/tmp/verge-tray-result-{}.sock",
-            std::process::id()
-        )))
+        let (server, _) = IpcServer::bind(
+            &super::super::tests::temp_socket_dir()
+                .join(format!("verge-tray-result-{}.sock", std::process::id())),
+        )
         .unwrap();
         let mut state = TrayState::new();
         state.publish(&backend, |_| {});
@@ -522,10 +538,10 @@ mod tests {
     #[test]
     fn failed_tray_proxy_action_publishes_completion_without_rebuilding_menu() {
         let (mut backend, directory) = super::super::tests::test_backend("tray-proxy-failure");
-        let (server, _) = IpcServer::bind(&PathBuf::from(format!(
-            "/tmp/verge-tray-fail-{}.sock",
-            std::process::id()
-        )))
+        let (server, _) = IpcServer::bind(
+            &super::super::tests::temp_socket_dir()
+                .join(format!("verge-tray-fail-{}.sock", std::process::id())),
+        )
         .unwrap();
         let mut state = TrayState::new();
         let (tx, rx) = mpsc::channel();
@@ -559,10 +575,10 @@ mod tests {
     #[test]
     fn stale_refresh_cannot_override_completed_write() {
         let (backend, directory) = super::super::tests::test_backend("tray-stale");
-        let (server, _) = IpcServer::bind(&PathBuf::from(format!(
-            "/tmp/verge-tray-test-{}.sock",
-            std::process::id()
-        )))
+        let (server, _) = IpcServer::bind(
+            &super::super::tests::temp_socket_dir()
+                .join(format!("verge-tray-test-{}.sock", std::process::id())),
+        )
         .unwrap();
         let mut state = TrayState::new();
         state.in_flight = true;
@@ -615,10 +631,10 @@ mod tests {
     #[test]
     fn tray_proxy_env_command_tracks_profile_ports_and_rejects_unavailable_copy() {
         let (mut backend, directory) = super::super::tests::test_backend("tray-proxy-env");
-        let (server, _) = IpcServer::bind(&PathBuf::from(format!(
-            "/tmp/verge-tray-proxy-env-{}.sock",
-            std::process::id()
-        )))
+        let (server, _) = IpcServer::bind(
+            &super::super::tests::temp_socket_dir()
+                .join(format!("verge-tray-proxy-env-{}.sock", std::process::id())),
+        )
         .unwrap();
         assert_eq!(proxy_env_command_for_backend(&backend), None);
         let error = execute_inner(&mut backend, &server, TrayCommand::CopyProxyEnv).unwrap_err();

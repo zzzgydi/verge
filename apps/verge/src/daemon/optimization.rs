@@ -29,12 +29,13 @@ mod tests {
 
     #[test]
     fn optimization_commands_from_agents_are_rejected_before_execution() {
-        use crate::ipc::{DaemonMessage, frame};
+        use crate::ipc::{DaemonMessage, IpcStream, frame};
         let (mut backend, dir) = super::super::tests::test_backend("optimization-actor");
-        let socket = PathBuf::from(format!("/tmp/verge-health-{}.sock", std::process::id()));
+        let socket = super::super::tests::temp_socket_dir()
+            .join(format!("verge-health-{}.sock", std::process::id()));
         let (server, incoming) = IpcServer::bind(&socket).unwrap();
         server.spawn_accept();
-        let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        let mut stream = IpcStream::connect(&socket).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();

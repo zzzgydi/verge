@@ -7,7 +7,13 @@ use crate::domain::{AppError, ErrorCode};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+#[cfg(windows)]
+pub const SIDECAR_BINARY_NAME: &str = "verge-mihomo.exe";
+#[cfg(not(windows))]
 pub const SIDECAR_BINARY_NAME: &str = "verge-mihomo";
+#[cfg(windows)]
+pub const LEGACY_SIDECAR_BINARY_NAME: &str = "mihomo.exe";
+#[cfg(not(windows))]
 pub const LEGACY_SIDECAR_BINARY_NAME: &str = "mihomo";
 
 pub fn managed_sidecar_path(data_dir: &Path) -> PathBuf {
@@ -20,6 +26,16 @@ pub fn legacy_managed_sidecar_path(data_dir: &Path) -> PathBuf {
 
 pub fn bundled_sidecar_path(resources: &Path) -> PathBuf {
     resources.join("bin").join(SIDECAR_BINARY_NAME)
+}
+
+pub fn resolve_bundled_manifest(resources: &Path) -> Option<PathBuf> {
+    [
+        resources.join("mihomo-manifest.json"),
+        resources.join("sidecar").join("manifest.json"),
+        resources.join("manifest.json"),
+    ]
+    .into_iter()
+    .find(|path| path.is_file())
 }
 
 pub fn cleanup_legacy_managed_sidecar(data_dir: &Path) {
@@ -62,13 +78,15 @@ pub fn resolve_sidecar_binary(
     }
 
     if let Some(resources) = bundled_resources {
-        let bundled = bundled_sidecar_path(resources);
-        if bundled.is_file() {
-            return bundled;
-        }
-        let legacy_bundled = resources.join("bin").join(LEGACY_SIDECAR_BINARY_NAME);
-        if legacy_bundled.is_file() {
-            return legacy_bundled;
+        for candidate in [
+            bundled_sidecar_path(resources),
+            resources.join("sidecar").join(SIDECAR_BINARY_NAME),
+            resources.join(SIDECAR_BINARY_NAME),
+            resources.join("bin").join(LEGACY_SIDECAR_BINARY_NAME),
+        ] {
+            if candidate.is_file() {
+                return candidate;
+            }
         }
     }
 
@@ -473,6 +491,60 @@ mod tests {
             "aarch64-apple-darwin",
         );
         assert_eq!(resolved, custom);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resolve_bundled_manifest_and_sidecar_support_portable_archive_layouts() {
+        let dir = test_dir("portable-layout");
+        let data_dir = dir.join("data");
+        let portable = dir.join("Verge-portable");
+        let sidecar_dir = portable.join("sidecar");
+        fs::create_dir_all(&sidecar_dir).unwrap();
+
+        let payload = b"portable-mihomo-binary";
+        let sidecar_manifest = sidecar_dir.join("manifest.json");
+        let sidecar_bin = sidecar_dir.join(SIDECAR_BINARY_NAME);
+        let manifest_src = write_test_manifest(&dir, "x86_64-unknown-linux-gnu", payload);
+        fs::copy(&manifest_src, &sidecar_manifest).unwrap();
+        fs::write(&sidecar_bin, payload).unwrap();
+
+        assert_eq!(
+            resolve_bundled_manifest(&portable).as_deref(),
+            Some(sidecar_manifest.as_path())
+        );
+        assert_eq!(
+            resolve_sidecar_binary(
+                None,
+                &data_dir,
+                Some(&portable),
+                &sidecar_manifest,
+                "x86_64-unknown-linux-gnu",
+            ),
+            sidecar_bin
+        );
+
+        // Flat executable-adjacent fallback works when sidecar/ is absent.
+        fs::remove_dir_all(&sidecar_dir).unwrap();
+        let flat_manifest = portable.join("manifest.json");
+        let flat_bin = portable.join(SIDECAR_BINARY_NAME);
+        fs::copy(&manifest_src, &flat_manifest).unwrap();
+        fs::write(&flat_bin, payload).unwrap();
+        assert_eq!(
+            resolve_bundled_manifest(&portable).as_deref(),
+            Some(flat_manifest.as_path())
+        );
+        assert_eq!(
+            resolve_sidecar_binary(
+                None,
+                &data_dir,
+                Some(&portable),
+                &flat_manifest,
+                "x86_64-unknown-linux-gnu",
+            ),
+            flat_bin
+        );
 
         let _ = fs::remove_dir_all(dir);
     }

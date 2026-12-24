@@ -3,10 +3,11 @@ use super::{
     controller::{MihomoClient, TcpControllerTransport},
     endpoint::ControllerStream,
 };
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::{
     collections::VecDeque,
     io,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},

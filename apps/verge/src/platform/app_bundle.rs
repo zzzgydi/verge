@@ -5,8 +5,9 @@
 //! `CFBundleShortVersionString`；运行时读本进程 bundle 的 plist，
 //! 非 `.app` 运行（开发模式、测试）返回 None/可读错误，由上层提示。
 
+#[cfg(unix)]
+use std::ffi::CString;
 use std::{
-    ffi::CString,
     fs,
     path::{Path, PathBuf},
 };
@@ -59,11 +60,19 @@ fn plist_string_value(text: &str, key: &str) -> Option<String> {
 /// 目录对当前真实用户是否可写（决定 .app 替换走直接 rename 还是提权路径）。
 /// 用 `access(2)` 的真实 UID 语义，而不是只看权限位。
 pub fn directory_writable(directory: &Path) -> bool {
-    let Ok(path) = CString::new(directory.as_os_str().as_encoded_bytes()) else {
-        return false;
-    };
-    // SAFETY: access() with a valid C string has no preconditions.
-    unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
+    #[cfg(unix)]
+    {
+        let Ok(path) = CString::new(directory.as_os_str().as_encoded_bytes()) else {
+            return false;
+        };
+        // SAFETY: access() with a valid C string has no preconditions.
+        unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        directory.is_dir()
+            && fs::metadata(directory).is_ok_and(|metadata| !metadata.permissions().readonly())
+    }
 }
 
 #[cfg(test)]

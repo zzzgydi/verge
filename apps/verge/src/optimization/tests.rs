@@ -677,6 +677,7 @@ fn bounded_sampling_rotates_and_handles_empty_or_changed_topology() {
 }
 
 #[test]
+#[cfg(unix)]
 fn local_checks_never_send_delay_requests_without_consent_and_rotate_when_allowed() {
     use std::{
         io::{Read, Write},

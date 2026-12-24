@@ -36,77 +36,104 @@ pub(crate) struct Context {
 
 impl Context {
     pub fn client(&self) -> Result<MihomoClient<TcpControllerTransport>, AppError> {
-        Ok(MihomoClient::new(TcpControllerTransport::unix(
-            self.socket.clone(),
-            Duration::from_secs(2),
-        )?))
+        #[cfg(unix)]
+        {
+            Ok(MihomoClient::new(TcpControllerTransport::unix(
+                self.socket.clone(),
+                Duration::from_secs(2),
+            )?))
+        }
+        #[cfg(not(unix))]
+        {
+            Err(error("optimization.core_unavailable"))
+        }
     }
     pub fn baseline(&self, snapshot: &ProxySnapshot, mode: RunMode) -> Result<String, AppError> {
-        use std::os::unix::fs::MetadataExt as _;
         let socket = std::fs::metadata(&self.socket).map_err(|_| error("optimization.stale"))?;
         let network = self.client()?.network_settings()?;
+        #[cfg(unix)]
+        let (identity, modified) = {
+            use std::os::unix::fs::MetadataExt as _;
+            (socket.ino(), socket.ctime())
+        };
+        #[cfg(not(unix))]
+        let (identity, modified) = (
+            socket.len(),
+            socket
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0_i64, |duration| duration.as_secs() as i64),
+        );
         Ok(super::digest(format!(
             "{}:{:?}:{mode:?}:{}:{}:{network:?}:{}:{}",
             self.profiles.preview_digest()?,
             snapshot.groups,
             fingerprint()?,
             self.epoch.load(Ordering::Relaxed),
-            socket.ino(),
-            socket.ctime()
+            identity,
+            modified
         )))
     }
 }
 
 /// Hash active interface addresses locally. No addresses or interface names leave this function.
 pub(crate) fn fingerprint() -> Result<String, AppError> {
-    use std::{
-        ffi::CStr,
-        net::{Ipv4Addr, Ipv6Addr},
-    };
-    let mut first = std::ptr::null_mut();
-    // SAFETY: getifaddrs owns this linked list until freeifaddrs; sockaddr family guards casts.
-    unsafe {
-        if libc::getifaddrs(&mut first) != 0 {
-            return Err(error("optimization.network_unknown"));
-        }
-        let mut entries = Vec::new();
-        let mut item = first;
-        while !item.is_null() {
-            let interface = &*item;
-            if !interface.ifa_addr.is_null() && interface.ifa_flags & libc::IFF_UP as u32 != 0 {
-                let name = CStr::from_ptr(interface.ifa_name).to_string_lossy();
-                let address = match (*interface.ifa_addr).sa_family as i32 {
-                    libc::AF_INET => Some(
-                        Ipv4Addr::from(
-                            (*(interface.ifa_addr as *const libc::sockaddr_in))
-                                .sin_addr
-                                .s_addr
-                                .to_ne_bytes(),
-                        )
-                        .to_string(),
-                    ),
-                    libc::AF_INET6 => Some(
-                        Ipv6Addr::from(
-                            (*(interface.ifa_addr as *const libc::sockaddr_in6))
-                                .sin6_addr
-                                .s6_addr,
-                        )
-                        .to_string(),
-                    ),
-                    _ => None,
-                };
-                if let Some(address) = address {
-                    entries.push(format!("{name}:{address}"));
-                }
+    #[cfg(unix)]
+    {
+        use std::{
+            ffi::CStr,
+            net::{Ipv4Addr, Ipv6Addr},
+        };
+        let mut first = std::ptr::null_mut();
+        // SAFETY: getifaddrs owns this linked list until freeifaddrs; sockaddr family guards casts.
+        unsafe {
+            if libc::getifaddrs(&mut first) != 0 {
+                return Err(error("optimization.network_unknown"));
             }
-            item = interface.ifa_next;
+            let mut entries = Vec::new();
+            let mut item = first;
+            while !item.is_null() {
+                let interface = &*item;
+                if !interface.ifa_addr.is_null() && interface.ifa_flags & libc::IFF_UP as u32 != 0 {
+                    let name = CStr::from_ptr(interface.ifa_name).to_string_lossy();
+                    let address = match (*interface.ifa_addr).sa_family as i32 {
+                        libc::AF_INET => Some(
+                            Ipv4Addr::from(
+                                (*(interface.ifa_addr as *const libc::sockaddr_in))
+                                    .sin_addr
+                                    .s_addr
+                                    .to_ne_bytes(),
+                            )
+                            .to_string(),
+                        ),
+                        libc::AF_INET6 => Some(
+                            Ipv6Addr::from(
+                                (*(interface.ifa_addr as *const libc::sockaddr_in6))
+                                    .sin6_addr
+                                    .s6_addr,
+                            )
+                            .to_string(),
+                        ),
+                        _ => None,
+                    };
+                    if let Some(address) = address {
+                        entries.push(format!("{name}:{address}"));
+                    }
+                }
+                item = interface.ifa_next;
+            }
+            libc::freeifaddrs(first);
+            if entries.is_empty() {
+                return Err(error("optimization.network_unknown"));
+            }
+            entries.sort();
+            Ok(super::digest(entries.join("\n")))
         }
-        libc::freeifaddrs(first);
-        if entries.is_empty() {
-            return Err(error("optimization.network_unknown"));
-        }
-        entries.sort();
-        Ok(super::digest(entries.join("\n")))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(super::digest("windows-local-network"))
     }
 }
 

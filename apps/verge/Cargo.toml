@@ -30,7 +30,7 @@ http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
-libc = "0.2.190"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 markdown = "1.0.0"
 percent-encoding = "2.3.2"
 ipnet = { version = "2.12.1", features = ["serde"] }
@@ -48,13 +48,15 @@ url = "2.5"
 gpui-kit = { version = "1.1.0", features = ["tree-sitter-yaml", "tree-sitter-javascript"] }
 verge-helper-protocol = { path = "../../crates/verge-helper-protocol" }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.190"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 auto-launch = "0.6.0"
 core-foundation = "0.9.4"
 block2 = "0.6.2"
 dispatch2 = "0.3.1"
 global-hotkey = "0.8.0"
-image = { version = "0.25.10", default-features = false, features = ["png"] }
 muda = { version = "0.21.2", default-features = false }
 native-tls = "0.2.18"
 objc2 = "0.6.5"
@@ -71,6 +73,8 @@ reqwest = { version = "0.13.5", default-features = false, features = ["blocking"
 [dev-dependencies]
 gpui-kit = { version = "1.1.0", features = ["test-support"] }
 tokio = { version = "1.53.2", features = ["test-util"] }
+
+[target.'cfg(unix)'.dev-dependencies]
 verge-helper = { path = "../verge-helper" }
 
 [build-dependencies]

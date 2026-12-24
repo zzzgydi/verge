@@ -185,16 +185,19 @@ impl Backend {
             .validate_candidate(candidate.path())?;
         let mut lease =
             crate::platform::TunLease::prepare(&self.config.helper_socket, settings.ipv6_enabled)?;
-        let fd = lease.fd.try_clone().map_err(|_| {
-            AppError::new(ErrorCode::PlatformFailed, "Cannot inherit TUN descriptor")
-        })?;
+        #[cfg(unix)]
+        {
+            let fd = lease.fd.try_clone().map_err(|_| {
+                AppError::new(ErrorCode::PlatformFailed, "Cannot inherit TUN descriptor")
+            })?;
+            self.engine
+                .as_mut()
+                .unwrap()
+                .supervisor
+                .set_tun_fd(Some(fd));
+        }
         self.profiles
             .set_tun_device(Some((lease.device.clone(), settings.ipv6_enabled)));
-        self.engine
-            .as_mut()
-            .unwrap()
-            .supervisor
-            .set_tun_fd(Some(fd));
         baseline.network.tun_enabled = true;
         let applied = (|| {
             let candidate = self.profiles.materialize_runtime(
@@ -216,6 +219,7 @@ impl Backend {
             self.profiles.set_tun_device(None);
             let engine = self.engine.as_mut().unwrap();
             let stopped = engine.supervisor.stop();
+            #[cfg(unix)]
             engine.supervisor.set_tun_fd(None);
             let released = lease.release();
             baseline.network.tun_enabled = false;
@@ -253,6 +257,7 @@ impl Backend {
             .as_mut()
             .map(|engine| {
                 let result = engine.supervisor.stop();
+                #[cfg(unix)]
                 engine.supervisor.set_tun_fd(None);
                 result
             })

@@ -22,6 +22,7 @@ impl NetworkContextProvider for MacNetworkContextProvider {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn sanitize_context_value(raw: Option<String>) -> Option<String> {
     let value = raw?.trim().to_owned();
     if value.is_empty()
@@ -35,6 +36,7 @@ fn sanitize_context_value(raw: Option<String>) -> Option<String> {
 
 /// Preserve SSID verbatim (including leading/trailing spaces) because distinct Wi-Fi
 /// SSIDs can differ only by whitespace.
+#[cfg(any(target_os = "macos", test))]
 fn sanitize_ssid(raw: Option<String>) -> Option<String> {
     let value = raw?;
     if value.is_empty()
@@ -72,7 +74,9 @@ fn read_macos_network_context() -> NetworkContext {
             .and_then(|v| v.downcast_into::<CFDictionary>())
         {
             let dict = unsafe {
-                CFDictionary::<CFString, CFType>::wrap_under_get_rule(raw_dict.as_concrete_TypeRef())
+                CFDictionary::<CFString, CFType>::wrap_under_get_rule(
+                    raw_dict.as_concrete_TypeRef(),
+                )
             };
             if primary_service_id.is_none() {
                 primary_service_id = dict
@@ -154,13 +158,19 @@ mod tests {
         assert_eq!(sanitize_context_value(Some("   ".into())), None);
         assert_eq!(sanitize_context_value(Some("<redacted>".into())), None);
         assert_eq!(sanitize_context_value(Some("<REDACTED>".into())), None);
-        assert_eq!(sanitize_context_value(Some("Wi-Fi\n".into())), Some("Wi-Fi".into()));
+        assert_eq!(
+            sanitize_context_value(Some("Wi-Fi\n".into())),
+            Some("Wi-Fi".into())
+        );
         assert_eq!(sanitize_context_value(Some("bad\x00ssid".into())), None);
         assert_eq!(
             sanitize_context_value(Some("  Office-5G  ".into())),
             Some("Office-5G".into())
         );
         assert_eq!(sanitize_ssid(Some("<redacted>".into())), None);
-        assert_eq!(sanitize_ssid(Some("Office ".into())), Some("Office ".into()));
+        assert_eq!(
+            sanitize_ssid(Some("Office ".into())),
+            Some("Office ".into())
+        );
     }
 }

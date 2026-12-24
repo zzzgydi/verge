@@ -1,4 +1,5 @@
 //! Isolated contract: no system proxy, helper, TUN, subscriptions, or real traffic.
+#![cfg(unix)]
 use std::{
     env, fs,
     net::{SocketAddr, TcpListener},

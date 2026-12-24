@@ -1,7 +1,6 @@
 use std::{
     collections::HashMap,
     fs,
-    os::unix::net::UnixStream,
     path::PathBuf,
     sync::{
         Arc,
@@ -21,7 +20,7 @@ use crate::domain::{
     McpAccessMode, McpSettings, NetworkSettings, ProfileId, ProfileSource, UpdatePolicy,
 };
 use crate::ipc::{
-    ClientMessage, DaemonMessage, IpcServer, IpcServerEvent, PROTOCOL_VERSION, frame,
+    ClientMessage, DaemonMessage, IpcServer, IpcServerEvent, IpcStream, PROTOCOL_VERSION, frame,
     protocol::CLI_MCP_V1,
 };
 use crate::ui::{UiRequest, UiRequestEnvelope, UiResponse};
@@ -29,7 +28,7 @@ use crate::ui::{UiRequest, UiRequestEnvelope, UiResponse};
 fn unique_sock(tag: &str) -> PathBuf {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    PathBuf::from(format!("/tmp/vmcp-{tag}-{}-{seq}.sock", std::process::id()))
+    super::tests::temp_socket_dir().join(format!("vmcp-{tag}-{}-{seq}.sock", std::process::id()))
 }
 
 fn pick_free_port() -> u16 {
@@ -116,7 +115,7 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
     server.spawn_accept();
 
     // Connect a primary GUI client first.
-    let mut gui_stream = UnixStream::connect(&socket).unwrap();
+    let mut gui_stream = IpcStream::connect(&socket).unwrap();
     gui_stream
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
@@ -268,7 +267,7 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
         UiRequest::Optimization(crate::optimization::Command::Configure { observe: true }),
     ];
 
-    let mut raw_agent = UnixStream::connect(&socket).unwrap();
+    let mut raw_agent = IpcStream::connect(&socket).unwrap();
     raw_agent
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
@@ -1575,6 +1574,7 @@ nameserver:
 }
 
 #[test]
+#[cfg(unix)]
 fn daemon_mcp_v3_automation_scenes_failover_revert_and_http_e2e_guards() {
     use std::io::{Read as _, Write as _};
     use std::os::unix::net::UnixListener;
@@ -2224,7 +2224,8 @@ fn daemon_mcp_v3_pac_redaction_proxy_worker_atomicity_fingerprint_drift_and_stal
         }
     }
 
-    let worker_dir = PathBuf::from(format!("/tmp/vmcp-v3-sp-worker-{}", std::process::id()));
+    let worker_dir =
+        super::tests::temp_socket_dir().join(format!("vmcp-v3-sp-worker-{}", std::process::id()));
     let _ = fs::remove_dir_all(&worker_dir);
     fs::create_dir_all(&worker_dir).unwrap();
     let mut settings_store = crate::config::FileSettingsStore::open(&worker_dir).unwrap();
@@ -2420,7 +2421,7 @@ fn daemon_mcp_v3_pac_redaction_proxy_worker_atomicity_fingerprint_drift_and_stal
 #[test]
 fn daemon_mcp_v2_update_yaml_preserves_redacted_credentials_and_rejects_unresolved_placeholders() {
     let (mut backend, dir) = super::tests::test_backend("mcp-v2-cred-preserve");
-    backend.config.binary = "/usr/bin/true".into();
+    backend.config.binary = super::tests::test_validator_binary(&dir, true);
 
     let local_id = ProfileId::parse("cred_local").unwrap();
     let original_yaml = r#"mixed-port: 7897
@@ -2638,7 +2639,7 @@ rules:
 #[test]
 fn daemon_mcp_v2_preview_script_blocks_exfiltration_and_has_zero_prod_disk_side_effects() {
     let (mut backend, dir) = super::tests::test_backend("mcp-v2-preview-exfil-and-isolated");
-    backend.config.binary = "/usr/bin/true".into();
+    backend.config.binary = super::tests::test_validator_binary(&dir, true);
 
     let profile_id = ProfileId::parse("secret_sub").unwrap();
     let secret_yaml = r#"mixed-port: 7897
@@ -2903,7 +2904,7 @@ function main(config) {
 #[test]
 fn daemon_mcp_v2_blocks_dangerous_keys_and_revalidates_auth_after_slow_precheck() {
     let (mut backend, dir) = super::tests::test_backend("mcp-v2-keys-and-reauth");
-    backend.config.binary = "/usr/bin/true".into();
+    backend.config.binary = super::tests::test_validator_binary(&dir, true);
 
     let active_id = ProfileId::parse("active_local").unwrap();
     let inactive_id = ProfileId::parse("inactive_local").unwrap();
@@ -3112,7 +3113,7 @@ fn daemon_mcp_v2_blocks_dangerous_keys_and_revalidates_auth_after_slow_precheck(
 #[test]
 fn daemon_mcp_v2_undo_rejects_external_drift_and_atomic_script_failure_preserves_state() {
     let (mut backend, dir) = super::tests::test_backend("mcp-v2-undo-drift-and-atomic");
-    backend.config.binary = "/usr/bin/true".into();
+    backend.config.binary = super::tests::test_validator_binary(&dir, true);
 
     let profile_id = ProfileId::parse("main_local").unwrap();
     let v1_yaml = "mixed-port: 7897\nmode: rule\nrules:\n  - MATCH,DIRECT\n";
@@ -3295,7 +3296,7 @@ fn daemon_mcp_v2_undo_rejects_external_drift_and_atomic_script_failure_preserves
     assert_eq!(saved_script.draft, good_script);
 
     // Failing mihomo -t validation must also leave active script & draft completely untouched.
-    backend.config.binary = "/usr/bin/false".into();
+    backend.config.binary = super::tests::test_validator_binary(&dir, false);
     let (tx, rx) = tokio::sync::oneshot::channel();
     super::mcp::handle_task(
         &mut backend,
@@ -3373,7 +3374,7 @@ fn assert_no_bak_files(root: &std::path::Path) {
 #[test]
 fn daemon_mcp_v2_redaction_boa_preview_script_and_remote_soft_guidance() {
     let (mut backend, dir) = super::tests::test_backend("mcp-v2-preview-redact");
-    backend.config.binary = "/usr/bin/true".into();
+    backend.config.binary = super::tests::test_validator_binary(&dir, true);
 
     let active_id = ProfileId::parse("active_local").unwrap();
     let inactive_remote_id = ProfileId::parse("inactive_remote").unwrap();
@@ -3724,7 +3725,7 @@ function main(config, profileName, context) {
 #[test]
 fn daemon_mcp_v2_destructive_confirmation_network_risk_and_bounded_five_undo() {
     let (mut backend, dir) = super::tests::test_backend("mcp-v2-undo-network-delete");
-    backend.config.binary = "/usr/bin/true".into();
+    backend.config.binary = super::tests::test_validator_binary(&dir, true);
 
     let active_id = ProfileId::parse("main_local").unwrap();
     backend

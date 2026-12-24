@@ -439,7 +439,8 @@ mod tests {
             }
             _ => unreachable!(),
         };
-        let socket = PathBuf::from(format!("/tmp/verge-proxy-job-{}.sock", std::process::id()));
+        let socket = super::super::tests::temp_socket_dir()
+            .join(format!("verge-proxy-job-{}.sock", std::process::id()));
         let (server, _) = IpcServer::bind(&socket).unwrap();
         finish(
             &mut backend,
@@ -499,10 +500,8 @@ mod tests {
         else {
             panic!("completion missing")
         };
-        let socket = PathBuf::from(format!(
-            "/tmp/verge-proxy-blocked-{}.sock",
-            std::process::id()
-        ));
+        let socket = super::super::tests::temp_socket_dir()
+            .join(format!("verge-proxy-blocked-{}.sock", std::process::id()));
         let (server, _) = IpcServer::bind(&socket).unwrap();
         let mut tray = tray::TrayState::new();
         finish(

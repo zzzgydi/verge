@@ -1,7 +1,8 @@
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::{
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream},
-    path::PathBuf,
     time::Duration,
 };
 
@@ -66,10 +67,10 @@ impl ControllerStream {
         }
     }
 
+    #[cfg(unix)]
     pub fn set_nonblocking(&self, enabled: bool) -> io::Result<()> {
         match self {
             Self::Tcp(stream) => stream.set_nonblocking(enabled),
-            #[cfg(unix)]
             Self::Unix(stream) => stream.set_nonblocking(enabled),
         }
     }

@@ -8,7 +8,9 @@ pub mod frame;
 pub mod peer;
 pub mod protocol;
 pub mod server;
+pub mod transport;
 
 pub use client::{ClientEvent, ConnectError, IpcClient};
 pub use protocol::{ClientMessage, DaemonMessage, InitialSnapshot, PROTOCOL_VERSION};
 pub use server::{IpcServer, IpcServerEvent, SendError, ServerError};
+pub use transport::{IpcListener, IpcStream};

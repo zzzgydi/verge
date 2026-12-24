@@ -12,11 +12,19 @@ fail() {
 
 command -v jq >/dev/null 2>&1 || fail "jq is required"
 command -v curl >/dev/null 2>&1 || fail "curl is required"
-command -v shasum >/dev/null 2>&1 || fail "shasum is required"
+if command -v shasum >/dev/null 2>&1; then
+    sha256_file() { shasum -a 256 "$1" | awk '{print $1}'; }
+elif command -v sha256sum >/dev/null 2>&1; then
+    sha256_file() { sha256sum "$1" | awk '{print $1}'; }
+else
+    fail "shasum or sha256sum is required"
+fi
 [ -f "$manifest" ] || fail "Mihomo manifest not found: $manifest"
 
 case "$(uname -s):$(uname -m)" in
     Darwin:arm64) target="aarch64-apple-darwin" ;;
+    Linux:x86_64) target="x86_64-unknown-linux-gnu" ;;
+    Linux:aarch64|Linux:arm64) target="aarch64-unknown-linux-gnu" ;;
     *) fail "unsupported development platform: $(uname -s) $(uname -m)" ;;
 esac
 
@@ -45,7 +53,7 @@ verify_file() {
     file=$1
     expected=$2
     [ -f "$file" ] || return 1
-    actual=$(shasum -a 256 "$file" | awk '{print $1}')
+    actual=$(sha256_file "$file")
     [ "$actual" = "$expected" ]
 }
 

@@ -8,10 +8,6 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     io::{BufReader, BufWriter, ErrorKind},
-    os::unix::{
-        fs::PermissionsExt,
-        net::{UnixListener, UnixStream},
-    },
     path::Path,
     sync::{
         Arc, Mutex,
@@ -23,10 +19,14 @@ use std::{
 use crate::domain::{RealtimeEvent, RealtimeTopic};
 use crate::ui::UiRequestEnvelope;
 
+#[cfg(unix)]
+use super::peer::peer_uid;
 use super::{
     frame,
-    peer::peer_uid,
     protocol::{ClientMessage, DaemonMessage},
+    transport::{
+        IpcListener, IpcStream, PendingIpcStream, accept_pending, bind_listener, connect_stream,
+    },
 };
 
 /// backend 事件循环消费的服务器事件。
@@ -69,7 +69,7 @@ pub enum SendError {
 
 struct ConnectionHandle {
     writer_tx: SyncSender<ClientMessage>,
-    socket: UnixStream,
+    socket: IpcStream,
     writer_done: Receiver<()>,
     graceful: Arc<AtomicBool>,
 }
@@ -84,7 +84,7 @@ pub struct IpcServer {
     primary: Mutex<Option<u64>>,
     next_conn_id: AtomicU64,
     shutdown: Arc<AtomicBool>,
-    listener: Mutex<Option<UnixListener>>,
+    listener: Mutex<Option<IpcListener>>,
     socket_path: std::path::PathBuf,
 }
 
@@ -94,7 +94,7 @@ impl IpcServer {
     /// 返回服务器句柄与 backend 事件循环消费的事件接收端。
     pub fn bind(socket_path: &Path) -> Result<(Arc<Self>, Receiver<IpcServerEvent>), ServerError> {
         if socket_path.exists() {
-            match UnixStream::connect(socket_path) {
+            match connect_stream(socket_path) {
                 Ok(_) => return Err(ServerError::AlreadyRunning),
                 Err(_) => {
                     let _ = fs::remove_file(socket_path);
@@ -104,9 +104,7 @@ impl IpcServer {
         if let Some(parent) = socket_path.parent() {
             fs::create_dir_all(parent).map_err(ServerError::Io)?;
         }
-        let listener = UnixListener::bind(socket_path).map_err(ServerError::Io)?;
-        fs::set_permissions(socket_path, PermissionsExt::from_mode(0o600))
-            .map_err(ServerError::Io)?;
+        let listener = bind_listener(socket_path).map_err(ServerError::Io)?;
         let (events_tx, events_rx) = mpsc::channel();
         let server = Arc::new(Self {
             events_tx,
@@ -132,12 +130,17 @@ impl IpcServer {
         let shutdown = self.shutdown.clone();
         let this = self.clone();
         std::thread::spawn(move || {
-            for stream in listener.incoming() {
+            loop {
                 if shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                match stream {
-                    Ok(stream) => this.spawn_connection(stream),
+                match accept_pending(&listener) {
+                    Ok(pending) => {
+                        if shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
+                        this.spawn_pending_connection(pending);
+                    }
                     Err(_) if shutdown.load(Ordering::Acquire) => break,
                     Err(_) => {}
                 }
@@ -145,11 +148,38 @@ impl IpcServer {
         });
     }
 
-    fn spawn_connection(self: &Arc<Self>, stream: UnixStream) {
-        // 只接受同一用户的连接。
-        match peer_uid(&stream) {
-            Ok(uid) if uid == unsafe { libc::geteuid() } => {}
-            _ => return,
+    fn spawn_pending_connection(self: &Arc<Self>, pending: PendingIpcStream) {
+        #[cfg(unix)]
+        {
+            if let Ok(stream) = pending.authenticate() {
+                self.spawn_connection(stream);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let this = self.clone();
+            let shutdown = self.shutdown.clone();
+            std::thread::spawn(move || {
+                if shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Ok(stream) = pending.authenticate()
+                    && !shutdown.load(Ordering::Acquire)
+                {
+                    this.spawn_connection(stream);
+                }
+            });
+        }
+    }
+
+    fn spawn_connection(self: &Arc<Self>, stream: IpcStream) {
+        #[cfg(unix)]
+        {
+            // 只接受同一用户的连接。
+            match peer_uid(&stream) {
+                Ok(uid) if uid == unsafe { libc::geteuid() } => {}
+                _ => return,
+            }
         }
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let Ok(reader_stream) = stream.try_clone() else {
@@ -444,6 +474,7 @@ impl From<std::io::Error> for ServerError {
 #[cfg(test)]
 mod tests {
     use super::super::protocol::PROTOCOL_VERSION;
+    use super::super::transport::stream_pair;
     use super::*;
     use crate::domain::{ConnectionSnapshot, TrafficEvent};
     use crate::ui::{UiResponse, UiResponseEnvelope};
@@ -460,7 +491,7 @@ mod tests {
         let socket = temp_socket("graceful");
         let (server, incoming) = IpcServer::bind(&socket).unwrap();
         server.spawn_accept();
-        let mut stream = UnixStream::connect(&socket).unwrap();
+        let mut stream = connect_stream(&socket).unwrap();
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(3)))
             .unwrap();
@@ -590,7 +621,7 @@ mod tests {
         use std::io::Read as _;
         let socket = temp_socket("full-queue");
         let (server, _) = IpcServer::bind(&socket).unwrap();
-        let (local, mut peer) = UnixStream::pair().unwrap();
+        let (local, mut peer) = stream_pair().unwrap();
         let (tx, _rx) = mpsc::sync_channel(1);
         server.connections.lock().unwrap().insert(
             99,
@@ -644,7 +675,7 @@ mod tests {
         let socket = temp_socket("disconnect-clients");
         let (server, _events) = IpcServer::bind(&socket).unwrap();
         server.spawn_accept();
-        let mut stream = UnixStream::connect(&socket).unwrap();
+        let mut stream = connect_stream(&socket).unwrap();
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(2)))
             .unwrap();

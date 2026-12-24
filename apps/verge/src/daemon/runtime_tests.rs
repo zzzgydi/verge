@@ -1,8 +1,8 @@
 //! Exercise the daemon dispatcher, including its background query workers.
 use super::*;
-use crate::domain::{
-    CommandActor, CommandContext, ProfileId, ProfileSource, RunMode, UpdatePolicy,
-};
+#[cfg(unix)]
+use crate::domain::{CommandActor, CommandContext};
+use crate::domain::{ProfileId, ProfileSource, RunMode, UpdatePolicy};
 
 struct TestDirectory(PathBuf);
 
@@ -13,8 +13,8 @@ impl Drop for TestDirectory {
 }
 
 fn fixture() -> (TestDirectory, BackendConfig) {
-    let dir = TestDirectory(PathBuf::from(format!(
-        "/tmp/verge-worker-{}-{}",
+    let dir = TestDirectory(super::tests::temp_socket_dir().join(format!(
+        "verge-worker-{}-{}",
         std::process::id(),
         {
             let mut nonce = [0u8; 16];
@@ -39,6 +39,7 @@ fn fixture() -> (TestDirectory, BackendConfig) {
 }
 
 #[test]
+#[cfg(unix)]
 fn isolated_queries_and_delay_use_unix_transport() {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
@@ -266,6 +267,7 @@ fn script_failures_only_restore_the_core_after_application() {
 }
 
 #[test]
+#[cfg(unix)]
 #[ignore = "requires MIHOMO_BIN pointing to the pinned sidecar"]
 fn daemon_queries_use_internal_socket_with_external_controller_disabled() {
     let (dir, mut config) = fixture();
@@ -616,6 +618,7 @@ fn order_proxy_groups_enriches_tailscale_exit_node_metadata() {
 }
 
 #[test]
+#[cfg(unix)]
 fn tun_cleanup_does_not_require_a_profile_or_running_controller() {
     use std::{
         os::{
@@ -681,6 +684,7 @@ fn tun_cleanup_does_not_require_a_profile_or_running_controller() {
 }
 
 #[test]
+#[cfg(unix)]
 fn slow_provider_update_does_not_block_concurrent_ipc_and_orders_followup_list() {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;

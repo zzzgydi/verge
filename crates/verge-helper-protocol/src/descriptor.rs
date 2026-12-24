@@ -23,11 +23,23 @@ pub fn send(stream: &UnixStream, fd: Option<BorrowedFd<'_>>) -> io::Result<()> {
         message.msg_control = control.as_mut_ptr().cast();
         // SAFETY: the control buffer has room for one c_int and its header.
         unsafe {
-            message.msg_controllen = libc::CMSG_SPACE(mem::size_of::<libc::c_int>() as _) as _;
+            let fd_size = libc::c_uint::try_from(mem::size_of::<libc::c_int>())
+                .expect("c_int size fits c_uint");
+            #[allow(clippy::useless_conversion)]
+            {
+                message.msg_controllen = libc::CMSG_SPACE(fd_size)
+                    .try_into()
+                    .expect("control space fits msg_controllen");
+            }
             let header = libc::CMSG_FIRSTHDR(&message);
             (*header).cmsg_level = libc::SOL_SOCKET;
             (*header).cmsg_type = libc::SCM_RIGHTS;
-            (*header).cmsg_len = libc::CMSG_LEN(mem::size_of::<libc::c_int>() as _) as _;
+            #[allow(clippy::useless_conversion)]
+            {
+                (*header).cmsg_len = libc::CMSG_LEN(fd_size)
+                    .try_into()
+                    .expect("control length fits cmsg_len");
+            }
             std::ptr::write_unaligned(
                 libc::CMSG_DATA(header).cast::<libc::c_int>(),
                 fd.as_raw_fd(),
@@ -65,9 +77,13 @@ pub fn receive(stream: &UnixStream) -> io::Result<Option<OwnedFd>> {
     message.msg_iov = &raw mut vector;
     message.msg_iovlen = 1;
     message.msg_control = control.as_mut_ptr().cast();
-    message.msg_controllen = mem::size_of_val(&control) as _;
+    #[allow(clippy::useless_conversion)]
+    let control_capacity = mem::size_of_val(&control)
+        .try_into()
+        .expect("control buffer size fits msg_controllen");
+    message.msg_controllen = control_capacity;
     loop {
-        message.msg_controllen = mem::size_of_val(&control) as _;
+        message.msg_controllen = control_capacity;
         message.msg_flags = 0;
         // SAFETY: recvmsg owns any received descriptors, immediately wrapped below.
         let count = unsafe { libc::recvmsg(stream.as_raw_fd(), &raw mut message, 0) };
@@ -88,19 +104,25 @@ pub fn receive(stream: &UnixStream) -> io::Result<Option<OwnedFd>> {
     // SAFETY: the kernel wrote bounded, aligned ancillary data; traverse only its headers.
     unsafe {
         let mut header = libc::CMSG_FIRSTHDR(&message);
+        #[allow(clippy::useless_conversion)]
+        let control_len = usize::try_from(message.msg_controllen)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid ancillary length"))?;
+        let end = message.msg_control as usize + control_len;
+        let min_cmsg_len = usize::try_from(libc::CMSG_LEN(0))
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid ancillary length"))?;
         while !header.is_null() {
-            let end = message.msg_control as usize + message.msg_controllen as usize;
-            if (*header).cmsg_len < libc::CMSG_LEN(0) as _
-                || header as usize + (*header).cmsg_len as usize > end
-            {
+            #[allow(clippy::useless_conversion)]
+            let cmsg_len = usize::try_from((*header).cmsg_len).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "Invalid ancillary length")
+            })?;
+            if cmsg_len < min_cmsg_len || header as usize + cmsg_len > end {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "Invalid ancillary length",
                 ));
             }
             if (*header).cmsg_level == libc::SOL_SOCKET && (*header).cmsg_type == libc::SCM_RIGHTS {
-                let length =
-                    ((*header).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize);
+                let length = cmsg_len.saturating_sub(min_cmsg_len);
                 for index in 0..length / mem::size_of::<libc::c_int>() {
                     let fd = std::ptr::read_unaligned(
                         libc::CMSG_DATA(header).cast::<libc::c_int>().add(index),

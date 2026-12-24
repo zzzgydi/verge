@@ -9,6 +9,8 @@ publish = false
 
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2.190"
 
 [dev-dependencies]

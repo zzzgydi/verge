@@ -10,7 +10,6 @@ use std::{
     fmt,
     io::{BufReader, BufWriter},
     net::Shutdown,
-    os::unix::net::UnixStream,
     path::Path,
     sync::mpsc::{self, SyncSender},
     sync::{
@@ -27,6 +26,7 @@ use futures::{SinkExt as _, channel::mpsc::Receiver};
 use super::{
     frame,
     protocol::{ClientMessage, DaemonMessage, InitialSnapshot, PROTOCOL_VERSION},
+    transport::connect_stream,
 };
 
 /// 服务端推送给 GUI 的事件。
@@ -81,7 +81,7 @@ impl IpcClient {
     /// 连接并完成握手。成功后返回客户端；调用方应在连接失败时决定
     /// 是否清理 stale socket 并拉起守护进程后重试。
     pub fn connect(socket_path: &Path, app_version: &str) -> Result<Self, ConnectError> {
-        let stream = UnixStream::connect(socket_path).map_err(ConnectError::Io)?;
+        let stream = connect_stream(socket_path).map_err(ConnectError::Io)?;
         stream
             .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
             .map_err(ConnectError::Io)?;
@@ -247,8 +247,7 @@ mod tests {
     fn spawn_fake_daemon(socket: &std::path::Path, response: ClientMessage) {
         let socket = socket.to_path_buf();
         std::thread::spawn(move || {
-            use std::os::unix::net::UnixListener;
-            let listener = UnixListener::bind(&socket).unwrap();
+            let listener = super::super::transport::bind_listener(&socket).unwrap();
             let (stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut writer = BufWriter::new(stream);
@@ -261,12 +260,14 @@ mod tests {
 
     #[test]
     fn eof_reconnects_to_a_fresh_session_without_replaying_requests() {
-        use std::os::unix::net::UnixListener;
+        #[cfg(unix)]
         let dir = Path::new("/tmp").join(format!("v-reconnect-{}", std::process::id()));
+        #[cfg(not(unix))]
+        let dir = std::env::temp_dir().join(format!("v-reconnect-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("s");
-        let listener = UnixListener::bind(&socket).unwrap();
+        let listener = super::super::transport::bind_listener(&socket).unwrap();
         let (continue_tx, continue_rx) = mpsc::channel();
         let server = std::thread::spawn(move || {
             for session in 0..2 {
@@ -416,16 +417,16 @@ mod tests {
 
     #[test]
     fn future_error_does_not_disconnect_client_or_drop_following_messages() {
-        use std::os::unix::net::UnixListener;
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let socket = std::path::PathBuf::from(format!(
-            "/tmp/verge-ipc-{}-{nonce}.sock",
-            std::process::id()
-        ));
-        let listener = UnixListener::bind(&socket).unwrap();
+        #[cfg(unix)]
+        let root = std::path::PathBuf::from("/tmp");
+        #[cfg(not(unix))]
+        let root = std::env::temp_dir();
+        let socket = root.join(format!("verge-ipc-{}-{nonce}.sock", std::process::id()));
+        let listener = super::super::transport::bind_listener(&socket).unwrap();
         let (done, wait_done) = mpsc::channel();
         let daemon = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();

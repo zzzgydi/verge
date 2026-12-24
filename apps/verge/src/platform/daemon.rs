@@ -6,7 +6,18 @@ use std::{
     process::{Command, Stdio},
 };
 
+#[cfg(unix)]
 pub use super::rotating_log::StderrLog;
+
+#[cfg(not(unix))]
+pub struct StderrLog;
+
+#[cfg(not(unix))]
+impl StderrLog {
+    pub fn flush(&self, _timeout: std::time::Duration) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 /// 守护进程 Unix socket 的固定路径（数据目录内，用户私有，权限 0600）。
 pub fn daemon_socket_path(data_dir: &Path) -> PathBuf {
@@ -58,11 +69,28 @@ pub fn spawn_daemon() -> io::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        let _ = executable;
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "daemon spawning is only supported on unix platforms",
-        ))
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            Command::new(executable)
+                .arg("--daemon")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+                .spawn()?;
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = executable;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "daemon spawning is not supported on this platform",
+            ))
+        }
     }
 }
 

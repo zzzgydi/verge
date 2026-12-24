@@ -36,10 +36,31 @@ struct CurrentAppLang(Lang);
 
 impl Global for CurrentAppLang {}
 
-/// 用 macOS `/usr/bin/open` 打开外部链接，并在后台线程 `.wait()` 回收子进程防僵尸。
+/// 使用平台默认方式打开外部链接，并在后台线程 `.wait()` 回收子进程防僵尸。
 pub(crate) fn open_external_url(url: &str) {
-    let mut command = std::process::Command::new("/usr/bin/open");
-    command.arg(url);
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = std::process::Command::new("/usr/bin/open");
+        command.arg(url);
+        command
+    };
+    #[cfg(target_os = "linux")]
+    let mut command = {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(url);
+        command
+    };
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = std::process::Command::new("cmd");
+        command.args(["/C", "start", "", url]);
+        command
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = url;
+        return;
+    }
     if let Ok(mut child) = command.spawn() {
         std::thread::spawn(move || {
             let _ = child.wait();

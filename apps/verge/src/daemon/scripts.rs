@@ -264,7 +264,7 @@ mod tests {
         let directory = crate::config::tests::TestDir::new("offline-script");
         let config = BackendConfig {
             channel: crate::identity::AppChannel::Dev,
-            binary: "/usr/bin/true".into(),
+            binary: super::super::tests::test_validator_binary(&directory.0, true),
             manifest: directory.0.join("unused-manifest"),
             controller: "127.0.0.1:9090".parse().unwrap(),
             secret: "test".into(),
@@ -325,7 +325,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(backend.profiles.yaml(&id).unwrap(), "mode: global\n");
-        backend.config.binary = "/usr/bin/false".into();
+        backend.config.binary = super::super::tests::test_validator_binary(&directory.0, false);
         assert!(
             backend
                 .execute_profile(AppCommand::UpdateProfileYaml {

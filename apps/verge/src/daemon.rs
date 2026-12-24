@@ -34,7 +34,7 @@ use crate::ipc::{
 use crate::mihomo::{
     CoreSupervisor, MihomoClient, MihomoConfig, RealtimeOptions, SidecarManifest, SidecarTarget,
     TcpControllerTransport, cleanup_legacy_managed_sidecar, install_verified_artifact,
-    managed_sidecar_path, resolve_sidecar_binary,
+    managed_sidecar_path, resolve_bundled_manifest, resolve_sidecar_binary,
 };
 use crate::platform::{
     HELPER_SOCKET_PATH, HelperInstallLayout, MacHelperInstaller, bundle_short_version,
@@ -106,24 +106,55 @@ impl BackendConfig {
         self.data_dir.join("control/mihomo.sock")
     }
 
+    fn controller_endpoint(&self) -> (crate::mihomo::ControllerEndpoint, String) {
+        #[cfg(unix)]
+        {
+            (
+                crate::mihomo::ControllerEndpoint::Unix(self.internal_socket()),
+                String::new(),
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            (
+                crate::mihomo::ControllerEndpoint::Tcp(self.controller),
+                self.secret.clone(),
+            )
+        }
+    }
+
     /// The primary runtime and background queries must use the same private controller.
     fn build_runtime(&self) -> Result<MihomoRuntime<TcpControllerTransport>, AppError> {
-        let socket = self.internal_socket();
-        if socket.as_os_str().len() >= 104 {
-            return Err(AppError::new(
-                ErrorCode::InvalidInput,
-                "Verge data directory is too long for the internal controller socket",
-            ));
+        #[cfg(unix)]
+        {
+            let socket = self.internal_socket();
+            if socket.as_os_str().len() >= 104 {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "Verge data directory is too long for the internal controller socket",
+                ));
+            }
+            let transport = TcpControllerTransport::unix(socket.clone(), Duration::from_secs(2))?;
+            let mut runtime = MihomoRuntime::new(
+                MihomoClient::new(transport),
+                self.controller,
+                self.secret.clone(),
+                RealtimeOptions::default(),
+            )?;
+            runtime.set_internal_socket(socket);
+            Ok(runtime)
         }
-        let transport = TcpControllerTransport::unix(socket.clone(), Duration::from_secs(2))?;
-        let mut runtime = MihomoRuntime::new(
-            MihomoClient::new(transport),
-            self.controller,
-            self.secret.clone(),
-            RealtimeOptions::default(),
-        )?;
-        runtime.set_internal_socket(socket);
-        Ok(runtime)
+        #[cfg(not(unix))]
+        {
+            let transport =
+                TcpControllerTransport::new(self.controller, &self.secret, Duration::from_secs(2))?;
+            MihomoRuntime::new(
+                MihomoClient::new(transport),
+                self.controller,
+                self.secret.clone(),
+                RealtimeOptions::default(),
+            )
+        }
     }
 
     fn from_env() -> Result<Self, AppError> {
@@ -153,9 +184,8 @@ impl BackendConfig {
             .map(PathBuf::from)
             .or_else(|| {
                 bundled_resources
-                    .as_ref()
-                    .map(|resources| resources.join("mihomo-manifest.json"))
-                    .filter(|path| path.is_file())
+                    .as_deref()
+                    .and_then(resolve_bundled_manifest)
             })
             .unwrap_or_else(|| {
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/mihomo/manifest.json")
@@ -185,6 +215,7 @@ impl BackendConfig {
 
 pub fn data_directory() -> Result<PathBuf, AppError> {
     let home = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .ok_or_else(|| AppError::new(ErrorCode::InvalidInput, "no home directory"))?;
     let override_path = env::var_os("VERGE_DATA_DIR").map(PathBuf::from);
@@ -193,10 +224,14 @@ pub fn data_directory() -> Result<PathBuf, AppError> {
 
 fn bundled_resources_directory() -> Option<PathBuf> {
     let executable = env::current_exe().ok()?;
-    let macos = executable.parent()?;
-    let contents = macos.parent()?;
-    (macos.file_name()? == "MacOS" && contents.file_name()? == "Contents")
-        .then(|| contents.join("Resources"))
+    let parent = executable.parent()?;
+    if let Some(contents) = parent.parent()
+        && parent.file_name().is_some_and(|name| name == "MacOS")
+        && contents.file_name().is_some_and(|name| name == "Contents")
+    {
+        return Some(contents.join("Resources"));
+    }
+    Some(parent.to_path_buf())
 }
 
 /// 运行实例版本：读自己 bundle 的 Info.plist；非 .app 运行返回 None。
@@ -300,8 +335,8 @@ impl Backend {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&control_dir, fs::Permissions::from_mode(0o700))
                 .map_err(|e| AppError::new(ErrorCode::StorageFailed, e.to_string()))?;
+            profiles.set_internal_socket(config.internal_socket());
         }
-        profiles.set_internal_socket(config.internal_socket());
         let settings = FileSettingsStore::open(&config.data_dir)?;
         let mcp_store = crate::config::FileMcpStore::open(&config.data_dir)?;
         let mut platform = MacSystemProxy::system_with_helper(
@@ -1100,11 +1135,31 @@ impl Backend {
                         "runtime-config.yaml has not been generated yet",
                     ));
                 }
+                #[cfg(target_os = "macos")]
                 let status = std::process::Command::new("/usr/bin/open")
                     .arg("-R")
                     .arg(&path)
                     .status()
                     .map_err(|error| AppError::new(ErrorCode::PlatformFailed, error.to_string()))?;
+                #[cfg(target_os = "linux")]
+                let status = std::process::Command::new("xdg-open")
+                    .arg(path.parent().unwrap_or(&path))
+                    .status()
+                    .map_err(|error| AppError::new(ErrorCode::PlatformFailed, error.to_string()))?;
+                #[cfg(target_os = "windows")]
+                let status = std::process::Command::new("explorer")
+                    .arg(format!("/select,{}", path.display()))
+                    .status()
+                    .map_err(|error| AppError::new(ErrorCode::PlatformFailed, error.to_string()))?;
+                #[cfg(not(any(
+                    target_os = "macos",
+                    target_os = "linux",
+                    target_os = "windows"
+                )))]
+                return Err(AppError::new(
+                    ErrorCode::PlatformFailed,
+                    "revealing files is not supported on this platform",
+                ));
                 if !status.success() {
                     return Err(AppError::new(
                         ErrorCode::PlatformFailed,
@@ -1554,7 +1609,7 @@ impl Backend {
         {
             sensitive.push(settings.external_controller.secret.as_str());
         }
-        let home = env::var("HOME").ok();
+        let home = env::var("HOME").or_else(|_| env::var("USERPROFILE")).ok();
         if let Some(home) = home.as_deref().filter(|value| !value.is_empty()) {
             sensitive.push(home);
         }
@@ -2192,7 +2247,10 @@ impl Backend {
     }
 
     fn sensitive_values(&self) -> Vec<String> {
-        let mut sensitive: Vec<String> = env::var("HOME").into_iter().collect();
+        let mut sensitive: Vec<String> = env::var("HOME")
+            .or_else(|_| env::var("USERPROFILE"))
+            .into_iter()
+            .collect();
         for profile in self.profiles.list() {
             if let crate::domain::ProfileSource::Remote { url } = &profile.source {
                 sensitive.push(url.clone());
@@ -3936,7 +3994,7 @@ fn handle_daemon_request(
             })
             .map(|engine| {
                 (
-                    backend.config.internal_socket(),
+                    backend.config.controller_endpoint(),
                     engine.supervisor.tailscale_monitor(),
                 )
             });
@@ -4158,14 +4216,14 @@ fn run_daemon_appkit(
     app.run();
 }
 
-/// 非 macOS 无托盘型守护。
+/// 非 macOS 无托盘型守护：阻塞等待退出信号，确保后台事件循环正常运行。
 #[cfg(not(target_os = "macos"))]
 fn run_daemon_appkit(
-    _tray: Arc<dispatch2::MainThreadBound<TrayService>>,
+    _tray: Arc<TrayService>,
     _hotkey_sync: Receiver<Option<String>>,
-    _shutdown: Receiver<()>,
+    shutdown: Receiver<()>,
 ) {
-    unreachable!("daemon mode is only supported on macOS")
+    let _ = shutdown.recv();
 }
 
 /// 拉起 GUI 进程（不带 `--daemon` 参数）。GUI 进程会连接本守护的 socket。
@@ -4324,11 +4382,14 @@ fn is_isolated_runtime_request(request: &UiRequest) -> bool {
 
 fn probe_tailscale(
     mut runtime: impl crate::application::RuntimeControl,
-    tailscale: Option<(PathBuf, crate::mihomo::AuthMonitor)>,
+    tailscale: Option<(
+        (crate::mihomo::ControllerEndpoint, String),
+        crate::mihomo::AuthMonitor,
+    )>,
 ) -> Result<AppCommandResult, AppError> {
-    let (socket, monitor) =
+    let ((endpoint, secret), monitor) =
         tailscale.ok_or_else(|| AppError::new(ErrorCode::Conflict, "Tailscale is disabled"))?;
-    monitor.watch(socket)?;
+    monitor.watch(endpoint, &secret)?;
     // A direct probe of tsnet's local Quad100 service starts the lazy outbound.
     // Some nodes have no HTTP service. In that case rely on tsnet's state events.
     let responded = match runtime.delay(
@@ -4460,7 +4521,24 @@ fn sidecar_target() -> Result<&'static str, AppError> {
     {
         Ok("aarch64-apple-darwin")
     }
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        Ok("x86_64-unknown-linux-gnu")
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        Ok("aarch64-unknown-linux-gnu")
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        Ok("x86_64-pc-windows-msvc")
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+    )))]
     {
         Err(AppError::new(
             ErrorCode::CoreUnavailable,
@@ -4533,10 +4611,7 @@ mod tests {
         let mut nonce = [0u8; 8];
         getrandom::fill(&mut nonce).unwrap();
         let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
-        let dir = PathBuf::from(format!(
-            "/tmp/verge-log-redact-{}-{hex}",
-            std::process::id()
-        ));
+        let dir = temp_socket_dir().join(format!("verge-log-redact-{}-{hex}", std::process::id()));
         let config = BackendConfig {
             channel: crate::identity::AppChannel::Stable,
             data_dir: dir.clone(),
@@ -4689,6 +4764,48 @@ mod tests {
         assert!(dir.join("profiles/network-settings.yaml").is_file());
         drop(backend);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    pub(super) fn temp_socket_dir() -> PathBuf {
+        #[cfg(unix)]
+        {
+            PathBuf::from("/tmp")
+        }
+        #[cfg(not(unix))]
+        {
+            std::env::temp_dir()
+        }
+    }
+
+    pub(super) fn test_validator_binary(dir: &std::path::Path, succeed: bool) -> PathBuf {
+        #[cfg(unix)]
+        {
+            let _ = dir;
+            PathBuf::from(if succeed {
+                "/usr/bin/true"
+            } else {
+                "/usr/bin/false"
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir_all(dir).unwrap();
+            let name = if succeed {
+                "verge-test-true.cmd"
+            } else {
+                "verge-test-false.cmd"
+            };
+            let script = dir.join(name);
+            if !script.is_file() {
+                let body = if succeed {
+                    "@exit /b 0\r\n"
+                } else {
+                    "@echo invalid config 1>&2\r\n@exit /b 1\r\n"
+                };
+                fs::write(&script, body).unwrap();
+            }
+            script
+        }
     }
 
     pub(super) fn test_backend(name: &str) -> (Backend, PathBuf) {
@@ -5158,7 +5275,9 @@ mod tests {
             .profiles
             .set_merge_yaml("rules:\n  - key: mode\n    op: override\n    value: global\n")
             .unwrap();
-        let home = env::var("HOME").unwrap();
+        let home = env::var("HOME")
+            .or_else(|_| env::var("USERPROFILE"))
+            .unwrap();
         backend
             .profiles
             .mark_update_failed(
@@ -5363,7 +5482,7 @@ mod tests {
         let (mut backend, data_dir) = test_backend("helper-install-unpackaged");
         // unix socket 地址有长度上限，用短的不存在路径模拟“未安装”。
         backend.config.helper_socket =
-            PathBuf::from(format!("/tmp/verge-helper-missing-{}", std::process::id()));
+            temp_socket_dir().join(format!("verge-helper-missing-{}", std::process::id()));
 
         // 测试进程不在 .app 内：必须在发起任何提权动作前报错。
         let error = backend
@@ -5500,7 +5619,7 @@ mod tests {
     #[test]
     fn pin_connection_rule_and_undo_roundtrip_and_guard_manual_merge_edits() {
         let (mut backend, data_dir) = test_backend("pin-route-undo");
-        backend.config.binary = "/usr/bin/true".into();
+        backend.config.binary = test_validator_binary(&data_dir, true);
         let id = ProfileId::parse("local").unwrap();
         backend
             .profiles
@@ -5829,7 +5948,7 @@ mod tests {
     #[test]
     fn commit_remote_profile_update_persists_success_and_failure_off_sync_path() {
         let (mut backend, data_dir) = test_backend("remote-profile-commit");
-        backend.config.binary = "/usr/bin/true".into();
+        backend.config.binary = test_validator_binary(&data_dir, true);
         let id = crate::domain::ProfileId::parse("sub-commit").unwrap();
         let profile = Profile::new(
             id.clone(),

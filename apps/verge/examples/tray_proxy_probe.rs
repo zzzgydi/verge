@@ -1,10 +1,13 @@
 //! Isolated native tray regression probe. Never starts a backend or writes system settings.
 //! Run from a logged-in macOS desktop: cargo run -p verge --example tray_proxy_probe
+#[cfg(target_os = "macos")]
 pub use verge::{domain, identity};
+#[cfg(target_os = "macos")]
 #[path = "../src/i18n.rs"]
 #[allow(dead_code)]
 mod i18n;
 
+#[cfg(target_os = "macos")]
 #[allow(dead_code)]
 mod native {
     include!("../src/platform/tray.rs");
@@ -862,6 +865,7 @@ mod native {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn main() {
     if std::env::args().any(|arg| arg == "--quit") {
         objc2::rc::autoreleasepool(|_| native::verify_quit());
@@ -895,3 +899,6 @@ fn main() {
         );
     }
 }
+
+#[cfg(not(target_os = "macos"))]
+fn main() {}

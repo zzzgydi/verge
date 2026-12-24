@@ -1,13 +1,17 @@
+#[cfg(unix)]
 use super::*;
+#[cfg(unix)]
 use std::{os::fd::OwnedFd, time::Duration};
 
 /// The socket owns the helper lease; drop closes it and releases helper routes.
+#[cfg(unix)]
 pub(crate) struct TunLease {
     stream: UnixStream,
     pub device: String,
     pub fd: OwnedFd,
     cleaned: bool,
 }
+#[cfg(unix)]
 impl TunLease {
     pub fn prepare(socket: &Path, ipv6: bool) -> Result<Self, AppError> {
         let capabilities = MacHelperClient::new(socket).capabilities()?;
@@ -84,11 +88,13 @@ impl TunLease {
             )
     }
 }
+#[cfg(unix)]
 fn valid_name(name: &str) -> bool {
     name.strip_prefix("utun").is_some_and(|n| {
         !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u32>().is_ok()
     })
 }
+#[cfg(unix)]
 fn read_response(stream: &mut UnixStream) -> Result<HelperResponse, AppError> {
     let mut response = String::new();
     BufReader::with_capacity(1, stream)
@@ -98,7 +104,38 @@ fn read_response(stream: &mut UnixStream) -> Result<HelperResponse, AppError> {
     serde_json::from_str(&response).map_err(|_| platform_error("Invalid helper response"))
 }
 
-#[cfg(test)]
+#[cfg(not(unix))]
+use super::{AppError, Path, platform_error};
+
+#[cfg(not(unix))]
+pub(crate) struct TunLease {
+    pub device: String,
+}
+
+#[cfg(not(unix))]
+impl TunLease {
+    pub fn prepare(_socket: &Path, _ipv6: bool) -> Result<Self, AppError> {
+        Err(platform_error(
+            "TUN descriptor leases are only supported on macOS",
+        ))
+    }
+
+    pub fn activate(&mut self) -> Result<(), AppError> {
+        Err(platform_error(
+            "TUN descriptor leases are only supported on macOS",
+        ))
+    }
+
+    pub fn release(self) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    pub fn connected(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::{
