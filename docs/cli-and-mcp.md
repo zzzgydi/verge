@@ -4,11 +4,12 @@ Verge exposes:
 - Local CLI subcommands (`verge-gpui cli ...`) backed by the running Verge daemon over Unix socket `daemon.sock`.
 - A built-in local Streamable HTTP MCP server (`http://127.0.0.1:<port>/mcp`, default port `31415`) managed in **Settings → MCP** with OAuth 2.1 (PKCE S256 + DCR + CIMD + native Verge GUI approval) and optional Static Bearer Token authentication.
 
-Both interfaces run under the daemon's `CommandActor::Agent` boundary:
+Both interfaces enforce strict least-privilege security boundaries:
 - Read-only inspection commands require no host privileges and work in the default Read-only mode.
-- Controlled write commands (`mode`, `select`, `select_fastest`, `close_connections`, `switch_profile`, `update_profile`, `add-rule`, `merge apply`) require **Read & Write** mode in Verge Settings (plus `verge:write` scope for OAuth clients), run through the daemon write mutex with full Mihomo validation and rollback, and reject changes to protected network/listener/controller/DNS/TUN fields.
-- `merge preview` and `verge_add_rule(dry_run=true)` return only redacted diffs of changed top-level keys (credentials, `authentication`, secrets, headers, and provider URLs are scrubbed).
-- High-risk host operations (privileged helper install/uninstall, system proxy toggling, TUN/core network changes, profile deletion, app updates/quit) are blocked at the daemon boundary.
+- All read and preview outputs strictly redact credentials (node passwords, UUIDs, private keys, passphrases, `tuic-server`/`users`, `authentication`, controller secrets, provider headers, and subscription URLs).
+- Over the CLI Unix socket (`CommandActor::Agent`), high-risk host operations (privileged helper install/uninstall, system proxy toggling, TUN/core network changes, profile deletion, app updates/quit) remain blocked at the daemon boundary.
+- Over the Streamable HTTP MCP server, write tools require **Read & Write** mode in Verge Settings plus `verge:write` scope, re-validate live authorization and `listener_generation` on every write, run full Boa / `mihomo -t` validation before committing, and record bounded rollback snapshots (up to 5 recent AI changes in memory, with zero `.bak` files written to disk).
+- Destructive and connectivity-affecting MCP tools (`verge_delete_profile`, `verge_update_network_settings`) carry `destructiveHint: true` and use **Agent-side soft confirmation** (`confirmed: true`): calling without `confirmed: true` performs no mutation and returns a structured impact preview (`needs_confirmation: true`, `risk`, `impact_warning`, `changes_summary`) so the user's AI client can confirm directly in chat before executing. Calling `verge_update_profile_yaml` on a remote subscription without `allow_remote_overwrite: true` similarly performs no mutation and returns soft guidance (`applied: false`, `needs_confirmation: true`, `recommended_tool: "verge_set_profile_script"`, `impact_warning`). Privileged Helper install/uninstall and app quit are never exposed to MCP.
 
 ## CLI Socket Resolution
 
@@ -118,7 +119,19 @@ Trusted loopback origins (`http://127.0.0.1:*`, `http://localhost:*`, `http://[:
 
 ### Exposed MCP Surface
 
-- **Read-only tools (`verge:read`)**: `verge_status`, `verge_proxies`, `verge_connections`, `verge_rules`, `verge_logs`, `verge_doctor`, `verge_tailscale_status`, `verge_profiles`, `verge_delay_test`, `verge_test_group_delay`, `verge_explain_rule`, `verge_merge_preview`, `verge_run_diagnostics` (and `verge_add_rule` with `dry_run: true`)
-- **Controlled write tools (`verge:write` + global Read & Write mode)**: `verge_set_mode`, `verge_select_proxy`, `verge_select_fastest_proxy`, `verge_close_connections`, `verge_switch_profile`, `verge_update_profile`, `verge_add_rule`, `verge_merge_apply`
+- **Read-only & preview tools (`verge:read`, 17 tools)**:
+  - Runtime & diagnostics: `verge_status`, `verge_proxies`, `verge_connections`, `verge_rules`, `verge_logs`, `verge_doctor`, `verge_tailscale_status`, `verge_profiles`, `verge_delay_test`, `verge_test_group_delay`, `verge_explain_rule`, `verge_merge_preview`, `verge_run_diagnostics` (plus `verge_add_rule` with `dry_run: true`)
+  - Full profile & script inspection/preview (supports both active and inactive profiles): `verge_get_profile_detail`, `verge_get_global_layers`, `verge_preview_profile_merged`, `verge_preview_script`
+- **Write tools (`verge:write` + global Read & Write mode, 16 tools)**:
+  - Runtime & routing controls: `verge_set_mode`, `verge_select_proxy`, `verge_select_fastest_proxy`, `verge_close_connections`, `verge_switch_profile`, `verge_update_profile`, `verge_add_rule`, `verge_merge_apply`
+  - Full profile, script, network & undo management: `verge_create_local_profile` (rejects unresolved `[REDACTED]` placeholders), `verge_update_profile_yaml` (auto-preserves real credentials when unchanged entries keep `[REDACTED]` placeholders; soft guidance `{ applied: false, needs_confirmation: true, recommended_tool: "verge_set_profile_script", impact_warning }` on remote subscriptions unless `allow_remote_overwrite: true`), `verge_set_profile_script`, `verge_set_global_script`, `verge_update_profile_meta`, `verge_delete_profile` (`destructiveHint: true`, requires `confirmed: true`), `verge_update_network_settings` (`destructiveHint: true`, high-impact connectivity changes require `confirmed: true`), `verge_revert_last_change` (reverts from bounded 5-snapshot ring buffer with SHA-256 target fingerprint drift protection)
 - **Resources**: `verge://status`, `verge://proxies`, `verge://diagnostics/latest`, `verge://rules/summary`
-- **Prompts**: `diagnose_website`, `pick_best_node`, `route_domain`
+- **Prompts**: `diagnose_website`, `pick_best_node`, `route_domain`, `edit_profile_script`, `add_custom_nodes`, `configure_network_safely`
+
+### Bundled Agent Skill (`skills/verge-mcp/SKILL.md`)
+
+This repository ships a ready-to-use Agent Skill at `skills/verge-mcp/SKILL.md` that teaches Codex, Claude Code, Cursor, and other MCP-compatible assistants how to:
+- inspect redacted profiles and distinguish `local` YAML editing from `remote` JS transform scripting,
+- author Boa-safe `function main(config, profileName, context)` scripts and preview them with `verge_preview_script` before saving,
+- surface connectivity/destructive impact previews for user confirmation in chat, and
+- summarize changes concisely with `verge_revert_last_change` rollback instructions.
