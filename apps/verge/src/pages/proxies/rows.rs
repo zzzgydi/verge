@@ -219,6 +219,7 @@ pub(super) fn render_group_nav_row(
     };
     let dark = cx.theme().is_dark();
     let label_id = format!("proxy-group-{ix}");
+    let delay_pill_width = px(if compact { 48. } else { 52. });
 
     let right_pill = if active_tailnet_only {
         let leaf = route.as_ref().map_or("", |r| r.leaf.as_str());
@@ -228,9 +229,9 @@ pub(super) fn render_group_nav_row(
             .id(SharedString::from(format!("group-delay-{ix}")))
             .debug_selector(move || format!("group-delay-{ix}"))
             .flex_shrink_0()
-            .w(px(if compact { 60. } else { 68. }))
+            .w(delay_pill_width)
             .h(px(20.))
-            .px_1()
+            .px(px(3.))
             .gap_1()
             .items_center()
             .justify_center()
@@ -272,9 +273,9 @@ pub(super) fn render_group_nav_row(
             .id(SharedString::from(format!("group-delay-{ix}")))
             .debug_selector(move || format!("group-delay-{ix}"))
             .flex_shrink_0()
-            .w(px(if compact { 60. } else { 68. }))
+            .min_w(delay_pill_width)
             .h(px(20.))
-            .px_1()
+            .px(px(4.))
             .items_center()
             .justify_center()
             .rounded(px(4.))
@@ -290,7 +291,7 @@ pub(super) fn render_group_nav_row(
         div()
             .debug_selector(move || format!("group-delay-{ix}"))
             .flex_shrink_0()
-            .w(px(if compact { 60. } else { 68. }))
+            .w(delay_pill_width)
             .h(px(20.))
             .into_any_element()
     };

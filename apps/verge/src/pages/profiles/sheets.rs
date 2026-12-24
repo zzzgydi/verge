@@ -919,7 +919,13 @@ pub(super) fn render_inline_yaml(
                 .w_full()
                 .font_family(cx.theme().mono_font_family.clone())
                 .text_xs()
-                .child(Editor::new(&editor).readonly(loading).h_full()),
+                .child(
+                    Editor::new(&editor)
+                        .bordered(false)
+                        .readonly(loading)
+                        .rounded_none()
+                        .h_full(),
+                ),
         )
         .into_any_element()
 }
@@ -1004,7 +1010,13 @@ pub(super) fn render_inline_merged(
                 .w_full()
                 .font_family(cx.theme().mono_font_family.clone())
                 .text_xs()
-                .child(Editor::new(&editor).readonly(true).h_full()),
+                .child(
+                    Editor::new(&editor)
+                        .bordered(false)
+                        .readonly(true)
+                        .rounded_none()
+                        .h_full(),
+                ),
         )
         .into_any_element()
 }
@@ -1137,7 +1149,13 @@ pub(super) fn render_inline_merge(
                 .w_full()
                 .font_family(cx.theme().mono_font_family.clone())
                 .text_xs()
-                .child(Editor::new(&editor).readonly(loading).h_full()),
+                .child(
+                    Editor::new(&editor)
+                        .bordered(false)
+                        .readonly(loading)
+                        .rounded_none()
+                        .h_full(),
+                ),
         )
         .into_any_element()
 }
@@ -1335,7 +1353,13 @@ pub(super) fn render_inline_runtime(
                     .w_full()
                     .font_family(mono)
                     .text_xs()
-                    .child(Editor::new(&editor).readonly(true).h_full()),
+                    .child(
+                        Editor::new(&editor)
+                            .bordered(false)
+                            .readonly(true)
+                            .rounded_none()
+                            .h_full(),
+                    ),
             )
         })
         .into_any_element()

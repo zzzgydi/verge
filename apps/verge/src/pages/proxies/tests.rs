@@ -667,8 +667,8 @@ fn delay_testing_does_not_shift_group_header_layout_and_tracks_batch_progress(
     });
     let single_delay = cx.debug_bounds("group-delay-0").unwrap();
     let single_test = cx.debug_bounds("test-group-0").unwrap();
-    assert_eq!(single_delay.origin.x, idle_delay.origin.x);
-    assert_eq!(single_delay.size.width, idle_delay.size.width);
+    assert_eq!(single_delay.right(), idle_delay.right());
+    assert!(single_delay.size.width >= idle_delay.size.width);
     assert_eq!(single_test.origin.x, idle_test.origin.x);
     assert_eq!(single_test.size.width, idle_test.size.width);
 
@@ -1598,9 +1598,20 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
         "clean group title must render in identity row"
     );
     let hide_unavailable = cx.debug_bounds("hide-unavailable-0").unwrap();
+    let rail_total = cx.debug_bounds("proxies-rail-total").unwrap();
     assert!(
-        (hide_unavailable.right() - test_group.right()).abs() <= px(1.),
+        (hide_unavailable.right() - test_group.right()).abs() <= px(0.5),
         "second-row filter controls must flush-align right with top-row actions"
+    );
+    assert!(
+        (rail_total.right() - test_group.right()).abs() <= px(0.5),
+        "spectrum row total must flush-align right with top-row actions"
+    );
+    let group_delay = cx.debug_bounds("group-delay-0").unwrap();
+    assert!(
+        (group_delay.size.width - px(52.)).abs() <= px(0.5),
+        "left rail delay badge must use compact 52px width, got {:?}",
+        group_delay.size.width
     );
 
     // 2. Idle concentric horizontal spectrum geometry (6px inner bar in 10px capsule) and 0 idle frames.
@@ -1619,6 +1630,26 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
         0,
         "idle Proxies page must schedule 0 animation frames"
     );
+    cx.update(|_, cx| {
+        page.update(cx, |p, cx| {
+            p.pending.insert("Fast-01".into());
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let testing_delay = cx.debug_bounds("group-delay-0").unwrap();
+    assert!(
+        testing_delay.size.width > px(52.),
+        "pending English Testing… badge must expand beyond 52px min width instead of clipping, got {:?}",
+        testing_delay.size.width
+    );
+    cx.update(|_, cx| {
+        page.update(cx, |p, cx| {
+            p.pending.remove("Fast-01");
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
 
     let icons = cx.read_entity(&view, |v, _| v.kubai_icons.clone());
     let advance_frame = |cx: &mut VisualTestContext,

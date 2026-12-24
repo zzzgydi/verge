@@ -401,7 +401,7 @@
   "script.no_profile": "导入配置后即可预览或启用脚本。",
   "script.preview": "预览结果",
   "script.preview_target": "预览配置：",
-  "script.save": "保存草稿",
+  "script.save": "保存",
   "script.saved": "草稿已保存",
   "settings.app.check": "检查更新",
   "settings.app.check.desc": "检查是否有可用的新版本",

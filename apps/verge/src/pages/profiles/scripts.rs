@@ -535,6 +535,7 @@ pub(super) fn render_inline_script(
     view: &MainView,
     scope: Option<&ProfileId>,
     profile_name: Option<&str>,
+    detail_width: f32,
     hairline: Hsla,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
@@ -588,9 +589,9 @@ pub(super) fn render_inline_script(
     let enabled = state.enabled;
     let dirty = loaded && state.source.read(cx).value().as_str() != state.baseline.as_str();
     let discard_scope = scope.cloned();
-    let has_profile = state.profile.is_some();
-    let target_name = state
-        .profile
+    let selected_profile = state.profile.clone();
+    let has_profile = selected_profile.is_some();
+    let target_name = selected_profile
         .as_ref()
         .and_then(|id| view.state.profiles.iter().find(|p| &p.id == id))
         .map(|p| p.name.clone())
@@ -618,216 +619,360 @@ pub(super) fn render_inline_script(
     };
     let control_h = px(crate::appearance::metrics::COMPACT_CONTROL);
     let show_notice = dirty || !has_profile || error.is_some();
+    let is_zh = matches!(lang, crate::i18n::Lang::ZhCn);
+    let enabled_extra = if enabled {
+        if is_zh { 56. } else { 76. }
+    } else {
+        0.
+    };
+    let dirty_extra = if dirty {
+        if is_zh { 84. } else { 112. }
+    } else {
+        0.
+    };
+    let single_row_min_width = if is_global {
+        if is_zh { 652. } else { 812. }
+    } else if is_zh {
+        640.
+    } else {
+        788.
+    } + enabled_extra
+        + dirty_extra;
+    let two_row_head_min_width = if is_global {
+        if is_zh { 360. } else { 424. }
+    } else if is_zh {
+        520.
+    } else {
+        620.
+    } + enabled_extra
+        + dirty_extra;
+    let two_row_controls_min_width = if is_global {
+        if is_zh { 468. } else { 548. }
+    } else if is_zh {
+        280.
+    } else {
+        356.
+    } + enabled_extra
+        + dirty_extra;
+
+    let identity_group = h_flex()
+        .min_w_0()
+        .items_center()
+        .gap_1p5()
+        .when_some(profile_name, |row, name| {
+            row.child(
+                Button::new("profiles-back-overview")
+                    .debug_selector(|| "profiles-back-overview".into())
+                    .icon(IconName::ArrowLeft)
+                    .label(i18n::fmt(lang, "profiles.back_to", &[("name", name)]))
+                    .small()
+                    .max_w(px(144.))
+                    .h(control_h)
+                    .ghost()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.return_to_profile_overview(cx);
+                    })),
+            )
+            .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(hairline))
+        })
+        .child(div().text_sm().font_semibold().truncate().child(title))
+        .child(status_pill(status_color, status_label, cx))
+        .child(
+            div()
+                .id("script-help-tip")
+                .debug_selector(|| "script-help-tip".into())
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(18.))
+                .rounded_full()
+                .border_1()
+                .border_color(cx.theme().border)
+                .text_size(px(11.))
+                .font_medium()
+                .text_color(cx.theme().muted_foreground)
+                .hover(|style| {
+                    style
+                        .text_color(cx.theme().foreground)
+                        .border_color(cx.theme().muted_foreground)
+                })
+                .tooltip(move |window, cx| {
+                    Tooltip::element(move |_, _| {
+                        div()
+                            .debug_selector(|| "script-help-tooltip".into())
+                            .w(px(300.))
+                            .max_w(px(300.))
+                            .whitespace_normal()
+                            .text_xs()
+                            .line_height(px(18.))
+                            .py_0p5()
+                            .child(tr(lang, "script.desc"))
+                    })
+                    .build(window, cx)
+                })
+                .child("?"),
+        );
+
+    let preview_group = h_flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_1p5()
+        .when(is_global, |group| {
+            group.child(
+                Button::new("script-preview-profile")
+                    .debug_selector(|| "script-preview-profile".into())
+                    .small()
+                    .max_w(px(196.))
+                    .h(control_h)
+                    .outline()
+                    .dropdown_caret(true)
+                    .disabled(busy || profiles.is_empty())
+                    .label(format!(
+                        "{}{}",
+                        tr(lang, "script.preview_target"),
+                        target_name
+                    ))
+                    .dropdown_menu({
+                        let profiles = profiles.clone();
+                        let selected_profile = selected_profile.clone();
+                        let editor = editor.clone();
+                        let view_entity = view_entity.clone();
+                        move |mut menu, _, _| {
+                            for profile in &profiles {
+                                let id = profile.id.clone();
+                                let is_selected = selected_profile.as_ref() == Some(&id);
+                                let editor = editor.clone();
+                                let view_entity = view_entity.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(profile.name.clone())
+                                        .checked(is_selected)
+                                        .on_click(move |_, _, cx| {
+                                            editor.update(cx, |state, cx| {
+                                                state.profile = Some(id.clone());
+                                                cx.notify();
+                                            });
+                                            view_entity.update(cx, |_, cx| cx.notify());
+                                        }),
+                                );
+                            }
+                            menu
+                        }
+                    }),
+            )
+        })
+        .child(
+            Button::new("preview-script")
+                .debug_selector(|| "preview-script".into())
+                .label(tr(lang, "script.preview"))
+                .small()
+                .h(control_h)
+                .outline()
+                .disabled(!loaded || busy || !has_profile)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.submit_script("preview", cx);
+                })),
+        );
+
+    let action_group = h_flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_1p5()
+        .when(enabled, |group| {
+            group.child(
+                Button::new("disable-script")
+                    .debug_selector(|| "disable-script".into())
+                    .label(tr(lang, "script.disable"))
+                    .small()
+                    .h(control_h)
+                    .danger()
+                    .outline()
+                    .disabled(!loaded || busy)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.submit_script("disable", cx);
+                    })),
+            )
+        })
+        .when(dirty, |group| {
+            group.child(
+                Button::new("profiles-discard-draft")
+                    .debug_selector(|| "profiles-discard-draft".into())
+                    .label(tr(lang, "profiles.discard_draft"))
+                    .small()
+                    .h(control_h)
+                    .ghost()
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.discard_inline_draft(
+                            super::ProfileDraftKey::Script(discard_scope.clone()),
+                            window,
+                            cx,
+                        );
+                    })),
+            )
+        })
+        .child(
+            Button::new("save-script-draft")
+                .debug_selector(|| "save-script-draft".into())
+                .label(tr(lang, "script.save"))
+                .small()
+                .h(control_h)
+                .outline()
+                .disabled(!loaded || busy)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.submit_script("save", cx);
+                })),
+        )
+        .child(
+            Button::new("enable-script")
+                .debug_selector(|| "enable-script".into())
+                .label(tr(lang, "script.enable"))
+                .small()
+                .h(control_h)
+                .primary()
+                .disabled(!loaded || busy || !has_profile)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.submit_script("enable", cx);
+                })),
+        );
+
+    let toolbar = if detail_width >= single_row_min_width {
+        h_flex()
+            .debug_selector(|| "profiles-script-toolbar".into())
+            .w_full()
+            .flex_shrink_0()
+            .px(px(16.))
+            .py(px(10.))
+            .gap_2()
+            .items_center()
+            .justify_between()
+            .bg(cx.theme().group_box)
+            .border_b_1()
+            .border_color(hairline)
+            .child(identity_group)
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_2()
+                    .child(preview_group)
+                    .child(div().w(px(1.)).h(px(16.)).bg(hairline))
+                    .child(action_group),
+            )
+            .into_any_element()
+    } else if detail_width >= two_row_head_min_width {
+        v_flex()
+            .debug_selector(|| "profiles-script-toolbar".into())
+            .w_full()
+            .flex_shrink_0()
+            .px(px(16.))
+            .py(px(10.))
+            .gap(px(8.))
+            .bg(cx.theme().group_box)
+            .border_b_1()
+            .border_color(hairline)
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(identity_group)
+                    .child(action_group),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(preview_group),
+            )
+            .into_any_element()
+    } else if detail_width >= two_row_controls_min_width {
+        v_flex()
+            .debug_selector(|| "profiles-script-toolbar".into())
+            .w_full()
+            .flex_shrink_0()
+            .px(px(16.))
+            .py(px(10.))
+            .gap(px(8.))
+            .bg(cx.theme().group_box)
+            .border_b_1()
+            .border_color(hairline)
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(identity_group),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(preview_group)
+                    .child(action_group),
+            )
+            .into_any_element()
+    } else {
+        v_flex()
+            .debug_selector(|| "profiles-script-toolbar".into())
+            .w_full()
+            .flex_shrink_0()
+            .px(px(16.))
+            .py(px(10.))
+            .gap(px(8.))
+            .bg(cx.theme().group_box)
+            .border_b_1()
+            .border_color(hairline)
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(identity_group),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(preview_group),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(action_group),
+            )
+            .into_any_element()
+    };
 
     v_flex()
         .debug_selector(|| "profiles-inline-script".into())
         .flex_1()
         .min_h_0()
         .w_full()
-        .child(
-            h_flex()
-                .w_full()
-                .flex_shrink_0()
-                .px(px(20.))
-                .py(px(10.))
-                .gap_3()
-                .items_center()
-                .justify_between()
-                .flex_wrap()
-                .bg(cx.theme().group_box)
-                .border_b_1()
-                .border_color(hairline)
-                .child(
-                    h_flex()
-                        .min_w_0()
-                        .items_center()
-                        .gap_2()
-                        .when_some(profile_name, |row, name| {
-                            row.child(
-                                Button::new("profiles-back-overview")
-                                    .debug_selector(|| "profiles-back-overview".into())
-                                    .icon(IconName::ArrowLeft)
-                                    .label(i18n::fmt(lang, "profiles.back_to", &[("name", name)]))
-                                    .small()
-                                    .h(control_h)
-                                    .ghost()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.return_to_profile_overview(cx);
-                                    })),
-                            )
-                            .child(div().w(px(1.)).h(px(16.)).bg(hairline))
-                        })
-                        .child(div().text_sm().font_semibold().truncate().child(title))
-                        .child(status_pill(status_color, status_label, cx))
-                        .child(
-                            div()
-                                .id("script-help-tip")
-                                .debug_selector(|| "script-help-tip".into())
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(px(18.))
-                                .rounded_full()
-                                .border_1()
-                                .border_color(cx.theme().border)
-                                .text_size(px(11.))
-                                .font_medium()
-                                .text_color(cx.theme().muted_foreground)
-                                .hover(|style| {
-                                    style
-                                        .text_color(cx.theme().foreground)
-                                        .border_color(cx.theme().muted_foreground)
-                                })
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(tr(lang, "script.desc")).build(window, cx)
-                                })
-                                .child("?"),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .gap_2()
-                        .items_center()
-                        .flex_wrap()
-                        .child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .items_center()
-                                .gap_1p5()
-                                .when(is_global, |group| {
-                                    group.child(
-                                        Button::new("script-preview-profile")
-                                            .debug_selector(|| "script-preview-profile".into())
-                                            .small()
-                                            .h(control_h)
-                                            .outline()
-                                            .dropdown_caret(true)
-                                            .disabled(busy || profiles.is_empty())
-                                            .label(format!(
-                                                "{}{}",
-                                                tr(lang, "script.preview_target"),
-                                                target_name
-                                            ))
-                                            .dropdown_menu({
-                                                let profiles = profiles.clone();
-                                                let editor = editor.clone();
-                                                let view_entity = view_entity.clone();
-                                                move |mut menu, _, _| {
-                                                    for profile in &profiles {
-                                                        let id = profile.id.clone();
-                                                        let editor = editor.clone();
-                                                        let view_entity = view_entity.clone();
-                                                        menu = menu.item(
-                                                            PopupMenuItem::new(
-                                                                profile.name.clone(),
-                                                            )
-                                                            .on_click(move |_, _, cx| {
-                                                                editor.update(cx, |state, cx| {
-                                                                    state.profile =
-                                                                        Some(id.clone());
-                                                                    cx.notify();
-                                                                });
-                                                                view_entity.update(cx, |_, cx| {
-                                                                    cx.notify()
-                                                                });
-                                                            }),
-                                                        );
-                                                    }
-                                                    menu
-                                                }
-                                            }),
-                                    )
-                                })
-                                .child(
-                                    Button::new("preview-script")
-                                        .debug_selector(|| "preview-script".into())
-                                        .label(tr(lang, "script.preview"))
-                                        .small()
-                                        .h(control_h)
-                                        .outline()
-                                        .disabled(!loaded || busy || !has_profile)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.submit_script("preview", cx);
-                                        })),
-                                ),
-                        )
-                        .child(div().w(px(1.)).h(px(16.)).bg(hairline))
-                        .when(enabled, |row| {
-                            row.child(
-                                Button::new("disable-script")
-                                    .debug_selector(|| "disable-script".into())
-                                    .label(tr(lang, "script.disable"))
-                                    .small()
-                                    .h(control_h)
-                                    .danger()
-                                    .outline()
-                                    .disabled(!loaded || busy)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit_script("disable", cx);
-                                    })),
-                            )
-                            .child(div().w(px(1.)).h(px(16.)).bg(hairline))
-                        })
-                        .child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .items_center()
-                                .gap_1p5()
-                                .when(dirty, |group| {
-                                    group.child(
-                                        Button::new("profiles-discard-draft")
-                                            .debug_selector(|| "profiles-discard-draft".into())
-                                            .label(tr(lang, "profiles.discard_draft"))
-                                            .small()
-                                            .h(control_h)
-                                            .ghost()
-                                            .disabled(busy)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.discard_inline_draft(
-                                                    super::ProfileDraftKey::Script(
-                                                        discard_scope.clone(),
-                                                    ),
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                })
-                                .child(
-                                    Button::new("save-script-draft")
-                                        .debug_selector(|| "save-script-draft".into())
-                                        .label(tr(lang, "script.save"))
-                                        .small()
-                                        .h(control_h)
-                                        .outline()
-                                        .disabled(!loaded || busy)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.submit_script("save", cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("enable-script")
-                                        .debug_selector(|| "enable-script".into())
-                                        .label(tr(lang, "script.enable"))
-                                        .small()
-                                        .h(control_h)
-                                        .primary()
-                                        .disabled(!loaded || busy || !has_profile)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.submit_script("enable", cx);
-                                        })),
-                                ),
-                        ),
-                ),
-        )
+        .child(toolbar)
         .when(show_notice, |panel| {
             panel.child(
                 v_flex()
                     .w_full()
                     .flex_shrink_0()
-                    .px(px(20.))
+                    .px(px(16.))
                     .py(px(6.))
                     .gap_1()
                     .border_b_1()
@@ -856,12 +1001,19 @@ pub(super) fn render_inline_script(
         })
         .child(
             div()
+                .debug_selector(|| "profiles-inline-script-editor".into())
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .font_family(cx.theme().mono_font_family.clone())
                 .text_xs()
-                .child(Editor::new(&source).readonly(!loaded || busy).h_full()),
+                .child(
+                    Editor::new(&source)
+                        .bordered(false)
+                        .readonly(!loaded || busy)
+                        .rounded_none()
+                        .h_full(),
+                ),
         )
         .into_any_element()
 }

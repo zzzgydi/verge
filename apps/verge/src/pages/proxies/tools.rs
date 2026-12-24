@@ -231,14 +231,14 @@ pub(super) fn render(
         .w_full()
         .min_w_0()
         .items_center()
-        .justify_between()
-        .gap_2p5()
+        .gap_1p5()
         .child(
             div()
                 .id(SharedString::from(format!("proxy-group-title-{group}")))
                 .debug_selector(move || format!("proxy-group-title-{group}"))
                 .flex_1()
                 .min_w_0()
+                .mr(px(4.))
                 .truncate()
                 .text_size(px(14.))
                 .line_height(px(20.))
@@ -247,134 +247,127 @@ pub(super) fn render(
                 .tooltip(move |window, cx| Tooltip::new(title_tip.clone()).build(window, cx))
                 .child(name.clone()),
         )
-        .child(
-            h_flex()
+        .child(crate::kubai_icons::attach_kubai_button_icon(
+            Button::new(SharedString::from(format!("locate-{group}")))
+                .debug_selector(move || format!("locate-{group}"))
+                .small()
+                .w(px(metrics::COMPACT_CONTROL))
+                .h(px(metrics::COMPACT_CONTROL))
                 .flex_shrink_0()
-                .items_center()
-                .gap_1p5()
-                .child(crate::kubai_icons::attach_kubai_button_icon(
-                    Button::new(SharedString::from(format!("locate-{group}")))
-                        .debug_selector(move || format!("locate-{group}"))
-                        .small()
-                        .w(px(metrics::COMPACT_CONTROL))
-                        .h(px(metrics::COMPACT_CONTROL))
-                        .flex_shrink_0()
-                        .rounded(px(6.))
-                        .outline()
-                        .accessibility_label(tr(lang, "proxies.locate"))
-                        .tooltip(tr(lang, "proxies.locate"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.locate(group, window, cx);
-                        })),
-                    page.kubai_icons.clone(),
-                    crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
-                        group,
-                        crate::kubai_icons::ProxyGroupActionSlot::HeaderLocate,
-                    ),
-                    crate::kubai_icons::KubaiLineIcon::LocateFixed,
-                    px(14.),
-                    None,
-                    entry.selected.is_none(),
-                    false,
-                ))
-                .when(is_selector, |row| {
-                    row.child(crate::kubai_icons::attach_kubai_button_icon(
-                        Button::new(("pick-fastest", group))
-                            .debug_selector(move || format!("pick-fastest-{group}"))
-                            .small()
-                            .h(px(metrics::COMPACT_CONTROL))
-                            .flex_shrink_0()
-                            .rounded(px(6.))
-                            .outline()
-                            .tooltip(fastest_tooltip)
-                            .when(fastest_actionable, |button| {
-                                button
-                                    .bg(cx.theme().accent)
-                                    .text_color(cx.theme().accent_foreground)
-                                    .border_1()
-                                    .border_color(cx.theme().list_active_border.opacity(if dark {
-                                        0.65
-                                    } else {
-                                        0.8
-                                    }))
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.pick_fastest(group, cx);
-                            })),
-                        page.kubai_icons.clone(),
-                        crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
-                            group,
-                            crate::kubai_icons::ProxyGroupActionSlot::PickFastest,
-                        ),
-                        crate::kubai_icons::KubaiLineIcon::Zap,
-                        px(14.),
-                        Some(tr(lang, "proxies.pick_fastest").into()),
-                        !fastest_actionable,
-                        false,
-                    ))
-                })
-                .child(if can_cancel {
-                    crate::kubai_icons::attach_kubai_button_icon(
-                        Button::new(SharedString::from(format!("test-group-{group}")))
-                            .debug_selector(move || format!("test-group-{group}"))
-                            .small()
-                            .h(px(metrics::COMPACT_CONTROL))
-                            .w(px(108.))
-                            .flex_shrink_0()
-                            .rounded(px(6.))
-                            .danger()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.cancel_group_tests(group, cx);
-                            })),
-                        page.kubai_icons.clone(),
-                        crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
-                            group,
-                            crate::kubai_icons::ProxyGroupActionSlot::HeaderTestOrStop,
-                        ),
-                        crate::kubai_icons::KubaiLineIcon::CircleStop,
-                        px(14.),
-                        Some(tr(lang, "proxies.stop_testing").into()),
-                        false,
-                        false,
-                    )
-                } else {
-                    crate::kubai_icons::attach_kubai_button_icon(
-                        Button::new(SharedString::from(format!("test-group-{group}")))
-                            .debug_selector(move || format!("test-group-{group}"))
-                            .small()
-                            .h(px(metrics::COMPACT_CONTROL))
-                            .w(px(108.))
-                            .flex_shrink_0()
-                            .rounded(px(6.))
-                            .outline()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.test_all(group, cx);
-                            })),
-                        page.kubai_icons.clone(),
-                        crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
-                            group,
-                            crate::kubai_icons::ProxyGroupActionSlot::HeaderTestOrStop,
-                        ),
-                        crate::kubai_icons::KubaiLineIcon::Gauge,
-                        px(14.),
-                        Some(tr(lang, "proxies.test_group").into()),
-                        page.tests_blocked(),
-                        false,
-                    )
-                }),
-        );
+                .rounded(px(6.))
+                .outline()
+                .accessibility_label(tr(lang, "proxies.locate"))
+                .tooltip(tr(lang, "proxies.locate"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.locate(group, window, cx);
+                })),
+            page.kubai_icons.clone(),
+            crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
+                group,
+                crate::kubai_icons::ProxyGroupActionSlot::HeaderLocate,
+            ),
+            crate::kubai_icons::KubaiLineIcon::LocateFixed,
+            px(14.),
+            None,
+            entry.selected.is_none(),
+            false,
+        ))
+        .when(is_selector, |row| {
+            row.child(crate::kubai_icons::attach_kubai_button_icon(
+                Button::new(("pick-fastest", group))
+                    .debug_selector(move || format!("pick-fastest-{group}"))
+                    .small()
+                    .h(px(metrics::COMPACT_CONTROL))
+                    .flex_shrink_0()
+                    .rounded(px(6.))
+                    .outline()
+                    .tooltip(fastest_tooltip)
+                    .when(fastest_actionable, |button| {
+                        button
+                            .bg(cx.theme().accent)
+                            .text_color(cx.theme().accent_foreground)
+                            .border_1()
+                            .border_color(cx.theme().list_active_border.opacity(if dark {
+                                0.65
+                            } else {
+                                0.8
+                            }))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pick_fastest(group, cx);
+                    })),
+                page.kubai_icons.clone(),
+                crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
+                    group,
+                    crate::kubai_icons::ProxyGroupActionSlot::PickFastest,
+                ),
+                crate::kubai_icons::KubaiLineIcon::Zap,
+                px(14.),
+                Some(tr(lang, "proxies.pick_fastest").into()),
+                !fastest_actionable,
+                false,
+            ))
+        })
+        .child(if can_cancel {
+            crate::kubai_icons::attach_kubai_button_icon(
+                Button::new(SharedString::from(format!("test-group-{group}")))
+                    .debug_selector(move || format!("test-group-{group}"))
+                    .small()
+                    .h(px(metrics::COMPACT_CONTROL))
+                    .w(px(108.))
+                    .flex_shrink_0()
+                    .rounded(px(6.))
+                    .danger()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.cancel_group_tests(group, cx);
+                    })),
+                page.kubai_icons.clone(),
+                crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
+                    group,
+                    crate::kubai_icons::ProxyGroupActionSlot::HeaderTestOrStop,
+                ),
+                crate::kubai_icons::KubaiLineIcon::CircleStop,
+                px(14.),
+                Some(tr(lang, "proxies.stop_testing").into()),
+                false,
+                false,
+            )
+        } else {
+            crate::kubai_icons::attach_kubai_button_icon(
+                Button::new(SharedString::from(format!("test-group-{group}")))
+                    .debug_selector(move || format!("test-group-{group}"))
+                    .small()
+                    .h(px(metrics::COMPACT_CONTROL))
+                    .w(px(108.))
+                    .flex_shrink_0()
+                    .rounded(px(6.))
+                    .outline()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.test_all(group, cx);
+                    })),
+                page.kubai_icons.clone(),
+                crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
+                    group,
+                    crate::kubai_icons::ProxyGroupActionSlot::HeaderTestOrStop,
+                ),
+                crate::kubai_icons::KubaiLineIcon::Gauge,
+                px(14.),
+                Some(tr(lang, "proxies.test_group").into()),
+                page.tests_blocked(),
+                false,
+            )
+        });
 
     let filter_row = h_flex()
         .w_full()
         .min_w_0()
-        .flex_wrap()
         .items_center()
         .gap_1p5()
         .child(
             div()
                 .debug_selector(move || format!("group-search-{group}"))
                 .flex_1()
-                .min_w(px(150.))
+                .min_w(px(96.))
                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                 .when_some(page.group_searches.get(&name), |slot, search| {
                     slot.child(Styled::h(

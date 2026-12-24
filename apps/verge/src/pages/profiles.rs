@@ -285,6 +285,11 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
     let chrome_inset = metrics::WINDOW_INSET + 2.;
     let content_width = f32::from(window.bounds().size.width) - sidebar_width - chrome_inset;
     let narrow = content_width < NARROW_BREAKPOINT;
+    let detail_width = if narrow {
+        content_width
+    } else {
+        (content_width - MASTER_PANE_WIDTH).max(0.)
+    };
     let (resolved_target, subview) = resolve_inspect_target(view);
 
     let topbar = full_bleed_topbar("profiles-topbar", hairline).child(
@@ -336,7 +341,14 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
             )),
     );
 
-    let detail_pane = render_detail_pane(view, resolved_target.as_ref(), subview, hairline, cx);
+    let detail_pane = render_detail_pane(
+        view,
+        resolved_target.as_ref(),
+        subview,
+        detail_width,
+        hairline,
+        cx,
+    );
 
     let body = if narrow {
         v_flex()
@@ -839,6 +851,7 @@ fn render_detail_pane(
     view: &MainView,
     resolved_target: Option<&ProfileInspectTarget>,
     subview: ProfileDetailSubview,
+    detail_width: f32,
     hairline: Hsla,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
@@ -848,7 +861,7 @@ fn render_detail_pane(
     let inner = match resolved_target {
         Some(ProfileInspectTarget::GlobalMerge) => sheets::render_inline_merge(view, hairline, cx),
         Some(ProfileInspectTarget::GlobalScript) => {
-            scripts::render_inline_script(view, None, None, hairline, cx)
+            scripts::render_inline_script(view, None, None, detail_width, hairline, cx)
         }
         Some(ProfileInspectTarget::RuntimeConfig) => {
             sheets::render_inline_runtime(view, hairline, cx)
@@ -872,6 +885,7 @@ fn render_detail_pane(
                         view,
                         Some(id),
                         Some(&profile.name),
+                        detail_width,
                         hairline,
                         cx,
                     ),

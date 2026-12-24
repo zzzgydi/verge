@@ -1532,6 +1532,8 @@ fn inline_script_toolbar_groups_actions_and_shows_dirty_hint_only_when_modified(
         });
     });
     cx.run_until_parked();
+    let toolbar = cx.debug_bounds("profiles-script-toolbar").unwrap();
+    let help_tip = cx.debug_bounds("script-help-tip").unwrap();
     let target_btn = cx.debug_bounds("script-preview-profile").unwrap();
     let preview_btn = cx.debug_bounds("preview-script").unwrap();
     let disable_btn = cx.debug_bounds("disable-script").unwrap();
@@ -1541,7 +1543,49 @@ fn inline_script_toolbar_groups_actions_and_shows_dirty_hint_only_when_modified(
     assert!(preview_btn.right() <= disable_btn.left());
     assert!(disable_btn.right() <= save_btn.left());
     assert!(save_btn.right() <= enable_btn.left());
+    assert!(
+        (help_tip.center().y - enable_btn.center().y).abs() <= gpui_kit::px(4.),
+        "wide script toolbar must keep identity and actions on one single row"
+    );
+    assert!(
+        (toolbar.right() - enable_btn.right() - gpui_kit::px(16.)).abs() <= gpui_kit::px(1.),
+        "script primary action must flush-align to the right edge of the toolbar"
+    );
+    assert_eq!(
+        crate::i18n::tr(crate::i18n::Lang::ZhCn, "script.save"),
+        "保存"
+    );
+    assert_eq!(
+        crate::i18n::tr(crate::i18n::Lang::En, "script.save"),
+        "Save"
+    );
     assert!(cx.debug_bounds("script-dirty-hint").is_none());
+
+    // Narrow split pane switches to a balanced two-row toolbar: actions stay right-aligned on row 1,
+    // preview controls sit together on row 2.
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(980.), gpui_kit::px(760.)));
+    cx.run_until_parked();
+    let narrow_toolbar = cx.debug_bounds("profiles-script-toolbar").unwrap();
+    let narrow_help = cx.debug_bounds("script-help-tip").unwrap();
+    let narrow_target = cx.debug_bounds("script-preview-profile").unwrap();
+    let narrow_preview = cx.debug_bounds("preview-script").unwrap();
+    let narrow_disable = cx.debug_bounds("disable-script").unwrap();
+    let narrow_save = cx.debug_bounds("save-script-draft").unwrap();
+    let narrow_enable = cx.debug_bounds("enable-script").unwrap();
+    assert!(
+        (narrow_help.center().y - narrow_enable.center().y).abs() <= gpui_kit::px(4.),
+        "narrow row 1 must keep identity on the left and save actions on the right"
+    );
+    assert!(narrow_help.right() <= narrow_disable.left());
+    assert!(narrow_disable.right() <= narrow_save.left());
+    assert!(narrow_save.right() <= narrow_enable.left());
+    assert!(
+        (narrow_toolbar.right() - narrow_enable.right() - gpui_kit::px(16.)).abs()
+            <= gpui_kit::px(1.),
+        "narrow row 1 actions must remain flush-aligned to the right edge"
+    );
+    assert!(narrow_target.top() > narrow_enable.bottom());
+    assert!(narrow_target.right() <= narrow_preview.left());
 
     // Modifying editor source reveals the concise dirty hint.
     cx.update(|window, cx| {
@@ -1553,6 +1597,101 @@ fn inline_script_toolbar_groups_actions_and_shows_dirty_hint_only_when_modified(
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("script-dirty-hint").is_some());
+
+    // English enabled + dirty at 980px (~510px detail width) must never overlap controls in
+    // either Global Script or Profile Script toolbars.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.application_settings = Some(crate::domain::ApplicationSettingsSnapshot {
+                settings: crate::domain::ApplicationSettings {
+                    language: "en".into(),
+                    ..crate::domain::ApplicationSettings::default()
+                },
+                data_directory: "/tmp/verge-data".into(),
+                app_version: Some("0.1.0".into()),
+                network_scene_status: Default::default(),
+            });
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let en_global_toolbar = cx.debug_bounds("profiles-script-toolbar").unwrap();
+    let en_global_help = cx.debug_bounds("script-help-tip").unwrap();
+    let en_global_target = cx.debug_bounds("script-preview-profile").unwrap();
+    let en_global_preview = cx.debug_bounds("preview-script").unwrap();
+    let en_global_disable = cx.debug_bounds("disable-script").unwrap();
+    let en_global_discard = cx.debug_bounds("profiles-discard-draft").unwrap();
+    let en_global_save = cx.debug_bounds("save-script-draft").unwrap();
+    let en_global_enable = cx.debug_bounds("enable-script").unwrap();
+    assert!(en_global_target.top() > en_global_help.bottom());
+    assert!(en_global_target.right() <= en_global_preview.left());
+    assert!(en_global_disable.top() > en_global_preview.bottom());
+    assert!(en_global_disable.right() <= en_global_discard.left());
+    assert!(en_global_discard.right() <= en_global_save.left());
+    assert!(en_global_save.right() <= en_global_enable.left());
+    assert!(
+        (en_global_toolbar.right() - en_global_enable.right() - gpui_kit::px(16.)).abs()
+            <= gpui_kit::px(1.),
+        "narrow English global script actions must stay flush-right without overlapping"
+    );
+
+    // Switch to Profile Script (enabled + dirty) in English at 980px (~510px detail width).
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_inline_script(Some(main_id.clone()), window, cx)
+        })
+    });
+    let profile_script_req = rx.try_recv().unwrap();
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.script_response(
+                &response(
+                    &profile_script_req,
+                    Ok(AppCommandOutput::ProfileScript(
+                        crate::script::ProfileScript {
+                            draft: "function main(c){return c;}".into(),
+                            active: Some("function main(c){return c;}".into()),
+                        },
+                    )),
+                ),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let editor = view.read(cx).script_editor.clone().unwrap();
+        let source = editor.read(cx).source.clone();
+        source.update(cx, |ed, cx| {
+            ed.set_value("function main(c){c.port=7891;return c;}", window, cx)
+        });
+    });
+    cx.run_until_parked();
+    let en_prof_toolbar = cx.debug_bounds("profiles-script-toolbar").unwrap();
+    let en_prof_back = cx.debug_bounds("profiles-back-overview").unwrap();
+    let en_prof_help = cx.debug_bounds("script-help-tip").unwrap();
+    let en_prof_preview = cx.debug_bounds("preview-script").unwrap();
+    let en_prof_disable = cx.debug_bounds("disable-script").unwrap();
+    let en_prof_discard = cx.debug_bounds("profiles-discard-draft").unwrap();
+    let en_prof_save = cx.debug_bounds("save-script-draft").unwrap();
+    let en_prof_enable = cx.debug_bounds("enable-script").unwrap();
+    assert!(en_prof_back.right() <= en_prof_help.left());
+    assert!(en_prof_help.right() <= en_prof_toolbar.right() - gpui_kit::px(16.) + gpui_kit::px(1.));
+    assert!(en_prof_preview.top() > en_prof_help.bottom());
+    assert!(en_prof_disable.right() <= en_prof_discard.left());
+    assert!(en_prof_discard.right() <= en_prof_save.left());
+    assert!(en_prof_save.right() <= en_prof_enable.left());
+    assert!(
+        en_prof_preview.right() <= en_prof_disable.left()
+            || en_prof_disable.top() > en_prof_preview.bottom(),
+        "narrow English profile script preview and actions must not overlap"
+    );
+    assert!(
+        (en_prof_toolbar.right() - en_prof_enable.right() - gpui_kit::px(16.)).abs()
+            <= gpui_kit::px(1.),
+        "narrow English profile script actions must stay flush-right without overlapping"
+    );
 }
 
 #[gpui_kit::test]

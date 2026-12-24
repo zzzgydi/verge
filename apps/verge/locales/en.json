@@ -401,7 +401,7 @@
   "script.no_profile": "Import a profile to preview or enable the script.",
   "script.preview": "Preview result",
   "script.preview_target": "Preview profile: ",
-  "script.save": "Save draft",
+  "script.save": "Save",
   "script.saved": "Draft saved",
   "settings.app.check": "Check for Updates",
   "settings.app.check.desc": "Check if a newer version is available",
