@@ -174,11 +174,6 @@ pub fn fmt_helper_incompatible(lang: Lang, message: &str) -> String {
     )
 }
 
-/// Mihomo 内核已安装版本行。
-pub fn fmt_core_installed(lang: Lang, version: &str) -> String {
-    fmt(lang, "settings.core.installed", &[("version", version)])
-}
-
 /// 应用更新最新版本行。
 pub fn fmt_app_latest(lang: Lang, version: &str, update_available: bool) -> String {
     let key = if update_available {

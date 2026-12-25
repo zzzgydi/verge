@@ -644,21 +644,33 @@ pub(super) fn render(
                             .child(
                                 div()
                                     .min_w_0()
-                                    .truncate()
-                                    .font_family(mono_endpoint)
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(6.))
+                                    .bg(cx.theme().muted)
+                                    .border_1()
+                                    .border_color(cx.theme().border.opacity(0.8))
                                     .font_features(appearance::tabular_nums())
-                                    .text_xs()
-                                    .text_color(cx.theme().foreground)
-                                    .child(endpoint_for_copy),
+                                    .child(
+                                        crate::pages::selectable_text(
+                                            "mcp-endpoint-url",
+                                            endpoint_for_copy,
+                                        )
+                                        .font_family(mono_endpoint)
+                                        .text_xs()
+                                        .text_color(cx.theme().foreground),
+                                    ),
                             )
                             .child(
                                 Button::new("mcp-copy-endpoint")
                                     .debug_selector(|| "mcp-copy-endpoint".into())
                                     .small()
+                                    .w(control_height)
                                     .h(control_height)
                                     .outline()
                                     .icon(IconName::Copy)
-                                    .label(tr(lang, "common.copy"))
+                                    .accessibility_label(tr(lang, "common.copy"))
+                                    .tooltip(tr(lang, "common.copy"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             copy_url.clone(),

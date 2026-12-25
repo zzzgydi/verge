@@ -793,7 +793,7 @@ pub(crate) fn bind_window_actions(cx: &mut App) {
     });
     cx.on_action(|_: &CheckForUpdates, cx| {
         let _ = with_main_view(cx, true, |view, window, cx| {
-            view.navigate_to_settings_category(SettingsCategory::Updates, cx);
+            view.navigate_to_settings_category(SettingsCategory::About, cx);
             view.clear_settings_search(window, cx);
             if !crate::identity::AppChannel::current().is_dev() {
                 view.dispatch(UiAction::CheckAppUpdate, cx);

@@ -8,7 +8,6 @@ pub(crate) mod network;
 mod qr;
 mod system_proxy;
 pub(crate) mod tailscale;
-mod updates;
 use crate::appearance::metrics;
 use crate::domain::{ApplicationSettings, HelperStatus, SettingsScope, ThemePreference};
 use crate::kubai_icons::{KubaiIconSlot, KubaiLineIcon, kubai_line_icon};
@@ -94,12 +93,11 @@ pub enum SettingsCategory {
     Automation,
     Mcp,
     Mitm,
-    Updates,
     System,
     About,
 }
 
-const CATEGORIES: [(SettingsCategory, &str, &str, KubaiLineIcon); 9] = [
+const CATEGORIES: [(SettingsCategory, &str, &str, KubaiLineIcon); 8] = [
     (
         SettingsCategory::General,
         "settings.group.general",
@@ -135,12 +133,6 @@ const CATEGORIES: [(SettingsCategory, &str, &str, KubaiLineIcon); 9] = [
         "settings.group.mitm",
         "settings.nav.mitm",
         KubaiLineIcon::Inspect,
-    ),
-    (
-        SettingsCategory::Updates,
-        "settings.group.app_update",
-        "settings.nav.updates",
-        KubaiLineIcon::Redo,
     ),
     (
         SettingsCategory::System,
@@ -210,7 +202,6 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
         ));
         all.extend(mcp::render(view, &search, cx));
         all.extend(mitm::render(view, &search, cx));
-        all.extend(updates::render(view, app_version.clone(), dev, lang, cx));
         all.push(build_system_section(
             view,
             data_directory,
@@ -234,7 +225,6 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
             }
             SettingsCategory::Mcp => mcp::render(view, &search, cx),
             SettingsCategory::Mitm => mitm::render(view, &search, cx),
-            SettingsCategory::Updates => updates::render(view, app_version, dev, lang, cx),
             SettingsCategory::System => vec![build_system_section(
                 view,
                 data_directory,
@@ -465,12 +455,7 @@ fn render_nav_rail(
                     this.clear_settings_search(window, cx);
                     if category == SettingsCategory::Mcp {
                         this.dispatch(UiAction::LoadMcpSnapshot, cx);
-                    } else if matches!(
-                        category,
-                        SettingsCategory::Mitm
-                            | SettingsCategory::Updates
-                            | SettingsCategory::About
-                    ) {
+                    } else if matches!(category, SettingsCategory::Mitm | SettingsCategory::About) {
                         this.dispatch(UiAction::RefreshTapStatus, cx);
                     }
                     this.kubai_icons.update(cx, |icons, cx| {
@@ -604,12 +589,7 @@ fn render_nav_strip(
                     this.clear_settings_search(window, cx);
                     if category == SettingsCategory::Mcp {
                         this.dispatch(UiAction::LoadMcpSnapshot, cx);
-                    } else if matches!(
-                        category,
-                        SettingsCategory::Mitm
-                            | SettingsCategory::Updates
-                            | SettingsCategory::About
-                    ) {
+                    } else if matches!(category, SettingsCategory::Mitm | SettingsCategory::About) {
                         this.dispatch(UiAction::RefreshTapStatus, cx);
                     }
                     this.kubai_icons.update(cx, |icons, cx| {

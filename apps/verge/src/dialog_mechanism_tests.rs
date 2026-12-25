@@ -4756,13 +4756,13 @@ fn page_headers_stay_visible_and_scroll_offsets_are_isolated(cx: &mut TestAppCon
     let settings_header = last_header.unwrap();
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
-            view.settings_category = crate::pages::settings::SettingsCategory::Updates;
+            view.settings_category = crate::pages::settings::SettingsCategory::About;
             cx.notify();
         })
     });
     cx.run_until_parked();
     let core = cx
-        .debug_bounds("settings-category-settings.group.app_update")
+        .debug_bounds("settings-category-settings.group.about")
         .unwrap();
     assert!(core.top() >= settings_header.bottom());
     cx.update(|_, cx| {
@@ -5827,7 +5827,6 @@ fn settings_s1_full_bleed_rail_search_narrow_and_corner_mask(cx: &mut TestAppCon
         "settings-category-settings.group.automation",
         "settings-category-settings.group.mcp",
         "settings-category-settings.group.mitm",
-        "settings-category-settings.group.app_update",
         "settings-category-settings.group.system",
         "settings-category-settings.group.about",
     ];
@@ -5910,10 +5909,10 @@ fn settings_s1_full_bleed_rail_search_narrow_and_corner_mask(cx: &mut TestAppCon
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("settings-network").is_some());
-    let updates_tab = cx
-        .debug_bounds("settings-category-settings.group.app_update")
+    let about_tab = cx
+        .debug_bounds("settings-category-settings.group.about")
         .unwrap();
-    cx.simulate_click(updates_tab.center(), Modifiers::default());
+    cx.simulate_click(about_tab.center(), Modifiers::default());
     cx.run_until_parked();
     assert_eq!(
         cx.read_entity(&view, |v, cx| v
@@ -5925,7 +5924,7 @@ fn settings_s1_full_bleed_rail_search_narrow_and_corner_mask(cx: &mut TestAppCon
     );
     assert_eq!(
         cx.read_entity(&view, |v, _| v.settings_category),
-        SettingsCategory::Updates
+        SettingsCategory::About
     );
     assert!(cx.debug_bounds("settings-core").is_some());
     assert!(cx.debug_bounds("settings-app-update").is_some());
@@ -8156,11 +8155,11 @@ fn settings_r6_reset_in_system_merged_update_row_and_export_controls(cx: &mut Te
         network_scene_status: Default::default(),
     };
 
-    // 1. Updates: Check Updates button is merged inside the Application Version row.
+    // 1. About: Check Updates button is merged inside the Application Version row.
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
             v.state.page = crate::ui::Page::Settings;
-            v.settings_category = SettingsCategory::Updates;
+            v.settings_category = SettingsCategory::About;
             v.state.application_settings = Some(make_snapshot());
             cx.notify();
         });
@@ -8169,10 +8168,10 @@ fn settings_r6_reset_in_system_merged_update_row_and_export_controls(cx: &mut Te
 
     let version_row = cx
         .debug_bounds("settings-app-version")
-        .expect("Updates page must render Application Version row");
+        .expect("About page must render Application Version row");
     let check_btn = cx
         .debug_bounds("check-app-update")
-        .expect("Updates page must render Check Updates button");
+        .expect("About page must render Check Updates button");
     assert!(
         check_btn.top() >= version_row.top() - px(1.)
             && check_btn.bottom() <= version_row.bottom() + px(1.),

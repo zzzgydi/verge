@@ -137,7 +137,7 @@ pub(super) fn render(
                         .child(
                             Button::new("mitm-copy-active-port")
                                 .debug_selector(|| "mitm-copy-active-port".into())
-                                .ghost()
+                                .outline()
                                 .small()
                                 .w(control_height)
                                 .h(control_height)
@@ -228,7 +228,7 @@ pub(super) fn render(
                             row.child(
                                 Button::new("mitm-copy-ca-path")
                                     .debug_selector(|| "mitm-copy-ca-path".into())
-                                    .ghost()
+                                    .outline()
                                     .small()
                                     .w(control_height)
                                     .h(control_height)
@@ -338,17 +338,19 @@ pub(super) fn render(
                     .child(
                         div()
                             .min_w_0()
-                            .truncate()
                             .px(px(8.))
-                            .py(px(4.))
+                            .py(px(3.))
                             .rounded(px(6.))
                             .bg(cx.theme().muted)
                             .border_1()
                             .border_color(hairline.opacity(0.8))
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .text_color(cx.theme().foreground)
-                            .child(cert_download_url),
+                            .font_features(appearance::tabular_nums())
+                            .child(
+                                selectable_text("mitm-mobile-cert-url", cert_download_url)
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground),
+                            ),
                     )
                     .child(
                         Button::new("mitm-show-cert-qr")

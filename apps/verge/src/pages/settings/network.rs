@@ -8,7 +8,7 @@ use crate::{
     view::MainView,
 };
 use gpui_kit::component::{
-    Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState},
@@ -17,6 +17,7 @@ use gpui_kit::component::{
     switch::Switch,
 };
 use gpui_kit::*;
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 
 pub(crate) struct NetworkForm {
     port: Entity<InputState>,
@@ -62,6 +63,58 @@ pub(crate) fn resolve_proxy_env_command(
     runtime_settings: Option<&RuntimeSettings>,
 ) -> Option<String> {
     runtime_settings.and_then(format::proxy_env_command_for_runtime)
+}
+
+fn is_benchmarking_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    a == 198 && (b == 18 || b == 19)
+}
+
+fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_link_local()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+        && !is_benchmarking_ipv4(ip)
+}
+
+fn probe_local_ipv4(target: &str) -> Option<Ipv4Addr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect(target).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
+    }
+}
+
+fn detect_local_lan_ipv4() -> Option<Ipv4Addr> {
+    let mut fallback = None;
+    for target in [
+        "8.8.8.8:80",
+        "192.168.1.1:80",
+        "10.0.0.1:80",
+        "172.16.0.1:80",
+    ] {
+        if let Some(ip) = probe_local_ipv4(target)
+            && is_usable_lan_ipv4(ip)
+        {
+            if ip.is_private() {
+                return Some(ip);
+            }
+            if fallback.is_none() {
+                fallback = Some(ip);
+            }
+        }
+    }
+    fallback
+}
+
+fn format_lan_proxy_address(ip: Option<Ipv4Addr>, port: u16) -> String {
+    let host = ip
+        .filter(|ip| is_usable_lan_ipv4(*ip))
+        .unwrap_or(Ipv4Addr::UNSPECIFIED);
+    format!("{host}:{port}")
 }
 
 pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSection {
@@ -266,14 +319,74 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                 .child(control),
         );
     }
+    let mut lan_controls = h_flex().justify_end().items_center().gap_2();
+    if settings.allow_lan {
+        let lan_address = format_lan_proxy_address(detect_local_lan_ipv4(), settings.mixed_port);
+        let copy_lan_address = lan_address.clone();
+        let control_height = px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT);
+        let mono = cx.theme().mono_font_family.clone();
+        let pill_bg = cx.theme().muted;
+        let pill_border = cx.theme().border.opacity(0.8);
+        let pill_fg = cx.theme().foreground;
+        lan_controls = lan_controls
+            .child(
+                div()
+                    .debug_selector(|| "network-lan-address".into())
+                    .min_w_0()
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .bg(pill_bg)
+                    .border_1()
+                    .border_color(pill_border)
+                    .font_features(crate::appearance::tabular_nums())
+                    .child(
+                        crate::pages::selectable_text("network-lan-address-text", lan_address)
+                            .font_family(mono)
+                            .text_xs()
+                            .text_color(pill_fg),
+                    ),
+            )
+            .child(
+                Button::new("copy-lan-address")
+                    .debug_selector(|| "copy-lan-address".into())
+                    .small()
+                    .w(control_height)
+                    .h(control_height)
+                    .outline()
+                    .icon(IconName::Copy)
+                    .accessibility_label(tr(lang, "common.copy"))
+                    .tooltip(tr(lang, "common.copy"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_lan_address.clone()));
+                        window.push_notification(
+                            Notification::success(tr(this.lang(), "common.copied")),
+                            cx,
+                        );
+                    })),
+            );
+    }
+    lan_controls = lan_controls.child(
+        Switch::new("allow-lan")
+            .accessibility_label(tr(lang, "network.lan"))
+            .checked(settings.allow_lan)
+            .disabled(busy)
+            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                if let Some(mut settings) = this.state.core_network_settings.clone() {
+                    settings.allow_lan = *checked;
+                    this.dispatch(UiAction::UpdateCoreNetworkSettings(settings), cx);
+                }
+            })),
+    );
+    section = section.row(
+        field()
+            .debug_id("settings-network-allow-lan")
+            .label(tr(lang, "network.lan"))
+            .description(tr(lang, "network.lan.desc"))
+            .keywords(&["lan", "allow-lan", "ip", "局域网"])
+            .child(lan_controls),
+    );
     for (id, title, description, keywords, value) in [
-        (
-            "allow-lan",
-            "network.lan",
-            "network.lan.desc",
-            &["lan", "allow-lan", "局域网"][..],
-            settings.allow_lan,
-        ),
         (
             "ipv6",
             "IPv6",
@@ -312,7 +425,6 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                                 if let Some(mut settings) = this.state.core_network_settings.clone()
                                 {
                                     match id {
-                                        "allow-lan" => settings.allow_lan = *checked,
                                         "ipv6" => settings.ipv6 = *checked,
                                         _ => settings.unified_delay = *checked,
                                     }
@@ -722,7 +834,7 @@ mod tun_dialog {
                     .pl(px(4.))
                     .pr(px(18.))
                     .pt(px(2.))
-                    .pb(px(6.))
+                    .pb(px(28.))
                     .child(helper_card)
                     .child(
                         field()
@@ -870,10 +982,16 @@ mod tun_dialog {
                         div()
                             .id("tun-settings-dialog-scroll")
                             .debug_selector(|| "tun-settings-dialog-scroll".into())
-                            .h(px(460.))
+                            .h(px(480.))
                             .min_h_0()
-                            .overflow_y_scrollbar()
-                            .child(content),
+                            .overflow_hidden()
+                            .child(
+                                v_flex()
+                                    .size_full()
+                                    .overflow_y_scrollbar()
+                                    .id("tun-settings-dialog-scroll-body")
+                                    .child(content),
+                            ),
                     )
                     .footer(
                         h_flex()
@@ -1040,5 +1158,37 @@ mod tests {
             ]
         );
         assert!(super::tun_dialog::parse_dns_hijack_input("  , ; \n ").is_empty());
+    }
+
+    #[test]
+    fn lan_ipv4_helper_filters_non_lan_and_formats_address_with_fallback() {
+        use std::net::Ipv4Addr;
+
+        assert!(super::is_usable_lan_ipv4(Ipv4Addr::new(192, 168, 1, 24)));
+        assert!(super::is_usable_lan_ipv4(Ipv4Addr::new(10, 0, 0, 5)));
+        assert!(super::is_usable_lan_ipv4(Ipv4Addr::new(172, 16, 4, 9)));
+        assert!(!super::is_usable_lan_ipv4(Ipv4Addr::LOCALHOST));
+        assert!(!super::is_usable_lan_ipv4(Ipv4Addr::UNSPECIFIED));
+        assert!(!super::is_usable_lan_ipv4(Ipv4Addr::new(169, 254, 1, 2)));
+        assert!(!super::is_usable_lan_ipv4(Ipv4Addr::new(224, 0, 0, 1)));
+        assert!(!super::is_usable_lan_ipv4(Ipv4Addr::new(198, 18, 0, 1)));
+
+        assert_eq!(
+            super::format_lan_proxy_address(Some(Ipv4Addr::new(192, 168, 1, 24)), 7897),
+            "192.168.1.24:7897"
+        );
+        assert_eq!(
+            super::format_lan_proxy_address(Some(Ipv4Addr::LOCALHOST), 7897),
+            "0.0.0.0:7897"
+        );
+        assert_eq!(super::format_lan_proxy_address(None, 7897), "0.0.0.0:7897");
+
+        if let Some(detected) = super::detect_local_lan_ipv4() {
+            assert!(super::is_usable_lan_ipv4(detected));
+            assert_eq!(
+                super::format_lan_proxy_address(Some(detected), 7897),
+                format!("{detected}:7897")
+            );
+        }
     }
 }
