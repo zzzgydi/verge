@@ -4,6 +4,7 @@ mod components;
 pub(crate) mod mcp;
 pub(crate) mod mitm;
 pub(crate) mod network;
+mod qr;
 mod system_proxy;
 pub(crate) mod tailscale;
 use crate::appearance::metrics;
@@ -1263,7 +1264,7 @@ fn build_system_section(
                         )
                         .font_family(mono)
                         .text_xs()
-                        .text_color(cx.theme().muted_foreground),
+                        .text_color(components::secondary_text_color(cx)),
                     ),
                 )
                 .child(

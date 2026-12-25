@@ -18,6 +18,7 @@ use gpui_kit::component::{
     dialog::DialogButtonProps,
     h_flex,
     input::{Input, InputState},
+    menu::{DropdownMenu as _, PopupMenuItem},
     notification::Notification,
     switch::Switch,
     v_flex,
@@ -33,12 +34,67 @@ pub(crate) enum McpClientSnippetKind {
     Cursor,
     Claude,
     Codex,
+    OpenCode,
+    DeepSeekHarness,
+    KimiCode,
+    MiniMaxCode,
+    GrokBuild,
+    Antigravity,
+    Pi,
+}
+
+pub(crate) const MCP_CLIENTS: [McpClientSnippetKind; 10] = [
+    McpClientSnippetKind::Cursor,
+    McpClientSnippetKind::Claude,
+    McpClientSnippetKind::Codex,
+    McpClientSnippetKind::OpenCode,
+    McpClientSnippetKind::DeepSeekHarness,
+    McpClientSnippetKind::KimiCode,
+    McpClientSnippetKind::MiniMaxCode,
+    McpClientSnippetKind::GrokBuild,
+    McpClientSnippetKind::Antigravity,
+    McpClientSnippetKind::Pi,
+];
+
+impl McpClientSnippetKind {
+    pub(crate) fn display_name(self) -> &'static str {
+        match self {
+            Self::OAuthUrl => "OAuth URL",
+            Self::Cursor => "Cursor",
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex",
+            Self::OpenCode => "OpenCode",
+            Self::DeepSeekHarness => "DeepSeek Harness",
+            Self::KimiCode => "Kimi Code",
+            Self::MiniMaxCode => "MiniMax Code",
+            Self::GrokBuild => "Grok Build",
+            Self::Antigravity => "Antigravity",
+            Self::Pi => "Pi",
+        }
+    }
+
+    pub(crate) fn config_hint(self) -> &'static str {
+        match self {
+            Self::OAuthUrl => "Streamable HTTP URL",
+            Self::Cursor => ".cursor/mcp.json (JSON)",
+            Self::Claude => ".mcp.json / ~/.claude.json (JSON)",
+            Self::Codex => "~/.codex/config.toml (TOML)",
+            Self::OpenCode => "opencode.json (JSON)",
+            Self::DeepSeekHarness => "mcp.json (JSON)",
+            Self::KimiCode => "~/.kimi/mcp.json (JSON)",
+            Self::MiniMaxCode => "mcp.json (JSON)",
+            Self::GrokBuild => "~/.grok/mcp.json (JSON)",
+            Self::Antigravity => "mcp_config.json (JSON)",
+            Self::Pi => "~/.pi/agent/mcp.json (JSON)",
+        }
+    }
 }
 
 pub(crate) struct McpForm {
     pub(crate) port: Entity<InputState>,
     applied_port: Option<u16>,
     pub(crate) reveal_static_token: bool,
+    pub(crate) selected_client: McpClientSnippetKind,
 }
 
 impl McpForm {
@@ -48,6 +104,7 @@ impl McpForm {
             port: cx.new(|cx| InputState::new(window, cx).placeholder(default_port)),
             applied_port: None,
             reveal_static_token: false,
+            selected_client: McpClientSnippetKind::Cursor,
         }
     }
 
@@ -105,6 +162,28 @@ fn escape_toml_basic_string(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+fn build_http_mcp_servers_json(url: &str, static_token: Option<&str>) -> String {
+    let server = match static_token {
+        Some(token) => json!({
+            "type": "http",
+            "url": url,
+            "headers": {
+                "Authorization": format!("Bearer {token}")
+            }
+        }),
+        None => json!({
+            "type": "http",
+            "url": url
+        }),
+    };
+    serde_json::to_string_pretty(&json!({
+        "mcpServers": {
+            "verge": server
+        }
+    }))
+    .unwrap_or_else(|_| url.to_owned())
+}
+
 pub(crate) fn build_client_snippet(
     kind: McpClientSnippetKind,
     url: &str,
@@ -129,27 +208,12 @@ pub(crate) fn build_client_snippet(
             }))
             .unwrap_or_else(|_| url.to_owned())
         }
-        McpClientSnippetKind::Claude => {
-            let server = match static_token {
-                Some(token) => json!({
-                    "type": "http",
-                    "url": url,
-                    "headers": {
-                        "Authorization": format!("Bearer {token}")
-                    }
-                }),
-                None => json!({
-                    "type": "http",
-                    "url": url
-                }),
-            };
-            serde_json::to_string_pretty(&json!({
-                "mcpServers": {
-                    "verge": server
-                }
-            }))
-            .unwrap_or_else(|_| url.to_owned())
-        }
+        McpClientSnippetKind::Claude
+        | McpClientSnippetKind::DeepSeekHarness
+        | McpClientSnippetKind::KimiCode
+        | McpClientSnippetKind::MiniMaxCode
+        | McpClientSnippetKind::GrokBuild
+        | McpClientSnippetKind::Pi => build_http_mcp_servers_json(url, static_token),
         McpClientSnippetKind::Codex => {
             let escaped_url = escape_toml_basic_string(url);
             match static_token {
@@ -161,6 +225,46 @@ pub(crate) fn build_client_snippet(
                 }
                 None => format!("[mcp_servers.verge]\nurl = \"{escaped_url}\"\n"),
             }
+        }
+        McpClientSnippetKind::OpenCode => {
+            let server = match static_token {
+                Some(token) => json!({
+                    "type": "remote",
+                    "url": url,
+                    "enabled": true,
+                    "headers": {
+                        "Authorization": format!("Bearer {token}")
+                    }
+                }),
+                None => json!({
+                    "type": "remote",
+                    "url": url,
+                    "enabled": true
+                }),
+            };
+            serde_json::to_string_pretty(&json!({
+                "mcp": {
+                    "verge": server
+                }
+            }))
+            .unwrap_or_else(|_| url.to_owned())
+        }
+        McpClientSnippetKind::Antigravity => {
+            let server = match static_token {
+                Some(token) => json!({
+                    "serverUrl": url,
+                    "headers": {
+                        "Authorization": format!("Bearer {token}")
+                    }
+                }),
+                None => json!({ "serverUrl": url }),
+            };
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "verge": server
+                }
+            }))
+            .unwrap_or_else(|_| url.to_owned())
         }
     }
 }
@@ -711,12 +815,17 @@ pub(super) fn render(
     let token_for_copy = active_token.clone();
     let has_token = token_for_copy.is_some();
     let revealed = view.mcp_form.reveal_static_token;
+    let selected_client = view.mcp_form.selected_client;
     let snippet_auth_desc = if has_token {
         tr(lang, "mcp.quick_copy.snippets.desc_token")
     } else {
         tr(lang, "mcp.quick_copy.snippets.desc_oauth")
     };
+    let snippet_row_desc = format!("{snippet_auth_desc} · {}", selected_client.config_hint());
     let oauth_copy_url = endpoint_url.clone();
+    let client_picker_owner = cx.entity();
+    let copy_client_url = endpoint_url.clone();
+    let copy_client_token = active_token.clone();
 
     let connect_section = SettingsSection::new()
         .id("settings-mcp-connect")
@@ -868,13 +977,21 @@ pub(super) fn render(
         .row(
             field()
                 .label(tr(lang, "mcp.quick_copy.snippets.label"))
-                .description(snippet_auth_desc)
+                .description(snippet_row_desc)
                 .keywords(&[
                     "mcp",
                     "oauth",
                     "cursor",
                     "claude",
+                    "claude code",
                     "codex",
+                    "opencode",
+                    "deepseek",
+                    "kimi",
+                    "minimax",
+                    "grok",
+                    "antigravity",
+                    "pi",
                     "client",
                     "config",
                     "snippet",
@@ -883,28 +1000,56 @@ pub(super) fn render(
                     "复制",
                 ])
                 .child(
-                    h_flex().items_center().gap_1p5().children(
-                        [
-                            (McpClientSnippetKind::Cursor, "Cursor", "mcp-copy-cursor"),
-                            (McpClientSnippetKind::Claude, "Claude", "mcp-copy-claude"),
-                            (McpClientSnippetKind::Codex, "Codex", "mcp-copy-codex"),
-                        ]
-                        .map(|(kind, client_label, selector)| {
-                            let url = endpoint_url.clone();
-                            let token = active_token.clone();
-                            Button::new(selector)
-                                .debug_selector(move || selector.into())
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("mcp-client-select")
+                                .debug_selector(|| "mcp-client-select".into())
                                 .small()
                                 .h(control_height)
                                 .outline()
-                                .label(client_label)
+                                .dropdown_caret(true)
+                                .label(selected_client.display_name())
+                                .tooltip(selected_client.config_hint())
+                                .dropdown_menu(move |mut menu, _, _| {
+                                    for client in MCP_CLIENTS {
+                                        let owner = client_picker_owner.clone();
+                                        let checked = selected_client == client;
+                                        menu = menu.item(
+                                            PopupMenuItem::new(client.display_name())
+                                                .checked(checked)
+                                                .on_click(move |_, _, cx| {
+                                                    owner.update(cx, |this, cx| {
+                                                        this.mcp_form.selected_client = client;
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        );
+                                    }
+                                    menu
+                                }),
+                        )
+                        .child(
+                            Button::new("mcp-copy-client-config")
+                                .debug_selector(|| "mcp-copy-client-config".into())
+                                .small()
+                                .h(control_height)
+                                .primary()
+                                .icon(IconName::Copy)
+                                .label(tr(lang, "mcp.quick_copy.copy_config"))
+                                .tooltip(selected_client.config_hint())
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    let snippet =
-                                        build_client_snippet(kind, &url, token.as_deref());
+                                    let kind = this.mcp_form.selected_client;
+                                    let snippet = build_client_snippet(
+                                        kind,
+                                        &copy_client_url,
+                                        copy_client_token.as_deref(),
+                                    );
                                     cx.write_to_clipboard(ClipboardItem::new_string(snippet));
                                     let mode_label = tr(
                                         this.lang(),
-                                        if token.is_some() {
+                                        if copy_client_token.is_some() {
                                             "mcp.quick_copy.mode_token"
                                         } else {
                                             "mcp.quick_copy.mode_oauth"
@@ -913,14 +1058,13 @@ pub(super) fn render(
                                     window.push_notification(
                                         Notification::success(i18n::fmt_mcp_copied_client(
                                             this.lang(),
-                                            client_label,
+                                            kind.display_name(),
                                             mode_label,
                                         )),
                                         cx,
                                     );
-                                }))
-                        }),
-                    ),
+                                })),
+                        ),
                 ),
         );
 
@@ -1239,7 +1383,8 @@ pub(super) fn render(
 #[cfg(test)]
 mod tests {
     use super::{
-        McpClientSnippetKind, build_client_snippet, format_mcp_activity_toast, mask_static_token,
+        MCP_CLIENTS, McpClientSnippetKind, build_client_snippet, format_mcp_activity_toast,
+        mask_static_token,
     };
     use crate::{
         domain::{McpAuditEntry, McpAuthKind, McpCallKind},
@@ -1303,6 +1448,100 @@ mod tests {
 
         let codex_tok = build_client_snippet(McpClientSnippetKind::Codex, url, Some("vrg_secret"));
         assert!(codex_tok.contains("Authorization = \"Bearer vrg_secret\""));
+    }
+
+    #[test]
+    fn all_ten_clients_generate_valid_oauth_and_static_token_snippets() {
+        let url = "http://127.0.0.1:31415/mcp";
+        let token = "vrg_secret";
+        let expected_names = [
+            "Cursor",
+            "Claude Code",
+            "Codex",
+            "OpenCode",
+            "DeepSeek Harness",
+            "Kimi Code",
+            "MiniMax Code",
+            "Grok Build",
+            "Antigravity",
+            "Pi",
+        ];
+        let actual_names: Vec<&str> = MCP_CLIENTS.iter().map(|c| c.display_name()).collect();
+        assert_eq!(actual_names, expected_names);
+
+        for client in MCP_CLIENTS {
+            assert!(!client.config_hint().is_empty());
+            let oauth_snippet = build_client_snippet(client, url, None);
+            let token_snippet = build_client_snippet(client, url, Some(token));
+
+            assert!(
+                oauth_snippet.contains(url),
+                "{} OAuth snippet missing URL",
+                client.display_name()
+            );
+            assert!(
+                !oauth_snippet.contains("Authorization"),
+                "{} OAuth snippet must omit Authorization header",
+                client.display_name()
+            );
+            assert!(
+                token_snippet.contains(url),
+                "{} static-token snippet missing URL",
+                client.display_name()
+            );
+            assert!(
+                token_snippet.contains("Bearer vrg_secret"),
+                "{} static-token snippet missing Bearer token",
+                client.display_name()
+            );
+
+            match client {
+                McpClientSnippetKind::Codex => {
+                    assert!(oauth_snippet.contains("[mcp_servers.verge]"));
+                    assert!(token_snippet.contains("http_headers"));
+                }
+                McpClientSnippetKind::OpenCode => {
+                    let oauth: serde_json::Value = serde_json::from_str(&oauth_snippet).unwrap();
+                    assert_eq!(oauth["mcp"]["verge"]["type"], "remote");
+                    assert_eq!(oauth["mcp"]["verge"]["url"], url);
+                    assert_eq!(oauth["mcp"]["verge"]["enabled"], true);
+                    let tok: serde_json::Value = serde_json::from_str(&token_snippet).unwrap();
+                    assert_eq!(
+                        tok["mcp"]["verge"]["headers"]["Authorization"],
+                        "Bearer vrg_secret"
+                    );
+                }
+                McpClientSnippetKind::Antigravity => {
+                    let oauth: serde_json::Value = serde_json::from_str(&oauth_snippet).unwrap();
+                    assert_eq!(oauth["mcpServers"]["verge"]["serverUrl"], url);
+                    let tok: serde_json::Value = serde_json::from_str(&token_snippet).unwrap();
+                    assert_eq!(
+                        tok["mcpServers"]["verge"]["headers"]["Authorization"],
+                        "Bearer vrg_secret"
+                    );
+                }
+                McpClientSnippetKind::Cursor => {
+                    let oauth: serde_json::Value = serde_json::from_str(&oauth_snippet).unwrap();
+                    assert_eq!(oauth["mcpServers"]["verge"]["url"], url);
+                }
+                McpClientSnippetKind::Claude
+                | McpClientSnippetKind::DeepSeekHarness
+                | McpClientSnippetKind::KimiCode
+                | McpClientSnippetKind::MiniMaxCode
+                | McpClientSnippetKind::GrokBuild
+                | McpClientSnippetKind::Pi => {
+                    let oauth: serde_json::Value = serde_json::from_str(&oauth_snippet).unwrap();
+                    assert_eq!(oauth["mcpServers"]["verge"]["type"], "http");
+                    assert_eq!(oauth["mcpServers"]["verge"]["url"], url);
+                    let tok: serde_json::Value = serde_json::from_str(&token_snippet).unwrap();
+                    assert_eq!(
+                        tok["mcpServers"]["verge"]["headers"]["Authorization"],
+                        "Bearer vrg_secret"
+                    );
+                }
+                McpClientSnippetKind::OAuthUrl => unreachable!(),
+            }
+        }
     }
 
     #[test]

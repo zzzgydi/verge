@@ -6646,9 +6646,8 @@ fn settings_mcp_s1_rail_search_controls_and_actions(cx: &mut TestAppContext) {
         "mcp-copy-token",
         "mcp-rotate-token",
         "mcp-copy-oauth-url",
-        "mcp-copy-cursor",
-        "mcp-copy-claude",
-        "mcp-copy-codex",
+        "mcp-client-select",
+        "mcp-copy-client-config",
         "mcp-revoke-client-cursor-1",
         "mcp-clear-audit",
     ] {
@@ -6673,8 +6672,8 @@ fn settings_mcp_s1_rail_search_controls_and_actions(cx: &mut TestAppContext) {
         Some("http://127.0.0.1:31415/mcp")
     );
 
-    let cursor_btn = cx.debug_bounds("mcp-copy-cursor").unwrap();
-    cx.simulate_click(cursor_btn.center(), Modifiers::default());
+    let copy_btn = cx.debug_bounds("mcp-copy-client-config").unwrap();
+    cx.simulate_click(copy_btn.center(), Modifiers::default());
     cx.run_until_parked();
     let cursor_text = cx
         .read_from_clipboard()
@@ -6683,8 +6682,13 @@ fn settings_mcp_s1_rail_search_controls_and_actions(cx: &mut TestAppContext) {
     assert!(cursor_text.contains("\"mcpServers\""));
     assert!(cursor_text.contains("Bearer vrg_test_token_123456"));
 
-    let codex_btn = cx.debug_bounds("mcp-copy-codex").unwrap();
-    cx.simulate_click(codex_btn.center(), Modifiers::default());
+    view.update(cx, |v, cx| {
+        v.mcp_form.selected_client = crate::pages::settings::mcp::McpClientSnippetKind::Codex;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let copy_btn = cx.debug_bounds("mcp-copy-client-config").unwrap();
+    cx.simulate_click(copy_btn.center(), Modifiers::default());
     cx.run_until_parked();
     let codex_text = cx
         .read_from_clipboard()

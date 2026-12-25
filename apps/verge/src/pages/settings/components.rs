@@ -150,6 +150,15 @@ fn render_highlighted_text(text: &SharedString, terms: &[String], cx: &App) -> A
         .into_any_element()
 }
 
+/// Softer secondary gray for row descriptions and section subtitles so titles
+/// separate cleanly from supporting copy in both Light and Dark themes.
+pub(super) fn secondary_text_color(cx: &App) -> Hsla {
+    let dark = cx.theme().is_dark();
+    cx.theme()
+        .muted_foreground
+        .opacity(if dark { 0.72 } else { 0.74 })
+}
+
 /// A settings row owns presentation only; input state stays in retained entities.
 #[derive(IntoElement, Default)]
 pub(super) struct SettingRow {
@@ -224,15 +233,16 @@ impl ParentElement for SettingRow {
 }
 impl RenderOnce for SettingRow {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let description_color = secondary_text_color(cx);
         let label_column = v_flex()
             .flex_1()
             .min_w_0()
-            .gap(px(2.))
+            .gap(px(3.))
             .child(
                 div()
                     .text_sm()
                     .line_height(px(20.))
-                    .font_medium()
+                    .font_semibold()
                     .text_color(cx.theme().foreground)
                     .child(render_highlighted_text(
                         &self.label,
@@ -244,7 +254,8 @@ impl RenderOnce for SettingRow {
                 div()
                     .text_xs()
                     .line_height(px(17.))
-                    .text_color(cx.theme().muted_foreground)
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(description_color)
                     .when(self.description_mono, |desc| {
                         desc.font_family(cx.theme().mono_font_family.clone())
                     })
@@ -292,7 +303,7 @@ impl RenderOnce for SettingRow {
             .child(
                 h_flex()
                     .min_w(px(220.))
-                    .max_w(px(320.))
+                    .max_w(px(360.))
                     .flex_shrink_0()
                     .items_center()
                     .justify_end()
@@ -501,7 +512,7 @@ impl RenderOnce for SettingsSection {
                     .pl(px(24.))
                     .pr(px(38.))
                     .py(px(14.))
-                    .gap(px(2.))
+                    .gap(px(3.))
                     .bg(cx.theme().table_head)
                     .border_b_1()
                     .border_color(border)
@@ -534,11 +545,13 @@ impl RenderOnce for SettingsSection {
                             }),
                     )
                     .when_some(self.subtitle, |header, subtitle| {
+                        let subtitle_color = secondary_text_color(cx);
                         header.child(
                             div()
                                 .text_xs()
                                 .line_height(px(17.))
-                                .text_color(cx.theme().muted_foreground)
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(subtitle_color)
                                 .child(render_highlighted_text(
                                     &subtitle,
                                     &self.highlight_terms,

@@ -7,17 +7,20 @@ use gpui_kit::component::{
     input::{Input, Textarea},
     notification::Notification,
     switch::Switch,
+    v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use super::components::{
-    SettingsSearch, SettingsSection, field, segmented_group, segmented_option,
+    SettingsSearch, SettingsSection, field, secondary_text_color, segmented_group, segmented_option,
 };
+use super::qr::{QrCode, render_qr_canvas};
 use crate::appearance::{self, metrics};
 use crate::domain::TapScopeMode;
 use crate::i18n::{self, Lang, tr};
 use crate::pages::components::status_pill;
 use crate::pages::mitm::{ca_trust_badge, semantic_pill};
+use crate::pages::selectable_text;
 use crate::tap::TapUpstreamMode;
 use crate::ui::UiAction;
 use crate::view::MainView;
@@ -79,28 +82,14 @@ pub(super) fn render(
     let (trust_label, trust_color) =
         ca_trust_badge(lang, tap_status.ca_trusted, effective_ca_path, cx);
 
-    let active_port_info = if running {
-        let proxy = tap_status
+    let active_proxy_addr = running.then(|| {
+        tap_status
             .proxy_addr
             .as_deref()
             .unwrap_or("127.0.0.1")
-            .to_owned();
-        let return_suffix = tap_status
-            .return_port
-            .map(|port| format!(" (:{port})"))
-            .unwrap_or_default();
-        let route_chain = match tap_status.config.upstream_mode {
-            TapUpstreamMode::MihomoLoopback => {
-                format!("Mihomo → Verge-Tap ({proxy}) → verge-tap-return{return_suffix}")
-            }
-            TapUpstreamMode::Direct => {
-                format!("Mihomo → Verge-Tap ({proxy}) → verge-tap-return{return_suffix} → DIRECT")
-            }
-        };
-        Some((proxy, route_chain))
-    } else {
-        None
-    };
+            .to_owned()
+    });
+    let qr_proxy_addr = active_proxy_addr.clone();
 
     let mut cert_section = SettingsSection::new()
         .id("settings-mitm-cert")
@@ -108,7 +97,8 @@ pub(super) fn render(
         .title(tr(lang, "mitm.cert.section_title"))
         .subtitle(tr(lang, "settings.mitm.cert.subtitle"));
 
-    if let Some((proxy_addr, route_chain)) = active_port_info {
+    if let Some(proxy_addr) = active_proxy_addr {
+        let copy_proxy_addr = proxy_addr.clone();
         let (status_color, status_label) = if paused {
             (cx.theme().warning, tr(lang, "mitm.status.paused"))
         } else {
@@ -118,8 +108,7 @@ pub(super) fn render(
             field()
                 .debug_id("settings-mitm-active-port")
                 .label(tr(lang, "mitm.settings.active_port_label"))
-                .description(route_chain)
-                .description_mono(true)
+                .description(tr(lang, "mitm.settings.active_port_desc"))
                 .keywords(&[
                     "mitm", "tap", "port", "proxy", "listen", "status", "端口", "监听", "转发",
                     "抓包",
@@ -127,7 +116,7 @@ pub(super) fn render(
                 .child(
                     h_flex()
                         .items_center()
-                        .gap_2()
+                        .gap_1p5()
                         .child(status_pill(status_color, status_label, cx))
                         .child(
                             div()
@@ -137,11 +126,33 @@ pub(super) fn render(
                                 .bg(cx.theme().muted)
                                 .border_1()
                                 .border_color(hairline.opacity(0.8))
-                                .font_family(mono.clone())
                                 .font_features(appearance::tabular_nums())
-                                .text_xs()
-                                .text_color(cx.theme().foreground)
-                                .child(proxy_addr),
+                                .child(
+                                    selectable_text("mitm-active-port-addr", proxy_addr)
+                                        .font_family(mono.clone())
+                                        .text_xs()
+                                        .text_color(cx.theme().foreground),
+                                ),
+                        )
+                        .child(
+                            Button::new("mitm-copy-active-port")
+                                .debug_selector(|| "mitm-copy-active-port".into())
+                                .ghost()
+                                .small()
+                                .w(control_height)
+                                .h(control_height)
+                                .icon(IconName::Copy)
+                                .accessibility_label(tr(lang, "mitm.action.copy"))
+                                .tooltip(tr(lang, "mitm.action.copy"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_proxy_addr.clone(),
+                                    ));
+                                    window.push_notification(
+                                        Notification::success(tr(this.lang(), "common.copied")),
+                                        cx,
+                                    );
+                                })),
                         ),
                 ),
         );
@@ -295,6 +306,7 @@ pub(super) fn render(
         );
     }
 
+    let qr_cert_url = cert_download_url.clone();
     cert_section = cert_section.row(
         field()
             .debug_id("settings-mitm-mobile-ca")
@@ -306,11 +318,15 @@ pub(super) fn render(
                 "ios",
                 "android",
                 "lan",
+                "qr",
+                "qrcode",
                 "tap.local",
                 "ca.crt",
                 "手机",
                 "移动",
                 "局域网",
+                "二维码",
+                "扫码",
                 "证书",
             ])
             .child(
@@ -318,7 +334,7 @@ pub(super) fn render(
                     .w_full()
                     .justify_end()
                     .items_center()
-                    .gap_2()
+                    .gap_1p5()
                     .child(
                         div()
                             .min_w_0()
@@ -335,13 +351,33 @@ pub(super) fn render(
                             .child(cert_download_url),
                     )
                     .child(
+                        Button::new("mitm-show-cert-qr")
+                            .debug_selector(|| "mitm-show-cert-qr".into())
+                            .outline()
+                            .small()
+                            .h(control_height)
+                            .icon(IconName::LayoutDashboard)
+                            .label(tr(lang, "mitm.cert.qr_button"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                open_cert_qr_dialog(
+                                    this.lang(),
+                                    qr_cert_url.clone(),
+                                    qr_proxy_addr.clone(),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
                         Button::new("mitm-copy-cert-url")
                             .debug_selector(|| "mitm-copy-cert-url".into())
                             .outline()
                             .small()
+                            .w(control_height)
                             .h(control_height)
                             .icon(IconName::Copy)
-                            .label(tr(lang, "mitm.action.copy"))
+                            .accessibility_label(tr(lang, "mitm.action.copy"))
+                            .tooltip(tr(lang, "mitm.action.copy"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                     copy_cert_url.clone(),
@@ -627,4 +663,107 @@ fn prompt_and_export_ca(cx: &mut Context<MainView>) {
         Ok(Ok(None)) | Err(_) => {}
     })
     .detach();
+}
+
+fn open_cert_qr_dialog(
+    lang: Lang,
+    cert_url: String,
+    proxy_addr: Option<String>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let encoded_qr = QrCode::encode_str(&cert_url);
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let mono = cx.theme().mono_font_family.clone();
+        let copy_url = cert_url.clone();
+        let url_display = cert_url.clone();
+        let secondary = secondary_text_color(cx);
+
+        let mut body = v_flex().w_full().items_center().gap_3();
+        if let Some(qr) = encoded_qr.clone() {
+            body = body.child(
+                div()
+                    .debug_selector(|| "mitm-cert-qr-canvas".into())
+                    .p(px(8.))
+                    .rounded(px(12.))
+                    .bg(rgb(0xffffff))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(render_qr_canvas(qr, px(216.))),
+            );
+        }
+        body = body.child(
+            div()
+                .w_full()
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(8.))
+                .bg(cx.theme().muted)
+                .border_1()
+                .border_color(cx.theme().border.opacity(0.8))
+                .flex()
+                .justify_center()
+                .child(
+                    selectable_text("mitm-qr-dialog-url", url_display)
+                        .font_family(mono.clone())
+                        .text_xs()
+                        .text_color(cx.theme().foreground),
+                ),
+        );
+        if let Some(addr) = proxy_addr.as_deref() {
+            body = body.child(
+                div()
+                    .font_family(mono)
+                    .font_features(appearance::tabular_nums())
+                    .text_xs()
+                    .text_color(secondary)
+                    .child(i18n::fmt(
+                        lang,
+                        "mitm.cert.qr_dialog.proxy_hint",
+                        &[("addr", addr)],
+                    )),
+            );
+        }
+        body = body.child(
+            div()
+                .text_xs()
+                .line_height(px(17.))
+                .text_color(secondary)
+                .text_center()
+                .child(tr(lang, "mitm.cert.qr_dialog.hint")),
+        );
+
+        dialog
+            .title(tr(lang, "mitm.cert.qr_dialog.title"))
+            .width(px(360.))
+            .child(body)
+            .footer(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("mitm-qr-dialog-copy")
+                            .debug_selector(|| "mitm-qr-dialog-copy".into())
+                            .outline()
+                            .icon(IconName::Copy)
+                            .label(tr(lang, "mitm.action.copy"))
+                            .on_click(move |_, window, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                                window.push_notification(
+                                    Notification::success(tr(lang, "common.copied")),
+                                    cx,
+                                );
+                            }),
+                    )
+                    .child(
+                        Button::new("mitm-qr-dialog-close")
+                            .debug_selector(|| "mitm-qr-dialog-close".into())
+                            .primary()
+                            .label(tr(lang, "mitm.cert.qr_dialog.close"))
+                            .on_click(|_, window, cx| {
+                                window.close_dialog(cx);
+                            }),
+                    ),
+            )
+    });
 }
