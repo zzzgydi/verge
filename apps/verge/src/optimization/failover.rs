@@ -187,25 +187,47 @@ pub(crate) fn resolve_target_groups<'a>(
     mode: RunMode,
     policy: &FailoverPolicy,
     preferred_groups: &[String],
+    active_rule_targets: Option<&[String]>,
 ) -> Vec<&'a ProxyGroup> {
     if mode == RunMode::Direct {
         return Vec::new();
     }
+    fn push_unique<'a>(resolved: &mut Vec<&'a ProxyGroup>, group: &'a ProxyGroup) {
+        if !resolved.iter().any(|existing| existing.name == group.name) {
+            resolved.push(group);
+        }
+    }
+
+    let mut resolved: Vec<&'a ProxyGroup> = Vec::new();
     if !policy.target_groups.is_empty() {
-        return policy
-            .target_groups
-            .iter()
-            .filter_map(|name| checks::selected_group(proxies, name))
-            .collect();
+        for name in &policy.target_groups {
+            if let Some(group) = checks::resolve_active_selector_on_chain(proxies, name) {
+                push_unique(&mut resolved, group);
+            }
+        }
+        return resolved;
     }
     if mode == RunMode::Global {
-        return checks::selected_group(proxies, "GLOBAL")
+        return checks::resolve_active_selector_on_chain(proxies, "GLOBAL")
             .into_iter()
             .collect();
     }
+    if let Some(rule_targets) = active_rule_targets {
+        for target in rule_targets {
+            if target != "GLOBAL"
+                && let Some(group) = checks::resolve_active_selector_on_chain(proxies, target)
+            {
+                push_unique(&mut resolved, group);
+                if resolved.len() >= MAX_TARGET_GROUPS {
+                    break;
+                }
+            }
+        }
+        return resolved;
+    }
     for name in preferred_groups {
         if name != "GLOBAL"
-            && let Some(group) = checks::selected_group(proxies, name)
+            && let Some(group) = checks::resolve_active_selector_on_chain(proxies, name)
         {
             return vec![group];
         }
@@ -245,6 +267,7 @@ pub(crate) fn evaluate_failover_cycle<T: ControllerTransport>(
     now_ts: u64,
     profile_id: Option<String>,
     preferred_groups: &[String],
+    active_rule_targets: Option<&[String]>,
     tailscale_exit_nodes: &HashMap<String, bool>,
     baseline_fn: impl Fn(&ProxySnapshot, RunMode) -> Result<String, AppError>,
     mut intent_fn: impl FnMut() -> Result<(), AppError>,
@@ -258,14 +281,19 @@ pub(crate) fn evaluate_failover_cycle<T: ControllerTransport>(
     let mut proxies = client.proxy_groups()?;
     apply_tailscale_exit_nodes(&mut proxies, tailscale_exit_nodes);
     let baseline = baseline_fn(&proxies, mode)?;
-    let targets: Vec<(String, String, Vec<String>)> =
-        resolve_target_groups(&proxies, mode, policy, preferred_groups)
-            .into_iter()
-            .filter_map(|group| {
-                let active = group.selected.clone()?;
-                Some((group.name.clone(), active, group.members.clone()))
-            })
-            .collect();
+    let targets: Vec<(String, String, Vec<String>)> = resolve_target_groups(
+        &proxies,
+        mode,
+        policy,
+        preferred_groups,
+        active_rule_targets,
+    )
+    .into_iter()
+    .filter_map(|group| {
+        let active = group.selected.clone()?;
+        Some((group.name.clone(), active, group.members.clone()))
+    })
+    .collect();
 
     for (group_name, active_node, members) in targets {
         if cancel.load(Ordering::Relaxed) || Instant::now() + Duration::from_secs(5) > deadline {
@@ -500,6 +528,7 @@ mod tests {
             1_000,
             Some("prof-1".into()),
             &[],
+            None,
             &HashMap::new(),
             fake_baseline,
             || Ok(()),
@@ -529,6 +558,7 @@ mod tests {
                 1_030,
                 Some("prof-1".into()),
                 &[],
+                None,
                 &HashMap::new(),
                 fake_baseline,
                 || Ok(()),
@@ -546,6 +576,7 @@ mod tests {
                 1_060,
                 Some("prof-1".into()),
                 &[],
+                None,
                 &HashMap::new(),
                 fake_baseline,
                 || Ok(()),
@@ -580,6 +611,7 @@ mod tests {
             1_090,
             Some("prof-1".into()),
             &[],
+            None,
             &HashMap::new(),
             fake_baseline,
             || Ok(()),
@@ -616,6 +648,7 @@ mod tests {
                     ts,
                     Some("prof-1".into()),
                     &[],
+                    None,
                     &HashMap::new(),
                     fake_baseline,
                     || Ok(()),
@@ -678,6 +711,7 @@ mod tests {
             2_000,
             Some("prof-1".into()),
             &[],
+            None,
             &HashMap::new(),
             fake_baseline,
             || Ok(()),
@@ -722,7 +756,7 @@ mod tests {
             cooldown_secs: 300,
         };
         assert!(
-            resolve_target_groups(&proxies, RunMode::Global, &policy, &[]).is_empty(),
+            resolve_target_groups(&proxies, RunMode::Global, &policy, &[], None).is_empty(),
             "GLOBAL selecting a tailnet-only Tailscale outbound must not be probed by failover"
         );
 
@@ -732,7 +766,7 @@ mod tests {
             .unwrap()
             .tailscale_exit_node = Some(true);
         assert_eq!(
-            resolve_target_groups(&proxies, RunMode::Global, &policy, &[]).len(),
+            resolve_target_groups(&proxies, RunMode::Global, &policy, &[], None).len(),
             1,
             "GLOBAL selecting a Tailscale outbound with an exit node remains eligible"
         );
@@ -778,7 +812,7 @@ mod tests {
             cooldown_secs: 300,
         };
         let preferred = vec!["PROXY".to_owned(), "Apple".to_owned()];
-        let resolved = resolve_target_groups(&proxies, RunMode::Rule, &policy, &preferred);
+        let resolved = resolve_target_groups(&proxies, RunMode::Rule, &policy, &preferred, None);
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].name, "PROXY");
     }

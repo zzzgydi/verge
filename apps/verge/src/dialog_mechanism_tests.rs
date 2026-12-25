@@ -424,15 +424,34 @@ fn optimization_overview_buttons_and_sheet_work_in_both_themes(cx: &mut TestAppC
         });
     });
     cx.run_until_parked();
-    let settings = cx.debug_bounds("health-subview-settings").unwrap();
-    cx.simulate_click(settings.center(), gpui_kit::Modifiers::default());
+    let history = cx.debug_bounds("health-subview-history").unwrap();
+    cx.simulate_click(history.center(), gpui_kit::Modifiers::default());
     cx.run_until_parked();
     assert!(
         cx.debug_bounds("health-primary").is_none(),
-        "preferences are not mixed into results"
+        "history subview is not mixed into results"
     );
     let back = cx.debug_bounds("health-subview-back").unwrap();
     cx.simulate_click(back.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let open_settings = cx.debug_bounds("health-open-settings").unwrap();
+    cx.simulate_click(open_settings.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(!sheet_content_is_visible(window));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.state.page, Page::Settings);
+            assert_eq!(
+                view.settings_category,
+                crate::pages::settings::SettingsCategory::Automation
+            );
+        });
+    });
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.open_optimization(false, window, cx);
+        });
+    });
     cx.run_until_parked();
     let primary = cx.debug_bounds("health-primary").unwrap();
     cx.simulate_click(primary.center(), gpui_kit::Modifiers::default());

@@ -44,6 +44,7 @@ pub enum Command {
     AllowProbesAndCheck,
     ConfigureFailover { policy: FailoverPolicy },
     RevertFailover { event_id: String },
+    ClearFailoverHistory,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

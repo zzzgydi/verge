@@ -95,7 +95,7 @@ fn comparison_does_not_guess_a_group_or_reuse_another_reports_choice(cx: &mut Te
 }
 
 #[gpui_kit::test]
-fn failed_preferences_show_errors_and_a_sole_report_can_be_cleared(cx: &mut TestAppContext) {
+fn settings_link_navigates_to_automation_and_sole_report_can_be_cleared(cx: &mut TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         cx.set_reduce_motion(true);
@@ -113,6 +113,7 @@ fn failed_preferences_show_errors_and_a_sole_report_can_be_cleared(cx: &mut Test
                 id: 1,
                 ..Default::default()
             });
+            v.state.optimization.error = Some("optimization.storage_failed".into());
         });
         *slot.borrow_mut() = Some(view.clone());
         let root = Root::new(view.clone(), window, cx);
@@ -124,40 +125,8 @@ fn failed_preferences_show_errors_and_a_sole_report_can_be_cleared(cx: &mut Test
     let view = holder.borrow().clone().unwrap();
     cx.simulate_resize(size(px(960.), px(640.)));
     cx.run_until_parked();
-    let settings = cx.debug_bounds("health-subview-settings").unwrap();
-    cx.simulate_click(settings.center(), Modifiers::default());
-    cx.run_until_parked();
-    let enable = cx.debug_bounds("health-observe").unwrap();
-    cx.simulate_click(enable.center(), Modifiers::default());
-    cx.run_until_parked();
-    assert!(
-        cx.debug_bounds("health-subview-back").is_some(),
-        "toggling a setting stays inside the settings subview"
-    );
-    let request = rx.try_recv().unwrap();
-    assert!(matches!(
-        request.request,
-        UiRequest::Optimization(Command::Configure { observe: true, .. })
-    ));
-    cx.update(|window, cx| {
-        view.update(cx, |v, cx| {
-            v.state
-                .apply_response_envelope(UiResponseEnvelope::for_request(
-                    &request,
-                    UiResponse::Optimization {
-                        command: Command::Configure { observe: true },
-                        result: Err(crate::optimization::error("optimization.storage_failed")),
-                    },
-                ));
-            v.sync_form_inputs(window, cx);
-        })
-    });
-    cx.run_until_parked();
+
     assert!(cx.debug_bounds("health-operation-error").is_some());
-    assert!(!cx.update(|_, cx| view.read(cx).state.optimization.observe));
-    let back = cx.debug_bounds("health-subview-back").unwrap();
-    cx.simulate_click(back.center(), Modifiers::default());
-    cx.run_until_parked();
     let history = cx.debug_bounds("health-subview-history").unwrap();
     cx.simulate_click(history.center(), Modifiers::default());
     cx.run_until_parked();
@@ -189,6 +158,21 @@ fn failed_preferences_show_errors_and_a_sole_report_can_be_cleared(cx: &mut Test
     cx.run_until_parked();
     assert!(cx.debug_bounds("health-clear").is_none());
     assert!(cx.debug_bounds("health-operation-error").is_none());
+
+    let back = cx.debug_bounds("health-subview-back").unwrap();
+    cx.simulate_click(back.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    // Clicking Settings closes the overlay and jumps straight to Settings -> Automation.
+    let settings = cx.debug_bounds("health-open-settings").unwrap();
+    cx.simulate_click(settings.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("optimization-floating-card").is_none());
+    assert_eq!(cx.read_entity(&view, |v, _| v.state.page), Page::Settings);
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.settings_category),
+        crate::pages::settings::SettingsCategory::Automation
+    );
 }
 
 #[gpui_kit::test]
@@ -740,11 +724,30 @@ fn unified_topbar_aligns_history_settings_and_close_on_one_row(cx: &mut TestAppC
     });
     cx.run_until_parked();
 
+    assert!(
+        cx.debug_bounds("health-last-check-time").is_none(),
+        "timestamp badge next to Network Doctor title must be removed"
+    );
     let history = cx.debug_bounds("health-subview-history").unwrap();
-    let settings = cx.debug_bounds("health-subview-settings").unwrap();
+    let settings = cx.debug_bounds("health-open-settings").unwrap();
     let close = cx.debug_bounds("optimization-close").unwrap();
     assert!((history.center().y - close.center().y).abs() < px(3.));
     assert!((settings.center().y - close.center().y).abs() < px(3.));
+
+    let status_pill = cx
+        .debug_bounds("health-status-pill")
+        .expect("inline status pill must render");
+    let headline = cx
+        .debug_bounds("health-headline-title")
+        .expect("inline headline must render");
+    assert!(
+        status_pill.right() <= headline.left(),
+        "status badge ({status_pill:?}) must sit inline to the left of headline ({headline:?})"
+    );
+    assert!(
+        (status_pill.center().y - headline.center().y).abs() < px(14.),
+        "status badge and headline must share the same horizontal row"
+    );
 
     let primary_label = cx.debug_bounds("health-primary-label").unwrap();
     let primary_icon = cx.debug_bounds("health-primary-icon").unwrap();
@@ -845,17 +848,6 @@ fn subview_transitions_refocus_overlay_so_focus_trap_and_escape_keep_working(
     cx.simulate_click(back.center(), Modifiers::default());
     cx.run_until_parked();
     assert_focus_trapped(cx, "returning from History subview");
-
-    // Main -> Settings -> Main
-    let settings = cx.debug_bounds("health-subview-settings").unwrap();
-    cx.simulate_click(settings.center(), Modifiers::default());
-    cx.run_until_parked();
-    assert_focus_trapped(cx, "entering Settings subview");
-
-    let back = cx.debug_bounds("health-subview-back").unwrap();
-    cx.simulate_click(back.center(), Modifiers::default());
-    cx.run_until_parked();
-    assert_focus_trapped(cx, "returning from Settings subview");
 
     // Main -> inline Compare subview (unmounts health-open-compare button) -> Escape closes card.
     let compare = cx.debug_bounds("health-open-compare").unwrap();

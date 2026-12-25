@@ -16,7 +16,6 @@ use gpui_kit::component::{
     h_flex,
     scroll::ScrollableElement as _,
     spinner::Spinner,
-    switch::Switch,
     tooltip::Tooltip,
     v_flex,
 };
@@ -406,7 +405,6 @@ enum SubView {
     #[default]
     Main,
     History,
-    Settings,
 }
 
 pub struct Panel {
@@ -425,7 +423,6 @@ pub struct Panel {
     selected_history: Option<u64>,
     main_scroll: ScrollHandle,
     history_scroll: ScrollHandle,
-    settings_scroll: ScrollHandle,
 }
 
 impl Default for Panel {
@@ -446,7 +443,6 @@ impl Default for Panel {
             selected_history: None,
             main_scroll: ScrollHandle::new(),
             history_scroll: ScrollHandle::new(),
-            settings_scroll: ScrollHandle::new(),
         }
     }
 }
@@ -571,6 +567,21 @@ impl Panel {
                     } else {
                         view.navigate(page, cx);
                     }
+                    view.restore_root_focus(window, cx);
+                });
+            });
+        }
+    }
+
+    fn navigate_to_automation_settings(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.view.clone() {
+            window.defer(cx, move |window, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    view.close_optimization(window, cx);
+                    view.navigate_to_settings_category(
+                        crate::pages::settings::SettingsCategory::Automation,
+                        cx,
+                    );
                     view.restore_root_focus(window, cx);
                 });
             });
@@ -729,22 +740,6 @@ fn time_label(timestamp: u64) -> String {
         .unwrap_or_default()
 }
 
-fn compact_time_label(timestamp: u64) -> String {
-    if timestamp == 0 {
-        return String::new();
-    }
-    chrono::DateTime::from_timestamp(timestamp as i64, 0)
-        .map(|t| {
-            let local = t.with_timezone(&chrono::Local);
-            if local.date_naive() == chrono::Local::now().date_naive() {
-                local.format("%H:%M").to_string()
-            } else {
-                local.format("%m-%d %H:%M").to_string()
-            }
-        })
-        .unwrap_or_default()
-}
-
 fn hero_summary(lang: Lang, snapshot: &Snapshot, verdict: &Verdict, pending_start: bool) -> String {
     if pending_start {
         return tr(lang, "health.starting_detail").to_owned();
@@ -798,12 +793,10 @@ impl Render for Panel {
         let body = match self.subview {
             SubView::Main => self.main_view(cx),
             SubView::History => self.history(cx),
-            SubView::Settings => self.settings(cx),
         };
         let scroll = match self.subview {
             SubView::Main => &self.main_scroll,
             SubView::History => &self.history_scroll,
-            SubView::Settings => &self.settings_scroll,
         };
         root.child(
             v_flex()
@@ -811,7 +804,6 @@ impl Render for Panel {
                 .min_h_0()
                 .id(match self.subview {
                     SubView::Main => "health-results",
-                    SubView::Settings => "health-settings",
                     SubView::History => "health-history",
                 })
                 .debug_selector(|| "optimization-scroll-viewport".into())
@@ -855,23 +847,13 @@ impl Panel {
 
         match self.subview {
             SubView::Main => {
-                let compact_time = self
-                    .snapshot
-                    .report
-                    .as_ref()
-                    .map(|report| {
-                        let compact = compact_time_label(report.captured_at);
-                        let full = time_label(report.captured_at);
-                        (compact, full)
-                    })
-                    .filter(|(compact, _)| !compact.is_empty());
                 let history_count = self.snapshot.history.len().to_string();
                 let history_label = i18n::fmt(
                     lang,
                     "health.history_count",
                     &[("count", history_count.as_str())],
                 );
-                let mut left = h_flex().min_w_0().items_center().gap_2().child(
+                let left = h_flex().min_w_0().items_center().gap_2().child(
                     div()
                         .min_w_0()
                         .truncate()
@@ -880,24 +862,6 @@ impl Panel {
                         .text_color(cx.theme().foreground)
                         .child(tr(lang, "health.title")),
                 );
-                if let Some((compact, full)) = compact_time {
-                    let tip = i18n::fmt(lang, "health.last_check_at", &[("time", full.as_str())]);
-                    left = left.child(
-                        div()
-                            .id("health-last-check-time")
-                            .flex_shrink_0()
-                            .px(px(6.))
-                            .py(px(1.5))
-                            .rounded(px(5.))
-                            .bg(cx.theme().muted.opacity(if dark { 0.9 } else { 0.85 }))
-                            .text_size(px(11.))
-                            .line_height(px(14.))
-                            .font_features(appearance::tabular_nums())
-                            .text_color(cx.theme().muted_foreground)
-                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                            .child(compact),
-                    );
-                }
 
                 let mut right = h_flex()
                     .gap_1()
@@ -914,13 +878,14 @@ impl Panel {
                             })),
                     )
                     .child(
-                        Button::new("health-subview-settings")
-                            .debug_selector(|| "health-subview-settings".into())
+                        Button::new("health-open-settings")
+                            .debug_selector(|| "health-open-settings".into())
                             .label(tr(lang, "health.settings_btn"))
+                            .tooltip(tr(lang, "health.open_settings_tooltip"))
                             .xsmall()
                             .ghost()
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.set_subview(SubView::Settings, window, cx);
+                                this.navigate_to_automation_settings(window, cx);
                             })),
                     );
                 if let Some(close_btn) = close_button {
@@ -936,12 +901,8 @@ impl Panel {
                 }
                 bar.child(left).child(right)
             }
-            SubView::History | SubView::Settings => {
-                let subview_title = match self.subview {
-                    SubView::History => tr(lang, "health.tab_history"),
-                    SubView::Settings => tr(lang, "health.tab_settings"),
-                    SubView::Main => "",
-                };
+            SubView::History => {
+                let subview_title = tr(lang, "health.tab_history");
                 let left = h_flex()
                     .min_w_0()
                     .items_center()
@@ -1096,46 +1057,56 @@ impl Panel {
             hero = hero.child(strip);
         }
 
-        hero = hero.child(
-            h_flex().items_center().justify_between().gap_2().child(
-                h_flex()
-                    .items_center()
-                    .gap_1p5()
-                    .px(px(8.))
-                    .py(px(2.5))
-                    .rounded_full()
-                    .bg(accent.opacity(if dark { 0.18 } else { 0.11 }))
-                    .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(accent))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .line_height(px(14.))
-                            .font_semibold()
-                            .text_color(accent)
-                            .child(tr(lang, visual_state.label_key())),
-                    ),
-            ),
-        );
+        let status_pill = h_flex()
+            .debug_selector(|| "health-status-pill".into())
+            .flex_shrink_0()
+            .items_center()
+            .gap_1p5()
+            .px(px(8.))
+            .py(px(2.5))
+            .rounded_full()
+            .bg(accent.opacity(if dark { 0.18 } else { 0.11 }))
+            .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(accent))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .line_height(px(14.))
+                    .font_semibold()
+                    .whitespace_nowrap()
+                    .text_color(accent)
+                    .child(tr(lang, visual_state.label_key())),
+            );
 
         hero = hero.child(
             v_flex()
-                .gap_1()
+                .gap_1p5()
                 .min_w_0()
                 .child(
-                    div()
-                        .text_size(px(16.))
-                        .line_height(px(22.))
-                        .font_semibold()
-                        .whitespace_normal()
-                        .text_color(cx.theme().foreground)
-                        .child(tr(
-                            lang,
-                            if pending_start {
-                                "health.starting"
-                            } else {
-                                verdict.title
-                            },
-                        )),
+                    h_flex()
+                        .debug_selector(|| "health-headline-row".into())
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(status_pill)
+                        .child(
+                            div()
+                                .debug_selector(|| "health-headline-title".into())
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(15.))
+                                .line_height(px(21.))
+                                .font_semibold()
+                                .whitespace_normal()
+                                .text_color(cx.theme().foreground)
+                                .child(tr(
+                                    lang,
+                                    if pending_start {
+                                        "health.starting"
+                                    } else {
+                                        verdict.title
+                                    },
+                                )),
+                        ),
                 )
                 .child(note(summary_text, cx)),
         );

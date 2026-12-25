@@ -179,6 +179,200 @@ pub(super) fn selected_group<'a>(
     })
 }
 
+pub(super) fn load_active_yaml(profiles: &FileProfileStore) -> Option<serde_yaml::Value> {
+    if let Ok(bytes) = profiles.runtime_bytes()
+        && let Ok(yaml) = serde_yaml::from_slice::<serde_yaml::Value>(&bytes)
+    {
+        return Some(yaml);
+    }
+    let id = profiles.selected()?;
+    let merged = profiles.merged_yaml(id).ok()?;
+    serde_yaml::from_str::<serde_yaml::Value>(&merged).ok()
+}
+
+fn split_rule_top_level(line: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(line[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(line[start..].trim());
+    parts
+}
+
+/// Extract proxy/group targets referenced by active routing rules in `yaml`.
+/// Prioritizes the `MATCH`/`FINAL` default route target first, followed by other
+/// rule-referenced targets (including reachable `sub-rules`) in declaration order.
+pub(super) fn ordered_rule_targets(yaml: &serde_yaml::Value) -> Vec<String> {
+    let mut match_target: Option<String> = None;
+    let mut others: Vec<String> = Vec::new();
+    let mut pending_sub_rules = std::collections::VecDeque::new();
+    let mut visited_sub_rules = std::collections::HashSet::new();
+
+    let parse_rule_line =
+        |line: &str,
+         match_target: &mut Option<String>,
+         others: &mut Vec<String>,
+         pending_sub_rules: &mut std::collections::VecDeque<String>| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                return;
+            }
+            let parts = split_rule_top_level(trimmed);
+            if parts.len() >= 2
+                && (parts[0].eq_ignore_ascii_case("MATCH")
+                    || parts[0].eq_ignore_ascii_case("FINAL"))
+            {
+                if !parts[1].is_empty() {
+                    let target = parts[1].to_owned();
+                    if match_target.is_none() {
+                        *match_target = Some(target);
+                    } else if !others.contains(&target) {
+                        others.push(target);
+                    }
+                }
+            } else if parts.len() >= 3 && parts[0].eq_ignore_ascii_case("SUB-RULE") {
+                if !parts[2].is_empty() {
+                    pending_sub_rules.push_back(parts[2].to_owned());
+                }
+            } else if parts.len() >= 3 && !parts[2].is_empty() {
+                let target = parts[2].to_owned();
+                if !others.contains(&target) {
+                    others.push(target);
+                }
+            }
+        };
+
+    if let Some(rules) = yaml.get("rules").and_then(serde_yaml::Value::as_sequence) {
+        for item in rules {
+            if let Some(line) = item.as_str() {
+                parse_rule_line(line, &mut match_target, &mut others, &mut pending_sub_rules);
+            }
+        }
+    }
+
+    while let Some(sub_name) = pending_sub_rules.pop_front() {
+        if !visited_sub_rules.insert(sub_name.clone()) {
+            continue;
+        }
+        if let Some(sub_rules) = yaml
+            .get("sub-rules")
+            .and_then(serde_yaml::Value::as_mapping)
+            .and_then(|map| map.get(serde_yaml::Value::String(sub_name)))
+            .and_then(serde_yaml::Value::as_sequence)
+        {
+            for item in sub_rules {
+                if let Some(line) = item.as_str() {
+                    parse_rule_line(line, &mut match_target, &mut others, &mut pending_sub_rules);
+                }
+            }
+        }
+    }
+
+    let mut ordered = Vec::new();
+    if let Some(primary) = match_target {
+        ordered.push(primary);
+    }
+    for target in others {
+        if !ordered.contains(&target) {
+            ordered.push(target);
+        }
+    }
+    ordered
+}
+
+/// Follow a proxy group's currently selected chain (cycle-guarded) and return the
+/// active Selector group whose currently selected member is an eligible leaf proxy.
+pub(super) fn resolve_active_selector_on_chain<'a>(
+    snapshot: &'a ProxySnapshot,
+    start: &str,
+) -> Option<&'a ProxyGroup> {
+    let mut current = start;
+    let mut visited = std::collections::HashSet::new();
+    loop {
+        if !visited.insert(current) || visited.len() > 16 {
+            return None;
+        }
+        if let Some(group) = selected_group(snapshot, current) {
+            return Some(group);
+        }
+        let group = snapshot.groups.iter().find(|g| g.name == current)?;
+        let next = group.selected.as_deref()?;
+        if !snapshot.groups.iter().any(|g| g.name == next) {
+            return None;
+        }
+        current = next;
+    }
+}
+
+/// Resolve active / rule-referenced leaf proxy nodes to probe for Network Doctor.
+///
+/// Unused / unreferenced proxy groups (not referenced by active routing rules,
+/// not on the active primary selected chain, and not explicitly configured in
+/// `explicit_target_groups`) are excluded so their unreachable nodes never cause
+/// false-positive Abnormal verdicts.
+pub(super) fn active_probe_nodes(
+    proxies: &ProxySnapshot,
+    mode: RunMode,
+    active_yaml: Option<&serde_yaml::Value>,
+    explicit_target_groups: &[String],
+) -> Vec<String> {
+    if mode == RunMode::Direct {
+        return Vec::new();
+    }
+    fn push_leaf(proxies: &ProxySnapshot, nodes: &mut Vec<String>, target: &str) {
+        if let Some(node) = leaf(proxies, target)
+            && !nodes.contains(&node)
+        {
+            nodes.push(node);
+        }
+    }
+
+    let mut nodes = Vec::new();
+    if mode == RunMode::Global {
+        push_leaf(proxies, &mut nodes, "GLOBAL");
+        for group in explicit_target_groups {
+            push_leaf(proxies, &mut nodes, group);
+        }
+        return nodes;
+    }
+    let rule_targets = active_yaml.map(ordered_rule_targets).unwrap_or_default();
+    if !rule_targets.is_empty() {
+        for target in &rule_targets {
+            if target != "GLOBAL" {
+                push_leaf(proxies, &mut nodes, target);
+            }
+        }
+        for group in explicit_target_groups {
+            if group != "GLOBAL" {
+                push_leaf(proxies, &mut nodes, group);
+            }
+        }
+        return nodes;
+    }
+    for group in explicit_target_groups {
+        if group != "GLOBAL" {
+            push_leaf(proxies, &mut nodes, group);
+        }
+    }
+    for g in &proxies.groups {
+        if g.name == "GLOBAL" {
+            continue;
+        }
+        push_leaf(proxies, &mut nodes, &g.name);
+    }
+    nodes
+}
+
 pub(super) struct Pending {
     pub plan: Plan,
     pub baseline: String,
@@ -320,6 +514,18 @@ pub(super) fn check(
     id: u64,
     group: Option<&str>,
     background: bool,
+    cancel: &AtomicBool,
+    publish: impl Fn(&Report),
+) -> Result<CheckResult, AppError> {
+    check_with_targets(context, id, group, background, &[], cancel, publish)
+}
+
+pub(super) fn check_with_targets(
+    context: &Context,
+    id: u64,
+    group: Option<&str>,
+    background: bool,
+    explicit_target_groups: &[String],
     cancel: &AtomicBool,
     publish: impl Fn(&Report),
 ) -> Result<CheckResult, AppError> {
@@ -523,20 +729,12 @@ pub(super) fn check(
         } else if mode == RunMode::Direct {
             finding(&mut report, "direct_mode", Severity::Notice, "");
         } else {
-            let mut nodes = Vec::new();
-            for g in &proxies.groups {
-                if mode == RunMode::Global && g.name != "GLOBAL" {
-                    continue;
-                }
-                if mode == RunMode::Rule && g.name == "GLOBAL" {
-                    continue;
-                }
-                if let Some(node) = leaf(&proxies, &g.name)
-                    && !nodes.contains(&node)
-                {
-                    nodes.push(node);
-                }
-            }
+            let active_yaml = runtime_yaml
+                .as_ref()
+                .cloned()
+                .or_else(|| load_active_yaml(&context.profiles));
+            let nodes =
+                active_probe_nodes(&proxies, mode, active_yaml.as_ref(), explicit_target_groups);
             if nodes.is_empty() {
                 finding(&mut report, "routes", Severity::Unknown, "");
             }

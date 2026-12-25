@@ -5,7 +5,7 @@ use crate::{
         NetworkSceneStatus, RunMode,
     },
     i18n::{self, Lang, tr},
-    optimization::{Command as OptCommand, MAX_TARGET_GROUPS},
+    optimization::{Command as OptCommand, FailoverEvent, MAX_TARGET_GROUPS},
     ui::UiAction,
     view::MainView,
 };
@@ -168,6 +168,39 @@ fn toggle_failover_target_group(target_groups: &[String], group_name: &str) -> V
         next.push(group_name.to_owned());
     }
     next
+}
+
+fn partition_failover_history(events: &[FailoverEvent]) -> (Vec<&FailoverEvent>, usize) {
+    let active: Vec<&FailoverEvent> = events.iter().filter(|event| !event.reverted).collect();
+    let reverted = events.len().saturating_sub(active.len());
+    (active, reverted)
+}
+
+fn failover_history_summary(lang: Lang, active: usize, reverted: usize) -> String {
+    let active_str = active.to_string();
+    let reverted_str = reverted.to_string();
+    if active > 0 && reverted > 0 {
+        i18n::fmt(
+            lang,
+            "settings.automation.failover.history_summary_mixed",
+            &[
+                ("active", active_str.as_str()),
+                ("reverted", reverted_str.as_str()),
+            ],
+        )
+    } else if active > 0 {
+        i18n::fmt(
+            lang,
+            "settings.automation.failover.history_summary_active",
+            &[("active", active_str.as_str())],
+        )
+    } else {
+        i18n::fmt(
+            lang,
+            "settings.automation.failover.history_summary_reverted",
+            &[("reverted", reverted_str.as_str())],
+        )
+    }
 }
 
 pub(super) fn render(
@@ -407,8 +440,35 @@ pub(super) fn render(
         );
     }
     if !opt.failover_history.is_empty() {
-        failover_section =
-            failover_section.rows(opt.failover_history.iter().take(5).map(|event| {
+        let (active_events, reverted_count) = partition_failover_history(&opt.failover_history);
+        failover_section = failover_section
+            .row(
+                field()
+                    .debug_id("settings-failover-history-header")
+                    .label(tr(lang, "settings.automation.failover.history_title"))
+                    .description(failover_history_summary(
+                        lang,
+                        active_events.len(),
+                        reverted_count,
+                    ))
+                    .keywords(&["failover", "history", "clear", "清空", "记录"])
+                    .child(
+                        Button::new("failover-clear-history")
+                            .debug_selector(|| "failover-clear-history".into())
+                            .label(tr(lang, "settings.automation.failover.clear_history"))
+                            .small()
+                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .outline()
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch(
+                                    UiAction::Optimization(OptCommand::ClearFailoverHistory),
+                                    cx,
+                                );
+                            })),
+                    ),
+            )
+            .rows(active_events.into_iter().take(5).map(|event| {
                 let event_id = event.id.clone();
                 let label = format!("{}: {} → {}", event.group, event.previous, event.selected);
                 field()
@@ -417,18 +477,11 @@ pub(super) fn render(
                     .keywords(&["failover", "history", "revert"])
                     .child(
                         Button::new(SharedString::from(format!("failover-revert-{}", event.id)))
-                            .label(tr(
-                                lang,
-                                if event.reverted {
-                                    "settings.automation.failover.reverted"
-                                } else {
-                                    "settings.automation.failover.revert"
-                                },
-                            ))
+                            .label(tr(lang, "settings.automation.failover.revert"))
                             .small()
                             .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                             .outline()
-                            .disabled(busy || event.reverted)
+                            .disabled(busy)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.dispatch(
                                     UiAction::Optimization(OptCommand::RevertFailover {
@@ -564,7 +617,83 @@ pub(super) fn render(
         },
     ));
 
-    vec![failover_section, scenes_section]
+    let active_probes = opt.active_probes;
+    let observe = opt.observe;
+    let doctor_section = SettingsSection::new()
+        .id("settings-automation-doctor")
+        .category(tr(lang, "settings.group.automation"))
+        .title(tr(lang, "settings.automation.doctor.title"))
+        .subtitle(tr(lang, "settings.automation.doctor.subtitle"))
+        .row(
+            field()
+                .label(tr(lang, "health.active_probes"))
+                .description(tr(lang, "settings.automation.doctor.probes_desc"))
+                .keywords(&[
+                    "probe",
+                    "doctor",
+                    "health",
+                    "failover",
+                    "connectivity",
+                    "主动探测",
+                    "网络诊断",
+                ])
+                .child(
+                    div()
+                        .debug_selector(|| "health-probe-setting".into())
+                        .child(
+                            Switch::new("health-probe-setting")
+                                .accessibility_label(tr(lang, "health.active_probes"))
+                                .checked(active_probes)
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.dispatch(
+                                        UiAction::Optimization(OptCommand::SetActiveProbes {
+                                            enabled: *checked,
+                                        }),
+                                        cx,
+                                    );
+                                })),
+                        ),
+                ),
+        )
+        .row(
+            field()
+                .label(tr(lang, "health.observation"))
+                .description(tr(lang, "health.observation_detail"))
+                .keywords(&[
+                    "observe",
+                    "doctor",
+                    "background",
+                    "health",
+                    "后台观察",
+                    "巡检",
+                    "网络诊断",
+                ])
+                .child(
+                    div().debug_selector(|| "health-observe".into()).child(
+                        Switch::new("health-observe")
+                            .accessibility_label(tr(lang, "health.observation"))
+                            .checked(observe)
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.dispatch(
+                                    UiAction::Optimization(OptCommand::Configure {
+                                        observe: *checked,
+                                    }),
+                                    cx,
+                                );
+                            })),
+                    ),
+                ),
+        )
+        .notice(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(tr(lang, "health.retention")),
+        );
+
+    vec![failover_section, scenes_section, doctor_section]
 }
 
 impl MainView {
@@ -964,5 +1093,43 @@ mod tests {
 
         let cleared = toggle_failover_target_group(&["Proxy".into()], "Proxy");
         assert!(cleared.is_empty());
+    }
+
+    #[test]
+    fn partition_failover_history_separates_active_events_from_reverted_entries() {
+        use super::partition_failover_history;
+        use crate::optimization::FailoverEvent;
+
+        let events = vec![
+            FailoverEvent {
+                id: "ev-active".into(),
+                timestamp: 200,
+                group: "PROXY".into(),
+                previous: "HK-01".into(),
+                selected: "SG-01".into(),
+                reason: "consecutive_failures:2".into(),
+                profile_id: Some("p1".into()),
+                reverted: false,
+            },
+            FailoverEvent {
+                id: "ev-reverted".into(),
+                timestamp: 100,
+                group: "AI".into(),
+                previous: "US-01".into(),
+                selected: "US-02".into(),
+                reason: "consecutive_failures:2".into(),
+                profile_id: Some("p1".into()),
+                reverted: true,
+            },
+        ];
+
+        let (active, reverted) = partition_failover_history(&events);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, "ev-active");
+        assert_eq!(reverted, 1);
+
+        let (only_active, only_reverted) = partition_failover_history(&events[1..]);
+        assert!(only_active.is_empty());
+        assert_eq!(only_reverted, 1);
     }
 }

@@ -382,7 +382,12 @@ impl Service {
             )
         };
         let profile_id = context.profiles.selected().map(|id| id.as_str().to_owned());
+        let active_yaml = checks::load_active_yaml(&context.profiles);
         let preferred_groups = context.profiles.primary_route_groups();
+        let active_rule_targets = active_yaml
+            .as_ref()
+            .map(checks::ordered_rule_targets)
+            .filter(|targets| !targets.is_empty());
         let tailscale_exit_nodes = context.profiles.tailscale_exit_nodes();
         let shared = self.state.clone();
         let epoch = self.epoch.clone();
@@ -399,6 +404,7 @@ impl Service {
                     now(),
                     profile_id,
                     &preferred_groups,
+                    active_rule_targets.as_deref(),
                     &tailscale_exit_nodes,
                     |snapshot, mode| context.baseline(snapshot, mode),
                     || {
@@ -611,6 +617,18 @@ impl Service {
                 let saved = saved_state(&state);
                 persist(&self.directory, &saved)?;
             }
+            Command::ClearFailoverHistory => {
+                let mut state = self.state.lock().unwrap();
+                if state.snapshot.busy() {
+                    return Err(error("optimization.busy"));
+                }
+                let mut saved = saved_state(&state);
+                saved.failover_history.clear();
+                persist(&self.directory, &saved)?;
+                state.snapshot.failover_history.clear();
+                state.snapshot.error = None;
+                state.snapshot.revision += 1;
+            }
             Command::Check => self.start_check(context, None, false)?,
             Command::Optimize { group } => {
                 if group.len() > 96 {
@@ -685,7 +703,7 @@ impl Service {
         group: Option<String>,
         background: bool,
     ) -> Result<(), AppError> {
-        let id = {
+        let (id, explicit_failover_targets) = {
             let mut state = self.state.lock().unwrap();
             if state.snapshot.busy() {
                 return Err(error("optimization.busy"));
@@ -730,7 +748,10 @@ impl Service {
             };
             state.snapshot.error = None;
             state.snapshot.revision += 1;
-            state.snapshot.revision
+            (
+                state.snapshot.revision,
+                state.snapshot.failover_policy.target_groups.clone(),
+            )
         };
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
@@ -738,11 +759,12 @@ impl Service {
         let directory = self.directory.clone();
         std::thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                checks::check(
+                checks::check_with_targets(
                     &context,
                     id,
                     group.as_deref(),
                     background,
+                    &explicit_failover_targets,
                     &cancel,
                     |report| {
                         let mut state = shared.lock().unwrap();
