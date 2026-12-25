@@ -1,5 +1,6 @@
 use std::{
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -20,6 +21,7 @@ pub(crate) struct TapManager {
     process: Option<TapdProcess>,
     retained_logs: Vec<TapLogEntry>,
     last_error: Option<String>,
+    rules_lock: Arc<Mutex<()>>,
 }
 
 fn env_tapd_override() -> Option<PathBuf> {
@@ -64,6 +66,10 @@ impl TapManager {
             ready.api_addr.clone(),
             ready.ui_token.clone(),
         ))
+    }
+
+    pub(crate) fn rules_lock(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.rules_lock)
     }
 
     pub(crate) fn ca_path(&self, data_dir: &Path) -> PathBuf {

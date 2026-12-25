@@ -60,6 +60,12 @@ pub enum McpUndoPayload {
         previous_global_hotkey: Option<String>,
         previous_tailremote_targets: Vec<TailRemoteTarget>,
     },
+    TapCaptureConfig {
+        previous_config: crate::tap::TapCaptureConfig,
+    },
+    TapRuleset {
+        previous_ruleset: crate::tap::TapRuleset,
+    },
 }
 
 impl McpUndoPayload {
@@ -133,6 +139,42 @@ impl McpUndoPayload {
                 previous_language.len()
                     + previous_global_hotkey.as_ref().map_or(0, String::len)
                     + previous_tailremote_targets.len() * 192
+                    + 128
+            }
+            Self::TapCaptureConfig { previous_config } => {
+                previous_config
+                    .domains
+                    .iter()
+                    .map(String::len)
+                    .sum::<usize>()
+                    + previous_config
+                        .processes
+                        .iter()
+                        .map(String::len)
+                        .sum::<usize>()
+                    + previous_config
+                        .bypass_hosts
+                        .iter()
+                        .map(String::len)
+                        .sum::<usize>()
+                    + 128
+            }
+            Self::TapRuleset { previous_ruleset } => {
+                previous_ruleset
+                    .groups
+                    .iter()
+                    .map(|group| group.id.len() + group.name.len() + group.source.len() + 32)
+                    .sum::<usize>()
+                    + previous_ruleset
+                        .values
+                        .iter()
+                        .map(|(key, val)| key.len() + val.len() + 16)
+                        .sum::<usize>()
+                    + previous_ruleset
+                        .breakpoints
+                        .iter()
+                        .map(|bp| bp.id.len() + bp.pattern.len() + bp.stage.len() + 24)
+                        .sum::<usize>()
                     + 128
             }
         }

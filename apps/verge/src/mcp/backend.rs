@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -924,6 +925,214 @@ pub struct McpTapFlowsOutput {
     pub commit_seq: i64,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpTapConfigOutput {
+    pub running: bool,
+    pub paused: bool,
+    pub binary_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_addr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub return_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ca_trusted: Option<bool>,
+    pub scope_mode: String,
+    pub upstream_mode: String,
+    pub domains: Vec<String>,
+    pub processes: Vec<String>,
+    pub bypass_hosts: Vec<String>,
+    pub block_quic: bool,
+    pub storage_mb: u32,
+    pub loop_guard: String,
+    pub run_mode: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpTapUpdateScopeInput {
+    pub add_domains: Option<Vec<String>>,
+    pub remove_domains: Option<Vec<String>>,
+    pub add_processes: Option<Vec<String>>,
+    pub remove_processes: Option<Vec<String>>,
+    pub add_bypass_hosts: Option<Vec<String>>,
+    pub remove_bypass_hosts: Option<Vec<String>>,
+    pub scope_mode: Option<String>,
+    pub upstream_mode: Option<String>,
+    pub block_quic: Option<bool>,
+    pub storage_mb: Option<u32>,
+    pub confirmed: Option<bool>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpTapOverriddenRule {
+    pub target: String,
+    pub rule_kind: String,
+    pub rule_payload: String,
+    pub rule_proxy: String,
+    pub rule: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpTapUpdateScopeOutput {
+    pub applied: bool,
+    pub needs_confirmation: bool,
+    pub risk: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impact_warning: Option<String>,
+    pub changes_summary: Vec<String>,
+    pub reloaded: bool,
+    pub overridden_rules: Vec<McpTapOverriddenRule>,
+    pub config: McpTapConfigOutput,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpTapControlOutput {
+    pub applied: bool,
+    pub needs_confirmation: bool,
+    pub risk: String,
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impact_warning: Option<String>,
+    pub running: bool,
+    pub paused: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_addr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub return_port: Option<u16>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpTapSanitizedBody {
+    pub binary: bool,
+    pub captured_size: i64,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpTapSanitizedSseEvent {
+    pub offset_ms: i64,
+    pub event: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub data: String,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpTapSanitizedWsFrame {
+    pub seq: i64,
+    pub direction: String,
+    pub opcode: String,
+    pub size: i64,
+    pub offset_ms: i64,
+    pub binary: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload_preview: Option<String>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpTapInspectFlowOutput {
+    pub id: i64,
+    pub commit_seq: i64,
+    pub method: String,
+    pub scheme: String,
+    pub host: String,
+    pub path: String,
+    pub url: String,
+    pub status: i32,
+    pub protocol: String,
+    pub content_type: String,
+    pub req_size: i64,
+    pub res_size: i64,
+    pub duration_ms: i64,
+    pub headers_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_protocol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub created_at: String,
+    pub request_headers: BTreeMap<String, Vec<String>>,
+    pub response_headers: BTreeMap<String, Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_body: Option<McpTapSanitizedBody>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_body: Option<McpTapSanitizedBody>,
+    pub is_sse: bool,
+    pub sse_event_count: i64,
+    pub sse_truncated: bool,
+    pub sse_events: Vec<McpTapSanitizedSseEvent>,
+    pub is_websocket: bool,
+    pub ws_frame_count: i64,
+    pub ws_truncated: bool,
+    pub ws_frames: Vec<McpTapSanitizedWsFrame>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpTapRuleGroup {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub source: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpTapBreakpointRule {
+    pub id: String,
+    pub pattern: String,
+    pub stage: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpTapRulesetOutput {
+    pub groups: Vec<McpTapRuleGroup>,
+    pub values: BTreeMap<String, String>,
+    pub breakpoints: Vec<McpTapBreakpointRule>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpTapUpdateRulesInput {
+    pub groups: Vec<McpTapRuleGroup>,
+    pub values: Option<BTreeMap<String, String>>,
+    pub breakpoints: Option<Vec<McpTapBreakpointRule>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpTapUpdateRulesOutput {
+    pub applied: bool,
+    pub ruleset: McpTapRulesetOutput,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpTapComposeInput {
+    pub url: String,
+    pub method: Option<String>,
+    pub headers: Option<BTreeMap<String, Vec<String>>>,
+    pub body: Option<String>,
+    pub confirmed: Option<bool>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpTapComposeOutput {
+    pub sent: bool,
+    pub needs_confirmation: bool,
+    pub risk: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impact_warning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flow_id: Option<i64>,
+    pub summary: String,
+}
+
 pub trait McpBackend: Send + Sync + 'static {
     fn status(&self) -> BoxFutureResult<McpStatusOutput>;
     fn proxies(&self) -> BoxFutureResult<McpProxiesOutput>;
@@ -1148,6 +1357,102 @@ pub trait McpBackend: Send + Sync + 'static {
             ))
         })
     }
+    fn tap_get_config(&self) -> BoxFutureResult<McpTapConfigOutput> {
+        Box::pin(async {
+            Ok(McpTapConfigOutput {
+                running: false,
+                paused: false,
+                binary_available: false,
+                proxy_addr: None,
+                return_port: None,
+                ca_trusted: None,
+                scope_mode: "targeted".into(),
+                upstream_mode: "mihomo_loopback".into(),
+                domains: Vec::new(),
+                processes: Vec::new(),
+                bypass_hosts: Vec::new(),
+                block_quic: true,
+                storage_mb: crate::tap::TAP_STORAGE_DEFAULT_MB,
+                loop_guard: crate::config::tap_loop_guard_clause(
+                    crate::tap::TapUpstreamMode::MihomoLoopback,
+                ),
+                run_mode: "unknown".into(),
+            })
+        })
+    }
+    fn tap_update_scope(
+        &self,
+        _auth: AuthContext,
+        _input: McpTapUpdateScopeInput,
+    ) -> BoxFutureResult<McpTapUpdateScopeOutput> {
+        Box::pin(async {
+            Err(AppError::new(
+                crate::domain::ErrorCode::Conflict,
+                "MitM capture configuration is unavailable",
+            ))
+        })
+    }
+    fn tap_control(
+        &self,
+        _auth: AuthContext,
+        _action: String,
+        _confirmed: bool,
+    ) -> BoxFutureResult<McpTapControlOutput> {
+        Box::pin(async {
+            Err(AppError::new(
+                crate::domain::ErrorCode::Conflict,
+                "MitM capture is not running",
+            ))
+        })
+    }
+    fn tap_inspect_flow(
+        &self,
+        _id: i64,
+        _include_request_body: bool,
+        _include_response_body: bool,
+        _max_body_bytes: usize,
+        _include_sse: bool,
+        _include_ws: bool,
+    ) -> BoxFutureResult<McpTapInspectFlowOutput> {
+        Box::pin(async {
+            Err(AppError::new(
+                crate::domain::ErrorCode::Conflict,
+                "MitM capture is not running",
+            ))
+        })
+    }
+    fn tap_get_rules(&self) -> BoxFutureResult<McpTapRulesetOutput> {
+        Box::pin(async {
+            Err(AppError::new(
+                crate::domain::ErrorCode::Conflict,
+                "MitM capture is not running",
+            ))
+        })
+    }
+    fn tap_update_rules(
+        &self,
+        _auth: AuthContext,
+        _input: McpTapUpdateRulesInput,
+    ) -> BoxFutureResult<McpTapUpdateRulesOutput> {
+        Box::pin(async {
+            Err(AppError::new(
+                crate::domain::ErrorCode::Conflict,
+                "MitM capture is not running",
+            ))
+        })
+    }
+    fn tap_compose(
+        &self,
+        _auth: AuthContext,
+        _input: McpTapComposeInput,
+    ) -> BoxFutureResult<McpTapComposeOutput> {
+        Box::pin(async {
+            Err(AppError::new(
+                crate::domain::ErrorCode::Conflict,
+                "MitM capture is not running",
+            ))
+        })
+    }
 }
 
 pub fn sanitize_tap_content_type(raw: &str) -> String {
@@ -1233,6 +1538,600 @@ pub fn sanitize_tap_flow_summary(flow: &crate::tap::TapFlowSummary) -> McpTapFlo
         is_websocket: flow.is_websocket,
         ws_frame_count: flow.ws_frame_count,
         created_at: flow.created_at.clone(),
+    }
+}
+
+const REDACTED_MARKER: &str = "[REDACTED]";
+pub const MAX_TAP_INSPECT_SSE_EVENTS: usize = 50;
+pub const MAX_TAP_INSPECT_WS_FRAMES: usize = 50;
+const MAX_TAP_INSPECT_EVENT_BYTES: usize = 4_096;
+const MAX_TAP_INSPECT_ERROR_BYTES: usize = 256;
+
+const SENSITIVE_QUERY_KEYS: &[&str] = &[
+    "token",
+    "access_token",
+    "refresh_token",
+    "api_key",
+    "apikey",
+    "key",
+    "secret",
+    "auth",
+    "authorization",
+    "sig",
+    "signature",
+    "x-amz-signature",
+    "x-amz-credential",
+    "x-amz-security-token",
+    "x-goog-signature",
+    "cookie",
+    "session",
+    "sessionid",
+    "sid",
+    "password",
+    "passwd",
+    "pwd",
+    "jwt",
+    "bearer",
+    "code",
+    "ticket",
+];
+
+const SENSITIVE_QUERY_SUBSTRINGS: &[&str] = &[
+    "token", "secret", "sig", "auth", "key", "cookie", "session", "passwd", "password",
+];
+
+const SENSITIVE_HEADER_SUBSTRINGS: &[&str] = &[
+    "cookie",
+    "authorization",
+    "token",
+    "secret",
+    "api-key",
+    "apikey",
+    "session",
+    "csrf",
+    "xsrf",
+    "passwd",
+    "password",
+    "x-signature",
+];
+
+const URL_BEARING_HEADERS: &[&str] = &[
+    "referer",
+    "referrer",
+    "location",
+    "origin",
+    "x-original-url",
+    "x-rewrite-url",
+    "content-location",
+];
+
+const SENSITIVE_JSON_KEY_SUBSTRINGS: &[&str] = &[
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "api_key",
+    "apikey",
+    "cookie",
+    "session",
+    "authorization",
+    "private_key",
+    "credential",
+];
+
+fn is_sensitive_query_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    SENSITIVE_QUERY_KEYS.contains(&lower.as_str())
+        || SENSITIVE_QUERY_SUBSTRINGS
+            .iter()
+            .any(|needle| lower.contains(needle))
+}
+
+fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    SENSITIVE_HEADER_SUBSTRINGS
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+fn is_url_bearing_header(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    URL_BEARING_HEADERS.contains(&lower.as_str())
+}
+
+fn is_sensitive_json_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    SENSITIVE_JSON_KEY_SUBSTRINGS
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+fn sanitize_url_string(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let (authority, path_and_query) = match rest.find(['/', '?', '#']) {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        let safe_authority = match authority.rsplit_once('@') {
+            Some((_, host_port)) => format!("{REDACTED_MARKER}@{host_port}"),
+            None => authority.to_owned(),
+        };
+        let safe_tail = sanitize_tap_path_and_query(path_and_query);
+        format!("{scheme}://{safe_authority}{safe_tail}")
+    } else {
+        sanitize_tap_path_and_query(trimmed)
+    }
+}
+
+fn scrub_auth_scheme_tokens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let matched_scheme = ["Bearer ", "Basic "]
+            .iter()
+            .find(|scheme| {
+                let len = scheme.len();
+                idx + len <= bytes.len()
+                    && bytes[idx..idx + len].eq_ignore_ascii_case(scheme.as_bytes())
+                    && (idx == 0
+                        || !bytes[idx - 1].is_ascii_alphanumeric() && bytes[idx - 1] != b'_')
+            })
+            .copied();
+        if let Some(scheme) = matched_scheme {
+            let prefix_end = idx + scheme.len();
+            out.push_str(&input[idx..prefix_end]);
+            let mut end = prefix_end;
+            while end < bytes.len()
+                && !bytes[end].is_ascii_whitespace()
+                && !matches!(
+                    bytes[end],
+                    b'"' | b'\'' | b',' | b';' | b'}' | b']' | b')' | b'&'
+                )
+            {
+                end += 1;
+            }
+            if end > prefix_end {
+                out.push_str(REDACTED_MARKER);
+            }
+            idx = end;
+        } else {
+            let ch = input[idx..].chars().next().unwrap();
+            out.push(ch);
+            idx += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn scrub_json_like_secrets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'"' {
+            let key_start = idx + 1;
+            let mut key_end = key_start;
+            while key_end < bytes.len() && bytes[key_end] != b'"' {
+                if bytes[key_end] == b'\\' && key_end + 1 < bytes.len() {
+                    key_end += 2;
+                } else {
+                    key_end += 1;
+                }
+            }
+            if key_end < bytes.len() && bytes[key_end] == b'"' {
+                let key = &input[key_start..key_end];
+                let mut cursor = key_end + 1;
+                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+                if cursor < bytes.len() && bytes[cursor] == b':' && is_sensitive_json_key(key) {
+                    cursor += 1;
+                    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                        cursor += 1;
+                    }
+                    if cursor < bytes.len() && bytes[cursor] == b'"' {
+                        out.push_str(&input[idx..=cursor]);
+                        out.push_str(REDACTED_MARKER);
+                        let mut val_end = cursor + 1;
+                        while val_end < bytes.len() && bytes[val_end] != b'"' {
+                            if bytes[val_end] == b'\\' && val_end + 1 < bytes.len() {
+                                val_end += 2;
+                            } else {
+                                val_end += 1;
+                            }
+                        }
+                        if val_end < bytes.len() && bytes[val_end] == b'"' {
+                            out.push('"');
+                            idx = val_end + 1;
+                        } else {
+                            idx = bytes.len();
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = input[idx..].chars().next().unwrap();
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out
+}
+
+fn scrub_kv_secrets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let at_boundary = idx == 0
+            || bytes[idx - 1].is_ascii_whitespace()
+            || matches!(
+                bytes[idx - 1],
+                b'&' | b'?' | b';' | b',' | b'(' | b'[' | b'"' | b'\''
+            );
+        if at_boundary && (bytes[idx].is_ascii_alphabetic() || bytes[idx] == b'_') {
+            let mut key_end = idx;
+            while key_end < bytes.len()
+                && (bytes[key_end].is_ascii_alphanumeric()
+                    || matches!(bytes[key_end], b'_' | b'-' | b'.'))
+            {
+                key_end += 1;
+            }
+            if key_end < bytes.len() && bytes[key_end] == b'=' {
+                let key = &input[idx..key_end];
+                if is_sensitive_query_key(key) {
+                    out.push_str(key);
+                    out.push('=');
+                    let mut val_end = key_end + 1;
+                    while val_end < bytes.len()
+                        && !bytes[val_end].is_ascii_whitespace()
+                        && !matches!(
+                            bytes[val_end],
+                            b'&' | b';' | b'"' | b'\'' | b'#' | b')' | b']' | b'}' | b','
+                        )
+                    {
+                        val_end += 1;
+                    }
+                    if val_end > key_end + 1 {
+                        out.push_str(REDACTED_MARKER);
+                    }
+                    idx = val_end;
+                    continue;
+                }
+            }
+        }
+        let ch = input[idx..].chars().next().unwrap();
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out
+}
+
+pub fn scrub_inline_secrets(raw: &str) -> String {
+    let step1 = scrub_auth_scheme_tokens(raw);
+    let step2 = scrub_json_like_secrets(&step1);
+    scrub_kv_secrets(&step2)
+}
+
+pub fn sanitize_tap_error_text(raw: &str) -> String {
+    let mut tokens = Vec::new();
+    for token in raw.split_whitespace() {
+        if token.contains("://") {
+            tokens.push(sanitize_url_string(token));
+        } else {
+            tokens.push(token.to_owned());
+        }
+    }
+    let joined = tokens.join(" ");
+    let scrubbed = scrub_inline_secrets(&joined);
+    truncate_utf8_bytes(&scrubbed, MAX_TAP_INSPECT_ERROR_BYTES).0
+}
+
+pub fn sanitize_tap_path_and_query(raw_path: &str) -> String {
+    let without_fragment = raw_path.split('#').next().unwrap_or("");
+    let Some((path_only, query)) = without_fragment.split_once('?') else {
+        return without_fragment.to_owned();
+    };
+    if query.is_empty() {
+        return path_only.to_owned();
+    }
+    let mut sanitized_pairs = Vec::new();
+    for segment in query.split('&') {
+        if segment.is_empty() {
+            continue;
+        }
+        match segment.split_once('=') {
+            Some((raw_key, raw_val)) => {
+                let decoded_key = url::form_urlencoded::parse(raw_key.as_bytes())
+                    .next()
+                    .map(|(k, _)| k.into_owned())
+                    .unwrap_or_else(|| raw_key.to_owned());
+                if is_sensitive_query_key(&decoded_key) || is_sensitive_query_key(raw_key) {
+                    sanitized_pairs.push(format!("{raw_key}={REDACTED_MARKER}"));
+                } else {
+                    sanitized_pairs.push(format!("{raw_key}={raw_val}"));
+                }
+            }
+            None => {
+                sanitized_pairs.push(segment.to_owned());
+            }
+        }
+    }
+    if sanitized_pairs.is_empty() {
+        path_only.to_owned()
+    } else {
+        format!("{path_only}?{}", sanitized_pairs.join("&"))
+    }
+}
+
+pub fn sanitize_tap_headers(
+    headers: &BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, Vec<String>> {
+    headers
+        .iter()
+        .map(|(name, values)| {
+            if is_sensitive_header_name(name) {
+                (name.clone(), vec![REDACTED_MARKER.to_owned()])
+            } else if is_url_bearing_header(name) {
+                (
+                    name.clone(),
+                    values
+                        .iter()
+                        .map(|value| sanitize_url_string(value))
+                        .collect(),
+                )
+            } else {
+                (name.clone(), values.clone())
+            }
+        })
+        .collect()
+}
+
+pub fn sanitize_tap_json_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                if is_sensitive_json_key(key) {
+                    *val = serde_json::Value::String(REDACTED_MARKER.to_owned());
+                } else {
+                    sanitize_tap_json_value(val);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items.iter_mut() {
+                sanitize_tap_json_value(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> (String, bool) {
+    if input.len() <= max_bytes {
+        return (input.to_owned(), false);
+    }
+    let mut end = max_bytes.min(input.len());
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    (input[..end].to_owned(), true)
+}
+
+fn is_text_like_content_type(raw: &str) -> bool {
+    let main = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if main.is_empty() {
+        return true;
+    }
+    main.starts_with("text/")
+        || main == "application/json"
+        || main.ends_with("+json")
+        || main == "application/xml"
+        || main.ends_with("+xml")
+        || main == "application/javascript"
+        || main == "application/x-javascript"
+        || main == "application/x-www-form-urlencoded"
+        || main == "application/graphql"
+        || main == "application/yaml"
+        || main == "application/x-yaml"
+}
+
+fn extract_content_type(headers: &BTreeMap<String, Vec<String>>, fallback: &str) -> String {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .and_then(|(_, values)| values.first())
+        .map(String::as_str)
+        .unwrap_or(fallback)
+        .to_owned()
+}
+
+fn sanitize_text_payload(raw: &str, max_bytes: usize) -> (String, bool) {
+    let trimmed = raw.trim();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(trimmed)
+    {
+        sanitize_tap_json_value(&mut parsed);
+        if let Ok(compact) = serde_json::to_string(&parsed) {
+            let scrubbed = scrub_inline_secrets(&compact);
+            return truncate_utf8_bytes(&scrubbed, max_bytes);
+        }
+    }
+    let scrubbed = scrub_inline_secrets(raw);
+    truncate_utf8_bytes(&scrubbed, max_bytes)
+}
+
+pub fn sanitize_tap_body(
+    chunk: &crate::tap::TapBodyChunk,
+    captured_size: i64,
+    content_type: &str,
+    max_body_bytes: usize,
+) -> McpTapSanitizedBody {
+    let is_text = chunk.encoding.eq_ignore_ascii_case("utf-8")
+        && !chunk.data.contains('\0')
+        && is_text_like_content_type(content_type);
+    if !is_text {
+        return McpTapSanitizedBody {
+            binary: true,
+            captured_size,
+            truncated: chunk.truncated || chunk.has_more,
+            text: None,
+        };
+    }
+    let (text, trimmed) = sanitize_text_payload(&chunk.data, max_body_bytes);
+    McpTapSanitizedBody {
+        binary: false,
+        captured_size,
+        truncated: trimmed || chunk.truncated || chunk.has_more,
+        text: Some(text),
+    }
+}
+
+pub fn sanitize_tap_flow_inspection(
+    detail: &crate::tap::TapFlowDetail,
+    request_body_chunk: Option<&crate::tap::TapBodyChunk>,
+    response_body_chunk: Option<&crate::tap::TapBodyChunk>,
+    ws_frames: Option<&[crate::tap::TapWsFrame]>,
+    max_body_bytes: usize,
+    include_sse: bool,
+    include_ws: bool,
+) -> McpTapInspectFlowOutput {
+    let scheme = sanitize_tap_scheme(&detail.summary.scheme);
+    let host = sanitize_tap_host(&detail.summary.host);
+    let path = sanitize_tap_path_and_query(&detail.summary.path);
+    let url = if scheme.is_empty() || host.is_empty() {
+        path.clone()
+    } else if path.is_empty() || path.starts_with('/') {
+        format!("{scheme}://{host}{path}")
+    } else {
+        format!("{scheme}://{host}/{path}")
+    };
+
+    let req_ct = extract_content_type(&detail.request_headers, "");
+    let res_ct = extract_content_type(&detail.response_headers, &detail.summary.content_type);
+    let request_body = request_body_chunk.map(|chunk| {
+        sanitize_tap_body(
+            chunk,
+            detail.request_body.captured_size,
+            &req_ct,
+            max_body_bytes,
+        )
+    });
+    let response_body = response_body_chunk.map(|chunk| {
+        sanitize_tap_body(
+            chunk,
+            detail.response_body.captured_size,
+            &res_ct,
+            max_body_bytes,
+        )
+    });
+
+    let event_budget = max_body_bytes.min(MAX_TAP_INSPECT_EVENT_BYTES);
+    let sse_events = if include_sse {
+        detail
+            .sse_events
+            .iter()
+            .take(MAX_TAP_INSPECT_SSE_EVENTS)
+            .map(|event| {
+                let (data, trimmed) = sanitize_text_payload(&event.data, event_budget);
+                McpTapSanitizedSseEvent {
+                    offset_ms: event.offset_ms,
+                    event: event.event.clone(),
+                    id: event.id.clone(),
+                    data,
+                    truncated: event.truncated || trimmed,
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let sse_truncated = detail.sse_truncated
+        || (include_sse && detail.sse_events.len() > MAX_TAP_INSPECT_SSE_EVENTS);
+
+    let sanitized_ws_frames = if include_ws {
+        ws_frames
+            .unwrap_or(&[])
+            .iter()
+            .take(MAX_TAP_INSPECT_WS_FRAMES)
+            .map(|frame| {
+                let is_binary = frame.opcode.eq_ignore_ascii_case("binary")
+                    || !frame.encoding.eq_ignore_ascii_case("utf-8")
+                    || frame.payload_preview.contains('\0');
+                if is_binary {
+                    McpTapSanitizedWsFrame {
+                        seq: frame.seq,
+                        direction: frame.direction.clone(),
+                        opcode: frame.opcode.clone(),
+                        size: frame.size,
+                        offset_ms: frame.offset_ms,
+                        binary: true,
+                        payload_preview: None,
+                        truncated: frame.truncated,
+                    }
+                } else {
+                    let (preview, trimmed) =
+                        sanitize_text_payload(&frame.payload_preview, event_budget);
+                    McpTapSanitizedWsFrame {
+                        seq: frame.seq,
+                        direction: frame.direction.clone(),
+                        opcode: frame.opcode.clone(),
+                        size: frame.size,
+                        offset_ms: frame.offset_ms,
+                        binary: false,
+                        payload_preview: Some(preview),
+                        truncated: frame.truncated || trimmed,
+                    }
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let ws_truncated = detail.ws_truncated
+        || (include_ws && ws_frames.is_some_and(|frames| frames.len() > MAX_TAP_INSPECT_WS_FRAMES));
+
+    McpTapInspectFlowOutput {
+        id: detail.summary.id,
+        commit_seq: detail.summary.commit_seq,
+        method: sanitize_tap_method(&detail.summary.method),
+        scheme,
+        host,
+        path,
+        url,
+        status: detail.summary.status,
+        protocol: detail.summary.protocol.trim().chars().take(32).collect(),
+        content_type: sanitize_tap_content_type(&detail.summary.content_type),
+        req_size: detail.summary.req_size,
+        res_size: detail.summary.res_size,
+        duration_ms: detail.summary.duration_ms,
+        headers_ms: detail.headers_ms,
+        upstream_protocol: detail.upstream_protocol.clone(),
+        error: detail
+            .error
+            .as_deref()
+            .map(sanitize_tap_error_text)
+            .filter(|value| !value.is_empty()),
+        created_at: detail.summary.created_at.clone(),
+        request_headers: sanitize_tap_headers(&detail.request_headers),
+        response_headers: sanitize_tap_headers(&detail.response_headers),
+        request_body,
+        response_body,
+        is_sse: detail.summary.is_sse,
+        sse_event_count: detail.summary.sse_event_count,
+        sse_truncated,
+        sse_events,
+        is_websocket: detail.summary.is_websocket,
+        ws_frame_count: detail.summary.ws_frame_count,
+        ws_truncated,
+        ws_frames: sanitized_ws_frames,
     }
 }
 
@@ -1414,5 +2313,363 @@ mod tap_sanitize_tests {
             "text/event-stream"
         );
         assert_eq!(sanitize_tap_content_type("application/x-custom-secret"), "");
+    }
+
+    #[test]
+    fn sanitize_tap_inspect_flow_redacts_query_headers_deep_json_and_binary_bodies() {
+        use crate::tap::{TapBodyChunk, TapBodyRef, TapFlowDetail, TapSseEvent, TapWsFrame};
+
+        let detail = TapFlowDetail {
+            summary: TapFlowSummary {
+                id: 7,
+                commit_seq: 19,
+                method: "POST".into(),
+                scheme: "https".into(),
+                host: "fxg.jinritemai.com:443".into(),
+                path:
+                    "/api/order?page=1&token=tok_123&api_key=sk_live&sig=deadbeef&filter=open#frag"
+                        .into(),
+                status: 200,
+                protocol: "HTTP/2.0".into(),
+                content_type: "application/json; charset=utf-8".into(),
+                req_size: 256,
+                res_size: 512,
+                duration_ms: 42,
+                is_websocket: true,
+                ws_frame_count: 2,
+                is_sse: true,
+                sse_event_count: 1,
+                matched_rules: vec![],
+                created_at: "2026-12-25T10:00:00Z".into(),
+            },
+            request_headers: BTreeMap::from([
+                ("Authorization".into(), vec!["Bearer real-jwt".into()]),
+                ("Cookie".into(), vec!["sid=secret-cookie".into()]),
+                ("X-CSRF-Token".into(), vec!["csrf-123".into()]),
+                ("X-Api-Key".into(), vec!["key-456".into()]),
+                ("X-Signature".into(), vec!["sig-789".into()]),
+                ("Content-Type".into(), vec!["application/json".into()]),
+                ("User-Agent".into(), vec!["verge-test/1.0".into()]),
+            ]),
+            response_headers: BTreeMap::from([
+                ("Set-Cookie".into(), vec!["session=abc; HttpOnly".into()]),
+                ("X-Session-Id".into(), vec!["sess-999".into()]),
+                ("Content-Type".into(), vec!["application/json".into()]),
+            ]),
+            request_body: TapBodyRef {
+                captured_size: 120,
+                truncated: false,
+            },
+            response_body: TapBodyRef {
+                captured_size: 400,
+                truncated: false,
+            },
+            sse_events: vec![TapSseEvent {
+                truncated: false,
+                offset_ms: 10,
+                event: "message".into(),
+                id: Some("1".into()),
+                data: r#"{"delta":"hello","access_token":"sse-secret"}"#.into(),
+            }],
+            ..TapFlowDetail::default()
+        };
+
+        let req_chunk = TapBodyChunk {
+            data: r#"{"user":"alice","nested":{"password":"p1","items":[{"api_key":"k1","private_key":"pk1","credential":"c1","ok":true}]}}"#.into(),
+            encoding: "utf-8".into(),
+            ..TapBodyChunk::default()
+        };
+        let res_chunk = TapBodyChunk {
+            data: "你好世界".repeat(10),
+            encoding: "utf-8".into(),
+            ..TapBodyChunk::default()
+        };
+        let ws = vec![
+            TapWsFrame {
+                seq: 1,
+                direction: "send".into(),
+                opcode: "text".into(),
+                size: 48,
+                offset_ms: 5,
+                payload_preview: r#"{"refresh_token":"ws-tok","msg":"ping"}"#.into(),
+                encoding: "utf-8".into(),
+                truncated: false,
+            },
+            TapWsFrame {
+                seq: 2,
+                direction: "recv".into(),
+                opcode: "binary".into(),
+                size: 128,
+                offset_ms: 15,
+                payload_preview: "AAAA".into(),
+                encoding: "base64".into(),
+                truncated: false,
+            },
+        ];
+
+        let inspected = sanitize_tap_flow_inspection(
+            &detail,
+            Some(&req_chunk),
+            Some(&res_chunk),
+            Some(&ws),
+            16,
+            true,
+            true,
+        );
+
+        assert_eq!(
+            inspected.path,
+            "/api/order?page=1&token=[REDACTED]&api_key=[REDACTED]&sig=[REDACTED]&filter=open"
+        );
+        assert_eq!(
+            inspected.url,
+            "https://fxg.jinritemai.com/api/order?page=1&token=[REDACTED]&api_key=[REDACTED]&sig=[REDACTED]&filter=open"
+        );
+        assert_eq!(
+            inspected.request_headers.get("Authorization").unwrap(),
+            &vec!["[REDACTED]".to_owned()]
+        );
+        assert_eq!(
+            inspected.request_headers.get("Cookie").unwrap(),
+            &vec!["[REDACTED]".to_owned()]
+        );
+        assert_eq!(
+            inspected.request_headers.get("X-CSRF-Token").unwrap(),
+            &vec!["[REDACTED]".to_owned()]
+        );
+        assert_eq!(
+            inspected.request_headers.get("X-Api-Key").unwrap(),
+            &vec!["[REDACTED]".to_owned()]
+        );
+        assert_eq!(
+            inspected.request_headers.get("X-Signature").unwrap(),
+            &vec!["[REDACTED]".to_owned()]
+        );
+        assert_eq!(
+            inspected.request_headers.get("User-Agent").unwrap(),
+            &vec!["verge-test/1.0".to_owned()]
+        );
+        assert_eq!(
+            inspected.response_headers.get("Set-Cookie").unwrap(),
+            &vec!["[REDACTED]".to_owned()]
+        );
+        assert_eq!(
+            inspected.response_headers.get("X-Session-Id").unwrap(),
+            &vec!["[REDACTED]".to_owned()]
+        );
+
+        // Verify UTF-8 boundary truncation on multibyte Chinese response body.
+        let res_body = inspected.response_body.as_ref().unwrap();
+        assert!(!res_body.binary);
+        assert!(res_body.truncated);
+        assert!(res_body.text.as_ref().unwrap().len() <= 16);
+        assert_eq!(res_body.text.as_deref(), Some("你好世界你"));
+
+        // Verify full deep JSON redaction when budget is sufficient.
+        let full = sanitize_tap_flow_inspection(
+            &detail,
+            Some(&req_chunk),
+            None,
+            Some(&ws),
+            4096,
+            true,
+            true,
+        );
+        let req_text = full.request_body.unwrap().text.unwrap();
+        assert!(!req_text.contains("p1"));
+        assert!(!req_text.contains("k1"));
+        assert!(!req_text.contains("pk1"));
+        assert!(!req_text.contains("c1"));
+        assert!(req_text.contains("\"user\":\"alice\""));
+        assert!(req_text.contains("\"ok\":true"));
+        assert!(req_text.contains("[REDACTED]"));
+
+        // Verify SSE and WS redaction + binary WS omission.
+        assert!(!full.sse_events[0].data.contains("sse-secret"));
+        assert!(full.sse_events[0].data.contains("[REDACTED]"));
+        assert!(!full.ws_frames[0].binary);
+        assert!(
+            !full.ws_frames[0]
+                .payload_preview
+                .as_ref()
+                .unwrap()
+                .contains("ws-tok")
+        );
+        assert!(
+            full.ws_frames[0]
+                .payload_preview
+                .as_ref()
+                .unwrap()
+                .contains("[REDACTED]")
+        );
+        assert!(full.ws_frames[1].binary);
+        assert!(full.ws_frames[1].payload_preview.is_none());
+
+        // Verify binary body omits raw bytes.
+        let bin_chunk = TapBodyChunk {
+            data: "iVBORw0KGgo=".into(),
+            encoding: "base64".into(),
+            ..TapBodyChunk::default()
+        };
+        let bin_body = sanitize_tap_body(&bin_chunk, 2048, "image/png", 4096);
+        assert!(bin_body.binary);
+        assert_eq!(bin_body.captured_size, 2048);
+        assert!(bin_body.text.is_none());
+    }
+
+    #[test]
+    fn sanitize_tap_inspect_flow_scrubs_truncated_json_form_bearer_referer_signed_urls_and_errors()
+    {
+        use crate::tap::{TapBodyChunk, TapBodyRef, TapFlowDetail, TapSseEvent, TapWsFrame};
+
+        let detail = TapFlowDetail {
+            summary: TapFlowSummary {
+                id: 8,
+                commit_seq: 20,
+                method: "POST".into(),
+                scheme: "https".into(),
+                host: "storage.example.com".into(),
+                path: "/dl?X-Amz-Signature=aws999&X-Amz-Credential=AKIASECRET&X-Amz-Security-Token=sts777&X-Goog-Signature=gcp888&code=oauth123&ticket=st456&custom_sig=cs1&page=3".into(),
+                status: 502,
+                protocol: "HTTP/1.1".into(),
+                content_type: "application/x-www-form-urlencoded".into(),
+                is_websocket: true,
+                ws_frame_count: 1,
+                is_sse: true,
+                sse_event_count: 1,
+                ..TapFlowSummary::default()
+            },
+            request_headers: BTreeMap::from([
+                (
+                    "Referer".into(),
+                    vec!["https://alice:pw@app.example.com/cb?sig=refsig&page=2".into()],
+                ),
+                (
+                    "Content-Type".into(),
+                    vec!["application/x-www-form-urlencoded".into()],
+                ),
+            ]),
+            response_headers: BTreeMap::from([(
+                "Location".into(),
+                vec!["https://sso.example.com/done?access_token=loc_tok&ok=1".into()],
+            )]),
+            error: Some(
+                "dial https://u:p@upstream.example.com/v1?token=errtok failed: Bearer err-jwt-999"
+                    .into(),
+            ),
+            request_body: TapBodyRef {
+                captured_size: 80,
+                truncated: false,
+            },
+            response_body: TapBodyRef {
+                captured_size: 80,
+                truncated: true,
+            },
+            sse_events: vec![TapSseEvent {
+                truncated: false,
+                offset_ms: 5,
+                event: "msg".into(),
+                id: None,
+                data: "auth header was Bearer sse-raw-jwt and Basic dXNlcjpwYXNz".into(),
+            }],
+            ..TapFlowDetail::default()
+        };
+
+        let form_req = TapBodyChunk {
+            data: "user=alice&token=formtok&password=formpw&client_secret=formsec&page=2".into(),
+            encoding: "utf-8".into(),
+            ..TapBodyChunk::default()
+        };
+        let truncated_json_res = TapBodyChunk {
+            data: r#"{"user":"alice","access_token":"trunc-secret-value"#.into(),
+            encoding: "utf-8".into(),
+            truncated: true,
+            ..TapBodyChunk::default()
+        };
+        let ws = vec![TapWsFrame {
+            seq: 1,
+            direction: "send".into(),
+            opcode: "text".into(),
+            size: 64,
+            offset_ms: 2,
+            payload_preview: "Authorization: Bearer ws-raw-bearer token=ws-kv-tok".into(),
+            encoding: "utf-8".into(),
+            truncated: false,
+        }];
+
+        let inspected = sanitize_tap_flow_inspection(
+            &detail,
+            Some(&form_req),
+            Some(&truncated_json_res),
+            Some(&ws),
+            4096,
+            true,
+            true,
+        );
+
+        let encoded = serde_json::to_string(&inspected).unwrap();
+        for secret in [
+            "aws999",
+            "AKIASECRET",
+            "sts777",
+            "gcp888",
+            "oauth123",
+            "st456",
+            "cs1",
+            "alice:pw",
+            "refsig",
+            "loc_tok",
+            "errtok",
+            "err-jwt-999",
+            "formtok",
+            "formpw",
+            "formsec",
+            "trunc-secret-value",
+            "sse-raw-jwt",
+            "dXNlcjpwYXNz",
+            "ws-raw-bearer",
+            "ws-kv-tok",
+        ] {
+            assert!(
+                !encoded.contains(secret),
+                "sanitized flow leaked secret {secret:?} in: {encoded}"
+            );
+        }
+        assert!(inspected.path.contains("page=3"));
+        assert_eq!(
+            inspected.request_headers.get("Referer").unwrap(),
+            &vec!["https://[REDACTED]@app.example.com/cb?sig=[REDACTED]&page=2".to_owned()]
+        );
+        assert_eq!(
+            inspected.response_headers.get("Location").unwrap(),
+            &vec!["https://sso.example.com/done?access_token=[REDACTED]&ok=1".to_owned()]
+        );
+        assert!(
+            inspected
+                .request_body
+                .as_ref()
+                .unwrap()
+                .text
+                .as_deref()
+                .unwrap()
+                .contains("user=alice&token=[REDACTED]&password=[REDACTED]&client_secret=[REDACTED]&page=2")
+        );
+        assert!(
+            inspected
+                .response_body
+                .as_ref()
+                .unwrap()
+                .text
+                .as_deref()
+                .unwrap()
+                .contains("\"access_token\":\"[REDACTED]")
+        );
+        assert!(
+            inspected
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("Bearer [REDACTED]")
+        );
     }
 }

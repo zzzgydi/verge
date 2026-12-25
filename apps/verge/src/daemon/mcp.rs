@@ -41,14 +41,17 @@ use crate::{
         McpSelectFastestProxyOutput, McpSelectProxyOutput, McpSetModeOutput, McpSetScriptOutput,
         McpStatusOutput, McpSwitchProfileOutput, McpSystemProxyOutput, McpSystemProxyServiceStatus,
         McpSystemProxySettingsSummary, McpSystemProxyStateSummary, McpTailRemoteTarget,
-        McpTailscaleSettingsSummary, McpTailscaleStatusOutput, McpTapFlowSummary,
-        McpTapFlowsOutput, McpTapStatusOutput, McpUpdateAppSettingsInput,
-        McpUpdateAppSettingsOutput, McpUpdateAutomationInput, McpUpdateAutomationOutput,
-        McpUpdateGeoDataOutput, McpUpdateNetworkSettingsInput, McpUpdateNetworkSettingsOutput,
-        McpUpdateProfileMetaOutput, McpUpdateProfileOutput, McpUpdateProfileYamlOutput,
-        McpUpdateSystemProxyInput, McpUpdateSystemProxyOutput, McpUpdateTailscaleSettingsInput,
-        McpUpdateTailscaleSettingsOutput, build_rules_summary, sanitize_tap_flow_summary,
-        summarize_report_for_mcp,
+        McpTailscaleSettingsSummary, McpTailscaleStatusOutput, McpTapBreakpointRule,
+        McpTapComposeInput, McpTapComposeOutput, McpTapConfigOutput, McpTapControlOutput,
+        McpTapFlowSummary, McpTapFlowsOutput, McpTapInspectFlowOutput, McpTapOverriddenRule,
+        McpTapRuleGroup, McpTapRulesetOutput, McpTapStatusOutput, McpTapUpdateRulesInput,
+        McpTapUpdateRulesOutput, McpTapUpdateScopeInput, McpTapUpdateScopeOutput,
+        McpUpdateAppSettingsInput, McpUpdateAppSettingsOutput, McpUpdateAutomationInput,
+        McpUpdateAutomationOutput, McpUpdateGeoDataOutput, McpUpdateNetworkSettingsInput,
+        McpUpdateNetworkSettingsOutput, McpUpdateProfileMetaOutput, McpUpdateProfileOutput,
+        McpUpdateProfileYamlOutput, McpUpdateSystemProxyInput, McpUpdateSystemProxyOutput,
+        McpUpdateTailscaleSettingsInput, McpUpdateTailscaleSettingsOutput, build_rules_summary,
+        sanitize_tap_flow_inspection, sanitize_tap_flow_summary, summarize_report_for_mcp,
     },
     mcp::state::AuthContext,
     mcp::undo::McpUndoPayload,
@@ -280,6 +283,38 @@ pub(super) enum DaemonMcpTask {
         limit: usize,
         cursor: Option<i64>,
         reply: oneshot::Sender<Result<McpTapFlowsOutput, AppError>>,
+    },
+    TapGetConfig(oneshot::Sender<Result<McpTapConfigOutput, AppError>>),
+    TapUpdateScope {
+        auth: AuthContext,
+        input: McpTapUpdateScopeInput,
+        reply: oneshot::Sender<Result<McpTapUpdateScopeOutput, AppError>>,
+    },
+    TapControl {
+        auth: AuthContext,
+        action: String,
+        confirmed: bool,
+        reply: oneshot::Sender<Result<McpTapControlOutput, AppError>>,
+    },
+    TapInspectFlow {
+        id: i64,
+        include_request_body: bool,
+        include_response_body: bool,
+        max_body_bytes: usize,
+        include_sse: bool,
+        include_ws: bool,
+        reply: oneshot::Sender<Result<McpTapInspectFlowOutput, AppError>>,
+    },
+    TapGetRules(oneshot::Sender<Result<McpTapRulesetOutput, AppError>>),
+    TapUpdateRules {
+        auth: AuthContext,
+        input: McpTapUpdateRulesInput,
+        reply: oneshot::Sender<Result<McpTapUpdateRulesOutput, AppError>>,
+    },
+    TapCompose {
+        auth: AuthContext,
+        input: McpTapComposeInput,
+        reply: oneshot::Sender<Result<McpTapComposeOutput, AppError>>,
     },
 }
 
@@ -830,6 +865,72 @@ impl McpBackend for DaemonMcpBackend {
             cursor,
             reply,
         })
+    }
+
+    fn tap_get_config(&self) -> BoxFutureResult<McpTapConfigOutput> {
+        self.dispatch(DaemonMcpTask::TapGetConfig)
+    }
+
+    fn tap_update_scope(
+        &self,
+        auth: AuthContext,
+        input: McpTapUpdateScopeInput,
+    ) -> BoxFutureResult<McpTapUpdateScopeOutput> {
+        self.dispatch(|reply| DaemonMcpTask::TapUpdateScope { auth, input, reply })
+    }
+
+    fn tap_control(
+        &self,
+        auth: AuthContext,
+        action: String,
+        confirmed: bool,
+    ) -> BoxFutureResult<McpTapControlOutput> {
+        self.dispatch(|reply| DaemonMcpTask::TapControl {
+            auth,
+            action,
+            confirmed,
+            reply,
+        })
+    }
+
+    fn tap_inspect_flow(
+        &self,
+        id: i64,
+        include_request_body: bool,
+        include_response_body: bool,
+        max_body_bytes: usize,
+        include_sse: bool,
+        include_ws: bool,
+    ) -> BoxFutureResult<McpTapInspectFlowOutput> {
+        self.dispatch(|reply| DaemonMcpTask::TapInspectFlow {
+            id,
+            include_request_body,
+            include_response_body,
+            max_body_bytes,
+            include_sse,
+            include_ws,
+            reply,
+        })
+    }
+
+    fn tap_get_rules(&self) -> BoxFutureResult<McpTapRulesetOutput> {
+        self.dispatch(DaemonMcpTask::TapGetRules)
+    }
+
+    fn tap_update_rules(
+        &self,
+        auth: AuthContext,
+        input: McpTapUpdateRulesInput,
+    ) -> BoxFutureResult<McpTapUpdateRulesOutput> {
+        self.dispatch(|reply| DaemonMcpTask::TapUpdateRules { auth, input, reply })
+    }
+
+    fn tap_compose(
+        &self,
+        auth: AuthContext,
+        input: McpTapComposeInput,
+    ) -> BoxFutureResult<McpTapComposeOutput> {
+        self.dispatch(|reply| DaemonMcpTask::TapCompose { auth, input, reply })
     }
 }
 
@@ -2634,6 +2735,51 @@ pub(super) fn handle_task(
                 );
                 return;
             }
+            if let McpUndoPayload::TapRuleset { previous_ruleset } = entry.payload.clone() {
+                backend.reap_tap_if_exited();
+                let Some((api_addr, ui_token)) = backend.tap.api_credentials() else {
+                    let _ = reply.send(Err(tap_not_running_error()));
+                    return;
+                };
+                let shared_state = backend.mcp.shared_state();
+                let rules_lock = backend.tap.rules_lock();
+                thread::spawn(move || {
+                    let result = (|| {
+                        let _guard = rules_lock
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner());
+                        shared_state.revalidate_write(&auth)?;
+                        let client = crate::tap::client::TapClient::new(api_addr, ui_token)
+                            .map_err(sanitize_tap_mcp_error)?;
+                        let current = client.get_rules().map_err(sanitize_tap_mcp_error)?;
+                        let current_fp = sha256_json("tap_ruleset:v1", &current)?;
+                        if current_fp != entry.after_fingerprint {
+                            return Err(AppError::new(
+                                ErrorCode::Conflict,
+                                format!(
+                                    "Cannot revert snapshot '{}' ({}): target '{}' has changed since the AI write",
+                                    entry.id, entry.change_kind, entry.target
+                                ),
+                            ));
+                        }
+                        shared_state.revalidate_write(&auth)?;
+                        let _ = client
+                            .put_rules(&previous_ruleset)
+                            .map_err(sanitize_tap_mcp_error)?;
+                        let remaining_snapshots = shared_state.remove_undo_snapshot(&entry.id);
+                        Ok(McpRevertChangeOutput {
+                            reverted: true,
+                            snapshot_id: entry.id,
+                            change_kind: entry.change_kind,
+                            target: entry.target,
+                            remaining_snapshots,
+                            summary: "Reverted MitM Whistle ruleset to previous snapshot".into(),
+                        })
+                    })();
+                    let _ = reply.send(result);
+                });
+                return;
+            }
             let result = handle_revert_last_change(backend, server, tray_state, &auth, entry);
             let _ = reply.send(result);
         }
@@ -2920,6 +3066,233 @@ pub(super) fn handle_task(
                 let _ = reply.send(result);
             });
         }
+        DaemonMcpTask::TapGetConfig(reply) => {
+            let base = build_mcp_tap_config_output(backend, false);
+            let Some((api_addr, ui_token)) = backend.tap.api_credentials() else {
+                let _ = reply.send(Ok(base));
+                return;
+            };
+            thread::spawn(move || {
+                let mut out = base;
+                if let Ok(client) = crate::tap::client::TapClient::new(api_addr, ui_token)
+                    && let Ok(status) = client.status()
+                {
+                    out.paused = status.paused;
+                }
+                let _ = reply.send(Ok(out));
+            });
+        }
+        DaemonMcpTask::TapUpdateScope { auth, input, reply } => {
+            let result = handle_tap_update_scope(backend, tray_state, &auth, input);
+            let _ = reply.send(result);
+        }
+        DaemonMcpTask::TapControl {
+            auth,
+            action,
+            confirmed,
+            reply,
+        } => {
+            handle_tap_control_task(backend, tray_state, &auth, action, confirmed, reply);
+        }
+        DaemonMcpTask::TapInspectFlow {
+            id,
+            include_request_body,
+            include_response_body,
+            max_body_bytes,
+            include_sse,
+            include_ws,
+            reply,
+        } => {
+            backend.reap_tap_if_exited();
+            let Some((api_addr, ui_token)) = backend.tap.api_credentials() else {
+                let _ = reply.send(Err(tap_not_running_error()));
+                return;
+            };
+            thread::spawn(move || {
+                let result = (|| {
+                    let client = crate::tap::client::TapClient::new(api_addr, ui_token)?;
+                    let detail = client.get_flow(id)?;
+                    let fetch_limit = max_body_bytes.max(65_536);
+                    let request_chunk =
+                        if include_request_body && detail.request_body.captured_size > 0 {
+                            client.get_body(id, "request", 0, fetch_limit, true).ok()
+                        } else {
+                            None
+                        };
+                    let response_chunk =
+                        if include_response_body && detail.response_body.captured_size > 0 {
+                            client.get_body(id, "response", 0, fetch_limit, true).ok()
+                        } else {
+                            None
+                        };
+                    let ws_frames = if include_ws && detail.summary.is_websocket {
+                        client
+                            .get_ws_frames(id, 0, 100)
+                            .ok()
+                            .map(|page| page.frames)
+                    } else {
+                        None
+                    };
+                    Ok(sanitize_tap_flow_inspection(
+                        &detail,
+                        request_chunk.as_ref(),
+                        response_chunk.as_ref(),
+                        ws_frames.as_deref(),
+                        max_body_bytes,
+                        include_sse,
+                        include_ws,
+                    ))
+                })()
+                .map_err(sanitize_tap_mcp_error);
+                let _ = reply.send(result);
+            });
+        }
+        DaemonMcpTask::TapGetRules(reply) => {
+            backend.reap_tap_if_exited();
+            let Some((api_addr, ui_token)) = backend.tap.api_credentials() else {
+                let _ = reply.send(Err(tap_not_running_error()));
+                return;
+            };
+            thread::spawn(move || {
+                let result = crate::tap::client::TapClient::new(api_addr, ui_token)
+                    .and_then(|client| client.get_rules())
+                    .map(tap_ruleset_to_mcp)
+                    .map_err(sanitize_tap_mcp_error);
+                let _ = reply.send(result);
+            });
+        }
+        DaemonMcpTask::TapUpdateRules { auth, input, reply } => {
+            if let Err(err) = backend.mcp.shared_state().revalidate_write(&auth) {
+                let _ = reply.send(Err(err));
+                return;
+            }
+            backend.reap_tap_if_exited();
+            let Some((api_addr, ui_token)) = backend.tap.api_credentials() else {
+                let _ = reply.send(Err(tap_not_running_error()));
+                return;
+            };
+            let shared_state = backend.mcp.shared_state();
+            let rules_lock = backend.tap.rules_lock();
+            thread::spawn(move || {
+                let result = (|| {
+                    let _guard = rules_lock
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    shared_state.revalidate_write(&auth)?;
+                    let client = crate::tap::client::TapClient::new(api_addr, ui_token)
+                        .map_err(sanitize_tap_mcp_error)?;
+                    let previous_ruleset = client.get_rules().map_err(sanitize_tap_mcp_error)?;
+                    let next_ruleset = crate::tap::TapRuleset {
+                        groups: input
+                            .groups
+                            .into_iter()
+                            .map(|group| crate::tap::TapRuleGroup {
+                                id: group.id,
+                                name: group.name,
+                                enabled: group.enabled,
+                                source: group.source,
+                            })
+                            .collect(),
+                        values: input
+                            .values
+                            .unwrap_or_else(|| previous_ruleset.values.clone()),
+                        breakpoints: input
+                            .breakpoints
+                            .map(|items| {
+                                items
+                                    .into_iter()
+                                    .map(|bp| crate::tap::TapBreakpointRule {
+                                        id: bp.id,
+                                        pattern: bp.pattern,
+                                        stage: bp.stage.trim().to_ascii_lowercase(),
+                                        enabled: bp.enabled,
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_else(|| previous_ruleset.breakpoints.clone()),
+                    };
+                    shared_state.revalidate_write(&auth)?;
+                    let applied = client
+                        .put_rules(&next_ruleset)
+                        .map_err(sanitize_tap_mcp_error)?;
+                    let after_fingerprint = sha256_json("tap_ruleset:v1", &applied)?;
+                    let group_count = applied.groups.len();
+                    let bp_count = applied.breakpoints.len();
+                    let snapshot_id = shared_state.push_undo_snapshot(
+                        "tap_rules",
+                        "tap_rules",
+                        format!(
+                            "Updated MitM ruleset ({group_count} groups, {bp_count} breakpoints)"
+                        ),
+                        after_fingerprint,
+                        McpUndoPayload::TapRuleset { previous_ruleset },
+                    );
+                    Ok(McpTapUpdateRulesOutput {
+                        applied: true,
+                        ruleset: tap_ruleset_to_mcp(applied),
+                        snapshot_id,
+                        summary: format!(
+                            "Updated MitM rules ({group_count} groups, {bp_count} breakpoints)"
+                        ),
+                    })
+                })();
+                let _ = reply.send(result);
+            });
+        }
+        DaemonMcpTask::TapCompose { auth, input, reply } => {
+            if let Err(err) = backend.mcp.shared_state().revalidate_write(&auth) {
+                let _ = reply.send(Err(err));
+                return;
+            }
+            let confirmed = input.confirmed.unwrap_or(false);
+            if !confirmed {
+                let _ = reply.send(Ok(McpTapComposeOutput {
+                    sent: false,
+                    needs_confirmation: true,
+                    risk: "high".into(),
+                    impact_warning: Some(
+                        "将通过 MitM 抓包代理主动发起一次 HTTP/HTTPS 网络请求。请向用户确认目标后传入 confirmed: true 重新调用。"
+                            .into(),
+                    ),
+                    flow_id: None,
+                    summary: "Confirmation required before composing HTTP request via MitM proxy"
+                        .into(),
+                }));
+                return;
+            }
+            backend.reap_tap_if_exited();
+            let Some((api_addr, ui_token)) = backend.tap.api_credentials() else {
+                let _ = reply.send(Err(tap_not_running_error()));
+                return;
+            };
+            let shared_state = backend.mcp.shared_state();
+            thread::spawn(move || {
+                let result = (|| {
+                    shared_state.revalidate_write(&auth)?;
+                    let client = crate::tap::client::TapClient::new(api_addr, ui_token)
+                        .map_err(sanitize_tap_mcp_error)?;
+                    let req = crate::tap::TapComposeRequest {
+                        url: input.url,
+                        method: input.method,
+                        headers: input.headers,
+                        body: input.body,
+                    };
+                    let resp = client.compose(&req).map_err(sanitize_tap_mcp_error)?;
+                    Ok(McpTapComposeOutput {
+                        sent: true,
+                        needs_confirmation: false,
+                        risk: "high".into(),
+                        impact_warning: None,
+                        flow_id: Some(resp.flow_id),
+                        summary: format!(
+                            "Composed HTTP request via MitM proxy (flow #{})",
+                            resp.flow_id
+                        ),
+                    })
+                })();
+                let _ = reply.send(result);
+            });
+        }
     }
 }
 
@@ -2937,6 +3310,573 @@ pub(crate) fn sanitize_tap_mcp_error(error: AppError) -> AppError {
         _ => "MitM sidecar is unavailable",
     };
     AppError::new(error.code, message)
+}
+
+fn format_tap_scope_mode(mode: crate::tap::TapScopeMode) -> &'static str {
+    match mode {
+        crate::tap::TapScopeMode::Targeted => "targeted",
+        crate::tap::TapScopeMode::AllHttp => "all_http",
+    }
+}
+
+fn parse_tap_scope_mode(raw: &str) -> Result<crate::tap::TapScopeMode, AppError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "targeted" => Ok(crate::tap::TapScopeMode::Targeted),
+        "all_http" => Ok(crate::tap::TapScopeMode::AllHttp),
+        other => Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!("unsupported scope_mode '{other}'; expected 'targeted' or 'all_http'"),
+        )),
+    }
+}
+
+fn format_tap_upstream_mode(mode: crate::tap::TapUpstreamMode) -> &'static str {
+    match mode {
+        crate::tap::TapUpstreamMode::MihomoLoopback => "mihomo_loopback",
+        crate::tap::TapUpstreamMode::Direct => "direct",
+    }
+}
+
+fn parse_tap_upstream_mode(raw: &str) -> Result<crate::tap::TapUpstreamMode, AppError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "mihomo_loopback" => Ok(crate::tap::TapUpstreamMode::MihomoLoopback),
+        "direct" => Ok(crate::tap::TapUpstreamMode::Direct),
+        other => Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!("unsupported upstream_mode '{other}'; expected 'mihomo_loopback' or 'direct'"),
+        )),
+    }
+}
+
+fn tap_ruleset_to_mcp(ruleset: crate::tap::TapRuleset) -> McpTapRulesetOutput {
+    McpTapRulesetOutput {
+        groups: ruleset
+            .groups
+            .into_iter()
+            .map(|group| McpTapRuleGroup {
+                id: group.id,
+                name: group.name,
+                enabled: group.enabled,
+                source: group.source,
+            })
+            .collect(),
+        values: ruleset.values,
+        breakpoints: ruleset
+            .breakpoints
+            .into_iter()
+            .map(|bp| McpTapBreakpointRule {
+                id: bp.id,
+                pattern: bp.pattern,
+                stage: bp.stage,
+                enabled: bp.enabled,
+            })
+            .collect(),
+    }
+}
+
+fn compute_tap_capture_config_fingerprint(backend: &Backend) -> Result<String, AppError> {
+    sha256_json("tap_capture_config:v1", &backend.settings.get().tap)
+}
+
+fn build_mcp_tap_config_output(backend: &mut Backend, paused: bool) -> McpTapConfigOutput {
+    let status = backend.tap_status();
+    let run_mode = backend
+        .engine
+        .as_mut()
+        .and_then(|engine| engine.runtime.mode().ok())
+        .map(|mode| match mode {
+            crate::domain::RunMode::Rule => "rule",
+            crate::domain::RunMode::Global => "global",
+            crate::domain::RunMode::Direct => "direct",
+        })
+        .unwrap_or("unknown")
+        .to_owned();
+    let loop_guard = crate::config::tap_loop_guard_clause(status.config.upstream_mode);
+    McpTapConfigOutput {
+        running: status.running,
+        paused,
+        binary_available: status.binary_available,
+        proxy_addr: status.proxy_addr,
+        return_port: status.return_port,
+        ca_trusted: status.ca_trusted,
+        scope_mode: format_tap_scope_mode(status.config.scope_mode).to_owned(),
+        upstream_mode: format_tap_upstream_mode(status.config.upstream_mode).to_owned(),
+        domains: status.config.domains,
+        processes: status.config.processes,
+        bypass_hosts: status.config.bypass_hosts,
+        block_quic: status.config.block_quic,
+        storage_mb: status.config.storage_mb,
+        loop_guard,
+        run_mode,
+    }
+}
+
+fn apply_incremental_list(
+    current: &[String],
+    add: Option<&[String]>,
+    remove: Option<&[String]>,
+    case_insensitive: bool,
+) -> (Vec<String>, Vec<String>) {
+    let matches_entry = |left: &str, right: &str| {
+        if case_insensitive {
+            left.eq_ignore_ascii_case(right)
+        } else {
+            left == right
+        }
+    };
+    let mut next: Vec<String> = current.to_vec();
+    if let Some(removals) = remove {
+        let trimmed: Vec<&str> = removals
+            .iter()
+            .map(|item| item.trim())
+            .filter(|item| !item.is_empty())
+            .collect();
+        next.retain(|existing| !trimmed.iter().any(|rem| matches_entry(existing, rem)));
+    }
+    let mut newly_added = Vec::new();
+    if let Some(additions) = add {
+        for raw in additions {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !next.iter().any(|existing| matches_entry(existing, trimmed)) {
+                let owned = trimmed.to_owned();
+                next.push(owned.clone());
+                if !current
+                    .iter()
+                    .any(|existing| matches_entry(existing, trimmed))
+                {
+                    newly_added.push(owned);
+                }
+            }
+        }
+    }
+    (next, newly_added)
+}
+
+pub(crate) fn find_tap_overridden_rules(
+    added_domains: &[String],
+    added_processes: &[String],
+    existing_rules: &[crate::domain::RuleEntry],
+) -> Vec<McpTapOverriddenRule> {
+    let is_mitm_rule = |entry: &crate::domain::RuleEntry| {
+        entry.proxy == crate::tap::TAP_PROXY_NAME
+            || entry.payload.contains(crate::tap::TAP_RETURN_LISTENER_NAME)
+            || entry.payload.contains(crate::tap::TAP_PROXY_NAME)
+            || entry
+                .payload
+                .contains(crate::tap::sidecar::TAPD_BINARY_NAME)
+    };
+    let mut overrides = Vec::new();
+    for domain in added_domains {
+        let trimmed = domain.trim();
+        let is_wildcard = trimmed.starts_with("*.") || trimmed.starts_with('.');
+        let target_host = trimmed
+            .trim_start_matches("*.")
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        if target_host.is_empty() {
+            continue;
+        }
+        for entry in existing_rules {
+            if is_mitm_rule(entry) {
+                continue;
+            }
+            let kind = entry.kind.trim().to_ascii_uppercase();
+            let payload = entry.payload.trim();
+            let payload_lower = payload.to_ascii_lowercase();
+            let matched = match kind.as_str() {
+                "DOMAIN" => {
+                    payload_lower == target_host
+                        || (is_wildcard && payload_lower.ends_with(&format!(".{target_host}")))
+                }
+                "DOMAIN-SUFFIX" => {
+                    target_host == payload_lower
+                        || target_host.ends_with(&format!(".{payload_lower}"))
+                        || (is_wildcard && payload_lower.ends_with(&format!(".{target_host}")))
+                }
+                "DOMAIN-KEYWORD" => {
+                    !payload_lower.is_empty() && target_host.contains(&payload_lower)
+                }
+                "DOMAIN-WILDCARD" => {
+                    let suffix = payload_lower
+                        .trim_start_matches("*.")
+                        .trim_start_matches('.');
+                    !suffix.is_empty()
+                        && (target_host == suffix || target_host.ends_with(&format!(".{suffix}")))
+                }
+                _ => false,
+            };
+            if matched {
+                overrides.push(McpTapOverriddenRule {
+                    target: trimmed.to_owned(),
+                    rule: format!("{kind},{payload},{}", entry.proxy),
+                    rule_kind: kind,
+                    rule_payload: payload.to_owned(),
+                    rule_proxy: entry.proxy.clone(),
+                });
+                break;
+            }
+        }
+    }
+    for process in added_processes {
+        let trimmed = process.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        for entry in existing_rules {
+            if is_mitm_rule(entry) {
+                continue;
+            }
+            let kind = entry.kind.trim().to_ascii_uppercase();
+            if kind == "PROCESS-NAME" && entry.payload.trim().eq_ignore_ascii_case(trimmed) {
+                let payload = entry.payload.trim();
+                overrides.push(McpTapOverriddenRule {
+                    target: trimmed.to_owned(),
+                    rule: format!("{kind},{payload},{}", entry.proxy),
+                    rule_kind: kind,
+                    rule_payload: payload.to_owned(),
+                    rule_proxy: entry.proxy.clone(),
+                });
+                break;
+            }
+        }
+    }
+    overrides
+}
+
+fn handle_tap_update_scope(
+    backend: &mut Backend,
+    tray_state: &mut tray::TrayState,
+    auth: &AuthContext,
+    input: McpTapUpdateScopeInput,
+) -> Result<McpTapUpdateScopeOutput, AppError> {
+    backend.mcp.shared_state().revalidate_write(auth)?;
+    let any_field = input.add_domains.is_some()
+        || input.remove_domains.is_some()
+        || input.add_processes.is_some()
+        || input.remove_processes.is_some()
+        || input.add_bypass_hosts.is_some()
+        || input.remove_bypass_hosts.is_some()
+        || input.scope_mode.is_some()
+        || input.upstream_mode.is_some()
+        || input.block_quic.is_some()
+        || input.storage_mb.is_some();
+    if !any_field {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "Specify at least one MitM scope setting to update",
+        ));
+    }
+
+    let previous_config = backend.settings.get().tap.normalized();
+    let mut next_config = previous_config.clone();
+    let (next_domains, newly_added_domains) = apply_incremental_list(
+        &previous_config.domains,
+        input.add_domains.as_deref(),
+        input.remove_domains.as_deref(),
+        true,
+    );
+    let (next_processes, newly_added_processes) = apply_incremental_list(
+        &previous_config.processes,
+        input.add_processes.as_deref(),
+        input.remove_processes.as_deref(),
+        false,
+    );
+    let (next_bypass_hosts, _) = apply_incremental_list(
+        &previous_config.bypass_hosts,
+        input.add_bypass_hosts.as_deref(),
+        input.remove_bypass_hosts.as_deref(),
+        true,
+    );
+    next_config.domains = next_domains;
+    next_config.processes = next_processes;
+    next_config.bypass_hosts = next_bypass_hosts;
+
+    if let Some(ref mode) = input.scope_mode {
+        next_config.scope_mode = parse_tap_scope_mode(mode)?;
+    }
+    if let Some(ref upstream) = input.upstream_mode {
+        next_config.upstream_mode = parse_tap_upstream_mode(upstream)?;
+    }
+    if let Some(block_quic) = input.block_quic {
+        next_config.block_quic = block_quic;
+    }
+    if let Some(storage_mb) = input.storage_mb {
+        next_config.storage_mb = storage_mb;
+    }
+
+    next_config = next_config.normalized();
+    next_config.validate()?;
+
+    let mut changes_summary = Vec::new();
+    if next_config.scope_mode != previous_config.scope_mode {
+        changes_summary.push(format!(
+            "scope_mode: {} -> {}",
+            format_tap_scope_mode(previous_config.scope_mode),
+            format_tap_scope_mode(next_config.scope_mode)
+        ));
+    }
+    if next_config.upstream_mode != previous_config.upstream_mode {
+        changes_summary.push(format!(
+            "upstream_mode: {} -> {}",
+            format_tap_upstream_mode(previous_config.upstream_mode),
+            format_tap_upstream_mode(next_config.upstream_mode)
+        ));
+    }
+    if next_config.domains != previous_config.domains {
+        changes_summary.push(format!(
+            "domains: {} -> {} target(s)",
+            previous_config.domains.len(),
+            next_config.domains.len()
+        ));
+    }
+    if next_config.processes != previous_config.processes {
+        changes_summary.push(format!(
+            "processes: {} -> {} target(s)",
+            previous_config.processes.len(),
+            next_config.processes.len()
+        ));
+    }
+    if next_config.bypass_hosts != previous_config.bypass_hosts {
+        changes_summary.push(format!(
+            "bypass_hosts: {} -> {} host(s)",
+            previous_config.bypass_hosts.len(),
+            next_config.bypass_hosts.len()
+        ));
+    }
+    if next_config.block_quic != previous_config.block_quic {
+        changes_summary.push(format!(
+            "block_quic: {} -> {}",
+            previous_config.block_quic, next_config.block_quic
+        ));
+    }
+    if next_config.storage_mb != previous_config.storage_mb {
+        changes_summary.push(format!(
+            "storage_mb: {} -> {} MB",
+            previous_config.storage_mb, next_config.storage_mb
+        ));
+    }
+
+    let switching_to_all_http = next_config.scope_mode == crate::tap::TapScopeMode::AllHttp
+        && previous_config.scope_mode != crate::tap::TapScopeMode::AllHttp;
+    let confirmed = input.confirmed.unwrap_or(false);
+    if switching_to_all_http && !confirmed {
+        let current_config = build_mcp_tap_config_output(backend, false);
+        return Ok(McpTapUpdateScopeOutput {
+            applied: false,
+            needs_confirmation: true,
+            risk: "high".into(),
+            impact_warning: Some(
+                "切换为 all_http 将对所有 443/8443 TLS 流量进行 MitM 抓包解密（未配置 bypass_hosts 的敏感站点也会被解密）。请向用户确认后传入 confirmed: true 重新调用。"
+                    .into(),
+            ),
+            changes_summary,
+            reloaded: false,
+            overridden_rules: Vec::new(),
+            config: current_config,
+            snapshot_id: None,
+            summary: "Switching MitM capture scope to all_http requires user confirmation".into(),
+        });
+    }
+
+    if changes_summary.is_empty() {
+        let current_config = build_mcp_tap_config_output(backend, false);
+        return Ok(McpTapUpdateScopeOutput {
+            applied: true,
+            needs_confirmation: false,
+            risk: "low".into(),
+            impact_warning: None,
+            changes_summary,
+            reloaded: false,
+            overridden_rules: Vec::new(),
+            config: current_config,
+            snapshot_id: None,
+            summary: "No MitM capture scope settings changed".into(),
+        });
+    }
+
+    backend.mcp.shared_state().revalidate_write(auth)?;
+    let was_running = backend.tap.is_running();
+    backend.update_tap_config(next_config)?;
+    let after_fingerprint = compute_tap_capture_config_fingerprint(backend)?;
+    let snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
+        "tap_capture_config",
+        "tap_scope",
+        format!(
+            "Updated MitM capture scope ({})",
+            changes_summary.join(", ")
+        ),
+        after_fingerprint,
+        McpUndoPayload::TapCaptureConfig { previous_config },
+    );
+    tray_state.invalidate();
+    let live_rules = backend
+        .engine
+        .as_mut()
+        .and_then(|engine| engine.runtime.rules().ok())
+        .unwrap_or_default();
+    let overridden_rules =
+        find_tap_overridden_rules(&newly_added_domains, &newly_added_processes, &live_rules);
+    let updated_config = build_mcp_tap_config_output(backend, false);
+    let risk = if switching_to_all_http { "high" } else { "low" };
+    Ok(McpTapUpdateScopeOutput {
+        applied: true,
+        needs_confirmation: false,
+        risk: risk.into(),
+        impact_warning: switching_to_all_http.then(|| {
+            "已切换为 all_http 全量抓包模式；如需撤回可调用 verge_revert_last_change。".into()
+        }),
+        summary: format!(
+            "Updated MitM capture scope (reloaded={}, changes={})",
+            was_running,
+            changes_summary.len()
+        ),
+        changes_summary,
+        reloaded: was_running,
+        overridden_rules,
+        config: updated_config,
+        snapshot_id,
+    })
+}
+
+fn handle_tap_control_task(
+    backend: &mut Backend,
+    tray_state: &mut tray::TrayState,
+    auth: &AuthContext,
+    action: String,
+    confirmed: bool,
+    reply: oneshot::Sender<Result<McpTapControlOutput, AppError>>,
+) {
+    if let Err(err) = backend.mcp.shared_state().revalidate_write(auth) {
+        let _ = reply.send(Err(err));
+        return;
+    }
+    backend.reap_tap_if_exited();
+    match action.as_str() {
+        "start" | "stop" => {
+            let current = backend.tap_status();
+            if !confirmed {
+                let warning = if action == "start" {
+                    "启动 MitM 抓包会拉起 verge-tapd 并重载 Mihomo 内核以置顶注入抓包规则，活跃连接可能短暂中断。请向用户确认后传入 confirmed: true 重新调用。"
+                } else {
+                    "停止 MitM 抓包会关闭 verge-tapd 并重载 Mihomo 内核以移除抓包转发规则，活跃连接可能短暂中断。请向用户确认后传入 confirmed: true 重新调用。"
+                };
+                let _ = reply.send(Ok(McpTapControlOutput {
+                    applied: false,
+                    needs_confirmation: true,
+                    risk: "high".into(),
+                    action: action.clone(),
+                    impact_warning: Some(warning.into()),
+                    running: current.running,
+                    paused: current.paused,
+                    proxy_addr: current.proxy_addr,
+                    return_port: current.return_port,
+                    summary: format!("Confirmation required before MitM '{action}'"),
+                }));
+                return;
+            }
+            let outcome = if action == "start" {
+                let config = backend.settings.get().tap.clone();
+                backend.start_tap(config)
+            } else {
+                backend.stop_tap()
+            };
+            match outcome {
+                Ok(status) => {
+                    tray_state.invalidate();
+                    let summary = if action == "start" {
+                        "Started MitM capture session".into()
+                    } else {
+                        "Stopped MitM capture session".into()
+                    };
+                    let _ = reply.send(Ok(McpTapControlOutput {
+                        applied: true,
+                        needs_confirmation: false,
+                        risk: "high".into(),
+                        action,
+                        impact_warning: None,
+                        running: status.running,
+                        paused: status.paused,
+                        proxy_addr: status.proxy_addr,
+                        return_port: status.return_port,
+                        summary,
+                    }));
+                }
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                }
+            }
+        }
+        "pause" | "resume" | "clear_flows" => {
+            let Some((api_addr, ui_token)) = backend.tap.api_credentials() else {
+                let _ = reply.send(Err(tap_not_running_error()));
+                return;
+            };
+            let current = backend.tap_status();
+            let shared_state = backend.mcp.shared_state();
+            let auth_clone = auth.clone();
+            thread::spawn(move || {
+                let result = (|| {
+                    shared_state.revalidate_write(&auth_clone)?;
+                    let client = crate::tap::client::TapClient::new(api_addr, ui_token)
+                        .map_err(sanitize_tap_mcp_error)?;
+                    let paused = match action.as_str() {
+                        "pause" => {
+                            client
+                                .patch_settings(&crate::tap::TapSettingsPatch {
+                                    paused: Some(true),
+                                    ..crate::tap::TapSettingsPatch::default()
+                                })
+                                .map_err(sanitize_tap_mcp_error)?;
+                            true
+                        }
+                        "resume" => {
+                            client
+                                .patch_settings(&crate::tap::TapSettingsPatch {
+                                    paused: Some(false),
+                                    ..crate::tap::TapSettingsPatch::default()
+                                })
+                                .map_err(sanitize_tap_mcp_error)?;
+                            false
+                        }
+                        "clear_flows" => {
+                            client.clear_flows().map_err(sanitize_tap_mcp_error)?;
+                            client.status().map(|status| status.paused).unwrap_or(false)
+                        }
+                        _ => unreachable!(),
+                    };
+                    let summary = match action.as_str() {
+                        "pause" => "Paused MitM capture",
+                        "resume" => "Resumed MitM capture",
+                        _ => "Cleared captured MitM flows",
+                    };
+                    Ok(McpTapControlOutput {
+                        applied: true,
+                        needs_confirmation: false,
+                        risk: "low".into(),
+                        action,
+                        impact_warning: None,
+                        running: true,
+                        paused,
+                        proxy_addr: current.proxy_addr,
+                        return_port: current.return_port,
+                        summary: summary.into(),
+                    })
+                })();
+                let _ = reply.send(result);
+            });
+        }
+        other => {
+            let _ = reply.send(Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "unsupported action '{other}'; expected start, stop, pause, resume, or clear_flows"
+                ),
+            )));
+        }
+    }
 }
 
 pub(super) fn handle_commit(
@@ -3796,6 +4736,24 @@ fn handle_revert_last_change(
             }
             "Reverted application settings to previous snapshot".into()
         }
+        McpUndoPayload::TapCaptureConfig { previous_config } => {
+            if backend.settings.get().tap.scope_mode != crate::tap::TapScopeMode::AllHttp
+                && previous_config.scope_mode == crate::tap::TapScopeMode::AllHttp
+            {
+                return Err(AppError::new(
+                    ErrorCode::Conflict,
+                    "Cannot automatically revert MitM capture scope from 'targeted' back to 'all_http'; call tap_update_scope with scope_mode='all_http' and confirmed=true after user confirmation",
+                ));
+            }
+            backend.update_tap_config(previous_config.clone())?;
+            "Reverted MitM capture scope configuration to previous snapshot".into()
+        }
+        McpUndoPayload::TapRuleset { .. } => {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                "MitM ruleset revert must run asynchronously via verge-tapd",
+            ));
+        }
     };
 
     let remaining_snapshots = backend.mcp.shared_state().remove_undo_snapshot(&entry.id);
@@ -4065,6 +5023,10 @@ fn compute_current_undo_target_fingerprint(
             compute_tailscale_settings_fingerprint(backend).map(Some)
         }
         McpUndoPayload::AppSettings { .. } => compute_app_settings_fingerprint(backend).map(Some),
+        McpUndoPayload::TapCaptureConfig { .. } => {
+            compute_tap_capture_config_fingerprint(backend).map(Some)
+        }
+        McpUndoPayload::TapRuleset { .. } => Ok(None),
     }
 }
 

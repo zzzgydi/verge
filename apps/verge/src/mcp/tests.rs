@@ -36,12 +36,16 @@ use super::{
         McpSelectProxyOutput, McpSetModeOutput, McpSetScriptOutput, McpStatusOutput,
         McpSwitchProfileOutput, McpSystemProxyOutput, McpSystemProxyServiceStatus,
         McpSystemProxySettingsSummary, McpSystemProxyStateSummary, McpTailscaleSettingsSummary,
-        McpTailscaleStatusOutput, McpTapFlowSummary, McpTapFlowsOutput, McpTapStatusOutput,
-        McpUpdateAppSettingsInput, McpUpdateAppSettingsOutput, McpUpdateAutomationInput,
-        McpUpdateAutomationOutput, McpUpdateGeoDataOutput, McpUpdateNetworkSettingsInput,
-        McpUpdateNetworkSettingsOutput, McpUpdateProfileMetaOutput, McpUpdateProfileOutput,
-        McpUpdateProfileYamlOutput, McpUpdateSystemProxyInput, McpUpdateSystemProxyOutput,
-        McpUpdateTailscaleSettingsInput, McpUpdateTailscaleSettingsOutput,
+        McpTailscaleStatusOutput, McpTapComposeInput, McpTapComposeOutput, McpTapConfigOutput,
+        McpTapControlOutput, McpTapFlowSummary, McpTapFlowsOutput, McpTapInspectFlowOutput,
+        McpTapOverriddenRule, McpTapRuleGroup, McpTapRulesetOutput, McpTapSanitizedBody,
+        McpTapStatusOutput, McpTapUpdateRulesInput, McpTapUpdateRulesOutput,
+        McpTapUpdateScopeInput, McpTapUpdateScopeOutput, McpUpdateAppSettingsInput,
+        McpUpdateAppSettingsOutput, McpUpdateAutomationInput, McpUpdateAutomationOutput,
+        McpUpdateGeoDataOutput, McpUpdateNetworkSettingsInput, McpUpdateNetworkSettingsOutput,
+        McpUpdateProfileMetaOutput, McpUpdateProfileOutput, McpUpdateProfileYamlOutput,
+        McpUpdateSystemProxyInput, McpUpdateSystemProxyOutput, McpUpdateTailscaleSettingsInput,
+        McpUpdateTailscaleSettingsOutput,
     },
     security::{
         CimdClientMetadata, pkce_s256_challenge, validate_cimd_client_id_url,
@@ -1356,6 +1360,285 @@ impl McpBackend for MockBackend {
     ) -> BoxFutureResult<McpTapFlowsOutput> {
         self.tap_list_flows(limit, cursor, Some(host), None)
     }
+
+    fn tap_get_config(&self) -> BoxFutureResult<McpTapConfigOutput> {
+        Box::pin(async {
+            Ok(McpTapConfigOutput {
+                running: true,
+                paused: false,
+                binary_available: true,
+                proxy_addr: Some("127.0.0.1:8889".into()),
+                return_port: Some(18788),
+                ca_trusted: Some(true),
+                scope_mode: "targeted".into(),
+                upstream_mode: "mihomo_loopback".into(),
+                domains: vec!["api.github.com".into()],
+                processes: vec![],
+                bypass_hosts: vec![],
+                block_quic: true,
+                storage_mb: 256,
+                loop_guard: "(NOT,((IN-NAME,verge-tap-return)))".into(),
+                run_mode: "rule".into(),
+            })
+        })
+    }
+
+    fn tap_update_scope(
+        &self,
+        _auth: AuthContext,
+        input: McpTapUpdateScopeInput,
+    ) -> BoxFutureResult<McpTapUpdateScopeOutput> {
+        Box::pin(async move {
+            let switching_all_http = input.scope_mode.as_deref() == Some("all_http");
+            let confirmed = input.confirmed.unwrap_or(false);
+            if switching_all_http && !confirmed {
+                return Ok(McpTapUpdateScopeOutput {
+                    applied: false,
+                    needs_confirmation: true,
+                    risk: "high".into(),
+                    impact_warning: Some("Switching to all_http requires confirmation".into()),
+                    changes_summary: vec!["scope_mode: targeted -> all_http".into()],
+                    reloaded: false,
+                    overridden_rules: vec![],
+                    config: McpTapConfigOutput {
+                        running: true,
+                        paused: false,
+                        binary_available: true,
+                        proxy_addr: Some("127.0.0.1:8889".into()),
+                        return_port: Some(18788),
+                        ca_trusted: Some(true),
+                        scope_mode: "targeted".into(),
+                        upstream_mode: "mihomo_loopback".into(),
+                        domains: vec!["api.github.com".into()],
+                        processes: vec![],
+                        bypass_hosts: vec![],
+                        block_quic: true,
+                        storage_mb: 256,
+                        loop_guard: "(NOT,((IN-NAME,verge-tap-return)))".into(),
+                        run_mode: "rule".into(),
+                    },
+                    snapshot_id: None,
+                    summary: "Confirmation required before switching to all_http".into(),
+                });
+            }
+            let mut domains = vec!["api.github.com".to_owned()];
+            if let Some(add) = input.add_domains {
+                domains.extend(add);
+            }
+            let upstream_mode = input
+                .upstream_mode
+                .unwrap_or_else(|| "mihomo_loopback".into());
+            let return_port = Some(18788);
+            let loop_guard = if upstream_mode == "direct" {
+                crate::config::tap_loop_guard_clause(crate::tap::TapUpstreamMode::Direct)
+            } else {
+                crate::config::tap_loop_guard_clause(crate::tap::TapUpstreamMode::MihomoLoopback)
+            };
+            Ok(McpTapUpdateScopeOutput {
+                applied: true,
+                needs_confirmation: false,
+                risk: if switching_all_http { "high" } else { "low" }.into(),
+                impact_warning: None,
+                changes_summary: vec!["domains updated".into()],
+                reloaded: true,
+                overridden_rules: vec![McpTapOverriddenRule {
+                    target: "fxg.jinritemai.com".into(),
+                    rule_kind: "DOMAIN-SUFFIX".into(),
+                    rule_payload: "jinritemai.com".into(),
+                    rule_proxy: "内网处理".into(),
+                    rule: "DOMAIN-SUFFIX,jinritemai.com,内网处理".into(),
+                }],
+                config: McpTapConfigOutput {
+                    running: true,
+                    paused: false,
+                    binary_available: true,
+                    proxy_addr: Some("127.0.0.1:8889".into()),
+                    return_port,
+                    ca_trusted: Some(true),
+                    scope_mode: input.scope_mode.unwrap_or_else(|| "targeted".into()),
+                    upstream_mode,
+                    domains,
+                    processes: vec![],
+                    bypass_hosts: vec![],
+                    block_quic: input.block_quic.unwrap_or(true),
+                    storage_mb: input.storage_mb.unwrap_or(256),
+                    loop_guard,
+                    run_mode: "rule".into(),
+                },
+                snapshot_id: Some("undo_tap_scope_1".into()),
+                summary: "Updated MitM capture scope (reloaded=true, changes=1)".into(),
+            })
+        })
+    }
+
+    fn tap_control(
+        &self,
+        _auth: AuthContext,
+        action: String,
+        confirmed: bool,
+    ) -> BoxFutureResult<McpTapControlOutput> {
+        Box::pin(async move {
+            if matches!(action.as_str(), "start" | "stop") && !confirmed {
+                return Ok(McpTapControlOutput {
+                    applied: false,
+                    needs_confirmation: true,
+                    risk: "high".into(),
+                    action: action.clone(),
+                    impact_warning: Some("Confirmation required".into()),
+                    running: action != "start",
+                    paused: false,
+                    proxy_addr: Some("127.0.0.1:8889".into()),
+                    return_port: Some(18788),
+                    summary: format!("Confirmation required before MitM '{action}'"),
+                });
+            }
+            Ok(McpTapControlOutput {
+                applied: true,
+                needs_confirmation: false,
+                risk: if matches!(action.as_str(), "start" | "stop") {
+                    "high"
+                } else {
+                    "low"
+                }
+                .into(),
+                running: action != "stop",
+                paused: action == "pause",
+                proxy_addr: (action != "stop").then(|| "127.0.0.1:8889".into()),
+                return_port: (action != "stop").then_some(18788),
+                impact_warning: None,
+                summary: format!("Executed MitM action '{action}'"),
+                action,
+            })
+        })
+    }
+
+    fn tap_inspect_flow(
+        &self,
+        id: i64,
+        _include_request_body: bool,
+        _include_response_body: bool,
+        _max_body_bytes: usize,
+        _include_sse: bool,
+        _include_ws: bool,
+    ) -> BoxFutureResult<McpTapInspectFlowOutput> {
+        Box::pin(async move {
+            Ok(McpTapInspectFlowOutput {
+                id,
+                commit_seq: 1,
+                method: "POST".into(),
+                scheme: "https".into(),
+                host: "api.github.com".into(),
+                path: "/v1/items?token=[REDACTED]".into(),
+                url: "https://api.github.com/v1/items?token=[REDACTED]".into(),
+                status: 200,
+                protocol: "HTTP/2".into(),
+                content_type: "application/json".into(),
+                req_size: 64,
+                res_size: 128,
+                duration_ms: 35,
+                headers_ms: 12,
+                upstream_protocol: Some("HTTP/2".into()),
+                error: None,
+                created_at: "2026-12-25T00:00:00Z".into(),
+                request_headers: std::collections::BTreeMap::from([(
+                    "Authorization".into(),
+                    vec!["[REDACTED]".into()],
+                )]),
+                response_headers: std::collections::BTreeMap::from([(
+                    "Content-Type".into(),
+                    vec!["application/json".into()],
+                )]),
+                request_body: Some(McpTapSanitizedBody {
+                    binary: false,
+                    captured_size: 32,
+                    truncated: false,
+                    text: Some(r#"{"token":"[REDACTED]"}"#.into()),
+                }),
+                response_body: Some(McpTapSanitizedBody {
+                    binary: false,
+                    captured_size: 32,
+                    truncated: false,
+                    text: Some(r#"{"ok":true}"#.into()),
+                }),
+                is_sse: false,
+                sse_event_count: 0,
+                sse_truncated: false,
+                sse_events: vec![],
+                is_websocket: false,
+                ws_frame_count: 0,
+                ws_truncated: false,
+                ws_frames: vec![],
+            })
+        })
+    }
+
+    fn tap_get_rules(&self) -> BoxFutureResult<McpTapRulesetOutput> {
+        Box::pin(async {
+            Ok(McpTapRulesetOutput {
+                groups: vec![McpTapRuleGroup {
+                    id: "default".into(),
+                    name: "Default".into(),
+                    enabled: true,
+                    source: "example.com resHeaders://x-debug=1".into(),
+                }],
+                values: std::collections::BTreeMap::new(),
+                breakpoints: vec![],
+            })
+        })
+    }
+
+    fn tap_update_rules(
+        &self,
+        _auth: AuthContext,
+        input: McpTapUpdateRulesInput,
+    ) -> BoxFutureResult<McpTapUpdateRulesOutput> {
+        Box::pin(async move {
+            let ruleset = McpTapRulesetOutput {
+                groups: input.groups,
+                values: input.values.unwrap_or_default(),
+                breakpoints: input.breakpoints.unwrap_or_default(),
+            };
+            let summary = format!(
+                "Updated MitM rules ({} groups, {} breakpoints)",
+                ruleset.groups.len(),
+                ruleset.breakpoints.len()
+            );
+            Ok(McpTapUpdateRulesOutput {
+                applied: true,
+                ruleset,
+                snapshot_id: Some("undo_tap_rules_1".into()),
+                summary,
+            })
+        })
+    }
+
+    fn tap_compose(
+        &self,
+        _auth: AuthContext,
+        input: McpTapComposeInput,
+    ) -> BoxFutureResult<McpTapComposeOutput> {
+        Box::pin(async move {
+            if !input.confirmed.unwrap_or(false) {
+                return Ok(McpTapComposeOutput {
+                    sent: false,
+                    needs_confirmation: true,
+                    risk: "high".into(),
+                    impact_warning: Some("Confirmation required before composing request".into()),
+                    flow_id: None,
+                    summary: "Confirmation required before composing HTTP request via MitM proxy"
+                        .into(),
+                });
+            }
+            Ok(McpTapComposeOutput {
+                sent: true,
+                needs_confirmation: false,
+                risk: "high".into(),
+                impact_warning: None,
+                flow_id: Some(99),
+                summary: "Composed HTTP request via MitM proxy (flow #99)".into(),
+            })
+        })
+    }
 }
 
 fn post_mcp(client: &Client, port: u16, token: &str, body: Value) -> reqwest::blocking::Response {
@@ -1489,7 +1772,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     assert!(instructions.contains("verge_set_profile_script"));
     assert!(instructions.contains("verge_revert_last_change"));
 
-    // 2. tools/list: all 47 tools with inputSchema, outputSchema, and annotations
+    // 2. tools/list: all 54 tools with inputSchema, outputSchema, and annotations
     let tools_resp = post_mcp(
         &client,
         port,
@@ -1499,12 +1782,15 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     assert_eq!(tools_resp.status(), 200);
     let tools_json = resp_json(tools_resp);
     let tools = tools_json["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 47);
+    assert_eq!(tools.len(), 54);
     for tap_tool in [
         "tap_status",
         "tap_list_flows",
         "tap_get_flow",
         "tap_search_flows",
+        "tap_get_config",
+        "tap_inspect_flow",
+        "tap_get_rules",
     ] {
         let found = tools
             .iter()
@@ -1513,6 +1799,21 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
         assert_eq!(
             found["annotations"]["readOnlyHint"], true,
             "{tap_tool} must carry readOnlyHint=true"
+        );
+    }
+    for tap_write_tool in [
+        "tap_update_scope",
+        "tap_control",
+        "tap_update_rules",
+        "tap_compose",
+    ] {
+        let found = tools
+            .iter()
+            .find(|tool| tool["name"] == tap_write_tool)
+            .unwrap_or_else(|| panic!("missing write MitM tool {tap_write_tool}"));
+        assert_eq!(
+            found["annotations"]["readOnlyHint"], false,
+            "{tap_write_tool} must carry readOnlyHint=false"
         );
     }
     for tool in tools {
@@ -1640,6 +1941,9 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
             "tap_search_flows",
             json!({ "host": "github.com", "limit": 10 }),
         ),
+        (108, "tap_get_config", json!({})),
+        (109, "tap_inspect_flow", json!({ "id": 1 })),
+        (110, "tap_get_rules", json!({})),
     ] {
         let resp = post_mcp(
             &client,
@@ -1752,6 +2056,35 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
             "verge_update_geodata",
             json!({ "kind": "geoip", "confirmed": true }),
         ),
+        (
+            134,
+            "tap_update_scope",
+            json!({ "add_domains": ["fxg.jinritemai.com"] }),
+        ),
+        (135, "tap_control", json!({ "action": "pause" })),
+        (
+            136,
+            "tap_update_rules",
+            json!({
+                "groups": [{
+                    "id": "g1",
+                    "name": "Debug",
+                    "enabled": true,
+                    "source": "fxg.jinritemai.com resHeaders://x-secret=topsecret"
+                }]
+            }),
+        ),
+        (
+            137,
+            "tap_compose",
+            json!({
+                "url": "https://fxg.jinritemai.com/api?token=supersecret",
+                "method": "POST",
+                "headers": { "Authorization": ["Bearer live-secret"] },
+                "body": "{\"password\":\"p1\"}",
+                "confirmed": true
+            }),
+        ),
     ] {
         let resp = post_mcp(
             &client,
@@ -1771,16 +2104,16 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
             "write tool {name} error: {body}"
         );
     }
-    // All read + write tool calls are broadcast in real time; 22 of them are successful writes.
+    // All read + write tool calls are broadcast in real time; 26 of them are successful writes.
     {
         let recorded = activities.lock().unwrap();
-        assert_eq!(recorded.len(), 47);
+        assert_eq!(recorded.len(), 54);
         assert_eq!(
             recorded
                 .iter()
                 .filter(|entry| entry.write_action && entry.ok)
                 .count(),
-            22
+            26
         );
     }
 
@@ -1911,8 +2244,168 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
         "tap_get_flow audit summary must not log captured flow host: {}",
         tap_get_entry.summary
     );
-    // Failed write + 4 resources + 6 prompts also emitted real-time McpActivity events.
-    assert_eq!(activities.lock().unwrap().len(), 58);
+    let tap_inspect_entry = snap
+        .recent_calls
+        .iter()
+        .find(|entry| entry.target == "tap_inspect_flow")
+        .expect("tap_inspect_flow must be audited");
+    assert!(
+        !tap_inspect_entry.summary.contains("api.github.com")
+            && !tap_inspect_entry.summary.contains("token"),
+        "tap_inspect_flow audit summary must not log raw URL/headers/body: {}",
+        tap_inspect_entry.summary
+    );
+    let tap_compose_entry = snap
+        .recent_calls
+        .iter()
+        .find(|entry| entry.target == "tap_compose")
+        .expect("tap_compose must be audited");
+    assert!(
+        !tap_compose_entry.summary.contains("supersecret")
+            && !tap_compose_entry.summary.contains("live-secret")
+            && !tap_compose_entry.summary.contains("jinritemai"),
+        "tap_compose audit summary must not log raw URL, headers, or body: {}",
+        tap_compose_entry.summary
+    );
+    let tap_rules_entry = snap
+        .recent_calls
+        .iter()
+        .find(|entry| entry.target == "tap_update_rules")
+        .expect("tap_update_rules must be audited");
+    assert!(
+        !tap_rules_entry.summary.contains("topsecret"),
+        "tap_update_rules audit summary must not log raw rule source: {}",
+        tap_rules_entry.summary
+    );
+
+    // Confirmation gates & input validation for new MitM tools
+    let unconfirmed_all_http = resp_json(post_mcp(
+        &client,
+        port,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "tools/call",
+            "params": { "name": "tap_update_scope", "arguments": { "scope_mode": "all_http" } }
+        }),
+    ));
+    assert_eq!(unconfirmed_all_http["result"]["isError"], false);
+    assert_eq!(
+        unconfirmed_all_http["result"]["structuredContent"]["needs_confirmation"],
+        true
+    );
+    assert_eq!(
+        unconfirmed_all_http["result"]["structuredContent"]["applied"],
+        false
+    );
+
+    let unconfirmed_start = resp_json(post_mcp(
+        &client,
+        port,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 202,
+            "method": "tools/call",
+            "params": { "name": "tap_control", "arguments": { "action": "start" } }
+        }),
+    ));
+    assert_eq!(unconfirmed_start["result"]["isError"], false);
+    assert_eq!(
+        unconfirmed_start["result"]["structuredContent"]["needs_confirmation"],
+        true
+    );
+
+    let unconfirmed_compose = resp_json(post_mcp(
+        &client,
+        port,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 203,
+            "method": "tools/call",
+            "params": { "name": "tap_compose", "arguments": { "url": "https://example.com/health" } }
+        }),
+    ));
+    assert_eq!(unconfirmed_compose["result"]["isError"], false);
+    assert_eq!(
+        unconfirmed_compose["result"]["structuredContent"]["needs_confirmation"],
+        true
+    );
+    assert_eq!(
+        unconfirmed_compose["result"]["structuredContent"]["sent"],
+        false
+    );
+
+    let bad_compose_url = resp_json(post_mcp(
+        &client,
+        port,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 204,
+            "method": "tools/call",
+            "params": { "name": "tap_compose", "arguments": { "url": "file:///etc/passwd", "confirmed": true } }
+        }),
+    ));
+    assert_eq!(bad_compose_url["result"]["isError"], true);
+
+    let bad_bp_stage = resp_json(post_mcp(
+        &client,
+        port,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 205,
+            "method": "tools/call",
+            "params": {
+                "name": "tap_update_rules",
+                "arguments": {
+                    "groups": [],
+                    "breakpoints": [{ "id": "bp1", "pattern": "example.com", "stage": "invalid", "enabled": true }]
+                }
+            }
+        }),
+    ));
+    assert_eq!(bad_bp_stage["result"]["isError"], true);
+
+    // Reject embedded credentials in tap_compose URL and verify malformed serde args never leak secrets to audit log.
+    let creds_compose_url = resp_json(post_mcp(
+        &client,
+        port,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 206,
+            "method": "tools/call",
+            "params": { "name": "tap_compose", "arguments": { "url": "https://user:secretpw@example.com/api", "confirmed": true } }
+        }),
+    ));
+    assert_eq!(creds_compose_url["result"]["isError"], true);
+
+    let bad_serde_compose = resp_json(post_mcp(
+        &client,
+        port,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 207,
+            "method": "tools/call",
+            "params": { "name": "tap_compose", "arguments": { "url": "https://example.com", "confirmed": "secret-serde-leak-999" } }
+        }),
+    ));
+    assert_eq!(bad_serde_compose["result"]["isError"], true);
+    let snap_after_err = handle.snapshot();
+    for entry in &snap_after_err.recent_calls {
+        assert!(
+            !entry.summary.contains("secret-serde-leak-999") && !entry.summary.contains("secretpw"),
+            "MCP audit summary leaked rejected argument value: {}",
+            entry.summary
+        );
+    }
+    // 54 tools + 1 failed write + 4 resources + 6 prompts + 7 MitM guard calls = 72 McpActivity events.
+    assert_eq!(activities.lock().unwrap().len(), 72);
     let cleared = handle.clear_audit_log();
     assert!(cleared.recent_calls.is_empty());
 

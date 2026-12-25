@@ -4481,3 +4481,259 @@ fn agent_ipc_cannot_read_tap_status_or_ui_token_and_mcp_errors_are_sanitized() {
     let _ = fs::remove_file(&socket);
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn mcp_tap_scope_control_overrides_and_undo_roundtrip() {
+    use crate::domain::RuleEntry;
+
+    // 1. Overridden rule detection skips MitM-injected rules (including Direct mode IN-NAME return rule).
+    let live_rules = vec![
+        RuleEntry {
+            kind: "IN-NAME".into(),
+            payload: crate::tap::TAP_RETURN_LISTENER_NAME.into(),
+            proxy: "DIRECT".into(),
+            size: 0,
+        },
+        RuleEntry {
+            kind: "AND".into(),
+            payload: format!(
+                "((NOT,((IN-NAME,{}))),(NETWORK,tcp),(DOMAIN,fxg.jinritemai.com))",
+                crate::tap::TAP_RETURN_LISTENER_NAME
+            ),
+            proxy: crate::tap::TAP_PROXY_NAME.into(),
+            size: 0,
+        },
+        RuleEntry {
+            kind: "DOMAIN-SUFFIX".into(),
+            payload: "jinritemai.com".into(),
+            proxy: "内网处理".into(),
+            size: 0,
+        },
+        RuleEntry {
+            kind: "PROCESS-NAME".into(),
+            payload: "curl".into(),
+            proxy: "DIRECT".into(),
+            size: 0,
+        },
+    ];
+    let overrides = super::mcp::find_tap_overridden_rules(
+        &["fxg.jinritemai.com".into()],
+        &["curl".into()],
+        &live_rules,
+    );
+    assert_eq!(overrides.len(), 2);
+    assert_eq!(overrides[0].target, "fxg.jinritemai.com");
+    assert_eq!(overrides[0].rule, "DOMAIN-SUFFIX,jinritemai.com,内网处理");
+    assert_eq!(overrides[1].target, "curl");
+    assert_eq!(overrides[1].rule, "PROCESS-NAME,curl,DIRECT");
+
+    // 2. Daemon MCP tasks: TapGetConfig, TapUpdateScope (incremental + Direct + all_http confirm + undo), TapControl confirm.
+    let (mut backend, dir) = super::tests::test_backend("mcp-tap-scope-undo");
+    seed_profile(&mut backend);
+    let socket = unique_sock("mcp-tap-scope-undo");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let (event_tx, _event_rx) = mpsc::channel();
+    let mut tray_state = tray::TrayState::new();
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            event_tx.clone(),
+        )));
+    let port = pick_free_port();
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port,
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let token = backend.mcp.snapshot().static_token.expect("static token");
+    let auth_rw = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token)
+        .expect("live write auth");
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::TapGetConfig(tx),
+    );
+    let cfg0 = rx.blocking_recv().unwrap().unwrap();
+    assert!(!cfg0.running);
+    assert_eq!(cfg0.scope_mode, "targeted");
+    assert_eq!(cfg0.upstream_mode, "mihomo_loopback");
+    assert!(cfg0.loop_guard.contains("IN-NAME,verge-tap-return"));
+
+    // Incremental domain add + switch to Direct executes directly and records undo snapshot.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::TapUpdateScope {
+            auth: auth_rw.clone(),
+            input: crate::mcp::backend::McpTapUpdateScopeInput {
+                add_domains: Some(vec!["fxg.jinritemai.com".into()]),
+                upstream_mode: Some("direct".into()),
+                ..Default::default()
+            },
+            reply: tx,
+        },
+    );
+    let updated = rx.blocking_recv().unwrap().unwrap();
+    assert!(updated.applied && !updated.needs_confirmation);
+    assert!(updated.snapshot_id.is_some());
+    assert_eq!(
+        updated.config.domains,
+        vec!["fxg.jinritemai.com".to_owned()]
+    );
+    assert_eq!(updated.config.upstream_mode, "direct");
+    assert_eq!(
+        updated.config.loop_guard,
+        format!("IN-NAME,{},DIRECT", crate::tap::TAP_RETURN_LISTENER_NAME)
+    );
+
+    // Switching to all_http without confirmed=true returns confirmation prompt without mutating state.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::TapUpdateScope {
+            auth: auth_rw.clone(),
+            input: crate::mcp::backend::McpTapUpdateScopeInput {
+                scope_mode: Some("all_http".into()),
+                ..Default::default()
+            },
+            reply: tx,
+        },
+    );
+    let all_http_gate = rx.blocking_recv().unwrap().unwrap();
+    assert!(!all_http_gate.applied && all_http_gate.needs_confirmation);
+    assert_eq!(
+        backend.settings.get().tap.scope_mode,
+        crate::tap::TapScopeMode::Targeted
+    );
+
+    // RevertLastChange restores previous TapCaptureConfig cleanly.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth: auth_rw.clone(),
+            snapshot_id: None,
+            reply: tx,
+        },
+    );
+    let reverted = rx.blocking_recv().unwrap().unwrap();
+    assert!(reverted.reverted);
+    assert_eq!(reverted.change_kind, "tap_capture_config");
+    assert!(backend.settings.get().tap.domains.is_empty());
+    assert_eq!(
+        backend.settings.get().tap.upstream_mode,
+        crate::tap::TapUpstreamMode::MihomoLoopback
+    );
+
+    // Reverting a change that narrowed AllHttp -> Targeted must be blocked instead of silently re-enabling AllHttp.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::TapUpdateScope {
+            auth: auth_rw.clone(),
+            input: crate::mcp::backend::McpTapUpdateScopeInput {
+                scope_mode: Some("all_http".into()),
+                confirmed: Some(true),
+                ..Default::default()
+            },
+            reply: tx,
+        },
+    );
+    let enabled_all_http = rx.blocking_recv().unwrap().unwrap();
+    assert!(enabled_all_http.applied);
+    assert_eq!(
+        backend.settings.get().tap.scope_mode,
+        crate::tap::TapScopeMode::AllHttp
+    );
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::TapUpdateScope {
+            auth: auth_rw.clone(),
+            input: crate::mcp::backend::McpTapUpdateScopeInput {
+                scope_mode: Some("targeted".into()),
+                ..Default::default()
+            },
+            reply: tx,
+        },
+    );
+    let narrowed = rx.blocking_recv().unwrap().unwrap();
+    assert!(narrowed.applied);
+    assert_eq!(
+        backend.settings.get().tap.scope_mode,
+        crate::tap::TapScopeMode::Targeted
+    );
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth: auth_rw.clone(),
+            snapshot_id: None,
+            reply: tx,
+        },
+    );
+    let blocked_revert = rx.blocking_recv().unwrap().unwrap_err();
+    assert_eq!(blocked_revert.code, ErrorCode::Conflict);
+    assert!(blocked_revert.message.contains("all_http"));
+    assert_eq!(
+        backend.settings.get().tap.scope_mode,
+        crate::tap::TapScopeMode::Targeted
+    );
+
+    // TapControl start/stop require confirmation.
+    for action in ["start", "stop"] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        super::mcp::handle_task(
+            &mut backend,
+            &server,
+            &mut tray_state,
+            &event_tx,
+            super::mcp::DaemonMcpTask::TapControl {
+                auth: auth_rw.clone(),
+                action: action.into(),
+                confirmed: false,
+                reply: tx,
+            },
+        );
+        let gate = rx.blocking_recv().unwrap().unwrap();
+        assert!(!gate.applied && gate.needs_confirmation);
+        assert_eq!(gate.action, action);
+    }
+
+    server.shutdown();
+    backend.shutdown();
+    let _ = fs::remove_file(&socket);
+    let _ = fs::remove_dir_all(dir);
+}

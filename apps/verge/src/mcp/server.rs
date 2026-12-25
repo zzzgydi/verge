@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rmcp::{
@@ -35,12 +36,16 @@ use super::{
         McpProxiesOutput, McpRevertChangeOutput, McpRevertFailoverOutput, McpRulesOutput,
         McpSelectFastestProxyOutput, McpSelectProxyOutput, McpSetModeOutput, McpSetScriptOutput,
         McpStatusOutput, McpSwitchProfileOutput, McpSystemProxyOutput, McpTailRemoteTarget,
-        McpTailscaleStatusOutput, McpTapFlowSummary, McpTapFlowsOutput, McpTapStatusOutput,
-        McpUpdateAppSettingsInput, McpUpdateAppSettingsOutput, McpUpdateAutomationInput,
-        McpUpdateAutomationOutput, McpUpdateGeoDataOutput, McpUpdateNetworkSettingsInput,
-        McpUpdateNetworkSettingsOutput, McpUpdateProfileMetaOutput, McpUpdateProfileOutput,
-        McpUpdateProfileYamlOutput, McpUpdateSystemProxyInput, McpUpdateSystemProxyOutput,
-        McpUpdateTailscaleSettingsInput, McpUpdateTailscaleSettingsOutput,
+        McpTailscaleStatusOutput, McpTapBreakpointRule, McpTapComposeInput, McpTapComposeOutput,
+        McpTapConfigOutput, McpTapControlOutput, McpTapFlowSummary, McpTapFlowsOutput,
+        McpTapInspectFlowOutput, McpTapRuleGroup, McpTapRulesetOutput, McpTapStatusOutput,
+        McpTapUpdateRulesInput, McpTapUpdateRulesOutput, McpTapUpdateScopeInput,
+        McpTapUpdateScopeOutput, McpUpdateAppSettingsInput, McpUpdateAppSettingsOutput,
+        McpUpdateAutomationInput, McpUpdateAutomationOutput, McpUpdateGeoDataOutput,
+        McpUpdateNetworkSettingsInput, McpUpdateNetworkSettingsOutput, McpUpdateProfileMetaOutput,
+        McpUpdateProfileOutput, McpUpdateProfileYamlOutput, McpUpdateSystemProxyInput,
+        McpUpdateSystemProxyOutput, McpUpdateTailscaleSettingsInput,
+        McpUpdateTailscaleSettingsOutput,
     },
     state::{AuthContext, McpSharedState},
 };
@@ -82,6 +87,10 @@ pub fn is_write_tool(name: &str) -> bool {
             | "verge_update_tailscale_settings"
             | "verge_update_app_settings"
             | "verge_update_geodata"
+            | "tap_update_scope"
+            | "tap_control"
+            | "tap_update_rules"
+            | "tap_compose"
     )
 }
 
@@ -478,6 +487,9 @@ struct UpdateGeoDataArgs {
 
 const DEFAULT_TAP_FLOWS_LIMIT: usize = 50;
 const MAX_TAP_FLOWS_LIMIT: usize = 100;
+const DEFAULT_TAP_INSPECT_BODY_BYTES: usize = 16_384;
+const MIN_TAP_INSPECT_BODY_BYTES: usize = 1;
+const MAX_TAP_INSPECT_BODY_BYTES: usize = 65_536;
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -510,6 +522,84 @@ struct TapSearchFlowsArgs {
     cursor: Option<i64>,
 }
 
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TapUpdateScopeArgs {
+    /// Domains or wildcard suffixes (e.g. `fxg.jinritemai.com`, `*.example.com`) to add incrementally.
+    add_domains: Option<Vec<String>>,
+    /// Domains to remove incrementally from the capture scope.
+    remove_domains: Option<Vec<String>>,
+    /// Process names (e.g. `curl`, `Google Chrome`) to add incrementally.
+    add_processes: Option<Vec<String>>,
+    /// Process names to remove incrementally from the capture scope.
+    remove_processes: Option<Vec<String>>,
+    /// Bypass hosts (skip TLS decryption) to add incrementally.
+    add_bypass_hosts: Option<Vec<String>>,
+    /// Bypass hosts to remove incrementally.
+    remove_bypass_hosts: Option<Vec<String>>,
+    /// Capture scope mode: `"targeted"` or `"all_http"`. Switching to `"all_http"` requires `confirmed: true`.
+    scope_mode: Option<String>,
+    /// Upstream mode after decryption: `"mihomo_loopback"` (default) or `"direct"`.
+    upstream_mode: Option<String>,
+    /// Whether to reject UDP/443 QUIC for captured targets so clients fall back to HTTPS/TCP.
+    block_quic: Option<bool>,
+    /// Local SQLite capture cache size in MB (16..=10240).
+    storage_mb: Option<u32>,
+    /// Must be `true` when switching `scope_mode` from `"targeted"` to `"all_http"`.
+    confirmed: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TapControlArgs {
+    /// Lifecycle or session action: `"start"`, `"stop"`, `"pause"`, `"resume"`, or `"clear_flows"`.
+    action: String,
+    /// Must be `true` for `"start"` or `"stop"` actions.
+    confirmed: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TapInspectFlowArgs {
+    /// Flow ID returned by `tap_list_flows` or `tap_search_flows`.
+    id: i64,
+    /// Whether to include the sanitized request body (default `true`).
+    include_request_body: Option<bool>,
+    /// Whether to include the sanitized response body (default `true`).
+    include_response_body: Option<bool>,
+    /// Maximum UTF-8 bytes per returned text/JSON body (default 16384, clamped to 1..=65536).
+    max_body_bytes: Option<usize>,
+    /// Whether to include up to 50 sanitized SSE events (default `true`).
+    include_sse: Option<bool>,
+    /// Whether to include up to 50 sanitized WebSocket frames (default `true`).
+    include_ws: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TapUpdateRulesArgs {
+    /// Full list of Whistle rule groups `{ id, name, enabled, source }` to apply.
+    groups: Vec<McpTapRuleGroup>,
+    /// Optional named Whistle values map (`{ key: value }`).
+    values: Option<BTreeMap<String, String>>,
+    /// Optional list of breakpoint rules `{ id, pattern, stage: "request" | "response", enabled }`.
+    breakpoints: Option<Vec<McpTapBreakpointRule>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TapComposeArgs {
+    /// Target `http://` or `https://` URL to send through the MitM capture proxy.
+    url: String,
+    /// Optional HTTP method (default `"GET"`).
+    method: Option<String>,
+    /// Optional HTTP request headers (`{ name: [values...] }`).
+    headers: Option<BTreeMap<String, Vec<String>>>,
+    /// Optional request body string.
+    body: Option<String>,
+    /// Must be `true` to confirm sending the request through the capture chain.
+    confirmed: Option<bool>,
+}
 fn read_annotations(title: &str, open_world: bool) -> ToolAnnotations {
     ToolAnnotations::with_title(title)
         .read_only(true)
@@ -862,6 +952,55 @@ fn build_tools() -> Vec<Tool> {
         )
         .with_output_schema::<McpTapFlowsOutput>()
         .annotate(read_annotations("MitM Search Flows", false)),
+        Tool::new(
+            "tap_get_config",
+            "Read-only full MitM capture configuration and runtime routing status (`running`, `paused`, `binary_available`, `proxy_addr`, `return_port`, `ca_trusted`, `scope_mode`, `upstream_mode`, `domains`, `processes`, `bypass_hosts`, `block_quic`, `storage_mb`, `loop_guard`, `run_mode`).",
+            schema_for_type::<EmptyArgs>(),
+        )
+        .with_output_schema::<McpTapConfigOutput>()
+        .annotate(read_annotations("MitM Get Config", false)),
+        Tool::new(
+            "tap_update_scope",
+            "Incrementally update MitM capture scope and upstream settings (`add_domains`/`remove_domains`, `add_processes`/`remove_processes`, `add_bypass_hosts`/`remove_bypass_hosts`, `scope_mode`, `upstream_mode`, `block_quic`, `storage_mb`). Hot-reloads Mihomo when capture is running, reports overridden live Mihomo rules, and records an undo snapshot for `verge_revert_last_change`. Switching `scope_mode` to `\"all_http\"` requires `confirmed: true`.",
+            schema_for_type::<TapUpdateScopeArgs>(),
+        )
+        .with_output_schema::<McpTapUpdateScopeOutput>()
+        .annotate(write_annotations("MitM Update Scope", false, true, false)),
+        Tool::new(
+            "tap_control",
+            "Control MitM capture session (`action`: \"start\" | \"stop\" | \"pause\" | \"resume\" | \"clear_flows\"). `\"start\"` and `\"stop\"` reload Mihomo and require `confirmed: true`; `\"pause\"`, `\"resume\"`, and `\"clear_flows\"` execute directly.",
+            schema_for_type::<TapControlArgs>(),
+        )
+        .with_output_schema::<McpTapControlOutput>()
+        .annotate(write_annotations("MitM Control", true, false, false)),
+        Tool::new(
+            "tap_inspect_flow",
+            "Inspect a single MitM captured flow with strictly sanitized URL query parameters, headers, text/JSON request & response bodies (binary bodies omitted), SSE events, and WebSocket frames. Sensitive keys/headers/tokens are redacted to `[REDACTED]` before returning.",
+            schema_for_type::<TapInspectFlowArgs>(),
+        )
+        .with_output_schema::<McpTapInspectFlowOutput>()
+        .annotate(read_annotations("MitM Inspect Flow", false)),
+        Tool::new(
+            "tap_get_rules",
+            "Read current Whistle rule groups, values, and breakpoint rules from the running `verge-tapd` sidecar.",
+            schema_for_type::<EmptyArgs>(),
+        )
+        .with_output_schema::<McpTapRulesetOutput>()
+        .annotate(read_annotations("MitM Get Rules", false)),
+        Tool::new(
+            "tap_update_rules",
+            "Replace Whistle rule groups, values, and breakpoint rules on the running `verge-tapd` sidecar. Records an undo snapshot so `verge_revert_last_change` can restore the previous ruleset.",
+            schema_for_type::<TapUpdateRulesArgs>(),
+        )
+        .with_output_schema::<McpTapUpdateRulesOutput>()
+        .annotate(write_annotations("MitM Update Rules", false, true, false)),
+        Tool::new(
+            "tap_compose",
+            "Send a custom HTTP/HTTPS request through the running MitM capture proxy and return the captured `flow_id`. Requires `confirmed: true`.",
+            schema_for_type::<TapComposeArgs>(),
+        )
+        .with_output_schema::<McpTapComposeOutput>()
+        .annotate(write_annotations("MitM Compose Request", true, false, true)),
     ]
 }
 
@@ -1058,7 +1197,7 @@ impl ServerHandler for VergeMcpHandler {
                     &name,
                     write_action,
                     false,
-                    error.message.clone(),
+                    safe_audit_error_summary(&name, write_action, &error),
                 );
                 Ok(tool_error_result(&error).into())
             }
@@ -1941,6 +2080,122 @@ impl VergeMcpHandler {
                     format!("Searched MitM flows ({count} matched, host filter applied)"),
                 ))
             }
+            "tap_get_config" => {
+                let _: EmptyArgs = parse_args(args)?;
+                let out = self.backend.tap_get_config().await?;
+                let summary = format!(
+                    "Read MitM config (running={}, scope_mode={}, upstream_mode={})",
+                    out.running, out.scope_mode, out.upstream_mode
+                );
+                Ok((to_json_value(out)?, summary))
+            }
+            "tap_update_scope" => {
+                let parsed: TapUpdateScopeArgs = parse_args(args)?;
+                let input = McpTapUpdateScopeInput {
+                    add_domains: parsed.add_domains,
+                    remove_domains: parsed.remove_domains,
+                    add_processes: parsed.add_processes,
+                    remove_processes: parsed.remove_processes,
+                    add_bypass_hosts: parsed.add_bypass_hosts,
+                    remove_bypass_hosts: parsed.remove_bypass_hosts,
+                    scope_mode: parsed.scope_mode,
+                    upstream_mode: parsed.upstream_mode,
+                    block_quic: parsed.block_quic,
+                    storage_mb: parsed.storage_mb,
+                    confirmed: parsed.confirmed,
+                };
+                let out = self.backend.tap_update_scope(auth.clone(), input).await?;
+                let summary = out.summary.clone();
+                Ok((to_json_value(out)?, summary))
+            }
+            "tap_control" => {
+                let parsed: TapControlArgs = parse_args(args)?;
+                let action = validate_tap_control_action(&parsed.action)?;
+                let confirmed = parsed.confirmed.unwrap_or(false);
+                let out = self
+                    .backend
+                    .tap_control(auth.clone(), action, confirmed)
+                    .await?;
+                let summary = out.summary.clone();
+                Ok((to_json_value(out)?, summary))
+            }
+            "tap_inspect_flow" => {
+                let parsed: TapInspectFlowArgs = parse_args(args)?;
+                if parsed.id <= 0 {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "flow id must be a positive integer",
+                    ));
+                }
+                let include_request_body = parsed.include_request_body.unwrap_or(true);
+                let include_response_body = parsed.include_response_body.unwrap_or(true);
+                let max_body_bytes = parsed
+                    .max_body_bytes
+                    .unwrap_or(DEFAULT_TAP_INSPECT_BODY_BYTES)
+                    .clamp(MIN_TAP_INSPECT_BODY_BYTES, MAX_TAP_INSPECT_BODY_BYTES);
+                let include_sse = parsed.include_sse.unwrap_or(true);
+                let include_ws = parsed.include_ws.unwrap_or(true);
+                let out = self
+                    .backend
+                    .tap_inspect_flow(
+                        parsed.id,
+                        include_request_body,
+                        include_response_body,
+                        max_body_bytes,
+                        include_sse,
+                        include_ws,
+                    )
+                    .await?;
+                let summary = format!("Inspected MitM flow #{}", out.id);
+                Ok((to_json_value(out)?, summary))
+            }
+            "tap_get_rules" => {
+                let _: EmptyArgs = parse_args(args)?;
+                let out = self.backend.tap_get_rules().await?;
+                let summary = format!(
+                    "Read MitM rules ({} groups, {} breakpoints)",
+                    out.groups.len(),
+                    out.breakpoints.len()
+                );
+                Ok((to_json_value(out)?, summary))
+            }
+            "tap_update_rules" => {
+                let parsed: TapUpdateRulesArgs = parse_args(args)?;
+                if let Some(ref breakpoints) = parsed.breakpoints {
+                    for bp in breakpoints {
+                        let stage = bp.stage.trim().to_ascii_lowercase();
+                        if !matches!(stage.as_str(), "request" | "response") {
+                            return Err(AppError::new(
+                                ErrorCode::InvalidInput,
+                                "breakpoint stage must be \"request\" or \"response\"",
+                            ));
+                        }
+                    }
+                }
+                let input = McpTapUpdateRulesInput {
+                    groups: parsed.groups,
+                    values: parsed.values,
+                    breakpoints: parsed.breakpoints,
+                };
+                let out = self.backend.tap_update_rules(auth.clone(), input).await?;
+                let summary = out.summary.clone();
+                Ok((to_json_value(out)?, summary))
+            }
+            "tap_compose" => {
+                let parsed: TapComposeArgs = parse_args(args)?;
+                let url = validate_tap_compose_url(&parsed.url)?;
+                let method = validate_tap_compose_method(parsed.method)?;
+                let input = McpTapComposeInput {
+                    url,
+                    method,
+                    headers: parsed.headers,
+                    body: parsed.body,
+                    confirmed: parsed.confirmed,
+                };
+                let out = self.backend.tap_compose(auth.clone(), input).await?;
+                let summary = out.summary.clone();
+                Ok((to_json_value(out)?, summary))
+            }
             other => Err(AppError::new(
                 ErrorCode::InvalidInput,
                 format!("unknown tool: {other}"),
@@ -1989,11 +2244,84 @@ fn validate_tap_kind(kind: Option<String>) -> Result<Option<String>, AppError> {
     }
 }
 
-fn parse_args<T: DeserializeOwned>(args: &Map<String, Value>) -> Result<T, AppError> {
-    serde_json::from_value(Value::Object(args.clone())).map_err(|error| {
+fn validate_tap_control_action(raw: &str) -> Result<String, AppError> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "start" | "stop" | "pause" | "resume" | "clear_flows" => Ok(normalized),
+        _ => Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "action must be one of: start, stop, pause, resume, clear_flows",
+        )),
+    }
+}
+
+fn validate_tap_compose_url(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "url must be a valid http:// or https:// URL without control characters",
+        ));
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| {
         AppError::new(
             ErrorCode::InvalidInput,
-            format!("invalid arguments: {error}"),
+            "url must be a valid http:// or https:// URL",
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none_or(|host| host.is_empty())
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "url must use http:// or https:// and include a host",
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "url must not embed username or password credentials",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_tap_compose_method(method: Option<String>) -> Result<Option<String>, AppError> {
+    let Some(raw) = method else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim().to_ascii_uppercase();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_uppercase() || b == b'-') || trimmed.len() > 16 {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "method must be a valid HTTP method token",
+        ));
+    }
+    Ok(Some(trimmed))
+}
+
+fn safe_audit_error_summary(tool_name: &str, write_action: bool, error: &AppError) -> String {
+    if tool_name.starts_with("tap_") || (write_action && error.code == ErrorCode::InvalidInput) {
+        return match error.code {
+            ErrorCode::InvalidInput => format!("Invalid parameters for {tool_name}"),
+            ErrorCode::PermissionDenied => format!("Permission denied for {tool_name}"),
+            ErrorCode::NotFound => format!("Requested resource not found for {tool_name}"),
+            ErrorCode::Conflict => format!("Precondition conflict for {tool_name}"),
+            ErrorCode::RequestTimeout => format!("Request timed out for {tool_name}"),
+            _ => format!("Tool {tool_name} failed ({:?})", error.code),
+        };
+    }
+    error.message.clone()
+}
+
+fn parse_args<T: DeserializeOwned>(args: &Map<String, Value>) -> Result<T, AppError> {
+    serde_json::from_value(Value::Object(args.clone())).map_err(|_| {
+        AppError::new(
+            ErrorCode::InvalidInput,
+            "invalid arguments: malformed, missing, or unrecognized tool parameters",
         )
     })
 }

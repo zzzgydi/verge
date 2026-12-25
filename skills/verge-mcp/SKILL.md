@@ -1,11 +1,11 @@
 ---
 name: verge-mcp
-description: Operate Verge's local Streamable HTTP MCP server safely to inspect redacted Clash/Mihomo profiles (active or inactive), author and sandbox-preview Boa JS transform scripts, manage system proxy bypass/PAC, Wi-Fi automation scenes and smart failover, Tailscale settings, safe app preferences, GeoData updates, and roll back recent AI changes.
+description: Operate Verge's local Streamable HTTP MCP server safely to inspect redacted Clash/Mihomo profiles (active or inactive), author and sandbox-preview Boa JS transform scripts, manage system proxy bypass/PAC, Wi-Fi automation scenes and smart failover, Tailscale settings, safe app preferences, GeoData updates, MitM HTTP/HTTPS capture & debugging (`tap_*`), and roll back recent AI changes.
 ---
 
 # Verge MCP Operational Guide
 
-Use this skill whenever the user asks to inspect, troubleshoot, edit, or automate Verge's Mihomo profiles, JS transform scripts, routing rules, proxy groups, system proxy, automation/failover scenes, Tailscale, app preferences, or network settings through the Verge MCP server.
+Use this skill whenever the user asks to inspect, troubleshoot, edit, or automate Verge's Mihomo profiles, JS transform scripts, routing rules, proxy groups, system proxy, automation/failover scenes, Tailscale, app preferences, MitM traffic capture/debugging, or network settings through the Verge MCP server.
 
 ## 1. Standard End-to-End Workflow
 
@@ -38,9 +38,10 @@ Use this skill whenever the user asks to inspect, troubleshoot, edit, or automat
      - High-impact `verge_update_automation` (adding or modifying a `network_scene` whose action sets `system_proxy`)
      - High-impact `verge_update_tailscale_settings` (toggling `enabled`—note first-time sign-in still requires browser auth in Verge Settings—or modifying/clearing `exit_node` / `clear_exit_node`)
      - `verge_update_geodata` (`kind`: `"geoip"` | `"geosite"` | `"country"`, reloads Mihomo core)
+    - High-impact MitM actions: `tap_control(action="start" | "stop")`, `tap_update_scope(scope_mode="all_http")` when transitioning from `"targeted"`, and `tap_compose`
    - Call them first without `confirmed: true` to receive `{ needs_confirmation: true, risk, impact_warning, changes_summary }` without mutating state.
    - Present the exact changes and disconnect/irreversibility warning clearly to the user in chat. Only re-call with `confirmed: true` after explicit user confirmation.
-   - Low-risk updates (`log_level`, `unified_delay`, `ipv6`, disabling `allow_lan`, `add_bypass`, `remove_bypass`, `guard_enabled`, `guard_interval_secs`, Tailscale `hostname`/`route_ips`/`magic_dns`/`subnets`, `verge_update_automation`, `verge_update_app_settings`) apply directly without requiring an extra confirmation round-trip.
+  - Low-risk updates (`log_level`, `unified_delay`, `ipv6`, disabling `allow_lan`, `add_bypass`, `remove_bypass`, `guard_enabled`, `guard_interval_secs`, Tailscale `hostname`/`route_ips`/`magic_dns`/`subnets`, `verge_update_automation`, `verge_update_app_settings`, incremental `tap_update_scope` domains/processes/bypass_hosts/`upstream_mode`/`block_quic`/`storage_mb`, `tap_control` `"pause"`/`"resume"`/`"clear_flows"`, and `tap_update_rules`) apply directly without requiring an extra confirmation round-trip.
 
 5. **Summarize concisely & mention rollback**
    - After any write completes, report in plain language:
@@ -170,6 +171,8 @@ function main(config, profileName, context) {
 | `verge_update_network_settings`: `log_level`, `unified_delay`, `ipv6`, `allow_lan: false` | **Low** | Safe to apply directly without extra confirmation. |
 | `verge_update_tailscale_settings`: `hostname`, `route_ips`, `magic_dns`, `subnets` | **Low** | Applies directly after domain validation; recorded in `UndoRing`. |
 | `verge_update_automation`, `verge_update_app_settings` | **Low** | Applies directly after domain validation; recorded in `UndoRing`. |
+| `tap_control`: `start` / `stop`; `tap_update_scope`: switching to `all_http`; `tap_compose` | **High** (`confirmed: true`) | Starts/stops `verge-tapd` and reloads Mihomo, broadens TLS decryption to all 443/8443 traffic, or sends a live HTTP/HTTPS request through the capture proxy. |
+| `tap_update_scope` (incremental targets/`upstream_mode`/`block_quic`/`storage_mb`), `tap_control` (`pause`/`resume`/`clear_flows`), `tap_update_rules` | **Low** | Applies directly; `tap_update_scope` and `tap_update_rules` record bounded undo snapshots for `verge_revert_last_change`. |
 
 ### Fast Troubleshooting Recipes
 - **Website unreachable**: `verge_status` -> `verge_doctor` -> `verge_explain_rule` -> `verge_connections(host=...)` -> `verge_logs(level="warning")` -> `verge_delay_test`.
@@ -179,3 +182,30 @@ function main(config, profileName, context) {
 - **Slow node**: `verge_proxies` -> `verge_test_group_delay(group=...)` -> `verge_select_fastest_proxy` or `verge_select_proxy`.
 - **Bad script or config edit**: immediately call `verge_revert_last_change` (reverts up to 5 recent changes cleanly).
 - **Inspecting huge profiles**: call `verge_get_profile_detail` once to see `top_level_keys`, then re-call with `section: "proxy-groups"` or `section: "rules"` to filter the output (still bounded by `max_chars`; raise `max_chars` up to `262144` if `yaml_truncated` is still `true`).
+
+## 4. MitM Capture & Debugging (`tap_*` — 11 Tools)
+
+Verge exposes 11 MitM MCP tools backed by the local `verge-tapd` sidecar and Mihomo top-priority routing injection:
+
+| Tool | Access | Purpose |
+| --- | --- | --- |
+| `tap_status` | Read-only | Lightweight capture status (`running`, `paused`, `proxy_addr`, `ca_trusted`, `capture_count`, `commit_seq`, `scope_mode`). |
+| `tap_get_config` | Read-only | Full capture scope & routing state (`running`, `paused`, `binary_available`, `proxy_addr`, `return_port`, `ca_trusted`, `scope_mode`, `upstream_mode`, `domains`, `processes`, `bypass_hosts`, `block_quic`, `storage_mb`, `loop_guard`, `run_mode`). |
+| `tap_list_flows` | Read-only | List sanitized flow metadata (`limit` 1..=100, `cursor`, `host`, `kind`: `"errors"` \| `"matched"` \| `"sse"` \| `"api"`). |
+| `tap_get_flow` | Read-only | Get sanitized metadata for a single flow by `id` (no raw headers/query/bodies). |
+| `tap_search_flows` | Read-only | Search sanitized flow metadata by `host` substring. |
+| `tap_inspect_flow` | Read-only | Inspect a flow's sanitized URL/query, request & response headers, text/JSON bodies (`max_body_bytes` default `16384`, clamped `1..=65536`; binary bodies omitted), SSE events (up to 50), and WS frames (up to 50). All sensitive query keys, headers, and nested JSON fields are redacted to `[REDACTED]`. |
+| `tap_get_rules` | Read-only | Read active Whistle rule groups, named values, and breakpoint rules from running `verge-tapd`. |
+| `tap_update_scope` | Write (undo) | Incrementally add/remove `domains`, `processes`, `bypass_hosts`, or update `scope_mode`, `upstream_mode` (`"mihomo_loopback"` vs `"direct"`), `block_quic`, `storage_mb`. Hot-reloads Mihomo when running, reports overridden live Mihomo rules, and records an undo snapshot. Switching to `"all_http"` requires `confirmed: true`. |
+| `tap_control` | Write | `action`: `"start"` / `"stop"` (require `confirmed: true`) or `"pause"` / `"resume"` / `"clear_flows"` (direct). |
+| `tap_update_rules` | Write (undo) | Replace Whistle rule `groups` (plus optional `values` and `breakpoints`) on running `verge-tapd`; records an undo snapshot for `verge_revert_last_change`. |
+| `tap_compose` | Write (`confirmed: true`) | Send a custom `http://` or `https://` request through the MitM capture proxy and return `{ flow_id }`. |
+
+### End-to-End MitM Debugging Recipe
+1. **Check current state**: call `tap_get_config` to inspect `running`, `run_mode` (must be `"rule"` for targeted/all-HTTP capture rules to match), `ca_trusted`, `upstream_mode`, and existing `domains`.
+2. **Target the domain incrementally**: call `tap_update_scope(add_domains=["api.example.com"])` — existing targets stay intact, Mihomo hot-reloads automatically if capture is running, and `overridden_rules` shows which live Mihomo rule the top-priority capture rule now precedes. (Use `upstream_mode: "direct"` if you want decrypted traffic returning on `verge-tap-return` to exit directly via the top-priority `IN-NAME,verge-tap-return,DIRECT` rule, loop-safe in both System Proxy and TUN modes.)
+3. **Start capture if stopped**: call `tap_control(action="start")` (confirm with the user first, then re-call with `confirmed: true`).
+4. **Trigger & locate the request**: have the user reproduce the request (or call `tap_compose` with `confirmed: true`), then call `tap_list_flows(host="api.example.com")` or `tap_search_flows(host="api.example.com")`.
+5. **Inspect sanitized payloads**: call `tap_inspect_flow(id=...)` to inspect status, headers, JSON/text request & response bodies, SSE events, or WebSocket frames with credentials automatically redacted to `[REDACTED]`.
+6. **Optional live rewrite / mock**: read rules via `tap_get_rules`, apply a Whistle rule group via `tap_update_rules`, and re-test.
+7. **Clean up**: remove the temporary domain via `tap_update_scope(remove_domains=["api.example.com"])` or roll back immediately via `verge_revert_last_change`.
