@@ -62,6 +62,8 @@ pub struct SheetState {
     pub pending_yaml: Option<ProfileId>,
     /// 正在等待 Merge 配置加载。
     pub pending_merge: bool,
+    /// 正在等待单配置覆写（Profile Merge）加载的配置 id。
+    pub pending_profile_merge: Option<ProfileId>,
     /// 正在等待合并结果生成的配置 id。
     pub pending_merged: Option<ProfileId>,
     /// 正在等待运行配置（runtime-config.yaml）加载。
@@ -766,12 +768,32 @@ impl MainView {
             cx.notify();
             return false;
         }
-        if matches!(action, UiAction::PreviewMergeConfig { .. })
-            && !self
-                .state
-                .daemon_capabilities
-                .iter()
-                .any(|c| c == crate::ipc::protocol::MERGE_PREVIEW)
+        if matches!(
+            action,
+            UiAction::LoadProfileMergeConfig(_)
+                | UiAction::SaveProfileMergeConfig { .. }
+                | UiAction::PreviewProfileMergeConfig { .. }
+        ) && !self
+            .state
+            .daemon_capabilities
+            .iter()
+            .any(|c| c == crate::ipc::protocol::PROFILE_MERGE_V1)
+        {
+            self.state.set_error(crate::domain::AppError::new(
+                crate::domain::ErrorCode::Conflict,
+                tr(self.lang(), "connection.incompatible"),
+            ));
+            cx.notify();
+            return false;
+        }
+        if matches!(
+            action,
+            UiAction::PreviewMergeConfig { .. } | UiAction::PreviewProfileMergeConfig { .. }
+        ) && !self
+            .state
+            .daemon_capabilities
+            .iter()
+            .any(|c| c == crate::ipc::protocol::MERGE_PREVIEW)
         {
             self.state.set_error(crate::domain::AppError::new(
                 crate::domain::ErrorCode::Conflict,
@@ -906,7 +928,11 @@ impl MainView {
         self.state
             .disconnect(tr(self.lang(), "connection.reconnecting").into());
         let sheet = self.sheet_state.read(cx);
-        if sheet.pending_yaml.is_some() || sheet.pending_merge || sheet.pending_merged.is_some() {
+        if sheet.pending_yaml.is_some()
+            || sheet.pending_merge
+            || sheet.pending_profile_merge.is_some()
+            || sheet.pending_merged.is_some()
+        {
             gpui_kit::component::WindowExt::close_sheet(window, cx);
         }
         self.sheet_state.update(cx, |state, cx| {
@@ -1278,6 +1304,9 @@ impl MainView {
     ) {
         self.state.daemon_capabilities = initial.capabilities;
         self.state.last_pinned_rule = None;
+        self.state.last_pinned_profile = None;
+        self.state.authoritative_profile_merge.clear();
+        self.state.profile_merge_externally_changed.clear();
         self.script_reconnected(cx);
         self.state.profiles = initial.profiles;
         self.state.selected_profile = initial.selected_profile;
@@ -1290,6 +1319,19 @@ impl MainView {
             && let Some(enabled) = initial.active_profile_script_enabled
         {
             self.profiles_page.script_enabled.insert(Some(id), enabled);
+        }
+        if let Some(enabled_ids) = initial.profile_merges_enabled {
+            self.state.profile_merge_enabled.clear();
+            for profile in &self.state.profiles {
+                let enabled = enabled_ids.contains(&profile.id);
+                self.state
+                    .profile_merge_enabled
+                    .insert(profile.id.clone(), enabled);
+            }
+        } else if let Some(id) = self.state.selected_profile.clone()
+            && let Some(enabled) = initial.active_profile_merge_enabled
+        {
+            self.state.profile_merge_enabled.insert(id, enabled);
         }
         self.state.closed_connections = initial.closed_connections;
         if !self.state.closed_connections.is_empty() {

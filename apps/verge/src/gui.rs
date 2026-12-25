@@ -987,6 +987,7 @@ fn notification_for(lang: Lang, response: &UiResponse) -> Option<(&'static str, 
         | AppCommand::SelectProfile { .. }
         | AppCommand::UpdateProfileYaml { .. }
         | AppCommand::UpdateMergeConfig { .. }
+        | AppCommand::UpdateProfileMergeConfig { .. }
         | AppCommand::UpdateRemoteProfile { .. }
         | AppCommand::SetProfileUpdatePolicy { .. }
         | AppCommand::DeleteProfile { .. } => Some(("Verge", tr(lang, "notify.profile_done"))),
@@ -1051,6 +1052,9 @@ fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
                     Some(tr(lang, "toast.yaml_saved"))
                 }
                 AppCommand::UpdateMergeConfig { .. } => Some(tr(lang, "toast.merge_saved")),
+                AppCommand::UpdateProfileMergeConfig { .. } => {
+                    Some(tr(lang, "toast.profile_merge_saved"))
+                }
                 AppCommand::PinConnectionRule { .. } => Some(tr(lang, "toast.rule_pinned")),
                 AppCommand::UndoLastPinnedRule => Some(tr(lang, "toast.rule_pin_undone")),
                 AppCommand::UpdateCoreNetworkSettings { .. } => Some(tr(lang, "network.saved")),
@@ -1090,7 +1094,19 @@ fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
                 _ => None,
             };
             match result {
-                Ok(_) => success.map(ok),
+                Ok(cmd_result) => match request {
+                    AppCommand::PinConnectionRule { .. }
+                        if cmd_result
+                            .summary
+                            .contains(crate::domain::SCRIPT_PRECEDENCE_NOTE) =>
+                    {
+                        Some(Notification::warning(tr(
+                            lang,
+                            "toast.rule_pinned_script_note",
+                        )))
+                    }
+                    _ => success.map(ok),
+                },
                 Err(error)
                     if crate::ui::is_helper_user_canceled(
                         &UiRequest::Profile(request.clone()),

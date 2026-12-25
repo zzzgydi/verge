@@ -422,6 +422,9 @@ fn closed_merge_editor_ignores_pending_preview(cx: &mut TestAppContext) {
             view.state
                 .daemon_capabilities
                 .push(crate::ipc::protocol::MERGE_PREVIEW.into());
+            view.state
+                .daemon_capabilities
+                .push(crate::ipc::protocol::PROFILE_MERGE_V1.into());
             view.open_merge_sheet(window, cx);
             let request = rx.try_recv().unwrap();
             deliver(
@@ -2452,4 +2455,287 @@ fn profiles_active_chain_footer_truncates_long_profile_name_and_keeps_clean_syst
             && core_bounds.right() <= footer_bounds.right(),
         "Runtime pill and Core loaded pill must never collide at 960px: runtime={runtime_bounds:?}, core={core_bounds:?}, footer={footer_bounds:?}"
     );
+}
+
+#[gpui_kit::test]
+fn profile_merge_card_opens_inline_editor_supports_preview_save_and_chain_node(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (view, rx, cx) = setup(cx);
+    let main_id = ProfileId::parse("dog1").unwrap();
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(960.), gpui_kit::px(640.)));
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.state
+                .daemon_capabilities
+                .push(crate::ipc::protocol::MERGE_PREVIEW.into());
+            view.state
+                .daemon_capabilities
+                .push(crate::ipc::protocol::PROFILE_MERGE_V1.into());
+            view.state.page = crate::ui::Page::Profiles;
+            view.state.selected_profile = Some(main_id.clone());
+            view.state.profiles = vec![
+                Profile::new(
+                    main_id.clone(),
+                    "dog1",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    0,
+                    None,
+                )
+                .unwrap(),
+            ];
+            view.state
+                .profile_merge_enabled
+                .insert(main_id.clone(), false);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let click = |selector: &'static str, cx: &mut VisualTestContext| {
+        let bounds = cx.debug_bounds(selector).unwrap_or_else(|| {
+            panic!("expected debug selector '{selector}' to be rendered");
+        });
+        cx.simulate_click(bounds.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+    };
+
+    // 1) Action card for Profile Merge exists in the 2x2 action band and opens inline editor.
+    click("profile-action-merge", cx);
+    let load_req = rx
+        .try_recv()
+        .expect("GetProfileMergeConfig must be dispatched");
+    assert!(matches!(
+        &load_req.request,
+        UiRequest::Profile(AppCommand::GetProfileMergeConfig { id }) if id == &main_id
+    ));
+    assert!(cx.debug_bounds("profiles-inline-profile-merge").is_some());
+
+    // Deliver loaded Profile Merge YAML -> enables active chain Profile Merge pill and populates editor.
+    let loaded_yaml =
+        "rules:\n  - key: rules\n    op: prepend\n    items:\n      - DOMAIN,pin.example,DIRECT\n";
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            deliver(
+                view,
+                response(
+                    &load_req,
+                    Ok(AppCommandOutput::ProfileMergeConfigYaml {
+                        id: main_id.clone(),
+                        yaml: loaded_yaml.into(),
+                    }),
+                ),
+                window,
+                cx,
+            );
+            assert_eq!(view.merge_editor.read(cx).value().as_str(), loaded_yaml);
+            assert_eq!(view.state.profile_merge_enabled(&main_id), Some(true));
+        });
+    });
+    cx.run_until_parked();
+
+    // Active chain footer shows Profile Merge node without wrapping at 960px.
+    let footer_bounds = cx.debug_bounds("profiles-active-chain").unwrap();
+    let pmerge_bounds = cx.debug_bounds("chain-node-profile-merge").unwrap();
+    let runtime_bounds = cx.debug_bounds("chain-node-runtime").unwrap();
+    let core_bounds = cx.debug_bounds("chain-core-status").unwrap();
+    assert!(
+        footer_bounds.size.height <= gpui_kit::px(44.),
+        "active-chain footer must stay single-line with Profile Merge node: {footer_bounds:?}"
+    );
+    assert!(
+        (pmerge_bounds.top() - runtime_bounds.top()).abs() <= gpui_kit::px(2.)
+            && runtime_bounds.right() <= core_bounds.left()
+            && core_bounds.right() <= footer_bounds.right(),
+        "Profile Merge node must fit cleanly inside 960px footer: pmerge={pmerge_bounds:?}, runtime={runtime_bounds:?}, core={core_bounds:?}, footer={footer_bounds:?}"
+    );
+
+    // 2) Clicking Preview dispatches PreviewProfileMergeConfig for this profile.
+    click("preview-profile-merge", cx);
+    let preview_req = rx
+        .try_recv()
+        .expect("PreviewProfileMergeConfig must be dispatched");
+    assert!(matches!(
+        &preview_req.request,
+        UiRequest::Profile(AppCommand::PreviewProfileMergeConfig { id, yaml })
+            if id == &main_id && yaml == loaded_yaml
+    ));
+
+    // 3) Returning to overview preserves dirty draft and re-opening restores it without reloading.
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.merge_editor.update(cx, |editor, cx| {
+                editor.set_value("rules: []\n", window, cx);
+            });
+            view.refresh_inline_merge_dirty(cx);
+            assert!(view.is_inline_profile_merge_dirty(&main_id, cx));
+        });
+    });
+    cx.run_until_parked();
+    click("profiles-back-overview", cx);
+    assert!(cx.debug_bounds("profiles-overview").is_some());
+    click("profile-action-merge", cx);
+    assert!(
+        rx.try_recv().is_err(),
+        "stashed draft must restore without reloading"
+    );
+    cx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).merge_editor.read(cx).value().as_str(),
+            "rules: []\n"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn profile_merge_actions_require_capability_and_fence_stale_save_responses(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (view, rx, cx) = setup(cx);
+    let main_id = ProfileId::parse("dog1").unwrap();
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(960.), gpui_kit::px(640.)));
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.state.page = crate::ui::Page::Profiles;
+            view.state.selected_profile = Some(main_id.clone());
+            view.state.profiles = vec![
+                Profile::new(
+                    main_id.clone(),
+                    "dog1",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    0,
+                    None,
+                )
+                .unwrap(),
+            ];
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // 1) Without PROFILE_MERGE_V1 capability (legacy daemon), Profile Merge requests fail locally
+    // without sending unknown AppCommand variants over IPC.
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            assert!(
+                view.dispatch_sheet_request(
+                    crate::ui::UiAction::LoadProfileMergeConfig(main_id.clone()),
+                    cx,
+                )
+                .is_none()
+            );
+            assert!(
+                view.dispatch_sheet_request(
+                    crate::ui::UiAction::SaveProfileMergeConfig {
+                        id: main_id.clone(),
+                        yaml: "rules: []\n".into(),
+                    },
+                    cx,
+                )
+                .is_none()
+            );
+            assert_eq!(
+                view.state.last_error.as_ref().map(|err| err.code),
+                Some(crate::domain::ErrorCode::Conflict)
+            );
+        });
+    });
+    assert!(
+        rx.try_recv().is_err(),
+        "legacy daemon without PROFILE_MERGE_V1 must never receive Profile Merge IPC commands"
+    );
+
+    // 2) Enable PROFILE_MERGE_V1, load Profile Merge, initiate Save V1, immediately edit to V2 and
+    // stash draft, then deliver the stale V1 save response: V2 draft MUST NOT be wiped!
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.state
+                .daemon_capabilities
+                .push(crate::ipc::protocol::PROFILE_MERGE_V1.into());
+            view.open_inline_profile_merge(main_id.clone(), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    let load_req = rx.try_recv().expect("LoadProfileMergeConfig dispatched");
+    let baseline_yaml = "rules: []\n";
+    let v1_yaml =
+        "rules:\n  - key: rules\n    op: prepend\n    items:\n      - DOMAIN,v1.example,DIRECT\n";
+    let v2_yaml =
+        "rules:\n  - key: rules\n    op: prepend\n    items:\n      - DOMAIN,v2.example,DIRECT\n";
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            deliver(
+                view,
+                response(
+                    &load_req,
+                    Ok(AppCommandOutput::ProfileMergeConfigYaml {
+                        id: main_id.clone(),
+                        yaml: baseline_yaml.into(),
+                    }),
+                ),
+                window,
+                cx,
+            );
+            view.merge_editor
+                .update(cx, |editor, cx| editor.set_value(v1_yaml, window, cx));
+            view.refresh_inline_merge_dirty(cx);
+            let save_req_id = view.dispatch_save_profile_merge(main_id.clone(), v1_yaml.into(), cx);
+            assert!(save_req_id.is_some());
+
+            // User immediately keeps editing to V2 and leaves overview (stashing V2).
+            view.merge_editor
+                .update(cx, |editor, cx| editor.set_value(v2_yaml, window, cx));
+            view.refresh_inline_merge_dirty(cx);
+            view.return_to_profile_overview(cx);
+        });
+    });
+    cx.run_until_parked();
+    let save_req = rx.try_recv().expect("UpdateProfileMergeConfig dispatched");
+    let _follow_up_get = rx.try_recv().expect("follow-up GetProfileMergeConfig");
+
+    // Stale V1 save response arrives -> must preserve stashed V2 draft and advance baseline to V1.
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            deliver(
+                view,
+                response(&save_req, Ok(AppCommandOutput::None)),
+                window,
+                cx,
+            );
+            let draft = view
+                .profiles_page
+                .drafts
+                .get(&super::ProfileDraftKey::ProfileMerge(main_id.clone()))
+                .expect("newer stashed V2 draft must NOT be wiped by older V1 save response");
+            assert_eq!(draft.content, v2_yaml);
+            assert_eq!(draft.baseline, v1_yaml);
+
+            // External PinConnectionRule marks conflict flag until reloaded.
+            assert!(!view.has_profile_merge_external_conflict(&main_id));
+            view.state.apply_profile(
+                &AppCommand::PinConnectionRule {
+                    request: crate::domain::PinRuleRequest {
+                        match_kind: crate::domain::PinMatchKind::Domain,
+                        pattern: "external-pin.example".into(),
+                        target: "DIRECT".into(),
+                    },
+                },
+                crate::domain::AppCommandResult {
+                    output: AppCommandOutput::PinnedRule {
+                        rule: "DOMAIN,external-pin.example,DIRECT".into(),
+                        profile_id: Some(main_id.clone()),
+                    },
+                    summary: "Pinned".into(),
+                },
+            );
+            assert!(
+                view.has_profile_merge_external_conflict(&main_id),
+                "external PinConnectionRule must flag Profile Merge conflict before overwrite"
+            );
+        });
+    });
 }

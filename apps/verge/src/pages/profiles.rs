@@ -58,6 +58,7 @@ pub enum ProfileDetailSubview {
     #[default]
     Overview,
     Yaml,
+    Merge,
     Script,
     Merged,
 }
@@ -65,6 +66,7 @@ pub enum ProfileDetailSubview {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum ProfileDraftKey {
     Yaml(ProfileId),
+    ProfileMerge(ProfileId),
     GlobalMerge,
     Script(Option<ProfileId>),
 }
@@ -73,6 +75,7 @@ pub enum ProfileDraftKey {
 pub struct ProfileEditorDraft {
     pub content: String,
     pub baseline: String,
+    pub revision: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -151,11 +154,13 @@ pub struct ProfilesPageState {
     pub script_enabled: HashMap<Option<ProfileId>, bool>,
     pub drafts: HashMap<ProfileDraftKey, ProfileEditorDraft>,
     pub(crate) yaml_loaded_baseline: Option<(ProfileId, String)>,
-    pub(crate) merge_loaded_baseline: Option<String>,
+    pub(crate) merge_loaded_baseline: Option<(Option<ProfileId>, String)>,
     pub(crate) yaml_dirty: bool,
     pub(crate) merge_dirty: bool,
     pub(crate) yaml_token: RopeSnapshotToken,
     pub(crate) merge_token: RopeSnapshotToken,
+    pub(crate) merge_revision: u64,
+    pub(crate) profile_merge_save_revisions: HashMap<u64, u64>,
     pub(crate) last_auto_generated_id: Option<String>,
     editor_subscriptions: Vec<Subscription>,
 }
@@ -226,13 +231,19 @@ impl MainView {
 
     pub(crate) fn refresh_inline_merge_dirty(&mut self, cx: &App) {
         let editor = self.merge_editor.read(cx);
-        self.profiles_page.merge_token = RopeSnapshotToken::from_editor(editor);
-        self.profiles_page.merge_dirty = !self.sheet_state.read(cx).pending_merge
+        let next_token = RopeSnapshotToken::from_editor(editor);
+        if next_token != self.profiles_page.merge_token {
+            self.profiles_page.merge_token = next_token;
+            self.profiles_page.merge_revision = self.profiles_page.merge_revision.wrapping_add(1);
+        }
+        let sheet = self.sheet_state.read(cx);
+        let loading = sheet.pending_merge || sheet.pending_profile_merge.is_some();
+        self.profiles_page.merge_dirty = !loading
             && self
                 .profiles_page
                 .merge_loaded_baseline
                 .as_ref()
-                .is_some_and(|baseline| editor_differs_from_baseline(editor, baseline));
+                .is_some_and(|(_, baseline)| editor_differs_from_baseline(editor, baseline));
     }
 
     pub(crate) fn reset_inline_yaml_baseline(&mut self) {
@@ -259,6 +270,7 @@ impl MainView {
                         ProfileEditorDraft {
                             content,
                             baseline: state.baseline.clone(),
+                            revision: 0,
                         },
                     );
                 } else {
@@ -279,9 +291,14 @@ impl MainView {
             let editor = self.yaml_editor.read(cx);
             if editor_differs_from_baseline(editor, &baseline) {
                 let content = editor.value().to_string();
-                self.profiles_page
-                    .drafts
-                    .insert(key, ProfileEditorDraft { content, baseline });
+                self.profiles_page.drafts.insert(
+                    key,
+                    ProfileEditorDraft {
+                        content,
+                        baseline,
+                        revision: 0,
+                    },
+                );
             } else {
                 self.profiles_page.drafts.remove(&key);
             }
@@ -290,15 +307,47 @@ impl MainView {
             self.profiles_page.target,
             Some(ProfileInspectTarget::GlobalMerge)
         ) && !self.sheet_state.read(cx).pending_merge
-            && let Some(baseline) = self.profiles_page.merge_loaded_baseline.clone()
+            && let Some((None, baseline)) = self.profiles_page.merge_loaded_baseline.clone()
         {
             let key = ProfileDraftKey::GlobalMerge;
             let editor = self.merge_editor.read(cx);
             if editor_differs_from_baseline(editor, &baseline) {
                 let content = editor.value().to_string();
-                self.profiles_page
-                    .drafts
-                    .insert(key, ProfileEditorDraft { content, baseline });
+                let revision = self.profiles_page.merge_revision;
+                self.profiles_page.drafts.insert(
+                    key,
+                    ProfileEditorDraft {
+                        content,
+                        baseline,
+                        revision,
+                    },
+                );
+            } else {
+                self.profiles_page.drafts.remove(&key);
+            }
+        }
+        if matches!(
+            (&self.profiles_page.target, self.profiles_page.subview),
+            (
+                Some(ProfileInspectTarget::Profile(_)),
+                ProfileDetailSubview::Merge
+            )
+        ) && self.sheet_state.read(cx).pending_profile_merge.is_none()
+            && let Some((Some(id), baseline)) = self.profiles_page.merge_loaded_baseline.clone()
+        {
+            let key = ProfileDraftKey::ProfileMerge(id);
+            let editor = self.merge_editor.read(cx);
+            if editor_differs_from_baseline(editor, &baseline) {
+                let content = editor.value().to_string();
+                let revision = self.profiles_page.merge_revision;
+                self.profiles_page.drafts.insert(
+                    key,
+                    ProfileEditorDraft {
+                        content,
+                        baseline,
+                        revision,
+                    },
+                );
             } else {
                 self.profiles_page.drafts.remove(&key);
             }
@@ -321,7 +370,24 @@ impl MainView {
         if self.sheet_state.read(cx).pending_merge {
             return false;
         }
-        self.profiles_page.merge_dirty && self.profiles_page.merge_loaded_baseline.is_some()
+        self.profiles_page.merge_dirty
+            && self
+                .profiles_page
+                .merge_loaded_baseline
+                .as_ref()
+                .is_some_and(|(scope, _)| scope.is_none())
+    }
+
+    pub(crate) fn is_inline_profile_merge_dirty(&self, id: &ProfileId, cx: &App) -> bool {
+        if self.sheet_state.read(cx).pending_profile_merge.is_some() {
+            return false;
+        }
+        self.profiles_page.merge_dirty
+            && self
+                .profiles_page
+                .merge_loaded_baseline
+                .as_ref()
+                .is_some_and(|(scope, _)| scope.as_ref() == Some(id))
     }
 
     pub fn discard_inline_draft(
@@ -335,6 +401,10 @@ impl MainView {
             ProfileDraftKey::Yaml(id) => {
                 self.reset_inline_yaml_baseline();
                 self.reload_inline_yaml(id, window, cx);
+            }
+            ProfileDraftKey::ProfileMerge(id) => {
+                self.reset_inline_merge_baseline();
+                self.reload_inline_profile_merge(id, window, cx);
             }
             ProfileDraftKey::GlobalMerge => {
                 self.reset_inline_merge_baseline();
@@ -1097,6 +1167,9 @@ fn render_detail_pane(
                     ProfileDetailSubview::Yaml => {
                         sheets::render_inline_yaml(view, id, hairline, cx)
                     }
+                    ProfileDetailSubview::Merge => {
+                        sheets::render_inline_profile_merge(view, id, hairline, cx)
+                    }
                     ProfileDetailSubview::Script => {
                         scripts::render_inline_script(view, Some(id), detail_width, hairline, cx)
                     }
@@ -1352,6 +1425,26 @@ fn render_profile_overview(
             },
         );
 
+    let profile_merge_state = view.state.profile_merge_enabled(&id);
+    let profile_merge_desc = match profile_merge_state {
+        Some(true) => format!(
+            "{} · {}",
+            tr(lang, "profiles.status.enabled"),
+            tr(lang, "profiles.action.script_edit")
+        ),
+        Some(false) => format!(
+            "{} · {}",
+            tr(lang, "profiles.status.disabled"),
+            tr(lang, "profiles.action.script_edit")
+        ),
+        None => tr(lang, "profiles.action.yaml_desc").to_owned(),
+    };
+    let profile_merge_desc_color = if profile_merge_state == Some(true) {
+        cx.theme().success
+    } else {
+        cx.theme().muted_foreground
+    };
+
     let script_state = view
         .profiles_page
         .script_enabled
@@ -1377,10 +1470,14 @@ fn render_profile_overview(
     };
 
     let yaml_id = id.clone();
+    let merge_id = id.clone();
     let script_id = id.clone();
     let merged_id = id.clone();
     let on_open_yaml = cx.listener(move |this, _, window, cx| {
         this.open_inline_yaml(yaml_id.clone(), window, cx);
+    });
+    let on_open_profile_merge = cx.listener(move |this, _, window, cx| {
+        this.open_inline_profile_merge(merge_id.clone(), window, cx);
     });
     let on_open_script = cx.listener(move |this, _, window, cx| {
         this.open_inline_script(Some(script_id.clone()), window, cx);
@@ -1388,46 +1485,68 @@ fn render_profile_overview(
     let on_open_merged = cx.listener(move |this, _, window, cx| {
         this.open_inline_merged(merged_id.clone(), window, cx);
     });
-    let action_band = h_flex()
+    let action_band = v_flex()
         .debug_selector(|| "profiles-action-band".into())
         .w_full()
         .flex_shrink_0()
-        .items_stretch()
         .border_b_1()
         .border_color(hairline)
-        .child(action_cell(
-            "profile-action-yaml",
-            IconName::FileText,
-            tr(lang, "profiles.action.yaml_title"),
-            tr(lang, "profiles.action.yaml_desc").to_owned(),
-            cx.theme().muted_foreground,
-            true,
-            hairline,
-            on_open_yaml,
-            cx,
-        ))
-        .child(action_cell(
-            "profile-action-script",
-            IconName::SquareTerminal,
-            tr(lang, "profiles.action.script_title"),
-            script_desc,
-            script_desc_color,
-            true,
-            hairline,
-            on_open_script,
-            cx,
-        ))
-        .child(action_cell(
-            "profile-action-merged",
-            IconName::Eye,
-            tr(lang, "profiles.action.merged_title"),
-            tr(lang, "profiles.action.merged_desc").to_owned(),
-            cx.theme().muted_foreground,
-            false,
-            hairline,
-            on_open_merged,
-            cx,
-        ));
+        .child(
+            h_flex()
+                .w_full()
+                .items_stretch()
+                .border_b_1()
+                .border_color(hairline)
+                .child(action_cell(
+                    "profile-action-yaml",
+                    IconName::FileText,
+                    tr(lang, "profiles.action.yaml_title"),
+                    tr(lang, "profiles.action.yaml_desc").to_owned(),
+                    cx.theme().muted_foreground,
+                    true,
+                    hairline,
+                    on_open_yaml,
+                    cx,
+                ))
+                .child(action_cell(
+                    "profile-action-merge",
+                    IconName::Settings2,
+                    tr(lang, "profiles.action.merge_title"),
+                    profile_merge_desc,
+                    profile_merge_desc_color,
+                    false,
+                    hairline,
+                    on_open_profile_merge,
+                    cx,
+                )),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .items_stretch()
+                .child(action_cell(
+                    "profile-action-script",
+                    IconName::SquareTerminal,
+                    tr(lang, "profiles.action.script_title"),
+                    script_desc,
+                    script_desc_color,
+                    true,
+                    hairline,
+                    on_open_script,
+                    cx,
+                ))
+                .child(action_cell(
+                    "profile-action-merged",
+                    IconName::Eye,
+                    tr(lang, "profiles.action.merged_title"),
+                    tr(lang, "profiles.action.merged_desc").to_owned(),
+                    cx.theme().muted_foreground,
+                    false,
+                    hairline,
+                    on_open_merged,
+                    cx,
+                )),
+        );
 
     let (source_element, source_action) = match &profile.source {
         ProfileSource::Remote { url } => {
@@ -1824,6 +1943,9 @@ fn render_active_chain_footer(
     let active_name = active_profile
         .map(|profile| profile.name.clone())
         .unwrap_or_else(|| tr(lang, "profiles.chain.no_profile").to_owned());
+    let profile_merge_active = active_id
+        .as_ref()
+        .is_some_and(|id| view.state.profile_merge_enabled(id) == Some(true));
     let profile_script_active = active_id.as_ref().is_some_and(|id| {
         view.profiles_page
             .script_enabled
@@ -1841,6 +1963,11 @@ fn render_active_chain_footer(
             && subview == ProfileDetailSubview::Overview
     });
     let viewing_merge = matches!(resolved_target, Some(ProfileInspectTarget::GlobalMerge));
+    let viewing_active_profile_merge = active_id.as_ref().is_some_and(|id| {
+        matches!(resolved_target, Some(ProfileInspectTarget::Profile(sel)) if sel == id)
+            && subview == ProfileDetailSubview::Merge
+    });
+    let show_profile_merge_node = profile_merge_active || viewing_active_profile_merge;
     let viewing_active_script = active_id.as_ref().is_some_and(|id| {
         matches!(resolved_target, Some(ProfileInspectTarget::Profile(sel)) if sel == id)
             && subview == ProfileDetailSubview::Script
@@ -1867,6 +1994,7 @@ fn render_active_chain_footer(
     };
 
     let profile_click_id = active_id.clone();
+    let profile_merge_click_id = active_id.clone();
     let script_click_id = active_id.clone();
     let on_chain_profile = cx.listener(move |this, _, _, cx| {
         if let Some(id) = profile_click_id.clone() {
@@ -1874,6 +2002,11 @@ fn render_active_chain_footer(
         }
     });
     let on_chain_merge = cx.listener(|this, _, window, cx| this.open_inline_merge(window, cx));
+    let on_chain_profile_merge = cx.listener(move |this, _, window, cx| {
+        if let Some(id) = profile_merge_click_id.clone() {
+            this.open_inline_profile_merge(id, window, cx);
+        }
+    });
     let on_chain_profile_script = cx.listener(move |this, _, window, cx| {
         if let Some(id) = script_click_id.clone() {
             this.open_inline_script(Some(id), window, cx);
@@ -1936,6 +2069,18 @@ fn render_active_chain_footer(
                     on_chain_merge,
                     cx,
                 ))
+                .when(show_profile_merge_node, |row| {
+                    row.child(chain_arrow(cx)).child(chain_node(
+                        "chain-node-profile-merge",
+                        active_chain_profile_merge_label(lang).to_owned(),
+                        profile_merge_active,
+                        !profile_merge_active,
+                        viewing_active_profile_merge,
+                        active_id.is_some(),
+                        on_chain_profile_merge,
+                        cx,
+                    ))
+                })
                 .when(show_global_script_node, |row| {
                     row.child(chain_arrow(cx)).child(chain_node(
                         "chain-node-global-script",
@@ -2002,6 +2147,10 @@ pub(crate) const ACTIVE_CHAIN_PROFILE_MAX_WIDTH: f32 = 120.;
 
 pub(crate) fn active_chain_merge_label(lang: Lang) -> &'static str {
     tr(lang, "profiles.chain.merge")
+}
+
+pub(crate) fn active_chain_profile_merge_label(lang: Lang) -> &'static str {
+    tr(lang, "profiles.chain.profile_merge")
 }
 
 pub(crate) fn active_chain_global_script_label(lang: Lang) -> &'static str {
