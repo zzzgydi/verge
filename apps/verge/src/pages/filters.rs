@@ -2,8 +2,8 @@
 use std::{borrow::Cow, cmp::Ordering, collections::HashSet};
 
 use gpui_kit::component::{
-    Disableable as _, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    Sizable as _,
+    button::Button,
     input::{Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
 };
@@ -431,22 +431,6 @@ pub fn search(input: &Entity<InputState>, id: &'static str) -> impl IntoElement 
             Input::new(input).small().cleanable(true),
             height,
         ))
-}
-
-pub fn clear_button(view: &MainView, page: Page, cx: &mut Context<MainView>) -> Button {
-    let id = match page {
-        Page::Rules => "clear-rules-filter",
-        Page::Connections => "clear-connections-filter",
-        _ => "clear-log-filter",
-    };
-    Button::new(id)
-        .debug_selector(move || id.into())
-        .small()
-        .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
-        .ghost()
-        .label(tr(view.lang(), "filters.clear"))
-        .disabled(!view.filters.active(page))
-        .on_click(cx.listener(move |view, _, window, cx| clear(view, page, window, cx)))
 }
 
 pub fn choices<'a>(values: impl IntoIterator<Item = Cow<'a, str>>) -> Vec<(String, String)> {

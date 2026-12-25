@@ -366,8 +366,19 @@ fn rule_and_log_inputs_filter_real_rows_and_clear_all_conditions(cx: &mut TestAp
     assert!(cx.debug_bounds("log-row-0").is_some());
     assert!(cx.debug_bounds("log-row-1").is_none());
     assert!(cx.debug_bounds("log-row-2").is_none());
-    let clear = cx.debug_bounds("clear-log-filter").unwrap();
-    cx.simulate_click(clear.center(), Modifiers::default());
+    assert!(
+        cx.debug_bounds("clear-log-filter").is_none(),
+        "logs topbar must not render a redundant standalone Clear button"
+    );
+    assert!(
+        cx.debug_bounds("logs-clear-entries").is_some(),
+        "logs topbar must keep the trash-can clear-logs button"
+    );
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            super::clear(v, Page::Logs, window, cx);
+        });
+    });
     cx.run_until_parked();
     assert!(cx.debug_bounds("log-row-1").is_some());
     assert!(cx.debug_bounds("log-row-2").is_some());

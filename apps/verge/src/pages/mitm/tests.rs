@@ -425,3 +425,57 @@ fn append_and_remove_target_helpers_validate_dedup_and_clean() {
     assert!(after_proc_rm.processes.is_empty());
     assert_eq!(after_proc_rm.domains, vec!["fxg.jinritemai.com".to_owned()]);
 }
+
+#[gpui_kit::test]
+fn mitm_stopped_empty_state_is_optically_centered_and_scroll_safe_on_short_windows(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use std::{cell::RefCell, rc::Rc, sync::mpsc};
+
+    use gpui_kit::{AppContext as _, component::Root, px, size};
+
+    use crate::{ui::Page, view::MainView};
+
+    cx.update(gpui_kit::init);
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder = Rc::new(RefCell::new(None));
+    let copy = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *copy.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1100.), px(720.)));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Mitm;
+            v.state.tap_status.running = false;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let scroll = cx.debug_bounds("mitm-idle-scroll").unwrap();
+    let content = cx.debug_bounds("mitm-idle-content").unwrap();
+    let top_gap = content.top() - scroll.top();
+    let bottom_gap = scroll.bottom() - content.bottom();
+    assert!(
+        top_gap > px(60.),
+        "stopped empty state should be vertically centered rather than pinned to the top: top_gap={top_gap:?}, bottom_gap={bottom_gap:?}"
+    );
+    assert!(
+        bottom_gap > top_gap,
+        "stopped empty state should sit slightly above geometric center for optical balance: top_gap={top_gap:?}, bottom_gap={bottom_gap:?}"
+    );
+
+    // On short windows, content must remain reachable from the top of the scroll container without top clipping.
+    cx.simulate_resize(size(px(960.), px(360.)));
+    cx.run_until_parked();
+    let short_scroll = cx.debug_bounds("mitm-idle-scroll").unwrap();
+    let short_content = cx.debug_bounds("mitm-idle-content").unwrap();
+    assert!(
+        short_content.top() >= short_scroll.top(),
+        "short viewport must not clip the top of stopped empty state: content={short_content:?}, scroll={short_scroll:?}"
+    );
+}

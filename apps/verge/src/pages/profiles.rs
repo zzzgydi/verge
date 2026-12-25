@@ -1852,13 +1852,8 @@ fn render_active_chain_footer(
         .tailscale_settings()
         .is_some_and(|settings| settings.enabled);
     let tap_running = view.state.tap_status.running;
-    let (system_inject_badge, system_inject_active) =
-        system_inject_badge_summary(lang, ts_enabled, tap_running);
-    let system_inject_node_label = format!(
-        "{} · {}",
-        tr(lang, "profiles.system_inject.node"),
-        system_inject_badge
-    );
+    let system_inject_active = ts_enabled || tap_running;
+    let system_inject_node_label = active_chain_system_inject_label(lang).to_owned();
 
     let (core_label, core_color) = match view.state.core_status {
         CoreStatus::Running => (tr(lang, "profiles.chain.core_loaded"), cx.theme().success),
@@ -1899,7 +1894,6 @@ fn render_active_chain_footer(
         .gap_3()
         .items_center()
         .justify_between()
-        .flex_wrap()
         .border_t_1()
         .border_color(hairline)
         .rounded_b(px(metrics::CONTENT_RADIUS - 1.))
@@ -1908,9 +1902,9 @@ fn render_active_chain_footer(
             h_flex()
                 .flex_1()
                 .min_w_0()
+                .overflow_hidden()
                 .items_center()
                 .gap_1p5()
-                .flex_wrap()
                 .child(
                     div()
                         .flex_shrink_0()
@@ -1919,12 +1913,14 @@ fn render_active_chain_footer(
                         .text_color(cx.theme().muted_foreground)
                         .child(tr(lang, "profiles.chain.label")),
                 )
-                .child(chain_node(
+                .child(chain_node_with_bounds(
                     "chain-node-profile",
-                    active_name,
+                    active_name.clone(),
                     active_id.is_some(),
                     viewing_active_overview,
                     active_id.is_some(),
+                    Some(px(ACTIVE_CHAIN_PROFILE_MAX_WIDTH)),
+                    active_id.is_some().then_some(active_name),
                     on_chain_profile,
                     cx,
                 ))
@@ -1991,6 +1987,12 @@ fn chain_arrow(cx: &App) -> impl IntoElement {
         .text_color(cx.theme().muted_foreground.opacity(0.75))
 }
 
+pub(crate) const ACTIVE_CHAIN_PROFILE_MAX_WIDTH: f32 = 160.;
+
+pub(crate) fn active_chain_system_inject_label(lang: Lang) -> &'static str {
+    tr(lang, "profiles.system_inject.node")
+}
+
 fn chain_node(
     id: &'static str,
     label: String,
@@ -2000,10 +2002,41 @@ fn chain_node(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> impl IntoElement {
+    chain_node_with_bounds(
+        id,
+        label,
+        active_dot,
+        highlighted,
+        enabled,
+        None,
+        None,
+        on_click,
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chain_node_with_bounds(
+    id: &'static str,
+    label: String,
+    active_dot: bool,
+    highlighted: bool,
+    enabled: bool,
+    max_width: Option<Pixels>,
+    tooltip: Option<String>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> impl IntoElement {
     h_flex()
         .id(id)
         .debug_selector(move || id.into())
-        .flex_shrink_0()
+        .when_some(max_width, |node, width| {
+            node.flex_shrink(1.)
+                .min_w(px(64.))
+                .max_w(width)
+                .overflow_hidden()
+        })
+        .when(max_width.is_none(), |node| node.flex_shrink_0())
         .h(px(24.))
         .px_2()
         .gap_1p5()
@@ -2033,10 +2066,23 @@ fn chain_node(
                 })
                 .on_click(on_click)
         })
-        .when(active_dot, |node| {
-            node.child(div().size(px(6.)).rounded_full().bg(cx.theme().success))
+        .when_some(tooltip, |node, tip| {
+            node.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         })
-        .child(label)
+        .when(active_dot, |node| {
+            node.child(
+                div()
+                    .flex_shrink_0()
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(cx.theme().success),
+            )
+        })
+        .child(if max_width.is_some() {
+            div().min_w_0().overflow_hidden().truncate().child(label)
+        } else {
+            div().child(label)
+        })
 }
 
 fn compact_active_badge(label: &'static str, cx: &App) -> impl IntoElement {

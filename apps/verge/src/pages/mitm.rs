@@ -1604,189 +1604,209 @@ fn render_stopped_flows(view: &MainView, cx: &mut Context<MainView>) -> AnyEleme
 
     div()
         .id("mitm-idle-scroll")
+        .debug_selector(|| "mitm-idle-scroll".into())
         .flex_1()
         .min_h_0()
-        .w_full()
+        .size_full()
         .overflow_y_scrollbar()
         .child(
             v_flex()
+                .debug_selector(|| "mitm-idle-center".into())
                 .w_full()
+                .min_h_full()
                 .items_center()
                 .justify_center()
                 .px(px(24.))
-                .py(px(36.))
-                .gap_4()
-                .child(
-                    div()
-                        .size(px(52.))
-                        .rounded(px(14.))
-                        .bg(appearance::emblem_surface(cx))
-                        .border_1()
-                        .border_color(cx.theme().list_active_border.opacity(if dark {
-                            0.4
-                        } else {
-                            0.55
-                        }))
-                        .shadow(appearance::panel_shadows(cx))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            Icon::new(IconName::Inspector)
-                                .size_6()
-                                .text_color(cx.theme().primary),
-                        ),
-                )
+                .pt(px(24.))
+                .pb(px(56.))
                 .child(
                     v_flex()
+                        .debug_selector(|| "mitm-idle-content".into())
+                        .w_full()
                         .items_center()
-                        .gap_1p5()
+                        .gap_4()
                         .child(
                             div()
-                                .text_base()
-                                .font_semibold()
-                                .child(tr(lang, "mitm.idle.title")),
+                                .size(px(52.))
+                                .rounded(px(14.))
+                                .bg(appearance::emblem_surface(cx))
+                                .border_1()
+                                .border_color(cx.theme().list_active_border.opacity(if dark {
+                                    0.4
+                                } else {
+                                    0.55
+                                }))
+                                .shadow(appearance::panel_shadows(cx))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    Icon::new(IconName::Inspector)
+                                        .size_6()
+                                        .text_color(cx.theme().primary),
+                                ),
                         )
                         .child(
-                            div()
-                                .max_w(px(480.))
-                                .text_sm()
-                                .text_center()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(tr(lang, "mitm.idle.desc")),
-                        ),
-                )
-                .when(!tap_status.binary_available, |col| {
-                    col.child(
-                        div().w_full().max_w(px(480.)).child(
-                            Alert::warning(
-                                "mitm-binary-missing",
-                                tr(lang, "mitm.idle.binary_missing_desc"),
-                            )
-                            .title(tr(lang, "mitm.idle.binary_missing_title")),
-                        ),
-                    )
-                })
-                .when_some(tap_status.last_error.clone(), |col, err| {
-                    col.child(
-                        div()
-                            .w_full()
-                            .max_w(px(480.))
-                            .child(Alert::error("mitm-last-error", err)),
-                    )
-                })
-                .child(
-                    v_flex()
-                        .w_full()
-                        .max_w(px(480.))
-                        .rounded(px(metrics::PANEL_RADIUS))
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().group_box)
-                        .overflow_hidden()
-                        .child(
-                            h_flex()
-                                .px(px(14.))
-                                .py(px(10.))
-                                .border_b_1()
-                                .border_color(cx.theme().border.opacity(0.7))
+                            v_flex()
                                 .items_center()
-                                .justify_between()
-                                .gap_3()
+                                .gap_1p5()
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(tr(lang, "mitm.scope.mode_label")),
+                                        .text_base()
+                                        .font_semibold()
+                                        .child(tr(lang, "mitm.idle.title")),
                                 )
-                                .child(div().text_xs().font_semibold().child(scope_summary)),
+                                .child(
+                                    div()
+                                        .max_w(px(480.))
+                                        .text_sm()
+                                        .text_center()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(tr(lang, "mitm.idle.desc")),
+                                ),
                         )
-                        .when(!target_chips.is_empty(), |box_el| {
-                            let mono = cx.theme().mono_font_family.clone();
-                            box_el.child(
-                                h_flex()
-                                    .px(px(14.))
-                                    .py(px(9.))
-                                    .border_b_1()
-                                    .border_color(cx.theme().border.opacity(0.7))
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(tr(lang, "mitm.idle.targets_label")),
+                        .when(!tap_status.binary_available, |col| {
+                            col.child(
+                                div().w_full().max_w(px(480.)).child(
+                                    Alert::warning(
+                                        "mitm-binary-missing",
+                                        tr(lang, "mitm.idle.binary_missing_desc"),
                                     )
-                                    .child(h_flex().flex_wrap().justify_end().gap_1().children(
-                                        target_chips.into_iter().map(|chip| {
-                                            div()
-                                                .px(px(6.))
-                                                .py(px(1.))
-                                                .rounded(px(5.))
-                                                .bg(cx.theme().muted)
-                                                .border_1()
-                                                .border_color(cx.theme().border.opacity(0.7))
-                                                .font_family(mono.clone())
-                                                .text_size(px(11.))
-                                                .child(chip)
-                                        }),
-                                    )),
+                                    .title(tr(lang, "mitm.idle.binary_missing_title")),
+                                ),
+                            )
+                        })
+                        .when_some(tap_status.last_error.clone(), |col, err| {
+                            col.child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(480.))
+                                    .child(Alert::error("mitm-last-error", err)),
                             )
                         })
                         .child(
-                            h_flex()
-                                .px(px(14.))
-                                .py(px(10.))
-                                .items_center()
-                                .justify_between()
-                                .gap_3()
+                            v_flex()
+                                .w_full()
+                                .max_w(px(480.))
+                                .rounded(px(metrics::PANEL_RADIUS))
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .bg(cx.theme().group_box)
+                                .overflow_hidden()
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(tr(lang, "mitm.cert.title")),
+                                    h_flex()
+                                        .px(px(14.))
+                                        .py(px(10.))
+                                        .border_b_1()
+                                        .border_color(cx.theme().border.opacity(0.7))
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(tr(lang, "mitm.scope.mode_label")),
+                                        )
+                                        .child(
+                                            div().text_xs().font_semibold().child(scope_summary),
+                                        ),
                                 )
-                                .child(semantic_pill(ca_label, ca_color, cx)),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2p5()
-                        .child(
-                            Button::new("mitm-idle-start")
-                                .debug_selector(|| "mitm-idle-start".into())
-                                .primary()
-                                .small()
-                                .h(px(metrics::CONTROL))
-                                .px_4()
-                                .loading(busy)
-                                .disabled(busy || !tap_status.binary_available)
-                                .icon(IconName::Play)
-                                .label(tr(lang, "mitm.action.start"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.start_mitm_capture(window, cx);
-                                })),
+                                .when(!target_chips.is_empty(), |box_el| {
+                                    let mono = cx.theme().mono_font_family.clone();
+                                    box_el.child(
+                                        h_flex()
+                                            .px(px(14.))
+                                            .py(px(9.))
+                                            .border_b_1()
+                                            .border_color(cx.theme().border.opacity(0.7))
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(tr(lang, "mitm.idle.targets_label")),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .flex_wrap()
+                                                    .justify_end()
+                                                    .gap_1()
+                                                    .children(target_chips.into_iter().map(
+                                                        |chip| {
+                                                            div()
+                                                                .px(px(6.))
+                                                                .py(px(1.))
+                                                                .rounded(px(5.))
+                                                                .bg(cx.theme().muted)
+                                                                .border_1()
+                                                                .border_color(
+                                                                    cx.theme().border.opacity(0.7),
+                                                                )
+                                                                .font_family(mono.clone())
+                                                                .text_size(px(11.))
+                                                                .child(chip)
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                })
+                                .child(
+                                    h_flex()
+                                        .px(px(14.))
+                                        .py(px(10.))
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(tr(lang, "mitm.cert.title")),
+                                        )
+                                        .child(semantic_pill(ca_label, ca_color, cx)),
+                                ),
                         )
                         .child(
-                            Button::new("mitm-idle-scope")
-                                .debug_selector(|| "mitm-idle-scope".into())
-                                .outline()
-                                .small()
-                                .h(px(metrics::CONTROL))
-                                .px_3()
-                                .icon(IconName::Settings2)
-                                .label(tr(lang, "mitm.tab.scope"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.mitm_page.update(cx, |page, cx| {
-                                        page.active_tab = MitmTab::Scope;
-                                        cx.notify();
-                                    });
-                                })),
+                            h_flex()
+                                .items_center()
+                                .gap_2p5()
+                                .child(
+                                    Button::new("mitm-idle-start")
+                                        .debug_selector(|| "mitm-idle-start".into())
+                                        .primary()
+                                        .small()
+                                        .h(px(metrics::CONTROL))
+                                        .px_4()
+                                        .loading(busy)
+                                        .disabled(busy || !tap_status.binary_available)
+                                        .icon(IconName::Play)
+                                        .label(tr(lang, "mitm.action.start"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.start_mitm_capture(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("mitm-idle-scope")
+                                        .debug_selector(|| "mitm-idle-scope".into())
+                                        .outline()
+                                        .small()
+                                        .h(px(metrics::CONTROL))
+                                        .px_3()
+                                        .icon(IconName::Settings2)
+                                        .label(tr(lang, "mitm.tab.scope"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.mitm_page.update(cx, |page, cx| {
+                                                page.active_tab = MitmTab::Scope;
+                                                cx.notify();
+                                            });
+                                        })),
+                                ),
                         ),
                 ),
         )
@@ -1797,25 +1817,41 @@ fn render_stopped_rules(view: &MainView, cx: &mut Context<MainView>) -> AnyEleme
     let lang = view.lang();
     let tap_status = &view.state.tap_status;
     let busy = view.state.tap_busy;
-    super::EmptyState::new(
-        IconName::Replace,
-        tr(lang, "mitm.rules.stopped_title"),
-        tr(lang, "mitm.rules.stopped_desc"),
-    )
-    .action(
-        Button::new("mitm-rules-start")
-            .primary()
-            .small()
-            .h(px(metrics::CONTROL))
-            .loading(busy)
-            .disabled(busy || !tap_status.binary_available)
-            .icon(IconName::Play)
-            .label(tr(lang, "mitm.action.start"))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.start_mitm_capture(window, cx);
-            })),
-    )
-    .into_any_element()
+    div()
+        .id("mitm-rules-idle-scroll")
+        .flex_1()
+        .min_h_0()
+        .size_full()
+        .overflow_y_scrollbar()
+        .child(
+            v_flex()
+                .w_full()
+                .min_h_full()
+                .items_center()
+                .justify_center()
+                .pb(px(48.))
+                .child(
+                    super::EmptyState::new(
+                        IconName::Replace,
+                        tr(lang, "mitm.rules.stopped_title"),
+                        tr(lang, "mitm.rules.stopped_desc"),
+                    )
+                    .action(
+                        Button::new("mitm-rules-start")
+                            .primary()
+                            .small()
+                            .h(px(metrics::CONTROL))
+                            .loading(busy)
+                            .disabled(busy || !tap_status.binary_available)
+                            .icon(IconName::Play)
+                            .label(tr(lang, "mitm.action.start"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.start_mitm_capture(window, cx);
+                            })),
+                    ),
+                ),
+        )
+        .into_any_element()
 }
 
 pub(super) fn section_bar(cx: &App) -> Div {

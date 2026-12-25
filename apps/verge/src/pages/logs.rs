@@ -27,7 +27,7 @@ use crate::{
 };
 
 use super::components::{PageHeader, full_bleed_topbar};
-use super::filters::{self, LogFilter, PreparedLogFilter, normalized_level};
+use super::filters::{LogFilter, PreparedLogFilter, normalized_level};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LogSource {
@@ -874,7 +874,6 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
                         control_height,
                     )),
             )
-            .child(filters::clear_button(view, Page::Logs, cx).h(control_height))
             .child(clear_logs_btn),
     );
 

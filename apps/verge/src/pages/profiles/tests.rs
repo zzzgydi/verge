@@ -2333,3 +2333,73 @@ fn profiles_system_inject_chain_node_opens_readonly_dsl_and_jumps_to_mitm(cx: &m
         );
     });
 }
+
+#[gpui_kit::test]
+fn profiles_active_chain_footer_truncates_long_profile_name_and_keeps_clean_system_inject_label(
+    cx: &mut TestAppContext,
+) {
+    use crate::i18n::Lang;
+
+    assert_eq!(
+        super::active_chain_system_inject_label(Lang::ZhCn),
+        "系统注入"
+    );
+    assert_eq!(
+        super::active_chain_system_inject_label(Lang::En),
+        "System Inject"
+    );
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (view, _rx, cx) = setup(cx);
+    let main_id = ProfileId::parse("long-sub").unwrap();
+    let long_name = "Ultra-Long-Subscription-Profile-Name-That-Must-Truncate-With-Ellipsis-And-Never-Wrap-The-Active-Chain-Footer";
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1100.), gpui_kit::px(720.)));
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            let mut core_net = crate::domain::CoreNetworkSettings::default();
+            core_net.tailscale.enabled = true;
+            view.state.core_network_settings = Some(core_net);
+            view.state.tap_status.running = true;
+            view.state.page = crate::ui::Page::Profiles;
+            view.state.selected_profile = Some(main_id.clone());
+            view.state.profiles = vec![
+                Profile::new(
+                    main_id.clone(),
+                    long_name,
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    0,
+                    None,
+                )
+                .unwrap(),
+            ];
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let footer_bounds = cx.debug_bounds("profiles-active-chain").unwrap();
+    let profile_bounds = cx.debug_bounds("chain-node-profile").unwrap();
+    let inject_bounds = cx.debug_bounds("chain-node-system-inject").unwrap();
+    let runtime_bounds = cx.debug_bounds("chain-node-runtime").unwrap();
+
+    assert!(
+        profile_bounds.size.width <= gpui_kit::px(super::ACTIVE_CHAIN_PROFILE_MAX_WIDTH + 2.),
+        "active profile pill must respect max width: got {:?}",
+        profile_bounds.size.width
+    );
+    assert!(
+        (profile_bounds.top() - runtime_bounds.top()).abs() <= gpui_kit::px(2.),
+        "long profile name must not wrap active-chain footer onto two lines: profile={profile_bounds:?}, runtime={runtime_bounds:?}"
+    );
+    assert!(
+        footer_bounds.size.height <= gpui_kit::px(44.),
+        "active-chain footer should stay single-line: got {:?}",
+        footer_bounds.size.height
+    );
+    assert!(
+        inject_bounds.size.width < gpui_kit::px(140.),
+        "System Inject pill should stay compact without Tailscale/Tap suffix: got {:?}",
+        inject_bounds.size.width
+    );
+}
