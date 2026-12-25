@@ -1,5 +1,5 @@
 use std::collections::{HashSet, VecDeque};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -15,6 +15,130 @@ pub const MAX_SITE_NAME_CHARS: usize = 48;
 pub const MAX_SITE_NAME_BYTES: usize = 128;
 pub const MAX_SITE_URL_CHARS: usize = 512;
 pub const MAX_SITE_URL_BYTES: usize = 1024;
+pub const MAX_IP_PROVIDER_NAME_CHARS: usize = 48;
+pub const MAX_IP_PROVIDER_NAME_BYTES: usize = 128;
+pub const MAX_IP_PROVIDER_PATH_CHARS: usize = 128;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpProviderKind {
+    #[default]
+    Auto,
+    Cloudflare,
+    IpSb,
+    IpInfo,
+    IpApiCo,
+    Ipify,
+    Custom,
+}
+
+pub const BUILTIN_IP_PROVIDERS: [IpProviderKind; 6] = [
+    IpProviderKind::Auto,
+    IpProviderKind::Cloudflare,
+    IpProviderKind::IpSb,
+    IpProviderKind::IpInfo,
+    IpProviderKind::IpApiCo,
+    IpProviderKind::Ipify,
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IpProviderPresetInfo {
+    pub kind: IpProviderKind,
+    pub label: &'static str,
+    pub ipv4_url: Option<&'static str>,
+    pub ipv6_url: Option<&'static str>,
+    pub format: &'static str,
+}
+
+pub fn ip_provider_preset_info(kind: IpProviderKind) -> IpProviderPresetInfo {
+    match kind {
+        IpProviderKind::Auto => IpProviderPresetInfo {
+            kind,
+            label: "Auto",
+            ipv4_url: None,
+            ipv6_url: None,
+            format: "auto",
+        },
+        IpProviderKind::Cloudflare => IpProviderPresetInfo {
+            kind,
+            label: "Cloudflare",
+            ipv4_url: Some("https://1.1.1.1/cdn-cgi/trace"),
+            ipv6_url: Some("https://[2606:4700:4700::1111]/cdn-cgi/trace"),
+            format: "trace",
+        },
+        IpProviderKind::IpSb => IpProviderPresetInfo {
+            kind,
+            label: "ip.sb",
+            ipv4_url: Some("https://api.ip.sb/geoip"),
+            ipv6_url: Some("https://api-ipv6.ip.sb/geoip"),
+            format: "json",
+        },
+        IpProviderKind::IpInfo => IpProviderPresetInfo {
+            kind,
+            label: "ipinfo.io",
+            ipv4_url: Some("https://ipinfo.io/json"),
+            ipv6_url: None,
+            format: "json",
+        },
+        IpProviderKind::IpApiCo => IpProviderPresetInfo {
+            kind,
+            label: "ipapi.co",
+            ipv4_url: Some("https://ipapi.co/json/"),
+            ipv6_url: None,
+            format: "json",
+        },
+        IpProviderKind::Ipify => IpProviderPresetInfo {
+            kind,
+            label: "ipify",
+            ipv4_url: Some("https://api4.ipify.org"),
+            ipv6_url: Some("https://api6.ipify.org"),
+            format: "plain_text",
+        },
+        IpProviderKind::Custom => IpProviderPresetInfo {
+            kind,
+            label: "Custom",
+            ipv4_url: None,
+            ipv6_url: None,
+            format: "custom",
+        },
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomIpResponseFormat {
+    #[default]
+    PlainText,
+    Json,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomIpFieldMapping {
+    pub ip_path: String,
+    pub country_path: String,
+    pub region_path: String,
+    pub city_path: String,
+    pub org_path: String,
+    pub asn_path: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomIpProviderConfig {
+    pub name: String,
+    pub ipv4_url: String,
+    pub ipv6_url: String,
+    pub format: CustomIpResponseFormat,
+    pub mapping: CustomIpFieldMapping,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IpProviderSettings {
+    pub active: IpProviderKind,
+    pub custom: CustomIpProviderConfig,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NetworkTestSite {
@@ -403,6 +527,292 @@ pub fn validate_custom_site_input(name: &str, raw_url: &str) -> Result<(String, 
     }
 
     Ok((trimmed_name.to_owned(), trimmed_url.to_owned()))
+}
+
+fn validate_http_endpoint_url(raw_url: &str, field_name: &str) -> Result<String, AppError> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_SITE_URL_CHARS
+        || trimmed.len() > MAX_SITE_URL_BYTES
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!(
+                "{field_name} must be a valid http:// or https:// URL within {MAX_SITE_URL_CHARS} characters"
+            ),
+        ));
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| {
+        AppError::new(
+            ErrorCode::InvalidInput,
+            format!("{field_name} must be a valid http:// or https:// URL"),
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!("{field_name} only supports http:// and https:// URLs"),
+        ));
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!("{field_name} must include a host"),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_optional_dot_path(raw_path: &str, field_name: &str) -> Result<String, AppError> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.chars().count() > MAX_IP_PROVIDER_PATH_CHARS
+        || trimmed.chars().any(char::is_control)
+        || trimmed.split('.').any(|segment| segment.trim().is_empty())
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!("{field_name} must be a valid dot-separated JSON path"),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn normalize_ip_provider_settings(
+    settings: &IpProviderSettings,
+) -> Result<IpProviderSettings, AppError> {
+    let name = settings.custom.name.trim();
+    if name.chars().count() > MAX_IP_PROVIDER_NAME_CHARS
+        || name.len() > MAX_IP_PROVIDER_NAME_BYTES
+        || name.chars().any(char::is_control)
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "custom IP provider name must be at most 48 characters (128 bytes) without control characters",
+        ));
+    }
+
+    let ipv4_trimmed = settings.custom.ipv4_url.trim();
+    let ipv4_url = if settings.active == IpProviderKind::Custom || !ipv4_trimmed.is_empty() {
+        validate_http_endpoint_url(ipv4_trimmed, "ipv4_url")?
+    } else {
+        String::new()
+    };
+
+    let ipv6_trimmed = settings.custom.ipv6_url.trim();
+    let ipv6_url = if !ipv6_trimmed.is_empty() {
+        validate_http_endpoint_url(ipv6_trimmed, "ipv6_url")?
+    } else {
+        String::new()
+    };
+
+    let ip_path = validate_optional_dot_path(&settings.custom.mapping.ip_path, "ip_path")?;
+    if settings.active == IpProviderKind::Custom
+        && settings.custom.format == CustomIpResponseFormat::Json
+        && ip_path.is_empty()
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "ip_path is required when custom IP provider uses JSON format",
+        ));
+    }
+
+    let country_path =
+        validate_optional_dot_path(&settings.custom.mapping.country_path, "country_path")?;
+    let region_path =
+        validate_optional_dot_path(&settings.custom.mapping.region_path, "region_path")?;
+    let city_path = validate_optional_dot_path(&settings.custom.mapping.city_path, "city_path")?;
+    let org_path = validate_optional_dot_path(&settings.custom.mapping.org_path, "org_path")?;
+    let asn_path = validate_optional_dot_path(&settings.custom.mapping.asn_path, "asn_path")?;
+
+    Ok(IpProviderSettings {
+        active: settings.active,
+        custom: CustomIpProviderConfig {
+            name: name.to_owned(),
+            ipv4_url,
+            ipv6_url,
+            format: settings.custom.format,
+            mapping: CustomIpFieldMapping {
+                ip_path,
+                country_path,
+                region_path,
+                city_path,
+                org_path,
+                asn_path,
+            },
+        },
+    })
+}
+
+pub fn validate_ip_provider_settings(settings: &IpProviderSettings) -> Result<(), AppError> {
+    normalize_ip_provider_settings(settings).map(|_| ())
+}
+
+pub fn extract_json_dot_path(root: &serde_json::Value, path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut current = root;
+    for segment in trimmed.split('.') {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            return None;
+        }
+        current = match current {
+            serde_json::Value::Object(map) => map.get(segment)?,
+            serde_json::Value::Array(items) => {
+                let index: usize = segment.parse().ok()?;
+                items.get(index)?
+            }
+            _ => return None,
+        };
+    }
+    match current {
+        serde_json::Value::String(text) => {
+            let value = text.trim();
+            (!value.is_empty()).then(|| value.to_owned())
+        }
+        serde_json::Value::Number(num) => Some(num.to_string()),
+        serde_json::Value::Bool(flag) => Some(flag.to_string()),
+        serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            None
+        }
+    }
+}
+
+pub fn parse_plaintext_ip(body: &str) -> Option<String> {
+    let trimmed = body.trim().trim_matches('"').trim();
+    if trimmed.parse::<IpAddr>().is_ok() {
+        return Some(trimmed.to_owned());
+    }
+    for line in body.lines() {
+        let candidate = line.trim().trim_matches('"').trim();
+        if candidate.is_empty() {
+            continue;
+        }
+        if candidate.parse::<IpAddr>().is_ok() {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
+}
+
+fn normalize_asn_string(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Some(format!("AS{trimmed}"));
+    }
+    if let Some(prefix) = trimmed.get(..2)
+        && let Some(digits) = trimmed.get(2..)
+        && !digits.is_empty()
+        && prefix.eq_ignore_ascii_case("AS")
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Some(trimmed.to_ascii_uppercase());
+    }
+    Some(trimmed.to_owned())
+}
+
+fn split_asn_prefix(raw: &str) -> (Option<String>, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    if let Some((first, rest)) = trimmed.split_once(' ')
+        && let Some(prefix) = first.get(..2)
+        && let Some(digits) = first.get(2..)
+        && !digits.is_empty()
+        && prefix.eq_ignore_ascii_case("AS")
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        let org = rest.trim();
+        return (
+            Some(first.to_ascii_uppercase()),
+            (!org.is_empty()).then(|| org.to_owned()),
+        );
+    }
+    (None, Some(trimmed.to_owned()))
+}
+
+pub fn parse_custom_ip_response(
+    body: &str,
+    format: CustomIpResponseFormat,
+    mapping: &CustomIpFieldMapping,
+) -> Result<IpEndpointInfo, AppError> {
+    match format {
+        CustomIpResponseFormat::PlainText => {
+            let ip = parse_plaintext_ip(body).ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::InvalidInput,
+                    "custom plaintext response did not contain a valid IP address",
+                )
+            })?;
+            Ok(IpEndpointInfo {
+                ip,
+                ..IpEndpointInfo::default()
+            })
+        }
+        CustomIpResponseFormat::Json => {
+            let root: serde_json::Value = serde_json::from_str(body).map_err(|error| {
+                AppError::new(
+                    ErrorCode::InvalidInput,
+                    format!("invalid custom JSON response: {error}"),
+                )
+            })?;
+            let ip = extract_json_dot_path(&root, &mapping.ip_path)
+                .filter(|value| value.parse::<IpAddr>().is_ok())
+                .ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::InvalidInput,
+                        "custom JSON response missing a valid IP at configured ip_path",
+                    )
+                })?;
+            let country_raw = extract_json_dot_path(&root, &mapping.country_path);
+            let (country, country_code) = match country_raw {
+                Some(value)
+                    if value.len() == 2 && value.bytes().all(|byte| byte.is_ascii_alphabetic()) =>
+                {
+                    (None, Some(value.to_ascii_uppercase()))
+                }
+                Some(value) => (Some(value), None),
+                None => (None, None),
+            };
+            let city = extract_json_dot_path(&root, &mapping.city_path)
+                .or_else(|| extract_json_dot_path(&root, &mapping.region_path));
+            let mut asn = extract_json_dot_path(&root, &mapping.asn_path)
+                .as_deref()
+                .and_then(normalize_asn_string);
+            let org_raw = extract_json_dot_path(&root, &mapping.org_path);
+            let isp = match (asn.is_none(), org_raw) {
+                (true, Some(org)) => {
+                    let (parsed_asn, parsed_isp) = split_asn_prefix(&org);
+                    asn = parsed_asn;
+                    parsed_isp
+                }
+                (false, Some(org)) => Some(org),
+                (_, None) => None,
+            };
+            Ok(IpEndpointInfo {
+                ip,
+                country,
+                country_code,
+                city,
+                asn,
+                isp,
+                latency_ms: None,
+                error: None,
+            })
+        }
+    }
 }
 
 pub fn validate_custom_sites(sites: &[NetworkTestSite]) -> Result<Vec<NetworkTestSite>, AppError> {
@@ -1045,5 +1455,274 @@ mod tests {
         assert_eq!(redirected.route_kind, SiteRouteKind::Direct);
         assert_eq!(redirected.deterministic_chain(), Some("DIRECT"));
         assert_eq!(redirected.deterministic_rule(), Some("MATCH"));
+    }
+
+    #[test]
+    fn validates_ip_provider_settings_for_presets_and_custom_configs() {
+        assert!(validate_ip_provider_settings(&IpProviderSettings::default()).is_ok());
+
+        for preset in BUILTIN_IP_PROVIDERS {
+            let settings = IpProviderSettings {
+                active: preset,
+                custom: CustomIpProviderConfig::default(),
+            };
+            assert!(validate_ip_provider_settings(&settings).is_ok());
+        }
+
+        let missing_url = IpProviderSettings {
+            active: IpProviderKind::Custom,
+            custom: CustomIpProviderConfig::default(),
+        };
+        assert!(validate_ip_provider_settings(&missing_url).is_err());
+
+        let bad_scheme = IpProviderSettings {
+            active: IpProviderKind::Custom,
+            custom: CustomIpProviderConfig {
+                ipv4_url: "ftp://example.com/ip".into(),
+                ..CustomIpProviderConfig::default()
+            },
+        };
+        assert!(validate_ip_provider_settings(&bad_scheme).is_err());
+
+        let bad_v6_url = IpProviderSettings {
+            active: IpProviderKind::Custom,
+            custom: CustomIpProviderConfig {
+                ipv4_url: "https://example.com/v4".into(),
+                ipv6_url: "not-a-url".into(),
+                ..CustomIpProviderConfig::default()
+            },
+        };
+        assert!(validate_ip_provider_settings(&bad_v6_url).is_err());
+
+        let json_missing_ip_path = IpProviderSettings {
+            active: IpProviderKind::Custom,
+            custom: CustomIpProviderConfig {
+                ipv4_url: "https://api.example.com/ip".into(),
+                format: CustomIpResponseFormat::Json,
+                mapping: CustomIpFieldMapping::default(),
+                ..CustomIpProviderConfig::default()
+            },
+        };
+        assert!(validate_ip_provider_settings(&json_missing_ip_path).is_err());
+
+        let json_bad_dot_path = IpProviderSettings {
+            active: IpProviderKind::Custom,
+            custom: CustomIpProviderConfig {
+                ipv4_url: "https://api.example.com/ip".into(),
+                format: CustomIpResponseFormat::Json,
+                mapping: CustomIpFieldMapping {
+                    ip_path: "data..ip".into(),
+                    ..CustomIpFieldMapping::default()
+                },
+                ..CustomIpProviderConfig::default()
+            },
+        };
+        assert!(validate_ip_provider_settings(&json_bad_dot_path).is_err());
+
+        let valid_custom = IpProviderSettings {
+            active: IpProviderKind::Custom,
+            custom: CustomIpProviderConfig {
+                name: "  My GeoIP  ".into(),
+                ipv4_url: " https://api.example.com/v4 ".into(),
+                ipv6_url: " https://api.example.com/v6 ".into(),
+                format: CustomIpResponseFormat::Json,
+                mapping: CustomIpFieldMapping {
+                    ip_path: " data.ip ".into(),
+                    country_path: " data.country_code ".into(),
+                    region_path: " data.region ".into(),
+                    city_path: " data.city ".into(),
+                    org_path: " data.org ".into(),
+                    asn_path: " data.asn ".into(),
+                },
+            },
+        };
+        let normalized = normalize_ip_provider_settings(&valid_custom).unwrap();
+        assert_eq!(normalized.custom.name, "My GeoIP");
+        assert_eq!(normalized.custom.ipv4_url, "https://api.example.com/v4");
+        assert_eq!(normalized.custom.ipv6_url, "https://api.example.com/v6");
+        assert_eq!(normalized.custom.mapping.ip_path, "data.ip");
+    }
+
+    #[test]
+    fn extracts_nested_json_dot_paths_and_array_indices() {
+        let root: serde_json::Value = serde_json::json!({
+            "data": {
+                "ip": "203.0.113.9",
+                "asn": 13335,
+                "active": true,
+                "empty": "   ",
+                "items": [
+                    { "ip": "198.51.100.1", "city": "Tokyo" },
+                    { "ip": "2406:da18::1", "city": "Singapore" }
+                ]
+            }
+        });
+        assert_eq!(
+            extract_json_dot_path(&root, "data.ip").as_deref(),
+            Some("203.0.113.9")
+        );
+        assert_eq!(
+            extract_json_dot_path(&root, "data.asn").as_deref(),
+            Some("13335")
+        );
+        assert_eq!(
+            extract_json_dot_path(&root, "data.active").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            extract_json_dot_path(&root, "data.items.0.ip").as_deref(),
+            Some("198.51.100.1")
+        );
+        assert_eq!(
+            extract_json_dot_path(&root, "data.items.1.city").as_deref(),
+            Some("Singapore")
+        );
+        assert_eq!(extract_json_dot_path(&root, "data.items.9.ip"), None);
+        assert_eq!(extract_json_dot_path(&root, "data.items.bad.ip"), None);
+        assert_eq!(extract_json_dot_path(&root, "data.empty"), None);
+        assert_eq!(extract_json_dot_path(&root, ""), None);
+        assert_eq!(extract_json_dot_path(&root, "data..ip"), None);
+    }
+
+    #[test]
+    fn parses_plaintext_and_custom_json_ip_responses() {
+        assert_eq!(
+            parse_plaintext_ip("  203.0.113.5 \n").as_deref(),
+            Some("203.0.113.5")
+        );
+        assert_eq!(
+            parse_plaintext_ip("\"2406:da18:88a:3304::1\"").as_deref(),
+            Some("2406:da18:88a:3304::1")
+        );
+        assert_eq!(parse_plaintext_ip("<html>nope</html>"), None);
+
+        let plain = parse_custom_ip_response(
+            "198.51.100.42\n",
+            CustomIpResponseFormat::PlainText,
+            &CustomIpFieldMapping::default(),
+        )
+        .unwrap();
+        assert_eq!(plain.ip, "198.51.100.42");
+        assert_eq!(plain.country_code, None);
+
+        assert!(
+            parse_custom_ip_response(
+                "not an ip",
+                CustomIpResponseFormat::PlainText,
+                &CustomIpFieldMapping::default()
+            )
+            .is_err()
+        );
+
+        let json_body = r#"{
+            "data": {
+                "endpoints": [{ "addr": "1.1.1.1" }],
+                "cc": "au",
+                "region": "New South Wales",
+                "city": "Sydney",
+                "asn": 13335,
+                "org": "Cloudflare, Inc."
+            }
+        }"#;
+        let mapping = CustomIpFieldMapping {
+            ip_path: "data.endpoints.0.addr".into(),
+            country_path: "data.cc".into(),
+            region_path: "data.region".into(),
+            city_path: "data.city".into(),
+            org_path: "data.org".into(),
+            asn_path: "data.asn".into(),
+        };
+        let parsed =
+            parse_custom_ip_response(json_body, CustomIpResponseFormat::Json, &mapping).unwrap();
+        assert_eq!(parsed.ip, "1.1.1.1");
+        assert_eq!(parsed.country_code.as_deref(), Some("AU"));
+        assert_eq!(parsed.city.as_deref(), Some("Sydney"));
+        assert_eq!(parsed.asn.as_deref(), Some("AS13335"));
+        assert_eq!(parsed.isp.as_deref(), Some("Cloudflare, Inc."));
+
+        let ipinfo_like = r#"{"ip":"8.8.8.8","country":"United States","region":"California","org":"AS15169 Google LLC"}"#;
+        let ipinfo_mapping = CustomIpFieldMapping {
+            ip_path: "ip".into(),
+            country_path: "country".into(),
+            region_path: "region".into(),
+            city_path: "city".into(),
+            org_path: "org".into(),
+            asn_path: String::new(),
+        };
+        let parsed_ipinfo =
+            parse_custom_ip_response(ipinfo_like, CustomIpResponseFormat::Json, &ipinfo_mapping)
+                .unwrap();
+        assert_eq!(parsed_ipinfo.ip, "8.8.8.8");
+        assert_eq!(parsed_ipinfo.country.as_deref(), Some("United States"));
+        assert_eq!(parsed_ipinfo.country_code, None);
+        assert_eq!(parsed_ipinfo.city.as_deref(), Some("California"));
+        assert_eq!(parsed_ipinfo.asn.as_deref(), Some("AS15169"));
+        assert_eq!(parsed_ipinfo.isp.as_deref(), Some("Google LLC"));
+    }
+
+    #[test]
+    fn provides_builtin_ip_provider_preset_metadata() {
+        let cf = ip_provider_preset_info(IpProviderKind::Cloudflare);
+        assert_eq!(cf.ipv4_url, Some("https://1.1.1.1/cdn-cgi/trace"));
+        assert_eq!(
+            cf.ipv6_url,
+            Some("https://[2606:4700:4700::1111]/cdn-cgi/trace")
+        );
+        assert_eq!(
+            ip_provider_preset_info(IpProviderKind::IpSb).ipv4_url,
+            Some("https://api.ip.sb/geoip")
+        );
+        assert_eq!(
+            ip_provider_preset_info(IpProviderKind::IpInfo).ipv4_url,
+            Some("https://ipinfo.io/json")
+        );
+        assert_eq!(
+            ip_provider_preset_info(IpProviderKind::IpApiCo).ipv4_url,
+            Some("https://ipapi.co/json/")
+        );
+        assert_eq!(
+            ip_provider_preset_info(IpProviderKind::Ipify).ipv4_url,
+            Some("https://api4.ipify.org")
+        );
+        assert_eq!(
+            ip_provider_preset_info(IpProviderKind::Ipify).ipv6_url,
+            Some("https://api6.ipify.org")
+        );
+    }
+
+    #[test]
+    fn asn_prefix_parsing_handles_non_ascii_utf8_without_panicking() {
+        assert_eq!(normalize_asn_string("中ASN").as_deref(), Some("中ASN"));
+        assert_eq!(normalize_asn_string("é123").as_deref(), Some("é123"));
+        assert_eq!(normalize_asn_string("as13335").as_deref(), Some("AS13335"));
+        assert_eq!(normalize_asn_string("13335").as_deref(), Some("AS13335"));
+
+        assert_eq!(
+            split_asn_prefix("中123 中国电信"),
+            (None, Some("中123 中国电信".to_owned()))
+        );
+        assert_eq!(
+            split_asn_prefix("é123 Provider"),
+            (None, Some("é123 Provider".to_owned()))
+        );
+        assert_eq!(
+            split_asn_prefix("as13335 Cloudflare"),
+            (Some("AS13335".to_owned()), Some("Cloudflare".to_owned()))
+        );
+
+        let mapping = CustomIpFieldMapping {
+            ip_path: "ip".into(),
+            asn_path: "asn".into(),
+            org_path: "org".into(),
+            ..CustomIpFieldMapping::default()
+        };
+        let parsed = parse_custom_ip_response(
+            r#"{"ip":"203.0.113.10","asn":"中ASN","org":"é123 运营商"}"#,
+            CustomIpResponseFormat::Json,
+            &mapping,
+        )
+        .unwrap();
+        assert_eq!(parsed.asn.as_deref(), Some("中ASN"));
+        assert_eq!(parsed.isp.as_deref(), Some("é123 运营商"));
     }
 }

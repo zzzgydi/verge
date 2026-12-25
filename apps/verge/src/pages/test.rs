@@ -10,6 +10,7 @@ use gpui_kit::component::{
     form::{field as form_field, v_form as dialog_v_form},
     h_flex,
     input::{Input, InputState},
+    menu::{DropdownMenu as _, PopupMenuItem},
     notification::Notification,
     scroll::ScrollableElement as _,
     tooltip::Tooltip,
@@ -21,11 +22,14 @@ use super::EmptyState;
 use super::components::{PageHeader, full_bleed_topbar};
 use crate::appearance::{self, metrics};
 use crate::domain::{
-    Connection, IpEndpointInfo, MAX_CUSTOM_TEST_SITES, MAX_SITE_NAME_BYTES, MultiSourceProbe,
-    NetworkTestSite, OutboundIpPair, ProfileId, ProxySnapshot, RouteProbeResult, RuleEntry,
-    RunMode, SITE_PROBE_HISTORY_LIMIT, SiteProbeResult, SiteRouteKind, active_proxy_node_label,
-    classify_route, country_flag_emoji, format_endpoint_location, merged_network_test_sites,
-    site_host, site_initial, validate_custom_site_input,
+    BUILTIN_IP_PROVIDERS, Connection, CustomIpFieldMapping, CustomIpProviderConfig,
+    CustomIpResponseFormat, IpEndpointInfo, IpProviderKind, IpProviderSettings,
+    MAX_CUSTOM_TEST_SITES, MAX_IP_PROVIDER_NAME_BYTES, MAX_IP_PROVIDER_NAME_CHARS,
+    MAX_SITE_NAME_BYTES, MultiSourceProbe, NetworkTestSite, OutboundIpPair, ProfileId,
+    ProxySnapshot, RouteProbeResult, RuleEntry, RunMode, SITE_PROBE_HISTORY_LIMIT, SiteProbeResult,
+    SiteRouteKind, active_proxy_node_label, classify_route, country_flag_emoji,
+    format_endpoint_location, merged_network_test_sites, site_host, site_initial,
+    validate_custom_site_input, validate_ip_provider_settings,
 };
 use crate::i18n::{self, Lang, tr};
 use crate::kubai_icons::{KubaiIconSlot, KubaiLineIcon, ToolbarIconSlot, attach_kubai_button_icon};
@@ -37,6 +41,7 @@ use crate::ui::CoreStatus;
 use crate::view::MainView;
 
 const TEST_NARROW_BREAKPOINT: f32 = 820.0;
+const IP_PROVIDER_BAR_HEIGHT: f32 = 34.0;
 const OUTBOUND_BAR_HEIGHT: f32 = 36.0;
 const IPV4_ROW_HEIGHT: f32 = 96.0;
 const IPV6_ROW_HEIGHT: f32 = 68.0;
@@ -71,6 +76,7 @@ pub struct TestProbeContext {
 pub struct TestPageState {
     pub active_tab: TestTab,
     pub site_filter: SiteFilter,
+    pub ip_provider: IpProviderSettings,
     pub custom_sites: Vec<NetworkTestSite>,
     pub site_results: HashMap<String, SiteProbeResult>,
     pub direct_outbound: Option<OutboundIpPair>,
@@ -88,6 +94,7 @@ pub struct TestPageState {
     pub has_initial_probed: bool,
     pub auto_probe_on_enter: bool,
     bulk_gen: u64,
+    ip_probe_gen: u64,
     site_gen: HashMap<String, u64>,
     route_gen: u64,
     synced_profile: Option<ProfileId>,
@@ -98,6 +105,7 @@ pub struct TestPageState {
     synced_proxy_url: Option<String>,
     synced_once: bool,
     probe_tasks: Vec<Task<()>>,
+    ip_probe_tasks: Vec<Task<()>>,
     single_site_tasks: HashMap<String, Task<()>>,
     route_probe_task: Option<Task<()>>,
 }
@@ -108,6 +116,11 @@ impl TestPageState {
         let custom_sites = Vec::new();
         #[cfg(not(test))]
         let custom_sites = crate::config::network_test::load_custom_sites().unwrap_or_default();
+        #[cfg(test)]
+        let ip_provider = IpProviderSettings::default();
+        #[cfg(not(test))]
+        let ip_provider =
+            crate::config::network_test::load_ip_provider_settings().unwrap_or_default();
 
         let probe_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(Lang::En, "test.probe.placeholder"))
@@ -115,6 +128,7 @@ impl TestPageState {
         Self {
             active_tab: TestTab::Overview,
             site_filter: SiteFilter::All,
+            ip_provider,
             custom_sites,
             site_results: HashMap::new(),
             direct_outbound: None,
@@ -132,6 +146,7 @@ impl TestPageState {
             has_initial_probed: false,
             auto_probe_on_enter: !cfg!(test),
             bulk_gen: 0,
+            ip_probe_gen: 0,
             site_gen: HashMap::new(),
             route_gen: 0,
             synced_profile: None,
@@ -142,6 +157,7 @@ impl TestPageState {
             synced_proxy_url: None,
             synced_once: false,
             probe_tasks: Vec::new(),
+            ip_probe_tasks: Vec::new(),
             single_site_tasks: HashMap::new(),
             route_probe_task: None,
         }
@@ -207,6 +223,7 @@ impl TestPageState {
 
     pub(crate) fn invalidate_in_flight_probes(&mut self) {
         self.bulk_gen = self.bulk_gen.wrapping_add(1);
+        self.ip_probe_gen = self.ip_probe_gen.wrapping_add(1);
         self.route_gen = self.route_gen.wrapping_add(1);
         let mut ids: HashSet<String> = self.all_sites().into_iter().map(|site| site.id).collect();
         ids.extend(self.site_gen.keys().cloned());
@@ -215,6 +232,7 @@ impl TestPageState {
             self.next_site_gen(&id);
         }
         self.probe_tasks.clear();
+        self.ip_probe_tasks.clear();
         self.single_site_tasks.clear();
         self.route_probe_task = None;
         self.direct_probing = false;
@@ -327,7 +345,11 @@ impl TestPageState {
         self.has_initial_probed = true;
         self.bulk_gen = self.bulk_gen.wrapping_add(1);
         let bulk_gen = self.bulk_gen;
+        self.ip_probe_gen = self.ip_probe_gen.wrapping_add(1);
+        let ip_gen = self.ip_probe_gen;
+        let provider = self.ip_provider.clone();
         self.probe_tasks.clear();
+        self.ip_probe_tasks.clear();
         self.single_site_tasks.clear();
         self.in_flight_sites.clear();
         self.direct_probing = true;
@@ -346,13 +368,16 @@ impl TestPageState {
         }
         cx.notify();
 
+        let direct_provider = provider.clone();
         let direct_task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { crate::network_test::probe_direct_outbound() })
+                .spawn(async move {
+                    crate::network_test::probe_direct_outbound_with_provider(&direct_provider)
+                })
                 .await;
             let _ = this.update(cx, |state, cx| {
-                if state.bulk_gen != bulk_gen {
+                if state.bulk_gen != bulk_gen || state.ip_probe_gen != ip_gen {
                     return;
                 }
                 state.direct_outbound = Some(result);
@@ -362,18 +387,20 @@ impl TestPageState {
         });
 
         let proxy_url_for_ip = proxy_url.clone();
+        let proxy_provider = provider;
         let proxy_task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    crate::network_test::probe_proxy_outbound(
+                    crate::network_test::probe_proxy_outbound_with_provider(
                         proxy_url_for_ip.as_deref(),
                         core_running,
+                        &proxy_provider,
                     )
                 })
                 .await;
             let _ = this.update(cx, |state, cx| {
-                if state.bulk_gen != bulk_gen {
+                if state.bulk_gen != bulk_gen || state.ip_probe_gen != ip_gen {
                     return;
                 }
                 state.proxy_outbound = Some(result);
@@ -445,7 +472,67 @@ impl TestPageState {
             });
         });
 
-        self.probe_tasks = vec![direct_task, proxy_task, multi_task, sites_task];
+        self.ip_probe_tasks = vec![direct_task, proxy_task];
+        self.probe_tasks = vec![multi_task, sites_task];
+    }
+
+    pub fn start_outbound_ip_probe(&mut self, probe_ctx: TestProbeContext, cx: &mut Context<Self>) {
+        let TestProbeContext {
+            proxy_url,
+            core_running,
+            ..
+        } = probe_ctx;
+        self.ip_probe_gen = self.ip_probe_gen.wrapping_add(1);
+        let ip_gen = self.ip_probe_gen;
+        let provider = self.ip_provider.clone();
+        self.ip_probe_tasks.clear();
+        self.direct_outbound = None;
+        self.proxy_outbound = None;
+        self.direct_probing = true;
+        self.proxy_probing = true;
+        cx.notify();
+
+        let direct_provider = provider.clone();
+        let direct_task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::network_test::probe_direct_outbound_with_provider(&direct_provider)
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.ip_probe_gen != ip_gen {
+                    return;
+                }
+                state.direct_outbound = Some(result);
+                state.direct_probing = false;
+                cx.notify();
+            });
+        });
+
+        let proxy_provider = provider;
+        let proxy_task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::network_test::probe_proxy_outbound_with_provider(
+                        proxy_url.as_deref(),
+                        core_running,
+                        &proxy_provider,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.ip_probe_gen != ip_gen {
+                    return;
+                }
+                state.proxy_outbound = Some(result);
+                state.proxy_probing = false;
+                cx.notify();
+            });
+        });
+
+        self.ip_probe_tasks = vec![direct_task, proxy_task];
     }
 
     pub fn start_single_site_probe(
@@ -598,6 +685,357 @@ impl MainView {
         let probe_ctx = self.test_probe_context();
         self.test_page.update(cx, |page, cx| {
             page.start_full_probe(probe_ctx, cx);
+        });
+    }
+
+    pub(crate) fn trigger_test_page_outbound_ip_probe(&mut self, cx: &mut Context<Self>) {
+        self.sync_test_page(cx);
+        let probe_ctx = self.test_probe_context();
+        self.test_page.update(cx, |page, cx| {
+            page.start_outbound_ip_probe(probe_ctx, cx);
+        });
+    }
+
+    pub(crate) fn select_ip_provider_preset(
+        &mut self,
+        kind: IpProviderKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if kind == IpProviderKind::Custom {
+            self.open_custom_ip_provider_dialog(window, cx);
+            return;
+        }
+        let mut next = self.test_page.read(cx).ip_provider.clone();
+        if next.active == kind {
+            return;
+        }
+        next.active = kind;
+        match crate::config::network_test::save_ip_provider_settings(&next) {
+            Ok(saved) => {
+                self.test_page.update(cx, |page, cx| {
+                    page.ip_provider = saved;
+                    cx.notify();
+                });
+                self.trigger_test_page_outbound_ip_probe(cx);
+            }
+            Err(error) => {
+                window.push_notification(Notification::error(error.message), cx);
+            }
+        }
+    }
+
+    pub(crate) fn open_custom_ip_provider_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.lang();
+        let current = self.test_page.read(cx).ip_provider.custom.clone();
+        let name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(lang, "test.ip_provider.modal.name_placeholder"))
+                .default_value(current.name.clone())
+        });
+        let ipv4_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(lang, "test.ip_provider.modal.ipv4_url_placeholder"))
+                .default_value(current.ipv4_url.clone())
+        });
+        let ipv6_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(lang, "test.ip_provider.modal.ipv6_url_placeholder"))
+                .default_value(current.ipv6_url.clone())
+        });
+        let ip_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(lang, "test.ip_provider.modal.ip_path_placeholder"))
+                .default_value(current.mapping.ip_path.clone())
+        });
+        let country_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(lang, "test.ip_provider.modal.country_path_placeholder"))
+                .default_value(current.mapping.country_path.clone())
+        });
+        let region_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(lang, "test.ip_provider.modal.region_path_placeholder"))
+                .default_value(current.mapping.region_path.clone())
+        });
+        let city_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(lang, "test.ip_provider.modal.city_path_placeholder"))
+                .default_value(current.mapping.city_path.clone())
+        });
+        let org_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(lang, "test.ip_provider.modal.org_path_placeholder"))
+                .default_value(current.mapping.org_path.clone())
+        });
+        let asn_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(lang, "test.ip_provider.modal.asn_path_placeholder"))
+                .default_value(current.mapping.asn_path.clone())
+        });
+        let draft = cx.new(|_| CustomIpProviderDraft {
+            name_input,
+            ipv4_url_input,
+            ipv6_url_input,
+            format: current.format,
+            ip_path_input,
+            country_path_input,
+            region_path_input,
+            city_path_input,
+            org_path_input,
+            asn_path_input,
+            error: None,
+        });
+        let observation = std::rc::Rc::new(cx.observe(&draft, |_, _, cx| cx.notify()));
+        let view = cx.entity();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let _observation = &observation;
+            let state = draft.read(cx);
+            let name_input = state.name_input.clone();
+            let ipv4_url_input = state.ipv4_url_input.clone();
+            let ipv6_url_input = state.ipv6_url_input.clone();
+            let format = state.format;
+            let ip_path_input = state.ip_path_input.clone();
+            let country_path_input = state.country_path_input.clone();
+            let region_path_input = state.region_path_input.clone();
+            let city_path_input = state.city_path_input.clone();
+            let org_path_input = state.org_path_input.clone();
+            let asn_path_input = state.asn_path_input.clone();
+            let error_text = state.error.clone();
+            let draft_for_format = draft.clone();
+
+            let save = {
+                let draft = draft.clone();
+                let view = view.clone();
+                std::rc::Rc::new(move |_window: &mut Window, cx: &mut App| -> bool {
+                    let next = draft.read(cx).build_settings(cx);
+                    if let Err(message) = validate_custom_ip_provider_for_ui(&next, lang) {
+                        draft.update(cx, |item, cx| {
+                            item.error = Some(message);
+                            cx.notify();
+                        });
+                        return false;
+                    }
+                    match crate::config::network_test::save_ip_provider_settings(&next) {
+                        Ok(saved) => {
+                            draft.update(cx, |item, cx| {
+                                item.error = None;
+                                cx.notify();
+                            });
+                            view.update(cx, |this, cx| {
+                                this.test_page.update(cx, |page, cx| {
+                                    page.ip_provider = saved;
+                                    cx.notify();
+                                });
+                                this.trigger_test_page_outbound_ip_probe(cx);
+                            });
+                            true
+                        }
+                        Err(error) => {
+                            draft.update(cx, |item, cx| {
+                                item.error = Some(error.message);
+                                cx.notify();
+                            });
+                            false
+                        }
+                    }
+                })
+            };
+            let save_click = save.clone();
+
+            let format_toggle = h_flex().gap_1p5().children(
+                [
+                    (
+                        CustomIpResponseFormat::PlainText,
+                        "test-ip-provider-format-plain",
+                        "test.ip_provider.modal.format_plain",
+                    ),
+                    (
+                        CustomIpResponseFormat::Json,
+                        "test-ip-provider-format-json",
+                        "test.ip_provider.modal.format_json",
+                    ),
+                ]
+                .map(|(item_format, id, key)| {
+                    let draft_ref = draft_for_format.clone();
+                    Button::new(id)
+                        .debug_selector(move || id.into())
+                        .xsmall()
+                        .outline()
+                        .selected(format == item_format)
+                        .label(tr(lang, key))
+                        .on_click(move |_, _, cx| {
+                            draft_ref.update(cx, |item, cx| {
+                                if item.format != item_format {
+                                    item.format = item_format;
+                                    item.error = None;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                }),
+            );
+
+            let mut body = v_flex()
+                .w_full()
+                .px(px(4.))
+                .py(px(2.))
+                .gap_3()
+                .child(dialog_input_field(
+                    tr(lang, "test.ip_provider.modal.name"),
+                    false,
+                    &name_input,
+                    cx,
+                ))
+                .child(dialog_input_field(
+                    tr(lang, "test.ip_provider.modal.ipv4_url"),
+                    true,
+                    &ipv4_url_input,
+                    cx,
+                ))
+                .child(dialog_input_field(
+                    tr(lang, "test.ip_provider.modal.ipv6_url"),
+                    false,
+                    &ipv6_url_input,
+                    cx,
+                ))
+                .child(
+                    v_flex()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(cx.theme().foreground)
+                                .child(tr(lang, "test.ip_provider.modal.format")),
+                        )
+                        .child(format_toggle)
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(if format == CustomIpResponseFormat::Json {
+                                    tr(lang, "test.ip_provider.modal.json_hint")
+                                } else {
+                                    tr(lang, "test.ip_provider.modal.plain_hint")
+                                }),
+                        ),
+                );
+
+            if format == CustomIpResponseFormat::Json {
+                body = body
+                    .child(dialog_input_field(
+                        tr(lang, "test.ip_provider.modal.ip_path"),
+                        true,
+                        &ip_path_input,
+                        cx,
+                    ))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().child(dialog_input_field(
+                                tr(lang, "test.ip_provider.modal.country_path"),
+                                false,
+                                &country_path_input,
+                                cx,
+                            )))
+                            .child(div().flex_1().min_w_0().child(dialog_input_field(
+                                tr(lang, "test.ip_provider.modal.region_path"),
+                                false,
+                                &region_path_input,
+                                cx,
+                            ))),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().child(dialog_input_field(
+                                tr(lang, "test.ip_provider.modal.city_path"),
+                                false,
+                                &city_path_input,
+                                cx,
+                            )))
+                            .child(div().flex_1().min_w_0().child(dialog_input_field(
+                                tr(lang, "test.ip_provider.modal.asn_path"),
+                                false,
+                                &asn_path_input,
+                                cx,
+                            ))),
+                    )
+                    .child(dialog_input_field(
+                        tr(lang, "test.ip_provider.modal.org_path"),
+                        false,
+                        &org_path_input,
+                        cx,
+                    ));
+            }
+
+            if let Some(message) = error_text {
+                body = body.child(
+                    div()
+                        .debug_selector(|| "test-ip-provider-error".into())
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(6.))
+                        .bg(cx.theme().danger.opacity(0.1))
+                        .border_1()
+                        .border_color(cx.theme().danger.opacity(0.4))
+                        .text_xs()
+                        .text_color(cx.theme().danger)
+                        .child(message),
+                );
+            }
+
+            dialog
+                .title(tr(lang, "test.ip_provider.modal.title"))
+                .width(rems(32.).to_pixels(window.rem_size()))
+                .child(
+                    div()
+                        .id("test-ip-provider-dialog-body")
+                        .max_h(px(480.))
+                        .overflow_y_scrollbar()
+                        .child(body),
+                )
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("test-ip-provider-cancel")
+                                .debug_selector(|| "test-ip-provider-cancel".into())
+                                .small()
+                                .outline()
+                                .label(tr(lang, "common.cancel"))
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("test-ip-provider-save")
+                                .debug_selector(|| "test-ip-provider-save".into())
+                                .small()
+                                .primary()
+                                .label(tr(lang, "test.ip_provider.modal.save_retest"))
+                                .on_click(move |_, window, cx| {
+                                    if save_click(window, cx) {
+                                        window.close_dialog(cx);
+                                    }
+                                }),
+                        ),
+                )
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text(tr(lang, "test.ip_provider.modal.save_retest"))
+                        .cancel_text(tr(lang, "common.cancel"))
+                        .show_cancel(true),
+                )
+                .on_ok(move |_, window, cx| save(window, cx))
         });
     }
 
@@ -990,6 +1428,9 @@ fn render_ip_outbound_section(
     let proxy = state.proxy_outbound.clone();
     let direct_probing = state.direct_probing;
     let proxy_probing = state.proxy_probing;
+    let provider_settings = state.ip_provider.clone();
+    let active_provider_kind = provider_settings.active;
+    let active_provider_text = active_ip_provider_label(&provider_settings, lang);
     let active_node = active_proxy_node_label(&view.state.proxies, view.state.mode);
     let tun_enabled = view
         .state
@@ -1101,25 +1542,235 @@ fn render_ip_outbound_section(
             cx,
         ));
 
-    let container = if narrow {
+    let view_for_menu = cx.entity();
+    let provider_selector = Button::new("test-ip-provider-selector")
+        .debug_selector(|| "test-ip-provider-selector".into())
+        .xsmall()
+        .h(px(22.))
+        .max_w(px(220.))
+        .outline()
+        .dropdown_caret(true)
+        .label(active_provider_text)
+        .dropdown_menu(move |mut menu, _, _| {
+            for kind in BUILTIN_IP_PROVIDERS {
+                let checked = active_provider_kind == kind;
+                let owner = view_for_menu.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(ip_provider_preset_label(kind, lang))
+                        .checked(checked)
+                        .on_click(move |_, window, cx| {
+                            owner.update(cx, |this, cx| {
+                                this.select_ip_provider_preset(kind, window, cx);
+                            });
+                        }),
+                );
+            }
+            let custom_owner = view_for_menu.clone();
+            menu.separator().item(
+                PopupMenuItem::new(tr(lang, "test.ip_provider.menu.custom"))
+                    .checked(active_provider_kind == IpProviderKind::Custom)
+                    .on_click(move |_, window, cx| {
+                        custom_owner.update(cx, |this, cx| {
+                            this.open_custom_ip_provider_dialog(window, cx);
+                        });
+                    }),
+            )
+        });
+
+    let provider_bar = h_flex()
+        .debug_selector(|| "test-ip-provider-bar".into())
+        .w_full()
+        .h(px(IP_PROVIDER_BAR_HEIGHT))
+        .px(px(18.))
+        .bg(cx.theme().background)
+        .border_b_1()
+        .border_color(hairline)
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .overflow_hidden()
+        .child(
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_size(px(11.5))
+                .line_height(px(16.))
+                .font_medium()
+                .text_color(cx.theme().muted_foreground)
+                .child(tr(lang, "test.ip_provider.label")),
+        )
+        .child(
+            h_flex()
+                .min_w_0()
+                .items_center()
+                .gap_1p5()
+                .child(provider_selector)
+                .when(active_provider_kind == IpProviderKind::Custom, |row| {
+                    row.child(
+                        Button::new("test-ip-provider-configure")
+                            .debug_selector(|| "test-ip-provider-configure".into())
+                            .xsmall()
+                            .outline()
+                            .w(px(22.))
+                            .h(px(22.))
+                            .icon(IconName::Settings2)
+                            .tooltip(tr(lang, "test.ip_provider.configure"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_custom_ip_provider_dialog(window, cx);
+                            })),
+                    )
+                }),
+        );
+
+    let columns: AnyElement = if narrow {
         v_flex()
-            .debug_selector(|| "test-outbound-section".into())
             .w_full()
-            .border_b_1()
-            .border_color(hairline)
             .child(direct_col)
             .child(proxy_col)
+            .into_any_element()
     } else {
         h_flex()
-            .debug_selector(|| "test-outbound-section".into())
             .w_full()
             .items_stretch()
-            .border_b_1()
-            .border_color(hairline)
             .child(direct_col)
             .child(proxy_col)
+            .into_any_element()
     };
-    container.into_any_element()
+
+    v_flex()
+        .debug_selector(|| "test-outbound-section".into())
+        .w_full()
+        .border_b_1()
+        .border_color(hairline)
+        .child(provider_bar)
+        .child(columns)
+        .into_any_element()
+}
+
+struct CustomIpProviderDraft {
+    name_input: Entity<InputState>,
+    ipv4_url_input: Entity<InputState>,
+    ipv6_url_input: Entity<InputState>,
+    format: CustomIpResponseFormat,
+    ip_path_input: Entity<InputState>,
+    country_path_input: Entity<InputState>,
+    region_path_input: Entity<InputState>,
+    city_path_input: Entity<InputState>,
+    org_path_input: Entity<InputState>,
+    asn_path_input: Entity<InputState>,
+    error: Option<String>,
+}
+
+impl CustomIpProviderDraft {
+    fn build_settings(&self, cx: &App) -> IpProviderSettings {
+        IpProviderSettings {
+            active: IpProviderKind::Custom,
+            custom: CustomIpProviderConfig {
+                name: self.name_input.read(cx).value().trim().to_owned(),
+                ipv4_url: self.ipv4_url_input.read(cx).value().trim().to_owned(),
+                ipv6_url: self.ipv6_url_input.read(cx).value().trim().to_owned(),
+                format: self.format,
+                mapping: CustomIpFieldMapping {
+                    ip_path: self.ip_path_input.read(cx).value().trim().to_owned(),
+                    country_path: self.country_path_input.read(cx).value().trim().to_owned(),
+                    region_path: self.region_path_input.read(cx).value().trim().to_owned(),
+                    city_path: self.city_path_input.read(cx).value().trim().to_owned(),
+                    org_path: self.org_path_input.read(cx).value().trim().to_owned(),
+                    asn_path: self.asn_path_input.read(cx).value().trim().to_owned(),
+                },
+            },
+        }
+    }
+}
+
+fn dialog_input_field(
+    label: &'static str,
+    required: bool,
+    input: &Entity<InputState>,
+    cx: &App,
+) -> Div {
+    v_flex()
+        .w_full()
+        .gap_1()
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(cx.theme().foreground)
+                        .child(label),
+                )
+                .when(required, |row| {
+                    row.child(div().text_xs().text_color(cx.theme().danger).child("*"))
+                }),
+        )
+        .child(Input::new(input).small())
+}
+
+fn ip_provider_preset_label(kind: IpProviderKind, lang: Lang) -> &'static str {
+    match kind {
+        IpProviderKind::Auto => tr(lang, "test.ip_provider.preset.auto"),
+        IpProviderKind::Cloudflare => tr(lang, "test.ip_provider.preset.cloudflare"),
+        IpProviderKind::IpSb => tr(lang, "test.ip_provider.preset.ip_sb"),
+        IpProviderKind::IpInfo => tr(lang, "test.ip_provider.preset.ip_info"),
+        IpProviderKind::IpApiCo => tr(lang, "test.ip_provider.preset.ip_api_co"),
+        IpProviderKind::Ipify => tr(lang, "test.ip_provider.preset.ipify"),
+        IpProviderKind::Custom => tr(lang, "test.ip_provider.preset.custom"),
+    }
+}
+
+fn active_ip_provider_label(settings: &IpProviderSettings, lang: Lang) -> String {
+    match settings.active {
+        IpProviderKind::Custom => {
+            let name = settings.custom.name.trim();
+            if !name.is_empty() {
+                name.to_owned()
+            } else {
+                let host = site_host(&settings.custom.ipv4_url);
+                if !host.is_empty() {
+                    host
+                } else {
+                    tr(lang, "test.ip_provider.preset.custom").to_owned()
+                }
+            }
+        }
+        other => ip_provider_preset_label(other, lang).to_owned(),
+    }
+}
+
+fn validate_custom_ip_provider_for_ui(
+    settings: &IpProviderSettings,
+    lang: Lang,
+) -> Result<(), String> {
+    let name = settings.custom.name.trim();
+    if name.chars().count() > MAX_IP_PROVIDER_NAME_CHARS
+        || name.len() > MAX_IP_PROVIDER_NAME_BYTES
+        || name.chars().any(char::is_control)
+    {
+        return Err(tr(lang, "test.ip_provider.err.invalid_name").to_owned());
+    }
+    if let Err(error) = validate_ip_provider_settings(settings) {
+        let key = if error.message.contains("ipv4_url") {
+            "test.ip_provider.err.invalid_ipv4_url"
+        } else if error.message.contains("ipv6_url") {
+            "test.ip_provider.err.invalid_ipv6_url"
+        } else if error.message.contains("ip_path is required")
+            || error.message.contains("ip_path must be")
+        {
+            "test.ip_provider.err.missing_ip_path"
+        } else if error.message.contains("path") {
+            "test.ip_provider.err.invalid_path"
+        } else if error.message.contains("name") {
+            "test.ip_provider.err.invalid_name"
+        } else {
+            return Err(error.message);
+        };
+        return Err(tr(lang, key).to_owned());
+    }
+    Ok(())
 }
 
 fn render_ip_rows(
@@ -2584,6 +3235,9 @@ mod tests {
 
         let direct_bar = cx.debug_bounds("test-direct-header-bar").unwrap();
         let proxy_bar = cx.debug_bounds("test-proxy-header-bar").unwrap();
+        let provider_bar = cx.debug_bounds("test-ip-provider-bar").unwrap();
+        assert!((provider_bar.size.height - px(IP_PROVIDER_BAR_HEIGHT)).abs() < px(0.5));
+        assert!(cx.debug_bounds("test-ip-provider-selector").is_some());
         assert!((direct_bar.top() - proxy_bar.top()).abs() < px(0.5));
         assert!((direct_bar.bottom() - proxy_bar.bottom()).abs() < px(0.5));
         assert!((direct_bar.size.height - px(OUTBOUND_BAR_HEIGHT)).abs() < px(0.5));

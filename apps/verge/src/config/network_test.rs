@@ -6,8 +6,9 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    AppError, ErrorCode, MAX_CUSTOM_TEST_SITES, NetworkTestSite, next_custom_site_id,
-    validate_custom_site_input, validate_custom_sites,
+    AppError, ErrorCode, IpProviderSettings, MAX_CUSTOM_TEST_SITES, NetworkTestSite,
+    next_custom_site_id, normalize_ip_provider_settings, validate_custom_site_input,
+    validate_custom_sites,
 };
 
 use super::{atomic_write_private, read_bounded, storage_error};
@@ -15,6 +16,9 @@ use super::{atomic_write_private, read_bounded, storage_error};
 pub const NETWORK_TEST_SITES_FILE: &str = "network-test-sites.json";
 const NETWORK_TEST_SITES_VERSION: u32 = 1;
 pub const NETWORK_TEST_SITES_LIMIT: usize = 64 * 1024;
+pub const IP_PROVIDER_SETTINGS_FILE: &str = "ip-provider.json";
+const IP_PROVIDER_SETTINGS_VERSION: u32 = 1;
+pub const IP_PROVIDER_SETTINGS_LIMIT: usize = 16 * 1024;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 struct StoredNetworkTestSites {
@@ -26,6 +30,18 @@ struct StoredNetworkTestSites {
 
 const fn default_version() -> u32 {
     NETWORK_TEST_SITES_VERSION
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+struct StoredIpProviderSettings {
+    #[serde(default = "default_ip_provider_version")]
+    version: u32,
+    #[serde(default)]
+    settings: IpProviderSettings,
+}
+
+const fn default_ip_provider_version() -> u32 {
+    IP_PROVIDER_SETTINGS_VERSION
 }
 
 pub fn network_test_sites_path() -> Result<PathBuf, AppError> {
@@ -137,6 +153,69 @@ pub fn remove_custom_site_from(
     Ok(existing)
 }
 
+pub fn ip_provider_settings_path() -> Result<PathBuf, AppError> {
+    Ok(crate::daemon::data_directory()?.join(IP_PROVIDER_SETTINGS_FILE))
+}
+
+pub fn load_ip_provider_settings() -> Result<IpProviderSettings, AppError> {
+    let path = ip_provider_settings_path()?;
+    load_ip_provider_settings_from(&path)
+}
+
+pub fn load_ip_provider_settings_from(path: &Path) -> Result<IpProviderSettings, AppError> {
+    let bytes = match read_bounded(path, IP_PROVIDER_SETTINGS_LIMIT) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(IpProviderSettings::default());
+        }
+        Err(error) => return Err(storage_error(error)),
+    };
+    let parsed: StoredIpProviderSettings = serde_json::from_slice(&bytes).map_err(storage_error)?;
+    normalize_ip_provider_settings(&parsed.settings)
+}
+
+pub fn save_ip_provider_settings(
+    settings: &IpProviderSettings,
+) -> Result<IpProviderSettings, AppError> {
+    let path = ip_provider_settings_path()?;
+    save_ip_provider_settings_to(&path, settings)
+}
+
+pub fn save_ip_provider_settings_to(
+    path: &Path,
+    settings: &IpProviderSettings,
+) -> Result<IpProviderSettings, AppError> {
+    save_ip_provider_settings_to_with_limit(path, settings, IP_PROVIDER_SETTINGS_LIMIT)
+}
+
+fn save_ip_provider_settings_to_with_limit(
+    path: &Path,
+    settings: &IpProviderSettings,
+    limit: usize,
+) -> Result<IpProviderSettings, AppError> {
+    let normalized = normalize_ip_provider_settings(settings)?;
+    let payload = StoredIpProviderSettings {
+        version: IP_PROVIDER_SETTINGS_VERSION,
+        settings: normalized.clone(),
+    };
+    let bytes = serde_json::to_vec_pretty(&payload).map_err(storage_error)?;
+    if bytes.len() > limit {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!(
+                "ip provider settings file exceeds {} byte storage limit ({} bytes)",
+                limit,
+                bytes.len()
+            ),
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(storage_error)?;
+    }
+    atomic_write_private(path, &bytes).map_err(storage_error)?;
+    Ok(normalized)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,6 +227,15 @@ mod tests {
         std::env::temp_dir()
             .join(format!("verge-network-test-{tag}-{suffix}"))
             .join(NETWORK_TEST_SITES_FILE)
+    }
+
+    fn temp_ip_provider_path(tag: &str) -> PathBuf {
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let suffix: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        std::env::temp_dir()
+            .join(format!("verge-ip-provider-{tag}-{suffix}"))
+            .join(IP_PROVIDER_SETTINGS_FILE)
     }
 
     #[test]
@@ -231,6 +319,78 @@ mod tests {
             load_custom_sites_from(&path).unwrap().len(),
             MAX_CUSTOM_TEST_SITES
         );
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn missing_ip_provider_file_loads_default_and_roundtrips_settings() {
+        use crate::domain::{
+            CustomIpFieldMapping, CustomIpProviderConfig, CustomIpResponseFormat, IpProviderKind,
+        };
+
+        let path = temp_ip_provider_path("roundtrip");
+        assert_eq!(
+            load_ip_provider_settings_from(&path).unwrap(),
+            IpProviderSettings::default()
+        );
+
+        let preset = IpProviderSettings {
+            active: IpProviderKind::IpSb,
+            custom: CustomIpProviderConfig::default(),
+        };
+        let saved_preset = save_ip_provider_settings_to(&path, &preset).unwrap();
+        assert_eq!(saved_preset, preset);
+        assert_eq!(load_ip_provider_settings_from(&path).unwrap(), preset);
+
+        let custom = IpProviderSettings {
+            active: IpProviderKind::Custom,
+            custom: CustomIpProviderConfig {
+                name: "  Self Hosted  ".into(),
+                ipv4_url: " https://geo.example.com/v4 ".into(),
+                ipv6_url: " https://geo.example.com/v6 ".into(),
+                format: CustomIpResponseFormat::Json,
+                mapping: CustomIpFieldMapping {
+                    ip_path: " data.ip ".into(),
+                    country_path: " data.country_code ".into(),
+                    region_path: " data.region ".into(),
+                    city_path: " data.city ".into(),
+                    org_path: " data.org ".into(),
+                    asn_path: " data.asn ".into(),
+                },
+            },
+        };
+        let saved_custom = save_ip_provider_settings_to(&path, &custom).unwrap();
+        assert_eq!(saved_custom.custom.name, "Self Hosted");
+        assert_eq!(saved_custom.custom.ipv4_url, "https://geo.example.com/v4");
+        assert_eq!(saved_custom.custom.mapping.ip_path, "data.ip");
+        assert_eq!(load_ip_provider_settings_from(&path).unwrap(), saved_custom);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn rejects_invalid_and_oversized_ip_provider_settings_before_writing() {
+        use crate::domain::{CustomIpProviderConfig, IpProviderKind};
+
+        let path = temp_ip_provider_path("invalid");
+        let invalid = IpProviderSettings {
+            active: IpProviderKind::Custom,
+            custom: CustomIpProviderConfig {
+                ipv4_url: "ftp://bad.example.com".into(),
+                ..CustomIpProviderConfig::default()
+            },
+        };
+        assert!(save_ip_provider_settings_to(&path, &invalid).is_err());
+        assert!(!path.exists());
+
+        let valid = IpProviderSettings {
+            active: IpProviderKind::Cloudflare,
+            custom: CustomIpProviderConfig::default(),
+        };
+        let err = save_ip_provider_settings_to_with_limit(&path, &valid, 32).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+        assert!(!path.exists());
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }

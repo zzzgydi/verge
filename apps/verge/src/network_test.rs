@@ -1,6 +1,6 @@
 use std::{
     io::Read,
-    net::{Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
@@ -8,8 +8,10 @@ use std::{
 use serde::Deserialize;
 
 use crate::domain::{
-    Connection, IpEndpointInfo, MultiSourceProbe, NetworkTestSite, OutboundIpPair, ProxySnapshot,
-    RouteProbeResult, RuleEntry, RunMode, RuntimeSettings, SiteRouteKind, classify_route,
+    Connection, IpEndpointInfo, IpProviderKind, IpProviderSettings, MultiSourceProbe,
+    NetworkTestSite, OutboundIpPair, ProxySnapshot, RouteProbeResult, RuleEntry, RunMode,
+    RuntimeSettings, SiteRouteKind, classify_route, parse_custom_ip_response, parse_plaintext_ip,
+    validate_ip_provider_settings,
 };
 
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -194,6 +196,29 @@ pub fn parse_ipinfo_json(body: &str) -> Result<IpEndpointInfo, String> {
     })
 }
 
+fn parse_asn_json_value(value: serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::Number(num) => Some(format!("AS{num}")),
+        serde_json::Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.starts_with("AS") || trimmed.starts_with("as") {
+                Some(trimmed.to_ascii_uppercase())
+            } else {
+                Some(format!("AS{trimmed}"))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn clean_opt_text(value: Option<String>) -> Option<String> {
+    value
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+}
+
 #[derive(Deserialize)]
 struct IpwhoConnection {
     asn: Option<serde_json::Value>,
@@ -228,20 +253,7 @@ pub fn parse_ipwho_json(body: &str) -> Result<IpEndpointInfo, String> {
         .ok_or_else(|| "ipwho response missing ip".to_owned())?;
     let (asn, isp) = match payload.connection {
         Some(conn) => {
-            let asn = conn.asn.and_then(|value| match value {
-                serde_json::Value::Number(num) => Some(format!("AS{num}")),
-                serde_json::Value::String(text) => {
-                    let trimmed = text.trim();
-                    if trimmed.is_empty() {
-                        None
-                    } else if trimmed.starts_with("AS") || trimmed.starts_with("as") {
-                        Some(trimmed.to_ascii_uppercase())
-                    } else {
-                        Some(format!("AS{trimmed}"))
-                    }
-                }
-                _ => None,
-            });
+            let asn = conn.asn.and_then(parse_asn_json_value);
             let isp = conn
                 .isp
                 .or(conn.org)
@@ -265,6 +277,100 @@ pub fn parse_ipwho_json(body: &str) -> Result<IpEndpointInfo, String> {
             .city
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty()),
+        asn,
+        isp,
+        latency_ms: None,
+        error: None,
+    })
+}
+
+#[derive(Deserialize)]
+struct IpSbPayload {
+    ip: Option<String>,
+    country: Option<String>,
+    country_code: Option<String>,
+    region: Option<String>,
+    city: Option<String>,
+    asn: Option<serde_json::Value>,
+    isp: Option<String>,
+    organization: Option<String>,
+    asn_organization: Option<String>,
+}
+
+pub fn parse_ipsb_json(body: &str) -> Result<IpEndpointInfo, String> {
+    let payload: IpSbPayload =
+        serde_json::from_str(body).map_err(|error| format!("invalid ip.sb response: {error}"))?;
+    let ip = clean_opt_text(payload.ip)
+        .filter(|value| value.parse::<IpAddr>().is_ok())
+        .ok_or_else(|| "ip.sb response missing valid ip".to_owned())?;
+    let country_code = clean_opt_text(payload.country_code).map(|value| value.to_ascii_uppercase());
+    let city = clean_opt_text(payload.city).or_else(|| clean_opt_text(payload.region));
+    let asn = payload.asn.and_then(parse_asn_json_value);
+    let isp = clean_opt_text(payload.isp)
+        .or_else(|| clean_opt_text(payload.organization))
+        .or_else(|| clean_opt_text(payload.asn_organization));
+    Ok(IpEndpointInfo {
+        ip,
+        country: clean_opt_text(payload.country),
+        country_code,
+        city,
+        asn,
+        isp,
+        latency_ms: None,
+        error: None,
+    })
+}
+
+#[derive(Deserialize)]
+struct IpApiCoPayload {
+    #[serde(default)]
+    error: bool,
+    reason: Option<String>,
+    message: Option<String>,
+    ip: Option<String>,
+    country_name: Option<String>,
+    country_code: Option<String>,
+    country: Option<String>,
+    region: Option<String>,
+    city: Option<String>,
+    asn: Option<serde_json::Value>,
+    org: Option<String>,
+}
+
+pub fn parse_ipapico_json(body: &str) -> Result<IpEndpointInfo, String> {
+    let payload: IpApiCoPayload = serde_json::from_str(body)
+        .map_err(|error| format!("invalid ipapi.co response: {error}"))?;
+    if payload.error {
+        return Err(clean_opt_text(payload.message)
+            .or_else(|| clean_opt_text(payload.reason))
+            .unwrap_or_else(|| "ipapi.co probe returned failure".into()));
+    }
+    let ip = clean_opt_text(payload.ip)
+        .filter(|value| value.parse::<IpAddr>().is_ok())
+        .ok_or_else(|| "ipapi.co response missing valid ip".to_owned())?;
+    let country_code = clean_opt_text(payload.country_code)
+        .or_else(|| {
+            clean_opt_text(payload.country)
+                .filter(|code| code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()))
+        })
+        .map(|value| value.to_ascii_uppercase());
+    let city = clean_opt_text(payload.city).or_else(|| clean_opt_text(payload.region));
+    let mut asn = payload.asn.and_then(parse_asn_json_value);
+    let org = clean_opt_text(payload.org);
+    let isp = match (asn.is_none(), org) {
+        (true, Some(raw)) => {
+            let (parsed_asn, parsed_isp) = split_asn_org(Some(&raw));
+            asn = parsed_asn;
+            parsed_isp
+        }
+        (false, Some(raw)) => Some(raw),
+        (_, None) => None,
+    };
+    Ok(IpEndpointInfo {
+        ip,
+        country: clean_opt_text(payload.country_name),
+        country_code,
+        city,
         asn,
         isp,
         latency_ms: None,
@@ -457,8 +563,12 @@ fn probe_outbound_pair_with_client(client: &reqwest::blocking::Client) -> Outbou
 }
 
 pub fn probe_direct_outbound() -> OutboundIpPair {
+    probe_direct_outbound_with_provider(&IpProviderSettings::default())
+}
+
+pub fn probe_direct_outbound_with_provider(provider: &IpProviderSettings) -> OutboundIpPair {
     match build_direct_client(PROBE_TIMEOUT) {
-        Ok(client) => probe_outbound_pair_with_client(&client),
+        Ok(client) => probe_outbound_pair_with_provider(&client, provider),
         Err(error) => OutboundIpPair {
             ipv4: None,
             ipv6: None,
@@ -468,6 +578,14 @@ pub fn probe_direct_outbound() -> OutboundIpPair {
 }
 
 pub fn probe_proxy_outbound(proxy_url: Option<&str>, core_running: bool) -> OutboundIpPair {
+    probe_proxy_outbound_with_provider(proxy_url, core_running, &IpProviderSettings::default())
+}
+
+pub fn probe_proxy_outbound_with_provider(
+    proxy_url: Option<&str>,
+    core_running: bool,
+    provider: &IpProviderSettings,
+) -> OutboundIpPair {
     if !core_running {
         return OutboundIpPair {
             ipv4: None,
@@ -483,12 +601,267 @@ pub fn probe_proxy_outbound(proxy_url: Option<&str>, core_running: bool) -> Outb
         };
     };
     match build_proxy_client(proxy_url, PROBE_TIMEOUT) {
-        Ok(client) => probe_outbound_pair_with_client(&client),
+        Ok(client) => probe_outbound_pair_with_provider(&client, provider),
         Err(error) => OutboundIpPair {
             ipv4: None,
             ipv6: None,
             error: Some(error),
         },
+    }
+}
+
+fn probe_cloudflare_pair(client: &reqwest::blocking::Client) -> OutboundIpPair {
+    std::thread::scope(|scope| {
+        let v4_handle = scope.spawn(|| -> Result<IpEndpointInfo, String> {
+            let (body, rtt) = fetch_text(client, "https://1.1.1.1/cdn-cgi/trace")?;
+            let trace = parse_cloudflare_trace(&body);
+            let ip = trace
+                .ip
+                .filter(|value| value.parse::<Ipv4Addr>().is_ok())
+                .ok_or_else(|| "no IPv4 address returned".to_owned())?;
+            Ok(IpEndpointInfo {
+                ip,
+                country_code: trace.loc,
+                latency_ms: Some(rtt),
+                ..IpEndpointInfo::default()
+            })
+        });
+        let v6_handle = scope.spawn(|| -> Option<IpEndpointInfo> {
+            let (body, rtt) =
+                fetch_text(client, "https://[2606:4700:4700::1111]/cdn-cgi/trace").ok()?;
+            let trace = parse_cloudflare_trace(&body);
+            let ip = trace.ip.filter(|value| value.parse::<Ipv6Addr>().is_ok())?;
+            Some(IpEndpointInfo {
+                ip,
+                country_code: trace.loc,
+                latency_ms: Some(rtt),
+                ..IpEndpointInfo::default()
+            })
+        });
+        let v4_result = v4_handle
+            .join()
+            .unwrap_or_else(|_| Err("IPv4 probe panicked".into()));
+        let v6_info = v6_handle.join().unwrap_or(None);
+        match v4_result {
+            Ok(v4_info) => OutboundIpPair {
+                ipv4: Some(v4_info),
+                ipv6: v6_info,
+                error: None,
+            },
+            Err(error) => OutboundIpPair {
+                ipv4: None,
+                ipv6: v6_info,
+                error: Some(error),
+            },
+        }
+    })
+}
+
+fn probe_ipsb_pair(client: &reqwest::blocking::Client) -> OutboundIpPair {
+    std::thread::scope(|scope| {
+        let v4_handle = scope.spawn(
+            || -> (Result<IpEndpointInfo, String>, Option<IpEndpointInfo>) {
+                match fetch_text(client, "https://api.ip.sb/geoip") {
+                    Ok((body, rtt)) => match parse_ipsb_json(&body) {
+                        Ok(mut info) => {
+                            info.latency_ms = Some(rtt);
+                            if info.ip.parse::<Ipv4Addr>().is_ok() {
+                                return (Ok(info), None);
+                            }
+                            let fallback_v6 = info.ip.parse::<Ipv6Addr>().is_ok().then_some(info);
+                            let v4 = fetch_text(client, "https://api-ipv4.ip.sb/geoip").and_then(
+                                |(v4_body, v4_rtt)| {
+                                    let mut v4_info = parse_ipsb_json(&v4_body)?;
+                                    if v4_info.ip.parse::<Ipv4Addr>().is_err() {
+                                        return Err("no IPv4 address returned".into());
+                                    }
+                                    v4_info.latency_ms = Some(v4_rtt);
+                                    Ok(v4_info)
+                                },
+                            );
+                            (v4, fallback_v6)
+                        }
+                        Err(error) => (Err(error), None),
+                    },
+                    Err(error) => (Err(error), None),
+                }
+            },
+        );
+        let v6_handle = scope.spawn(|| -> Option<IpEndpointInfo> {
+            let (body, rtt) = fetch_text(client, "https://api-ipv6.ip.sb/geoip").ok()?;
+            let mut info = parse_ipsb_json(&body).ok()?;
+            if info.ip.parse::<Ipv6Addr>().is_err() {
+                return None;
+            }
+            info.latency_ms = Some(rtt);
+            Some(info)
+        });
+        let (v4_result, fallback_v6) = v4_handle
+            .join()
+            .unwrap_or_else(|_| (Err("IPv4 probe panicked".into()), None));
+        let v6_info = v6_handle.join().unwrap_or(None).or(fallback_v6);
+        match v4_result {
+            Ok(v4_info) => OutboundIpPair {
+                ipv4: Some(v4_info),
+                ipv6: v6_info,
+                error: None,
+            },
+            Err(error) => OutboundIpPair {
+                ipv4: None,
+                ipv6: v6_info,
+                error: Some(error),
+            },
+        }
+    })
+}
+
+fn probe_single_json_endpoint<F>(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    parse: F,
+) -> OutboundIpPair
+where
+    F: Fn(&str) -> Result<IpEndpointInfo, String>,
+{
+    match fetch_text(client, url).and_then(|(body, rtt)| {
+        let mut info = parse(&body)?;
+        info.latency_ms = Some(rtt);
+        Ok(info)
+    }) {
+        Ok(info) if info.ip.parse::<Ipv6Addr>().is_ok() => OutboundIpPair {
+            ipv4: None,
+            ipv6: Some(info),
+            error: None,
+        },
+        Ok(info) => OutboundIpPair {
+            ipv4: Some(info),
+            ipv6: None,
+            error: None,
+        },
+        Err(error) => OutboundIpPair {
+            ipv4: None,
+            ipv6: None,
+            error: Some(error),
+        },
+    }
+}
+
+fn probe_ipify_pair(client: &reqwest::blocking::Client) -> OutboundIpPair {
+    std::thread::scope(|scope| {
+        let v4_handle = scope.spawn(|| -> Result<IpEndpointInfo, String> {
+            let (body, rtt) = fetch_text(client, "https://api4.ipify.org")?;
+            let ip = parse_plaintext_ip(&body)
+                .filter(|value| value.parse::<Ipv4Addr>().is_ok())
+                .ok_or_else(|| "no IPv4 address returned".to_owned())?;
+            Ok(IpEndpointInfo {
+                ip,
+                latency_ms: Some(rtt),
+                ..IpEndpointInfo::default()
+            })
+        });
+        let v6_handle = scope.spawn(|| -> Option<IpEndpointInfo> {
+            let (body, rtt) = fetch_text(client, "https://api6.ipify.org").ok()?;
+            let ip = parse_plaintext_ip(&body).filter(|value| value.parse::<Ipv6Addr>().is_ok())?;
+            Some(IpEndpointInfo {
+                ip,
+                latency_ms: Some(rtt),
+                ..IpEndpointInfo::default()
+            })
+        });
+        let v4_result = v4_handle
+            .join()
+            .unwrap_or_else(|_| Err("IPv4 probe panicked".into()));
+        let v6_info = v6_handle.join().unwrap_or(None);
+        match v4_result {
+            Ok(v4_info) => OutboundIpPair {
+                ipv4: Some(v4_info),
+                ipv6: v6_info,
+                error: None,
+            },
+            Err(error) => OutboundIpPair {
+                ipv4: None,
+                ipv6: v6_info,
+                error: Some(error),
+            },
+        }
+    })
+}
+
+fn probe_custom_pair(
+    client: &reqwest::blocking::Client,
+    provider: &IpProviderSettings,
+) -> OutboundIpPair {
+    if let Err(error) = validate_ip_provider_settings(provider) {
+        return OutboundIpPair {
+            ipv4: None,
+            ipv6: None,
+            error: Some(error.message),
+        };
+    }
+    let custom = &provider.custom;
+    let v4_url = custom.ipv4_url.trim();
+    let v6_url = custom.ipv6_url.trim();
+    let format = custom.format;
+    let mapping = &custom.mapping;
+
+    if v6_url.is_empty() {
+        return probe_single_json_endpoint(client, v4_url, |body| {
+            parse_custom_ip_response(body, format, mapping).map_err(|err| err.message)
+        });
+    }
+
+    std::thread::scope(|scope| {
+        let v4_handle = scope.spawn(|| -> Result<IpEndpointInfo, String> {
+            let (body, rtt) = fetch_text(client, v4_url)?;
+            let mut info =
+                parse_custom_ip_response(&body, format, mapping).map_err(|err| err.message)?;
+            info.latency_ms = Some(rtt);
+            Ok(info)
+        });
+        let v6_handle = scope.spawn(|| -> Option<IpEndpointInfo> {
+            let (body, rtt) = fetch_text(client, v6_url).ok()?;
+            let mut info = parse_custom_ip_response(&body, format, mapping).ok()?;
+            if info.ip.parse::<Ipv6Addr>().is_err() {
+                return None;
+            }
+            info.latency_ms = Some(rtt);
+            Some(info)
+        });
+        let v4_result = v4_handle
+            .join()
+            .unwrap_or_else(|_| Err("IPv4 probe panicked".into()));
+        let v6_info = v6_handle.join().unwrap_or(None);
+        match v4_result {
+            Ok(v4_info) => OutboundIpPair {
+                ipv4: Some(v4_info),
+                ipv6: v6_info,
+                error: None,
+            },
+            Err(error) => OutboundIpPair {
+                ipv4: None,
+                ipv6: v6_info,
+                error: Some(error),
+            },
+        }
+    })
+}
+
+fn probe_outbound_pair_with_provider(
+    client: &reqwest::blocking::Client,
+    provider: &IpProviderSettings,
+) -> OutboundIpPair {
+    match provider.active {
+        IpProviderKind::Auto => probe_outbound_pair_with_client(client),
+        IpProviderKind::Cloudflare => probe_cloudflare_pair(client),
+        IpProviderKind::IpSb => probe_ipsb_pair(client),
+        IpProviderKind::IpInfo => {
+            probe_single_json_endpoint(client, "https://ipinfo.io/json", parse_ipinfo_json)
+        }
+        IpProviderKind::IpApiCo => {
+            probe_single_json_endpoint(client, "https://ipapi.co/json/", parse_ipapico_json)
+        }
+        IpProviderKind::Ipify => probe_ipify_pair(client),
+        IpProviderKind::Custom => probe_custom_pair(client, provider),
     }
 }
 
@@ -1176,5 +1549,127 @@ mod tests {
         );
         assert!(normalize_probe_url("").is_err());
         assert!(normalize_probe_url("bad host").is_err());
+    }
+
+    #[test]
+    fn parses_ipsb_and_ipapico_json_payloads() {
+        let ipsb = r#"{
+            "ip": "1.1.1.1",
+            "country": "Australia",
+            "country_code": "au",
+            "city": "Sydney",
+            "asn": 13335,
+            "organization": "Cloudflare, Inc."
+        }"#;
+        let parsed_sb = parse_ipsb_json(ipsb).unwrap();
+        assert_eq!(parsed_sb.ip, "1.1.1.1");
+        assert_eq!(parsed_sb.country.as_deref(), Some("Australia"));
+        assert_eq!(parsed_sb.country_code.as_deref(), Some("AU"));
+        assert_eq!(parsed_sb.city.as_deref(), Some("Sydney"));
+        assert_eq!(parsed_sb.asn.as_deref(), Some("AS13335"));
+        assert_eq!(parsed_sb.isp.as_deref(), Some("Cloudflare, Inc."));
+
+        let ipapico = r#"{
+            "ip": "8.8.8.8",
+            "city": "Mountain View",
+            "country_code": "US",
+            "country_name": "United States",
+            "asn": "AS15169",
+            "org": "Google LLC"
+        }"#;
+        let parsed_co = parse_ipapico_json(ipapico).unwrap();
+        assert_eq!(parsed_co.ip, "8.8.8.8");
+        assert_eq!(parsed_co.country.as_deref(), Some("United States"));
+        assert_eq!(parsed_co.country_code.as_deref(), Some("US"));
+        assert_eq!(parsed_co.city.as_deref(), Some("Mountain View"));
+        assert_eq!(parsed_co.asn.as_deref(), Some("AS15169"));
+        assert_eq!(parsed_co.isp.as_deref(), Some("Google LLC"));
+
+        assert!(
+            parse_ipapico_json(r#"{"error":true,"reason":"RateLimited","message":"Too many"}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn probes_custom_plaintext_and_json_providers_over_local_http() {
+        use crate::domain::{CustomIpFieldMapping, CustomIpProviderConfig, CustomIpResponseFormat};
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let read = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..read]);
+                let (content_type, body) = if req.contains("GET /json") {
+                    (
+                        "application/json",
+                        r#"{"data":{"ip":"203.0.113.88","cc":"SG","city":"Singapore","asn":13335,"org":"Cloudflare"}}"#,
+                    )
+                } else {
+                    ("text/plain", "198.51.100.24\n")
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+
+        let plain_settings = IpProviderSettings {
+            active: IpProviderKind::Custom,
+            custom: CustomIpProviderConfig {
+                name: "Local Plain".into(),
+                ipv4_url: format!("http://{addr}/plain"),
+                ipv6_url: String::new(),
+                format: CustomIpResponseFormat::PlainText,
+                mapping: CustomIpFieldMapping::default(),
+            },
+        };
+        let plain_pair = probe_direct_outbound_with_provider(&plain_settings);
+        assert_eq!(plain_pair.error, None);
+        assert_eq!(plain_pair.ipv4.as_ref().unwrap().ip, "198.51.100.24");
+        assert!(plain_pair.ipv4.as_ref().unwrap().latency_ms.is_some());
+
+        let json_settings = IpProviderSettings {
+            active: IpProviderKind::Custom,
+            custom: CustomIpProviderConfig {
+                name: "Local JSON".into(),
+                ipv4_url: format!("http://{addr}/json"),
+                ipv6_url: String::new(),
+                format: CustomIpResponseFormat::Json,
+                mapping: CustomIpFieldMapping {
+                    ip_path: "data.ip".into(),
+                    country_path: "data.cc".into(),
+                    region_path: String::new(),
+                    city_path: "data.city".into(),
+                    org_path: "data.org".into(),
+                    asn_path: "data.asn".into(),
+                },
+            },
+        };
+        let json_pair = probe_direct_outbound_with_provider(&json_settings);
+        assert_eq!(json_pair.error, None);
+        let info = json_pair.ipv4.as_ref().unwrap();
+        assert_eq!(info.ip, "203.0.113.88");
+        assert_eq!(info.country_code.as_deref(), Some("SG"));
+        assert_eq!(info.city.as_deref(), Some("Singapore"));
+        assert_eq!(info.asn.as_deref(), Some("AS13335"));
+        assert_eq!(info.isp.as_deref(), Some("Cloudflare"));
+
+        server.join().unwrap();
+
+        let invalid = IpProviderSettings {
+            active: IpProviderKind::Custom,
+            custom: CustomIpProviderConfig::default(),
+        };
+        let invalid_pair = probe_direct_outbound_with_provider(&invalid);
+        assert!(invalid_pair.ipv4.is_none());
+        assert!(invalid_pair.error.is_some());
     }
 }
