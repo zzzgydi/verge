@@ -24,6 +24,12 @@ if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $MihomoBin -PathType Le
     throw "Failed to fetch verified Mihomo sidecar for windows-amd64."
 }
 
+$TapdOutput = @(& $PythonCmd (Join-Path $RepoDir 'scripts\tap-release.py') fetch --platform windows-amd64)
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to resolve verge-tapd sidecar for windows-amd64."
+}
+$TapdBin = if ($TapdOutput.Count -gt 0) { ($TapdOutput | Select-Object -Last 1).Trim() } else { '' }
+
 $env:VERGE_BUILD_CHANNEL = 'stable'
 & cargo build `
     --manifest-path (Join-Path $RepoDir 'Cargo.toml') `
@@ -61,6 +67,14 @@ New-Item -ItemType Directory -Path $SidecarDir -Force | Out-Null
 Copy-Item -LiteralPath $BinaryPath -Destination (Join-Path $StageDir 'verge-gpui.exe')
 Copy-Item -LiteralPath $MihomoBin -Destination (Join-Path $SidecarDir 'verge-mihomo.exe')
 Copy-Item -LiteralPath (Join-Path $RepoDir 'assets\mihomo\manifest.json') -Destination (Join-Path $SidecarDir 'manifest.json')
+if ($TapdBin) {
+    if (-not (Test-Path -LiteralPath $TapdBin -PathType Leaf)) {
+        throw "Resolved verge-tapd sidecar not found: $TapdBin"
+    }
+    $BinDir = Join-Path $StageDir 'bin'
+    New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
+    Copy-Item -LiteralPath $TapdBin -Destination (Join-Path $BinDir 'verge-tapd.exe')
+}
 Copy-Item -LiteralPath (Join-Path $RepoDir 'LICENSE') -Destination (Join-Path $StageDir 'LICENSE')
 Copy-Item -LiteralPath (Join-Path $RepoDir 'THIRD_PARTY_NOTICES.md') -Destination (Join-Path $StageDir 'THIRD_PARTY_NOTICES.md')
 Copy-Item -LiteralPath (Join-Path $RepoDir 'README.md') -Destination (Join-Path $StageDir 'README.md')

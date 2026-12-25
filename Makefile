@@ -1,6 +1,6 @@
 SHELL := /bin/sh
 
-.PHONY: dev dev-build dev-stop mihomo mihomo-check mihomo-upgrade release release-run release-size
+.PHONY: dev dev-build dev-stop mihomo mihomo-check mihomo-upgrade tapd tapd-check tapd-upgrade release release-run release-size
 
 dev:
 	@./scripts/dev.sh
@@ -21,6 +21,17 @@ mihomo-check:
 mihomo-upgrade:
 	@python3 ./scripts/mihomo-release.py update
 	@./scripts/ensure-mihomo.sh
+
+tapd:
+	@./scripts/ensure-tapd.sh
+
+tapd-check:
+	@python3 ./scripts/tap-release.py check
+
+# Explicitly advance the verified pin and refresh the repository's local cache.
+tapd-upgrade:
+	@python3 ./scripts/tap-release.py update
+	@./scripts/ensure-tapd.sh
 
 # Local optimized .app, updater ZIP and drag-to-install DMG.
 release:

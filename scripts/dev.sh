@@ -25,6 +25,8 @@ export VERGE_BUILD_CHANNEL=dev
 export MACOSX_DEPLOYMENT_TARGET=15.0
 python3 "$script_dir/mihomo-release.py" check
 mihomo_bin=$("$script_dir/ensure-mihomo.sh")
+python3 "$script_dir/tap-release.py" check
+tapd_bin=$("$script_dir/ensure-tapd.sh")
 rust_toolchain=$("$script_dir/rust-toolchain.sh")
 if [ -n "$rust_toolchain" ]; then
     export RUSTUP_TOOLCHAIN="$rust_toolchain"
@@ -45,6 +47,10 @@ cp "$target_dir/$output/verge-gpui" "$contents/MacOS/verge-gpui"
 cp "$mihomo_bin" "$contents/Resources/bin/verge-mihomo"
 chmod 755 "$contents/MacOS/verge-gpui" "$contents/Resources/bin/verge-mihomo"
 cp "$repo_dir/assets/mihomo/manifest.json" "$contents/Resources/mihomo-manifest.json"
+if [ -n "$tapd_bin" ]; then
+    cp "$tapd_bin" "$contents/Resources/bin/verge-tapd"
+    chmod 755 "$contents/Resources/bin/verge-tapd"
+fi
 cp "$repo_dir/assets/icons/dev.icns" "$contents/Resources/AppIcon.icns"
 cp "$repo_dir/apps/verge/macos/Info.plist" "$contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier com.zzzgydi.verge.dev' "$contents/Info.plist"
@@ -53,6 +59,9 @@ cp "$repo_dir/apps/verge/macos/Info.plist" "$contents/Info.plist"
 version=$(/usr/bin/sed -n 's/^version = "\(.*\)"/\1/p' "$repo_dir/apps/verge/Cargo.toml" | /usr/bin/head -1)
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $version" "$contents/Info.plist"
+if [ -f "$contents/Resources/bin/verge-tapd" ]; then
+    /usr/bin/codesign --force --sign - "$contents/Resources/bin/verge-tapd"
+fi
 /usr/bin/codesign --force --sign - "$candidate"
 /usr/bin/codesign --verify --deep --strict "$candidate"
 

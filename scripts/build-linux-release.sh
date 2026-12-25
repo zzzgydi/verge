@@ -31,6 +31,7 @@ sha256_check() {
 
 mihomo_bin="$(python3 "$repo_dir/scripts/mihomo-release.py" fetch --platform linux-amd64)"
 test -f "$mihomo_bin"
+tapd_bin="$("$repo_dir/scripts/ensure-tapd.sh" --platform linux-amd64)"
 
 VERGE_BUILD_CHANNEL=stable cargo build \
     --manifest-path "$repo_dir/Cargo.toml" \
@@ -57,6 +58,12 @@ cp "$repo_dir/LICENSE" "$stage_dir/LICENSE"
 cp "$repo_dir/THIRD_PARTY_NOTICES.md" "$stage_dir/THIRD_PARTY_NOTICES.md"
 cp "$repo_dir/README.md" "$stage_dir/README.md"
 chmod 755 "$stage_dir/verge-gpui" "$stage_dir/sidecar/verge-mihomo"
+if [ -n "$tapd_bin" ]; then
+    test -f "$tapd_bin"
+    mkdir -p "$stage_dir/bin"
+    cp "$tapd_bin" "$stage_dir/bin/verge-tapd"
+    chmod 755 "$stage_dir/bin/verge-tapd"
+fi
 
 tar -C "$dist_dir" -czf "$archive_path" "$stage_name"
 (

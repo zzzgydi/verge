@@ -44,10 +44,12 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Check packaging script syntax
-        run: bash -n scripts/build-dmg.sh scripts/build-linux-release.sh scripts/dev.sh scripts/ensure-mihomo.sh scripts/release-size.sh apps/verge/scripts/build-macos-app.sh
+        run: bash -n scripts/build-dmg.sh scripts/build-linux-release.sh scripts/dev.sh scripts/ensure-mihomo.sh scripts/ensure-tapd.sh scripts/release-size.sh apps/verge/scripts/build-macos-app.sh
 
-      - name: Run Mihomo release script unit tests
-        run: python3 -m unittest scripts/test_mihomo_release.py
+      - name: Run sidecar release script unit tests
+        run: |
+          python3 -m unittest scripts/test_mihomo_release.py
+          python3 -m unittest scripts/test_tap_release.py
 
       - name: Run Rust workspace tests and clippy
         run: ./scripts/check-rust-workspaces.sh
@@ -98,8 +100,10 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: Run Mihomo release script unit tests
-        run: python3 -m unittest scripts/test_mihomo_release.py
+      - name: Run sidecar release script unit tests
+        run: |
+          python3 -m unittest scripts/test_mihomo_release.py
+          python3 -m unittest scripts/test_tap_release.py
 
       - name: Run Clippy on Linux
         run: cargo clippy -p verge -p verge-helper-protocol --all-targets --locked -- -D warnings
@@ -149,9 +153,11 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: Run Mihomo release script unit tests
+      - name: Run sidecar release script unit tests
         shell: pwsh
-        run: python -m unittest scripts/test_mihomo_release.py
+        run: |
+          python -m unittest scripts/test_mihomo_release.py
+          python -m unittest scripts/test_tap_release.py
 
       - name: Run Clippy on Windows
         shell: pwsh
