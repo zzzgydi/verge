@@ -157,6 +157,10 @@ impl ConnectionPinCandidates {
 }
 
 impl PinRuleRequest {
+    pub fn is_global_scope(&self) -> bool {
+        is_builtin_rule_target(&self.target)
+    }
+
     pub fn build_rule(&self) -> Result<String, AppError> {
         let target = validate_rule_target(&self.target)?;
         match self.match_kind {
@@ -193,9 +197,10 @@ pub fn validate_rule_target(target: &str) -> Result<String, AppError> {
 }
 
 pub fn is_builtin_rule_target(target: &str) -> bool {
+    let trimmed = target.trim();
     BUILTIN_RULE_TARGETS
         .iter()
-        .any(|builtin| builtin.eq_ignore_ascii_case(target))
+        .any(|builtin| builtin.eq_ignore_ascii_case(trimmed))
 }
 
 /// Return a canonical `(RULE_TYPE, normalized_pattern)` key for deduplicating pinned rules.
@@ -480,5 +485,32 @@ mod tests {
         assert!(ip_candidates.domain_suffix.is_none());
         assert_eq!(ip_candidates.ip_cidr.as_deref(), Some("2001:db8::9/128"));
         assert_eq!(ip_candidates.default_kind(), Some(PinMatchKind::IpCidr));
+    }
+
+    #[test]
+    fn classifies_builtin_targets_as_global_and_proxy_groups_as_profile_scoped() {
+        for builtin in ["DIRECT", "direct", " Reject ", "REJECT-DROP", "pass"] {
+            assert!(is_builtin_rule_target(builtin));
+            let req = PinRuleRequest {
+                match_kind: PinMatchKind::IpCidr,
+                pattern: "220.197.30.67/32".into(),
+                target: builtin.into(),
+            };
+            assert!(req.is_global_scope());
+        }
+
+        for group in ["PROXY", "狗狗加速.com", "内网处理", "🔥ChatGPT"] {
+            assert!(!is_builtin_rule_target(group));
+            let req = PinRuleRequest {
+                match_kind: PinMatchKind::IpCidr,
+                pattern: "220.197.30.67/32".into(),
+                target: group.into(),
+            };
+            assert!(!req.is_global_scope());
+            assert_eq!(
+                req.build_rule().unwrap(),
+                format!("IP-CIDR,220.197.30.67/32,{group},no-resolve")
+            );
+        }
     }
 }

@@ -298,6 +298,46 @@ pub fn upsert_pinned_rule(merge_yaml: &str, rule: &str) -> Result<String, AppErr
     serde_yaml::to_string(&merge).map_err(storage_error)
 }
 
+/// 从 MergeConfig 的 `rules` prepend 块中移除与 `rule` 同 `(rule_type, pattern)` 的置顶项。
+/// 当用户在当前配置上先固定了某代理组规则、随后又改将同一域名/网段全局固定到内置策略时，
+/// 用于清理旧的配置专属置顶项，避免其继续遮蔽更新的全局规则。
+pub fn remove_pinned_rule_identity(merge_yaml: &str, rule: &str) -> Result<String, AppError> {
+    let identity = crate::domain::rule_identity_key(rule).ok_or_else(|| {
+        AppError::new(
+            ErrorCode::InvalidInput,
+            "pinned rule must follow TYPE,PATTERN,TARGET format",
+        )
+    })?;
+    let mut merge = parse_merge_yaml(merge_yaml)?;
+    for entry in &mut merge.rules {
+        if entry.key == "rules"
+            && let MergeOp::Prepend { items } = &mut entry.op
+        {
+            items.retain(|item| {
+                item.as_str()
+                    .and_then(crate::domain::rule_identity_key)
+                    .is_none_or(|existing| existing != identity)
+            });
+        }
+    }
+    merge.rules.retain(|entry| {
+        !(entry.key == "rules"
+            && matches!(&entry.op, MergeOp::Prepend { items } if items.is_empty()))
+    });
+    merge.validate()?;
+    serde_yaml::to_string(&merge).map_err(storage_error)
+}
+
+fn validate_profile_pinned_merge(merge: &MergeConfig) -> Result<(), AppError> {
+    if merge.rules.iter().any(|entry| entry.key != "rules") {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "profile-scoped pinned rules may only modify 'rules'",
+        ));
+    }
+    Ok(())
+}
+
 const MAX_PREVIEW_CHANGE_BYTES: usize = 4096;
 
 pub(crate) fn is_sensitive_preview_key(key: &str) -> bool {
@@ -1447,6 +1487,69 @@ impl FileProfileStore {
         Ok(())
     }
 
+    /// 读取单个配置的专属置顶分流规则（MergeConfig YAML 文本）。
+    pub fn profile_pinned_yaml(&self, id: &ProfileId) -> Result<String, AppError> {
+        self.require_profile(id)?;
+        let merge = self.load_profile_pinned(id)?.unwrap_or_default();
+        serde_yaml::to_string(&merge).map_err(storage_error)
+    }
+
+    /// 持久化单个配置的专属置顶分流规则；规则列表为空时清理磁盘文件。
+    pub fn set_profile_pinned_yaml(&mut self, id: &ProfileId, yaml: &str) -> Result<(), AppError> {
+        self.require_profile(id)?;
+        let merge = parse_merge_yaml(yaml)?;
+        validate_profile_pinned_merge(&merge)?;
+        let path = self.profile_pinned_path(id);
+        if merge.rules.is_empty() {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(storage_error(error)),
+            }
+            return Ok(());
+        }
+        fs::create_dir_all(self.root.join("profile-pinned")).map_err(storage_error)?;
+        let bytes = serde_yaml::to_string(&merge).map_err(storage_error)?;
+        atomic_write(&path, bytes.as_bytes()).map_err(storage_error)
+    }
+
+    fn load_profile_pinned(&self, id: &ProfileId) -> Result<Option<MergeConfig>, AppError> {
+        let path = self.profile_pinned_path(id);
+        let content = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(storage_error(error)),
+        };
+        let merge = parse_merge_yaml(&content).map_err(|error| {
+            AppError::new(
+                ErrorCode::StorageFailed,
+                format!("invalid profile pinned rules: {}", error.message),
+            )
+        })?;
+        validate_profile_pinned_merge(&merge).map_err(|error| {
+            AppError::new(
+                ErrorCode::StorageFailed,
+                format!("invalid profile pinned rules: {}", error.message),
+            )
+        })?;
+        if merge.rules.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(merge))
+        }
+    }
+
+    fn apply_profile_pinned(
+        &self,
+        id: &ProfileId,
+        value: serde_yaml::Value,
+    ) -> Result<serde_yaml::Value, AppError> {
+        match self.load_profile_pinned(id)? {
+            Some(pinned) => apply_merge(&value, &pinned),
+            None => Ok(value),
+        }
+    }
+
     /// 源配置 + merge 配置 → 合并后的配置(不含私有 controller 注入),供界面预览。
     pub fn merged_yaml(&self, id: &ProfileId) -> Result<String, AppError> {
         let value = self.effective_value(id)?;
@@ -1455,10 +1558,46 @@ impl FileProfileStore {
 
     pub fn preview_merge(&self, id: &ProfileId, yaml: &str) -> Result<String, AppError> {
         let merge = parse_merge_yaml(yaml)?;
+        let compiled = self
+            .compile(id, &self.yaml(id)?, &merge, CompileMode::MergePreview)?
+            .0;
+        let with_pinned = self.apply_profile_pinned(id, compiled)?;
+        let value = self.apply_network(with_pinned)?;
+        serde_yaml::to_string(&value).map_err(storage_error)
+    }
+
+    /// 预览全局 Merge + 脚本编译结果（不含配置专属置顶规则），用于校验全局置顶规则未被脚本覆写。
+    pub(crate) fn preview_merge_before_profile_pinned(
+        &self,
+        id: &ProfileId,
+        yaml: &str,
+    ) -> Result<String, AppError> {
+        let merge = parse_merge_yaml(yaml)?;
         let value = self.apply_network(
             self.compile(id, &self.yaml(id)?, &merge, CompileMode::MergePreview)?
                 .0,
         )?;
+        serde_yaml::to_string(&value).map_err(storage_error)
+    }
+
+    /// 预览将候选专属置顶规则应用到单个配置后的合并结果（不落盘）。
+    pub fn preview_profile_pinned(
+        &self,
+        id: &ProfileId,
+        pinned_yaml: &str,
+    ) -> Result<String, AppError> {
+        self.require_profile(id)?;
+        let pinned = parse_merge_yaml(pinned_yaml)?;
+        validate_profile_pinned_merge(&pinned)?;
+        let compiled = self
+            .compile(id, &self.yaml(id)?, &self.merge, CompileMode::MergePreview)?
+            .0;
+        let with_pinned = if pinned.rules.is_empty() {
+            compiled
+        } else {
+            apply_merge(&compiled, &pinned)?
+        };
+        let value = self.apply_network(with_pinned)?;
         serde_yaml::to_string(&value).map_err(storage_error)
     }
 
@@ -1730,10 +1869,11 @@ impl FileProfileStore {
     ) -> Result<crate::domain::MergePreviewDiff, AppError> {
         let next_merge = parse_merge_yaml(yaml)?;
         let current_value = self.effective_value(id)?;
-        let next_value = self.apply_network(
-            self.compile(id, &self.yaml(id)?, &next_merge, CompileMode::MergePreview)?
-                .0,
-        )?;
+        let compiled = self
+            .compile(id, &self.yaml(id)?, &next_merge, CompileMode::MergePreview)?
+            .0;
+        let with_pinned = self.apply_profile_pinned(id, compiled)?;
+        let next_value = self.apply_network(with_pinned)?;
         let current_map = current_value.as_mapping();
         let next_map = next_value.as_mapping();
         let mut keys: Vec<String> = Vec::new();
@@ -1879,13 +2019,14 @@ impl FileProfileStore {
         })
     }
 
-    /// Source → Merge → enabled scripts → network overrides.
+    /// Source → Merge → enabled scripts → profile-scoped pinned rules → network overrides.
     pub(crate) fn effective_value(&self, id: &ProfileId) -> Result<serde_yaml::Value, AppError> {
         let source = self.yaml(id)?;
-        self.apply_network(
-            self.compile(id, &source, &self.merge, CompileMode::Runtime)?
-                .0,
-        )
+        let compiled = self
+            .compile(id, &source, &self.merge, CompileMode::Runtime)?
+            .0;
+        let with_pinned = self.apply_profile_pinned(id, compiled)?;
+        self.apply_network(with_pinned)
     }
 
     pub fn materialize_runtime(
@@ -1898,7 +2039,8 @@ impl FileProfileStore {
         let compiled = self
             .compile(id, &source, &self.merge, CompileMode::Runtime)?
             .0;
-        let runtime = self.render_compiled_runtime(&compiled, controller, secret)?;
+        let with_pinned = self.apply_profile_pinned(id, compiled)?;
+        let runtime = self.render_compiled_runtime(&with_pinned, controller, secret)?;
         let path = self.root.join("runtime-config.yaml");
         atomic_write_private(&path, runtime.as_bytes()).map_err(storage_error)?;
         Ok(path)
@@ -1988,7 +2130,8 @@ impl FileProfileStore {
         self.require_profile(id)?;
         self.protect_compilation(id)?;
         let compiled = self.compile(id, yaml, &self.merge, CompileMode::Runtime)?.0;
-        let runtime = self.render_compiled_runtime(&compiled, controller, secret)?;
+        let with_pinned = self.apply_profile_pinned(id, compiled)?;
+        let runtime = self.render_compiled_runtime(&with_pinned, controller, secret)?;
         let path = self
             .root
             .join("candidates")
@@ -2052,6 +2195,12 @@ impl FileProfileStore {
 
         let snapshot_path = self.snapshot_path(&profile.id);
         match fs::remove_file(snapshot_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(storage_error(error)),
+        }
+        let pinned_path = self.profile_pinned_path(&profile.id);
+        match fs::remove_file(pinned_path) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(storage_error(error)),
@@ -2164,6 +2313,7 @@ impl FileProfileStore {
         }
         let _ = fs::remove_file(deleted_path);
         let _ = fs::remove_file(self.snapshot_path(id));
+        let _ = fs::remove_file(self.profile_pinned_path(id));
         let _ = fs::remove_file(
             self.root
                 .join("scripts")
@@ -2274,6 +2424,12 @@ impl FileProfileStore {
     fn snapshot_path(&self, id: &ProfileId) -> PathBuf {
         self.root
             .join("snapshots")
+            .join(format!("{}.yaml", id.as_str()))
+    }
+
+    fn profile_pinned_path(&self, id: &ProfileId) -> PathBuf {
+        self.root
+            .join("profile-pinned")
             .join(format!("{}.yaml", id.as_str()))
     }
 
@@ -3581,6 +3737,97 @@ rules:
             .filter_map(serde_yaml::Value::as_str)
             .collect();
         assert_eq!(complex_rules, vec!["DOMAIN,first.example,DIRECT"]);
+    }
+
+    #[test]
+    fn profile_scoped_pinned_rules_isolate_profiles_survive_updates_and_clean_up_on_delete() {
+        let directory = TestDir::new("profile-scoped-pinned");
+        let mut store = FileProfileStore::open(&directory.0).unwrap();
+        let active_id = ProfileId::parse("dog1").unwrap();
+        let other_id = ProfileId::parse("test_local").unwrap();
+
+        store
+            .import(
+                Profile::new(
+                    active_id.clone(),
+                    "dog1",
+                    ProfileSource::Remote {
+                        url: "https://example.com/sub.yaml".into(),
+                    },
+                    UpdatePolicy::Manual,
+                    100,
+                    None,
+                )
+                .unwrap(),
+                "mode: rule\nproxy-groups:\n  - name: 狗狗加速.com\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,狗狗加速.com\n",
+            )
+            .unwrap();
+        store
+            .import(
+                Profile::new(
+                    other_id.clone(),
+                    "test_local",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    101,
+                    None,
+                )
+                .unwrap(),
+                "mode: rule\nproxy-groups:\n  - name: LOCAL_ONLY\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,LOCAL_ONLY\n",
+            )
+            .unwrap();
+        store.select(&active_id).unwrap();
+
+        let pinned_rule = "IP-CIDR,220.197.30.67/32,狗狗加速.com,no-resolve";
+        let pinned_yaml =
+            upsert_pinned_rule(&store.profile_pinned_yaml(&active_id).unwrap(), pinned_rule)
+                .unwrap();
+        store
+            .set_profile_pinned_yaml(&active_id, &pinned_yaml)
+            .unwrap();
+
+        // Active profile gets the rule at rules[0]; unrelated test_local stays untouched.
+        let active_doc: serde_yaml::Value =
+            serde_yaml::from_str(&store.merged_yaml(&active_id).unwrap()).unwrap();
+        assert_eq!(active_doc["rules"][0].as_str(), Some(pinned_rule));
+        let other_doc: serde_yaml::Value =
+            serde_yaml::from_str(&store.merged_yaml(&other_id).unwrap()).unwrap();
+        assert_eq!(other_doc["rules"][0].as_str(), Some("MATCH,LOCAL_ONLY"));
+        assert!(!store.merge_yaml().unwrap().contains("220.197.30.67"));
+
+        // Remote subscription refresh replaces raw YAML without losing profile-scoped pinned rules.
+        store
+            .replace_yaml(
+                &active_id,
+                "mode: rule\nproxy-groups:\n  - name: 狗狗加速.com\n    type: select\n    proxies: [DIRECT]\nrules:\n  - DOMAIN-SUFFIX,refreshed.example,狗狗加速.com\n  - MATCH,狗狗加速.com\n",
+                200,
+            )
+            .unwrap();
+        let after_refresh: serde_yaml::Value =
+            serde_yaml::from_str(&store.merged_yaml(&active_id).unwrap()).unwrap();
+        assert_eq!(after_refresh["rules"][0].as_str(), Some(pinned_rule));
+        assert_eq!(
+            after_refresh["rules"][1].as_str(),
+            Some("DOMAIN-SUFFIX,refreshed.example,狗狗加速.com")
+        );
+
+        // Removing the same identity cleans up the pinned file cleanly.
+        let cleared = remove_pinned_rule_identity(
+            &store.profile_pinned_yaml(&active_id).unwrap(),
+            "IP-CIDR,220.197.30.67/32,DIRECT,no-resolve",
+        )
+        .unwrap();
+        store.set_profile_pinned_yaml(&active_id, &cleared).unwrap();
+        assert!(!directory.0.join("profile-pinned/dog1.yaml").exists());
+
+        // Deleting a profile also removes its persisted profile-pinned file.
+        store
+            .set_profile_pinned_yaml(&active_id, &pinned_yaml)
+            .unwrap();
+        assert!(directory.0.join("profile-pinned/dog1.yaml").exists());
+        store.select(&other_id).unwrap();
+        store.delete(&active_id).unwrap();
+        assert!(!directory.0.join("profile-pinned/dog1.yaml").exists());
     }
 
     #[test]

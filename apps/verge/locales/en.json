@@ -830,7 +830,7 @@
   "health.summary_local_incomplete": "Some local checks could not be confirmed.",
   "connections.pin_route": "Pin route",
   "connections.pin_route.title": "Pin routing rule",
-  "connections.pin_route.desc": "Prepend a rule to the global Merge config so matching future connections always use the selected policy.",
+  "connections.pin_route.desc": "Prepend a routing rule so matching future connections always use the selected policy.",
   "connections.pin_route.match_type": "Match type",
   "connections.pin_route.target": "Target policy",
   "connections.pin_route.preview": "Rule preview",
@@ -1555,5 +1555,7 @@
   "settings.network.tun.udp_timeout.desc": "Idle timeout for UDP NAT sessions in seconds (default 300, range 10–3600)",
   "settings.network.tun.udp_timeout.invalid": "UDP session timeout must be an integer between 10 and 3600",
   "settings.network.tun.dns_hijack": "DNS Hijack List",
-  "settings.network.tun.dns_hijack.desc": "One entry per line or comma-separated (e.g. any:53, tcp://any:53); leave blank to disable"
+  "settings.network.tun.dns_hijack.desc": "One entry per line or comma-separated (e.g. any:53, tcp://any:53); leave blank to disable",
+  "connections.pin_route.scope_global": "Saves to global rules and applies to all profiles",
+  "connections.pin_route.scope_profile": "Saves to active profile rules only (preserved across subscription updates)"
 }

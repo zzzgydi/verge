@@ -25,7 +25,7 @@ use crate::config::{
 use crate::domain::{
     AppCommand, AppCommandOutput, AppCommandResult, AppError, ApplicationSettings,
     ApplicationSettingsSnapshot, ClosedConnectionEntry, Connection, ConnectionSnapshot, ErrorCode,
-    LogEvent, NetworkTestCacheSnapshot, Profile, RealtimeEvent, RuntimeCommand,
+    LogEvent, NetworkTestCacheSnapshot, Profile, ProfileId, RealtimeEvent, RuntimeCommand,
     RuntimeCommandOutput, RuntimeSettings, SystemProxyCommand, SystemProxyCommandResult,
     TrafficEvent,
 };
@@ -258,9 +258,24 @@ struct Engine {
 }
 
 #[derive(Clone, Debug)]
+enum PinnedRuleUndoTarget {
+    GlobalMerge {
+        previous_merge_yaml: String,
+        applied_merge_yaml: String,
+        /// When a newer global pin superseded a same-identity rule in the active profile's
+        /// pinned rules, record `(profile_id, previous_yaml, cleared_yaml)` so Undo restores it.
+        cleared_profile_pinned: Option<(ProfileId, String, String)>,
+    },
+    ProfilePinned {
+        profile_id: ProfileId,
+        previous_pinned_yaml: String,
+        applied_pinned_yaml: String,
+    },
+}
+
+#[derive(Clone, Debug)]
 struct PinnedRuleUndo {
-    previous_merge_yaml: String,
-    applied_merge_yaml: String,
+    target: PinnedRuleUndoTarget,
     rule: String,
 }
 
@@ -1104,29 +1119,51 @@ impl Backend {
             }
             AppCommand::PreviewPinConnectionRule { request } => {
                 let rule = request.build_rule()?;
-                crate::application::validate_pin_target_for_profiles(
-                    &self.profiles,
-                    &request.target,
-                )?;
-                let previous_merge_yaml = self.profiles.merge_yaml()?;
-                let next_merge_yaml =
-                    crate::config::upsert_pinned_rule(&previous_merge_yaml, &rule)?;
-                crate::application::verify_pinned_rule_precedence(
-                    &self.profiles,
-                    &next_merge_yaml,
-                    &rule,
-                )?;
-                for profile in self.profiles.list() {
-                    self.profiles.preview_merge(&profile.id, &next_merge_yaml)?;
+                match crate::application::resolve_pin_target_scope(&self.profiles, &request.target)?
+                {
+                    crate::application::PinTargetScope::Global => {
+                        let previous_merge_yaml = self.profiles.merge_yaml()?;
+                        let next_merge_yaml =
+                            crate::config::upsert_pinned_rule(&previous_merge_yaml, &rule)?;
+                        crate::application::verify_pinned_rule_precedence(
+                            &self.profiles,
+                            &next_merge_yaml,
+                            &rule,
+                        )?;
+                        for profile in self.profiles.list() {
+                            self.profiles.preview_merge(&profile.id, &next_merge_yaml)?;
+                        }
+                        return Ok(AppCommandResult {
+                            output: AppCommandOutput::PinRulePreview {
+                                rule,
+                                next_merge_yaml,
+                                profile_id: self.profiles.selected().cloned(),
+                            },
+                            summary: "Dry-run succeeded; merge configuration was not modified"
+                                .into(),
+                        });
+                    }
+                    crate::application::PinTargetScope::ActiveProfile(selected) => {
+                        let previous_pinned_yaml = self.profiles.profile_pinned_yaml(&selected)?;
+                        let next_pinned_yaml =
+                            crate::config::upsert_pinned_rule(&previous_pinned_yaml, &rule)?;
+                        crate::application::verify_profile_pinned_rule_precedence(
+                            &self.profiles,
+                            &selected,
+                            &next_pinned_yaml,
+                            &rule,
+                        )?;
+                        return Ok(AppCommandResult {
+                            output: AppCommandOutput::PinRulePreview {
+                                rule,
+                                next_merge_yaml: next_pinned_yaml,
+                                profile_id: Some(selected),
+                            },
+                            summary: "Dry-run succeeded; profile pinned rules were not modified"
+                                .into(),
+                        });
+                    }
                 }
-                return Ok(AppCommandResult {
-                    output: AppCommandOutput::PinRulePreview {
-                        rule,
-                        next_merge_yaml,
-                        profile_id: self.profiles.selected().cloned(),
-                    },
-                    summary: "Dry-run succeeded; merge configuration was not modified".into(),
-                });
             }
             AppCommand::GetMergedProfileYaml { id } => {
                 return Ok(AppCommandResult {
@@ -1342,6 +1379,15 @@ impl Backend {
             }
             AppCommand::DeleteProfile { id } if self.profiles.selected() != Some(id) => {
                 self.profiles.delete(id)?;
+                if matches!(
+                    &self.last_pinned_rule,
+                    Some(PinnedRuleUndo {
+                        target: PinnedRuleUndoTarget::ProfilePinned { profile_id, .. },
+                        ..
+                    }) if profile_id == id
+                ) {
+                    self.last_pinned_rule = None;
+                }
             }
             AppCommand::DeleteProfile { .. } => {
                 return Err(AppError::new(
@@ -1384,24 +1430,69 @@ impl Backend {
             }
             AppCommand::PinConnectionRule { request } => {
                 let rule = request.build_rule()?;
-                crate::application::validate_pin_target_for_profiles(
-                    &self.profiles,
-                    &request.target,
-                )?;
-                let previous_merge_yaml = self.profiles.merge_yaml()?;
-                let next_merge_yaml =
-                    crate::config::upsert_pinned_rule(&previous_merge_yaml, &rule)?;
-                crate::application::verify_pinned_rule_precedence(
-                    &self.profiles,
-                    &next_merge_yaml,
-                    &rule,
-                )?;
-                self.apply_merge_yaml(&next_merge_yaml, now)?;
-                self.last_pinned_rule = Some(PinnedRuleUndo {
-                    previous_merge_yaml,
-                    applied_merge_yaml: next_merge_yaml,
-                    rule: rule.clone(),
-                });
+                match crate::application::resolve_pin_target_scope(&self.profiles, &request.target)?
+                {
+                    crate::application::PinTargetScope::Global => {
+                        let previous_merge_yaml = self.profiles.merge_yaml()?;
+                        let next_merge_yaml =
+                            crate::config::upsert_pinned_rule(&previous_merge_yaml, &rule)?;
+                        crate::application::verify_pinned_rule_precedence(
+                            &self.profiles,
+                            &next_merge_yaml,
+                            &rule,
+                        )?;
+                        let cleared_profile_pinned = if let Some(selected) =
+                            self.profiles.selected().cloned()
+                        {
+                            let prev_pinned = self.profiles.profile_pinned_yaml(&selected)?;
+                            let next_pinned =
+                                crate::config::remove_pinned_rule_identity(&prev_pinned, &rule)?;
+                            if next_pinned != prev_pinned {
+                                self.profiles
+                                    .set_profile_pinned_yaml(&selected, &next_pinned)?;
+                                Some((selected, prev_pinned, next_pinned))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Err(error) = self.apply_merge_yaml(&next_merge_yaml, now) {
+                            if let Some((pid, prev_pinned, _)) = &cleared_profile_pinned {
+                                let _ = self.profiles.set_profile_pinned_yaml(pid, prev_pinned);
+                            }
+                            return Err(error);
+                        }
+                        self.last_pinned_rule = Some(PinnedRuleUndo {
+                            target: PinnedRuleUndoTarget::GlobalMerge {
+                                previous_merge_yaml,
+                                applied_merge_yaml: next_merge_yaml,
+                                cleared_profile_pinned,
+                            },
+                            rule: rule.clone(),
+                        });
+                    }
+                    crate::application::PinTargetScope::ActiveProfile(selected) => {
+                        let previous_pinned_yaml = self.profiles.profile_pinned_yaml(&selected)?;
+                        let next_pinned_yaml =
+                            crate::config::upsert_pinned_rule(&previous_pinned_yaml, &rule)?;
+                        crate::application::verify_profile_pinned_rule_precedence(
+                            &self.profiles,
+                            &selected,
+                            &next_pinned_yaml,
+                            &rule,
+                        )?;
+                        self.apply_profile_pinned_yaml(&selected, &next_pinned_yaml, now)?;
+                        self.last_pinned_rule = Some(PinnedRuleUndo {
+                            target: PinnedRuleUndoTarget::ProfilePinned {
+                                profile_id: selected,
+                                previous_pinned_yaml,
+                                applied_pinned_yaml: next_pinned_yaml,
+                            },
+                            rule: rule.clone(),
+                        });
+                    }
+                }
                 let mut summary = "Pinned connection rule".to_owned();
                 if changes_runtime && let Err(error) = self.synchronize_owned_proxy() {
                     self.log_app(
@@ -1423,18 +1514,85 @@ impl Backend {
                 let undo = self.last_pinned_rule.clone().ok_or_else(|| {
                     AppError::new(ErrorCode::Conflict, "No pinned rule available to undo")
                 })?;
-                let current_merge_yaml = self.profiles.merge_yaml()?;
-                if current_merge_yaml != undo.applied_merge_yaml {
-                    self.last_pinned_rule = None;
-                    return Err(AppError::new(
-                        ErrorCode::Conflict,
-                        format!(
-                            "Merge configuration changed after pinning '{}'; cannot undo safely",
-                            undo.rule
-                        ),
-                    ));
+                match undo.target {
+                    PinnedRuleUndoTarget::GlobalMerge {
+                        previous_merge_yaml,
+                        applied_merge_yaml,
+                        cleared_profile_pinned,
+                    } => {
+                        let current_merge_yaml = self.profiles.merge_yaml()?;
+                        if current_merge_yaml != applied_merge_yaml {
+                            self.last_pinned_rule = None;
+                            return Err(AppError::new(
+                                ErrorCode::Conflict,
+                                format!(
+                                    "Merge configuration changed after pinning '{}'; cannot undo safely",
+                                    undo.rule
+                                ),
+                            ));
+                        }
+                        if let Some((pid, prev_pinned, cleared_pinned)) = &cleared_profile_pinned {
+                            let current_pinned =
+                                self.profiles.profile_pinned_yaml(pid).map_err(|_| {
+                                    self.last_pinned_rule = None;
+                                    AppError::new(
+                                        ErrorCode::Conflict,
+                                        format!(
+                                            "Profile changed after pinning '{}'; cannot undo safely",
+                                            undo.rule
+                                        ),
+                                    )
+                                })?;
+                            if current_pinned != *cleared_pinned {
+                                self.last_pinned_rule = None;
+                                return Err(AppError::new(
+                                    ErrorCode::Conflict,
+                                    format!(
+                                        "Profile pinned rules changed after pinning '{}'; cannot undo safely",
+                                        undo.rule
+                                    ),
+                                ));
+                            }
+                            self.profiles.set_profile_pinned_yaml(pid, prev_pinned)?;
+                        }
+                        if let Err(error) = self.apply_merge_yaml(&previous_merge_yaml, now) {
+                            if let Some((pid, _, cleared_pinned)) = &cleared_profile_pinned {
+                                let _ = self.profiles.set_profile_pinned_yaml(pid, cleared_pinned);
+                            }
+                            return Err(error);
+                        }
+                    }
+                    PinnedRuleUndoTarget::ProfilePinned {
+                        profile_id,
+                        previous_pinned_yaml,
+                        applied_pinned_yaml,
+                    } => {
+                        let current_pinned_yaml = self
+                            .profiles
+                            .profile_pinned_yaml(&profile_id)
+                            .map_err(|_| {
+                                self.last_pinned_rule = None;
+                                AppError::new(
+                                    ErrorCode::Conflict,
+                                    format!(
+                                        "Profile changed after pinning '{}'; cannot undo safely",
+                                        undo.rule
+                                    ),
+                                )
+                            })?;
+                        if current_pinned_yaml != applied_pinned_yaml {
+                            self.last_pinned_rule = None;
+                            return Err(AppError::new(
+                                ErrorCode::Conflict,
+                                format!(
+                                    "Profile pinned rules changed after pinning '{}'; cannot undo safely",
+                                    undo.rule
+                                ),
+                            ));
+                        }
+                        self.apply_profile_pinned_yaml(&profile_id, &previous_pinned_yaml, now)?;
+                    }
                 }
-                self.apply_merge_yaml(&undo.previous_merge_yaml, now)?;
                 self.last_pinned_rule = None;
                 let mut summary = "Undid last pinned rule".to_owned();
                 if changes_runtime && let Err(error) = self.synchronize_owned_proxy() {
@@ -1558,6 +1716,64 @@ impl Backend {
                 now,
             )
             .map(|_| ())
+            .map_err(|error| error.cause)?;
+        if let Some(mode) = live_mode {
+            let restore_err = {
+                let engine = self.engine.as_mut().expect("engine was checked above");
+                if engine.runtime.mode().ok() != Some(mode) {
+                    engine.runtime.set_mode(mode).err()
+                } else {
+                    None
+                }
+            };
+            if let Some(error) = restore_err {
+                self.log_app(
+                    "warning",
+                    format!("规则重载后恢复运行模式失败: {}", error.message),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_profile_pinned_yaml(
+        &mut self,
+        id: &ProfileId,
+        yaml: &str,
+        now: i64,
+    ) -> Result<(), AppError> {
+        if self.engine.is_none() {
+            let previous = self.profiles.profile_pinned_yaml(id)?;
+            self.profiles.set_profile_pinned_yaml(id, yaml)?;
+            if let Err(error) = self.validate_offline_yaml(id, &self.profiles.yaml(id)?) {
+                self.profiles.set_profile_pinned_yaml(id, &previous)?;
+                return Err(error);
+            }
+            return Ok(());
+        }
+        use crate::application::RuntimeControl as _;
+        let (live_mode, live_tun) = {
+            let engine = self.engine.as_mut().expect("engine was checked above");
+            (
+                engine.runtime.mode().ok(),
+                engine
+                    .runtime
+                    .network_settings()
+                    .ok()
+                    .map(|s| s.tun_enabled),
+            )
+        };
+        if let Some(tun_enabled) = live_tun {
+            self.profiles.preserve_runtime_tun(tun_enabled);
+        }
+        let engine = self.engine.as_mut().expect("engine was checked above");
+        let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
+        let credentials = RuntimeCredentials {
+            controller: self.config.controller,
+            secret: self.config.secret.clone(),
+        };
+        ConfigCommandHandler::with_runtime_credentials(&mut self.profiles, &mut core, credentials)
+            .update_profile_pinned_config(id, yaml, now)
             .map_err(|error| error.cause)?;
         if let Some(mode) = live_mode {
             let restore_err = {
@@ -5772,7 +5988,8 @@ mod tests {
                 .contains("manual.example")
         );
 
-        // Multi-profile guard: pinning to a group missing from another profile must fail.
+        // Option A: pinning to a proxy group defined only in the active profile must succeed
+        // without failing validation against unrelated profiles that lack that group.
         let second_id = ProfileId::parse("secondary").unwrap();
         backend
             .profiles
@@ -5789,7 +6006,7 @@ mod tests {
                 "mode: rule\nproxy-groups:\n  - name: OTHER\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,OTHER\n",
             )
             .unwrap();
-        let cross_err = backend
+        let pinned_profile = backend
             .execute_profile(AppCommand::PinConnectionRule {
                 request: crate::domain::PinRuleRequest {
                     match_kind: crate::domain::PinMatchKind::Domain,
@@ -5797,8 +6014,56 @@ mod tests {
                     target: "PROXY".into(),
                 },
             })
+            .unwrap();
+        assert_eq!(
+            pinned_profile.output,
+            AppCommandOutput::PinnedRule {
+                rule: "DOMAIN,cross.example.com,PROXY".into()
+            }
+        );
+        let active_merged: serde_yaml::Value =
+            serde_yaml::from_str(&backend.profiles.merged_yaml(&id).unwrap()).unwrap();
+        assert_eq!(
+            active_merged["rules"][0].as_str(),
+            Some("DOMAIN,cross.example.com,PROXY")
+        );
+        assert!(
+            !backend
+                .profiles
+                .merged_yaml(&second_id)
+                .unwrap()
+                .contains("cross.example.com")
+        );
+        assert!(
+            !backend
+                .profiles
+                .merge_yaml()
+                .unwrap()
+                .contains("cross.example.com")
+        );
+        // Undo cleanly removes the profile-scoped pinned rule.
+        backend
+            .execute_profile(AppCommand::UndoLastPinnedRule)
+            .unwrap();
+        assert!(
+            !backend
+                .profiles
+                .merged_yaml(&id)
+                .unwrap()
+                .contains("cross.example.com")
+        );
+
+        // Pinning to a group that exists only in an inactive profile must still fail.
+        let missing_active_err = backend
+            .execute_profile(AppCommand::PinConnectionRule {
+                request: crate::domain::PinRuleRequest {
+                    match_kind: crate::domain::PinMatchKind::Domain,
+                    pattern: "wrong-profile.example.com".into(),
+                    target: "OTHER".into(),
+                },
+            })
             .unwrap_err();
-        assert_eq!(cross_err.code, ErrorCode::InvalidInput);
+        assert_eq!(missing_active_err.code, ErrorCode::InvalidInput);
 
         // Enabled profile script overriding config.rules must be rejected with Conflict.
         let script_source =

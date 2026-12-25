@@ -2413,3 +2413,159 @@ fn connections_summary_strip_locks_height_when_toggling_pause(cx: &mut TestAppCo
     assert!((before.2.top() - resumed.2.top()).abs() <= px(0.5));
     assert!((before.5.top() - resumed.5.top()).abs() <= px(0.5));
 }
+
+#[gpui_kit::test]
+fn pin_route_dialog_switches_scope_hint_between_global_and_profile(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, _rx) = std::sync::mpsc::sync_channel(32);
+    let view_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = view_slot.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        view.update(cx, |v, cx| {
+            v.state.page = crate::ui::Page::Connections;
+            v.state
+                .daemon_capabilities
+                .push(crate::ipc::protocol::PIN_ROUTE.into());
+            v.state.proxies = std::sync::Arc::new(crate::domain::ProxySnapshot {
+                groups: vec![crate::domain::ProxyGroup {
+                    name: "狗狗加速.com".into(),
+                    kind: "Selector".into(),
+                    selected: Some("HK-01".into()),
+                    members: vec!["HK-01".into()],
+                }],
+                proxies: Default::default(),
+            });
+            v.state.connections = Some(std::sync::Arc::new(ConnectionSnapshot {
+                upload_total: 100,
+                download_total: 200,
+                connection_count: 1,
+                connections: vec![Connection {
+                    id: "c-scope".into(),
+                    host: "220.197.30.67".into(),
+                    destination: "220.197.30.67:443".into(),
+                    chains: vec!["狗狗加速.com".into()],
+                    upload: 100,
+                    download: 200,
+                    ..Default::default()
+                }],
+            }));
+            v.sync_connections(cx);
+        });
+        *slot.borrow_mut() = Some(view.clone());
+        gpui_kit::component::Root::new(view, window, cx)
+    });
+    let _view = view_slot.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1080.), px(720.)));
+    cx.run_until_parked();
+
+    let pin_btn = cx
+        .debug_bounds("pin-connection-0")
+        .expect("active card must show pin route button");
+    cx.simulate_click(pin_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    // Default target for a proxied connection is DIRECT -> global scope hint.
+    assert!(
+        cx.debug_bounds("pin-route-scope-global").is_some(),
+        "DIRECT target must show global scope hint"
+    );
+    assert!(cx.debug_bounds("pin-route-scope-profile").is_none());
+
+    // Selecting a proxy group target flips dynamically to active-profile scope hint.
+    let group_btn = cx
+        .debug_bounds("pin-route-target-2")
+        .expect("proxy group target button must render");
+    cx.simulate_click(group_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("pin-route-scope-profile").is_some(),
+        "proxy group target must show active-profile scope hint"
+    );
+    assert!(cx.debug_bounds("pin-route-scope-global").is_none());
+
+    // Selecting REJECT flips back to global scope hint.
+    let reject_btn = cx
+        .debug_bounds("pin-route-target-1")
+        .expect("REJECT target button must render");
+    cx.simulate_click(reject_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("pin-route-scope-global").is_some(),
+        "REJECT target must show global scope hint"
+    );
+    assert!(cx.debug_bounds("pin-route-scope-profile").is_none());
+}
+
+#[gpui_kit::test]
+fn error_toast_suppresses_duplicate_global_error_overlay_and_keeps_fallback(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, _rx) = std::sync::mpsc::sync_channel(32);
+    let view_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = view_slot.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        gpui_kit::component::Root::new(view, window, cx)
+    });
+    let view = view_slot.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1080.), px(720.)));
+    cx.run_until_parked();
+
+    // 1) Failed response that pushes a GPUI notification toast AND sets state.last_error must NOT
+    //    render a duplicate bottom-right global-operation-error-overlay.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.state.set_error(crate::domain::AppError::new(
+                crate::domain::ErrorCode::InvalidInput,
+                "proxy target missing",
+            ));
+            cx.notify();
+        });
+        window.push_notification(
+            gpui_kit::component::notification::Notification::error("proxy target missing")
+                .autohide(false),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("global-operation-error-overlay").is_none(),
+        "error already surfaced as a toast must not render duplicate bottom-right overlay"
+    );
+
+    // 2) Dismissing the toast must NOT resurrect the suppressed overlay for the same error.
+    cx.update(|window, cx| {
+        window.clear_notifications(cx);
+        view.update(cx, |_, cx| cx.notify());
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("global-operation-error-overlay").is_none(),
+        "clearing the toast must not resurrect a duplicate error overlay"
+    );
+
+    // 3) A subsequent error without any notification toast still falls back to the floating alert.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.set_error(crate::domain::AppError::new(
+                crate::domain::ErrorCode::PlatformFailed,
+                "fallback alert error",
+            ));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("global-operation-error-overlay").is_some(),
+        "errors without a notification toast must still surface in global-operation-error-overlay"
+    );
+}

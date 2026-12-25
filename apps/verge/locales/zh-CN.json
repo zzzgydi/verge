@@ -830,7 +830,7 @@
   "health.summary_local_incomplete": "部分本地状态无法确认。",
   "connections.pin_route": "固定分流",
   "connections.pin_route.title": "固定分流规则",
-  "connections.pin_route.desc": "将规则置顶写入全局 Merge 配置，使匹配的新连接固定走所选策略。",
+  "connections.pin_route.desc": "将规则置顶写入分流配置，使匹配的新连接固定走所选策略。",
   "connections.pin_route.match_type": "匹配类型",
   "connections.pin_route.target": "目标策略",
   "connections.pin_route.preview": "规则预览",
@@ -1555,5 +1555,7 @@
   "settings.network.tun.udp_timeout.desc": "UDP NAT 映射空闲超时时间（默认 300 秒，范围 10–3600）",
   "settings.network.tun.udp_timeout.invalid": "UDP 会话超时必须是 10–3600 之间的整数",
   "settings.network.tun.dns_hijack": "DNS 劫持列表",
-  "settings.network.tun.dns_hijack.desc": "每行或逗号分隔一条规则（如 any:53、tcp://any:53），留空则禁用 DNS 劫持"
+  "settings.network.tun.dns_hijack.desc": "每行或逗号分隔一条规则（如 any:53、tcp://any:53），留空则禁用 DNS 劫持",
+  "connections.pin_route.scope_global": "写入全局规则，对所有配置生效",
+  "connections.pin_route.scope_profile": "写入当前配置专属规则，仅对当前配置生效（订阅更新不丢失）"
 }

@@ -155,6 +155,12 @@ pub struct MainView {
     global_hotkey_applied: Option<Option<String>>,
     /// 输入框占位文案当前使用的语言；语言切换后由 sync_form_inputs 重设。
     placeholders_lang: Option<Lang>,
+    /// Tracks active notification entity IDs seen on prior renders so an error already surfaced
+    /// as a GPUI notification toast does not also pop up the duplicate bottom-right error overlay.
+    seen_notification_ids: HashSet<EntityId>,
+    /// Error whose floating `global-operation-error-overlay` is suppressed because a toast
+    /// notification already displayed it (stays suppressed after the user closes the toast).
+    suppressed_error_overlay: Option<crate::domain::AppError>,
     _subscriptions: Vec<Subscription>,
     next_request_id: u64,
     next_operation_id: u64,
@@ -453,6 +459,8 @@ impl MainView {
             log_limit_applied: None,
             global_hotkey_applied: None,
             placeholders_lang: Some(lang),
+            seen_notification_ids: HashSet::new(),
+            suppressed_error_overlay: None,
             _subscriptions: vec![
                 log_limit_subscription,
                 settings_search_subscription,
@@ -858,6 +866,9 @@ impl MainView {
             match self.requests.try_send(envelope.clone()) {
                 Ok(()) => {
                     self.state.begin_envelope(&envelope);
+                    if self.state.last_error.is_none() {
+                        self.suppressed_error_overlay = None;
+                    }
                     accepted = true;
                 }
                 Err(mpsc::TrySendError::Full(_)) => {
@@ -1581,7 +1592,40 @@ impl Render for MainView {
                 )
             })
             .child(content);
-        let error = self.state.last_error.clone();
+        let mut has_new_notification = false;
+        if window
+            .root::<gpui_kit::component::Root>()
+            .flatten()
+            .is_some()
+        {
+            let active_notifications = gpui_kit::component::WindowExt::notifications(window, cx);
+            let mut current_notification_ids = HashSet::with_capacity(active_notifications.len());
+            for note in active_notifications.iter() {
+                let id = note.entity_id();
+                if !self.seen_notification_ids.contains(&id) {
+                    has_new_notification = true;
+                }
+                current_notification_ids.insert(id);
+            }
+            self.seen_notification_ids = current_notification_ids;
+        }
+        let error = match self.state.last_error.clone() {
+            Some(err) => {
+                if has_new_notification {
+                    self.suppressed_error_overlay = Some(err);
+                    None
+                } else if self.suppressed_error_overlay.as_ref() == Some(&err) {
+                    None
+                } else {
+                    self.suppressed_error_overlay = None;
+                    Some(err)
+                }
+            }
+            None => {
+                self.suppressed_error_overlay = None;
+                None
+            }
+        };
         let window_inset = crate::appearance::metrics::WINDOW_INSET;
         let sidebar = self.sidebar(window, cx);
         let top_drag = pages::components::window_drag_region("window-top-drag", window, cx)
@@ -1687,6 +1731,7 @@ impl Render for MainView {
                                             .on_close(
                                                 cx.listener(|this, _, _, cx| {
                                                     this.state.clear_error();
+                                                    this.suppressed_error_overlay = None;
                                                     cx.notify();
                                                 }),
                                             ),
