@@ -1,3 +1,4 @@
+mod about;
 mod actions;
 mod automation;
 mod components;
@@ -7,6 +8,7 @@ pub(crate) mod network;
 mod qr;
 mod system_proxy;
 pub(crate) mod tailscale;
+mod updates;
 use crate::appearance::metrics;
 use crate::domain::{ApplicationSettings, HelperStatus, SettingsScope, ThemePreference};
 use crate::kubai_icons::{KubaiIconSlot, KubaiLineIcon, kubai_line_icon};
@@ -94,9 +96,10 @@ pub enum SettingsCategory {
     Mitm,
     Updates,
     System,
+    About,
 }
 
-const CATEGORIES: [(SettingsCategory, &str, &str, KubaiLineIcon); 8] = [
+const CATEGORIES: [(SettingsCategory, &str, &str, KubaiLineIcon); 9] = [
     (
         SettingsCategory::General,
         "settings.group.general",
@@ -144,6 +147,12 @@ const CATEGORIES: [(SettingsCategory, &str, &str, KubaiLineIcon); 8] = [
         "settings.group.system",
         "settings.group.system",
         KubaiLineIcon::Settings,
+    ),
+    (
+        SettingsCategory::About,
+        "settings.group.about",
+        "settings.nav.about",
+        KubaiLineIcon::Info,
     ),
 ];
 
@@ -201,8 +210,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
         ));
         all.extend(mcp::render(view, &search, cx));
         all.extend(mitm::render(view, &search, cx));
-        all.push(build_core_section(view, lang, cx));
-        all.push(build_app_update_section(view, app_version, dev, lang, cx));
+        all.extend(updates::render(view, app_version.clone(), dev, lang, cx));
         all.push(build_system_section(
             view,
             data_directory,
@@ -212,6 +220,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
             lang,
             cx,
         ));
+        all.extend(about::render(view, app_version, dev, lang, cx));
         all
     } else {
         match view.settings_category {
@@ -225,10 +234,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
             }
             SettingsCategory::Mcp => mcp::render(view, &search, cx),
             SettingsCategory::Mitm => mitm::render(view, &search, cx),
-            SettingsCategory::Updates => vec![
-                build_core_section(view, lang, cx),
-                build_app_update_section(view, app_version, dev, lang, cx),
-            ],
+            SettingsCategory::Updates => updates::render(view, app_version, dev, lang, cx),
             SettingsCategory::System => vec![build_system_section(
                 view,
                 data_directory,
@@ -238,6 +244,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
                 lang,
                 cx,
             )],
+            SettingsCategory::About => about::render(view, app_version, dev, lang, cx),
         }
     };
 
@@ -458,7 +465,12 @@ fn render_nav_rail(
                     this.clear_settings_search(window, cx);
                     if category == SettingsCategory::Mcp {
                         this.dispatch(UiAction::LoadMcpSnapshot, cx);
-                    } else if category == SettingsCategory::Mitm {
+                    } else if matches!(
+                        category,
+                        SettingsCategory::Mitm
+                            | SettingsCategory::Updates
+                            | SettingsCategory::About
+                    ) {
                         this.dispatch(UiAction::RefreshTapStatus, cx);
                     }
                     this.kubai_icons.update(cx, |icons, cx| {
@@ -519,6 +531,7 @@ fn render_nav_strip(
         .id("settings-nav-strip")
         .debug_selector(|| "settings-nav-strip".into())
         .w_full()
+        .min_w_0()
         .flex_shrink_0()
         .overflow_x_scroll()
         .px(px(12.))
@@ -591,7 +604,12 @@ fn render_nav_strip(
                     this.clear_settings_search(window, cx);
                     if category == SettingsCategory::Mcp {
                         this.dispatch(UiAction::LoadMcpSnapshot, cx);
-                    } else if category == SettingsCategory::Mitm {
+                    } else if matches!(
+                        category,
+                        SettingsCategory::Mitm
+                            | SettingsCategory::Updates
+                            | SettingsCategory::About
+                    ) {
                         this.dispatch(UiAction::RefreshTapStatus, cx);
                     }
                     this.kubai_icons.update(cx, |icons, cx| {
@@ -771,202 +789,6 @@ fn build_general_section(
                                     this.dispatch(UiAction::UpdateSettings(updated), cx);
                                 })),
                         ),
-                ),
-        )
-}
-
-fn build_core_section(view: &MainView, lang: Lang, cx: &mut Context<MainView>) -> SettingsSection {
-    SettingsSection::new()
-        .id("settings-core")
-        .category(tr(lang, "settings.nav.updates"))
-        .title(tr(lang, "settings.group.core"))
-        .subtitle(tr(lang, "settings.group.core.desc"))
-        .row(
-            field()
-                .label(tr(lang, "settings.core.update"))
-                .description(tr(lang, "settings.core.update.desc"))
-                .keywords(&["mihomo", "core", "kernel", "update", "内核"])
-                .child(
-                    h_flex().child(
-                        Button::new("update-mihomo")
-                            .label(tr(lang, "common.update_now"))
-                            .small()
-                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .outline()
-                            .loading(view.is_pending(&["application_settings_write"]))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dispatch(UiAction::UpdateMihomo, cx);
-                            })),
-                    ),
-                ),
-        )
-        .row(
-            field()
-                .label(tr(lang, "settings.geo"))
-                .description(tr(lang, "settings.geo.desc"))
-                .keywords(&["geo", "geoip", "geosite", "mmdb", "country"])
-                .child(
-                    h_flex().gap_2().children(
-                        [
-                            ("GeoIP", crate::domain::GeoDataKind::GeoIp),
-                            ("GeoSite", crate::domain::GeoDataKind::GeoSite),
-                            ("IP DB", crate::domain::GeoDataKind::Country),
-                        ]
-                        .map(|(label, kind)| {
-                            Button::new(format!("update-{label}"))
-                                .label(label)
-                                .small()
-                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                .outline()
-                                .disabled(
-                                    view.state.selected_profile.is_none()
-                                        || view.state.connection_notice.is_some()
-                                        || view.is_pending(&["application_settings_write"]),
-                                )
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.dispatch(UiAction::UpdateGeoData(kind), cx)
-                                }))
-                        }),
-                    ),
-                ),
-        )
-        .when_some_row(view.state.mihomo_version.clone(), |version| {
-            field()
-                .label(tr(lang, "settings.core.version"))
-                .keywords(&["mihomo", "version", "版本"])
-                .child(muted(i18n::fmt_core_installed(lang, &version), cx))
-        })
-}
-
-fn build_app_update_section(
-    view: &MainView,
-    app_version: Option<String>,
-    dev: bool,
-    lang: Lang,
-    cx: &mut Context<MainView>,
-) -> SettingsSection {
-    let version_desc = if app_version.is_none() {
-        tr(lang, "settings.app.version_dev")
-    } else {
-        tr(lang, "settings.app.check.desc")
-    };
-    SettingsSection::new()
-        .id("settings-app-update")
-        .category(tr(lang, "settings.nav.updates"))
-        .title(tr(lang, "settings.group.app_update"))
-        .subtitle(tr(lang, "settings.group.app_update.desc"))
-        .row(
-            field()
-                .debug_id("settings-app-version")
-                .label(tr(lang, "settings.app.version"))
-                .description(version_desc)
-                .keywords(&[
-                    "version", "release", "update", "check", "github", "版本", "更新",
-                ])
-                .child(
-                    h_flex()
-                        .items_center()
-                        .justify_end()
-                        .gap_2()
-                        .when_some(app_version, |row, version| {
-                            row.child(muted(format!("v{version}"), cx))
-                        })
-                        .child(
-                            Button::new("check-app-update")
-                                .debug_selector(|| "check-app-update".into())
-                                .disabled(dev)
-                                .label(tr(lang, "settings.app.check"))
-                                .small()
-                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                .outline()
-                                .loading(view.is_pending(&["app_update"]))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.dispatch(UiAction::CheckAppUpdate, cx);
-                                })),
-                        ),
-                ),
-        )
-        .when_some_row(view.state.app_update.clone(), |status| {
-            field()
-                .label(tr(lang, "settings.app.latest"))
-                .keywords(&["update", "latest", "version"])
-                .child(muted(
-                    i18n::fmt_app_latest(lang, &status.latest_version, status.update_available),
-                    cx,
-                ))
-        })
-        .when_row(
-            view.state
-                .app_update
-                .as_ref()
-                .is_some_and(|status| status.update_available),
-            || {
-                field()
-                    .label(tr(lang, "settings.app.update"))
-                    .keywords(&["update", "download", "upgrade"])
-                    .child(
-                        h_flex().child(
-                            Button::new("update-application")
-                                .debug_selector(|| "update-application".into())
-                                .disabled(dev)
-                                .label(tr(lang, "settings.app.update.download"))
-                                .small()
-                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                .outline()
-                                .loading(view.is_pending(&["app_update_write"]))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.confirm_update_application(window, cx);
-                                })),
-                        ),
-                    )
-            },
-        )
-        .when_some_row(view.state.app_update_installed.clone(), |version| {
-            field()
-                .label(tr(lang, "settings.app.pending_restart"))
-                .keywords(&["restart", "update", "重启"])
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(muted(i18n::fmt_pending_restart(lang, &version), cx))
-                        .child(
-                            Button::new("restart-application")
-                                .debug_selector(|| "restart-application".into())
-                                .label(tr(lang, "settings.app.restart"))
-                                .small()
-                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                .primary()
-                                .loading(view.is_pending(&["app_update_write"]))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.confirm_restart_application(window, cx);
-                                })),
-                        ),
-                )
-        })
-        .row(
-            field()
-                .label(tr(lang, "settings.app.homepage"))
-                .keywords(&[
-                    "github", "homepage", "repo", "source", "author", "zzzgydi", "项目", "主页",
-                    "仓库", "开源",
-                ])
-                .child(
-                    Button::new("settings-app-homepage")
-                        .debug_selector(|| "settings-app-homepage".into())
-                        .small()
-                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                        .ghost()
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_1()
-                                .child("zzzgydi/verge")
-                                .child(Icon::new(IconName::ChevronRight).xsmall()),
-                        )
-                        .on_click(|_, _, _| {
-                            crate::gui::open_external_url(crate::gui::VERGE_GITHUB_URL);
-                        }),
                 ),
         )
 }

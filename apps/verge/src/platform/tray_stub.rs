@@ -33,6 +33,10 @@ pub enum TrayCommand {
     SelectProfile(ProfileId),
     SelectProxy { group: String, proxy: String },
     UpdateCurrentProfile,
+    StartMitm,
+    StopMitm,
+    SetMitmPaused { paused: bool },
+    OpenMitmPage,
     OpenDirectory(TrayDirectory),
     RestartCore,
     RestartApplication,
@@ -58,6 +62,9 @@ pub struct TrayMenuState {
     pub can_update_profile: bool,
     pub can_restart_application: bool,
     pub groups: Vec<ProxyGroup>,
+    pub mitm_running: bool,
+    pub mitm_paused: bool,
+    pub can_start_mitm: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

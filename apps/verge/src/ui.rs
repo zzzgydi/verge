@@ -13,7 +13,7 @@ use crate::domain::{
     SystemProxyState, TapCaptureConfig, TapCommand, TapCommandOutput, TapSessionStatus,
     TrafficEvent, UpdatePolicy,
 };
-use crate::tap::TapLogEntry;
+use crate::tap::{TapCoreUpdateResult, TapLogEntry};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -431,6 +431,9 @@ pub enum UiAction {
         config: TapCaptureConfig,
     },
     StopTap,
+    SetTapPaused {
+        paused: bool,
+    },
     UpdateTapConfig {
         config: TapCaptureConfig,
     },
@@ -438,6 +441,7 @@ pub enum UiAction {
     ExportTapCaCert {
         destination: String,
     },
+    UpdateTapCore,
     LoadNetworkTestCache,
     SaveNetworkTestCache(Box<crate::domain::NetworkTestCacheSnapshot>),
 }
@@ -745,6 +749,7 @@ impl UiAction {
             Self::ClearTapLogs => vec![UiRequest::Tap(TapCommand::ClearLogs)],
             Self::StartTap { config } => vec![UiRequest::Tap(TapCommand::Start { config })],
             Self::StopTap => vec![UiRequest::Tap(TapCommand::Stop)],
+            Self::SetTapPaused { paused } => vec![UiRequest::Tap(TapCommand::SetPaused { paused })],
             Self::UpdateTapConfig { config } => {
                 vec![UiRequest::Tap(TapCommand::UpdateConfig { config })]
             }
@@ -752,6 +757,7 @@ impl UiAction {
             Self::ExportTapCaCert { destination } => {
                 vec![UiRequest::Tap(TapCommand::ExportCaCert { destination })]
             }
+            Self::UpdateTapCore => vec![UiRequest::Tap(TapCommand::UpdateCore)],
             Self::LoadNetworkTestCache => {
                 vec![UiRequest::Profile(AppCommand::GetNetworkTestCache)]
             }
@@ -821,6 +827,7 @@ pub struct UiState {
     pub network_test_cache_revision: u64,
     pub tap_status: TapSessionStatus,
     pub tap_busy: bool,
+    pub tap_core_update: Option<TapCoreUpdateResult>,
     pub tap_last_exported_path: Option<String>,
     pub tap_logs: Vec<TapLogEntry>,
     pub tap_log_revision: u64,
@@ -967,6 +974,7 @@ impl UiState {
             UiRequest::Tap(
                 TapCommand::Start { .. }
                     | TapCommand::Stop
+                    | TapCommand::SetPaused { .. }
                     | TapCommand::UpdateConfig { .. }
                     | TapCommand::InstallCaCert
             )
@@ -1394,6 +1402,21 @@ impl UiState {
                 self.tap_last_exported_path = Some(path);
                 self.tap_status.last_error = None;
             }
+            TapCommandOutput::CoreUpdate(result) => {
+                if let Some(session) = result.session.as_ref() {
+                    self.tap_status = (**session).clone();
+                } else {
+                    if let Some(version) = result.installed_version.clone() {
+                        self.tap_status.version = Some(version);
+                    }
+                    if let Some(path) = result.binary_path.clone() {
+                        self.tap_status.binary_available = true;
+                        self.tap_status.binary_path = Some(path);
+                    }
+                }
+                self.tap_core_update = Some(result);
+            }
+            TapCommandOutput::NavigateMitm => {}
         }
     }
 
@@ -1765,6 +1788,7 @@ fn request_key(request: &UiRequest) -> &'static str {
         UiRequest::Tap(TapCommand::GetStatus) => "tap_status",
         UiRequest::Tap(TapCommand::GetLogs) => "tap_logs",
         UiRequest::Tap(TapCommand::ClearLogs) => "tap_clear_logs",
+        UiRequest::Tap(TapCommand::UpdateCore) => "tap_core_update",
         UiRequest::Tap(_) => "tap_write",
     }
 }
@@ -2777,6 +2801,14 @@ mod tests {
             [UiRequest::Tap(TapCommand::ExportCaCert {
                 destination: "/tmp/ca-cert.pem".into(),
             })]
+        );
+        assert_eq!(
+            UiAction::SetTapPaused { paused: true }.requests(),
+            [UiRequest::Tap(TapCommand::SetPaused { paused: true })]
+        );
+        assert_eq!(
+            UiAction::UpdateTapCore.requests(),
+            [UiRequest::Tap(TapCommand::UpdateCore)]
         );
 
         let mut state = UiState::default();

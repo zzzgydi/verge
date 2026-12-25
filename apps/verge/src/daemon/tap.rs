@@ -8,17 +8,21 @@ use super::*;
 use crate::{
     application::{CoreControl as _, RuntimeControl as _},
     tap::{
-        TAP_LOCAL_HOST, TapCaptureConfig, TapCommand, TapCommandOutput, TapLogEntry,
-        TapRuntimeInjection, TapSessionStatus, TapSettingsPatch,
+        TAP_LOCAL_HOST, TapCaptureConfig, TapCommand, TapCommandOutput, TapCoreUpdateResult,
+        TapCoreUpdateStatus, TapLogEntry, TapRuntimeInjection, TapSessionStatus, TapSettingsPatch,
         cert::{ca_cert_path, check_ca_trusted, export_ca_pem, install_and_trust_ca},
         client::TapClient,
-        sidecar::{TapdProcess, allocate_loopback_port, resolve_tapd_binary, tap_data_dir},
+        sidecar::{
+            TapCoreDownloadOutcome, TapdProcess, allocate_loopback_port, install_tap_core_binary,
+            prepare_tap_core_update, resolve_tapd_binary, tap_data_dir, tap_version,
+        },
     },
 };
 
 #[derive(Default)]
 pub(crate) struct TapManager {
     process: Option<TapdProcess>,
+    paused: bool,
     retained_logs: Vec<TapLogEntry>,
     last_error: Option<String>,
     rules_lock: Arc<Mutex<()>>,
@@ -39,6 +43,7 @@ impl TapManager {
                 exited.stop();
                 self.retained_logs = exited.logs();
             }
+            self.paused = false;
             self.last_error = Some("verge-tapd exited unexpectedly".into());
             return true;
         }
@@ -48,6 +53,27 @@ impl TapManager {
     pub(crate) fn is_running(&mut self) -> bool {
         self.reap_if_exited();
         self.process.is_some()
+    }
+
+    pub(crate) fn is_running_snapshot(&self) -> bool {
+        self.process.is_some()
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        self.process.is_some() && self.paused
+    }
+
+    pub(crate) fn set_paused(&mut self, paused: bool) {
+        self.paused = self.process.is_some() && paused;
+    }
+
+    pub(crate) fn binary_available_snapshot(
+        &self,
+        data_dir: &Path,
+        bundled_resources: Option<&Path>,
+    ) -> bool {
+        self.process.is_some()
+            || resolve_tapd_binary(env_tapd_override(), data_dir, bundled_resources).is_some()
     }
 
     pub(crate) fn api_credentials(&mut self) -> Option<(String, String)> {
@@ -92,11 +118,12 @@ impl TapManager {
         let binary = resolve_tapd_binary(env_tapd_override(), data_dir, bundled_resources);
         let ca_path = self.ca_path(data_dir);
         let ca_trusted = check_ca_trusted(&ca_path);
+        let probed_version = binary.as_deref().and_then(tap_version);
         if let Some(process) = &self.process {
             let ready = process.ready();
             TapSessionStatus {
                 running: true,
-                paused: false,
+                paused: self.paused,
                 binary_available: true,
                 binary_path: binary.map(|path| path.display().to_string()),
                 proxy_addr: Some(ready.proxy_addr.clone()),
@@ -106,7 +133,9 @@ impl TapManager {
                 ca_cert_path: Some(ca_path.display().to_string()),
                 ca_trusted,
                 cert_download_url: Some(format!("http://{TAP_LOCAL_HOST}/ca.crt")),
-                version: (!ready.version.is_empty()).then(|| ready.version.clone()),
+                version: (!ready.version.is_empty())
+                    .then(|| ready.version.clone())
+                    .or(probed_version),
                 pid: Some(ready.pid),
                 last_error: self.last_error.clone(),
                 config: config.clone(),
@@ -124,7 +153,7 @@ impl TapManager {
                 ca_cert_path: ca_path.is_file().then(|| ca_path.display().to_string()),
                 ca_trusted,
                 cert_download_url: None,
-                version: None,
+                version: probed_version,
                 pid: None,
                 last_error: self.last_error.clone(),
                 config: config.clone(),
@@ -136,6 +165,7 @@ impl TapManager {
         self.stop();
         self.retained_logs.clear();
         self.process = Some(process);
+        self.paused = false;
         self.last_error = None;
     }
 
@@ -161,6 +191,7 @@ impl TapManager {
     }
 
     pub(crate) fn stop(&mut self) {
+        self.paused = false;
         if let Some(mut process) = self.process.take() {
             process.stop();
             self.retained_logs = process.logs();
@@ -229,6 +260,9 @@ impl Backend {
             TapCommand::Stop => self
                 .stop_tap()
                 .map(|status| TapCommandOutput::Status(Box::new(status))),
+            TapCommand::SetPaused { paused } => self
+                .set_tap_paused(paused)
+                .map(|status| TapCommandOutput::Status(Box::new(status))),
             TapCommand::UpdateConfig { config } => self
                 .update_tap_config(config)
                 .map(|status| TapCommandOutput::Status(Box::new(status))),
@@ -236,6 +270,7 @@ impl Backend {
                 .install_tap_ca_cert()
                 .map(|status| TapCommandOutput::Status(Box::new(status))),
             TapCommand::ExportCaCert { destination } => self.export_tap_ca_cert(&destination),
+            TapCommand::UpdateCore => self.update_tap_core().map(TapCommandOutput::CoreUpdate),
         }
     }
 
@@ -429,6 +464,114 @@ impl Backend {
         Ok(TapCommandOutput::Exported {
             path: exported.display().to_string(),
         })
+    }
+
+    pub(super) fn set_tap_paused(&mut self, paused: bool) -> Result<TapSessionStatus, AppError> {
+        self.reap_tap_if_exited();
+        let Some((api_addr, ui_token)) = self.tap.api_credentials() else {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                "MitM capture is not running",
+            ));
+        };
+        TapClient::new(api_addr, ui_token)?.patch_settings(&TapSettingsPatch {
+            bypass_hosts: None,
+            paused: Some(paused),
+            storage_mb: None,
+        })?;
+        self.tap.set_paused(paused);
+        self.tap.set_last_error(None);
+        Ok(self.tap_status())
+    }
+
+    pub(super) fn update_tap_core(&mut self) -> Result<TapCoreUpdateResult, AppError> {
+        self.reap_tap_if_exited();
+        let current_status = self.tap_status();
+        match prepare_tap_core_update(&self.config.data_dir, current_status.version.as_deref())? {
+            TapCoreDownloadOutcome::NoReleasePublished => Ok(TapCoreUpdateResult {
+                status: TapCoreUpdateStatus::NoReleasePublished,
+                installed_version: current_status.version.clone(),
+                latest_version: None,
+                binary_path: current_status.binary_path.clone(),
+                message: None,
+                session: Some(Box::new(current_status)),
+            }),
+            TapCoreDownloadOutcome::AlreadyUpToDate {
+                current_version,
+                latest_version,
+            } => Ok(TapCoreUpdateResult {
+                status: TapCoreUpdateStatus::AlreadyUpToDate,
+                installed_version: current_version.or_else(|| current_status.version.clone()),
+                latest_version: Some(latest_version),
+                binary_path: current_status.binary_path.clone(),
+                message: None,
+                session: Some(Box::new(current_status)),
+            }),
+            TapCoreDownloadOutcome::Downloaded {
+                latest_version,
+                staged_binary,
+                staging_dir,
+            } => {
+                let was_running = self.tap.is_running();
+                let was_paused = self.tap.is_paused();
+                let saved_config = self.settings.get().tap.clone();
+                if was_running {
+                    let _ = self.stop_tap();
+                }
+                let install_result = install_tap_core_binary(&staged_binary, &self.config.data_dir);
+                let _ = fs::remove_dir_all(&staging_dir);
+                let installed_path = match install_result {
+                    Ok(path) => path,
+                    Err(error) => {
+                        if was_running {
+                            let _ = self.start_tap(saved_config);
+                        }
+                        self.tap.set_last_error(Some(error.message.clone()));
+                        return Err(error);
+                    }
+                };
+                if was_running {
+                    match self.start_tap(saved_config) {
+                        Ok(_) => {
+                            if was_paused {
+                                let _ = self.set_tap_paused(true);
+                            }
+                        }
+                        Err(error) => {
+                            self.log_app(
+                                "warning",
+                                format!(
+                                    "Updated verge-tapd but failed to restart MitM capture: {}",
+                                    error.message
+                                ),
+                            );
+                        }
+                    }
+                }
+                let session = self.tap_status();
+                let installed_version = session
+                    .version
+                    .clone()
+                    .or_else(|| tap_version(&installed_path))
+                    .or_else(|| Some(latest_version.clone()));
+                self.log_app(
+                    "info",
+                    format!(
+                        "Updated verge-tapd to {} at {}",
+                        latest_version,
+                        installed_path.display()
+                    ),
+                );
+                Ok(TapCoreUpdateResult {
+                    status: TapCoreUpdateStatus::Updated,
+                    installed_version,
+                    latest_version: Some(latest_version),
+                    binary_path: Some(installed_path.display().to_string()),
+                    message: None,
+                    session: Some(Box::new(session)),
+                })
+            }
+        }
     }
 
     fn reload_mihomo_for_tap(&mut self) -> Result<(), AppError> {

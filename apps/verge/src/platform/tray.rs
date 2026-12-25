@@ -56,6 +56,10 @@ pub enum TrayCommand {
     SelectProfile(ProfileId),
     SelectProxy { group: String, proxy: String },
     UpdateCurrentProfile,
+    StartMitm,
+    StopMitm,
+    SetMitmPaused { paused: bool },
+    OpenMitmPage,
     OpenDirectory(TrayDirectory),
     RestartCore,
     RestartApplication,
@@ -81,6 +85,9 @@ pub struct TrayMenuState {
     pub can_update_profile: bool,
     pub can_restart_application: bool,
     pub groups: Vec<ProxyGroup>,
+    pub mitm_running: bool,
+    pub mitm_paused: bool,
+    pub can_start_mitm: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -101,6 +108,9 @@ impl TrayMenuState {
             && self.can_update_profile == other.can_update_profile
             && self.can_restart_application == other.can_restart_application
             && self.groups == other.groups
+            && self.mitm_running == other.mitm_running
+            && self.mitm_paused == other.mitm_paused
+            && self.can_start_mitm == other.can_start_mitm
     }
 }
 
@@ -405,6 +415,58 @@ fn menu_entries(state: &TrayMenuState) -> Vec<Entry> {
             state.proxy_env_command.is_some(),
         ),
         Entry::Separator,
+        Entry::Submenu(
+            tr(lang, "tray.mitm").into(),
+            vec![
+                Entry::Item {
+                    label: i18n::fmt(
+                        lang,
+                        "tray.mitm.status",
+                        &[(
+                            "state",
+                            tr(
+                                lang,
+                                if !state.mitm_running {
+                                    "mitm.status.stopped"
+                                } else if state.mitm_paused {
+                                    "mitm.status.paused"
+                                } else {
+                                    "mitm.status.running"
+                                },
+                            ),
+                        )],
+                    ),
+                    command: None,
+                    checked: None,
+                    enabled: false,
+                },
+                Entry::Separator,
+                if state.mitm_running {
+                    Entry::action(tr(lang, "tray.mitm.stop"), TrayCommand::StopMitm, true)
+                } else {
+                    Entry::action(
+                        tr(lang, "tray.mitm.start"),
+                        TrayCommand::StartMitm,
+                        state.can_start_mitm,
+                    )
+                },
+                if state.mitm_running && state.mitm_paused {
+                    Entry::action(
+                        tr(lang, "tray.mitm.resume"),
+                        TrayCommand::SetMitmPaused { paused: false },
+                        true,
+                    )
+                } else {
+                    Entry::action(
+                        tr(lang, "tray.mitm.pause"),
+                        TrayCommand::SetMitmPaused { paused: true },
+                        state.mitm_running,
+                    )
+                },
+                Entry::Separator,
+                Entry::action(tr(lang, "tray.mitm.open"), TrayCommand::OpenMitmPage, true),
+            ],
+        ),
         Entry::Submenu(
             tr(lang, "tray.open_directory").into(),
             vec![
@@ -1367,6 +1429,73 @@ mod tests {
                 checked: None,
                 enabled: true,
             } if label == "复制环境变量"
+        ));
+    }
+
+    #[test]
+    fn mitm_submenu_reflects_running_paused_and_stopped_states() {
+        let mut state = TrayMenuState {
+            language: "zh-CN".into(),
+            can_start_mitm: true,
+            ..Default::default()
+        };
+        let Entry::Submenu(title, items) = &menu_entries(&state)[10] else {
+            panic!("mitm submenu expected at index 10");
+        };
+        assert_eq!(title, "抓包");
+        assert!(matches!(
+            &items[0],
+            Entry::Item {
+                command: None,
+                enabled: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &items[2],
+            Entry::Item {
+                command: Some(TrayCommand::StartMitm),
+                enabled: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &items[3],
+            Entry::Item {
+                command: Some(TrayCommand::SetMitmPaused { paused: true }),
+                enabled: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &items[5],
+            Entry::Item {
+                command: Some(TrayCommand::OpenMitmPage),
+                enabled: true,
+                ..
+            }
+        ));
+
+        state.mitm_running = true;
+        state.mitm_paused = true;
+        let Entry::Submenu(_, running_items) = &menu_entries(&state)[10] else {
+            panic!("mitm submenu expected");
+        };
+        assert!(matches!(
+            &running_items[2],
+            Entry::Item {
+                command: Some(TrayCommand::StopMitm),
+                enabled: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &running_items[3],
+            Entry::Item {
+                command: Some(TrayCommand::SetMitmPaused { paused: false }),
+                enabled: true,
+                ..
+            }
         ));
     }
 }

@@ -182,6 +182,26 @@ pub struct TapSessionStatus {
     pub config: TapCaptureConfig,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TapCoreUpdateStatus {
+    Updated,
+    #[default]
+    AlreadyUpToDate,
+    NoReleasePublished,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TapCoreUpdateResult {
+    pub status: TapCoreUpdateStatus,
+    pub installed_version: Option<String>,
+    pub latest_version: Option<String>,
+    pub binary_path: Option<String>,
+    pub message: Option<String>,
+    pub session: Option<Box<TapSessionStatus>>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum TapCommand {
     GetStatus,
@@ -189,9 +209,11 @@ pub enum TapCommand {
     ClearLogs,
     Start { config: TapCaptureConfig },
     Stop,
+    SetPaused { paused: bool },
     UpdateConfig { config: TapCaptureConfig },
     InstallCaCert,
     ExportCaCert { destination: String },
+    UpdateCore,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -199,6 +221,8 @@ pub enum TapCommandOutput {
     Status(Box<TapSessionStatus>),
     Logs(Vec<TapLogEntry>),
     Exported { path: String },
+    CoreUpdate(TapCoreUpdateResult),
+    NavigateMitm,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

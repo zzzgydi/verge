@@ -1,14 +1,18 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fs,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Cursor, Read, Write},
     net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, OnceLock, mpsc},
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+use flate2::read::GzDecoder;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::{
     domain::{AppError, ErrorCode},
@@ -20,6 +24,23 @@ pub const TAPD_BINARY_NAME: &str = "verge-tapd.exe";
 #[cfg(not(windows))]
 pub const TAPD_BINARY_NAME: &str = "verge-tapd";
 
+pub const TAP_GITHUB_URL: &str = "https://github.com/zzzgydi/verge-tap";
+pub const TAP_RELEASE_API_URL: &str =
+    "https://api.github.com/repos/zzzgydi/verge-tap/releases/latest";
+const TAP_RELEASE_DOWNLOAD_PREFIX: &str = "https://github.com/zzzgydi/verge-tap/releases/download/";
+const TAP_VERSION_TIMEOUT: Duration = Duration::from_secs(2);
+const TAP_RELEASE_METADATA_TIMEOUT: Duration = Duration::from_secs(15);
+const TAP_RELEASE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+const TAP_RELEASE_MAX_METADATA_BYTES: u64 = 1024 * 1024;
+const TAP_RELEASE_MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
+const TAP_VERSION_CACHE_LIMIT: usize = 64;
+const TAP_RELEASE_ALLOWED_HOSTS: [&str; 4] = [
+    "api.github.com",
+    "github.com",
+    "release-assets.githubusercontent.com",
+    "objects.githubusercontent.com",
+];
+
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -29,6 +50,912 @@ const MAX_TAP_PENDING_LINE_BYTES: usize = 8 * 1024;
 
 pub fn tap_data_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("tap")
+}
+
+pub fn managed_tapd_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("bin").join(TAPD_BINARY_NAME)
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct TapVersionCacheKey {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+fn tap_version_cache() -> &'static Mutex<HashMap<TapVersionCacheKey, Option<String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<TapVersionCacheKey, Option<String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Probe `verge-tapd --version` and cache by `(path, mtime, size)` so repeated status polls stay zero-cost.
+pub fn tap_version(binary_path: &Path) -> Option<String> {
+    let metadata = fs::metadata(binary_path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let key = TapVersionCacheKey {
+        path: binary_path.to_path_buf(),
+        modified: metadata.modified().ok(),
+        len: metadata.len(),
+    };
+    if let Ok(guard) = tap_version_cache().lock()
+        && let Some(cached) = guard.get(&key)
+    {
+        return cached.clone();
+    }
+    let probed = probe_tap_version(binary_path);
+    if let Ok(mut guard) = tap_version_cache().lock() {
+        if guard.len() >= TAP_VERSION_CACHE_LIMIT {
+            guard.clear();
+        }
+        guard.insert(key, probed.clone());
+    }
+    probed
+}
+
+fn probe_tap_version(binary_path: &Path) -> Option<String> {
+    let mut command = Command::new(binary_path);
+    command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command.spawn().ok()?;
+    let deadline = Instant::now() + TAP_VERSION_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                break;
+            }
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(15)),
+            Ok(None) | Err(_) => {
+                kill_and_reap(&mut child);
+                return None;
+            }
+        }
+    }
+    let mut stdout = String::new();
+    if let Some(reader) = child.stdout.take() {
+        let _ = reader.take(4096).read_to_string(&mut stdout);
+    }
+    if let Some(parsed) = parse_tap_version_output(&stdout) {
+        return Some(parsed);
+    }
+    let mut stderr = String::new();
+    if let Some(reader) = child.stderr.take() {
+        let _ = reader.take(4096).read_to_string(&mut stderr);
+    }
+    parse_tap_version_output(&stderr)
+}
+
+pub(crate) fn parse_tap_version_output(raw: &str) -> Option<String> {
+    let line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    for token in &tokens {
+        let cleaned =
+            token.trim_matches(|ch: char| matches!(ch, ',' | ';' | '(' | ')' | '[' | ']'));
+        let candidate = cleaned.strip_prefix(['v', 'V']).unwrap_or(cleaned);
+        if candidate.starts_with(|ch: char| ch.is_ascii_digit()) && candidate.contains('.') {
+            return Some(candidate.to_owned());
+        }
+    }
+    if tokens.len() >= 2 && tokens[0].to_ascii_lowercase().contains("tap") {
+        let second = tokens[1]
+            .trim_matches(|ch: char| matches!(ch, ',' | ';' | '(' | ')' | '[' | ']'))
+            .strip_prefix(['v', 'V'])
+            .unwrap_or(tokens[1]);
+        if !second.is_empty() {
+            return Some(second.chars().take(64).collect());
+        }
+    }
+    let trimmed = line.strip_prefix(['v', 'V']).unwrap_or(line).trim();
+    (!trimmed.is_empty()).then(|| trimmed.chars().take(64).collect())
+}
+
+#[derive(Debug)]
+pub enum TapCoreDownloadOutcome {
+    NoReleasePublished,
+    AlreadyUpToDate {
+        current_version: Option<String>,
+        latest_version: String,
+    },
+    Downloaded {
+        latest_version: String,
+        staged_binary: PathBuf,
+        staging_dir: PathBuf,
+    },
+}
+
+#[derive(Deserialize)]
+struct TapReleaseJson {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    assets: Vec<TapReleaseAssetJson>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+struct TapReleaseAssetJson {
+    name: String,
+    browser_download_url: String,
+}
+
+fn build_tap_http_client(timeout: Duration) -> Result<reqwest::blocking::Client, AppError> {
+    reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects while downloading verge-tapd");
+            }
+            let url = attempt.url();
+            if url.scheme() == "https"
+                && url
+                    .host_str()
+                    .is_some_and(|host| TAP_RELEASE_ALLOWED_HOSTS.contains(&host))
+                && url.username().is_empty()
+                && url.password().is_none()
+            {
+                attempt.follow()
+            } else {
+                attempt.error("verge-tapd redirect left the HTTPS host allowlist")
+            }
+        }))
+        .user_agent("Verge/0.1 tap-updater")
+        .build()
+        .map_err(|error| {
+            AppError::new(
+                ErrorCode::CoreUnavailable,
+                format!("failed to initialize HTTP client for Verge Tap update: {error}"),
+            )
+        })
+}
+
+fn read_bounded_response(
+    response: reqwest::blocking::Response,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, AppError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes)
+    {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!("{label} exceeds maximum allowed size ({max_bytes} bytes)"),
+        ));
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            AppError::new(
+                ErrorCode::CoreUnavailable,
+                format!("failed reading {label}: {error}"),
+            )
+        })?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!("{label} exceeds maximum allowed size ({max_bytes} bytes)"),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().strip_prefix(['v', 'V']).unwrap_or(raw.trim());
+    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = match parts.next() {
+        Some(part) => part.parse::<u64>().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+pub(crate) fn tap_version_is_up_to_date(current: Option<&str>, latest: &str) -> bool {
+    let Some(current) = current.map(str::trim).filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    if let (Some(current_ver), Some(latest_ver)) =
+        (parse_semver_tuple(current), parse_semver_tuple(latest))
+    {
+        return current_ver >= latest_ver;
+    }
+    let current_norm = current.strip_prefix(['v', 'V']).unwrap_or(current);
+    let latest_norm = latest
+        .trim()
+        .strip_prefix(['v', 'V'])
+        .unwrap_or(latest.trim());
+    current_norm.eq_ignore_ascii_case(latest_norm)
+}
+
+fn is_checksum_or_metadata_asset(lower_name: &str) -> bool {
+    lower_name.ends_with(".sha256")
+        || lower_name.ends_with(".sha256sum")
+        || lower_name.ends_with(".sha512")
+        || lower_name.ends_with(".sig")
+        || lower_name.ends_with(".asc")
+        || lower_name.ends_with(".txt")
+        || lower_name.ends_with(".json")
+        || lower_name.ends_with(".sbom")
+        || lower_name.contains("checksum")
+        || lower_name.contains("sha256sums")
+}
+
+fn select_tap_release_asset<'a>(
+    assets: &'a [TapReleaseAssetJson],
+    target_os: &str,
+    target_arch: &str,
+) -> Option<&'a TapReleaseAssetJson> {
+    let os_tokens: &[&str] = match target_os {
+        "macos" => &["darwin", "macos", "osx"],
+        "linux" => &["linux"],
+        "windows" => &["windows", "win64", "win32", "win"],
+        _ => return None,
+    };
+    let arch_tokens: &[&str] = match target_arch {
+        "aarch64" => &["arm64", "aarch64"],
+        "x86_64" => &["amd64", "x86_64", "x64"],
+        _ => return None,
+    };
+
+    let mut best: Option<(u8, &'a TapReleaseAssetJson)> = None;
+    for asset in assets {
+        let lower = asset.name.to_ascii_lowercase();
+        if is_checksum_or_metadata_asset(&lower) {
+            continue;
+        }
+        if !lower.contains("verge-tap") && !lower.contains("tapd") {
+            continue;
+        }
+        if !os_tokens.iter().any(|token| lower.contains(token)) {
+            continue;
+        }
+        if !arch_tokens.iter().any(|token| lower.contains(token)) {
+            continue;
+        }
+        let mut score: u8 = 1;
+        if lower.contains("verge-tapd") {
+            score += 4;
+        }
+        if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+            score += 3;
+        } else if lower.ends_with(".zip")
+            || lower.ends_with(".gz")
+            || (target_os == "windows" && lower.ends_with(".exe"))
+        {
+            score += 2;
+        }
+        if best.is_none_or(|(best_score, _)| score > best_score) {
+            best = Some((score, asset));
+        }
+    }
+    best.map(|(_, asset)| asset)
+}
+
+fn find_checksum_asset<'a>(
+    assets: &'a [TapReleaseAssetJson],
+    asset_name: &str,
+) -> Option<&'a TapReleaseAssetJson> {
+    let sidecar_sha = format!("{asset_name}.sha256");
+    let sidecar_sum = format!("{asset_name}.sha256sum");
+    if let Some(found) = assets
+        .iter()
+        .find(|asset| asset.name == sidecar_sha || asset.name == sidecar_sum)
+    {
+        return Some(found);
+    }
+    assets.iter().find(|asset| {
+        let lower = asset.name.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "checksums.txt" | "sha256sums" | "sha256sums.txt" | "checksums.sha256"
+        )
+    })
+}
+
+pub(crate) fn parse_checksum_for_asset(text: &str, asset_name: &str) -> Result<String, AppError> {
+    let is_hex64 = |candidate: &str| {
+        candidate.len() == 64 && candidate.bytes().all(|byte| byte.is_ascii_hexdigit())
+    };
+    let mut single_digest = None;
+    let mut line_count = 0usize;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        line_count += 1;
+        let mut parts = line.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        if !is_hex64(first) {
+            continue;
+        }
+        let digest = first.to_ascii_lowercase();
+        if let Some(rest) = parts.next() {
+            let file = rest.trim_start_matches('*').trim_start_matches("./");
+            let basename = file.rsplit('/').next().unwrap_or(file);
+            if file == asset_name || basename == asset_name {
+                return Ok(digest);
+            }
+        } else {
+            single_digest = Some(digest);
+        }
+    }
+    if line_count == 1
+        && let Some(digest) = single_digest
+    {
+        return Ok(digest);
+    }
+    Err(AppError::new(
+        ErrorCode::ValidationFailed,
+        format!("checksum file does not contain a valid SHA-256 entry for {asset_name}"),
+    ))
+}
+
+fn extract_binary_from_tar(tar_bytes: &[u8]) -> Result<Vec<u8>, AppError> {
+    let mut offset = 0usize;
+    let mut pax_path: Option<String> = None;
+    let mut gnu_long_name: Option<String> = None;
+    while offset + 512 <= tar_bytes.len() {
+        let header = &tar_bytes[offset..offset + 512];
+        offset += 512;
+        if header.iter().all(|&byte| byte == 0) {
+            break;
+        }
+        let size_field = &header[124..136];
+        let size_str = std::str::from_utf8(size_field)
+            .unwrap_or("")
+            .trim_matches(|ch: char| ch == '\0' || ch.is_ascii_whitespace());
+        let size = usize::from_str_radix(size_str, 8).map_err(|_| {
+            AppError::new(
+                ErrorCode::ValidationFailed,
+                "invalid tar entry size in verge-tapd archive",
+            )
+        })?;
+        let data_end = offset.checked_add(size).ok_or_else(|| {
+            AppError::new(
+                ErrorCode::ValidationFailed,
+                "tar entry size overflow in verge-tapd archive",
+            )
+        })?;
+        if data_end > tar_bytes.len() {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                "truncated tar archive in verge-tapd release",
+            ));
+        }
+        let data = &tar_bytes[offset..data_end];
+        let padded = (size + 511) & !511;
+        offset = offset.saturating_add(padded);
+
+        let typeflag = header[156];
+        if typeflag == b'x' {
+            pax_path = parse_pax_path(data);
+            continue;
+        }
+        if typeflag == b'L' {
+            let text = String::from_utf8_lossy(data)
+                .trim_end_matches('\0')
+                .to_owned();
+            gnu_long_name = Some(text);
+            continue;
+        }
+
+        let name = if let Some(long) = pax_path.take().or_else(|| gnu_long_name.take()) {
+            long
+        } else {
+            let prefix_raw = header[345..500]
+                .split(|&byte| byte == 0)
+                .next()
+                .unwrap_or(&[]);
+            let name_raw = header[0..100]
+                .split(|&byte| byte == 0)
+                .next()
+                .unwrap_or(&[]);
+            let prefix = String::from_utf8_lossy(prefix_raw);
+            let base = String::from_utf8_lossy(name_raw);
+            if prefix.is_empty() {
+                base.into_owned()
+            } else {
+                format!("{prefix}/{base}")
+            }
+        };
+
+        if matches!(typeflag, 0 | b'0') {
+            let file_name = Path::new(&name)
+                .file_name()
+                .and_then(|part| part.to_str())
+                .unwrap_or("");
+            if file_name == TAPD_BINARY_NAME || (!cfg!(windows) && file_name == "verge-tapd") {
+                return Ok(data.to_vec());
+            }
+        }
+    }
+    Err(AppError::new(
+        ErrorCode::NotFound,
+        format!("release archive did not contain {TAPD_BINARY_NAME}"),
+    ))
+}
+
+fn parse_pax_path(data: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(data).ok()?;
+    for line in text.lines() {
+        let (_, kv) = line.split_once(' ')?;
+        if let Some(value) = kv.strip_prefix("path=") {
+            return Some(value.to_owned());
+        }
+    }
+    None
+}
+
+fn find_extracted_binary(root: &Path) -> Option<PathBuf> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name == TAPD_BINARY_NAME)
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn extract_zip_archive(archive: &Path, destination: &Path) -> Result<(), AppError> {
+    #[cfg(target_os = "macos")]
+    let status = Command::new("/usr/bin/ditto")
+        .args(["-x", "-k"])
+        .arg(archive)
+        .arg(destination)
+        .status()
+        .map_err(|error| {
+            AppError::new(
+                ErrorCode::PlatformFailed,
+                format!("failed to invoke ditto to extract zip archive: {error}"),
+            )
+        })?;
+    #[cfg(target_os = "linux")]
+    let status = Command::new("unzip")
+        .args(["-o", "-q"])
+        .arg(archive)
+        .arg("-d")
+        .arg(destination)
+        .status()
+        .map_err(|error| {
+            AppError::new(
+                ErrorCode::PlatformFailed,
+                format!("failed to invoke unzip to extract zip archive: {error}"),
+            )
+        })?;
+    #[cfg(target_os = "windows")]
+    let status = Command::new("tar")
+        .arg("-xf")
+        .arg(archive)
+        .arg("-C")
+        .arg(destination)
+        .status()
+        .map_err(|error| {
+            AppError::new(
+                ErrorCode::PlatformFailed,
+                format!("failed to invoke tar to extract zip archive: {error}"),
+            )
+        })?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    return Err(AppError::new(
+        ErrorCode::PlatformFailed,
+        "zip extraction is not supported on this platform",
+    ));
+
+    if status.success() {
+        Ok(())
+    } else {
+        Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "failed to extract verge-tapd zip archive",
+        ))
+    }
+}
+
+fn extract_tap_asset_to_staging(
+    asset_name: &str,
+    asset_bytes: &[u8],
+    staging_dir: &Path,
+) -> Result<PathBuf, AppError> {
+    fs::create_dir_all(staging_dir).map_err(|error| {
+        AppError::new(
+            ErrorCode::StorageFailed,
+            format!(
+                "failed to create tap staging directory {}: {error}",
+                staging_dir.display()
+            ),
+        )
+    })?;
+    let lower = asset_name.to_ascii_lowercase();
+    let staged_binary = staging_dir.join(TAPD_BINARY_NAME);
+
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        let mut tar_bytes = Vec::new();
+        GzDecoder::new(Cursor::new(asset_bytes))
+            .take(TAP_RELEASE_MAX_ASSET_BYTES + 1)
+            .read_to_end(&mut tar_bytes)
+            .map_err(|error| {
+                AppError::new(
+                    ErrorCode::ValidationFailed,
+                    format!("failed to decompress verge-tapd tar.gz archive: {error}"),
+                )
+            })?;
+        if (tar_bytes.len() as u64) > TAP_RELEASE_MAX_ASSET_BYTES {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                "decompressed verge-tapd archive exceeds size limit",
+            ));
+        }
+        let binary_bytes = extract_binary_from_tar(&tar_bytes)?;
+        fs::write(&staged_binary, &binary_bytes).map_err(|error| {
+            AppError::new(
+                ErrorCode::StorageFailed,
+                format!("failed to write staged verge-tapd binary: {error}"),
+            )
+        })?;
+    } else if lower.ends_with(".gz") {
+        let mut binary_bytes = Vec::new();
+        GzDecoder::new(Cursor::new(asset_bytes))
+            .take(TAP_RELEASE_MAX_ASSET_BYTES + 1)
+            .read_to_end(&mut binary_bytes)
+            .map_err(|error| {
+                AppError::new(
+                    ErrorCode::ValidationFailed,
+                    format!("failed to decompress verge-tapd gzip archive: {error}"),
+                )
+            })?;
+        if (binary_bytes.len() as u64) > TAP_RELEASE_MAX_ASSET_BYTES {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                "decompressed verge-tapd binary exceeds size limit",
+            ));
+        }
+        fs::write(&staged_binary, &binary_bytes).map_err(|error| {
+            AppError::new(
+                ErrorCode::StorageFailed,
+                format!("failed to write staged verge-tapd binary: {error}"),
+            )
+        })?;
+    } else if lower.ends_with(".zip") {
+        let archive_path = staging_dir.join("archive.zip");
+        let unpacked_dir = staging_dir.join("unpacked");
+        fs::create_dir_all(&unpacked_dir).map_err(|error| {
+            AppError::new(
+                ErrorCode::StorageFailed,
+                format!("failed to create zip unpack directory: {error}"),
+            )
+        })?;
+        fs::write(&archive_path, asset_bytes).map_err(|error| {
+            AppError::new(
+                ErrorCode::StorageFailed,
+                format!("failed to write downloaded zip archive: {error}"),
+            )
+        })?;
+        extract_zip_archive(&archive_path, &unpacked_dir)?;
+        let found = find_extracted_binary(&unpacked_dir).ok_or_else(|| {
+            AppError::new(
+                ErrorCode::NotFound,
+                format!("zip archive did not contain {TAPD_BINARY_NAME}"),
+            )
+        })?;
+        fs::copy(&found, &staged_binary).map_err(|error| {
+            AppError::new(
+                ErrorCode::StorageFailed,
+                format!("failed to copy extracted verge-tapd binary: {error}"),
+            )
+        })?;
+    } else {
+        fs::write(&staged_binary, asset_bytes).map_err(|error| {
+            AppError::new(
+                ErrorCode::StorageFailed,
+                format!("failed to write downloaded verge-tapd binary: {error}"),
+            )
+        })?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&staged_binary, fs::Permissions::from_mode(0o755)).map_err(
+            |error| {
+                AppError::new(
+                    ErrorCode::StorageFailed,
+                    format!("failed to mark staged verge-tapd executable: {error}"),
+                )
+            },
+        )?;
+    }
+
+    Ok(staged_binary)
+}
+
+/// Check GitHub Releases for `zzzgydi/verge-tap`, download + verify SHA-256 (when published),
+/// and extract the new binary into a temporary staging directory.
+pub fn prepare_tap_core_update(
+    data_dir: &Path,
+    current_version: Option<&str>,
+) -> Result<TapCoreDownloadOutcome, AppError> {
+    let meta_client = build_tap_http_client(TAP_RELEASE_METADATA_TIMEOUT)?;
+    let response = meta_client
+        .get(TAP_RELEASE_API_URL)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .map_err(|error| {
+            AppError::new(
+                ErrorCode::CoreUnavailable,
+                format!("failed to check Verge Tap releases: {error}"),
+            )
+        })?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(TapCoreDownloadOutcome::NoReleasePublished);
+    }
+    let response = response.error_for_status().map_err(|error| {
+        AppError::new(
+            ErrorCode::CoreUnavailable,
+            format!("GitHub release lookup for Verge Tap failed: {error}"),
+        )
+    })?;
+    let body = read_bounded_response(response, TAP_RELEASE_MAX_METADATA_BYTES, "release metadata")?;
+    let release: TapReleaseJson = serde_json::from_slice(&body).map_err(|error| {
+        AppError::new(
+            ErrorCode::CoreUnavailable,
+            format!("failed to parse Verge Tap release response: {error}"),
+        )
+    })?;
+    if release.draft || release.prerelease || release.tag_name.trim().is_empty() {
+        return Ok(TapCoreDownloadOutcome::NoReleasePublished);
+    }
+
+    let latest_version = release
+        .tag_name
+        .trim()
+        .strip_prefix(['v', 'V'])
+        .unwrap_or(release.tag_name.trim())
+        .to_owned();
+    if tap_version_is_up_to_date(current_version, &latest_version) {
+        return Ok(TapCoreDownloadOutcome::AlreadyUpToDate {
+            current_version: current_version.map(ToOwned::to_owned),
+            latest_version,
+        });
+    }
+
+    let asset = select_tap_release_asset(
+        &release.assets,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+    .ok_or_else(|| {
+        AppError::new(
+            ErrorCode::NotFound,
+            format!(
+                "Verge Tap release {} has no {} asset for {}/{}",
+                release.tag_name,
+                TAPD_BINARY_NAME,
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ),
+        )
+    })?;
+    if !asset
+        .browser_download_url
+        .starts_with(TAP_RELEASE_DOWNLOAD_PREFIX)
+    {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "Verge Tap release asset URL is not on the official GitHub release host",
+        ));
+    }
+
+    let download_client = build_tap_http_client(TAP_RELEASE_DOWNLOAD_TIMEOUT)?;
+    let asset_response = download_client
+        .get(&asset.browser_download_url)
+        .send()
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .map_err(|error| {
+            AppError::new(
+                ErrorCode::CoreUnavailable,
+                format!("failed to download {}: {error}", asset.name),
+            )
+        })?;
+    let asset_bytes =
+        read_bounded_response(asset_response, TAP_RELEASE_MAX_ASSET_BYTES, &asset.name)?;
+
+    if let Some(checksum_asset) = find_checksum_asset(&release.assets, &asset.name)
+        && checksum_asset
+            .browser_download_url
+            .starts_with(TAP_RELEASE_DOWNLOAD_PREFIX)
+    {
+        let checksum_response = download_client
+            .get(&checksum_asset.browser_download_url)
+            .send()
+            .and_then(reqwest::blocking::Response::error_for_status)
+            .map_err(|error| {
+                AppError::new(
+                    ErrorCode::CoreUnavailable,
+                    format!("failed to download {}: {error}", checksum_asset.name),
+                )
+            })?;
+        let checksum_bytes = read_bounded_response(
+            checksum_response,
+            TAP_RELEASE_MAX_METADATA_BYTES,
+            &checksum_asset.name,
+        )?;
+        let checksum_text = String::from_utf8(checksum_bytes).map_err(|_| {
+            AppError::new(
+                ErrorCode::ValidationFailed,
+                format!("checksum asset {} is not valid UTF-8", checksum_asset.name),
+            )
+        })?;
+        let expected_sha256 = parse_checksum_for_asset(&checksum_text, &asset.name)?;
+        let actual_sha256 = hex::encode(Sha256::digest(&asset_bytes));
+        if actual_sha256 != expected_sha256 {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                format!(
+                    "SHA-256 verification failed for {}: expected {expected_sha256}, got {actual_sha256}",
+                    asset.name
+                ),
+            ));
+        }
+    }
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let staging_dir = data_dir
+        .join("updates")
+        .join(format!("tap-{}-{nonce}", std::process::id()));
+    let staged_binary = match extract_tap_asset_to_staging(&asset.name, &asset_bytes, &staging_dir)
+    {
+        Ok(binary) => binary,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(error);
+        }
+    };
+
+    Ok(TapCoreDownloadOutcome::Downloaded {
+        latest_version,
+        staged_binary,
+        staging_dir,
+    })
+}
+
+/// Atomically install a staged `verge-tapd` executable into `<data_dir>/bin/verge-tapd[.exe]`.
+pub fn install_tap_core_binary(staged_binary: &Path, data_dir: &Path) -> Result<PathBuf, AppError> {
+    let dest = managed_tapd_path(data_dir);
+    let bin_dir = dest
+        .parent()
+        .ok_or_else(|| AppError::new(ErrorCode::StorageFailed, "invalid managed tapd path"))?;
+    fs::create_dir_all(bin_dir).map_err(|error| {
+        AppError::new(
+            ErrorCode::StorageFailed,
+            format!("failed to create {}: {error}", bin_dir.display()),
+        )
+    })?;
+
+    let temp_path = bin_dir.join(format!(".{TAPD_BINARY_NAME}.tmp.{}", std::process::id()));
+    let bytes = fs::read(staged_binary).map_err(|error| {
+        AppError::new(
+            ErrorCode::StorageFailed,
+            format!("failed to read staged verge-tapd binary: {error}"),
+        )
+    })?;
+    {
+        let mut file = fs::File::create(&temp_path).map_err(|error| {
+            AppError::new(
+                ErrorCode::StorageFailed,
+                format!(
+                    "failed to create temp binary {}: {error}",
+                    temp_path.display()
+                ),
+            )
+        })?;
+        file.write_all(&bytes).map_err(|error| {
+            let _ = fs::remove_file(&temp_path);
+            AppError::new(
+                ErrorCode::StorageFailed,
+                format!(
+                    "failed to write temp binary {}: {error}",
+                    temp_path.display()
+                ),
+            )
+        })?;
+        let _ = file.sync_all();
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) = fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o755)) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(AppError::new(
+                ErrorCode::StorageFailed,
+                format!("failed to chmod verge-tapd: {error}"),
+            ));
+        }
+        if let Err(error) = fs::rename(&temp_path, &dest) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(AppError::new(
+                ErrorCode::StorageFailed,
+                format!(
+                    "failed to install verge-tapd to {}: {error}",
+                    dest.display()
+                ),
+            ));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let backup = bin_dir.join(format!(".{TAPD_BINARY_NAME}.bak.{}", std::process::id()));
+        let had_existing = dest.is_file();
+        if had_existing {
+            let _ = fs::remove_file(&backup);
+            fs::rename(&dest, &backup).map_err(|error| {
+                let _ = fs::remove_file(&temp_path);
+                AppError::new(
+                    ErrorCode::StorageFailed,
+                    format!("failed to back up existing verge-tapd: {error}"),
+                )
+            })?;
+        }
+        if let Err(error) = fs::rename(&temp_path, &dest) {
+            let _ = fs::remove_file(&temp_path);
+            if had_existing {
+                let _ = fs::rename(&backup, &dest);
+            }
+            return Err(AppError::new(
+                ErrorCode::StorageFailed,
+                format!(
+                    "failed to install verge-tapd to {}: {error}",
+                    dest.display()
+                ),
+            ));
+        }
+        if had_existing {
+            let _ = fs::remove_file(&backup);
+        }
+    }
+
+    Ok(dest)
 }
 
 pub fn resolve_tapd_binary(
@@ -642,5 +1569,63 @@ mod tests {
         );
         assert_eq!(entries.last().unwrap().level, "info");
         assert!(read_stderr_tail(&tail).ends_with("trailing partial line without newline"));
+    }
+
+    #[test]
+    fn parse_tap_version_output_handles_common_cli_formats() {
+        assert_eq!(
+            parse_tap_version_output("verge-tapd v0.2.1 (commit abcdef)\n").as_deref(),
+            Some("0.2.1")
+        );
+        assert_eq!(
+            parse_tap_version_output("verge-tapd 0.1.0\n").as_deref(),
+            Some("0.1.0")
+        );
+        assert_eq!(parse_tap_version_output("v1.3.4").as_deref(), Some("1.3.4"));
+        assert_eq!(
+            parse_tap_version_output("verge-tapd dev").as_deref(),
+            Some("dev")
+        );
+        assert_eq!(parse_tap_version_output("   \n  "), None);
+    }
+
+    #[test]
+    fn tap_release_asset_and_checksum_selection_match_host() {
+        let assets = vec![
+            TapReleaseAssetJson {
+                name: "verge-tapd-darwin-arm64.tar.gz".into(),
+                browser_download_url:
+                    "https://github.com/zzzgydi/verge-tap/releases/download/v0.2.0/verge-tapd-darwin-arm64.tar.gz"
+                        .into(),
+            },
+            TapReleaseAssetJson {
+                name: "verge-tapd-darwin-arm64.tar.gz.sha256".into(),
+                browser_download_url:
+                    "https://github.com/zzzgydi/verge-tap/releases/download/v0.2.0/verge-tapd-darwin-arm64.tar.gz.sha256"
+                        .into(),
+            },
+            TapReleaseAssetJson {
+                name: "verge-tapd-linux-amd64.tar.gz".into(),
+                browser_download_url:
+                    "https://github.com/zzzgydi/verge-tap/releases/download/v0.2.0/verge-tapd-linux-amd64.tar.gz"
+                        .into(),
+            },
+        ];
+        let picked = select_tap_release_asset(&assets, "macos", "aarch64").unwrap();
+        assert_eq!(picked.name, "verge-tapd-darwin-arm64.tar.gz");
+        let sha = find_checksum_asset(&assets, &picked.name).unwrap();
+        assert_eq!(sha.name, "verge-tapd-darwin-arm64.tar.gz.sha256");
+
+        let digest = "a".repeat(64);
+        let parsed = parse_checksum_for_asset(
+            &format!("{digest}  verge-tapd-darwin-arm64.tar.gz\n"),
+            "verge-tapd-darwin-arm64.tar.gz",
+        )
+        .unwrap();
+        assert_eq!(parsed, digest);
+        assert!(tap_version_is_up_to_date(Some("0.2.0"), "0.2.0"));
+        assert!(tap_version_is_up_to_date(Some("v0.2.1"), "0.2.0"));
+        assert!(!tap_version_is_up_to_date(Some("0.1.9"), "0.2.0"));
+        assert!(!tap_version_is_up_to_date(None, "0.2.0"));
     }
 }

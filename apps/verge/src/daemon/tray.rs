@@ -203,6 +203,15 @@ impl TrayState {
                     .filter(|g| !self.proxies.proxies.get(&g.name).is_some_and(|p| p.hidden))
                     .cloned()
                     .collect(),
+                mitm_running: backend.tap.is_running_snapshot(),
+                mitm_paused: backend.tap.is_paused(),
+                can_start_mitm: backend.engine.is_some()
+                    && selected_profile.is_some()
+                    && self.mode != Some(RunMode::Global)
+                    && backend.tap.binary_available_snapshot(
+                        &backend.config.data_dir,
+                        bundled_resources_directory().as_deref(),
+                    ),
             };
             if *self.menu != menu {
                 self.menu = Arc::new(menu);
@@ -334,6 +343,32 @@ pub(super) fn execute_inner(
                 .ok_or_else(|| AppError::new(ErrorCode::NotFound, "no active profile"))?,
         }),
         TrayCommand::RestartApplication => UiRequest::Profile(AppCommand::RestartApplication),
+        TrayCommand::StartMitm => UiRequest::Tap(crate::tap::TapCommand::Start {
+            config: backend.settings.get().tap.clone(),
+        }),
+        TrayCommand::StopMitm => UiRequest::Tap(crate::tap::TapCommand::Stop),
+        TrayCommand::SetMitmPaused { paused } => {
+            UiRequest::Tap(crate::tap::TapCommand::SetPaused { paused })
+        }
+        TrayCommand::OpenMitmPage => {
+            if let Some(primary) = server.primary() {
+                if server.send(primary, ClientMessage::ActivateWindow).is_ok() {
+                    send_response(
+                        server,
+                        UiResponse::Tap {
+                            request: crate::tap::TapCommand::GetStatus,
+                            result: Ok(crate::tap::TapCommandOutput::NavigateMitm),
+                        },
+                    );
+                    return Ok(None);
+                }
+                server.release_primary(primary);
+            }
+            if let Err(error) = spawn_gui_process() {
+                return Err(AppError::new(ErrorCode::PlatformFailed, error.to_string()));
+            }
+            return Ok(None);
+        }
         TrayCommand::SetSystemProxy { enabled, .. } => {
             UiRequest::SystemProxy(SystemProxyCommand::SetEnabled { enabled })
         }
@@ -400,7 +435,8 @@ pub(super) fn execute_inner(
     let error = match &response {
         UiResponse::Profile { result: Err(e), .. }
         | UiResponse::Runtime { result: Err(e), .. }
-        | UiResponse::SystemProxy { result: Err(e), .. } => Some(e.clone()),
+        | UiResponse::SystemProxy { result: Err(e), .. }
+        | UiResponse::Tap { result: Err(e), .. } => Some(e.clone()),
         _ => None,
     };
     send_response(server, response);
@@ -450,7 +486,13 @@ pub(super) fn changes_menu(request: &UiRequest) -> bool {
         ),
         UiRequest::Profile(AppCommand::SaveNetworkTestCache { .. }) => false,
         UiRequest::Profile(command) => command.risk() != crate::domain::CommandRisk::ReadOnly,
-        UiRequest::Tap(_) => false,
+        UiRequest::Tap(command) => matches!(
+            command,
+            crate::tap::TapCommand::Start { .. }
+                | crate::tap::TapCommand::Stop
+                | crate::tap::TapCommand::SetPaused { .. }
+                | crate::tap::TapCommand::UpdateCore
+        ),
     }
 }
 

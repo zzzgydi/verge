@@ -5814,7 +5814,7 @@ fn settings_s1_full_bleed_rail_search_narrow_and_corner_mask(cx: &mut TestAppCon
     assert!((corner_mask.top() - pane.top()).abs() <= px(2.));
     assert!((corner_mask.bottom() - pane.bottom()).abs() <= px(2.));
 
-    // 2) Left navigation rail renders 8 pure entries with no secondary group headers or badges.
+    // 2) Left navigation rail renders 9 pure entries with no secondary group headers or badges.
     let rail = cx
         .debug_bounds("settings-nav-rail")
         .expect("desktop settings shows left navigation rail");
@@ -5829,6 +5829,7 @@ fn settings_s1_full_bleed_rail_search_narrow_and_corner_mask(cx: &mut TestAppCon
         "settings-category-settings.group.mitm",
         "settings-category-settings.group.app_update",
         "settings-category-settings.group.system",
+        "settings-category-settings.group.about",
     ];
     let category_bounds: Vec<_> = category_selectors
         .iter()
@@ -8104,7 +8105,7 @@ fn settings_topbar_github_button_and_updates_homepage_row_render(cx: &mut TestAp
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
             v.state.page = crate::ui::Page::Settings;
-            v.settings_category = crate::pages::settings::SettingsCategory::Updates;
+            v.settings_category = crate::pages::settings::SettingsCategory::About;
             v.state.application_settings = Some(ApplicationSettingsSnapshot {
                 settings: ApplicationSettings::default(),
                 data_directory: "/tmp/verge-test".into(),
@@ -8120,8 +8121,12 @@ fn settings_topbar_github_button_and_updates_homepage_row_render(cx: &mut TestAp
         "Settings topbar must render the GitHub icon button"
     );
     assert!(
-        cx.debug_bounds("settings-app-homepage").is_some(),
-        "Settings -> Updates -> App Update must render the Project Homepage row"
+        cx.debug_bounds("settings-about-verge-github").is_some(),
+        "Settings -> About must render the Verge GitHub row"
+    );
+    assert!(
+        cx.debug_bounds("settings-about-tap-github").is_some(),
+        "Settings -> About must render the Verge Tap GitHub row"
     );
 }
 

@@ -14,16 +14,21 @@ use gpui_kit::*;
 use crate::assets::Assets;
 
 use crate::domain::{
-    AppCommand, CommandActor, CommandApproval, CommandContext, CommandRisk, RuntimeCommand,
-    SystemProxyCommand,
+    AppCommand, CommandActor, CommandApproval, CommandContext, CommandRisk, RunMode,
+    RuntimeCommand, SystemProxyCommand, SystemProxyState,
 };
 use crate::i18n::{self, Lang, tr};
 use crate::ipc::{ClientEvent, ConnectError, IpcClient};
+use crate::pages::settings::SettingsCategory;
 use crate::platform::{
     MacNotifier, ProcessRunner, daemon_socket_path, redirect_stderr_to_log, spawn_daemon,
 };
-use crate::ui::{UiAction, UiRequest, UiResponse};
-use crate::view::{MainView, RefreshPage};
+use crate::tap::{TapCommand, TapCommandOutput, TapCoreUpdateStatus, sidecar::TAP_GITHUB_URL};
+use crate::ui::{Page, UiAction, UiRequest, UiResponse};
+use crate::view::{
+    GoToConnections, GoToHome, GoToLogs, GoToMitm, GoToProfiles, GoToProxies, GoToRules,
+    GoToSettings, GoToTest, MainView, RefreshPage,
+};
 
 #[cfg(test)]
 #[path = "dialog_mechanism_tests.rs"]
@@ -35,6 +40,73 @@ pub(crate) const VERGE_AUTHOR_URL: &str = "https://github.com/zzzgydi";
 struct CurrentAppLang(Lang);
 
 impl Global for CurrentAppLang {}
+
+struct MainWindowRef {
+    window: AnyWindowHandle,
+    view: WeakEntity<MainView>,
+}
+
+impl Global for MainWindowRef {}
+
+fn with_main_view(
+    cx: &mut App,
+    activate: bool,
+    action: impl FnOnce(&mut MainView, &mut Window, &mut Context<MainView>) + 'static,
+) -> bool {
+    let Some((window, view)) = cx
+        .try_global::<MainWindowRef>()
+        .map(|entry| (entry.window, entry.view.clone()))
+    else {
+        return false;
+    };
+    cx.defer(move |cx| {
+        let _ = window.update(cx, |_, window, cx| {
+            if activate {
+                foreground_window(window, cx);
+            }
+            let _ = view.update(cx, |view, cx| {
+                action(view, window, cx);
+            });
+        });
+    });
+    true
+}
+
+fn open_data_directory() {
+    let Ok(directory) = crate::daemon::data_directory() else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&directory);
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = std::process::Command::new("/usr/bin/open");
+        command.arg(&directory);
+        command
+    };
+    #[cfg(target_os = "linux")]
+    let mut command = {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(&directory);
+        command
+    };
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = std::process::Command::new("explorer");
+        command.arg(&directory);
+        command
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = directory;
+        return;
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    if let Ok(mut child) = command.spawn() {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
 
 /// 使用平台默认方式打开外部链接，并在后台线程 `.wait()` 回收子进程防僵尸。
 pub(crate) fn open_external_url(url: &str) {
@@ -243,14 +315,27 @@ actions!(
     app_menu,
     [
         AboutVerge,
+        CheckForUpdates,
         CloseWindow,
         HideVerge,
         HideOtherApps,
         ShowAllApps,
+        SetModeRule,
+        SetModeGlobal,
+        SetModeDirect,
+        ToggleSystemProxy,
+        ToggleTunMode,
+        ToggleMitmCapture,
+        ToggleMitmPause,
+        ClearMitmFlows,
+        ToggleSidebar,
         MinimizeWindow,
         ZoomWindow,
         ToggleFullScreen,
+        BringAllToFront,
         OpenProjectPage,
+        OpenTapProjectPage,
+        OpenDataDirectory,
         QuitVerge
     ]
 );
@@ -260,8 +345,9 @@ pub(crate) fn set_app_menus(lang: Lang, cx: &mut App) {
     cx.set_menus([
         Menu::new(crate::identity::AppChannel::current().name()).items([
             MenuItem::action(tr(lang, "menu.about"), AboutVerge),
+            MenuItem::action(tr(lang, "menu.check_updates"), CheckForUpdates),
             MenuItem::separator(),
-            MenuItem::action(tr(lang, "menu.settings"), crate::view::GoToSettings),
+            MenuItem::action(tr(lang, "menu.settings"), GoToSettings),
             MenuItem::separator(),
             MenuItem::os_submenu(tr(lang, "menu.services"), SystemMenuType::Services),
             MenuItem::separator(),
@@ -271,8 +357,39 @@ pub(crate) fn set_app_menus(lang: Lang, cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action(tr(lang, "menu.quit"), QuitVerge),
         ]),
-        Menu::new(tr(lang, "menu.file"))
-            .items([MenuItem::action(tr(lang, "menu.close_window"), CloseWindow)]),
+        Menu::new(tr(lang, "menu.proxy")).items([
+            MenuItem::action(tr(lang, "menu.proxy.rule"), SetModeRule),
+            MenuItem::action(tr(lang, "menu.proxy.global"), SetModeGlobal),
+            MenuItem::action(tr(lang, "menu.proxy.direct"), SetModeDirect),
+            MenuItem::separator(),
+            MenuItem::action(
+                tr(lang, "menu.proxy.toggle_system_proxy"),
+                ToggleSystemProxy,
+            ),
+            MenuItem::action(tr(lang, "menu.proxy.toggle_tun"), ToggleTunMode),
+            MenuItem::separator(),
+            MenuItem::action(tr(lang, "menu.proxy.refresh"), RefreshPage),
+        ]),
+        Menu::new(tr(lang, "menu.mitm")).items([
+            MenuItem::action(tr(lang, "menu.mitm.toggle_capture"), ToggleMitmCapture),
+            MenuItem::action(tr(lang, "menu.mitm.toggle_pause"), ToggleMitmPause),
+            MenuItem::separator(),
+            MenuItem::action(tr(lang, "menu.mitm.open"), GoToMitm),
+            MenuItem::action(tr(lang, "menu.mitm.clear"), ClearMitmFlows),
+        ]),
+        Menu::new(tr(lang, "menu.view")).items([
+            MenuItem::action(tr(lang, "home.title"), GoToHome),
+            MenuItem::action(tr(lang, "proxies.title"), GoToProxies),
+            MenuItem::action(tr(lang, "profiles.title"), GoToProfiles),
+            MenuItem::action(tr(lang, "rules.title"), GoToRules),
+            MenuItem::action(tr(lang, "connections.title"), GoToConnections),
+            MenuItem::action(tr(lang, "test.title"), GoToTest),
+            MenuItem::action(tr(lang, "mitm.title"), GoToMitm),
+            MenuItem::action(tr(lang, "logs.title"), GoToLogs),
+            MenuItem::action(tr(lang, "settings.title"), GoToSettings),
+            MenuItem::separator(),
+            MenuItem::action(tr(lang, "menu.view.toggle_sidebar"), ToggleSidebar),
+        ]),
         Menu::new(tr(lang, "menu.edit")).items([
             MenuItem::os_action(tr(lang, "menu.undo"), Undo, OsAction::Undo),
             MenuItem::os_action(tr(lang, "menu.redo"), Redo, OsAction::Redo),
@@ -288,11 +405,17 @@ pub(crate) fn set_app_menus(lang: Lang, cx: &mut App) {
             MenuItem::action(tr(lang, "menu.zoom"), ZoomWindow),
             MenuItem::separator(),
             MenuItem::action(tr(lang, "menu.full_screen"), ToggleFullScreen),
+            MenuItem::separator(),
+            MenuItem::action(tr(lang, "menu.window.bring_all_to_front"), BringAllToFront),
+            MenuItem::separator(),
+            MenuItem::action(tr(lang, "menu.close_window"), CloseWindow),
         ]),
-        Menu::new(tr(lang, "menu.help")).items([MenuItem::action(
-            tr(lang, "menu.project_page"),
-            OpenProjectPage,
-        )]),
+        Menu::new(tr(lang, "menu.help")).items([
+            MenuItem::action(tr(lang, "menu.help.verge_github"), OpenProjectPage),
+            MenuItem::action(tr(lang, "menu.help.tap_github"), OpenTapProjectPage),
+            MenuItem::separator(),
+            MenuItem::action(tr(lang, "menu.help.open_data_dir"), OpenDataDirectory),
+        ]),
     ]);
 }
 
@@ -369,6 +492,8 @@ pub fn run() {
         cx.on_action(|_: &HideOtherApps, cx| cx.hide_other_apps());
         cx.on_action(|_: &ShowAllApps, cx| cx.unhide_other_apps());
         cx.on_action(|_: &OpenProjectPage, _| open_external_url(VERGE_GITHUB_URL));
+        cx.on_action(|_: &OpenTapProjectPage, _| open_external_url(TAP_GITHUB_URL));
+        cx.on_action(|_: &OpenDataDirectory, _| open_data_directory());
         bind_window_actions(cx);
         let quit_requests = quit_sender.clone();
         cx.on_action(move |_: &QuitVerge, cx| {
@@ -424,8 +549,15 @@ pub fn run() {
         cx.spawn(async move |cx| {
             let weak_view = {
                 let (handle, view) = open_window.await.expect("failed to open Verge window");
+                let view_ref = view.downgrade();
                 // Activate after AppKit has finished creating and registering the window.
-                let _ = handle.update(cx, |_, window, cx| foreground_window(window, cx));
+                let _ = handle.update(cx, |_, window, cx| {
+                    cx.set_global(MainWindowRef {
+                        window: window.window_handle(),
+                        view: view_ref,
+                    });
+                    foreground_window(window, cx);
+                });
                 view.downgrade()
             };
             // IPC 事件驱动消费：Welcome / Response / RealtimeBatch / 窗口控制。
@@ -498,8 +630,34 @@ pub fn run() {
                                     view.details_response(&envelope, window, cx);
                                     view.settings_dialog_response(&envelope, window, cx);
                                     view.profile_sheet_response(&envelope, window, cx);
+                                    let navigate_mitm = matches!(
+                                        &envelope.response,
+                                        UiResponse::Tap {
+                                            result: Ok(TapCommandOutput::NavigateMitm),
+                                            ..
+                                        }
+                                    );
+                                    let tap_paused_update = match &envelope.response {
+                                        UiResponse::Tap {
+                                            request: TapCommand::SetPaused { paused },
+                                            result: Ok(_),
+                                        } => Some(*paused),
+                                        _ => None,
+                                    };
                                     let response_request_id = envelope.request_id;
                                     view.state.apply_response_envelope(envelope);
+                                    if navigate_mitm {
+                                        foreground_window(window, cx);
+                                        view.navigate(Page::Mitm, cx);
+                                    }
+                                    if let Some(paused) = tap_paused_update
+                                        && view.mitm_page.read(cx).is_paused(&view.state.tap_status)
+                                            != paused
+                                    {
+                                        view.mitm_page.update(cx, |mitm, cx| {
+                                            mitm.toggle_pause(paused, cx);
+                                        });
+                                    }
                                     view.pump_close_connections_after_response(
                                         response_request_id,
                                         cx,
@@ -612,6 +770,14 @@ pub(crate) fn bind_window_actions(cx: &mut App) {
         KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
     ]);
     cx.on_action(|_: &AboutVerge, cx| {
+        if with_main_view(cx, true, |view, window, cx| {
+            view.navigate_to_settings_category(SettingsCategory::About, cx);
+            view.clear_settings_search(window, cx);
+            view.dispatch(UiAction::RefreshTapStatus, cx);
+            cx.notify();
+        }) {
+            return;
+        }
         let handle = cx
             .active_window()
             .or_else(|| cx.windows().into_iter().next());
@@ -624,6 +790,83 @@ pub(crate) fn bind_window_actions(cx: &mut App) {
                 });
             });
         }
+    });
+    cx.on_action(|_: &CheckForUpdates, cx| {
+        let _ = with_main_view(cx, true, |view, window, cx| {
+            view.navigate_to_settings_category(SettingsCategory::Updates, cx);
+            view.clear_settings_search(window, cx);
+            if !crate::identity::AppChannel::current().is_dev() {
+                view.dispatch(UiAction::CheckAppUpdate, cx);
+            }
+            view.dispatch(UiAction::RefreshTapStatus, cx);
+            cx.notify();
+        });
+    });
+    cx.on_action(|_: &SetModeRule, cx| {
+        let _ = with_main_view(cx, false, |view, _, cx| {
+            view.dispatch(UiAction::SetMode(RunMode::Rule), cx);
+        });
+    });
+    cx.on_action(|_: &SetModeGlobal, cx| {
+        let _ = with_main_view(cx, false, |view, _, cx| {
+            view.dispatch(UiAction::SetMode(RunMode::Global), cx);
+        });
+    });
+    cx.on_action(|_: &SetModeDirect, cx| {
+        let _ = with_main_view(cx, false, |view, _, cx| {
+            view.dispatch(UiAction::SetMode(RunMode::Direct), cx);
+        });
+    });
+    cx.on_action(|_: &ToggleSystemProxy, cx| {
+        let _ = with_main_view(cx, false, |view, _, cx| {
+            let enabled = !view
+                .state
+                .system_proxy
+                .as_ref()
+                .is_some_and(SystemProxyState::unified_enabled);
+            view.dispatch(UiAction::SetSystemProxy { enabled }, cx);
+        });
+    });
+    cx.on_action(|_: &ToggleTunMode, cx| {
+        let _ = with_main_view(cx, false, |view, _, cx| {
+            if let Some(mut settings) = view.state.network_settings.clone() {
+                settings.tun_enabled = !settings.tun_enabled;
+                view.dispatch(UiAction::UpdateNetworkSettings(settings), cx);
+            }
+        });
+    });
+    cx.on_action(|_: &ToggleMitmCapture, cx| {
+        let _ = with_main_view(cx, false, |view, window, cx| {
+            if view.state.tap_status.running {
+                view.dispatch(UiAction::StopTap, cx);
+            } else {
+                view.start_mitm_capture(window, cx);
+            }
+        });
+    });
+    cx.on_action(|_: &ToggleMitmPause, cx| {
+        let _ = with_main_view(cx, false, |view, _, cx| {
+            if view.state.tap_status.running {
+                let target_paused = !view.mitm_page.read(cx).is_paused(&view.state.tap_status);
+                view.mitm_page.update(cx, |mitm, cx| {
+                    mitm.toggle_pause(target_paused, cx);
+                });
+                view.dispatch(
+                    UiAction::SetTapPaused {
+                        paused: target_paused,
+                    },
+                    cx,
+                );
+            }
+        });
+    });
+    cx.on_action(|_: &ClearMitmFlows, cx| {
+        let _ = with_main_view(cx, false, |view, _, cx| {
+            view.mitm_page.update(cx, |mitm, cx| mitm.clear_flows(cx));
+        });
+    });
+    cx.on_action(|_: &ToggleSidebar, cx| {
+        let _ = with_main_view(cx, false, |view, _, cx| view.toggle_sidebar(cx));
     });
     cx.on_action(|_: &CloseWindow, cx| {
         // Modal focus can leave the platform with no active window during key dispatch.
@@ -659,6 +902,15 @@ pub(crate) fn bind_window_actions(cx: &mut App) {
                 let _ = handle.update(cx, |_, window, _| window.toggle_fullscreen());
             });
         }
+    });
+    cx.on_action(|_: &BringAllToFront, cx| {
+        let handles = cx.windows();
+        cx.defer(move |cx| {
+            cx.activate(true);
+            for handle in handles {
+                let _ = handle.update(cx, |_, window, cx| foreground_window(window, cx));
+            }
+        });
     });
 }
 
@@ -885,10 +1137,34 @@ fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
             Err(_) => None,
         },
         UiResponse::Tap { request, result } => match result {
+            Ok(TapCommandOutput::CoreUpdate(update)) => match update.status {
+                TapCoreUpdateStatus::Updated => {
+                    let version = update
+                        .latest_version
+                        .as_deref()
+                        .or(update.installed_version.as_deref())
+                        .unwrap_or("");
+                    let normalized = version.trim().trim_start_matches(['v', 'V']);
+                    let display = if normalized.is_empty() {
+                        String::new()
+                    } else {
+                        format!("v{normalized}")
+                    };
+                    Some(Notification::success(i18n::fmt(
+                        lang,
+                        "toast.tap_core_updated",
+                        &[("version", &display)],
+                    )))
+                }
+                TapCoreUpdateStatus::AlreadyUpToDate => {
+                    Some(Notification::info(tr(lang, "toast.tap_core_up_to_date")))
+                }
+                TapCoreUpdateStatus::NoReleasePublished => {
+                    Some(Notification::info(tr(lang, "toast.tap_core_no_release")))
+                }
+            },
             Ok(_) => None,
-            Err(error) if !matches!(request, crate::tap::TapCommand::GetStatus) => {
-                Some(fail(error))
-            }
+            Err(error) if !matches!(request, TapCommand::GetStatus) => Some(fail(error)),
             Err(_) => None,
         },
         UiResponse::Realtime(_) => None,
