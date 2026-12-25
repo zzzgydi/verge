@@ -19,10 +19,19 @@ pub enum TapScopeMode {
     AllHttp,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TapUpstreamMode {
+    #[default]
+    MihomoLoopback,
+    Direct,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TapCaptureConfig {
     pub scope_mode: TapScopeMode,
+    pub upstream_mode: TapUpstreamMode,
     pub domains: Vec<String>,
     pub processes: Vec<String>,
     pub bypass_hosts: Vec<String>,
@@ -34,6 +43,7 @@ impl Default for TapCaptureConfig {
     fn default() -> Self {
         Self {
             scope_mode: TapScopeMode::Targeted,
+            upstream_mode: TapUpstreamMode::MihomoLoopback,
             domains: Vec::new(),
             processes: Vec::new(),
             bypass_hosts: Vec::new(),
@@ -47,6 +57,7 @@ impl TapCaptureConfig {
     pub fn normalized(&self) -> Self {
         Self {
             scope_mode: self.scope_mode,
+            upstream_mode: self.upstream_mode,
             domains: normalize_entries(&self.domains),
             processes: normalize_entries(&self.processes),
             bypass_hosts: normalize_entries(&self.bypass_hosts),

@@ -18,6 +18,7 @@ use crate::appearance::{self, metrics};
 use crate::domain::TapScopeMode;
 use crate::i18n::{self, Lang, tr};
 use crate::pages::selectable_text;
+use crate::tap::TapUpstreamMode;
 use crate::ui::UiAction;
 use crate::view::MainView;
 
@@ -31,6 +32,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
 
     let state = view.mitm_page.read(cx);
     let scope_mode = state.scope_mode;
+    let upstream_mode = state.scope_upstream_mode;
     let block_quic = state.scope_block_quic;
     let domains_input = state.scope_domains.clone();
     let processes_input = state.scope_processes.clone();
@@ -74,9 +76,14 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
             .return_port
             .map(|port| format!(" (:{port})"))
             .unwrap_or_default();
-        Some(format!(
-            "Mihomo → Verge-Tap ({proxy}) → verge-tap-return{return_suffix}"
-        ))
+        match tap_status.config.upstream_mode {
+            TapUpstreamMode::MihomoLoopback => Some(format!(
+                "Mihomo → Verge-Tap ({proxy}) → verge-tap-return{return_suffix}"
+            )),
+            TapUpstreamMode::Direct => Some(format!(
+                "Mihomo → Verge-Tap ({proxy}) → verge-tap-return{return_suffix} → DIRECT"
+            )),
+        }
     } else {
         None
     };
@@ -337,6 +344,28 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                         .child(render_mode_toggle(scope_mode, busy, lang, cx)),
                 )
                 .child(
+                    setting_row(hairline)
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(3.))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .child(tr(lang, "mitm.scope.upstream_label")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(tr(lang, "mitm.scope.upstream_desc")),
+                                ),
+                        )
+                        .child(render_upstream_toggle(upstream_mode, busy, lang, cx)),
+                )
+                .child(
                     setting_block_row(hairline).child(
                         v_flex()
                             .w_full()
@@ -578,6 +607,61 @@ fn render_mode_toggle(
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.mitm_page.update(cx, |page, cx| {
                         page.scope_mode = mode;
+                        cx.notify();
+                    });
+                }))
+        }))
+}
+
+fn render_upstream_toggle(
+    current: TapUpstreamMode,
+    disabled: bool,
+    lang: Lang,
+    cx: &mut Context<MainView>,
+) -> impl IntoElement {
+    const MODES: [TapUpstreamMode; 2] = [TapUpstreamMode::MihomoLoopback, TapUpstreamMode::Direct];
+    h_flex()
+        .id("mitm-scope-upstream-group")
+        .debug_selector(|| "mitm-scope-upstream-group".into())
+        .flex_shrink_0()
+        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded(px(8.))
+        .bg(cx.theme().muted)
+        .border_1()
+        .border_color(cx.theme().border)
+        .children(MODES.map(|mode| {
+            let active = current == mode;
+            let (id, label_key) = match mode {
+                TapUpstreamMode::MihomoLoopback => {
+                    ("mitm-upstream-loopback", "mitm.scope.upstream_loopback")
+                }
+                TapUpstreamMode::Direct => ("mitm-upstream-direct", "mitm.scope.upstream_direct"),
+            };
+            Button::new(id)
+                .debug_selector(move || id.into())
+                .ghost()
+                .xsmall()
+                .h_full()
+                .px_2p5()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(transparent_black())
+                .disabled(disabled)
+                .selected(active)
+                .label(tr(lang, label_key))
+                .when(!active, |btn| btn.text_color(cx.theme().muted_foreground))
+                .when(active, |btn| {
+                    btn.bg(cx.theme().group_box)
+                        .text_color(cx.theme().accent_foreground)
+                        .border_color(cx.theme().list_active_border.opacity(0.75))
+                        .shadow(appearance::elevated_pill_shadows(cx))
+                        .font_medium()
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.mitm_page.update(cx, |page, cx| {
+                        page.scope_upstream_mode = mode;
                         cx.notify();
                     });
                 }))

@@ -2161,3 +2161,175 @@ fn profile_overview_reorders_properties_aligns_headers_and_copies_source(cx: &mu
     assert!(cx.debug_bounds("copy-profile-source").is_none());
     assert!(cx.debug_bounds("profile-prop-next-update").is_none());
 }
+
+#[test]
+fn system_inject_dsl_formatters_cover_tailscale_and_tap_modes() {
+    use crate::domain::{TailscaleSettings, TapCaptureConfig, TapScopeMode, TapSessionStatus};
+    use crate::i18n::Lang;
+    use crate::tap::TapUpstreamMode;
+
+    assert_eq!(
+        super::system_inject_badge_summary(Lang::ZhCn, true, true),
+        ("Tailscale + Tap".to_owned(), true)
+    );
+    assert_eq!(
+        super::system_inject_badge_summary(Lang::ZhCn, true, false),
+        ("Tailscale".to_owned(), true)
+    );
+    assert_eq!(
+        super::system_inject_badge_summary(Lang::ZhCn, false, true),
+        ("Tap".to_owned(), true)
+    );
+    assert!(!super::system_inject_badge_summary(Lang::ZhCn, false, false).1);
+
+    let ts_disabled = TailscaleSettings::default();
+    assert!(super::format_tailscale_inject_dsl(&ts_disabled).is_empty());
+
+    let ts_enabled = TailscaleSettings {
+        enabled: true,
+        hostname: "macbook".into(),
+        route_ips: true,
+        magic_dns: true,
+        subnets: vec!["10.20.0.0/16".parse().unwrap()],
+        exit_node: Some(std::net::Ipv4Addr::new(100, 64, 0, 10)),
+    };
+    let ts_lines: Vec<String> = super::format_tailscale_inject_dsl(&ts_enabled)
+        .into_iter()
+        .map(|line| line.display_line())
+        .collect();
+    assert_eq!(
+        ts_lines,
+        vec![
+            "OUTBOUND Verge-Tailscale (tailscale, hostname=macbook, exit-node=100.64.0.10)",
+            "DOMAIN-SUFFIX ts.net -> Verge-Tailscale",
+            "DNS +.ts.net -> tailscale://Verge-Tailscale",
+            "IP-CIDR 100.64.0.0/10 -> Verge-Tailscale",
+            "IP-CIDR6 fd7a:115c:a1e0::/48 -> Verge-Tailscale",
+            "IP-CIDR 10.20.0.0/16 -> Verge-Tailscale",
+        ]
+    );
+
+    let tap_loopback = TapSessionStatus {
+        running: true,
+        proxy_addr: Some("127.0.0.1:18787".into()),
+        return_port: Some(18788),
+        config: TapCaptureConfig {
+            scope_mode: TapScopeMode::Targeted,
+            upstream_mode: TapUpstreamMode::MihomoLoopback,
+            domains: vec!["fxg.jinritemai.com".into()],
+            block_quic: true,
+            ..TapCaptureConfig::default()
+        },
+        ..TapSessionStatus::default()
+    };
+    let loopback_lines: Vec<String> = super::format_tap_inject_dsl(&tap_loopback)
+        .into_iter()
+        .map(|line| line.display_line())
+        .collect();
+    assert_eq!(
+        loopback_lines,
+        vec![
+            "LISTENER verge-tap-return (127.0.0.1:18788)",
+            "OUTBOUND Verge-Tap (127.0.0.1:18787)",
+            "UPSTREAM -> mihomo-loopback",
+            "RULE #1 UDP :443  ->  REJECT  [QUIC fallback]",
+            "RULE #1 DOMAIN fxg.jinritemai.com  ->  Verge-Tap  [!IN-NAME(verge-tap-return)]",
+        ]
+    );
+
+    let tap_direct = TapSessionStatus {
+        running: true,
+        proxy_addr: Some("127.0.0.1:18787".into()),
+        return_port: Some(18788),
+        config: TapCaptureConfig {
+            scope_mode: TapScopeMode::Targeted,
+            upstream_mode: TapUpstreamMode::Direct,
+            domains: vec!["fxg.jinritemai.com".into()],
+            block_quic: false,
+            ..TapCaptureConfig::default()
+        },
+        ..TapSessionStatus::default()
+    };
+    let direct_lines: Vec<String> = super::format_tap_inject_dsl(&tap_direct)
+        .into_iter()
+        .map(|line| line.display_line())
+        .collect();
+    assert_eq!(
+        direct_lines,
+        vec![
+            "LISTENER verge-tap-return (127.0.0.1:18788)",
+            "OUTBOUND Verge-Tap (127.0.0.1:18787)",
+            "UPSTREAM -> direct",
+            "RULE #1 IN-NAME verge-tap-return  ->  DIRECT  [loop-safe direct]",
+            "RULE #1 DOMAIN fxg.jinritemai.com  ->  Verge-Tap  [!IN-NAME(verge-tap-return)]",
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn profiles_system_inject_chain_node_opens_readonly_dsl_and_jumps_to_mitm(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (view, _rx, cx) = setup(cx);
+    let main_id = ProfileId::parse("main").unwrap();
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(760.)));
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            let mut core_net = crate::domain::CoreNetworkSettings::default();
+            core_net.tailscale.enabled = true;
+            view.state.core_network_settings = Some(core_net);
+            view.state.tap_status.running = true;
+            view.state.tap_status.proxy_addr = Some("127.0.0.1:18787".into());
+            view.state.tap_status.return_port = Some(18788);
+            view.state.tap_status.config.domains = vec!["fxg.jinritemai.com".into()];
+            view.state.page = crate::ui::Page::Profiles;
+            view.state.selected_profile = Some(main_id.clone());
+            view.state.profiles = vec![
+                Profile::new(
+                    main_id.clone(),
+                    "Main",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    0,
+                    None,
+                )
+                .unwrap(),
+            ];
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let script_bounds = cx.debug_bounds("chain-node-profile-script").unwrap();
+    let inject_bounds = cx.debug_bounds("chain-node-system-inject").unwrap();
+    let runtime_bounds = cx.debug_bounds("chain-node-runtime").unwrap();
+    assert!(
+        script_bounds.right() < inject_bounds.left()
+            && inject_bounds.right() < runtime_bounds.left(),
+        "System Inject node must sit right between Profile Script and Runtime Config"
+    );
+
+    cx.simulate_click(inject_bounds.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+
+    assert!(!cx.update(|window, cx| window.has_active_sheet(cx)));
+    assert!(cx.debug_bounds("profiles-inline-system-inject").is_some());
+    assert!(cx.debug_bounds("system-inject-card-tailscale").is_some());
+    assert!(cx.debug_bounds("system-inject-card-tap").is_some());
+    cx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).profiles_page.target,
+            Some(super::ProfileInspectTarget::SystemInject)
+        );
+    });
+
+    let open_mitm = cx.debug_bounds("system-inject-open-mitm").unwrap();
+    cx.simulate_click(open_mitm.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(view.read(cx).state.page, crate::ui::Page::Mitm);
+        assert_eq!(
+            view.read(cx).mitm_page.read(cx).active_tab,
+            crate::pages::mitm::MitmTab::Routing
+        );
+    });
+}

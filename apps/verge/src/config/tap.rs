@@ -1,8 +1,20 @@
 use crate::{
     domain::{AppError, ErrorCode},
-    tap::{TAP_PROXY_NAME, TAP_RETURN_LISTENER_NAME, TapRuntimeInjection, TapScopeMode},
+    tap::{
+        TAP_PROXY_NAME, TAP_RETURN_LISTENER_NAME, TapRuntimeInjection, TapScopeMode,
+        TapUpstreamMode,
+    },
 };
 use serde_yaml::{Mapping, Value};
+
+pub(crate) fn loop_guard_clause(upstream_mode: TapUpstreamMode) -> String {
+    match upstream_mode {
+        TapUpstreamMode::MihomoLoopback => {
+            wrap_not(&format!("(IN-NAME,{TAP_RETURN_LISTENER_NAME})"))
+        }
+        TapUpstreamMode::Direct => format!("IN-NAME,{TAP_RETURN_LISTENER_NAME},DIRECT"),
+    }
+}
 
 pub(super) fn inject(root: &mut Mapping, injection: &TapRuntimeInjection) -> Result<(), AppError> {
     injection.config.validate()?;
@@ -93,6 +105,12 @@ pub(super) fn inject(root: &mut Mapping, injection: &TapRuntimeInjection) -> Res
     // to clients pointed directly at its proxy port), so we do not inject a `tap.local` CONNECT
     // rule; CA install/export is handled directly in Verge's Cert & Scope tab.
     let mut rules = Vec::new();
+
+    if config.upstream_mode == TapUpstreamMode::Direct {
+        rules.push(Value::String(format!(
+            "IN-NAME,{TAP_RETURN_LISTENER_NAME},DIRECT"
+        )));
+    }
 
     match config.scope_mode {
         TapScopeMode::Targeted => {
@@ -259,6 +277,7 @@ rules:
             return_port: 18788,
             config: TapCaptureConfig {
                 scope_mode: TapScopeMode::Targeted,
+                upstream_mode: TapUpstreamMode::MihomoLoopback,
                 domains: vec![
                     "  *.example.com  ".into(),
                     ".internal.dev".into(),
@@ -552,5 +571,118 @@ rules:
             Some("^Verge-Tap$")
         );
         assert!(groups[2].get("exclude-filter").is_none());
+    }
+
+    #[test]
+    fn direct_upstream_mode_keeps_return_listener_and_prepends_in_name_direct_rule() {
+        let mut root = base_root();
+        let injection = TapRuntimeInjection {
+            tap_proxy_port: 18787,
+            return_port: 18788,
+            config: TapCaptureConfig {
+                scope_mode: TapScopeMode::Targeted,
+                upstream_mode: TapUpstreamMode::Direct,
+                domains: vec!["fxg.jinritemai.com".into(), "*.example.com".into()],
+                processes: vec!["curl".into()],
+                bypass_hosts: vec![],
+                block_quic: true,
+                storage_mb: 256,
+            },
+        };
+
+        inject(&mut root, &injection).unwrap();
+
+        let listeners = root
+            .get(Value::String("listeners".into()))
+            .and_then(Value::as_sequence)
+            .unwrap();
+        assert_eq!(listeners.len(), 1);
+        assert_eq!(
+            listeners[0].get("name").and_then(Value::as_str),
+            Some("verge-tap-return")
+        );
+        assert_eq!(
+            listeners[0].get("port").and_then(Value::as_u64),
+            Some(18788)
+        );
+        let proxies = root
+            .get(Value::String("proxies".into()))
+            .and_then(Value::as_sequence)
+            .unwrap();
+        assert_eq!(proxies.len(), 2);
+        assert_eq!(
+            proxies[1].get("name").and_then(Value::as_str),
+            Some("Verge-Tap")
+        );
+
+        let rules = rule_strings(&root);
+        assert_eq!(
+            rules,
+            vec![
+                "IN-NAME,verge-tap-return,DIRECT",
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,udp),(DST-PORT,443),(DOMAIN,fxg.jinritemai.com)),REJECT",
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,udp),(DST-PORT,443),(DOMAIN-SUFFIX,example.com)),REJECT",
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,udp),(DST-PORT,443),(PROCESS-NAME,curl)),REJECT",
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,tcp),(NOT,((IP-CIDR,127.0.0.0/8,no-resolve))),(NOT,((IP-CIDR6,::1/128,no-resolve))),(DOMAIN,fxg.jinritemai.com)),Verge-Tap",
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,tcp),(NOT,((IP-CIDR,127.0.0.0/8,no-resolve))),(NOT,((IP-CIDR6,::1/128,no-resolve))),(DOMAIN-SUFFIX,example.com)),Verge-Tap",
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,tcp),(NOT,((IP-CIDR,127.0.0.0/8,no-resolve))),(NOT,((IP-CIDR6,::1/128,no-resolve))),(PROCESS-NAME,curl)),Verge-Tap",
+                "MATCH,Auto",
+            ]
+        );
+
+        let mut all_http_root = base_root();
+        inject(
+            &mut all_http_root,
+            &TapRuntimeInjection {
+                tap_proxy_port: 18787,
+                return_port: 18788,
+                config: TapCaptureConfig {
+                    scope_mode: TapScopeMode::AllHttp,
+                    upstream_mode: TapUpstreamMode::Direct,
+                    bypass_hosts: vec!["bank.example.com".into()],
+                    block_quic: true,
+                    ..TapCaptureConfig::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rule_strings(&all_http_root),
+            vec![
+                "IN-NAME,verge-tap-return,DIRECT",
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,udp),(DST-PORT,443),(NOT,((IP-CIDR,127.0.0.0/8,no-resolve))),(NOT,((IP-CIDR6,::1/128,no-resolve))),(NOT,((DOMAIN,bank.example.com)))),REJECT",
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,tcp),(OR,((DST-PORT,443),(DST-PORT,8443))),(NOT,((IP-CIDR,127.0.0.0/8,no-resolve))),(NOT,((IP-CIDR6,::1/128,no-resolve))),(NOT,((DOMAIN,bank.example.com)))),Verge-Tap",
+                "MATCH,Auto",
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_zero_or_colliding_tap_ports() {
+        let mut root = base_root();
+        let err = inject(
+            &mut root,
+            &TapRuntimeInjection {
+                tap_proxy_port: 18787,
+                return_port: 0,
+                config: TapCaptureConfig::default(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+
+        let err = inject(
+            &mut root,
+            &TapRuntimeInjection {
+                tap_proxy_port: 18787,
+                return_port: 18787,
+                config: TapCaptureConfig {
+                    upstream_mode: TapUpstreamMode::Direct,
+                    ..TapCaptureConfig::default()
+                },
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
     }
 }

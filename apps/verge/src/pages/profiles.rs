@@ -9,11 +9,16 @@ use std::collections::HashMap;
 
 use super::components::{PageHeader, full_bleed_topbar, status_pill, tag_pill};
 use crate::appearance::{self, metrics};
+use crate::pages::mitm::{MitmTab, routing::format_tap_dsl_rules};
+use crate::tap::{TAP_PROXY_NAME, TAP_RETURN_LISTENER_NAME, TapUpstreamMode};
 use crate::{
-    domain::{Profile, ProfileId, ProfileSource, UpdatePolicy},
+    domain::{
+        Profile, ProfileId, ProfileSource, TAILSCALE_PROXY, TailscaleSettings, TapScopeMode,
+        TapSessionStatus, UpdatePolicy,
+    },
     format,
     i18n::{self, Lang, tr},
-    ui::{CoreStatus, UiAction},
+    ui::{CoreStatus, Page, UiAction},
     view::{MainView, SheetState},
 };
 use gpui_kit::component::{
@@ -44,6 +49,7 @@ pub enum ProfileInspectTarget {
     Profile(ProfileId),
     GlobalMerge,
     GlobalScript,
+    SystemInject,
     RuntimeConfig,
 }
 
@@ -373,6 +379,20 @@ impl MainView {
         self.profiles_page.subview = ProfileDetailSubview::Overview;
         cx.notify();
     }
+
+    /// 打开只读的「系统注入」DSL 详情视图（Tailscale / MitM Tap 运行时置顶注入）。
+    pub fn open_inline_system_inject(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.profiles_page.target,
+            Some(ProfileInspectTarget::SystemInject)
+        ) {
+            return;
+        }
+        self.clear_inline_profile_editors(cx);
+        self.profiles_page.target = Some(ProfileInspectTarget::SystemInject);
+        self.profiles_page.subview = ProfileDetailSubview::Overview;
+        cx.notify();
+    }
 }
 
 pub(super) fn global_merge_enabled(view: &MainView) -> Option<bool> {
@@ -388,6 +408,7 @@ fn resolve_inspect_target(view: &MainView) -> (Option<ProfileInspectTarget>, Pro
         Some(
             target @ (ProfileInspectTarget::GlobalMerge
             | ProfileInspectTarget::GlobalScript
+            | ProfileInspectTarget::SystemInject
             | ProfileInspectTarget::RuntimeConfig),
         ) => (Some(target.clone()), ProfileDetailSubview::Overview),
         Some(ProfileInspectTarget::Profile(id))
@@ -700,10 +721,25 @@ fn render_master_pane(
     );
     let merge_selected = matches!(resolved_target, Some(ProfileInspectTarget::GlobalMerge));
     let script_selected = matches!(resolved_target, Some(ProfileInspectTarget::GlobalScript));
+    let system_inject_selected =
+        matches!(resolved_target, Some(ProfileInspectTarget::SystemInject));
     let runtime_selected = matches!(resolved_target, Some(ProfileInspectTarget::RuntimeConfig));
+    let ts_enabled = view
+        .state
+        .tailscale_settings()
+        .is_some_and(|settings| settings.enabled);
+    let tap_running = view.state.tap_status.running;
+    let (system_inject_status_text, system_inject_active) =
+        system_inject_badge_summary(lang, ts_enabled, tap_running);
+    let system_inject_status_color = if system_inject_active {
+        cx.theme().success
+    } else {
+        cx.theme().muted_foreground
+    };
     let on_open_merge = cx.listener(|this, _, window, cx| this.open_inline_merge(window, cx));
     let on_open_global_script =
         cx.listener(|this, _, window, cx| this.open_inline_script(None, window, cx));
+    let on_open_system_inject = cx.listener(|this, _, _, cx| this.open_inline_system_inject(cx));
     let on_open_runtime = cx.listener(|this, _, window, cx| this.open_inline_runtime(window, cx));
 
     v_flex()
@@ -766,6 +802,17 @@ fn render_master_pane(
                     cx,
                 ))
                 .child(global_nav_row(
+                    "profiles-nav-system-inject",
+                    IconName::Network,
+                    tr(lang, "profiles.system_inject.node"),
+                    system_inject_status_text,
+                    system_inject_status_color,
+                    system_inject_selected,
+                    hairline,
+                    on_open_system_inject,
+                    cx,
+                ))
+                .child(global_nav_row(
                     "profiles-nav-runtime",
                     IconName::FileText,
                     tr(lang, "profiles.runtime_config"),
@@ -799,13 +846,14 @@ fn global_nav_row(
     id: &'static str,
     icon: IconName,
     label: &'static str,
-    status_text: &'static str,
+    status_text: impl Into<SharedString>,
     status_color: Hsla,
     selected: bool,
     hairline: Hsla,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> impl IntoElement {
+    let status_text = status_text.into();
     div()
         .id(id)
         .debug_selector(move || id.into())
@@ -884,7 +932,14 @@ fn render_narrow_selector(
     let lang = view.lang();
     let merge_selected = matches!(resolved_target, Some(ProfileInspectTarget::GlobalMerge));
     let script_selected = matches!(resolved_target, Some(ProfileInspectTarget::GlobalScript));
+    let system_inject_selected =
+        matches!(resolved_target, Some(ProfileInspectTarget::SystemInject));
     let runtime_selected = matches!(resolved_target, Some(ProfileInspectTarget::RuntimeConfig));
+    let ts_enabled = view
+        .state
+        .tailscale_settings()
+        .is_some_and(|settings| settings.enabled);
+    let system_inject_active = ts_enabled || view.state.tap_status.running;
 
     let mut strip = h_flex()
         .id("profiles-narrow-strip")
@@ -925,6 +980,7 @@ fn render_narrow_selector(
     let on_open_merge = cx.listener(|this, _, window, cx| this.open_inline_merge(window, cx));
     let on_open_global_script =
         cx.listener(|this, _, window, cx| this.open_inline_script(None, window, cx));
+    let on_open_system_inject = cx.listener(|this, _, _, cx| this.open_inline_system_inject(cx));
     let on_open_runtime = cx.listener(|this, _, window, cx| this.open_inline_runtime(window, cx));
 
     strip = strip
@@ -942,6 +998,14 @@ fn render_narrow_selector(
             view.profiles_page.script_enabled.get(&None).copied() == Some(true),
             script_selected,
             on_open_global_script,
+            cx,
+        ))
+        .child(narrow_chip(
+            "profiles-nav-system-inject".to_owned(),
+            tr(lang, "profiles.system_inject.node").to_owned(),
+            system_inject_active,
+            system_inject_selected,
+            on_open_system_inject,
             cx,
         ))
         .child(narrow_chip(
@@ -1012,6 +1076,7 @@ fn render_detail_pane(
         Some(ProfileInspectTarget::GlobalScript) => {
             scripts::render_inline_script(view, None, detail_width, hairline, cx)
         }
+        Some(ProfileInspectTarget::SystemInject) => render_inline_system_inject(view, hairline, cx),
         Some(ProfileInspectTarget::RuntimeConfig) => {
             sheets::render_inline_runtime(view, hairline, cx)
         }
@@ -1780,7 +1845,20 @@ fn render_active_chain_footer(
         matches!(resolved_target, Some(ProfileInspectTarget::Profile(sel)) if sel == id)
             && subview == ProfileDetailSubview::Script
     });
+    let viewing_system_inject = matches!(resolved_target, Some(ProfileInspectTarget::SystemInject));
     let viewing_runtime = matches!(resolved_target, Some(ProfileInspectTarget::RuntimeConfig));
+    let ts_enabled = view
+        .state
+        .tailscale_settings()
+        .is_some_and(|settings| settings.enabled);
+    let tap_running = view.state.tap_status.running;
+    let (system_inject_badge, system_inject_active) =
+        system_inject_badge_summary(lang, ts_enabled, tap_running);
+    let system_inject_node_label = format!(
+        "{} · {}",
+        tr(lang, "profiles.system_inject.node"),
+        system_inject_badge
+    );
 
     let (core_label, core_color) = match view.state.core_status {
         CoreStatus::Running => (tr(lang, "profiles.chain.core_loaded"), cx.theme().success),
@@ -1809,6 +1887,7 @@ fn render_active_chain_footer(
     });
     let on_chain_global_script =
         cx.listener(|this, _, window, cx| this.open_inline_script(None, window, cx));
+    let on_chain_system_inject = cx.listener(|this, _, _, cx| this.open_inline_system_inject(cx));
     let on_chain_runtime = cx.listener(|this, _, window, cx| this.open_inline_runtime(window, cx));
 
     h_flex()
@@ -1878,6 +1957,16 @@ fn render_active_chain_footer(
                     viewing_active_script,
                     active_id.is_some(),
                     on_chain_profile_script,
+                    cx,
+                ))
+                .child(chain_arrow(cx))
+                .child(chain_node(
+                    "chain-node-system-inject",
+                    system_inject_node_label,
+                    system_inject_active,
+                    viewing_system_inject,
+                    true,
+                    on_chain_system_inject,
                     cx,
                 ))
                 .child(chain_arrow(cx))
@@ -1968,4 +2057,432 @@ fn compact_active_badge(label: &'static str, cx: &App) -> impl IntoElement {
         .text_color(color)
         .child(div().size(px(5.)).rounded_full().bg(color))
         .child(label)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SystemInjectDslLine {
+    pub directive: &'static str,
+    pub body: String,
+}
+
+impl SystemInjectDslLine {
+    #[cfg(test)]
+    pub(crate) fn display_line(&self) -> String {
+        format!("{} {}", self.directive, self.body)
+    }
+}
+
+pub(crate) fn system_inject_badge_summary(
+    lang: Lang,
+    ts_enabled: bool,
+    tap_running: bool,
+) -> (String, bool) {
+    match (ts_enabled, tap_running) {
+        (true, true) => ("Tailscale + Tap".to_owned(), true),
+        (true, false) => ("Tailscale".to_owned(), true),
+        (false, true) => ("Tap".to_owned(), true),
+        (false, false) => (
+            tr(lang, "profiles.system_inject.inactive_short").to_owned(),
+            false,
+        ),
+    }
+}
+
+pub(crate) fn format_tailscale_inject_dsl(
+    settings: &TailscaleSettings,
+) -> Vec<SystemInjectDslLine> {
+    if !settings.enabled {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let outbound_meta = match settings.exit_node {
+        Some(ip) => format!(
+            "{TAILSCALE_PROXY} (tailscale, hostname={}, exit-node={ip})",
+            settings.hostname
+        ),
+        None => format!(
+            "{TAILSCALE_PROXY} (tailscale, hostname={})",
+            settings.hostname
+        ),
+    };
+    lines.push(SystemInjectDslLine {
+        directive: "OUTBOUND",
+        body: outbound_meta,
+    });
+    if settings.magic_dns {
+        lines.push(SystemInjectDslLine {
+            directive: "DOMAIN-SUFFIX",
+            body: format!("ts.net -> {TAILSCALE_PROXY}"),
+        });
+        lines.push(SystemInjectDslLine {
+            directive: "DNS",
+            body: format!("+.ts.net -> tailscale://{TAILSCALE_PROXY}"),
+        });
+    }
+    if settings.route_ips {
+        lines.push(SystemInjectDslLine {
+            directive: "IP-CIDR",
+            body: format!("100.64.0.0/10 -> {TAILSCALE_PROXY}"),
+        });
+        lines.push(SystemInjectDslLine {
+            directive: "IP-CIDR6",
+            body: format!("fd7a:115c:a1e0::/48 -> {TAILSCALE_PROXY}"),
+        });
+    }
+    for subnet in &settings.subnets {
+        let directive = if subnet.addr().is_ipv4() {
+            "IP-CIDR"
+        } else {
+            "IP-CIDR6"
+        };
+        lines.push(SystemInjectDslLine {
+            directive,
+            body: format!("{subnet} -> {TAILSCALE_PROXY}"),
+        });
+    }
+    lines
+}
+
+pub(crate) fn format_tap_inject_dsl(status: &TapSessionStatus) -> Vec<SystemInjectDslLine> {
+    let config = status.config.normalized();
+    let mut lines = Vec::new();
+    let proxy_endpoint = status
+        .proxy_addr
+        .as_deref()
+        .filter(|addr| !addr.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| "127.0.0.1:auto".to_owned());
+    let return_endpoint = status
+        .return_port
+        .map(|port| format!("127.0.0.1:{port}"))
+        .unwrap_or_else(|| "127.0.0.1:auto".to_owned());
+
+    lines.push(SystemInjectDslLine {
+        directive: "LISTENER",
+        body: format!("{TAP_RETURN_LISTENER_NAME} ({return_endpoint})"),
+    });
+    lines.push(SystemInjectDslLine {
+        directive: "OUTBOUND",
+        body: format!("{TAP_PROXY_NAME} ({proxy_endpoint})"),
+    });
+    let upstream_label = match config.upstream_mode {
+        TapUpstreamMode::MihomoLoopback => "mihomo-loopback",
+        TapUpstreamMode::Direct => "direct",
+    };
+    lines.push(SystemInjectDslLine {
+        directive: "UPSTREAM",
+        body: format!("-> {upstream_label}"),
+    });
+    for rule in format_tap_dsl_rules(&config) {
+        lines.push(SystemInjectDslLine {
+            directive: "RULE #1",
+            body: rule.display_line(),
+        });
+    }
+    lines
+}
+
+fn render_inline_system_inject(
+    view: &MainView,
+    hairline: Hsla,
+    cx: &mut Context<MainView>,
+) -> AnyElement {
+    let lang = view.lang();
+    let mono = cx.theme().mono_font_family.clone();
+    let ts_settings = view.state.tailscale_settings().cloned().unwrap_or_default();
+    let ts_enabled = ts_settings.enabled;
+    let ts_lines = format_tailscale_inject_dsl(&ts_settings);
+
+    let tap_status = &view.state.tap_status;
+    let tap_running = tap_status.running;
+    let tap_config = tap_status.config.normalized();
+    let tap_configured = tap_config.scope_mode == TapScopeMode::AllHttp
+        || !tap_config.domains.is_empty()
+        || !tap_config.processes.is_empty();
+    let tap_lines = if tap_running || tap_configured {
+        format_tap_inject_dsl(tap_status)
+    } else {
+        Vec::new()
+    };
+
+    let (summary_badge, any_active) = system_inject_badge_summary(lang, ts_enabled, tap_running);
+    let header_status_color = if any_active {
+        cx.theme().success
+    } else {
+        cx.theme().muted_foreground
+    };
+
+    let ts_status_label = tr(
+        lang,
+        if ts_enabled {
+            "profiles.system_inject.status_active"
+        } else {
+            "profiles.system_inject.status_inactive"
+        },
+    );
+    let ts_status_color = if ts_enabled {
+        cx.theme().success
+    } else {
+        cx.theme().muted_foreground
+    };
+
+    let (tap_status_label, tap_status_color) = if tap_running {
+        (
+            tr(lang, "profiles.system_inject.status_active"),
+            cx.theme().success,
+        )
+    } else if tap_configured {
+        (
+            tr(lang, "profiles.system_inject.status_standby"),
+            cx.theme().chart_2,
+        )
+    } else {
+        (
+            tr(lang, "profiles.system_inject.status_inactive"),
+            cx.theme().muted_foreground,
+        )
+    };
+
+    v_flex()
+        .debug_selector(|| "profiles-inline-system-inject".into())
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .child(
+            h_flex()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(20.))
+                .py(px(10.))
+                .gap_3()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .bg(cx.theme().group_box)
+                .border_b_1()
+                .border_color(hairline)
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .truncate()
+                                .child(tr(lang, "profiles.system_inject.title")),
+                        )
+                        .child(tag_pill(tr(lang, "profiles.readonly"), false, cx))
+                        .child(status_pill(header_status_color, summary_badge, cx)),
+                ),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(20.))
+                .py(px(9.))
+                .gap_2()
+                .items_center()
+                .bg(appearance::well_background(cx))
+                .border_b_1()
+                .border_color(hairline)
+                .child(
+                    Icon::new(IconName::Info)
+                        .size(px(14.))
+                        .flex_shrink_0()
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr(lang, "profiles.system_inject.readonly_notice")),
+                ),
+        )
+        .child(
+            div()
+                .id("profiles-system-inject-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scrollbar()
+                .child(
+                    v_flex()
+                        .w_full()
+                        .p(px(20.))
+                        .gap_4()
+                        .child(render_system_inject_card(
+                            "system-inject-card-tailscale",
+                            tr(lang, "profiles.system_inject.tailscale_title"),
+                            ts_status_label,
+                            ts_status_color,
+                            None,
+                            &ts_lines,
+                            tr(lang, "profiles.system_inject.tailscale_inactive_desc"),
+                            Button::new("system-inject-open-tailscale")
+                                .debug_selector(|| "system-inject-open-tailscale".into())
+                                .outline()
+                                .xsmall()
+                                .icon(IconName::Settings2)
+                                .label(tr(lang, "profiles.system_inject.open_tailscale"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.navigate_to_settings_category(
+                                        crate::pages::settings::SettingsCategory::Network,
+                                        cx,
+                                    );
+                                }))
+                                .into_any_element(),
+                            hairline,
+                            &mono,
+                            cx,
+                        ))
+                        .child(render_system_inject_card(
+                            "system-inject-card-tap",
+                            tr(lang, "profiles.system_inject.tap_title"),
+                            tap_status_label,
+                            tap_status_color,
+                            (!tap_running && tap_configured)
+                                .then(|| tr(lang, "profiles.system_inject.tap_standby_note")),
+                            &tap_lines,
+                            tr(lang, "profiles.system_inject.tap_inactive_desc"),
+                            Button::new("system-inject-open-mitm")
+                                .debug_selector(|| "system-inject-open-mitm".into())
+                                .outline()
+                                .xsmall()
+                                .icon(IconName::Inspector)
+                                .label(tr(lang, "profiles.system_inject.open_mitm"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.mitm_page.update(cx, |page, cx| {
+                                        page.active_tab = MitmTab::Routing;
+                                        cx.notify();
+                                    });
+                                    this.navigate(Page::Mitm, cx);
+                                }))
+                                .into_any_element(),
+                            hairline,
+                            &mono,
+                            cx,
+                        )),
+                ),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_system_inject_card(
+    selector: &'static str,
+    title: &'static str,
+    status_label: &'static str,
+    status_color: Hsla,
+    standby_note: Option<&'static str>,
+    lines: &[SystemInjectDslLine],
+    empty_desc: &'static str,
+    action: AnyElement,
+    hairline: Hsla,
+    mono: &SharedString,
+    cx: &App,
+) -> impl IntoElement {
+    v_flex()
+        .debug_selector(move || selector.into())
+        .w_full()
+        .rounded(px(metrics::PANEL_RADIUS))
+        .border_1()
+        .border_color(hairline)
+        .bg(cx.theme().group_box)
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .w_full()
+                .px(px(14.))
+                .py(px(10.))
+                .gap_2()
+                .items_center()
+                .justify_between()
+                .border_b_1()
+                .border_color(hairline.opacity(0.75))
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_sm().font_semibold().child(title))
+                        .child(status_pill(status_color, status_label, cx)),
+                )
+                .child(action),
+        )
+        .when_some(standby_note, |card, note| {
+            card.child(
+                div()
+                    .w_full()
+                    .px(px(14.))
+                    .py(px(7.))
+                    .bg(appearance::well_background(cx))
+                    .border_b_1()
+                    .border_color(hairline.opacity(0.6))
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(note),
+            )
+        })
+        .child(if lines.is_empty() {
+            div()
+                .w_full()
+                .px(px(14.))
+                .py(px(14.))
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(empty_desc)
+                .into_any_element()
+        } else {
+            v_flex()
+                .w_full()
+                .px(px(14.))
+                .py(px(10.))
+                .gap_1p5()
+                .children(lines.iter().map(|line| {
+                    let directive_color = match line.directive {
+                        "LISTENER" => cx.theme().success,
+                        "OUTBOUND" => cx.theme().primary,
+                        "UPSTREAM" => cx.theme().chart_2,
+                        "RULE #1" => cx.theme().warning,
+                        _ => cx.theme().chart_2,
+                    };
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(directive_color.opacity(if cx.theme().is_dark() {
+                                    0.16
+                                } else {
+                                    0.11
+                                }))
+                                .font_family(mono.clone())
+                                .text_size(px(10.5))
+                                .font_semibold()
+                                .text_color(directive_color)
+                                .child(line.directive),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child(line.body.clone()),
+                        )
+                }))
+                .into_any_element()
+        })
 }

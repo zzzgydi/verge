@@ -1,4 +1,5 @@
 mod flows;
+pub(crate) mod routing;
 mod rules;
 mod scope;
 #[cfg(test)]
@@ -18,7 +19,7 @@ use gpui_kit::component::{
     alert::Alert,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{InputState, TextareaState},
+    input::{InputEvent, InputState, TextareaState},
     notification::Notification,
     scroll::ScrollableElement as _,
     v_flex,
@@ -32,9 +33,9 @@ use crate::i18n::{self, Lang, tr};
 use crate::tap::{
     self, TapBodyChunk, TapCertificateInfo, TapFlowDetail, TapFlowFilter, TapFlowSummary,
     TapPendingBreakpoint, TapRuleset, TapSettingsPatch, TapStatusResponse, TapStreamEvent,
-    TapWsFrame, client::TapClient,
+    TapUpstreamMode, TapWsFrame, client::TapClient,
 };
-use crate::ui::UiAction;
+use crate::ui::{CoreStatus, UiAction};
 use crate::view::MainView;
 
 pub(super) const MAX_FLOWS: usize = 500;
@@ -48,6 +49,7 @@ pub(crate) const MAX_STORAGE_MB: u32 = 10_240;
 pub enum MitmTab {
     #[default]
     Flows,
+    Routing,
     Rules,
     Scope,
 }
@@ -160,11 +162,15 @@ pub struct MitmPageState {
     rules_task: Option<Task<()>>,
 
     pub scope_mode: TapScopeMode,
+    pub scope_upstream_mode: TapUpstreamMode,
     pub scope_domains: Entity<TextareaState>,
     pub scope_processes: Entity<TextareaState>,
     pub scope_bypass: Entity<TextareaState>,
     pub scope_block_quic: bool,
     pub scope_storage_mb: Entity<InputState>,
+    pub routing_quick_target: Entity<InputState>,
+    pub(super) pending_routing_quick_add: bool,
+    _routing_quick_target_sub: Subscription,
     pub cert_info: Option<TapCertificateInfo>,
     scope_synced_config: Option<TapCaptureConfig>,
     last_notified_export: Option<String>,
@@ -245,6 +251,19 @@ impl MitmPageState {
                 .default_value("256")
                 .placeholder("16 – 10240")
         });
+        let routing_quick_target = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(lang, "mitm.routing.quick_add_placeholder"))
+        });
+        let routing_quick_target_sub = cx.subscribe_in(
+            &routing_quick_target,
+            window,
+            |state, _input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    state.pending_routing_quick_add = true;
+                    cx.notify();
+                }
+            },
+        );
 
         Self {
             active_tab: MitmTab::Flows,
@@ -319,11 +338,15 @@ impl MitmPageState {
             rules_task: None,
 
             scope_mode: TapScopeMode::Targeted,
+            scope_upstream_mode: TapUpstreamMode::default(),
             scope_domains,
             scope_processes,
             scope_bypass,
             scope_block_quic: true,
             scope_storage_mb,
+            routing_quick_target,
+            pending_routing_quick_add: false,
+            _routing_quick_target_sub: routing_quick_target_sub,
             cert_info: None,
             scope_synced_config: None,
             last_notified_export: None,
@@ -334,7 +357,7 @@ impl MitmPageState {
     }
 
     pub fn sync_placeholders(&self, lang: Lang, window: &mut Window, cx: &mut App) {
-        let single_inputs: [(Entity<InputState>, &'static str); 4] = [
+        let single_inputs: [(Entity<InputState>, &'static str); 5] = [
             (self.flow_search.clone(), "mitm.flows.search_placeholder"),
             (self.compose_url.clone(), "mitm.compose.url_placeholder"),
             (
@@ -344,6 +367,10 @@ impl MitmPageState {
             (
                 self.new_bp_pattern.clone(),
                 "mitm.rules.bp_pattern_placeholder",
+            ),
+            (
+                self.routing_quick_target.clone(),
+                "mitm.routing.quick_add_placeholder",
             ),
         ];
         for (input, key) in single_inputs {
@@ -488,6 +515,7 @@ impl MitmPageState {
         cx: &mut Context<Self>,
     ) {
         self.scope_mode = config.scope_mode;
+        self.scope_upstream_mode = config.upstream_mode;
         self.scope_block_quic = config.block_quic;
         let domains = format_line_list(&config.domains);
         let processes = format_line_list(&config.processes);
@@ -511,6 +539,7 @@ impl MitmPageState {
         };
         let config = TapCaptureConfig {
             scope_mode: self.scope_mode,
+            upstream_mode: self.scope_upstream_mode,
             domains: parse_line_list(&self.scope_domains.read(cx).value()),
             processes: parse_line_list(&self.scope_processes.read(cx).value()),
             bypass_hosts: parse_line_list(&self.scope_bypass.read(cx).value()),
@@ -1104,9 +1133,8 @@ impl MitmPageState {
                 .background_executor()
                 .spawn(async move {
                     client.patch_settings(&TapSettingsPatch {
-                        bypass_hosts: None,
                         paused: Some(target_paused),
-                        storage_mb: None,
+                        ..TapSettingsPatch::default()
                     })
                 })
                 .await;
@@ -1240,9 +1268,18 @@ impl MainView {
 }
 
 pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) -> AnyElement {
-    view.mitm_page.update(cx, |page, cx| {
+    let trigger_quick_add = view.mitm_page.update(cx, |page, cx| {
         page.flush_pending_editor_syncs(window, cx);
+        std::mem::take(&mut page.pending_routing_quick_add)
     });
+    if trigger_quick_add {
+        let entity = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let _ = entity.update(cx, |this, cx| {
+                routing::quick_add_target_domain(this, window, cx);
+            });
+        });
+    }
 
     let hairline = cx.theme().border;
     let running = view.state.tap_status.running;
@@ -1256,6 +1293,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
                 render_stopped_flows(view, cx)
             }
         }
+        MitmTab::Routing => routing::render(view, cx),
         MitmTab::Rules => {
             if running {
                 rules::render(view, cx)
@@ -1292,7 +1330,12 @@ fn render_topbar(
     window: &mut Window,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
-    const TABS: [MitmTab; 3] = [MitmTab::Flows, MitmTab::Rules, MitmTab::Scope];
+    const TABS: [MitmTab; 4] = [
+        MitmTab::Flows,
+        MitmTab::Routing,
+        MitmTab::Rules,
+        MitmTab::Scope,
+    ];
     let lang = view.lang();
     let tap_status = &view.state.tap_status;
     let running = tap_status.running;
@@ -1367,6 +1410,7 @@ fn render_topbar(
             let active = current_tab == tab;
             let (id, label) = match tab {
                 MitmTab::Flows => ("mitm-tab-flows", tr(lang, "mitm.tab.flows")),
+                MitmTab::Routing => ("mitm-tab-routing", tr(lang, "mitm.tab.routing")),
                 MitmTab::Rules => ("mitm-tab-rules", tr(lang, "mitm.tab.rules")),
                 MitmTab::Scope => ("mitm-tab-scope", tr(lang, "mitm.tab.scope")),
             };
@@ -1393,9 +1437,11 @@ fn render_topbar(
                         .font_medium()
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    let mut switched_to_routing = false;
                     this.mitm_page.update(cx, |page, cx| {
                         if page.active_tab != tab {
                             page.active_tab = tab;
+                            switched_to_routing = tab == MitmTab::Routing;
                             if tab == MitmTab::Rules
                                 && !page.rules_loaded
                                 && page.active_session.is_some()
@@ -1405,6 +1451,12 @@ fn render_topbar(
                             cx.notify();
                         }
                     });
+                    if switched_to_routing
+                        && this.state.rules.is_empty()
+                        && this.state.core_status == CoreStatus::Running
+                    {
+                        this.dispatch(UiAction::RefreshRules, cx);
+                    }
                 }))
         }));
 

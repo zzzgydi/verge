@@ -3,9 +3,14 @@ use std::collections::BTreeMap;
 use super::{
     FlowKindFilter, ca_trust_badge_key, filter_flows, format_body_for_display, format_duration_ms,
     format_headers_for_edit, format_line_list, parse_header_lines, parse_line_list,
+    routing::{
+        TapDslRuleKind, append_target_domain, find_overridden_rule, format_tap_dsl_rules,
+        remove_target_entry,
+    },
     validate_storage_mb,
 };
-use crate::tap::{TapFlowSummary, TapRuleHit};
+use crate::domain::{RuleEntry, TapCaptureConfig, TapScopeMode};
+use crate::tap::{TAP_PROXY_NAME, TapFlowSummary, TapRuleHit, TapUpstreamMode};
 
 fn sample_flow(
     id: i64,
@@ -222,4 +227,201 @@ fn ca_trust_badge_key_distinguishes_first_run_from_unknown() {
         "mitm.cert.unknown"
     );
     let _ = std::fs::remove_file(temp_cert);
+}
+
+#[test]
+fn format_tap_dsl_rules_targeted_loopback_and_direct() {
+    let empty = TapCaptureConfig::default();
+    assert!(format_tap_dsl_rules(&empty).is_empty());
+
+    let loopback = TapCaptureConfig {
+        scope_mode: TapScopeMode::Targeted,
+        upstream_mode: TapUpstreamMode::MihomoLoopback,
+        domains: vec![
+            "fxg.jinritemai.com".into(),
+            "*.example.com".into(),
+            ".internal.dev".into(),
+        ],
+        processes: vec!["curl".into()],
+        bypass_hosts: vec![],
+        block_quic: true,
+        storage_mb: 256,
+    };
+    let lines: Vec<String> = format_tap_dsl_rules(&loopback)
+        .into_iter()
+        .map(|rule| rule.display_line())
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            "UDP :443  ->  REJECT  [QUIC fallback]",
+            "DOMAIN fxg.jinritemai.com  ->  Verge-Tap  [!IN-NAME(verge-tap-return)]",
+            "DOMAIN-SUFFIX example.com  ->  Verge-Tap  [!IN-NAME(verge-tap-return)]",
+            "DOMAIN-SUFFIX internal.dev  ->  Verge-Tap  [!IN-NAME(verge-tap-return)]",
+            "PROCESS curl  ->  Verge-Tap  [!IN-NAME(verge-tap-return)]",
+        ]
+    );
+
+    let direct = TapCaptureConfig {
+        upstream_mode: TapUpstreamMode::Direct,
+        block_quic: false,
+        ..loopback
+    };
+    let direct_lines: Vec<String> = format_tap_dsl_rules(&direct)
+        .into_iter()
+        .map(|rule| rule.display_line())
+        .collect();
+    assert_eq!(
+        direct_lines,
+        vec![
+            "IN-NAME verge-tap-return  ->  DIRECT  [loop-safe direct]",
+            "DOMAIN fxg.jinritemai.com  ->  Verge-Tap  [!IN-NAME(verge-tap-return)]",
+            "DOMAIN-SUFFIX example.com  ->  Verge-Tap  [!IN-NAME(verge-tap-return)]",
+            "DOMAIN-SUFFIX internal.dev  ->  Verge-Tap  [!IN-NAME(verge-tap-return)]",
+            "PROCESS curl  ->  Verge-Tap  [!IN-NAME(verge-tap-return)]",
+        ]
+    );
+}
+
+#[test]
+fn format_tap_dsl_rules_all_http_with_and_without_bypass() {
+    let with_bypass = TapCaptureConfig {
+        scope_mode: TapScopeMode::AllHttp,
+        upstream_mode: TapUpstreamMode::MihomoLoopback,
+        bypass_hosts: vec!["*.apple.com".into()],
+        block_quic: true,
+        ..TapCaptureConfig::default()
+    };
+    let lines: Vec<String> = format_tap_dsl_rules(&with_bypass)
+        .into_iter()
+        .map(|rule| rule.display_line())
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            "UDP :443  ->  REJECT  [QUIC fallback]",
+            "TCP :443,:8443  ->  Verge-Tap  [!IN-NAME(verge-tap-return), !loopback, !bypass]",
+        ]
+    );
+
+    let direct_no_bypass = TapCaptureConfig {
+        scope_mode: TapScopeMode::AllHttp,
+        upstream_mode: TapUpstreamMode::Direct,
+        bypass_hosts: vec![],
+        block_quic: false,
+        ..TapCaptureConfig::default()
+    };
+    let direct_lines: Vec<String> = format_tap_dsl_rules(&direct_no_bypass)
+        .into_iter()
+        .map(|rule| rule.display_line())
+        .collect();
+    assert_eq!(
+        direct_lines,
+        vec![
+            "IN-NAME verge-tap-return  ->  DIRECT  [loop-safe direct]",
+            "TCP :443,:8443  ->  Verge-Tap  [!IN-NAME(verge-tap-return), !loopback]",
+        ]
+    );
+}
+
+#[test]
+fn find_overridden_rule_detects_domain_keyword_and_process_conflicts() {
+    let existing_rules = vec![
+        RuleEntry {
+            kind: "AND".into(),
+            payload: "((NOT,((IN-NAME,verge-tap-return))),(DOMAIN,fxg.jinritemai.com))".into(),
+            proxy: TAP_PROXY_NAME.into(),
+            size: 0,
+        },
+        RuleEntry {
+            kind: "DOMAIN-SUFFIX".into(),
+            payload: "jinritemai.com".into(),
+            proxy: "内网处理".into(),
+            size: 0,
+        },
+        RuleEntry {
+            kind: "DOMAIN-KEYWORD".into(),
+            payload: "openai".into(),
+            proxy: "AI-Proxy".into(),
+            size: 0,
+        },
+        RuleEntry {
+            kind: "PROCESS-NAME".into(),
+            payload: "curl".into(),
+            proxy: "DIRECT".into(),
+            size: 0,
+        },
+        RuleEntry {
+            kind: "MATCH".into(),
+            payload: String::new(),
+            proxy: "Auto".into(),
+            size: 0,
+        },
+    ];
+
+    let config = TapCaptureConfig {
+        scope_mode: TapScopeMode::Targeted,
+        domains: vec![
+            "fxg.jinritemai.com".into(),
+            "api.openai.com".into(),
+            "unmatched.example.org".into(),
+        ],
+        processes: vec!["curl".into()],
+        block_quic: false,
+        ..TapCaptureConfig::default()
+    };
+    let rules = format_tap_dsl_rules(&config);
+    assert_eq!(rules.len(), 4);
+
+    assert_eq!(
+        find_overridden_rule(&rules[0], &existing_rules)
+            .unwrap()
+            .display_summary(),
+        "DOMAIN-SUFFIX jinritemai.com -> 内网处理"
+    );
+    assert_eq!(
+        find_overridden_rule(&rules[1], &existing_rules)
+            .unwrap()
+            .display_summary(),
+        "DOMAIN-KEYWORD openai -> AI-Proxy"
+    );
+    assert_eq!(find_overridden_rule(&rules[2], &existing_rules), None);
+    assert_eq!(
+        find_overridden_rule(&rules[3], &existing_rules)
+            .unwrap()
+            .display_summary(),
+        "PROCESS-NAME curl -> DIRECT"
+    );
+}
+
+#[test]
+fn append_and_remove_target_helpers_validate_dedup_and_clean() {
+    let base = TapCaptureConfig {
+        domains: vec!["api.openai.com".into()],
+        processes: vec!["curl".into()],
+        ..TapCaptureConfig::default()
+    };
+
+    assert_eq!(append_target_domain(&base, "   ").unwrap(), None);
+    assert_eq!(append_target_domain(&base, "api.openai.com").unwrap(), None);
+    assert!(append_target_domain(&base, "bad,domain").is_err());
+
+    let added = append_target_domain(&base, "  fxg.jinritemai.com  ")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        added.domains,
+        vec!["api.openai.com".to_owned(), "fxg.jinritemai.com".to_owned()]
+    );
+
+    let after_domain_rm = remove_target_entry(&added, TapDslRuleKind::Domain, "api.openai.com");
+    assert_eq!(
+        after_domain_rm.domains,
+        vec!["fxg.jinritemai.com".to_owned()]
+    );
+    assert_eq!(after_domain_rm.processes, vec!["curl".to_owned()]);
+
+    let after_proc_rm = remove_target_entry(&after_domain_rm, TapDslRuleKind::Process, "curl");
+    assert!(after_proc_rm.processes.is_empty());
+    assert_eq!(after_proc_rm.domains, vec!["fxg.jinritemai.com".to_owned()]);
 }

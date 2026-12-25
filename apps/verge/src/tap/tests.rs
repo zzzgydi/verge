@@ -19,7 +19,7 @@ use super::{
     },
     types::{
         TapCaptureConfig, TapComposeRequest, TapFlowFilter, TapFlowSummary, TapScopeMode,
-        TapStreamEvent, merge_flows,
+        TapSettingsPatch, TapStreamEvent, TapUpstreamMode, merge_flows,
     },
 };
 
@@ -83,6 +83,7 @@ fn capture_config_validation_and_normalization() {
 
     let raw = TapCaptureConfig {
         scope_mode: TapScopeMode::Targeted,
+        upstream_mode: TapUpstreamMode::MihomoLoopback,
         domains: vec![
             "  *.example.com ".into(),
             "".into(),
@@ -514,9 +515,25 @@ fn live_verge_tapd_sidecar_handshake_status_flows_and_clean_stop() {
     let status = client.status().unwrap();
     assert!(status.running);
     assert!(!status.paused);
+    assert_eq!(status.upstream_kind, "explicit");
 
     let page = client.list_flows(&TapFlowFilter::default()).unwrap();
     assert!(page.flows.is_empty());
+
+    client
+        .patch_settings(&TapSettingsPatch {
+            paused: Some(true),
+            ..TapSettingsPatch::default()
+        })
+        .unwrap();
+    assert!(client.status().unwrap().paused);
+    client
+        .patch_settings(&TapSettingsPatch {
+            paused: Some(false),
+            ..TapSettingsPatch::default()
+        })
+        .unwrap();
+    assert!(!client.status().unwrap().paused);
 
     #[cfg(unix)]
     let pid = ready.pid;

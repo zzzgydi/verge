@@ -39,7 +39,7 @@ pub use rule_explain::{
 };
 mod mcp;
 pub use crate::tap::{
-    TapCaptureConfig, TapCommand, TapCommandOutput, TapScopeMode, TapSessionStatus,
+    TapCaptureConfig, TapCommand, TapCommandOutput, TapScopeMode, TapSessionStatus, TapUpstreamMode,
 };
 pub use mcp::{
     DEFAULT_MCP_PORT, MAX_AI_UNDO_SNAPSHOTS, MAX_MCP_PORT, MCP_AUDIT_LIMIT, MCP_SCOPE_READ,
