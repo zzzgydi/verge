@@ -1,8 +1,18 @@
 use std::collections::BTreeMap;
 
+use std::rc::Rc;
+
 use super::{
-    FlowKindFilter, ca_trust_badge_key, filter_flows, format_body_for_display, format_duration_ms,
-    format_headers_for_edit, format_line_list, parse_header_lines, parse_line_list,
+    FlowKindFilter, ca_trust_badge_key, filter_flows,
+    flows::{
+        BODY_PAGE_BYTES, BODY_PRETTY_PRINT_MAX_BYTES, BODY_PREVIEW_BYTES, BODY_PREVIEW_MAX_LINES,
+        FlowMethodFilter, FlowSort, FlowSortColumn, FlowSortDirection, FlowStatusFilter,
+        FlowsRevision, FlowsUiState, SPLIT_RATIO_DEFAULT, SPLIT_RATIO_MAX, SPLIT_RATIO_MIN,
+        build_body_preview, clamp_split_ratio, compute_body_page_ranges, filter_and_sort_indices,
+        split_ratio_from_pointer, truncate_body_preview,
+    },
+    format_body_for_display, format_duration_ms, format_headers_for_edit, format_line_list,
+    parse_header_lines, parse_line_list,
     routing::{
         TapDslRuleKind, append_target_domain, find_overridden_rule, format_tap_dsl_rules,
         remove_target_entry,
@@ -478,4 +488,372 @@ fn mitm_stopped_empty_state_is_optically_centered_and_scroll_safe_on_short_windo
         short_content.top() >= short_scroll.top(),
         "short viewport must not clip the top of stopped empty state: content={short_content:?}, scroll={short_scroll:?}"
     );
+}
+
+#[test]
+fn flows_method_and_status_filters_cycle_and_match_correctly() {
+    let mut method = FlowMethodFilter::All;
+    let mut method_cycle = Vec::new();
+    for _ in 0..7 {
+        method = method.next();
+        method_cycle.push(method);
+    }
+    assert_eq!(
+        method_cycle,
+        vec![
+            FlowMethodFilter::Get,
+            FlowMethodFilter::Post,
+            FlowMethodFilter::Put,
+            FlowMethodFilter::Delete,
+            FlowMethodFilter::Patch,
+            FlowMethodFilter::Ws,
+            FlowMethodFilter::All,
+        ]
+    );
+
+    let mut status = FlowStatusFilter::All;
+    let mut status_cycle = Vec::new();
+    for _ in 0..6 {
+        status = status.next();
+        status_cycle.push(status);
+    }
+    assert_eq!(
+        status_cycle,
+        vec![
+            FlowStatusFilter::S2xx,
+            FlowStatusFilter::S3xx,
+            FlowStatusFilter::S4xx,
+            FlowStatusFilter::S5xx,
+            FlowStatusFilter::Pending,
+            FlowStatusFilter::All,
+        ]
+    );
+
+    let f_get_200 = sample_flow(
+        1,
+        "GET",
+        "api.example.com",
+        "/v1/items",
+        200,
+        "application/json",
+    );
+    let f_post_302 = sample_flow(2, "POST", "api.example.com", "/v1/login", 302, "text/plain");
+    let f_put_404 = sample_flow(
+        3,
+        "PUT",
+        "api.example.com",
+        "/v1/items/9",
+        404,
+        "application/json",
+    );
+    let f_del_502 = sample_flow(
+        4,
+        "DELETE",
+        "api.example.com",
+        "/v1/items/9",
+        502,
+        "application/json",
+    );
+    let f_patch_pending = sample_flow(
+        5,
+        "PATCH",
+        "api.example.com",
+        "/v1/items/9",
+        0,
+        "application/json",
+    );
+    let mut f_ws = sample_flow(6, "GET", "ws.example.com", "/socket", 101, "");
+    f_ws.is_websocket = true;
+    f_ws.ws_frame_count = 3;
+
+    let flows = vec![
+        f_get_200,
+        f_post_302,
+        f_put_404,
+        f_del_502,
+        f_patch_pending,
+        f_ws,
+    ];
+
+    let ids = |m: FlowMethodFilter, s: FlowStatusFilter| -> Vec<i64> {
+        filter_and_sort_indices(&flows, FlowKindFilter::All, m, s, FlowSort::Default, "")
+            .into_iter()
+            .map(|ix| flows[ix].id)
+            .collect()
+    };
+
+    assert_eq!(
+        ids(FlowMethodFilter::Get, FlowStatusFilter::All),
+        vec![6, 1]
+    );
+    assert_eq!(ids(FlowMethodFilter::Post, FlowStatusFilter::All), vec![2]);
+    assert_eq!(ids(FlowMethodFilter::Put, FlowStatusFilter::All), vec![3]);
+    assert_eq!(
+        ids(FlowMethodFilter::Delete, FlowStatusFilter::All),
+        vec![4]
+    );
+    assert_eq!(ids(FlowMethodFilter::Patch, FlowStatusFilter::All), vec![5]);
+    assert_eq!(ids(FlowMethodFilter::Ws, FlowStatusFilter::All), vec![6]);
+
+    assert_eq!(ids(FlowMethodFilter::All, FlowStatusFilter::S2xx), vec![1]);
+    assert_eq!(ids(FlowMethodFilter::All, FlowStatusFilter::S3xx), vec![2]);
+    assert_eq!(ids(FlowMethodFilter::All, FlowStatusFilter::S4xx), vec![3]);
+    assert_eq!(ids(FlowMethodFilter::All, FlowStatusFilter::S5xx), vec![4]);
+    assert_eq!(
+        ids(FlowMethodFilter::All, FlowStatusFilter::Pending),
+        vec![5]
+    );
+
+    let mut ui = FlowsUiState::default();
+    assert!(!ui.has_extra_filter_or_sort());
+    ui.cycle_method_filter();
+    ui.cycle_status_filter();
+    ui.toggle_sort(FlowSortColumn::Duration);
+    assert!(ui.has_extra_filter_or_sort());
+    ui.reset_filters_and_sort();
+    assert!(!ui.has_extra_filter_or_sort());
+    assert_eq!(ui.method_filter, FlowMethodFilter::All);
+    assert_eq!(ui.status_filter, FlowStatusFilter::All);
+    assert_eq!(ui.sort, FlowSort::Default);
+}
+
+#[test]
+fn flows_column_sorting_toggles_desc_asc_default_and_caches_indices() {
+    let mut sort = FlowSort::Default;
+    sort = sort.toggle(FlowSortColumn::Duration);
+    assert_eq!(
+        sort,
+        FlowSort::By {
+            column: FlowSortColumn::Duration,
+            direction: FlowSortDirection::Desc,
+        }
+    );
+    sort = sort.toggle(FlowSortColumn::Duration);
+    assert_eq!(
+        sort,
+        FlowSort::By {
+            column: FlowSortColumn::Duration,
+            direction: FlowSortDirection::Asc,
+        }
+    );
+    sort = sort.toggle(FlowSortColumn::Duration);
+    assert_eq!(sort, FlowSort::Default);
+
+    // Switching to another column starts at Desc immediately.
+    let size_desc = FlowSort::By {
+        column: FlowSortColumn::Duration,
+        direction: FlowSortDirection::Asc,
+    }
+    .toggle(FlowSortColumn::Size);
+    assert_eq!(
+        size_desc,
+        FlowSort::By {
+            column: FlowSortColumn::Size,
+            direction: FlowSortDirection::Desc,
+        }
+    );
+
+    let mut f1 = sample_flow(10, "GET", "a.dev", "/1", 200, "application/json");
+    f1.duration_ms = 50;
+    f1.res_size = 500;
+    let mut f2 = sample_flow(20, "GET", "a.dev", "/2", 500, "application/json");
+    f2.duration_ms = 180;
+    f2.res_size = 100;
+    let mut f3 = sample_flow(30, "GET", "a.dev", "/3", 200, "application/json");
+    f3.duration_ms = 50;
+    f3.res_size = 9_000;
+    let flows = vec![f1, f2, f3];
+
+    let sorted_ids = |s: FlowSort| -> Vec<i64> {
+        filter_and_sort_indices(
+            &flows,
+            FlowKindFilter::All,
+            FlowMethodFilter::All,
+            FlowStatusFilter::All,
+            s,
+            "",
+        )
+        .into_iter()
+        .map(|ix| flows[ix].id)
+        .collect()
+    };
+
+    // Default: newest-first by id.
+    assert_eq!(sorted_ids(FlowSort::Default), vec![30, 20, 10]);
+
+    // Duration Desc/Asc with newest-first id tie-breaker on equal 50 ms rows.
+    assert_eq!(
+        sorted_ids(FlowSort::By {
+            column: FlowSortColumn::Duration,
+            direction: FlowSortDirection::Desc,
+        }),
+        vec![20, 30, 10]
+    );
+    assert_eq!(
+        sorted_ids(FlowSort::By {
+            column: FlowSortColumn::Duration,
+            direction: FlowSortDirection::Asc,
+        }),
+        vec![30, 10, 20]
+    );
+
+    // Size Desc/Asc.
+    assert_eq!(
+        sorted_ids(FlowSort::By {
+            column: FlowSortColumn::Size,
+            direction: FlowSortDirection::Desc,
+        }),
+        vec![30, 10, 20]
+    );
+    assert_eq!(
+        sorted_ids(FlowSort::By {
+            column: FlowSortColumn::Size,
+            direction: FlowSortDirection::Asc,
+        }),
+        vec![20, 10, 30]
+    );
+
+    // Status Desc/Asc with id tie-breaker on equal 200 rows.
+    assert_eq!(
+        sorted_ids(FlowSort::By {
+            column: FlowSortColumn::Status,
+            direction: FlowSortDirection::Desc,
+        }),
+        vec![20, 30, 10]
+    );
+    assert_eq!(
+        sorted_ids(FlowSort::By {
+            column: FlowSortColumn::Status,
+            direction: FlowSortDirection::Asc,
+        }),
+        vec![30, 10, 20]
+    );
+
+    // Cache hit returns the exact same Rc allocation on unchanged revision/filter/sort/query.
+    let mut ui = FlowsUiState::default();
+    let rev = FlowsRevision {
+        last_commit_seq: 30,
+        flow_count: flows.len(),
+        first_id: Some(10),
+        last_id: Some(30),
+        session_gen: 1,
+    };
+    let first = ui.sync_filtered_indices(&flows, rev, FlowKindFilter::All, "");
+    let second = ui.sync_filtered_indices(&flows, rev, FlowKindFilter::All, "");
+    assert!(Rc::ptr_eq(&first, &second));
+
+    ui.toggle_sort(FlowSortColumn::Size);
+    let third = ui.sync_filtered_indices(&flows, rev, FlowKindFilter::All, "");
+    assert!(!Rc::ptr_eq(&first, &third));
+    let third_ids: Vec<i64> = third.iter().map(|&ix| flows[ix].id).collect();
+    assert_eq!(third_ids, vec![30, 10, 20]);
+}
+
+#[test]
+fn body_preview_truncation_is_utf8_safe_and_skips_large_json_pretty_print() {
+    // 1. CJK + 4-byte emoji truncation at 8 KiB must never split a UTF-8 scalar.
+    let unit = "中🚀"; // 3 + 4 = 7 bytes per repetition (8192 is not divisible by 7).
+    let huge_utf8 = unit.repeat(2_000);
+    assert!(huge_utf8.len() > BODY_PREVIEW_BYTES);
+    let utf8_res = build_body_preview(&huge_utf8, "text/plain");
+    assert!(utf8_res.truncated);
+    assert!(!utf8_res.truncated_by_lines);
+    assert!(utf8_res.preview_bytes <= BODY_PREVIEW_BYTES);
+    assert!(utf8_res.preview_bytes > BODY_PREVIEW_BYTES - 7);
+    assert_eq!(utf8_res.preview.len(), utf8_res.preview_bytes);
+    assert!(huge_utf8.starts_with(&utf8_res.preview));
+
+    // 2. 120-line limit: exactly 120 lines stays intact; 121+ lines truncates at line 120.
+    let exact_120 = (1..=BODY_PREVIEW_MAX_LINES)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let exact_res = truncate_body_preview(&exact_120, BODY_PREVIEW_BYTES, BODY_PREVIEW_MAX_LINES);
+    assert!(!exact_res.2);
+    assert!(!exact_res.3);
+    assert_eq!(exact_res.0, exact_120);
+
+    let lines_125 = (1..=125)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    let line_res = truncate_body_preview(&lines_125, BODY_PREVIEW_BYTES, BODY_PREVIEW_MAX_LINES);
+    assert!(line_res.2);
+    assert!(line_res.3);
+    assert_eq!(line_res.0.lines().count(), BODY_PREVIEW_MAX_LINES);
+    assert!(line_res.0.ends_with("line 120"));
+
+    // 3. Small JSON (<= 64 KiB) is pretty-printed; large JSON (> 64 KiB) skips pretty-printing.
+    let small_json = r#"{"ok":true,"count":3}"#;
+    let small_res = build_body_preview(small_json, "application/json");
+    assert!(small_res.pretty_printed);
+    assert!(!small_res.pretty_print_skipped);
+    assert!(!small_res.truncated);
+    assert!(small_res.preview.contains('\n'));
+
+    let mut large_json = String::with_capacity(BODY_PRETTY_PRINT_MAX_BYTES + 4_096);
+    large_json.push_str(r#"{"payload":""#);
+    large_json.push_str(&"a".repeat(BODY_PRETTY_PRINT_MAX_BYTES + 1_024));
+    large_json.push_str(r#""}"#);
+    assert!(large_json.len() > BODY_PRETTY_PRINT_MAX_BYTES);
+    let large_res = build_body_preview(&large_json, "application/json");
+    assert!(!large_res.pretty_printed);
+    assert!(large_res.pretty_print_skipped);
+    assert!(large_res.truncated);
+    assert_eq!(large_res.formatted, large_json);
+    assert_eq!(large_res.preview_bytes, BODY_PREVIEW_BYTES);
+
+    // 4. Paginated 32 KiB slices cover the full body with valid UTF-8 boundaries.
+    let paged_source = format!("{}\n", "数据🚀abcdef".repeat(60)).repeat(160);
+    assert!(paged_source.len() > BODY_PAGE_BYTES * 2);
+    let ranges = compute_body_page_ranges(&paged_source, BODY_PAGE_BYTES);
+    assert!(ranges.len() >= 3);
+    let mut reconstructed = String::with_capacity(paged_source.len());
+    let mut cursor = 0usize;
+    for range in &ranges {
+        assert_eq!(range.start, cursor);
+        assert!(range.end > range.start);
+        assert!(range.len() <= BODY_PAGE_BYTES);
+        reconstructed.push_str(&paged_source[range.clone()]);
+        cursor = range.end;
+    }
+    assert_eq!(cursor, paged_source.len());
+    assert_eq!(reconstructed, paged_source);
+}
+
+#[test]
+fn flows_split_ratio_clamping_reset_and_full_width_toggle() {
+    assert!((clamp_split_ratio(0.10) - SPLIT_RATIO_MIN).abs() < f32::EPSILON);
+    assert!((clamp_split_ratio(0.95) - SPLIT_RATIO_MAX).abs() < f32::EPSILON);
+    assert!((clamp_split_ratio(0.50) - 0.50).abs() < f32::EPSILON);
+    assert!((clamp_split_ratio(f32::NAN) - SPLIT_RATIO_DEFAULT).abs() < f32::EPSILON);
+    assert!((clamp_split_ratio(f32::INFINITY) - SPLIT_RATIO_DEFAULT).abs() < f32::EPSILON);
+
+    assert_eq!(split_ratio_from_pointer(500.0, 100.0, 0.0), None);
+    assert_eq!(split_ratio_from_pointer(500.0, 100.0, f32::NAN), None);
+    assert!((split_ratio_from_pointer(600.0, 100.0, 1000.0).unwrap() - 0.50).abs() < f32::EPSILON);
+    assert!(
+        (split_ratio_from_pointer(50.0, 100.0, 1000.0).unwrap() - SPLIT_RATIO_MIN).abs()
+            < f32::EPSILON
+    );
+    assert!(
+        (split_ratio_from_pointer(1500.0, 100.0, 1000.0).unwrap() - SPLIT_RATIO_MAX).abs()
+            < f32::EPSILON
+    );
+
+    let mut ui = FlowsUiState::default();
+    assert!((ui.split_ratio - SPLIT_RATIO_DEFAULT).abs() < f32::EPSILON);
+    assert!(!ui.inspector_expanded);
+
+    ui.set_split_ratio(0.88);
+    assert!((ui.split_ratio - SPLIT_RATIO_MAX).abs() < f32::EPSILON);
+    ui.reset_split_ratio();
+    assert!((ui.split_ratio - SPLIT_RATIO_DEFAULT).abs() < f32::EPSILON);
+
+    ui.toggle_inspector_expanded();
+    assert!(ui.inspector_expanded);
+    ui.toggle_inspector_expanded();
+    assert!(!ui.inspector_expanded);
+    ui.set_inspector_expanded(true);
+    assert!(ui.inspector_expanded);
 }

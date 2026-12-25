@@ -101,6 +101,7 @@ pub struct MitmPageState {
     pub capture_count: i64,
 
     pub flows: Vec<TapFlowSummary>,
+    flows_ui: flows::FlowsUiState,
     pub flow_kind: FlowKindFilter,
     pub flow_search: Entity<InputState>,
     pub selected_flow_id: Option<i64>,
@@ -278,6 +279,7 @@ impl MitmPageState {
             capture_count: 0,
 
             flows: Vec::new(),
+            flows_ui: flows::FlowsUiState::default(),
             flow_kind: FlowKindFilter::All,
             flow_search,
             selected_flow_id: None,
@@ -581,6 +583,7 @@ impl MitmPageState {
         self.detail_loading = false;
         self.detail_error = None;
         self.reset_body_buffers();
+        self.flows_ui.reset_for_clear();
         self.ws_frames.clear();
         self.ws_next_after_seq = None;
         self.ws_loading = false;
@@ -831,6 +834,7 @@ impl MitmPageState {
                 self.ws_frames.clear();
                 self.ws_next_after_seq = None;
                 self.reset_body_buffers();
+                self.flows_ui.reset_for_clear();
                 cx.notify();
             }
             TapStreamEvent::Breakpoints { pending_count } => {
@@ -859,6 +863,7 @@ impl MitmPageState {
         self.res_body_truncated = false;
         self.res_body_loading = false;
         self.res_body_decode_error = None;
+        self.flows_ui.reset_body_caches();
     }
 
     pub fn select_flow(&mut self, flow_id: i64, cx: &mut Context<Self>) {
@@ -1179,6 +1184,7 @@ impl MitmPageState {
                     state.ws_frames.clear();
                     state.ws_next_after_seq = None;
                     state.reset_body_buffers();
+                    state.flows_ui.reset_for_clear();
                     cx.notify();
                 }
             });
@@ -1968,6 +1974,7 @@ pub(crate) fn flow_matches_query(flow: &TapFlowSummary, query_lower: &str) -> bo
         })
 }
 
+#[cfg(test)]
 pub(crate) fn filter_flows<'a>(
     flows: &'a [TapFlowSummary],
     kind: FlowKindFilter,
@@ -1980,6 +1987,7 @@ pub(crate) fn filter_flows<'a>(
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn format_body_for_display(raw: &str, content_type: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
