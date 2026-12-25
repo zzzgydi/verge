@@ -157,10 +157,6 @@ impl ConnectionPinCandidates {
 }
 
 impl PinRuleRequest {
-    pub fn is_global_scope(&self) -> bool {
-        is_builtin_rule_target(&self.target)
-    }
-
     pub fn build_rule(&self) -> Result<String, AppError> {
         let target = validate_rule_target(&self.target)?;
         match self.match_kind {
@@ -488,7 +484,7 @@ mod tests {
     }
 
     #[test]
-    fn classifies_builtin_targets_as_global_and_proxy_groups_as_profile_scoped() {
+    fn distinguishes_builtin_targets_from_proxy_groups_and_builds_rules() {
         for builtin in ["DIRECT", "direct", " Reject ", "REJECT-DROP", "pass"] {
             assert!(is_builtin_rule_target(builtin));
             let req = PinRuleRequest {
@@ -496,7 +492,10 @@ mod tests {
                 pattern: "220.197.30.67/32".into(),
                 target: builtin.into(),
             };
-            assert!(req.is_global_scope());
+            assert_eq!(
+                req.build_rule().unwrap(),
+                format!("IP-CIDR,220.197.30.67/32,{},no-resolve", builtin.trim())
+            );
         }
 
         for group in ["PROXY", "狗狗加速.com", "内网处理", "🔥ChatGPT"] {
@@ -506,7 +505,6 @@ mod tests {
                 pattern: "220.197.30.67/32".into(),
                 target: group.into(),
             };
-            assert!(!req.is_global_scope());
             assert_eq!(
                 req.build_rule().unwrap(),
                 format!("IP-CIDR,220.197.30.67/32,{group},no-resolve")

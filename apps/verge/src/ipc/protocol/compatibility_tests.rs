@@ -252,3 +252,87 @@ fn application_settings_without_tap_defaults_cleanly() {
     assert_eq!(decoded.tap, crate::domain::TapCaptureConfig::default());
     decoded.validate().unwrap();
 }
+
+#[test]
+fn initial_snapshot_and_pinned_rule_stay_backward_and_forward_compatible_for_profile_merge_v1() {
+    // Legacy daemon snapshot without profile-merge fields decodes cleanly with None defaults.
+    let legacy_snapshot = json!({
+        "capabilities": ["merge_preview", "pin_route"],
+        "profiles": [],
+        "selected_profile": null,
+        "application_settings": {
+            "settings": {},
+            "data_directory": "/tmp/verge"
+        },
+        "runtime_settings": null
+    });
+    let decoded_legacy: InitialSnapshot = serde_json::from_value(legacy_snapshot).unwrap();
+    assert_eq!(decoded_legacy.active_profile_merge_enabled, None);
+    assert_eq!(decoded_legacy.profile_merges_enabled, None);
+    assert!(
+        !decoded_legacy
+            .capabilities
+            .iter()
+            .any(|cap| cap == PROFILE_MERGE_V1)
+    );
+
+    // Newer daemon snapshot with profile_merge_v1 + optional fields + future metadata decodes cleanly.
+    let newer_snapshot = json!({
+        "capabilities": ["merge_preview", "pin_route", PROFILE_MERGE_V1],
+        "profiles": [],
+        "selected_profile": "dog1",
+        "application_settings": {
+            "settings": {},
+            "data_directory": "/tmp/verge"
+        },
+        "runtime_settings": null,
+        "active_profile_merge_enabled": true,
+        "profile_merges_enabled": ["dog1"],
+        "future_profile_merge_field": {"v": 2}
+    });
+    let decoded_newer: InitialSnapshot = serde_json::from_value(newer_snapshot).unwrap();
+    assert_eq!(decoded_newer.active_profile_merge_enabled, Some(true));
+    assert_eq!(
+        decoded_newer.profile_merges_enabled,
+        Some(vec![ProfileId::parse("dog1").unwrap()])
+    );
+    assert!(
+        decoded_newer
+            .capabilities
+            .iter()
+            .any(|cap| cap == PROFILE_MERGE_V1)
+    );
+
+    // PinnedRule decodes both legacy (no profile_id) and newer (with profile_id) wire payloads.
+    let legacy_pinned = json!({
+        "type": "pinned_rule",
+        "value": {"rule": "DOMAIN,example.com,DIRECT"}
+    });
+    let decoded_legacy_pin: crate::domain::AppCommandOutput =
+        serde_json::from_value(legacy_pinned).unwrap();
+    assert_eq!(
+        decoded_legacy_pin,
+        crate::domain::AppCommandOutput::PinnedRule {
+            rule: "DOMAIN,example.com,DIRECT".into(),
+            profile_id: None,
+        }
+    );
+
+    let newer_pinned = json!({
+        "type": "pinned_rule",
+        "value": {
+            "rule": "DOMAIN,example.com,DIRECT",
+            "profile_id": "dog1",
+            "future_extra": true
+        }
+    });
+    let decoded_newer_pin: crate::domain::AppCommandOutput =
+        serde_json::from_value(newer_pinned).unwrap();
+    assert_eq!(
+        decoded_newer_pin,
+        crate::domain::AppCommandOutput::PinnedRule {
+            rule: "DOMAIN,example.com,DIRECT".into(),
+            profile_id: Some(ProfileId::parse("dog1").unwrap()),
+        }
+    );
+}

@@ -467,6 +467,7 @@ fn pin_route_works_from_active_closed_and_details_and_dispatches_undo(cx: &mut T
                 crate::domain::AppCommandResult {
                     output: crate::domain::AppCommandOutput::PinnedRule {
                         rule: "DOMAIN-SUFFIX,github.com,DIRECT".into(),
+                        profile_id: None,
                     },
                     summary: "Pinned".into(),
                 },
@@ -2415,7 +2416,7 @@ fn connections_summary_strip_locks_height_when_toggling_pause(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
-fn pin_route_dialog_switches_scope_hint_between_global_and_profile(cx: &mut TestAppContext) {
+fn pin_route_dialog_always_shows_active_profile_merge_scope_hint(cx: &mut TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         cx.set_reduce_motion(true);
@@ -2468,14 +2469,14 @@ fn pin_route_dialog_switches_scope_hint_between_global_and_profile(cx: &mut Test
     cx.simulate_click(pin_btn.center(), Modifiers::default());
     cx.run_until_parked();
 
-    // Default target for a proxied connection is DIRECT -> global scope hint.
+    // Default target for a proxied connection is DIRECT -> always active-profile Profile Merge hint.
     assert!(
-        cx.debug_bounds("pin-route-scope-global").is_some(),
-        "DIRECT target must show global scope hint"
+        cx.debug_bounds("pin-route-scope-profile").is_some(),
+        "DIRECT target must show active-profile Profile Merge scope hint"
     );
-    assert!(cx.debug_bounds("pin-route-scope-profile").is_none());
+    assert!(cx.debug_bounds("pin-route-scope-global").is_none());
 
-    // Selecting a proxy group target flips dynamically to active-profile scope hint.
+    // Selecting a proxy group target keeps the active-profile Profile Merge scope hint.
     let group_btn = cx
         .debug_bounds("pin-route-target-2")
         .expect("proxy group target button must render");
@@ -2483,21 +2484,21 @@ fn pin_route_dialog_switches_scope_hint_between_global_and_profile(cx: &mut Test
     cx.run_until_parked();
     assert!(
         cx.debug_bounds("pin-route-scope-profile").is_some(),
-        "proxy group target must show active-profile scope hint"
+        "proxy group target must show active-profile Profile Merge scope hint"
     );
     assert!(cx.debug_bounds("pin-route-scope-global").is_none());
 
-    // Selecting REJECT flips back to global scope hint.
+    // Selecting REJECT also keeps the active-profile Profile Merge scope hint.
     let reject_btn = cx
         .debug_bounds("pin-route-target-1")
         .expect("REJECT target button must render");
     cx.simulate_click(reject_btn.center(), Modifiers::default());
     cx.run_until_parked();
     assert!(
-        cx.debug_bounds("pin-route-scope-global").is_some(),
-        "REJECT target must show global scope hint"
+        cx.debug_bounds("pin-route-scope-profile").is_some(),
+        "REJECT target must show active-profile Profile Merge scope hint"
     );
-    assert!(cx.debug_bounds("pin-route-scope-profile").is_none());
+    assert!(cx.debug_bounds("pin-route-scope-global").is_none());
 }
 
 #[gpui_kit::test]

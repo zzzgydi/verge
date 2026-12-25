@@ -455,9 +455,7 @@ pub fn run_delay_test(
     if !(MIN_DELAY_TIMEOUT_MS..=MAX_DELAY_TIMEOUT_MS).contains(&timeout_ms) {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
-            format!(
-                "timeout_ms must be between {MIN_DELAY_TIMEOUT_MS} and {MAX_DELAY_TIMEOUT_MS}"
-            ),
+            format!("timeout_ms must be between {MIN_DELAY_TIMEOUT_MS} and {MAX_DELAY_TIMEOUT_MS}"),
         ));
     }
     let io_timeout = Duration::from_millis(u64::from(timeout_ms).saturating_add(5_000))
@@ -557,7 +555,7 @@ pub fn run_add_rule(
     }
     let result = client.profile_write(AppCommand::PinConnectionRule { request })?;
     let rule = match result.output {
-        AppCommandOutput::PinnedRule { rule } => rule,
+        AppCommandOutput::PinnedRule { rule, .. } => rule,
         _ => built_rule,
     };
     Ok(AddRuleOutput {

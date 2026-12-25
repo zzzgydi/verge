@@ -29,6 +29,10 @@ pub use routing::{
     BUILTIN_RULE_TARGETS, ConnectionPinCandidates, PinMatchKind, PinRuleRequest,
     is_builtin_rule_target, rule_identity_key, suggest_domain_suffix, validate_rule_target,
 };
+
+/// Non-blocking informational marker included in `PinConnectionRule` / `PreviewPinConnectionRule`
+/// summaries when enabled JS scripts prepend rules ahead of the pinned rule after Profile Merge.
+pub const SCRIPT_PRECEDENCE_NOTE: &str = "note: enabled script prepended other rules ahead of it";
 mod automation;
 pub use automation::{
     MAX_NETWORK_SCENES, NetworkContext, NetworkSceneAction, NetworkSceneMatch, NetworkSceneRule,
@@ -239,6 +243,17 @@ pub enum AppCommand {
     UpdateMergeConfig {
         yaml: String,
     },
+    GetProfileMergeConfig {
+        id: ProfileId,
+    },
+    PreviewProfileMergeConfig {
+        id: ProfileId,
+        yaml: String,
+    },
+    UpdateProfileMergeConfig {
+        id: ProfileId,
+        yaml: String,
+    },
     PinConnectionRule {
         request: PinRuleRequest,
     },
@@ -413,6 +428,10 @@ pub enum AppCommandOutput {
     MergeConfigYaml {
         yaml: String,
     },
+    ProfileMergeConfigYaml {
+        id: ProfileId,
+        yaml: String,
+    },
     MergedProfileYaml {
         id: ProfileId,
         yaml: String,
@@ -420,6 +439,8 @@ pub enum AppCommandOutput {
     RuntimeConfigYaml(RuntimeConfigSnapshot),
     PinnedRule {
         rule: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<ProfileId>,
     },
     PinRulePreview {
         rule: String,
@@ -1155,7 +1176,9 @@ impl AppCommand {
             | Self::GetProfileScript { .. }
             | Self::PreviewProfileScript { .. }
             | Self::GetMergeConfig
+            | Self::GetProfileMergeConfig { .. }
             | Self::PreviewMergeConfig { .. }
+            | Self::PreviewProfileMergeConfig { .. }
             | Self::PreviewMergeDiff { .. }
             | Self::PreviewPinConnectionRule { .. }
             | Self::GetMergedProfileYaml { .. }
@@ -1175,6 +1198,7 @@ impl AppCommand {
             | Self::SetProfileScript { .. }
             | Self::UpdateProfileYaml { .. }
             | Self::UpdateMergeConfig { .. }
+            | Self::UpdateProfileMergeConfig { .. }
             | Self::PinConnectionRule { .. }
             | Self::UndoLastPinnedRule
             | Self::UpdateRemoteProfile { .. }
@@ -1322,6 +1346,27 @@ mod tests {
         );
         assert_eq!(
             AppCommand::UpdateMergeConfig {
+                yaml: "rules: []\n".into(),
+            }
+            .risk(),
+            CommandRisk::LowRiskWrite
+        );
+        let daily = ProfileId::parse("daily").unwrap();
+        assert_eq!(
+            AppCommand::GetProfileMergeConfig { id: daily.clone() }.risk(),
+            CommandRisk::ReadOnly
+        );
+        assert_eq!(
+            AppCommand::PreviewProfileMergeConfig {
+                id: daily.clone(),
+                yaml: "rules: []\n".into(),
+            }
+            .risk(),
+            CommandRisk::ReadOnly
+        );
+        assert_eq!(
+            AppCommand::UpdateProfileMergeConfig {
+                id: daily,
                 yaml: "rules: []\n".into(),
             }
             .risk(),

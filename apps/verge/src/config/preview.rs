@@ -38,6 +38,9 @@ impl FileProfileStore {
         for profile in self.list() {
             paths.push(PathBuf::from("profiles").join(format!("{}.yaml", profile.id.as_str())));
             paths.push(
+                PathBuf::from("profile-merges").join(format!("{}.yaml", profile.id.as_str())),
+            );
+            paths.push(
                 PathBuf::from("scripts").join(format!("profile-{}.json", profile.id.as_str())),
             );
         }
@@ -51,6 +54,7 @@ impl FileProfileStore {
             serde_json::to_vec(&(
                 &self.manifest,
                 &self.merge,
+                &self.profile_merges,
                 &self.network,
                 &self.internal_socket,
                 self.runtime_tun,

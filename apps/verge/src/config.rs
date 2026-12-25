@@ -328,16 +328,6 @@ pub fn remove_pinned_rule_identity(merge_yaml: &str, rule: &str) -> Result<Strin
     serde_yaml::to_string(&merge).map_err(storage_error)
 }
 
-fn validate_profile_pinned_merge(merge: &MergeConfig) -> Result<(), AppError> {
-    if merge.rules.iter().any(|entry| entry.key != "rules") {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "profile-scoped pinned rules may only modify 'rules'",
-        ));
-    }
-    Ok(())
-}
-
 const MAX_PREVIEW_CHANGE_BYTES: usize = 4096;
 
 pub(crate) fn is_sensitive_preview_key(key: &str) -> bool {
@@ -1345,6 +1335,7 @@ pub struct FileProfileStore {
     root: PathBuf,
     manifest: Manifest,
     merge: MergeConfig,
+    profile_merges: BTreeMap<String, MergeConfig>,
     network: Option<crate::domain::CoreNetworkSettings>,
     internal_socket: Option<PathBuf>,
     keychain_service: Option<String>,
@@ -1407,6 +1398,46 @@ impl FileProfileStore {
         } else {
             MergeConfig::default()
         };
+        let mut profile_merges = BTreeMap::new();
+        for profile in &manifest.profiles {
+            let merge_file = root
+                .join("profile-merges")
+                .join(format!("{}.yaml", profile.id.as_str()));
+            let legacy_pinned_file = root
+                .join("profile-pinned")
+                .join(format!("{}.yaml", profile.id.as_str()));
+            let mut profile_merge = if merge_file.exists() {
+                let content = fs::read_to_string(&merge_file).map_err(storage_error)?;
+                parse_merge_yaml(&content).map_err(|error| {
+                    AppError::new(
+                        ErrorCode::StorageFailed,
+                        format!("invalid profile merge config: {}", error.message),
+                    )
+                })?
+            } else {
+                MergeConfig::default()
+            };
+            if legacy_pinned_file.exists() {
+                match migrate_legacy_profile_pinned_into(
+                    &root,
+                    &merge_file,
+                    &legacy_pinned_file,
+                    &mut profile_merge,
+                ) {
+                    Ok(()) => {}
+                    Err(error) => {
+                        eprintln!(
+                            "warning: skipping legacy profile-pinned migration for '{}': {}",
+                            profile.id.as_str(),
+                            error.message
+                        );
+                    }
+                }
+            }
+            if !profile_merge.rules.is_empty() {
+                profile_merges.insert(profile.id.as_str().to_owned(), profile_merge);
+            }
+        }
         let network = network::load(&root, keychain_service.as_deref())?;
         let mut profile_instances = BTreeMap::new();
         let mut next_profile_instance = 0u64;
@@ -1421,6 +1452,7 @@ impl FileProfileStore {
             root,
             manifest,
             merge,
+            profile_merges,
             network,
             internal_socket: None,
             keychain_service,
@@ -1487,70 +1519,71 @@ impl FileProfileStore {
         Ok(())
     }
 
-    /// 读取单个配置的专属置顶分流规则（MergeConfig YAML 文本）。
-    pub fn profile_pinned_yaml(&self, id: &ProfileId) -> Result<String, AppError> {
-        self.require_profile(id)?;
-        let merge = self.load_profile_pinned(id)?.unwrap_or_default();
-        serde_yaml::to_string(&merge).map_err(storage_error)
+    /// 读取单个配置的专属覆写（Profile Merge）；未配置时返回空 MergeConfig。
+    pub fn profile_merge(&self, id: &ProfileId) -> MergeConfig {
+        self.profile_merges
+            .get(id.as_str())
+            .cloned()
+            .unwrap_or_default()
     }
 
-    /// 持久化单个配置的专属置顶分流规则；规则列表为空时清理磁盘文件。
-    pub fn set_profile_pinned_yaml(&mut self, id: &ProfileId, yaml: &str) -> Result<(), AppError> {
+    /// 判断单个配置是否启用了专属覆写（Profile Merge）。
+    pub fn profile_merge_enabled(&self, id: &ProfileId) -> bool {
+        self.profile_merges
+            .get(id.as_str())
+            .is_some_and(|merge| !merge.rules.is_empty())
+    }
+
+    /// 读取单个配置的专属覆写（Profile Merge）YAML 文本。
+    pub fn profile_merge_yaml(&self, id: &ProfileId) -> Result<String, AppError> {
         self.require_profile(id)?;
-        let merge = parse_merge_yaml(yaml)?;
-        validate_profile_pinned_merge(&merge)?;
-        let path = self.profile_pinned_path(id);
+        serde_yaml::to_string(&self.profile_merge(id)).map_err(storage_error)
+    }
+
+    /// 校验并原子持久化单个配置的专属覆写（Profile Merge）；规则列表为空时清理磁盘文件。
+    pub fn set_profile_merge(
+        &mut self,
+        id: &ProfileId,
+        merge: MergeConfig,
+    ) -> Result<(), AppError> {
+        self.require_profile(id)?;
+        merge.validate()?;
+        self.protect_compilation(id)?;
+        let path = self.profile_merge_path(id);
+        let key = id.as_str().to_owned();
         if merge.rules.is_empty() {
             match fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(storage_error(error)),
             }
+            self.profile_merges.remove(&key);
             return Ok(());
         }
-        fs::create_dir_all(self.root.join("profile-pinned")).map_err(storage_error)?;
+        fs::create_dir_all(self.root.join("profile-merges")).map_err(storage_error)?;
         let bytes = serde_yaml::to_string(&merge).map_err(storage_error)?;
-        atomic_write(&path, bytes.as_bytes()).map_err(storage_error)
-    }
-
-    fn load_profile_pinned(&self, id: &ProfileId) -> Result<Option<MergeConfig>, AppError> {
-        let path = self.profile_pinned_path(id);
-        let content = match fs::read_to_string(&path) {
-            Ok(content) => content,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(storage_error(error)),
-        };
-        let merge = parse_merge_yaml(&content).map_err(|error| {
-            AppError::new(
-                ErrorCode::StorageFailed,
-                format!("invalid profile pinned rules: {}", error.message),
-            )
-        })?;
-        validate_profile_pinned_merge(&merge).map_err(|error| {
-            AppError::new(
-                ErrorCode::StorageFailed,
-                format!("invalid profile pinned rules: {}", error.message),
-            )
-        })?;
-        if merge.rules.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(merge))
+        let previous = self.profile_merges.insert(key.clone(), merge);
+        if let Err(error) = atomic_write(&path, bytes.as_bytes()) {
+            match previous {
+                Some(prev) => {
+                    self.profile_merges.insert(key, prev);
+                }
+                None => {
+                    self.profile_merges.remove(&key);
+                }
+            }
+            return Err(storage_error(error));
         }
+        Ok(())
     }
 
-    fn apply_profile_pinned(
-        &self,
-        id: &ProfileId,
-        value: serde_yaml::Value,
-    ) -> Result<serde_yaml::Value, AppError> {
-        match self.load_profile_pinned(id)? {
-            Some(pinned) => apply_merge(&value, &pinned),
-            None => Ok(value),
-        }
+    /// 解析 YAML 并持久化单个配置的专属覆写（Profile Merge）。
+    pub fn set_profile_merge_yaml(&mut self, id: &ProfileId, yaml: &str) -> Result<(), AppError> {
+        let merge = parse_merge_yaml(yaml)?;
+        self.set_profile_merge(id, merge)
     }
 
-    /// 源配置 + merge 配置 → 合并后的配置(不含私有 controller 注入),供界面预览。
+    /// 源配置 → 全局覆写 → 配置覆写 → 全局脚本 → 配置脚本 → 网络/系统注入，供界面预览。
     pub fn merged_yaml(&self, id: &ProfileId) -> Result<String, AppError> {
         let value = self.effective_value(id)?;
         serde_yaml::to_string(&value).map_err(storage_error)
@@ -1558,47 +1591,59 @@ impl FileProfileStore {
 
     pub fn preview_merge(&self, id: &ProfileId, yaml: &str) -> Result<String, AppError> {
         let merge = parse_merge_yaml(yaml)?;
+        let profile_merge = self.profile_merge(id);
         let compiled = self
-            .compile(id, &self.yaml(id)?, &merge, CompileMode::MergePreview)?
+            .compile(
+                id,
+                &self.yaml(id)?,
+                &merge,
+                &profile_merge,
+                CompileMode::MergePreview,
+            )?
             .0;
-        let with_pinned = self.apply_profile_pinned(id, compiled)?;
-        let value = self.apply_network(with_pinned)?;
+        let value = self.apply_network(compiled)?;
         serde_yaml::to_string(&value).map_err(storage_error)
     }
 
-    /// 预览全局 Merge + 脚本编译结果（不含配置专属置顶规则），用于校验全局置顶规则未被脚本覆写。
-    pub(crate) fn preview_merge_before_profile_pinned(
+    /// 预览将候选 Profile Merge 应用到单个配置后的完整合并结果（不落盘）。
+    pub fn preview_profile_merge(&self, id: &ProfileId, yaml: &str) -> Result<String, AppError> {
+        Ok(self.preview_profile_merge_compiled(id, yaml)?.1)
+    }
+
+    /// 预览候选 Profile Merge：返回（脚本执行后/系统注入前的值，含网络与系统注入的最终 YAML）。
+    pub(crate) fn preview_profile_merge_compiled(
         &self,
         id: &ProfileId,
         yaml: &str,
-    ) -> Result<String, AppError> {
-        let merge = parse_merge_yaml(yaml)?;
-        let value = self.apply_network(
-            self.compile(id, &self.yaml(id)?, &merge, CompileMode::MergePreview)?
-                .0,
-        )?;
-        serde_yaml::to_string(&value).map_err(storage_error)
+    ) -> Result<(serde_yaml::Value, String), AppError> {
+        self.require_profile(id)?;
+        let profile_merge = parse_merge_yaml(yaml)?;
+        let post_script = self
+            .compile(
+                id,
+                &self.yaml(id)?,
+                &self.merge,
+                &profile_merge,
+                CompileMode::MergePreview,
+            )?
+            .0;
+        let value = self.apply_network(post_script.clone())?;
+        let rendered = serde_yaml::to_string(&value).map_err(storage_error)?;
+        Ok((post_script, rendered))
     }
 
-    /// 预览将候选专属置顶规则应用到单个配置后的合并结果（不落盘）。
-    pub fn preview_profile_pinned(
+    /// 计算脚本执行前的合并结果（Subscription Source → Global Merge → candidate Profile Merge）。
+    pub(crate) fn preview_profile_merge_pre_script(
         &self,
         id: &ProfileId,
-        pinned_yaml: &str,
-    ) -> Result<String, AppError> {
+        yaml: &str,
+    ) -> Result<serde_yaml::Value, AppError> {
         self.require_profile(id)?;
-        let pinned = parse_merge_yaml(pinned_yaml)?;
-        validate_profile_pinned_merge(&pinned)?;
-        let compiled = self
-            .compile(id, &self.yaml(id)?, &self.merge, CompileMode::MergePreview)?
-            .0;
-        let with_pinned = if pinned.rules.is_empty() {
-            compiled
-        } else {
-            apply_merge(&compiled, &pinned)?
-        };
-        let value = self.apply_network(with_pinned)?;
-        serde_yaml::to_string(&value).map_err(storage_error)
+        let profile_merge = parse_merge_yaml(yaml)?;
+        let source: serde_yaml::Value =
+            serde_yaml::from_str(&self.yaml(id)?).map_err(storage_error)?;
+        let after_global = apply_merge(&source, &self.merge)?;
+        apply_merge(&after_global, &profile_merge)
     }
 
     /// Enforce agent-connection restrictions on `UpdateMergeConfig`:
@@ -1626,11 +1671,13 @@ impl FileProfileStore {
         }
         for profile in self.list() {
             let current_value = self.effective_value(&profile.id)?;
+            let profile_merge = self.profile_merge(&profile.id);
             let next_value = self.apply_network(
                 self.compile(
                     &profile.id,
                     &self.yaml(&profile.id)?,
                     &next_merge,
+                    &profile_merge,
                     CompileMode::MergePreview,
                 )?
                 .0,
@@ -1642,6 +1689,59 @@ impl FileProfileStore {
                 &profile.name,
             )?;
         }
+        Ok(())
+    }
+
+    /// Enforce agent-connection restrictions on per-profile `Profile Merge` mutations
+    /// (including Agent `PinConnectionRule`, `PreviewPinConnectionRule`, and MCP `ProfileMergeConfig` undo):
+    /// blocks adding/modifying/removing non-allowlisted keys and verifies that effective protected
+    /// network/listener/DNS/TUN/inbound fields do not change even when JS scripts are enabled.
+    pub fn validate_agent_profile_merge_update(
+        &self,
+        id: &ProfileId,
+        yaml: &str,
+        action: &str,
+    ) -> Result<(), AppError> {
+        let profile = self
+            .list()
+            .iter()
+            .find(|p| &p.id == id)
+            .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Profile not found"))?;
+        let current_merge = self.profile_merge(id);
+        let next_merge = parse_merge_yaml(yaml)?;
+        let current_restricted: Vec<&MergeRule> = current_merge
+            .rules
+            .iter()
+            .filter(|rule| !AGENT_ALLOWED_MERGE_KEYS.contains(&rule.key.as_str()))
+            .collect();
+        let next_restricted: Vec<&MergeRule> = next_merge
+            .rules
+            .iter()
+            .filter(|rule| !AGENT_ALLOWED_MERGE_KEYS.contains(&rule.key.as_str()))
+            .collect();
+        if current_restricted != next_restricted {
+            return Err(AppError::new(
+                ErrorCode::PermissionDenied,
+                "agent profile merge writes may only add, modify, or remove safe routing/runtime keys; network, listener, DNS, TUN, and core settings are restricted",
+            ));
+        }
+        let current_value = self.effective_value_ephemeral(id)?;
+        let next_value = self.apply_network(
+            self.compile_ephemeral(id, &self.yaml(id)?, &self.merge, &next_merge, None)?
+                .0,
+        )?;
+        ensure_no_dangerous_inbound_keys_mutated(
+            &current_value,
+            &next_value,
+            action,
+            &profile.name,
+        )?;
+        ensure_protected_network_keys_unchanged(
+            &current_value,
+            &next_value,
+            action,
+            &profile.name,
+        )?;
         Ok(())
     }
 
@@ -1691,9 +1791,16 @@ impl FileProfileStore {
             .find(|p| &p.id == id)
             .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Profile not found"))?;
         let current_value = self.effective_value(id)?;
+        let profile_merge = self.profile_merge(id);
         let next_value = self.apply_network(
-            self.compile(id, next_yaml, &self.merge, CompileMode::MergePreview)?
-                .0,
+            self.compile(
+                id,
+                next_yaml,
+                &self.merge,
+                &profile_merge,
+                CompileMode::MergePreview,
+            )?
+            .0,
         )?;
         ensure_protected_network_keys_unchanged(
             &current_value,
@@ -1762,8 +1869,11 @@ impl FileProfileStore {
             &profile.name,
         )?;
         let before_effective = self.effective_value_ephemeral(id)?;
-        let after_effective =
-            self.apply_network(self.compile_ephemeral(id, next_yaml, &self.merge, None)?.0)?;
+        let profile_merge = self.profile_merge(id);
+        let after_effective = self.apply_network(
+            self.compile_ephemeral(id, next_yaml, &self.merge, &profile_merge, None)?
+                .0,
+        )?;
         ensure_no_dangerous_inbound_keys_mutated(
             &before_effective,
             &after_effective,
@@ -1820,12 +1930,14 @@ impl FileProfileStore {
         for profile in &affected {
             let before_effective = self.effective_value_ephemeral(&profile.id)?;
             let source_yaml = self.yaml(&profile.id)?;
+            let profile_merge = self.profile_merge(&profile.id);
             if !enabled && !script.trim().is_empty() {
                 // Validate candidate draft syntax and sandbox execution before touching active state.
                 self.compile_ephemeral(
                     &profile.id,
                     &source_yaml,
                     &self.merge,
+                    &profile_merge,
                     Some((scope, Some(script))),
                 )?;
             }
@@ -1834,6 +1946,7 @@ impl FileProfileStore {
                     &profile.id,
                     &source_yaml,
                     &self.merge,
+                    &profile_merge,
                     Some((scope, enabled.then_some(script))),
                 )?
                 .0,
@@ -1869,59 +1982,52 @@ impl FileProfileStore {
     ) -> Result<crate::domain::MergePreviewDiff, AppError> {
         let next_merge = parse_merge_yaml(yaml)?;
         let current_value = self.effective_value(id)?;
+        let profile_merge = self.profile_merge(id);
         let compiled = self
-            .compile(id, &self.yaml(id)?, &next_merge, CompileMode::MergePreview)?
+            .compile(
+                id,
+                &self.yaml(id)?,
+                &next_merge,
+                &profile_merge,
+                CompileMode::MergePreview,
+            )?
             .0;
-        let with_pinned = self.apply_profile_pinned(id, compiled)?;
-        let next_value = self.apply_network(with_pinned)?;
-        let current_map = current_value.as_mapping();
-        let next_map = next_value.as_mapping();
-        let mut keys: Vec<String> = Vec::new();
-        for map in [current_map, next_map].into_iter().flatten() {
-            for key in map.keys() {
-                if let Some(name) = key.as_str()
-                    && !keys.iter().any(|existing| existing == name)
-                {
-                    keys.push(name.to_owned());
-                }
-            }
-        }
-        keys.sort();
+        let next_value = self.apply_network(compiled)?;
+        Ok(build_redacted_merge_diff(
+            id,
+            &current_value,
+            &next_value,
+            secret,
+            extra_sensitive,
+        ))
+    }
 
-        let mut changed_keys = Vec::new();
-        let mut changes = Vec::new();
-        for key in keys {
-            let yaml_key = serde_yaml::Value::String(key.clone());
-            let before = current_map.and_then(|m| m.get(&yaml_key));
-            let after = next_map.and_then(|m| m.get(&yaml_key));
-            if before == after {
-                continue;
-            }
-            let change_kind = match (before, after) {
-                (None, Some(_)) => "added",
-                (Some(_), None) => "removed",
-                (Some(_), Some(_)) => "modified",
-                (None, None) => continue,
-            };
-            changed_keys.push(key.clone());
-            changes.push(crate::domain::MergeKeyChange {
-                before: before.map(|value| {
-                    render_redacted_preview_for_key(&key, value, secret, extra_sensitive)
-                }),
-                after: after.map(|value| {
-                    render_redacted_preview_for_key(&key, value, secret, extra_sensitive)
-                }),
-                key,
-                change_kind: change_kind.into(),
-            });
-        }
-        Ok(crate::domain::MergePreviewDiff {
-            profile_id: id.clone(),
-            changed_keys,
-            changes,
-            note: "Only modified top-level keys are shown; credential fields and provider URLs are redacted."
-                .into(),
-        })
+    pub fn preview_profile_merge_diff(
+        &self,
+        id: &ProfileId,
+        yaml: &str,
+        secret: &str,
+        extra_sensitive: &[&str],
+    ) -> Result<crate::domain::MergePreviewDiff, AppError> {
+        let next_profile_merge = parse_merge_yaml(yaml)?;
+        let current_value = self.effective_value(id)?;
+        let compiled = self
+            .compile(
+                id,
+                &self.yaml(id)?,
+                &self.merge,
+                &next_profile_merge,
+                CompileMode::MergePreview,
+            )?
+            .0;
+        let next_value = self.apply_network(compiled)?;
+        Ok(build_redacted_merge_diff(
+            id,
+            &current_value,
+            &next_value,
+            secret,
+            extra_sensitive,
+        ))
     }
 
     /// Preserve the proxy-group order declared by the selected source and Merge config.
@@ -2019,14 +2125,20 @@ impl FileProfileStore {
         })
     }
 
-    /// Source → Merge → enabled scripts → profile-scoped pinned rules → network overrides.
+    /// Subscription Source → Global Merge → Profile Merge → Global Script → Profile Script → System Inject / network overrides.
     pub(crate) fn effective_value(&self, id: &ProfileId) -> Result<serde_yaml::Value, AppError> {
         let source = self.yaml(id)?;
+        let profile_merge = self.profile_merge(id);
         let compiled = self
-            .compile(id, &source, &self.merge, CompileMode::Runtime)?
+            .compile(
+                id,
+                &source,
+                &self.merge,
+                &profile_merge,
+                CompileMode::Runtime,
+            )?
             .0;
-        let with_pinned = self.apply_profile_pinned(id, compiled)?;
-        self.apply_network(with_pinned)
+        self.apply_network(compiled)
     }
 
     pub fn materialize_runtime(
@@ -2036,11 +2148,17 @@ impl FileProfileStore {
         secret: &str,
     ) -> Result<PathBuf, AppError> {
         let source = self.yaml(id)?;
+        let profile_merge = self.profile_merge(id);
         let compiled = self
-            .compile(id, &source, &self.merge, CompileMode::Runtime)?
+            .compile(
+                id,
+                &source,
+                &self.merge,
+                &profile_merge,
+                CompileMode::Runtime,
+            )?
             .0;
-        let with_pinned = self.apply_profile_pinned(id, compiled)?;
-        let runtime = self.render_compiled_runtime(&with_pinned, controller, secret)?;
+        let runtime = self.render_compiled_runtime(&compiled, controller, secret)?;
         let path = self.root.join("runtime-config.yaml");
         atomic_write_private(&path, runtime.as_bytes()).map_err(storage_error)?;
         Ok(path)
@@ -2129,9 +2247,11 @@ impl FileProfileStore {
     ) -> Result<CandidateConfig, AppError> {
         self.require_profile(id)?;
         self.protect_compilation(id)?;
-        let compiled = self.compile(id, yaml, &self.merge, CompileMode::Runtime)?.0;
-        let with_pinned = self.apply_profile_pinned(id, compiled)?;
-        let runtime = self.render_compiled_runtime(&with_pinned, controller, secret)?;
+        let profile_merge = self.profile_merge(id);
+        let compiled = self
+            .compile(id, yaml, &self.merge, &profile_merge, CompileMode::Runtime)?
+            .0;
+        let runtime = self.render_compiled_runtime(&compiled, controller, secret)?;
         let path = self
             .root
             .join("candidates")
@@ -2199,12 +2319,17 @@ impl FileProfileStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(storage_error(error)),
         }
-        let pinned_path = self.profile_pinned_path(&profile.id);
-        match fs::remove_file(pinned_path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(storage_error(error)),
+        for leftover in [
+            self.profile_merge_path(&profile.id),
+            self.profile_pinned_path(&profile.id),
+        ] {
+            match fs::remove_file(leftover) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(storage_error(error)),
+            }
         }
+        self.profile_merges.remove(profile.id.as_str());
         atomic_write(&self.profile_path(&profile.id), yaml.as_bytes()).map_err(storage_error)?;
         let profile_id = profile.id.clone();
         let created_at = profile.updated_at;
@@ -2313,7 +2438,9 @@ impl FileProfileStore {
         }
         let _ = fs::remove_file(deleted_path);
         let _ = fs::remove_file(self.snapshot_path(id));
+        let _ = fs::remove_file(self.profile_merge_path(id));
         let _ = fs::remove_file(self.profile_pinned_path(id));
+        self.profile_merges.remove(id.as_str());
         let _ = fs::remove_file(
             self.root
                 .join("scripts")
@@ -2424,6 +2551,12 @@ impl FileProfileStore {
     fn snapshot_path(&self, id: &ProfileId) -> PathBuf {
         self.root
             .join("snapshots")
+            .join(format!("{}.yaml", id.as_str()))
+    }
+
+    fn profile_merge_path(&self, id: &ProfileId) -> PathBuf {
+        self.root
+            .join("profile-merges")
             .join(format!("{}.yaml", id.as_str()))
     }
 
@@ -2664,6 +2797,149 @@ fn validate_yaml(yaml: &str) -> Result<(), AppError> {
         ));
     }
     Ok(())
+}
+
+/// Idempotently absorb legacy `profile-pinned/<id>.yaml` rules into `profile-merges/<id>.yaml`.
+/// Deduplicates against existing rules/identities, persists `profile-merges/<id>.yaml` atomically
+/// before removing the legacy file, and returns an error instead of mutating `profile_merge` if
+/// the legacy file is corrupt or exceeds merge validation limits.
+fn migrate_legacy_profile_pinned_into(
+    root: &Path,
+    merge_file: &Path,
+    legacy_pinned_file: &Path,
+    profile_merge: &mut MergeConfig,
+) -> Result<(), AppError> {
+    let legacy_content = fs::read_to_string(legacy_pinned_file).map_err(storage_error)?;
+    let legacy_merge = parse_merge_yaml(&legacy_content)?;
+    if legacy_merge.rules.is_empty() {
+        let _ = fs::remove_file(legacy_pinned_file);
+        return Ok(());
+    }
+
+    let mut candidate = profile_merge.clone();
+    let mut existing_prepend_identities = std::collections::HashSet::new();
+    let mut existing_prepend_literals = std::collections::HashSet::new();
+    for entry in &candidate.rules {
+        if entry.key == "rules"
+            && let MergeOp::Prepend { items } = &entry.op
+        {
+            for item in items {
+                if let Some(raw) = item.as_str() {
+                    existing_prepend_literals.insert(raw.to_owned());
+                    if let Some(identity) = crate::domain::rule_identity_key(raw) {
+                        existing_prepend_identities.insert(identity);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut changed = false;
+    for legacy_rule in legacy_merge.rules {
+        if candidate.rules.contains(&legacy_rule) {
+            continue;
+        }
+        if legacy_rule.key == "rules"
+            && let MergeOp::Prepend { items } = legacy_rule.op
+        {
+            let filtered: Vec<serde_yaml::Value> = items
+                .into_iter()
+                .filter(|item| match item.as_str() {
+                    Some(raw) => {
+                        if existing_prepend_literals.contains(raw) {
+                            return false;
+                        }
+                        if let Some(identity) = crate::domain::rule_identity_key(raw)
+                            && existing_prepend_identities.contains(&identity)
+                        {
+                            return false;
+                        }
+                        existing_prepend_literals.insert(raw.to_owned());
+                        if let Some(identity) = crate::domain::rule_identity_key(raw) {
+                            existing_prepend_identities.insert(identity);
+                        }
+                        true
+                    }
+                    None => true,
+                })
+                .collect();
+            if !filtered.is_empty() {
+                candidate.rules.push(MergeRule {
+                    key: "rules".into(),
+                    op: MergeOp::Prepend { items: filtered },
+                });
+                changed = true;
+            }
+            continue;
+        }
+        candidate.rules.push(legacy_rule);
+        changed = true;
+    }
+
+    if changed {
+        candidate.validate()?;
+        fs::create_dir_all(root.join("profile-merges")).map_err(storage_error)?;
+        let bytes = serde_yaml::to_string(&candidate).map_err(storage_error)?;
+        atomic_write(merge_file, bytes.as_bytes()).map_err(storage_error)?;
+        *profile_merge = candidate;
+    }
+    let _ = fs::remove_file(legacy_pinned_file);
+    Ok(())
+}
+
+fn build_redacted_merge_diff(
+    id: &ProfileId,
+    current_value: &serde_yaml::Value,
+    next_value: &serde_yaml::Value,
+    secret: &str,
+    extra_sensitive: &[&str],
+) -> crate::domain::MergePreviewDiff {
+    let current_map = current_value.as_mapping();
+    let next_map = next_value.as_mapping();
+    let mut keys: Vec<String> = Vec::new();
+    for map in [current_map, next_map].into_iter().flatten() {
+        for key in map.keys() {
+            if let Some(name) = key.as_str()
+                && !keys.iter().any(|existing| existing == name)
+            {
+                keys.push(name.to_owned());
+            }
+        }
+    }
+    keys.sort();
+
+    let mut changed_keys = Vec::new();
+    let mut changes = Vec::new();
+    for key in keys {
+        let yaml_key = serde_yaml::Value::String(key.clone());
+        let before = current_map.and_then(|m| m.get(&yaml_key));
+        let after = next_map.and_then(|m| m.get(&yaml_key));
+        if before == after {
+            continue;
+        }
+        let change_kind = match (before, after) {
+            (None, Some(_)) => "added",
+            (Some(_), None) => "removed",
+            (Some(_), Some(_)) => "modified",
+            (None, None) => continue,
+        };
+        changed_keys.push(key.clone());
+        changes.push(crate::domain::MergeKeyChange {
+            before: before
+                .map(|value| render_redacted_preview_for_key(&key, value, secret, extra_sensitive)),
+            after: after
+                .map(|value| render_redacted_preview_for_key(&key, value, secret, extra_sensitive)),
+            key,
+            change_kind: change_kind.into(),
+        });
+    }
+    crate::domain::MergePreviewDiff {
+        profile_id: id.clone(),
+        changed_keys,
+        changes,
+        note: "Only modified top-level keys are shown; credential fields and provider URLs are redacted."
+            .into(),
+    }
 }
 
 fn render_runtime_yaml(
@@ -3780,11 +4056,13 @@ rules:
 
         let pinned_rule = "IP-CIDR,220.197.30.67/32,狗狗加速.com,no-resolve";
         let pinned_yaml =
-            upsert_pinned_rule(&store.profile_pinned_yaml(&active_id).unwrap(), pinned_rule)
+            upsert_pinned_rule(&store.profile_merge_yaml(&active_id).unwrap(), pinned_rule)
                 .unwrap();
         store
-            .set_profile_pinned_yaml(&active_id, &pinned_yaml)
+            .set_profile_merge_yaml(&active_id, &pinned_yaml)
             .unwrap();
+        assert!(store.profile_merge_enabled(&active_id));
+        assert!(!store.profile_merge_enabled(&other_id));
 
         // Active profile gets the rule at rules[0]; unrelated test_local stays untouched.
         let active_doc: serde_yaml::Value =
@@ -3795,7 +4073,7 @@ rules:
         assert_eq!(other_doc["rules"][0].as_str(), Some("MATCH,LOCAL_ONLY"));
         assert!(!store.merge_yaml().unwrap().contains("220.197.30.67"));
 
-        // Remote subscription refresh replaces raw YAML without losing profile-scoped pinned rules.
+        // Remote subscription refresh replaces raw YAML without losing Profile Merge rules.
         store
             .replace_yaml(
                 &active_id,
@@ -3811,23 +4089,258 @@ rules:
             Some("DOMAIN-SUFFIX,refreshed.example,狗狗加速.com")
         );
 
-        // Removing the same identity cleans up the pinned file cleanly.
+        // Removing the same identity cleans up the profile-merges file cleanly.
         let cleared = remove_pinned_rule_identity(
-            &store.profile_pinned_yaml(&active_id).unwrap(),
+            &store.profile_merge_yaml(&active_id).unwrap(),
             "IP-CIDR,220.197.30.67/32,DIRECT,no-resolve",
         )
         .unwrap();
-        store.set_profile_pinned_yaml(&active_id, &cleared).unwrap();
-        assert!(!directory.0.join("profile-pinned/dog1.yaml").exists());
+        store.set_profile_merge_yaml(&active_id, &cleared).unwrap();
+        assert!(!store.profile_merge_enabled(&active_id));
+        assert!(!directory.0.join("profile-merges/dog1.yaml").exists());
 
-        // Deleting a profile also removes its persisted profile-pinned file.
+        // Deleting a profile also removes its persisted profile-merges file.
         store
-            .set_profile_pinned_yaml(&active_id, &pinned_yaml)
+            .set_profile_merge_yaml(&active_id, &pinned_yaml)
             .unwrap();
-        assert!(directory.0.join("profile-pinned/dog1.yaml").exists());
+        assert!(directory.0.join("profile-merges/dog1.yaml").exists());
         store.select(&other_id).unwrap();
         store.delete(&active_id).unwrap();
-        assert!(!directory.0.join("profile-pinned/dog1.yaml").exists());
+        assert!(!directory.0.join("profile-merges/dog1.yaml").exists());
+    }
+
+    #[test]
+    fn symmetric_pipeline_orders_global_merge_profile_merge_global_script_profile_script_and_system_inject()
+     {
+        let directory = TestDir::new("symmetric-pipeline-order");
+        let mut store = FileProfileStore::open(&directory.0).unwrap();
+        let id = ProfileId::parse("main").unwrap();
+        store
+            .import(
+                Profile::new(
+                    id.clone(),
+                    "Main",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    100,
+                    None,
+                )
+                .unwrap(),
+                "mode: rule\nrules:\n  - DOMAIN,source.example,DIRECT\n  - MATCH,DIRECT\n",
+            )
+            .unwrap();
+        store.select(&id).unwrap();
+
+        // 1. Global Merge prepends global-merge rule.
+        store
+            .set_merge_yaml(
+                "rules:\n  - key: rules\n    op: prepend\n    items:\n      - DOMAIN,global-merge.example,DIRECT\n",
+            )
+            .unwrap();
+        // 2. Profile Merge prepends profile-merge rule (runs AFTER Global Merge, BEFORE scripts).
+        store
+            .set_profile_merge_yaml(
+                &id,
+                "rules:\n  - key: rules\n    op: prepend\n    items:\n      - DOMAIN,profile-merge.example,DIRECT\n",
+            )
+            .unwrap();
+        // 3. Global Script prepends global-script rule (runs AFTER Profile Merge).
+        let global_js = "function main(c) { c.rules.unshift('DOMAIN,global-script.example,DIRECT'); return c; }";
+        store
+            .set_script(
+                None,
+                &crate::script::ProfileScript {
+                    draft: global_js.into(),
+                    active: Some(global_js.into()),
+                },
+            )
+            .unwrap();
+        // 4. Profile Script prepends profile-script rule (runs AFTER Global Script).
+        let profile_js = "function main(c) { c.rules.unshift('DOMAIN,profile-script.example,DIRECT'); return c; }";
+        store
+            .set_script(
+                Some(&id),
+                &crate::script::ProfileScript {
+                    draft: profile_js.into(),
+                    active: Some(profile_js.into()),
+                },
+            )
+            .unwrap();
+        // 5. System Inject (Tailscale) prepends on top of everything.
+        let mut net = crate::domain::CoreNetworkSettings::default();
+        net.tailscale.enabled = true;
+        store.set_network_override(Some(net)).unwrap();
+
+        let pre_script = store
+            .preview_profile_merge_pre_script(&id, &store.profile_merge_yaml(&id).unwrap())
+            .unwrap();
+        let pre_rules: Vec<&str> = pre_script["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(serde_yaml::Value::as_str)
+            .collect();
+        assert_eq!(
+            pre_rules,
+            vec![
+                "DOMAIN,profile-merge.example,DIRECT",
+                "DOMAIN,global-merge.example,DIRECT",
+                "DOMAIN,source.example,DIRECT",
+                "MATCH,DIRECT",
+            ]
+        );
+
+        let compiled_doc: serde_yaml::Value =
+            serde_yaml::from_str(&store.merged_yaml(&id).unwrap()).unwrap();
+        let rules: Vec<&str> = compiled_doc["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(serde_yaml::Value::as_str)
+            .collect();
+        // Tailscale injects at the very top, followed by Profile Script -> Global Script -> Profile Merge -> Global Merge -> Source.
+        let tail_start = rules
+            .iter()
+            .position(|rule| *rule == "DOMAIN,profile-script.example,DIRECT")
+            .expect("profile-script rule must exist after system inject");
+        assert!(
+            tail_start > 0,
+            "Tailscale system inject must prepend ahead of script rules: {rules:?}"
+        );
+        assert_eq!(
+            &rules[tail_start..],
+            &[
+                "DOMAIN,profile-script.example,DIRECT",
+                "DOMAIN,global-script.example,DIRECT",
+                "DOMAIN,profile-merge.example,DIRECT",
+                "DOMAIN,global-merge.example,DIRECT",
+                "DOMAIN,source.example,DIRECT",
+                "MATCH,DIRECT",
+            ]
+        );
+    }
+
+    #[test]
+    fn open_migrates_legacy_profile_pinned_rules_into_profile_merges() {
+        let directory = TestDir::new("migrate-legacy-profile-pinned");
+        let id = ProfileId::parse("legacy").unwrap();
+        {
+            let mut store = FileProfileStore::open(&directory.0).unwrap();
+            store
+                .import(
+                    Profile::new(
+                        id.clone(),
+                        "Legacy",
+                        ProfileSource::Local,
+                        UpdatePolicy::Manual,
+                        100,
+                        None,
+                    )
+                    .unwrap(),
+                    "mode: rule\nrules:\n  - MATCH,DIRECT\n",
+                )
+                .unwrap();
+            store.select(&id).unwrap();
+        }
+        let legacy_dir = directory.0.join("profile-pinned");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(
+            legacy_dir.join("legacy.yaml"),
+            "rules:\n  - key: rules\n    op: prepend\n    items:\n      - DOMAIN,migrated.example,DIRECT\n",
+        )
+        .unwrap();
+
+        let reopened = FileProfileStore::open(&directory.0).unwrap();
+        assert!(reopened.profile_merge_enabled(&id));
+        assert!(directory.0.join("profile-merges/legacy.yaml").exists());
+        assert!(!directory.0.join("profile-pinned/legacy.yaml").exists());
+        let doc: serde_yaml::Value =
+            serde_yaml::from_str(&reopened.merged_yaml(&id).unwrap()).unwrap();
+        assert_eq!(
+            doc["rules"][0].as_str(),
+            Some("DOMAIN,migrated.example,DIRECT")
+        );
+
+        // Idempotency after crash before unlink: rewriting the same legacy file and reopening
+        // must NOT duplicate the rule and must cleanly delete the legacy file.
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(
+            legacy_dir.join("legacy.yaml"),
+            "rules:\n  - key: rules\n    op: prepend\n    items:\n      - DOMAIN,migrated.example,DIRECT\n",
+        )
+        .unwrap();
+        let reopened_again = FileProfileStore::open(&directory.0).unwrap();
+        assert!(!directory.0.join("profile-pinned/legacy.yaml").exists());
+        let migrated_merge = reopened_again.profile_merge(&id);
+        assert_eq!(migrated_merge.rules.len(), 1);
+        let doc2: serde_yaml::Value =
+            serde_yaml::from_str(&reopened_again.merged_yaml(&id).unwrap()).unwrap();
+        let rules: Vec<&str> = doc2["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(serde_yaml::Value::as_str)
+            .collect();
+        assert_eq!(
+            rules,
+            vec!["DOMAIN,migrated.example,DIRECT", "MATCH,DIRECT"]
+        );
+    }
+
+    #[test]
+    fn open_skips_corrupt_legacy_profile_pinned_file_without_aborting_startup() {
+        let directory = TestDir::new("corrupt-legacy-profile-pinned");
+        let active_id = ProfileId::parse("active").unwrap();
+        let inactive_id = ProfileId::parse("inactive").unwrap();
+        {
+            let mut store = FileProfileStore::open(&directory.0).unwrap();
+            store
+                .import(
+                    Profile::new(
+                        active_id.clone(),
+                        "Active",
+                        ProfileSource::Local,
+                        UpdatePolicy::Manual,
+                        100,
+                        None,
+                    )
+                    .unwrap(),
+                    "mode: rule\nrules:\n  - MATCH,DIRECT\n",
+                )
+                .unwrap();
+            store
+                .import(
+                    Profile::new(
+                        inactive_id.clone(),
+                        "Inactive",
+                        ProfileSource::Local,
+                        UpdatePolicy::Manual,
+                        101,
+                        None,
+                    )
+                    .unwrap(),
+                    "mode: rule\nrules:\n  - MATCH,DIRECT\n",
+                )
+                .unwrap();
+            store.select(&active_id).unwrap();
+        }
+        let legacy_dir = directory.0.join("profile-pinned");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        // Corrupt legacy file on inactive profile must NOT block store open.
+        fs::write(legacy_dir.join("inactive.yaml"), "rules: [{{broken yaml").unwrap();
+        // Valid legacy file on active profile still migrates cleanly.
+        fs::write(
+            legacy_dir.join("active.yaml"),
+            "rules:\n  - key: rules\n    op: prepend\n    items:\n      - DOMAIN,ok.example,DIRECT\n",
+        )
+        .unwrap();
+
+        let reopened = FileProfileStore::open(&directory.0)
+            .expect("corrupt legacy profile-pinned file must not abort FileProfileStore::open");
+        assert!(reopened.profile_merge_enabled(&active_id));
+        assert!(!reopened.profile_merge_enabled(&inactive_id));
+        assert!(!legacy_dir.join("active.yaml").exists());
+        assert!(legacy_dir.join("inactive.yaml").exists());
     }
 
     #[test]

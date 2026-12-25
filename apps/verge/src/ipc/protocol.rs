@@ -29,6 +29,7 @@ pub const AUTOMATION_V1: &str = "automation_v1";
 pub const CLI_MCP_V1: &str = "cli_mcp_v1";
 pub const MCP_HTTP_V1: &str = "mcp_http_v1";
 pub const TAP_MITM_V1: &str = "tap_mitm_v1";
+pub const PROFILE_MERGE_V1: &str = "profile_merge_v1";
 
 #[cfg(test)]
 mod compatibility_tests;
@@ -90,6 +91,10 @@ pub struct InitialSnapshot {
     #[serde(default)]
     pub active_profile_script_enabled: Option<bool>,
     #[serde(default)]
+    pub active_profile_merge_enabled: Option<bool>,
+    #[serde(default)]
+    pub profile_merges_enabled: Option<Vec<ProfileId>>,
+    #[serde(default)]
     pub traffic_history: Vec<TrafficEvent>,
     #[serde(default)]
     pub traffic_peak_up: u64,
@@ -118,6 +123,8 @@ impl Default for InitialSnapshot {
             runtime_settings: None,
             global_script_enabled: None,
             active_profile_script_enabled: None,
+            active_profile_merge_enabled: None,
+            profile_merges_enabled: None,
             traffic_history: Vec::new(),
             traffic_peak_up: 0,
             traffic_peak_down: 0,

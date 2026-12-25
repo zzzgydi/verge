@@ -1843,7 +1843,7 @@ pub(super) fn handle_task(
                     )?;
                     let AppCommandOutput::PinRulePreview {
                         rule,
-                        next_merge_yaml,
+                        next_merge_yaml: _,
                         profile_id,
                     } = res.output
                     else {
@@ -1856,19 +1856,21 @@ pub(super) fn handle_task(
                         .clone()
                         .or_else(|| backend.profiles.selected().cloned());
                     let preview_diff = if let Some(pid) = target_profile_id {
-                        let diff_res = backend.execute_profile_with_context(
-                            AppCommand::PreviewMergeDiff {
-                                id: pid,
-                                yaml: next_merge_yaml,
-                            },
-                            mcp_command_context(CommandRisk::ReadOnly),
+                        let current_profile_merge = backend.profiles.profile_merge_yaml(&pid)?;
+                        let raw_next_merge =
+                            crate::config::upsert_pinned_rule(&current_profile_merge, &rule)?;
+                        let sensitive = backend.sensitive_values();
+                        let refs: Vec<&str> = sensitive
+                            .iter()
+                            .filter(|v| !v.is_empty())
+                            .map(String::as_str)
+                            .collect();
+                        let diff = backend.profiles.preview_profile_merge_diff(
+                            &pid,
+                            &raw_next_merge,
+                            &backend.config.secret,
+                            &refs,
                         )?;
-                        let AppCommandOutput::MergePreviewDiff(diff) = diff_res.output else {
-                            return Err(AppError::new(
-                                ErrorCode::PlatformFailed,
-                                "unexpected output from redacted pin rule preview diff",
-                            ));
-                        };
                         Some(McpMergePreviewOutput {
                             profile_id: diff.profile_id.as_str().to_owned(),
                             changed_keys: diff.changed_keys,
@@ -1896,22 +1898,31 @@ pub(super) fn handle_task(
                     });
                 }
                 backend.mcp.shared_state().revalidate_write(&auth)?;
-                let previous_merge_yaml = backend.profiles.merge_yaml()?;
+                let selected = backend.profiles.selected().cloned().ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::InvalidInput,
+                        "no active profile selected; activate a profile before pinning a rule",
+                    )
+                })?;
+                let previous_merge_yaml = backend.profiles.profile_merge_yaml(&selected)?;
                 let res = execute_profile_write_via_pipeline(
                     backend,
                     AppCommand::PinConnectionRule { request },
                 )?;
                 let applied_rule = match res.output {
-                    AppCommandOutput::PinnedRule { rule } => rule,
+                    AppCommandOutput::PinnedRule { rule, .. } => rule,
                     _ => built_rule,
                 };
-                let after_fingerprint = compute_merge_config_fingerprint(backend)?;
+                let after_fingerprint =
+                    compute_profile_merge_config_fingerprint(backend, &selected)?;
+                let selected_id_str = selected.as_str().to_owned();
                 backend.mcp.shared_state().push_undo_snapshot(
-                    "merge_config",
-                    "global",
+                    "profile_merge_config",
+                    selected_id_str,
                     format!("Pinned rule {applied_rule}"),
                     after_fingerprint,
-                    McpUndoPayload::MergeConfig {
+                    McpUndoPayload::ProfileMergeConfig {
+                        profile_id: selected,
                         previous_merge_yaml,
                     },
                 );
@@ -4679,6 +4690,27 @@ fn handle_revert_last_change(
             )?;
             "Reverted global merge configuration".into()
         }
+        McpUndoPayload::ProfileMergeConfig {
+            profile_id,
+            previous_merge_yaml,
+        } => {
+            backend.profiles.validate_agent_profile_merge_update(
+                profile_id,
+                previous_merge_yaml,
+                "agent profile merge undo",
+            )?;
+            execute_profile_write_via_pipeline(
+                backend,
+                AppCommand::UpdateProfileMergeConfig {
+                    id: profile_id.clone(),
+                    yaml: previous_merge_yaml.clone(),
+                },
+            )?;
+            format!(
+                "Reverted profile merge configuration for '{}'",
+                profile_id.as_str()
+            )
+        }
         McpUndoPayload::NetworkSettings {
             previous_core,
             previous_system_proxy_enabled,
@@ -4941,6 +4973,17 @@ fn compute_merge_config_fingerprint(backend: &Backend) -> Result<String, AppErro
     sha256_json("merge_config:v1", &merge_yaml)
 }
 
+fn compute_profile_merge_config_fingerprint(
+    backend: &Backend,
+    profile_id: &ProfileId,
+) -> Result<String, AppError> {
+    let merge_yaml = backend.profiles.profile_merge_yaml(profile_id)?;
+    sha256_json(
+        "profile_merge_config:v1",
+        &(profile_id.as_str(), merge_yaml),
+    )
+}
+
 fn compute_network_settings_fingerprint(backend: &mut Backend) -> Result<String, AppError> {
     let core = backend.profiles.network_settings()?;
     let summary = current_network_settings_summary(backend)?;
@@ -5014,6 +5057,13 @@ fn compute_current_undo_target_fingerprint(
             compute_profile_meta_fingerprint(backend, &previous_profile.id)
         }
         McpUndoPayload::MergeConfig { .. } => compute_merge_config_fingerprint(backend).map(Some),
+        McpUndoPayload::ProfileMergeConfig { profile_id, .. } => {
+            match compute_profile_merge_config_fingerprint(backend, profile_id) {
+                Ok(fp) => Ok(Some(fp)),
+                Err(error) if error.code == ErrorCode::NotFound => Ok(None),
+                Err(error) => Err(error),
+            }
+        }
         McpUndoPayload::NetworkSettings { .. } => {
             compute_network_settings_fingerprint(backend).map(Some)
         }

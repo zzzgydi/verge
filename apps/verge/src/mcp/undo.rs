@@ -35,6 +35,10 @@ pub enum McpUndoPayload {
     MergeConfig {
         previous_merge_yaml: String,
     },
+    ProfileMergeConfig {
+        profile_id: ProfileId,
+        previous_merge_yaml: String,
+    },
     NetworkSettings {
         previous_core: CoreNetworkSettings,
         previous_system_proxy_enabled: bool,
@@ -101,6 +105,10 @@ impl McpUndoPayload {
             Self::MergeConfig {
                 previous_merge_yaml,
             } => previous_merge_yaml.len(),
+            Self::ProfileMergeConfig {
+                profile_id,
+                previous_merge_yaml,
+            } => profile_id.as_str().len() + previous_merge_yaml.len(),
             Self::NetworkSettings { previous_core, .. } => previous_core.dns_yaml.len() + 512,
             Self::SystemProxy {
                 previous_settings, ..

@@ -380,6 +380,15 @@ pub enum UiAction {
     SaveMergeConfig {
         yaml: String,
     },
+    LoadProfileMergeConfig(ProfileId),
+    SaveProfileMergeConfig {
+        id: ProfileId,
+        yaml: String,
+    },
+    PreviewProfileMergeConfig {
+        id: ProfileId,
+        yaml: String,
+    },
     PinConnectionRule(crate::domain::PinRuleRequest),
     UndoLastPinnedRule,
     LoadMergedYaml(ProfileId),
@@ -650,6 +659,22 @@ impl UiAction {
                 UiRequest::Profile(AppCommand::UpdateMergeConfig { yaml }),
                 UiRequest::Profile(AppCommand::GetMergeConfig),
             ],
+            Self::LoadProfileMergeConfig(id) => {
+                vec![UiRequest::Profile(AppCommand::GetProfileMergeConfig { id })]
+            }
+            Self::SaveProfileMergeConfig { id, yaml } => vec![
+                UiRequest::Profile(AppCommand::UpdateProfileMergeConfig {
+                    id: id.clone(),
+                    yaml,
+                }),
+                UiRequest::Profile(AppCommand::GetProfileMergeConfig { id }),
+            ],
+            Self::PreviewProfileMergeConfig { id, yaml } => {
+                vec![UiRequest::Profile(AppCommand::PreviewProfileMergeConfig {
+                    id,
+                    yaml,
+                })]
+            }
             Self::PinConnectionRule(request) => vec![
                 UiRequest::Profile(AppCommand::PinConnectionRule { request }),
                 UiRequest::Runtime(RuntimeCommand::ListRules),
@@ -798,8 +823,16 @@ pub struct UiState {
     pub merge_yaml: Option<String>,
     /// 全局 Merge 配置是否已加载并包含生效规则（`None` 表示尚未加载）。
     pub merge_config_enabled: Option<bool>,
+    /// 各配置专属覆写（Profile Merge）的启用状态缓存。
+    pub profile_merge_enabled: HashMap<ProfileId, bool>,
+    /// 各配置最近一次从守护进程确认的 Profile Merge YAML 权威内容。
+    pub authoritative_profile_merge: HashMap<ProfileId, String>,
+    /// 自编辑器加载后被外部写操作（如固定分流/撤销）变更过的配置集合。
+    pub profile_merge_externally_changed: HashSet<ProfileId>,
     /// 最近一次从连接页置顶的分流规则文本，用于展示撤销提示条。
     pub last_pinned_rule: Option<String>,
+    /// 最近一次置顶规则所属的配置 ID，确保撤销与状态刷新只影响目标配置。
+    pub last_pinned_profile: Option<ProfileId>,
     /// merge 增强后的合并结果预览(不含私有 controller 注入)。
     pub merged_yaml: Option<(ProfileId, String)>,
     pub runtime_settings: Option<RuntimeSettings>,
@@ -925,6 +958,10 @@ impl UiState {
         })
     }
 
+    pub fn profile_merge_enabled(&self, id: &ProfileId) -> Option<bool> {
+        self.profile_merge_enabled.get(id).copied()
+    }
+
     pub fn has_pending_refresh(&self, request: &UiRequest) -> bool {
         self.pending_refreshes
             .values()
@@ -993,6 +1030,7 @@ impl UiState {
                     | AppCommand::GetNetworkTestCache
                     | AppCommand::ListProfiles
                     | AppCommand::GetMergeConfig
+                    | AppCommand::GetProfileMergeConfig { .. }
             ) | UiRequest::Runtime(
                 RuntimeCommand::GetMode
                     | RuntimeCommand::GetNetworkSettings
@@ -1327,12 +1365,33 @@ impl UiState {
                     .map(|config| !config.rules.is_empty());
                 self.merge_yaml = Some(yaml);
             }
+            AppCommandOutput::ProfileMergeConfigYaml { id, yaml } => {
+                if let Ok(config) = crate::config::parse_merge_yaml(&yaml) {
+                    self.profile_merge_enabled
+                        .insert(id.clone(), !config.rules.is_empty());
+                }
+                self.profile_merge_externally_changed.remove(&id);
+                self.authoritative_profile_merge.insert(id, yaml);
+            }
             AppCommandOutput::MergedProfileYaml { id, yaml } => {
                 self.merged_yaml = Some((id, yaml));
             }
             AppCommandOutput::RuntimeConfigYaml(_) => {}
-            AppCommandOutput::PinnedRule { rule } => {
-                self.last_pinned_rule = Some(rule);
+            AppCommandOutput::PinnedRule { rule, profile_id } => {
+                if let Some(pid) = profile_id {
+                    self.profile_merge_enabled.insert(pid.clone(), true);
+                    self.profile_merge_externally_changed.insert(pid.clone());
+                    if self.selected_profile.as_ref() == Some(&pid) {
+                        self.last_pinned_rule = Some(rule);
+                        self.last_pinned_profile = Some(pid);
+                    }
+                } else {
+                    self.last_pinned_rule = Some(rule);
+                    self.last_pinned_profile = self.selected_profile.clone();
+                    if let Some(id) = self.selected_profile.clone() {
+                        self.profile_merge_externally_changed.insert(id);
+                    }
+                }
             }
             AppCommandOutput::RecentLogs(_)
             | AppCommandOutput::PinRulePreview { .. }
@@ -1350,6 +1409,10 @@ impl UiState {
                 // 才更新选中态，否则跟随读取失败时会出现“成功但界面未启用”。
                 if let AppCommand::SelectProfile { id } = request {
                     self.selected_profile = Some(id.clone());
+                    if self.last_pinned_profile.as_ref() != Some(id) {
+                        self.last_pinned_rule = None;
+                        self.last_pinned_profile = None;
+                    }
                     self.clear_all_delay_caches();
                 } else if matches!(
                     request,
@@ -1357,16 +1420,43 @@ impl UiState {
                 ) || matches!(
                     request,
                     AppCommand::UpdateProfileYaml { id, .. }
+                        | AppCommand::UpdateProfileMergeConfig { id, .. }
                         | AppCommand::UpdateRemoteProfile { id, .. }
                         if self.selected_profile.as_ref() == Some(id)
                 ) {
                     self.clear_all_delay_caches();
                 }
-                if matches!(
-                    request,
-                    AppCommand::UndoLastPinnedRule | AppCommand::UpdateMergeConfig { .. }
-                ) {
+                if let AppCommand::UpdateProfileMergeConfig { id, yaml } = request {
+                    if let Ok(config) = crate::config::parse_merge_yaml(yaml) {
+                        self.profile_merge_enabled
+                            .insert(id.clone(), !config.rules.is_empty());
+                    }
+                    self.profile_merge_externally_changed.remove(id);
+                    self.authoritative_profile_merge
+                        .insert(id.clone(), yaml.clone());
+                    if self.last_pinned_profile.as_ref() == Some(id)
+                        || (self.last_pinned_profile.is_none()
+                            && self.selected_profile.as_ref() == Some(id))
+                    {
+                        self.last_pinned_rule = None;
+                        self.last_pinned_profile = None;
+                    }
+                }
+                if let AppCommand::DeleteProfile { id } = request {
+                    self.profile_merge_enabled.remove(id);
+                    self.authoritative_profile_merge.remove(id);
+                    self.profile_merge_externally_changed.remove(id);
+                    if self.last_pinned_profile.as_ref() == Some(id) {
+                        self.last_pinned_rule = None;
+                        self.last_pinned_profile = None;
+                    }
+                }
+                if matches!(request, AppCommand::UndoLastPinnedRule) {
                     self.last_pinned_rule = None;
+                    if let Some(id) = self.last_pinned_profile.take() {
+                        self.profile_merge_enabled.remove(&id);
+                        self.profile_merge_externally_changed.insert(id);
+                    }
                 }
             }
         }
@@ -1742,9 +1832,11 @@ fn request_key(request: &UiRequest) -> &'static str {
         ) => "profile_script",
         UiRequest::Profile(AppCommand::UpdateProfileDetails { .. }) => "profile_write",
         UiRequest::Profile(AppCommand::GetMergeConfig) => "merge_config",
+        UiRequest::Profile(AppCommand::GetProfileMergeConfig { .. }) => "profile_merge_config",
         UiRequest::Profile(
             AppCommand::GetMergedProfileYaml { .. }
             | AppCommand::PreviewMergeConfig { .. }
+            | AppCommand::PreviewProfileMergeConfig { .. }
             | AppCommand::PreviewMergeDiff { .. },
         ) => "merged_yaml",
         UiRequest::Profile(AppCommand::GetRuntimeConfigYaml) => "runtime_config_yaml",
@@ -1759,6 +1851,7 @@ fn request_key(request: &UiRequest) -> &'static str {
             | AppCommand::SelectProfile { .. }
             | AppCommand::UpdateProfileYaml { .. }
             | AppCommand::UpdateMergeConfig { .. }
+            | AppCommand::UpdateProfileMergeConfig { .. }
             | AppCommand::PinConnectionRule { .. }
             | AppCommand::UndoLastPinnedRule
             | AppCommand::UpdateRemoteProfile { .. }
@@ -2481,6 +2574,72 @@ mod tests {
         );
         assert_eq!(state.merge_yaml.as_deref(), Some("rules: []\n"));
         assert_eq!(state.merged_yaml, Some((id, "mode: global\n".into())));
+    }
+
+    #[test]
+    fn pinned_rule_and_undo_update_only_matching_profile_merge_status() {
+        let mut state = UiState::default();
+        let prof_a = ProfileId::parse("prof_a").unwrap();
+        let prof_b = ProfileId::parse("prof_b").unwrap();
+        state.selected_profile = Some(prof_b.clone());
+        state.profile_merge_enabled.insert(prof_b.clone(), false);
+
+        // A late PinnedRule response for prof_a arriving after switching to prof_b must ONLY update
+        // prof_a and must NOT flip prof_b's status or show a banner under prof_b.
+        state.apply_profile(
+            &AppCommand::PinConnectionRule {
+                request: crate::domain::PinRuleRequest {
+                    match_kind: crate::domain::PinMatchKind::Domain,
+                    pattern: "a.example.com".into(),
+                    target: "DIRECT".into(),
+                },
+            },
+            AppCommandResult {
+                output: AppCommandOutput::PinnedRule {
+                    rule: "DOMAIN,a.example.com,DIRECT".into(),
+                    profile_id: Some(prof_a.clone()),
+                },
+                summary: "Pinned".into(),
+            },
+        );
+        assert_eq!(state.profile_merge_enabled(&prof_a), Some(true));
+        assert_eq!(state.profile_merge_enabled(&prof_b), Some(false));
+        assert_eq!(state.last_pinned_rule, None);
+
+        // Pinning while prof_a is selected records prof_a; undoing clears only prof_a without
+        // corrupting prof_b's status.
+        state.selected_profile = Some(prof_a.clone());
+        state.apply_profile(
+            &AppCommand::PinConnectionRule {
+                request: crate::domain::PinRuleRequest {
+                    match_kind: crate::domain::PinMatchKind::Domain,
+                    pattern: "a2.example.com".into(),
+                    target: "DIRECT".into(),
+                },
+            },
+            AppCommandResult {
+                output: AppCommandOutput::PinnedRule {
+                    rule: "DOMAIN,a2.example.com,DIRECT".into(),
+                    profile_id: Some(prof_a.clone()),
+                },
+                summary: "Pinned".into(),
+            },
+        );
+        assert_eq!(
+            state.last_pinned_rule.as_deref(),
+            Some("DOMAIN,a2.example.com,DIRECT")
+        );
+        assert_eq!(state.last_pinned_profile.as_ref(), Some(&prof_a));
+        state.apply_profile(
+            &AppCommand::UndoLastPinnedRule,
+            AppCommandResult {
+                output: AppCommandOutput::None,
+                summary: "Undone".into(),
+            },
+        );
+        assert_eq!(state.profile_merge_enabled(&prof_a), None);
+        assert_eq!(state.profile_merge_enabled(&prof_b), Some(false));
+        assert_eq!(state.last_pinned_rule, None);
     }
 
     #[test]

@@ -84,10 +84,12 @@ impl FileProfileStore {
                 ));
             }
         }
+        let profile_merge = self.profile_merge(id);
         let (value, logs) = self.compile(
             id,
             &self.yaml(id)?,
             &self.merge,
+            &profile_merge,
             CompileMode::ScriptPreview(scope, draft),
         )?;
         let yaml = serde_yaml::to_string(&self.apply_network(value)?).map_err(storage_error)?;
@@ -101,7 +103,11 @@ impl FileProfileStore {
         id: &ProfileId,
     ) -> Result<serde_yaml::Value, AppError> {
         let source = self.yaml(id)?;
-        self.apply_network(self.compile_ephemeral(id, &source, &self.merge, None)?.0)
+        let profile_merge = self.profile_merge(id);
+        self.apply_network(
+            self.compile_ephemeral(id, &source, &self.merge, &profile_merge, None)?
+                .0,
+        )
     }
 
     /// Ephemeral script compilation that reuses existing cache entries when present
@@ -110,11 +116,14 @@ impl FileProfileStore {
         &self,
         id: &ProfileId,
         source: &str,
-        merge: &MergeConfig,
+        global_merge: &MergeConfig,
+        profile_merge: &MergeConfig,
         override_script: Option<(Option<&ProfileId>, Option<&str>)>,
     ) -> Result<(serde_yaml::Value, Vec<String>), AppError> {
         let profile = &self.manifest.profiles[self.profile_index(id)?];
-        let value = apply_merge(&serde_yaml::from_str(source).map_err(storage_error)?, merge)?;
+        let parsed: serde_yaml::Value = serde_yaml::from_str(source).map_err(storage_error)?;
+        let after_global = apply_merge(&parsed, global_merge)?;
+        let value = apply_merge(&after_global, profile_merge)?;
         let mut scripts = Vec::new();
         for scope in [None, Some(id)] {
             let active = match override_script {
@@ -128,8 +137,15 @@ impl FileProfileStore {
         if scripts.is_empty() {
             return Ok((value, Vec::new()));
         }
-        let key = serde_json::to_vec(&("boa-0.22-api-1", source, merge, &scripts, &profile.name))
-            .map_err(storage_error)?;
+        let key = serde_json::to_vec(&(
+            "boa-0.22-api-1",
+            source,
+            global_merge,
+            profile_merge,
+            &scripts,
+            &profile.name,
+        ))
+        .map_err(storage_error)?;
         let hash = hex::encode(Sha256::digest(key));
         let directory = self.root.join("compiled").join(id.as_str());
         let cached = fs::read(directory.join(format!("{hash}.json"))).or_else(|e| {
@@ -173,10 +189,12 @@ impl FileProfileStore {
         }
         let profile = &self.manifest.profiles[self.profile_index(id)?];
         let source = self.yaml(id)?;
-        let merged = apply_merge(
+        let after_global = apply_merge(
             &serde_yaml::from_str(&source).map_err(storage_error)?,
             &self.merge,
         )?;
+        let profile_merge = self.profile_merge(id);
+        let merged = apply_merge(&after_global, &profile_merge)?;
         let mut current = redact_yaml_value(&merged);
         let mut logs = Vec::new();
         for layer_scope in [None, Some(id)] {
@@ -203,11 +221,14 @@ impl FileProfileStore {
         &self,
         id: &ProfileId,
         source: &str,
-        merge: &MergeConfig,
+        global_merge: &MergeConfig,
+        profile_merge: &MergeConfig,
         mode: CompileMode<'_>,
     ) -> Result<(serde_yaml::Value, Vec<String>), AppError> {
         let profile = &self.manifest.profiles[self.profile_index(id)?];
-        let value = apply_merge(&serde_yaml::from_str(source).map_err(storage_error)?, merge)?;
+        let parsed: serde_yaml::Value = serde_yaml::from_str(source).map_err(storage_error)?;
+        let after_global = apply_merge(&parsed, global_merge)?;
+        let value = apply_merge(&after_global, profile_merge)?;
         let mut scripts = Vec::new();
         for scope in [None, Some(id)] {
             let active = match mode {
@@ -223,8 +244,15 @@ impl FileProfileStore {
         if scripts.is_empty() {
             return Ok((value, Vec::new()));
         }
-        let key = serde_json::to_vec(&("boa-0.22-api-1", source, merge, &scripts, &profile.name))
-            .map_err(storage_error)?;
+        let key = serde_json::to_vec(&(
+            "boa-0.22-api-1",
+            source,
+            global_merge,
+            profile_merge,
+            &scripts,
+            &profile.name,
+        ))
+        .map_err(storage_error)?;
         let hash = hex::encode(Sha256::digest(key));
         let directory = self.root.join("compiled").join(id.as_str());
         let preview = !matches!(mode, CompileMode::Runtime);
@@ -297,10 +325,12 @@ impl FileProfileStore {
             return Ok(());
         }
         let source = self.yaml(id)?;
+        let profile_merge = self.profile_merge(id);
         let key = serde_json::to_vec(&(
             "boa-0.22-api-1",
             &source,
             &self.merge,
+            &profile_merge,
             &scripts,
             &profile.name,
         ))

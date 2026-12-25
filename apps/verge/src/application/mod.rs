@@ -1309,112 +1309,80 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         Ok(())
     }
 
-    /// 校验并置顶一条分流规则：
-    /// - 内置策略（DIRECT/REJECT/REJECT-DROP/PASS）写入全局 MergeConfig，对所有配置生效；
-    /// - 代理/策略组目标写入当前激活配置的专属置顶规则，仅对当前配置生效且订阅更新不丢失。
+    /// 校验并置顶一条分流规则：统一写入当前激活配置的 Profile Merge（`profile-merges/<id>.yaml`），
+    /// 在脚本执行前校验置顶优先级；若已启用的脚本在规则顶部追加了其它规则，仍正常保存重载并返回提示标记。
     pub fn pin_connection_rule(
         &mut self,
         request: &crate::domain::PinRuleRequest,
         now: i64,
-    ) -> Result<(String, String, String), CommandFailure> {
+    ) -> Result<(ProfileId, String, String, String, bool), CommandFailure> {
         let rule = request.build_rule().map_err(no_recovery)?;
-        match resolve_pin_target_scope(self.profiles, &request.target).map_err(no_recovery)? {
-            PinTargetScope::Global => {
-                let previous_yaml = self.profiles.merge_yaml().map_err(no_recovery)?;
-                let next_yaml = crate::config::upsert_pinned_rule(&previous_yaml, &rule)
-                    .map_err(no_recovery)?;
-                verify_pinned_rule_precedence(self.profiles, &next_yaml, &rule)
-                    .map_err(no_recovery)?;
-                let cleared_profile_pinned =
-                    if let Some(selected) = self.profiles.selected().cloned() {
-                        let prev_pinned = self
-                            .profiles
-                            .profile_pinned_yaml(&selected)
-                            .map_err(no_recovery)?;
-                        let next_pinned =
-                            crate::config::remove_pinned_rule_identity(&prev_pinned, &rule)
-                                .map_err(no_recovery)?;
-                        if next_pinned != prev_pinned {
-                            self.profiles
-                                .set_profile_pinned_yaml(&selected, &next_pinned)
-                                .map_err(no_recovery)?;
-                            Some((selected, prev_pinned))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                if let Err(failure) = self.update_merge_config(&next_yaml, now) {
-                    if let Some((pid, prev_pinned)) = cleared_profile_pinned {
-                        let _ = self.profiles.set_profile_pinned_yaml(&pid, &prev_pinned);
-                    }
-                    return Err(failure);
-                }
-                Ok((rule, previous_yaml, next_yaml))
-            }
-            PinTargetScope::ActiveProfile(selected) => {
-                let previous_yaml = self
-                    .profiles
-                    .profile_pinned_yaml(&selected)
-                    .map_err(no_recovery)?;
-                let next_yaml = crate::config::upsert_pinned_rule(&previous_yaml, &rule)
-                    .map_err(no_recovery)?;
-                verify_profile_pinned_rule_precedence(self.profiles, &selected, &next_yaml, &rule)
-                    .map_err(no_recovery)?;
-                self.update_profile_pinned_config(&selected, &next_yaml, now)?;
-                Ok((rule, previous_yaml, next_yaml))
-            }
-        }
+        let selected =
+            resolve_pin_target_profile(self.profiles, &request.target).map_err(no_recovery)?;
+        let previous_yaml = self
+            .profiles
+            .profile_merge_yaml(&selected)
+            .map_err(no_recovery)?;
+        let next_yaml =
+            crate::config::upsert_pinned_rule(&previous_yaml, &rule).map_err(no_recovery)?;
+        let check =
+            verify_profile_merge_pin_precedence(self.profiles, &selected, &next_yaml, &rule)
+                .map_err(no_recovery)?;
+        self.update_profile_merge_config(&selected, &next_yaml, now)?;
+        Ok((
+            selected,
+            rule,
+            previous_yaml,
+            next_yaml,
+            check.script_prepended_ahead,
+        ))
     }
 
-    /// 持久化单个配置的专属置顶分流规则；若该配置当前已激活则仅校验并热重载该配置，失败时自动回滚。
-    pub fn update_profile_pinned_config(
+    /// 持久化单个配置的专属覆写（Profile Merge）；始终用内核校验编译产物，
+    /// 若该配置当前已激活则热重载并健康检查，失败时自动回滚。
+    pub fn update_profile_merge_config(
         &mut self,
         id: &ProfileId,
         yaml: &str,
         _now: i64,
     ) -> Result<(), CommandFailure> {
-        let previous_yaml = self.profiles.profile_pinned_yaml(id).map_err(no_recovery)?;
+        let previous_yaml = self.profiles.profile_merge_yaml(id).map_err(no_recovery)?;
         self.profiles
-            .set_profile_pinned_yaml(id, yaml)
+            .set_profile_merge_yaml(id, yaml)
             .map_err(no_recovery)?;
-        let Some(selected) = self.profiles.selected().cloned() else {
-            return Ok(());
-        };
-        if selected != *id {
-            return Ok(());
-        }
         let source = self
             .profiles
-            .yaml(&selected)
-            .map_err(|cause| self.restore_profile_pinned(cause, id, &previous_yaml))?;
+            .yaml(id)
+            .map_err(|cause| self.restore_profile_merge(cause, id, &previous_yaml))?;
         let candidate = match &self.runtime_credentials {
             Some(credentials) => self.profiles.prepare_runtime_candidate(
-                &selected,
+                id,
                 &source,
                 credentials.controller,
                 &credentials.secret,
             ),
-            None => self.profiles.prepare_merge_candidate(&selected),
+            None => self.profiles.prepare_merge_candidate(id),
         }
-        .map_err(|cause| self.restore_profile_pinned(cause, id, &previous_yaml))?;
+        .map_err(|cause| self.restore_profile_merge(cause, id, &previous_yaml))?;
         if let Err(cause) = self.core.validate_candidate(candidate.path()) {
-            return Err(self.restore_profile_pinned(cause, id, &previous_yaml));
+            return Err(self.restore_profile_merge(cause, id, &previous_yaml));
+        }
+        if self.profiles.selected() != Some(id) {
+            return Ok(());
         }
         let active_path = self
-            .active_path(&selected)
-            .map_err(|cause| self.restore_profile_pinned(cause, id, &previous_yaml))?;
+            .active_path(id)
+            .map_err(|cause| self.restore_profile_merge(cause, id, &previous_yaml))?;
         if let Err(cause) = self.core.apply_config(&active_path) {
-            return Err(self.recover_profile_pinned(cause, &selected, &previous_yaml));
+            return Err(self.recover_profile_merge(cause, id, &previous_yaml));
         }
         if let Err(cause) = self.core.health() {
-            return Err(self.recover_profile_pinned(cause, &selected, &previous_yaml));
+            return Err(self.recover_profile_merge(cause, id, &previous_yaml));
         }
         Ok(())
     }
 
-    fn restore_profile_pinned(
+    fn restore_profile_merge(
         &mut self,
         cause: AppError,
         id: &ProfileId,
@@ -1422,13 +1390,13 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
     ) -> CommandFailure {
         let recovery = self
             .profiles
-            .set_profile_pinned_yaml(id, previous_yaml)
+            .set_profile_merge_yaml(id, previous_yaml)
             .map(|()| RecoveryStatus::Restored)
             .unwrap_or_else(|error| RecoveryStatus::Failed { error });
         CommandFailure { cause, recovery }
     }
 
-    fn recover_profile_pinned(
+    fn recover_profile_merge(
         &mut self,
         cause: AppError,
         selected: &ProfileId,
@@ -1436,7 +1404,7 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
     ) -> CommandFailure {
         let recovery = self
             .profiles
-            .set_profile_pinned_yaml(selected, previous_yaml)
+            .set_profile_merge_yaml(selected, previous_yaml)
             .and_then(|()| {
                 let path = self.active_path(selected)?;
                 self.core.apply_config(&path)?;
@@ -2460,6 +2428,10 @@ impl<'a, C: CoreControl> ProfileCommandHandler<'a, C> {
             AppCommand::GetMergeConfig => AppCommandOutput::MergeConfigYaml {
                 yaml: self.profiles.merge_yaml().map_err(no_recovery)?,
             },
+            AppCommand::GetProfileMergeConfig { id } => AppCommandOutput::ProfileMergeConfigYaml {
+                yaml: self.profiles.profile_merge_yaml(&id).map_err(no_recovery)?,
+                id,
+            },
             AppCommand::PreviewMergeConfig { id, yaml } => AppCommandOutput::MergedProfileYaml {
                 yaml: self
                     .profiles
@@ -2467,6 +2439,15 @@ impl<'a, C: CoreControl> ProfileCommandHandler<'a, C> {
                     .map_err(no_recovery)?,
                 id,
             },
+            AppCommand::PreviewProfileMergeConfig { id, yaml } => {
+                AppCommandOutput::MergedProfileYaml {
+                    yaml: self
+                        .profiles
+                        .preview_profile_merge(&id, &yaml)
+                        .map_err(no_recovery)?,
+                    id,
+                }
+            }
             AppCommand::PreviewMergeDiff { id, yaml } => AppCommandOutput::MergePreviewDiff(
                 self.profiles
                     .preview_merge_diff(&id, &yaml, "", &[])
@@ -2474,49 +2455,37 @@ impl<'a, C: CoreControl> ProfileCommandHandler<'a, C> {
             ),
             AppCommand::PreviewPinConnectionRule { request } => {
                 let rule = request.build_rule().map_err(no_recovery)?;
-                match resolve_pin_target_scope(self.profiles, &request.target)
-                    .map_err(no_recovery)?
-                {
-                    PinTargetScope::Global => {
-                        let current_merge = self.profiles.merge_yaml().map_err(no_recovery)?;
-                        let next_merge_yaml =
-                            crate::config::upsert_pinned_rule(&current_merge, &rule)
-                                .map_err(no_recovery)?;
-                        verify_pinned_rule_precedence(self.profiles, &next_merge_yaml, &rule)
-                            .map_err(no_recovery)?;
-                        for profile in self.profiles.list() {
-                            self.profiles
-                                .preview_merge(&profile.id, &next_merge_yaml)
-                                .map_err(no_recovery)?;
-                        }
-                        AppCommandOutput::PinRulePreview {
-                            rule,
-                            next_merge_yaml,
-                            profile_id: self.profiles.selected().cloned(),
-                        }
-                    }
-                    PinTargetScope::ActiveProfile(selected) => {
-                        let current_pinned = self
-                            .profiles
-                            .profile_pinned_yaml(&selected)
-                            .map_err(no_recovery)?;
-                        let next_pinned_yaml =
-                            crate::config::upsert_pinned_rule(&current_pinned, &rule)
-                                .map_err(no_recovery)?;
-                        verify_profile_pinned_rule_precedence(
-                            self.profiles,
-                            &selected,
-                            &next_pinned_yaml,
-                            &rule,
-                        )
-                        .map_err(no_recovery)?;
-                        AppCommandOutput::PinRulePreview {
-                            rule,
-                            next_merge_yaml: next_pinned_yaml,
-                            profile_id: Some(selected),
-                        }
-                    }
-                }
+                let selected = resolve_pin_target_profile(self.profiles, &request.target)
+                    .map_err(no_recovery)?;
+                let current_merge = self
+                    .profiles
+                    .profile_merge_yaml(&selected)
+                    .map_err(no_recovery)?;
+                let next_merge_yaml = crate::config::upsert_pinned_rule(&current_merge, &rule)
+                    .map_err(no_recovery)?;
+                let check = verify_profile_merge_pin_precedence(
+                    self.profiles,
+                    &selected,
+                    &next_merge_yaml,
+                    &rule,
+                )
+                .map_err(no_recovery)?;
+                let summary = if check.script_prepended_ahead {
+                    format!(
+                        "Dry-run succeeded; active profile merge was not modified ({})",
+                        crate::domain::SCRIPT_PRECEDENCE_NOTE
+                    )
+                } else {
+                    "Dry-run succeeded; active profile merge was not modified".into()
+                };
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::PinRulePreview {
+                        rule,
+                        next_merge_yaml,
+                        profile_id: Some(selected),
+                    },
+                    summary,
+                });
             }
             AppCommand::GetMergedProfileYaml { id } => AppCommandOutput::MergedProfileYaml {
                 yaml: self.profiles.merged_yaml(&id).map_err(no_recovery)?,
@@ -2528,9 +2497,28 @@ impl<'a, C: CoreControl> ProfileCommandHandler<'a, C> {
                 self.config().update_merge_config(&yaml, now)?;
                 AppCommandOutput::None
             }
+            AppCommand::UpdateProfileMergeConfig { id, yaml } => {
+                self.config().update_profile_merge_config(&id, &yaml, now)?;
+                AppCommandOutput::None
+            }
             AppCommand::PinConnectionRule { request } => {
-                let (rule, _, _) = self.config().pin_connection_rule(&request, now)?;
-                AppCommandOutput::PinnedRule { rule }
+                let (selected, rule, _, _, script_prepended_ahead) =
+                    self.config().pin_connection_rule(&request, now)?;
+                let summary = if script_prepended_ahead {
+                    format!(
+                        "Pinned connection rule to active profile merge ({})",
+                        crate::domain::SCRIPT_PRECEDENCE_NOTE
+                    )
+                } else {
+                    "Pinned connection rule to active profile merge".into()
+                };
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::PinnedRule {
+                        rule,
+                        profile_id: Some(selected),
+                    },
+                    summary,
+                });
             }
             AppCommand::UndoLastPinnedRule => {
                 return Err(no_recovery(AppError::new(
@@ -2593,36 +2581,38 @@ pub(crate) fn yaml_has_proxy_target(yaml: &str, target: &str) -> bool {
     false
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum PinTargetScope {
-    /// Built-in target (`DIRECT`, `REJECT`, `REJECT-DROP`, `PASS`): persists in global Merge.
-    Global,
-    /// Proxy/group target defined in the active profile: persists in that profile's pinned rules.
-    ActiveProfile(ProfileId),
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PinPrecedenceCheck {
+    /// True when an enabled Global Script or Profile Script prepended or reordered rules ahead of
+    /// the newly pinned rule in the post-script compiled YAML. This is a soft informational warning
+    /// and never blocks saving.
+    pub script_prepended_ahead: bool,
 }
 
-/// Resolve whether a pinned rule belongs in global Merge (built-in policy) or the currently active
-/// profile (proxy/group target validated solely against the active profile).
-pub(crate) fn resolve_pin_target_scope(
+/// Resolve and validate the target profile for `PinConnectionRule`.
+/// All pinned rules (both built-in policies like `DIRECT`/`REJECT` and proxy groups) are written to
+/// the currently active profile's Profile Merge (`profile-merges/<id>.yaml`) and validated solely
+/// against the active profile.
+pub(crate) fn resolve_pin_target_profile(
     profiles: &FileProfileStore,
     target: &str,
-) -> Result<PinTargetScope, AppError> {
+) -> Result<ProfileId, AppError> {
     let target = crate::domain::validate_rule_target(target)?;
-    if crate::domain::is_builtin_rule_target(&target) {
-        return Ok(PinTargetScope::Global);
-    }
     if profiles.list().is_empty() {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
-            format!("unknown proxy target '{target}'; no profiles imported"),
+            "no profiles imported; import and select a profile before pinning a rule",
         ));
     }
     let selected = profiles.selected().cloned().ok_or_else(|| {
         AppError::new(
             ErrorCode::InvalidInput,
-            format!("no active profile selected for proxy target '{target}'"),
+            "no active profile selected; activate a profile before pinning a rule",
         )
     })?;
+    if crate::domain::is_builtin_rule_target(&target) {
+        return Ok(selected);
+    }
     let profile = profiles
         .list()
         .iter()
@@ -2638,51 +2628,41 @@ pub(crate) fn resolve_pin_target_scope(
             ),
         ));
     }
-    Ok(PinTargetScope::ActiveProfile(selected))
+    Ok(selected)
 }
 
-/// Ensure the compiled active profile keeps a newly pinned global rule at `rules[0]` after scripts.
-pub(crate) fn verify_pinned_rule_precedence(
-    profiles: &FileProfileStore,
-    next_merge_yaml: &str,
-    expected_rule: &str,
-) -> Result<(), AppError> {
-    let Some(selected) = profiles.selected() else {
-        return Ok(());
-    };
-    let compiled = profiles.preview_merge_before_profile_pinned(selected, next_merge_yaml)?;
-    verify_compiled_top_rule(&compiled, expected_rule)
-}
-
-/// Ensure the compiled target profile keeps a newly pinned profile-scoped rule at `rules[0]`.
-pub(crate) fn verify_profile_pinned_rule_precedence(
+/// Verify top precedence BEFORE scripts (`Subscription Source -> Global Merge -> Profile Merge`),
+/// compile the full post-script preview to validate script execution, and return a non-blocking
+/// warning flag if enabled scripts prepended other rules ahead of `expected_rule`.
+pub(crate) fn verify_profile_merge_pin_precedence(
     profiles: &FileProfileStore,
     id: &ProfileId,
-    next_pinned_yaml: &str,
+    next_profile_merge_yaml: &str,
     expected_rule: &str,
-) -> Result<(), AppError> {
-    let compiled = profiles.preview_profile_pinned(id, next_pinned_yaml)?;
-    verify_compiled_top_rule(&compiled, expected_rule)
-}
-
-fn verify_compiled_top_rule(compiled: &str, expected_rule: &str) -> Result<(), AppError> {
-    let doc: serde_yaml::Value = serde_yaml::from_str(compiled).map_err(|error| {
-        AppError::new(
-            ErrorCode::ValidationFailed,
-            format!("failed to inspect compiled profile rules: {error}"),
-        )
-    })?;
-    let top_rule = doc["rules"]
-        .as_sequence()
-        .and_then(|rules| rules.first())
-        .and_then(serde_yaml::Value::as_str);
-    if top_rule != Some(expected_rule) {
+) -> Result<PinPrecedenceCheck, AppError> {
+    let pre_script = profiles.preview_profile_merge_pre_script(id, next_profile_merge_yaml)?;
+    if first_rule(&pre_script) != Some(expected_rule) {
         return Err(AppError::new(
             ErrorCode::Conflict,
-            "pinned rule did not take top precedence in compiled configuration; check enabled profile scripts",
+            "pinned rule did not take top precedence in pre-script merged configuration",
         ));
     }
-    Ok(())
+    let (post_script, _rendered) =
+        profiles.preview_profile_merge_compiled(id, next_profile_merge_yaml)?;
+    let has_enabled_script =
+        profiles.script(None)?.active.is_some() || profiles.script(Some(id))?.active.is_some();
+    let script_prepended_ahead =
+        has_enabled_script && first_rule(&post_script) != Some(expected_rule);
+    Ok(PinPrecedenceCheck {
+        script_prepended_ahead,
+    })
+}
+
+fn first_rule(doc: &serde_yaml::Value) -> Option<&str> {
+    doc["rules"]
+        .as_sequence()
+        .and_then(|rules| rules.first())
+        .and_then(serde_yaml::Value::as_str)
 }
 
 #[cfg(test)]
@@ -3673,7 +3653,7 @@ mod tests {
             .unwrap();
         store.select(&id).unwrap();
         let mut core = FakeCore::default();
-        let (rule, previous_yaml, _) =
+        let (_, rule, previous_yaml, _, script_note) =
             ConfigCommandHandler::with_runtime_credentials(&mut store, &mut core, credentials())
                 .pin_connection_rule(
                     &crate::domain::PinRuleRequest {
@@ -3685,9 +3665,17 @@ mod tests {
                 )
                 .unwrap();
         assert_eq!(rule, "DOMAIN-SUFFIX,github.com,DIRECT");
+        assert!(!script_note);
         assert!(core.applied_yaml[0].contains("DOMAIN-SUFFIX,github.com,DIRECT"));
+        assert!(!store.merge_yaml().unwrap().contains("github.com"));
+        assert!(
+            store
+                .profile_merge_yaml(&id)
+                .unwrap()
+                .contains("github.com")
+        );
 
-        // Unknown proxy group must be rejected before touching Merge config.
+        // Unknown proxy group must be rejected before touching Profile Merge.
         let err =
             ConfigCommandHandler::with_runtime_credentials(&mut store, &mut core, credentials())
                 .pin_connection_rule(
@@ -3701,9 +3689,9 @@ mod tests {
                 .unwrap_err();
         assert_eq!(err.cause.code, ErrorCode::InvalidInput);
 
-        // Core validation failure rolls back profile-scoped pinned rules cleanly.
-        let before_failed_pin = store.merge_yaml().unwrap();
-        let before_failed_profile_pin = store.profile_pinned_yaml(&id).unwrap();
+        // Core validation failure rolls back active profile's Profile Merge cleanly.
+        let before_failed_global = store.merge_yaml().unwrap();
+        let before_failed_profile_merge = store.profile_merge_yaml(&id).unwrap();
         core.validation.push_back(Err(AppError::new(
             ErrorCode::CoreRejectedConfig,
             "rejected candidate",
@@ -3720,12 +3708,12 @@ mod tests {
                 )
                 .unwrap_err();
         assert_eq!(fail.recovery, RecoveryStatus::Restored);
-        assert_eq!(store.merge_yaml().unwrap(), before_failed_pin);
+        assert_eq!(store.merge_yaml().unwrap(), before_failed_global);
         assert_eq!(
-            store.profile_pinned_yaml(&id).unwrap(),
-            before_failed_profile_pin
+            store.profile_merge_yaml(&id).unwrap(),
+            before_failed_profile_merge
         );
-        assert_ne!(before_failed_pin, previous_yaml);
+        assert_ne!(before_failed_profile_merge, previous_yaml);
     }
 
     #[test]
@@ -3771,7 +3759,7 @@ mod tests {
         let mut core = FakeCore::default();
         // Pinning a proxy group that exists ONLY in active profile `dog1` must succeed even though
         // `test_local` does not define `狗狗加速.com`.
-        let (rule, _, _) =
+        let (_, rule, _, _, script_note) =
             ConfigCommandHandler::with_runtime_credentials(&mut store, &mut core, credentials())
                 .pin_connection_rule(
                     &crate::domain::PinRuleRequest {
@@ -3783,6 +3771,7 @@ mod tests {
                 )
                 .unwrap();
         assert_eq!(rule, "IP-CIDR,220.197.30.67/32,狗狗加速.com,no-resolve");
+        assert!(!script_note);
         assert!(core.applied_yaml[0].contains(&rule));
         assert!(!store.merge_yaml().unwrap().contains("220.197.30.67"));
         assert!(
@@ -3806,7 +3795,7 @@ mod tests {
                 .unwrap_err();
         assert_eq!(missing_err.cause.code, ErrorCode::InvalidInput);
 
-        // Remote subscription update preserves profile-scoped pinned rules at rules[0].
+        // Remote subscription update preserves Profile Merge pinned rules at rules[0].
         let mut scheduler = crate::config::UpdateScheduler::default();
         let mut fetcher = FakeFetcher {
             responses: VecDeque::from([Ok(
@@ -3830,9 +3819,9 @@ mod tests {
             Some("DOMAIN-SUFFIX,fresh.example,狗狗加速.com")
         );
 
-        // Re-pinning the same CIDR to built-in DIRECT moves it to global Merge and clears the old
-        // profile-scoped override so DIRECT takes effect across all profiles.
-        let (global_rule, _, _) =
+        // Re-pinning the same CIDR to built-in DIRECT updates the active profile's Profile Merge
+        // in place (deduplicating the old target) without touching Global Merge or `test_local`.
+        let (_, direct_rule, _, _, script_note) =
             ConfigCommandHandler::with_runtime_credentials(&mut store, &mut core, credentials())
                 .pin_connection_rule(
                     &crate::domain::PinRuleRequest {
@@ -3843,18 +3832,111 @@ mod tests {
                     2_200,
                 )
                 .unwrap();
-        assert_eq!(global_rule, "IP-CIDR,220.197.30.67/32,DIRECT,no-resolve");
-        let active_after_global: serde_yaml::Value =
+        assert_eq!(direct_rule, "IP-CIDR,220.197.30.67/32,DIRECT,no-resolve");
+        assert!(!script_note);
+        assert!(!store.merge_yaml().unwrap().contains("220.197.30.67"));
+        let active_after_direct: serde_yaml::Value =
             serde_yaml::from_str(&store.merged_yaml(&active_id).unwrap()).unwrap();
         assert_eq!(
-            active_after_global["rules"][0].as_str(),
-            Some(global_rule.as_str())
+            active_after_direct["rules"][0].as_str(),
+            Some(direct_rule.as_str())
         );
-        let inactive_after_global: serde_yaml::Value =
+        assert!(
+            !store
+                .profile_merge_yaml(&active_id)
+                .unwrap()
+                .contains("狗狗加速.com"),
+            "same-identity rule should be deduplicated inside Profile Merge"
+        );
+        let inactive_after_direct: serde_yaml::Value =
             serde_yaml::from_str(&store.merged_yaml(&inactive_id).unwrap()).unwrap();
         assert_eq!(
-            inactive_after_global["rules"][0].as_str(),
-            Some(global_rule.as_str())
+            inactive_after_direct["rules"][0].as_str(),
+            Some("MATCH,LOCAL_GROUP")
+        );
+    }
+
+    #[test]
+    fn pin_connection_rule_succeeds_with_soft_warning_when_global_script_unshifts_rules() {
+        let directory = TestDir::new("pin-script-soft-warning");
+        let mut store = FileProfileStore::open(&directory.0).unwrap();
+        let active_id = ProfileId::parse("dog1").unwrap();
+        store
+            .import(
+                Profile::new(
+                    active_id.clone(),
+                    "dog1",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    100,
+                    None,
+                )
+                .unwrap(),
+                "mode: rule\nproxy-groups:\n  - name: 狗狗加速.com\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,狗狗加速.com\n",
+            )
+            .unwrap();
+        store.select(&active_id).unwrap();
+        let global_script = "function main(config) { config.rules.unshift('DOMAIN,script-top.example,DIRECT'); return config; }";
+        store
+            .set_script(
+                None,
+                &crate::script::ProfileScript {
+                    draft: global_script.into(),
+                    active: Some(global_script.into()),
+                },
+            )
+            .unwrap();
+
+        let mut core = FakeCore::default();
+        let result = ProfileCommandHandler::new(&mut store, &mut core, Some(credentials()))
+            .execute(
+                AppCommand::PinConnectionRule {
+                    request: crate::domain::PinRuleRequest {
+                        match_kind: crate::domain::PinMatchKind::Domain,
+                        pattern: "pinned.example.com".into(),
+                        target: "狗狗加速.com".into(),
+                    },
+                },
+                3_000,
+            )
+            .expect("enabled Global Script calling config.rules.unshift must NOT block pinning");
+        assert_eq!(
+            result.output,
+            AppCommandOutput::PinnedRule {
+                rule: "DOMAIN,pinned.example.com,狗狗加速.com".into(),
+                profile_id: Some(active_id.clone()),
+            }
+        );
+        assert!(
+            result
+                .summary
+                .contains(crate::domain::SCRIPT_PRECEDENCE_NOTE),
+            "summary should include non-blocking script precedence note: {}",
+            result.summary
+        );
+        assert_eq!(core.validated_yaml.len(), 1);
+        assert_eq!(core.applied_yaml.len(), 1);
+        // Pre-script merged YAML has the pinned rule at index 0.
+        let pre_script = store
+            .preview_profile_merge_pre_script(
+                &active_id,
+                &store.profile_merge_yaml(&active_id).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            pre_script["rules"][0].as_str(),
+            Some("DOMAIN,pinned.example.com,狗狗加速.com")
+        );
+        // Final compiled YAML has script rule at index 0, pinned rule at index 1.
+        let compiled: serde_yaml::Value =
+            serde_yaml::from_str(&store.merged_yaml(&active_id).unwrap()).unwrap();
+        assert_eq!(
+            compiled["rules"][0].as_str(),
+            Some("DOMAIN,script-top.example,DIRECT")
+        );
+        assert_eq!(
+            compiled["rules"][1].as_str(),
+            Some("DOMAIN,pinned.example.com,狗狗加速.com")
         );
     }
 

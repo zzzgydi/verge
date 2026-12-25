@@ -186,17 +186,8 @@ impl MainView {
             .filter_map(|(kind, id, label_key, pattern)| Some((kind, id, label_key, pattern?)))
             .collect();
 
-            let is_global_scope = crate::domain::is_builtin_rule_target(&selected_target);
-            let scope_hint_key = if is_global_scope {
-                "connections.pin_route.scope_global"
-            } else {
-                "connections.pin_route.scope_profile"
-            };
-            let scope_hint_selector = if is_global_scope {
-                "pin-route-scope-global"
-            } else {
-                "pin-route-scope-profile"
-            };
+            let scope_hint_key = "connections.pin_route.scope_profile";
+            let scope_hint_selector = "pin-route-scope-profile";
 
             let view_for_apply = view.clone();
             let request_for_apply = request.clone();
