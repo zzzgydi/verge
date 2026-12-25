@@ -20,3 +20,11 @@ repository = "https://github.com/zzzgydi/verge"
 gpui-fast = { path = "crates/gpui-fast-stubs/gpui-fast" }
 gpui-fast-platform = { path = "crates/gpui-fast-stubs/gpui-fast-platform" }
 gpui-fast-web = { path = "crates/gpui-fast-stubs/gpui-fast-web" }
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+# Keep default panic = "unwind": apps/verge/src/optimization/service.rs relies on
+# std::panic::catch_unwind (and GPUI / boa_engine expect unwinding).
