@@ -1896,7 +1896,6 @@ fn grouped_child_dividers_group_header_metric_order_and_no_filter_clear_button(
         "connections-expand-all",
         "connections-sort",
         "connections-sort-dir",
-        "connections-count",
         "connections-inspector-toggle",
     ] {
         let bounds = cx
@@ -1914,6 +1913,10 @@ fn grouped_child_dividers_group_header_metric_order_and_no_filter_clear_button(
             "{selector} must vertically align with protocol dropdown: {bounds:?} vs {network:?}"
         );
     }
+    assert!(
+        cx.debug_bounds("connections-count").is_none(),
+        "connections secondary toolbar must not render redundant visible/total count badge"
+    );
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
             v.set_connections_layout(ConnectionLayout::Stream, cx);

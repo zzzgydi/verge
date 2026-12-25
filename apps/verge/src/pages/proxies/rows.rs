@@ -914,11 +914,62 @@ fn selection_color(cx: &App) -> Hsla {
     cx.theme().primary
 }
 
+const SIGNAL_BAR_HEIGHTS: [f32; 4] = [3.5, 6.0, 8.5, 11.0];
+const SIGNAL_BAR_WIDTH: f32 = 2.0;
+const SIGNAL_BAR_GAP: f32 = 1.5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DelayIcon {
+    SignalBars(u8),
+    Glyph(gpui_kit::assets::IconName),
+}
+
+fn signal_bars_for_delay(ms: u32) -> u8 {
+    if ms < 100 {
+        4
+    } else if ms < 200 {
+        3
+    } else if ms < 500 {
+        2
+    } else {
+        1
+    }
+}
+
+fn render_signal_bars(active_bars: u8, color: Hsla, group: usize, member: usize) -> AnyElement {
+    let inactive_color = color.opacity(0.22);
+    h_flex()
+        .h(px(12.))
+        .items_end()
+        .gap(px(SIGNAL_BAR_GAP))
+        .flex_shrink_0()
+        .children(
+            SIGNAL_BAR_HEIGHTS
+                .into_iter()
+                .enumerate()
+                .map(move |(ix, height)| {
+                    let bar_color = if (ix as u8) < active_bars {
+                        color
+                    } else {
+                        inactive_color
+                    };
+                    div()
+                        .debug_selector(move || format!("delay-signal-bar-{group}-{member}-{ix}"))
+                        .w(px(SIGNAL_BAR_WIDTH))
+                        .h(px(height))
+                        .flex_shrink_0()
+                        .rounded(px(1.))
+                        .bg(bar_color)
+                }),
+        )
+        .into_any_element()
+}
+
 /// Text and color are derived together, including while the pointer stays on the button.
 pub(super) struct DelayPresentation {
     pub(super) label: String,
     pub(super) color: Hsla,
-    pub(super) icon: Option<gpui_kit::assets::IconName>,
+    pub(super) icon: Option<DelayIcon>,
 }
 
 impl DelayPresentation {
@@ -944,30 +995,24 @@ impl DelayPresentation {
                 )
                 .into(),
                 cx.theme().danger,
-                Some(gpui_kit::assets::IconName::CircleAlert),
+                Some(DelayIcon::Glyph(gpui_kit::assets::IconName::CircleAlert)),
             )
         } else {
             match delay {
                 Some(0) => (
                     tr(lang, "proxies.timeout").into(),
                     cx.theme().danger,
-                    Some(gpui_kit::assets::IconName::CircleAlert),
+                    Some(DelayIcon::Glyph(gpui_kit::assets::IconName::CircleAlert)),
                 ),
                 Some(ms) => (
                     format!("{ms} ms"),
                     crate::appearance::delay_color(ms, cx),
-                    Some(if ms < 200 {
-                        gpui_kit::assets::IconName::SignalHigh
-                    } else if ms < 500 {
-                        gpui_kit::assets::IconName::SignalMedium
-                    } else {
-                        gpui_kit::assets::IconName::SignalLow
-                    }),
+                    Some(DelayIcon::SignalBars(signal_bars_for_delay(ms))),
                 ),
                 None => (
                     tr(lang, "proxies.test_delay").into(),
                     neutral,
-                    Some(gpui_kit::assets::IconName::Gauge),
+                    Some(DelayIcon::Glyph(gpui_kit::assets::IconName::Gauge)),
                 ),
             }
         };
@@ -975,6 +1020,7 @@ impl DelayPresentation {
     }
 
     pub(super) fn content(&self, pending: bool, group: usize, member: usize) -> AnyElement {
+        let color = self.color;
         h_flex()
             .debug_selector(move || format!("delay-content-{group}-{member}"))
             .flex_shrink_0()
@@ -982,6 +1028,16 @@ impl DelayPresentation {
             .items_center()
             .justify_center()
             .when_some(self.icon.filter(|_| !pending), |row, icon| {
+                let visual = match icon {
+                    DelayIcon::SignalBars(active_bars) => {
+                        render_signal_bars(active_bars, color, group, member)
+                    }
+                    DelayIcon::Glyph(glyph) => Icon::new(glyph)
+                        .size(px(12.))
+                        .flex_shrink_0()
+                        .text_color(color)
+                        .into_any_element(),
+                };
                 row.child(
                     h_flex()
                         .debug_selector(move || format!("delay-icon-{group}-{member}"))
@@ -989,12 +1045,7 @@ impl DelayPresentation {
                         .px(px(1.))
                         .items_center()
                         .justify_center()
-                        .child(
-                            Icon::new(icon)
-                                .size(px(12.))
-                                .flex_shrink_0()
-                                .text_color(self.color),
-                        ),
+                        .child(visual),
                 )
             })
             .child(
@@ -1006,7 +1057,7 @@ impl DelayPresentation {
                     .line_height(px(16.))
                     .font_semibold()
                     .font_features(appearance::tabular_nums())
-                    .text_color(self.color)
+                    .text_color(color)
                     .child(self.label.clone()),
             )
             .into_any_element()

@@ -1707,7 +1707,6 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
         sort_key,
         sort_desc,
         filtered_count,
-        total_for_tab,
         all_expanded,
         has_groups,
         network_options,
@@ -1984,7 +1983,6 @@ fn render_secondary_toolbar(
     sort_key: ConnectionSortKey,
     sort_desc: bool,
     filtered_count: usize,
-    total_for_tab: usize,
     all_expanded: bool,
     has_groups: bool,
     network_options: Vec<(String, String)>,
@@ -2057,24 +2055,6 @@ fn render_secondary_toolbar(
                     lang,
                     cx,
                 ))
-                .when(!narrow, |el| {
-                    el.child(
-                        h_flex()
-                            .debug_selector(|| "connections-count".into())
-                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .items_center()
-                            .px_2()
-                            .rounded(px(6.))
-                            .bg(cx.theme().muted)
-                            .border_1()
-                            .border_color(cx.theme().border.opacity(0.75))
-                            .text_xs()
-                            .font_medium()
-                            .font_features(appearance::tabular_nums())
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("{filtered_count} / {total_for_tab}")),
-                    )
-                })
                 .child(inspector_toggle_button(
                     view.kubai_icons.clone(),
                     inspector_open,

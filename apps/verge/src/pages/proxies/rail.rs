@@ -14,6 +14,7 @@ use std::time::Duration;
 #[cfg(not(test))]
 use std::time::Instant;
 
+const HOVER_OPEN_DELAY: Duration = Duration::from_millis(300);
 const HOVER_CLOSE_DELAY: Duration = Duration::from_millis(180);
 const POPOVER_ENTER_DURATION_MS: f64 = 180.0;
 const POPOVER_EXIT_DURATION_MS: f64 = 130.0;
@@ -304,6 +305,8 @@ pub struct ProxyRailOverlay {
     open: bool,
     trigger_hovered: bool,
     popover_hovered: bool,
+    pending_open_since: Option<f64>,
+    open_task: Option<Task<()>>,
     close_task: Option<Task<()>>,
     trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     popover: PopoverTransition,
@@ -322,6 +325,8 @@ impl Default for ProxyRailOverlay {
             open: false,
             trigger_hovered: false,
             popover_hovered: false,
+            pending_open_since: None,
+            open_task: None,
             close_task: None,
             trigger_bounds: Rc::new(Cell::new(None)),
             popover: PopoverTransition::default(),
@@ -350,6 +355,8 @@ impl ProxyRailOverlay {
         self.open
             || self.trigger_hovered
             || self.popover_hovered
+            || self.pending_open_since.is_some()
+            || self.open_task.is_some()
             || self.close_task.is_some()
             || self.popover.is_mounted()
             || self.popover.animating
@@ -361,9 +368,16 @@ impl ProxyRailOverlay {
         self.open
     }
 
+    fn cancel_pending_open(&mut self) -> bool {
+        let had_pending = self.pending_open_since.is_some() || self.open_task.is_some();
+        self.pending_open_since = None;
+        self.open_task = None;
+        had_pending
+    }
+
     fn sync_targets_at(&mut self, now_ms: f64, reduce_motion: bool) -> bool {
         let open = self.is_open();
-        let spectrum_active = open || self.trigger_hovered || self.popover_hovered;
+        let spectrum_active = open || self.popover_hovered;
         let c1 = self.popover.set_target(open, now_ms, reduce_motion);
         let c2 = self
             .spectrum_highlight
@@ -394,43 +408,53 @@ impl ProxyRailOverlay {
     pub fn dismiss(&mut self) -> bool {
         let had_state =
             self.open || self.trigger_hovered || self.popover_hovered || self.close_task.is_some();
+        let had_pending = self.cancel_pending_open();
         self.open = false;
         self.trigger_hovered = false;
         self.popover_hovered = false;
         self.close_task = None;
         let m1 = self.popover.snap_closed();
         let m2 = self.spectrum_highlight.snap_closed();
-        had_state || m1 || m2
+        had_state || had_pending || m1 || m2
     }
 
     fn close_animated(&mut self, cx: &mut Context<ProxyPage>) -> bool {
         let had_state =
             self.open || self.trigger_hovered || self.popover_hovered || self.close_task.is_some();
+        let had_pending = self.cancel_pending_open();
         self.open = false;
         self.trigger_hovered = false;
         self.popover_hovered = false;
         self.close_task = None;
         let motion_changed = self.sync_targets(cx.reduce_motion());
-        had_state || motion_changed
+        had_state || had_pending || motion_changed
     }
 
     fn set_trigger_hovered(&mut self, hovered: bool, cx: &mut Context<ProxyPage>) {
         if hovered {
-            let changed = !self.trigger_hovered || !self.open;
             self.trigger_hovered = true;
-            self.open = true;
             self.close_task = None;
-            let motion_changed = self.sync_targets(cx.reduce_motion());
-            if changed || motion_changed {
-                cx.notify();
+            if self.open || self.popover.is_mounted() {
+                let changed = !self.open;
+                self.cancel_pending_open();
+                self.open = true;
+                let motion_changed = self.sync_targets(cx.reduce_motion());
+                if changed || motion_changed {
+                    cx.notify();
+                }
+            } else if self.open_task.is_none() {
+                self.pending_open_since = Some(self.now_ms());
+                self.schedule_open(cx);
             }
         } else {
             self.trigger_hovered = false;
+            self.cancel_pending_open();
             if self.open && !self.popover_hovered {
                 self.schedule_close(cx);
             }
-            self.sync_targets(cx.reduce_motion());
-            cx.notify();
+            if self.sync_targets(cx.reduce_motion()) {
+                cx.notify();
+            }
         }
     }
 
@@ -439,6 +463,7 @@ impl ProxyRailOverlay {
             let changed = !self.popover_hovered || !self.open;
             self.popover_hovered = true;
             self.open = true;
+            self.cancel_pending_open();
             self.close_task = None;
             let motion_changed = self.sync_targets(cx.reduce_motion());
             if changed || motion_changed {
@@ -452,6 +477,21 @@ impl ProxyRailOverlay {
             self.sync_targets(cx.reduce_motion());
             cx.notify();
         }
+    }
+
+    fn schedule_open(&mut self, cx: &mut Context<ProxyPage>) {
+        self.open_task = Some(cx.spawn(async move |page, cx| {
+            cx.background_executor().timer(HOVER_OPEN_DELAY).await;
+            let _ = page.update(cx, |this, cx| {
+                this.rail_overlay.open_task = None;
+                let still_pending = this.rail_overlay.pending_open_since.take().is_some();
+                if still_pending && this.rail_overlay.trigger_hovered && !this.rail_overlay.open {
+                    this.rail_overlay.open = true;
+                    this.rail_overlay.sync_targets(cx.reduce_motion());
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     fn schedule_close(&mut self, cx: &mut Context<ProxyPage>) {

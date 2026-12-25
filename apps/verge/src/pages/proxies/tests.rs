@@ -1662,6 +1662,14 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
         });
     });
     cx.run_until_parked();
+    // Drain the frame callbacks queued while the pending spinners were mounted.
+    let _ = cx.update(|window, app| window.simulate_next_frame(app));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|window, app| window.simulate_next_frame(app)),
+        0,
+        "clearing pending state must return to 0 scheduled frames"
+    );
 
     let icons = cx.read_entity(&view, |v, _| v.kubai_icons.clone());
     let advance_frame = |cx: &mut VisualTestContext,
@@ -1683,9 +1691,31 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
     let frames_before = cx.read_entity(&page, |p, _| p.rail_overlay.frames_requested());
     cx.simulate_mouse_move(spectrum.center(), None, Modifiers::default());
     cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("proxies-latency-popover").is_none(),
+        "popover must wait for 300ms hover-intent delay before mounting"
+    );
+    assert_eq!(
+        cx.read_entity(&page, |p, _| p.rail_overlay.frames_requested()),
+        frames_before,
+        "hover-intent wait must not spin animation frames"
+    );
+    assert_eq!(
+        cx.update(|window, app| window.simulate_next_frame(app)),
+        0,
+        "hover-intent wait must keep 0 scheduled idle frames"
+    );
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("proxies-latency-popover").is_none(),
+        "popover must still remain hidden before 300ms hover dwell completes"
+    );
+    cx.executor().advance_clock(Duration::from_millis(120));
+    cx.run_until_parked();
     let start_bounds = cx
         .debug_bounds("proxies-latency-popover")
-        .expect("popover mounts on hover enter");
+        .expect("popover mounts after 300ms hover dwell");
     assert!(
         cx.debug_bounds("proxies-latency-gradient-bar").is_none(),
         "popover must not duplicate the horizontal latency spectrum bar"
@@ -1800,6 +1830,9 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
     cx.update(|_, app| app.set_reduce_motion(true));
     cx.simulate_mouse_move(spectrum.center(), None, Modifiers::default());
     cx.run_until_parked();
+    assert!(cx.debug_bounds("proxies-latency-popover").is_none());
+    cx.executor().advance_clock(Duration::from_millis(320));
+    cx.run_until_parked();
     assert!(cx.debug_bounds("proxies-latency-popover").is_some());
     assert!(!cx.read_entity(&page, |p, _| p.rail_overlay.is_animating()));
     assert_eq!(
@@ -1850,6 +1883,12 @@ fn p1_rail_popover_occludes_clicks_over_underlying_proxy_nodes(cx: &mut TestAppC
     // Hover horizontal spectrum bar to open the latency popover over the top-left proxy cards.
     let spectrum = cx.debug_bounds("proxies-latency-spectrum").unwrap();
     cx.simulate_mouse_move(spectrum.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("proxies-latency-popover").is_none(),
+        "popover must not mount before 300ms hover dwell"
+    );
+    cx.executor().advance_clock(Duration::from_millis(320));
     cx.run_until_parked();
     let popover = cx
         .debug_bounds("proxies-latency-popover")
@@ -1906,6 +1945,88 @@ fn p1_rail_popover_occludes_clicks_over_underlying_proxy_nodes(cx: &mut TestAppC
     cx.executor().advance_clock(Duration::from_millis(250));
     cx.run_until_parked();
     assert!(cx.debug_bounds("proxies-latency-popover").is_none());
+}
+
+#[gpui_kit::test]
+fn rail_popover_quick_sweep_under_300ms_never_opens(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(false);
+    });
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder = Rc::new(RefCell::new(None));
+    let copy = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *copy.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    let page = cx.update(|_, cx| view.read(cx).proxy_page.clone());
+    cx.simulate_resize(size(px(1200.), px(800.)));
+    cx.update(|window, _| window.activate_window());
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Proxies;
+            v.state.core_status = crate::ui::CoreStatus::Running;
+            v.state.mode = Some(RunMode::Rule);
+            v.state.proxies = Arc::new(snapshot());
+            v.sync_proxies(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        let _ = window.simulate_next_frame(app);
+    });
+    cx.run_until_parked();
+
+    let spectrum = cx.debug_bounds("proxies-latency-spectrum").unwrap();
+    let frames_before = cx.read_entity(&page, |p, _| p.rail_overlay.frames_requested());
+
+    // Sweep pointer onto the latency spectrum and leave before 300ms.
+    cx.simulate_mouse_move(spectrum.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("proxies-latency-popover").is_none());
+
+    cx.executor().advance_clock(Duration::from_millis(150));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("proxies-latency-popover").is_none());
+
+    cx.simulate_mouse_move(point(px(24.), px(24.)), None, Modifiers::default());
+    cx.run_until_parked();
+
+    // Even long after the original 300ms window passes, the cancelled sweep never opens the popover.
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("proxies-latency-popover").is_none());
+    assert!(!cx.read_entity(&page, |p, _| p.has_active_overlay()));
+    assert_eq!(
+        cx.read_entity(&page, |p, _| p.rail_overlay.frames_requested()),
+        frames_before,
+        "quick sweep must not trigger popover animation frames"
+    );
+    assert_eq!(
+        cx.update(|window, app| window.simulate_next_frame(app)),
+        0,
+        "cancelled sweep must schedule 0 idle frames"
+    );
+
+    // Re-entering starts a fresh 300ms dwell timer and opens once dwell completes.
+    cx.simulate_mouse_move(spectrum.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("proxies-latency-popover").is_none());
+    cx.executor().advance_clock(Duration::from_millis(120));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("proxies-latency-popover").is_some(),
+        "dwelling >= 300ms on the latency spectrum must open the popover"
+    );
 }
 
 #[gpui_kit::test]
@@ -2317,6 +2438,49 @@ fn delay_button_keeps_spinner_signal_icon_and_label_unclipped_in_both_languages(
                     icon.right(),
                     label.left()
                 );
+                if let Some(selectors) = match member {
+                    1 => Some([
+                        "delay-signal-bar-0-1-0",
+                        "delay-signal-bar-0-1-1",
+                        "delay-signal-bar-0-1-2",
+                        "delay-signal-bar-0-1-3",
+                    ]),
+                    2 => Some([
+                        "delay-signal-bar-0-2-0",
+                        "delay-signal-bar-0-2-1",
+                        "delay-signal-bar-0-2-2",
+                        "delay-signal-bar-0-2-3",
+                    ]),
+                    _ => None,
+                } {
+                    let expected_heights = [3.5_f32, 6.0, 8.5, 11.0];
+                    let mut baseline = None;
+                    for (bar_ix, (selector, expected_height)) in
+                        selectors.into_iter().zip(expected_heights).enumerate()
+                    {
+                        let bar = cx.debug_bounds(selector).unwrap_or_else(|| {
+                            panic!("{language}: missing signal bar {bar_ix} for member {member}")
+                        });
+                        assert!(
+                            (f32::from(bar.size.width) - 2.0).abs() <= 0.2,
+                            "{language}: member {member} bar {bar_ix} width must be 2px, got {:?}",
+                            bar.size.width
+                        );
+                        assert!(
+                            (f32::from(bar.size.height) - expected_height).abs() <= 0.2,
+                            "{language}: member {member} bar {bar_ix} must keep full stepped height {expected_height}px instead of collapsing to a dot, got {:?}",
+                            bar.size.height
+                        );
+                        if let Some(bottom) = baseline {
+                            assert!(
+                                (bar.bottom() - bottom).abs() <= px(0.5),
+                                "{language}: member {member} signal bars must be bottom-aligned"
+                            );
+                        } else {
+                            baseline = Some(bar.bottom());
+                        }
+                    }
+                }
             }
         }
     }
