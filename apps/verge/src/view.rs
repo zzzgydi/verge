@@ -793,6 +793,8 @@ impl MainView {
                 action,
                 UiAction::RefreshHome
                     | UiAction::RefreshSettings
+                    | UiAction::RefreshProxies
+                    | UiAction::RefreshRules
                     | UiAction::UpdateCoreNetworkSettings(_)
                     | UiAction::UpdateSystemProxySettings(_)
             );
@@ -1223,6 +1225,7 @@ impl MainView {
 
     /// Welcome already carries profiles; overlapping page reads share pending requests.
     pub(crate) fn refresh_after_connect(&mut self, cx: &mut Context<Self>) {
+        self.state.begin_connect_refresh();
         self.dispatch(UiAction::RefreshHome, cx);
         if self
             .state
@@ -1252,6 +1255,7 @@ impl MainView {
         ) {
             self.refresh_current_page(cx);
         }
+        self.state.end_connect_refresh();
     }
 
     /// 用守护进程握手快照填充领域态，让首帧即具备完整流量曲线与已关闭连接历史。
@@ -1650,13 +1654,19 @@ impl Render for MainView {
                                         .child(Alert::warning("daemon-connection", message)),
                                 )
                             })
+                            .child(content_area)
                             .when_some(error, |this, error| {
                                 this.child(
                                     div()
-                                        .px(px(16.))
-                                        .py(px(8.))
-                                        .border_b_1()
-                                        .border_color(cx.theme().border)
+                                        .debug_selector(|| "global-operation-error-overlay".into())
+                                        .absolute()
+                                        .bottom(px(16.))
+                                        .right(px(16.))
+                                        .w(px(420.))
+                                        .max_w(px(420.))
+                                        .rounded(px(crate::appearance::metrics::PANEL_RADIUS))
+                                        .bg(cx.theme().background)
+                                        .shadow(crate::appearance::panel_shadows(cx))
                                         .child(
                                             Alert::error(
                                                 "global-operation-error",
@@ -1675,7 +1685,6 @@ impl Render for MainView {
                                         ),
                                 )
                             })
-                            .child(content_area)
                             .child(pages::components::content_pane_corner_mask(
                                 cx.theme().sidebar,
                                 px(crate::appearance::metrics::CONTENT_RADIUS),

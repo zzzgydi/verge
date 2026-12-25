@@ -8638,3 +8638,85 @@ fn test_page_generations_prevent_overwrite_invalidate_on_switch_and_refresh_rout
         assert_eq!(gh.route_label, "DIRECT");
     });
 }
+
+#[gpui_kit::test]
+fn global_error_overlay_never_shifts_overview_layout_and_startup_probes_do_not_flash(
+    cx: &mut TestAppContext,
+) {
+    use crate::{
+        domain::{AppError, ErrorCode, ProfileId, RuntimeCommand},
+        ui::{Page, UiRequest, UiResponse, UiResponseEnvelope},
+    };
+
+    cx.update(gpui_kit::init);
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder = Rc::new(RefCell::new(None));
+    let copy = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *copy.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1160.), gpui_kit::px(700.)));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Home;
+            v.state.selected_profile = Some(ProfileId::parse("daily").unwrap());
+            v.refresh_after_connect(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let initial_header = cx.debug_bounds("page-header").unwrap();
+    let initial_body = cx.debug_bounds("home-body").unwrap();
+
+    // 1. A transient failure on an initial connect-refresh probe must not flash a red banner.
+    let startup_mode = rx
+        .try_iter()
+        .find(|env| env.request == UiRequest::Runtime(RuntimeCommand::GetMode))
+        .expect("refresh_after_connect should dispatch GetMode");
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state
+                .apply_response_envelope(UiResponseEnvelope::for_request(
+                    &startup_mode,
+                    UiResponse::Runtime {
+                        request: RuntimeCommand::GetMode,
+                        result: Err(AppError::new(ErrorCode::CoreUnavailable, "core warming up")),
+                    },
+                ));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.read_entity(&view, |v, _| v.state.last_error.is_none()));
+    assert!(cx.debug_bounds("global-operation-error-overlay").is_none());
+    assert_eq!(cx.debug_bounds("page-header").unwrap(), initial_header);
+    assert_eq!(cx.debug_bounds("home-body").unwrap(), initial_body);
+
+    // 2. Even when a real write failure sets last_error, the floating error overlay must not push
+    //    the page header or body downward.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.set_error(AppError::new(
+                ErrorCode::PlatformFailed,
+                "system proxy write failed",
+            ));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("global-operation-error-overlay").is_some());
+    assert_eq!(
+        cx.debug_bounds("page-header").unwrap(),
+        initial_header,
+        "floating global error overlay must not displace page-header"
+    );
+    assert_eq!(
+        cx.debug_bounds("home-body").unwrap(),
+        initial_body,
+        "floating global error overlay must not displace home-body"
+    );
+}

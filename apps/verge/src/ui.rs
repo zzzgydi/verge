@@ -829,6 +829,9 @@ pub struct UiState {
     pending_tap_writes: HashSet<u64>,
     /// Reads started since the last mutation can serve overlapping page refreshes.
     pending_refreshes: HashMap<u64, UiRequest>,
+    /// Initial connect/reconnect refresh probes whose transient failures must not flash global errors.
+    connect_refresh_requests: HashSet<u64>,
+    in_connect_refresh: bool,
     latest_requests: HashMap<&'static str, u64>,
     latest_delay_requests: HashMap<String, u64>,
     pub last_error: Option<AppError>,
@@ -920,14 +923,27 @@ impl UiState {
         self.pending_tap_writes.clear();
         self.tap_busy = false;
         self.pending_refreshes.clear();
+        self.connect_refresh_requests.clear();
+        self.in_connect_refresh = false;
         self.latest_requests.clear();
         self.latest_delay_requests.clear();
         self.delay_pending.clear();
         self.core_status = CoreStatus::Offline;
     }
 
+    pub fn begin_connect_refresh(&mut self) {
+        self.in_connect_refresh = true;
+    }
+
+    pub fn end_connect_refresh(&mut self) {
+        self.in_connect_refresh = false;
+    }
+
     pub fn begin_envelope(&mut self, envelope: &UiRequestEnvelope) {
         self.highest_request_id = self.highest_request_id.max(envelope.request_id);
+        if self.in_connect_refresh {
+            self.connect_refresh_requests.insert(envelope.request_id);
+        }
         if matches!(&envelope.request, UiRequest::SystemProxy(command) if !matches!(command, SystemProxyCommand::GetState))
         {
             self.pending_proxy_writes.insert(envelope.request_id);
@@ -993,8 +1009,10 @@ impl UiState {
             self.delay_pending.insert(proxy.clone());
             self.delay_errors.remove(proxy);
         }
-        self.last_error = None;
-        self.last_error_from_write = false;
+        if !matches!(request, UiRequest::Tap(TapCommand::GetLogs)) {
+            self.last_error = None;
+            self.last_error_from_write = false;
+        }
     }
 
     pub fn set_error(&mut self, error: AppError) {
@@ -1007,7 +1025,24 @@ impl UiState {
         self.last_error_from_write = false;
     }
 
+    fn clear_transient_read_error(&mut self) {
+        if !self.last_error_from_write
+            && self.last_error.as_ref().is_some_and(|error| {
+                matches!(
+                    error.code,
+                    ErrorCode::CoreUnavailable | ErrorCode::RequestTimeout
+                )
+            })
+        {
+            self.last_error = None;
+        }
+    }
+
     pub fn fail(&mut self, request: &UiRequest, error: AppError) {
+        self.fail_with_origin(request, error, false);
+    }
+
+    fn fail_with_origin(&mut self, request: &UiRequest, error: AppError, is_connect_refresh: bool) {
         self.pending.remove(request_key(request));
         if matches!(request, UiRequest::Profile(AppCommand::CheckTailscale)) {
             self.tailscale_status = crate::domain::TailscaleStatus::Unconfirmed;
@@ -1038,6 +1073,9 @@ impl UiState {
         if is_helper_user_canceled(request, &error) {
             return;
         }
+        if is_suppressed_transient_probe_error(request, &error, is_connect_refresh) {
+            return;
+        }
         if is_write_request(request) {
             self.set_error(error);
         } else if !self.last_error_from_write {
@@ -1049,6 +1087,7 @@ impl UiState {
         self.pending
             .remove(request_key(&UiRequest::Runtime(request.clone())));
         self.core_status = CoreStatus::Running;
+        self.clear_transient_read_error();
         if matches!(
             request,
             RuntimeCommand::ListProxyGroups
@@ -1354,6 +1393,7 @@ impl UiState {
             RealtimeEvent::Traffic(traffic) => {
                 self.traffic = Some(traffic);
                 self.core_status = CoreStatus::Running;
+                self.clear_transient_read_error();
             }
             RealtimeEvent::Memory(memory) => self.memory = Some(memory),
             RealtimeEvent::Connections(connections) => {
@@ -1424,6 +1464,10 @@ impl UiState {
     }
 
     pub fn apply_response(&mut self, response: UiResponse) {
+        self.apply_response_with_origin(response, false);
+    }
+
+    fn apply_response_with_origin(&mut self, response: UiResponse, is_connect_refresh: bool) {
         match response {
             UiResponse::Optimization { result, .. } => match result {
                 Ok(snapshot) if snapshot.revision >= self.optimization.revision => {
@@ -1434,15 +1478,23 @@ impl UiState {
             },
             UiResponse::Profile { request, result } => match result {
                 Ok(result) => self.apply_profile(&request, result),
-                Err(error) => self.fail(&UiRequest::Profile(request), error),
+                Err(error) => {
+                    self.fail_with_origin(&UiRequest::Profile(request), error, is_connect_refresh)
+                }
             },
             UiResponse::Runtime { request, result } => match result {
                 Ok(result) => self.apply_runtime(&request, result),
-                Err(error) => self.fail(&UiRequest::Runtime(request), error),
+                Err(error) => {
+                    self.fail_with_origin(&UiRequest::Runtime(request), error, is_connect_refresh)
+                }
             },
             UiResponse::SystemProxy { request, result } => match result {
                 Ok(result) => self.apply_system_proxy(&request, result),
-                Err(error) => self.fail(&UiRequest::SystemProxy(request), error),
+                Err(error) => self.fail_with_origin(
+                    &UiRequest::SystemProxy(request),
+                    error,
+                    is_connect_refresh,
+                ),
             },
             UiResponse::Tap { request, result } => match result {
                 Ok(output) => self.apply_tap(&request, output),
@@ -1450,7 +1502,7 @@ impl UiState {
                     if !matches!(request, TapCommand::GetLogs) {
                         self.tap_status.last_error = Some(error.message.clone());
                     }
-                    self.fail(&UiRequest::Tap(request), error);
+                    self.fail_with_origin(&UiRequest::Tap(request), error, is_connect_refresh);
                 }
             },
             UiResponse::Realtime(event) => self.apply_realtime(event),
@@ -1492,8 +1544,9 @@ impl UiState {
         self.pending_tap_writes.remove(&request_id);
         self.tap_busy = !self.pending_tap_writes.is_empty();
         self.pending_refreshes.remove(&request_id);
+        let is_connect_refresh = self.connect_refresh_requests.remove(&request_id);
         if !stale || is_write_request(&request) {
-            self.apply_response(envelope.response);
+            self.apply_response_with_origin(envelope.response, is_connect_refresh);
         }
         if self
             .pending_requests
@@ -1533,9 +1586,40 @@ fn is_write_request(request: &UiRequest) -> bool {
         UiRequest::SystemProxy(
             SystemProxyCommand::SetEnabled { .. } | SystemProxyCommand::RecoverPending,
         ) => true,
-        UiRequest::Runtime(RuntimeCommand::SelectProxy { .. }) => true,
+        UiRequest::Runtime(
+            RuntimeCommand::SelectProxy { .. }
+            | RuntimeCommand::SetMode { .. }
+            | RuntimeCommand::SetNetworkSettings { .. }
+            | RuntimeCommand::CloseConnection { .. }
+            | RuntimeCommand::CloseAllConnections
+            | RuntimeCommand::UpdateProvider { .. },
+        ) => true,
         _ => request_key(request).ends_with("_write"),
     }
+}
+
+fn is_suppressed_transient_probe_error(
+    request: &UiRequest,
+    error: &AppError,
+    is_connect_refresh: bool,
+) -> bool {
+    if is_write_request(request) {
+        return false;
+    }
+    if matches!(request, UiRequest::Tap(TapCommand::GetLogs)) {
+        return true;
+    }
+    let transient = matches!(
+        error.code,
+        ErrorCode::CoreUnavailable | ErrorCode::RequestTimeout
+    );
+    if matches!(request, UiRequest::Profile(AppCommand::CheckTailscale)) && transient {
+        return true;
+    }
+    is_connect_refresh
+        && (transient
+            || (matches!(request, UiRequest::Profile(AppCommand::GetRuntimeSettings))
+                && error.code == ErrorCode::NotFound))
 }
 
 pub(crate) fn is_helper_user_canceled(request: &UiRequest, error: &AppError) -> bool {
@@ -2788,5 +2872,113 @@ mod tests {
         assert!(state.tap_busy);
         state.disconnect("lost connection".into());
         assert!(!state.tap_busy);
+    }
+
+    #[test]
+    fn transient_connect_refresh_and_poll_failures_do_not_flash_last_error() {
+        let mut state = UiState::default();
+        let req_envelope =
+            |request_id: u64, operation_id: u64, request: UiRequest| UiRequestEnvelope {
+                request_id,
+                operation_id,
+                operation_index: 0,
+                operation_len: 1,
+                context: CommandContext {
+                    actor: crate::domain::CommandActor::UserInterface,
+                    approval: None,
+                },
+                request,
+            };
+        state.begin_connect_refresh();
+        let mode_req = req_envelope(1, 1, UiRequest::Runtime(RuntimeCommand::GetMode));
+        let runtime_req = req_envelope(2, 1, UiRequest::Profile(AppCommand::GetRuntimeSettings));
+        state.begin_envelope(&mode_req);
+        state.begin_envelope(&runtime_req);
+        state.end_connect_refresh();
+
+        state.apply_response_envelope(UiResponseEnvelope::for_request(
+            &mode_req,
+            UiResponse::Runtime {
+                request: RuntimeCommand::GetMode,
+                result: Err(AppError::new(ErrorCode::CoreUnavailable, "starting")),
+            },
+        ));
+        assert_eq!(state.core_status, CoreStatus::Offline);
+        assert!(
+            state.last_error.is_none(),
+            "transient connect refresh failure must not flash global error"
+        );
+
+        state.apply_response_envelope(UiResponseEnvelope::for_request(
+            &runtime_req,
+            UiResponse::Profile {
+                request: AppCommand::GetRuntimeSettings,
+                result: Err(AppError::new(ErrorCode::NotFound, "no active profile")),
+            },
+        ));
+        assert!(state.last_error.is_none());
+
+        // Background Tap log polling errors must never pollute global last_error.
+        let poll_req = req_envelope(3, 2, UiRequest::Tap(TapCommand::GetLogs));
+        state.begin_envelope(&poll_req);
+        state.apply_response_envelope(UiResponseEnvelope::for_request(
+            &poll_req,
+            UiResponse::Tap {
+                request: TapCommand::GetLogs,
+                result: Err(AppError::new(ErrorCode::RequestTimeout, "poll timeout")),
+            },
+        ));
+        assert!(state.last_error.is_none());
+
+        // Outside connect refresh, a transient read error clears automatically when core recovers,
+        // while an explicit write error stays until dismissed.
+        let manual_read = req_envelope(4, 3, UiRequest::Runtime(RuntimeCommand::GetMode));
+        state.begin_envelope(&manual_read);
+        state.apply_response_envelope(UiResponseEnvelope::for_request(
+            &manual_read,
+            UiResponse::Runtime {
+                request: RuntimeCommand::GetMode,
+                result: Err(AppError::new(ErrorCode::RequestTimeout, "slow controller")),
+            },
+        ));
+        assert!(state.last_error.is_some());
+        state.apply_runtime(
+            &RuntimeCommand::GetMode,
+            RuntimeCommandResult {
+                output: RuntimeCommandOutput::Mode(RunMode::Rule),
+                summary: "ok".into(),
+            },
+        );
+        assert!(
+            state.last_error.is_none(),
+            "runtime recovery should clear stale transient read error"
+        );
+
+        let write_req = req_envelope(
+            5,
+            4,
+            UiRequest::Runtime(RuntimeCommand::SetMode {
+                mode: RunMode::Global,
+            }),
+        );
+        state.begin_envelope(&write_req);
+        state.apply_response_envelope(UiResponseEnvelope::for_request(
+            &write_req,
+            UiResponse::Runtime {
+                request: RuntimeCommand::SetMode {
+                    mode: RunMode::Global,
+                },
+                result: Err(AppError::new(ErrorCode::CoreUnavailable, "write failed")),
+            },
+        ));
+        assert!(state.last_error.is_some());
+        state.apply_realtime(RealtimeEvent::Traffic(crate::domain::TrafficEvent {
+            up: 1,
+            down: 2,
+        }));
+        assert!(
+            state.last_error.is_some(),
+            "write failures must not be silently cleared by realtime telemetry"
+        );
     }
 }
