@@ -1999,13 +1999,15 @@ impl FileProfileStore {
         })
     }
 
+    /// Renders an already-effective (post-`apply_network`) configuration into Mihomo runtime YAML
+    /// for offline validation without re-applying network overrides or double-injecting Tailscale.
     pub(crate) fn render_compiled_runtime_yaml(
         &self,
-        compiled: &serde_yaml::Value,
+        effective: &serde_yaml::Value,
         controller: SocketAddr,
         secret: &str,
     ) -> Result<String, AppError> {
-        self.render_compiled_runtime(compiled, controller, secret)
+        self.render_effective_runtime(effective, controller, secret)
     }
 
     pub fn prepare_candidate(

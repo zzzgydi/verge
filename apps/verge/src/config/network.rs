@@ -221,9 +221,37 @@ impl FileProfileStore {
         controller: SocketAddr,
         secret: &str,
     ) -> Result<String, AppError> {
+        self.render_runtime_value(value, controller, secret, true)
+    }
+
+    /// Renders a value that has already passed through `apply_network` (such as
+    /// `effective_value_ephemeral`, `preview_script_state_redacted_ephemeral`, or
+    /// `validate_agent_*`) into Mihomo runtime YAML without re-applying network
+    /// overrides or double-injecting `Verge-Tailscale`.
+    pub(super) fn render_effective_runtime(
+        &self,
+        value: &Value,
+        controller: SocketAddr,
+        secret: &str,
+    ) -> Result<String, AppError> {
+        self.render_runtime_value(value, controller, secret, false)
+    }
+
+    fn render_runtime_value(
+        &self,
+        value: &Value,
+        controller: SocketAddr,
+        secret: &str,
+        apply_network: bool,
+    ) -> Result<String, AppError> {
         let source = serde_yaml::to_string(value).map_err(storage_error)?;
         let yaml = render_runtime_yaml(&source, &MergeConfig::default(), controller, secret)?;
-        let mut value = self.apply_network(serde_yaml::from_str(&yaml).map_err(storage_error)?)?;
+        let parsed: Value = serde_yaml::from_str(&yaml).map_err(storage_error)?;
+        let mut value = if apply_network {
+            self.apply_network(parsed)?
+        } else {
+            parsed
+        };
         if let Some(tap) = &self.tap_injection {
             let mapping = value.as_mapping_mut().expect("validated runtime mapping");
             super::tap::inject(mapping, tap)?;
@@ -644,5 +672,249 @@ mod tests {
         assert_eq!(range_err.code, ErrorCode::ValidationFailed);
         assert!(range_err.message.contains("198.18.0.1/16"));
         assert!(range_err.message.contains("DNS 覆写"));
+    }
+
+    #[test]
+    fn preview_runtime_rendering_does_not_double_inject_tailscale_or_tap() {
+        use crate::domain::{TAILSCALE_PROXY, TailscaleSettings};
+        use crate::tap::{
+            TAP_PROXY_NAME, TAP_RETURN_LISTENER_NAME, TapCaptureConfig, TapRuntimeInjection,
+        };
+
+        let directory = TestDir::new("preview-tailscale-tap");
+        let mut store = FileProfileStore::open(&directory.0).unwrap();
+        let id = ProfileId::parse("daily").unwrap();
+        let source = r#"
+proxies:
+  - name: HK-01
+    type: ss
+    server: example.com
+    port: 443
+    cipher: aes-128-gcm
+    password: test-password
+proxy-groups:
+  - name: Auto
+    type: select
+    include-all: true
+rules:
+  - MATCH,Auto
+"#;
+        store
+            .import(profile("daily", UpdatePolicy::Manual), source)
+            .unwrap();
+        store.select(&id).unwrap();
+
+        let mut settings = CoreNetworkSettings::default();
+        *settings.tailscale = TailscaleSettings::from_inputs("office", "", "").unwrap();
+        store.set_network_override(Some(settings)).unwrap();
+        store.set_tap_injection(Some(TapRuntimeInjection {
+            tap_proxy_port: 18787,
+            return_port: 18788,
+            config: TapCaptureConfig {
+                domains: vec!["example.com".into()],
+                ..TapCaptureConfig::default()
+            },
+        }));
+
+        let controller = "127.0.0.1:9090".parse().unwrap();
+        let effective = store.effective_value_ephemeral(&id).unwrap();
+        let effective_proxies = effective["proxies"].as_sequence().unwrap();
+        assert_eq!(
+            effective_proxies
+                .iter()
+                .filter(|proxy| proxy["name"].as_str() == Some(TAILSCALE_PROXY))
+                .count(),
+            1
+        );
+        assert_eq!(
+            effective_proxies
+                .iter()
+                .filter(|proxy| proxy["name"].as_str() == Some(TAP_PROXY_NAME))
+                .count(),
+            0
+        );
+        assert!(effective.get("listeners").is_none());
+
+        let preview_runtime = store
+            .render_compiled_runtime_yaml(&effective, controller, "test")
+            .unwrap();
+        let materialized_path = store.materialize_runtime(&id, controller, "test").unwrap();
+        let materialized_runtime = fs::read_to_string(materialized_path).unwrap();
+        let parsed: Value = serde_yaml::from_str(&preview_runtime).unwrap();
+        let materialized_value: Value = serde_yaml::from_str(&materialized_runtime).unwrap();
+        assert_eq!(parsed, materialized_value);
+        let proxies = parsed["proxies"].as_sequence().unwrap();
+        assert_eq!(
+            proxies
+                .iter()
+                .filter(|proxy| proxy["name"].as_str() == Some(TAILSCALE_PROXY))
+                .count(),
+            1
+        );
+        assert_eq!(
+            proxies
+                .iter()
+                .filter(|proxy| proxy["name"].as_str() == Some(TAP_PROXY_NAME))
+                .count(),
+            1
+        );
+        let listeners = parsed["listeners"].as_sequence().unwrap();
+        assert_eq!(
+            listeners
+                .iter()
+                .filter(|listener| listener["name"].as_str() == Some(TAP_RETURN_LISTENER_NAME))
+                .count(),
+            1
+        );
+        assert_eq!(
+            parsed["proxy-groups"][0]["exclude-filter"].as_str(),
+            Some("^Verge-Tailscale$`^Verge-Tap$")
+        );
+
+        let script_preview = store
+            .preview_script_state_redacted_ephemeral(
+                Some(&id),
+                &id,
+                Some("function main(config) { return config; }"),
+            )
+            .unwrap();
+        let after_value = redact_yaml_value(&parse_yaml_mapping(&script_preview.yaml).unwrap());
+        let mihomo_candidate = sanitize_redacted_value_for_mihomo_check(&after_value);
+        let script_runtime = store
+            .render_compiled_runtime_yaml(&mihomo_candidate, controller, "test")
+            .unwrap();
+        let parsed_script: Value = serde_yaml::from_str(&script_runtime).unwrap();
+        assert_eq!(
+            parsed_script["proxies"]
+                .as_sequence()
+                .unwrap()
+                .iter()
+                .filter(|proxy| proxy["name"].as_str() == Some(TAILSCALE_PROXY))
+                .count(),
+            1
+        );
+        assert_eq!(
+            parsed_script["proxies"]
+                .as_sequence()
+                .unwrap()
+                .iter()
+                .filter(|proxy| proxy["name"].as_str() == Some(TAP_PROXY_NAME))
+                .count(),
+            1
+        );
+
+        let created_id = ProfileId::parse("created").unwrap();
+        let created_effective = store
+            .validate_agent_create_local_profile(&created_id, "Created", source, false)
+            .unwrap();
+        assert!(
+            store
+                .render_compiled_runtime_yaml(&created_effective, controller, "test")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn preview_pipeline_still_rejects_genuine_user_tailscale_and_tap_conflicts() {
+        use crate::domain::TailscaleSettings;
+        use crate::tap::{TapCaptureConfig, TapRuntimeInjection};
+
+        let directory = TestDir::new("preview-user-conflicts");
+        let mut store = FileProfileStore::open(&directory.0).unwrap();
+        let controller = "127.0.0.1:9090".parse().unwrap();
+
+        let mut settings = CoreNetworkSettings::default();
+        *settings.tailscale = TailscaleSettings::from_inputs("office", "", "").unwrap();
+        store.set_network_override(Some(settings)).unwrap();
+        store.set_tap_injection(Some(TapRuntimeInjection {
+            tap_proxy_port: 18787,
+            return_port: 18788,
+            config: TapCaptureConfig::default(),
+        }));
+
+        let ts_conflict_id = ProfileId::parse("ts-conflict").unwrap();
+        store
+            .import(
+                profile("ts-conflict", UpdatePolicy::Manual),
+                "proxies:\n  - name: Verge-Tailscale\n    type: direct\nrules:\n  - MATCH,DIRECT\n",
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .effective_value_ephemeral(&ts_conflict_id)
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+        assert_eq!(
+            store
+                .materialize_runtime(&ts_conflict_id, controller, "test")
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+
+        let tap_proxy_conflict_id = ProfileId::parse("tap-proxy-conflict").unwrap();
+        store
+            .import(
+                profile("tap-proxy-conflict", UpdatePolicy::Manual),
+                "proxies:\n  - name: Verge-Tap\n    type: http\n    server: 127.0.0.1\n    port: 8888\nrules:\n  - MATCH,DIRECT\n",
+            )
+            .unwrap();
+        let tap_proxy_effective = store
+            .effective_value_ephemeral(&tap_proxy_conflict_id)
+            .unwrap();
+        assert_eq!(
+            store
+                .render_compiled_runtime_yaml(&tap_proxy_effective, controller, "test")
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+        assert_eq!(
+            store
+                .materialize_runtime(&tap_proxy_conflict_id, controller, "test")
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+
+        let tap_listener_conflict_id = ProfileId::parse("tap-listener-conflict").unwrap();
+        store
+            .import(
+                profile("tap-listener-conflict", UpdatePolicy::Manual),
+                "listeners:\n  - name: verge-tap-return\n    type: http\n    listen: 127.0.0.1\n    port: 9999\nrules:\n  - MATCH,DIRECT\n",
+            )
+            .unwrap();
+        let tap_listener_effective = store
+            .effective_value_ephemeral(&tap_listener_conflict_id)
+            .unwrap();
+        assert_eq!(
+            store
+                .render_compiled_runtime_yaml(&tap_listener_effective, controller, "test")
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+
+        let merge_clean_id = ProfileId::parse("merge-clean").unwrap();
+        store
+            .import(
+                profile("merge-clean", UpdatePolicy::Manual),
+                "proxies:\n  - name: HK-01\n    type: direct\nrules:\n  - MATCH,DIRECT\n",
+            )
+            .unwrap();
+        store
+            .set_merge_yaml(
+                "rules:\n  - key: proxies\n    op: prepend\n    items:\n      - name: Verge-Tailscale\n        type: direct\n",
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .effective_value_ephemeral(&merge_clean_id)
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
     }
 }
