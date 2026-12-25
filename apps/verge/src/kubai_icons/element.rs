@@ -67,8 +67,6 @@ pub enum ProxyGroupActionSlot {
     HeaderTestOrStop,
     HeaderLocate,
     PickFastest,
-    Sort,
-    HideUnavailable,
 }
 
 /// Stable cross-page icon slot so playback survives collapse/expand, state swaps, and re-renders.

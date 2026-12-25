@@ -1025,7 +1025,6 @@ impl Render for ProxyPage {
                 })
                 .into_any_element()
         } else {
-            let has_global_query = !self.query.trim().is_empty();
             let nav_entries = if !global {
                 model::matching_rule_groups(&self.snapshot, &self.query)
             } else {
@@ -1036,7 +1035,6 @@ impl Render for ProxyPage {
 
             let middle_pane = if let Some(group_index) = active_group {
                 let command_band = tools::render(group_index, self, hairline, window, cx);
-                let spectrum_strip = rail::render(group_index, self, hairline, cx);
                 let matrix_body = if self.rows.is_empty() {
                     v_flex()
                         .debug_selector(|| "proxies-empty-filtered".into())
@@ -1099,7 +1097,6 @@ impl Render for ProxyPage {
                     .min_h_0()
                     .child(measure_matrix)
                     .child(command_band)
-                    .child(spectrum_strip)
                     .child(matrix_body)
                     .into_any_element()
             } else {
@@ -1148,15 +1145,9 @@ impl Render for ProxyPage {
                     .border_b_1()
                     .border_color(hairline)
                     .overflow_x_scroll()
-                    .children(nav_entries.iter().map(|&(ix, matched)| {
+                    .children(nav_entries.iter().map(|&(ix, _)| {
                         let active = active_group == Some(ix);
-                        rows::render_group_strip_pill(
-                            ix,
-                            active,
-                            has_global_query.then_some(matched),
-                            self,
-                            cx,
-                        )
+                        rows::render_group_strip_pill(ix, active, self, cx)
                     }));
                 v_flex()
                     .flex_1()
@@ -1218,12 +1209,11 @@ impl Render for ProxyPage {
                                 .w_full()
                                 .overflow_y_scrollbar()
                                 .child(v_flex().w_full().pb(px(12.)).children(
-                                    nav_entries.iter().map(|&(ix, matched)| {
+                                    nav_entries.iter().map(|&(ix, _)| {
                                         let active = active_group == Some(ix);
                                         rows::render_group_nav_row(
                                             ix,
                                             active,
-                                            has_global_query.then_some(matched),
                                             compact_nav,
                                             self,
                                             hairline,

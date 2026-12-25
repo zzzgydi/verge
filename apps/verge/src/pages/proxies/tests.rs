@@ -47,6 +47,24 @@ fn snapshot() -> ProxySnapshot {
     }
 }
 
+fn select_dropdown_item(
+    cx: &mut VisualTestContext,
+    trigger_selector: &'static str,
+    item_index: usize,
+) {
+    let trigger = cx
+        .debug_bounds(trigger_selector)
+        .unwrap_or_else(|| panic!("missing dropdown trigger {trigger_selector}"));
+    cx.simulate_click(trigger.center(), Modifiers::default());
+    cx.run_until_parked();
+    for _ in 0..=item_index {
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+    }
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+}
+
 #[gpui_kit::test]
 fn new_group_toolbar_renders_before_search_input_preparation(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
@@ -597,10 +615,15 @@ fn workbench_chain_resolution_pick_fastest_udp_filter_and_cancel(cx: &mut TestAp
         UiRequest::Runtime(RuntimeCommand::SelectProxy { group, proxy })
             if group == "Proxy" && proxy == "SG-01"
     )));
-    // UDP-only filter retains only UDP-capable nodes (HK-01, US-01) in group 0.
-    let udp_btn = cx.debug_bounds("udp-only-0").unwrap();
-    cx.simulate_click(udp_btn.center(), Modifiers::default());
-    cx.run_until_parked();
+    // Flat toggle buttons are replaced by native Sort/Filter dropdowns; left rail keeps group type label.
+    assert!(cx.debug_bounds("udp-only-0").is_none());
+    assert!(cx.debug_bounds("hide-unavailable-0").is_none());
+    assert!(cx.debug_bounds("node-sort-0").is_some());
+    assert!(cx.debug_bounds("group-type-0").is_some());
+    assert!(cx.debug_bounds("proxy-meta-0-0").is_some());
+    assert!(cx.debug_bounds("proxy-meta-0-1").is_some());
+    // UDP-only filter via native Filter dropdown retains only UDP-capable nodes (HK-01, US-01) in group 0.
+    select_dropdown_item(cx, "node-filter-0", 0);
     cx.update(|_, cx| {
         let group0_members: Vec<usize> = page
             .read(cx)
@@ -1287,9 +1310,9 @@ fn p1_left_rail_switching_per_group_filters_and_global_search_coordination(
     });
     cx.simulate_input("HK");
     cx.run_until_parked();
-    let udp0 = cx.debug_bounds("udp-only-0").unwrap();
-    cx.simulate_click(udp0.center(), Modifiers::default());
-    cx.run_until_parked();
+    assert!(cx.debug_bounds("udp-only-0").is_none());
+    assert!(cx.debug_bounds("hide-unavailable-0").is_none());
+    select_dropdown_item(cx, "node-filter-0", 0);
     assert!(
         cx.debug_bounds("clear-group-filter-0").is_none(),
         "filter row must not render a redundant clear-filters button"
@@ -1308,13 +1331,11 @@ fn p1_left_rail_switching_per_group_filters_and_global_search_coordination(
         );
     });
 
-    // 2. Switch to Media via left rail and set hide-unavailable on Media.
+    // 2. Switch to Media via left rail and set hide-unavailable on Media via Filter dropdown.
     let media_row = cx.debug_bounds("proxy-group-1").unwrap();
     cx.simulate_click(media_row.center(), Modifiers::default());
     cx.run_until_parked();
-    let hide1 = cx.debug_bounds("hide-unavailable-1").unwrap();
-    cx.simulate_click(hide1.center(), Modifiers::default());
-    cx.run_until_parked();
+    select_dropdown_item(cx, "node-filter-1", 1);
     cx.update(|_, cx| {
         let p = page.read(cx);
         assert_eq!(p.active_group_index(), Some(1));
@@ -1537,11 +1558,13 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
         "page-content must sit flush inside content-pane"
     );
     assert!(
-        (strip.right() - page_content.right()).abs() <= px(1.),
-        "horizontal spectrum strip must span flush to page-content right edge"
+        strip.top() >= tools.top() && strip.bottom() <= tools.bottom(),
+        "mini spectrum strip must sit inline inside proxy-tools command band"
     );
-    assert!(strip.top() >= tools.bottom() - px(1.));
-    assert!(list.top() >= strip.bottom() - px(1.));
+    assert!(
+        list.top() >= tools.bottom() - px(1.),
+        "proxy list must begin immediately below the 2-row command band"
+    );
 
     // Equal-height alignment across topbar and middle toolbar controls (TOOLBAR_CONTROL_HEIGHT = 28px).
     for selector in [
@@ -1558,11 +1581,19 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
             bounds.size.height
         );
     }
+    assert!(
+        cx.debug_bounds("udp-only-0").is_none(),
+        "flat UDP toggle button must be replaced by native Filter dropdown"
+    );
+    assert!(
+        cx.debug_bounds("hide-unavailable-0").is_none(),
+        "flat hide-unavailable button must be replaced by native Filter dropdown"
+    );
     for selector in [
         "group-search-0",
         "node-sort-0",
-        "udp-only-0",
-        "hide-unavailable-0",
+        "node-filter-0",
+        "proxies-latency-strip",
         "pick-fastest-0",
         "locate-0",
         "test-group-0",
@@ -1597,32 +1628,29 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
         cx.debug_bounds("proxy-group-title-0").is_some(),
         "clean group title must render in identity row"
     );
-    let hide_unavailable = cx.debug_bounds("hide-unavailable-0").unwrap();
+    assert!(
+        cx.debug_bounds("group-type-0").is_some(),
+        "left rail must keep group type label"
+    );
+    let node_sort = cx.debug_bounds("node-sort-0").unwrap();
+    let node_filter = cx.debug_bounds("node-filter-0").unwrap();
     let rail_total = cx.debug_bounds("proxies-rail-total").unwrap();
     assert!(
-        (hide_unavailable.left() - test_group.left()).abs() < px(0.5),
-        "hide-unavailable and test-group must share exact left edge: {:?} vs {:?}",
-        hide_unavailable.left(),
-        test_group.left()
+        node_sort.right() < node_filter.left() && node_filter.right() < strip.left(),
+        "filter row order must be [Search] [Sort dropdown] [Filter dropdown] [Mini spectrum]"
     );
     assert!(
-        (hide_unavailable.right() - test_group.right()).abs() < px(0.5),
-        "second-row filter controls must flush-align right with top-row actions"
-    );
-    assert!(
-        (hide_unavailable.size.width - test_group.size.width).abs() < px(0.5),
-        "hide-unavailable and test-group must share exact width: {:?} vs {:?}",
-        hide_unavailable.size.width,
-        test_group.size.width
+        (strip.center().y - node_filter.center().y).abs() <= px(1.),
+        "mini spectrum bar must share the exact same toolbar row as Sort/Filter dropdowns"
     );
     assert!(
         (rail_total.right() - test_group.right()).abs() <= px(0.5),
-        "spectrum row total must flush-align right with top-row actions"
+        "inline spectrum total must flush-align right with top-row actions"
     );
     let group_delay = cx.debug_bounds("group-delay-0").unwrap();
     assert!(
         (group_delay.size.width - px(52.)).abs() <= px(0.5),
-        "left rail delay badge must use compact 52px width, got {:?}",
+        "left rail delay text must use compact 52px min width, got {:?}",
         group_delay.size.width
     );
 
@@ -1651,9 +1679,13 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
     cx.run_until_parked();
     let testing_delay = cx.debug_bounds("group-delay-0").unwrap();
     assert!(
-        testing_delay.size.width > px(52.),
-        "pending English Testing… badge must expand beyond 52px min width instead of clipping, got {:?}",
+        testing_delay.size.width >= px(52.),
+        "pending English Testing label must not shrink below 52px min width, got {:?}",
         testing_delay.size.width
+    );
+    assert!(
+        (testing_delay.right() - group_delay.right()).abs() <= px(0.5),
+        "pending delay text must stay right-aligned without shifting"
     );
     cx.update(|_, cx| {
         page.update(cx, |p, cx| {
@@ -2233,38 +2265,31 @@ fn trailing_toolbar_actions_match_exact_width_and_edges_in_both_languages(cx: &m
         cx.run_until_parked();
 
         let test_group = cx.debug_bounds("test-group-0").unwrap();
-        let hide_unavailable = cx.debug_bounds("hide-unavailable-0").unwrap();
+        let node_sort = cx.debug_bounds("node-sort-0").unwrap();
+        let node_filter = cx.debug_bounds("node-filter-0").unwrap();
+        let strip = cx.debug_bounds("proxies-latency-strip").unwrap();
+        let rail_total = cx.debug_bounds("proxies-rail-total").unwrap();
+        assert!(cx.debug_bounds("hide-unavailable-0").is_none());
+        assert!(cx.debug_bounds("udp-only-0").is_none());
         assert!(
-            (test_group.left() - hide_unavailable.left()).abs() < px(0.5),
-            "{language}: test-group left {:?} must equal hide-unavailable left {:?}",
-            test_group.left(),
-            hide_unavailable.left()
-        );
-        assert!(
-            (test_group.right() - hide_unavailable.right()).abs() < px(0.5),
-            "{language}: test-group right {:?} must equal hide-unavailable right {:?}",
+            (test_group.right() - rail_total.right()).abs() < px(0.5),
+            "{language}: test-group right {:?} must flush-align with inline spectrum total right {:?}",
             test_group.right(),
-            hide_unavailable.right()
+            rail_total.right()
         );
-        assert!(
-            (test_group.size.width - hide_unavailable.size.width).abs() < px(0.5),
-            "{language}: test-group width {:?} must equal hide-unavailable width {:?}",
-            test_group.size.width,
-            hide_unavailable.size.width
-        );
-        assert!(
-            (test_group.size.height - px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT)).abs()
-                < px(0.5),
-            "{language}: test-group height {:?} must equal TOOLBAR_CONTROL_HEIGHT",
-            test_group.size.height
-        );
-        assert!(
-            (hide_unavailable.size.height - px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
-                .abs()
-                < px(0.5),
-            "{language}: hide-unavailable height {:?} must equal TOOLBAR_CONTROL_HEIGHT",
-            hide_unavailable.size.height
-        );
+        for (name, bounds) in [
+            ("test-group", test_group),
+            ("node-sort", node_sort),
+            ("node-filter", node_filter),
+            ("proxies-latency-strip", strip),
+        ] {
+            assert!(
+                (bounds.size.height - px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT)).abs()
+                    < px(0.5),
+                "{language}: {name} height {:?} must equal TOOLBAR_CONTROL_HEIGHT",
+                bounds.size.height
+            );
+        }
 
         // Batch-testing cancel state ("Stop" / "停止") must keep the exact same width and edges.
         cx.update(|_, cx| {
@@ -2276,10 +2301,9 @@ fn trailing_toolbar_actions_match_exact_width_and_edges_in_both_languages(cx: &m
         });
         cx.run_until_parked();
         let stop_group = cx.debug_bounds("test-group-0").unwrap();
-        let hide_during_test = cx.debug_bounds("hide-unavailable-0").unwrap();
-        assert!((stop_group.left() - hide_during_test.left()).abs() < px(0.5));
-        assert!((stop_group.right() - hide_during_test.right()).abs() < px(0.5));
-        assert!((stop_group.size.width - hide_during_test.size.width).abs() < px(0.5));
+        assert!((stop_group.left() - test_group.left()).abs() < px(0.5));
+        assert!((stop_group.right() - test_group.right()).abs() < px(0.5));
+        assert!((stop_group.size.width - test_group.size.width).abs() < px(0.5));
 
         cx.update(|_, cx| {
             page.update(cx, |page, cx| {
@@ -2493,4 +2517,234 @@ fn delay_button_keeps_spinner_signal_icon_and_label_unclipped_in_both_languages(
             }
         }
     }
+}
+
+#[gpui_kit::test]
+fn r13b2_sort_and_filter_dropdowns_update_order_and_reset(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, _rx) = mpsc::sync_channel(64);
+    let holder = Rc::new(RefCell::new(None));
+    let copy = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *copy.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    let page = cx.update(|_, cx| view.read(cx).proxy_page.clone());
+    cx.simulate_resize(size(px(1200.), px(800.)));
+
+    let snap = ProxySnapshot {
+        groups: vec![ProxyGroup {
+            name: "Main".into(),
+            kind: "Selector".into(),
+            selected: Some("Zeta".into()),
+            members: vec!["Zeta".into(), "Alpha".into(), "Beta".into()],
+        }],
+        proxies: [
+            (
+                "Zeta".into(),
+                ProxyDetails {
+                    kind: "AnyTLS".into(),
+                    udp: Some(true),
+                    delay: Some(180),
+                    ..Default::default()
+                },
+            ),
+            (
+                "Alpha".into(),
+                ProxyDetails {
+                    kind: "VLESS".into(),
+                    udp: Some(false),
+                    delay: Some(40),
+                    ..Default::default()
+                },
+            ),
+            (
+                "Beta".into(),
+                ProxyDetails {
+                    kind: "Trojan".into(),
+                    udp: Some(true),
+                    delay: Some(0),
+                    ..Default::default()
+                },
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Proxies;
+            v.state.mode = Some(RunMode::Rule);
+            v.state.proxies = Arc::new(snap);
+            v.sync_proxies(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let member_order = |cx: &mut VisualTestContext| -> Vec<usize> {
+        cx.update(|_, cx| {
+            page.read(cx)
+                .rows
+                .iter()
+                .flat_map(|row| row.members.iter().copied())
+                .collect()
+        })
+    };
+    assert_eq!(member_order(cx), vec![0, 1, 2]);
+
+    // Sort dropdown: item 1 = Latency Asc (Alpha 40ms, Zeta 180ms, Beta 0ms/failed last).
+    select_dropdown_item(cx, "node-sort-0", 1);
+    assert_eq!(member_order(cx), vec![1, 0, 2]);
+    cx.update(|_, cx| assert_eq!(page.read(cx).group_filters["Main"].sort, 2));
+
+    // Sort dropdown: item 2 = Name Asc (Alpha, Beta, Zeta).
+    select_dropdown_item(cx, "node-sort-0", 2);
+    assert_eq!(member_order(cx), vec![1, 2, 0]);
+    cx.update(|_, cx| assert_eq!(page.read(cx).group_filters["Main"].sort, 1));
+
+    // Filter dropdown: item 0 = UDP only (Beta, Zeta), then item 1 = Hide unavailable (Zeta only).
+    select_dropdown_item(cx, "node-filter-0", 0);
+    assert_eq!(member_order(cx), vec![2, 0]);
+    select_dropdown_item(cx, "node-filter-0", 1);
+    assert_eq!(member_order(cx), vec![0]);
+
+    // Filter dropdown: item 2 = Reset filters (skips separator), restoring all 3 while keeping Name Asc sort.
+    select_dropdown_item(cx, "node-filter-0", 2);
+    assert_eq!(member_order(cx), vec![1, 2, 0]);
+    cx.update(|_, cx| {
+        let filter = &page.read(cx).group_filters["Main"];
+        assert!(!filter.udp_only);
+        assert!(!filter.available_only);
+        assert_eq!(filter.sort, 1);
+    });
+
+    // Sort dropdown: item 0 = Default restores original order [0, 1, 2].
+    select_dropdown_item(cx, "node-sort-0", 0);
+    assert_eq!(member_order(cx), vec![0, 1, 2]);
+}
+
+#[gpui_kit::test]
+fn r13b2_spectrum_summary_includes_subgroups_and_leaf_nodes_in_total(cx: &mut TestAppContext) {
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, _rx) = mpsc::sync_channel(64);
+    let holder = Rc::new(RefCell::new(None));
+    let copy = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *copy.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1200.), px(800.)));
+    cx.update(|window, _| window.activate_window());
+
+    // Build a group with 7 nested sub-groups + 79 leaf nodes = 86 total items.
+    let mut members = Vec::with_capacity(86);
+    let mut groups = Vec::with_capacity(8);
+    let mut proxies = std::collections::BTreeMap::new();
+    for i in 0..7 {
+        let sub_name = format!("SubGroup-{i}");
+        members.push(sub_name.clone());
+        proxies.insert(
+            sub_name.clone(),
+            ProxyDetails {
+                kind: "URLTest".into(),
+                selected: Some("Leaf-00".into()),
+                ..Default::default()
+            },
+        );
+        groups.push(ProxyGroup {
+            name: sub_name,
+            kind: "URLTest".into(),
+            selected: Some("Leaf-00".into()),
+            members: vec!["Leaf-00".into()],
+        });
+    }
+    for i in 0..79 {
+        let leaf_name = format!("Leaf-{i:02}");
+        members.push(leaf_name.clone());
+        let delay = if i < 30 {
+            Some(80)
+        } else if i < 50 {
+            Some(320)
+        } else if i < 60 {
+            Some(0)
+        } else {
+            None
+        };
+        proxies.insert(
+            leaf_name,
+            ProxyDetails {
+                kind: "AnyTLS".into(),
+                udp: Some(true),
+                delay,
+                ..Default::default()
+            },
+        );
+    }
+    groups.insert(
+        0,
+        ProxyGroup {
+            name: "Proxy".into(),
+            kind: "Selector".into(),
+            selected: Some("SubGroup-0".into()),
+            members,
+        },
+    );
+    let snap = ProxySnapshot { groups, proxies };
+
+    let summary = super::rail::GroupSpectrumSummary::from_group(
+        &snap,
+        0,
+        &HashMap::new(),
+        &HashMap::new(),
+        None,
+    );
+    assert_eq!(summary.low, 30);
+    assert_eq!(summary.slow, 20);
+    assert_eq!(summary.failed, 10);
+    assert_eq!(summary.untested, 19);
+    assert_eq!(summary.subgroups, 7);
+    assert_eq!(
+        summary.total(),
+        86,
+        "spectrum total must include both nested sub-groups (7) and leaf nodes (79)"
+    );
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Proxies;
+            v.state.mode = Some(RunMode::Rule);
+            v.state.proxies = Arc::new(snap);
+            v.sync_proxies(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let spectrum = cx.debug_bounds("proxies-latency-spectrum").unwrap();
+    cx.simulate_mouse_move(spectrum.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(320));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("proxies-latency-popover").is_some(),
+        "hovering inline mini spectrum bar must open breakdown popover after 300ms"
+    );
+    assert!(
+        cx.debug_bounds("proxies-latency-tier-subgroups").is_some(),
+        "popover must show the sub-groups tier row when the group contains nested sub-groups"
+    );
 }

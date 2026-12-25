@@ -153,43 +153,9 @@ pub(super) fn render_tailnet_status_badge(
         .into_any_element()
 }
 
-fn protocol_badge(text: impl Into<SharedString>, cx: &App) -> impl IntoElement {
-    div()
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .px(px(5.))
-        .py(px(0.5))
-        .rounded(px(4.))
-        .text_size(px(11.))
-        .line_height(px(15.))
-        .font_medium()
-        .bg(cx.theme().muted.opacity(0.85))
-        .border_1()
-        .border_color(cx.theme().border.opacity(0.65))
-        .text_color(cx.theme().foreground.opacity(0.78))
-        .child(text.into())
-}
-
-fn capability_badge(text: impl Into<SharedString>, cx: &App) -> impl IntoElement {
-    div()
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .px(px(4.5))
-        .py(px(0.5))
-        .rounded(px(4.))
-        .text_size(px(10.5))
-        .line_height(px(15.))
-        .bg(appearance::well_background(cx))
-        .border_1()
-        .border_color(cx.theme().border.opacity(0.55))
-        .text_color(cx.theme().muted_foreground)
-        .child(text.into())
-}
-
 pub(super) fn render_group_nav_row(
     ix: usize,
     active: bool,
-    match_count: Option<usize>,
     compact: bool,
     page: &ProxyPage,
     hairline: Hsla,
@@ -213,10 +179,6 @@ pub(super) fn render_group_nav_row(
         Some(route) if route.chained => format!("{selected_label} → {}", route.leaf),
         _ => selected_label.clone(),
     };
-    let count_text = match match_count {
-        Some(matched) => format!("{matched}/{}", group.members.len()),
-        None => group.members.len().to_string(),
-    };
     let dark = cx.theme().is_dark();
     let label_id = format!("proxy-group-{ix}");
     let delay_pill_width = px(if compact { 48. } else { 52. });
@@ -229,14 +191,11 @@ pub(super) fn render_group_nav_row(
             .id(SharedString::from(format!("group-delay-{ix}")))
             .debug_selector(move || format!("group-delay-{ix}"))
             .flex_shrink_0()
-            .w(delay_pill_width)
+            .min_w(delay_pill_width)
             .h(px(20.))
-            .px(px(3.))
             .gap_1()
             .items_center()
-            .justify_center()
-            .rounded(px(4.))
-            .bg(cx.theme().muted)
+            .justify_end()
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .child(
                 div()
@@ -275,11 +234,8 @@ pub(super) fn render_group_nav_row(
             .flex_shrink_0()
             .min_w(delay_pill_width)
             .h(px(20.))
-            .px(px(4.))
             .items_center()
-            .justify_center()
-            .rounded(px(4.))
-            .bg(color.opacity(if dark { 0.12 } else { 0.07 }))
+            .justify_end()
             .text_size(px(11.))
             .font_semibold()
             .font_features(appearance::tabular_nums())
@@ -357,6 +313,7 @@ pub(super) fn render_group_nav_row(
                         )
                         .child(
                             div()
+                                .debug_selector(move || format!("group-type-{ix}"))
                                 .flex_shrink_0()
                                 .px(px(5.))
                                 .py(px(1.))
@@ -374,18 +331,6 @@ pub(super) fn render_group_nav_row(
                                     cx.theme().muted_foreground
                                 })
                                 .child(group_type_label(&group.kind, page.lang)),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(11.))
-                                .font_features(appearance::tabular_nums())
-                                .text_color(if match_count.is_some() {
-                                    cx.theme().primary
-                                } else {
-                                    cx.theme().muted_foreground
-                                })
-                                .child(count_text),
                         ),
                 )
                 .child(
@@ -418,7 +363,6 @@ pub(super) fn render_group_nav_row(
 pub(super) fn render_group_strip_pill(
     ix: usize,
     active: bool,
-    match_count: Option<usize>,
     page: &ProxyPage,
     cx: &mut Context<ProxyPage>,
 ) -> AnyElement {
@@ -440,10 +384,6 @@ pub(super) fn render_group_strip_pill(
         None => cx.theme().muted_foreground.opacity(0.45),
     };
     let label_id = format!("proxy-group-{ix}");
-    let count_text = match match_count {
-        Some(matched) => format!("{matched}/{}", group.members.len()),
-        None => group.members.len().to_string(),
-    };
     h_flex()
         .id(SharedString::from(label_id.clone()))
         .debug_selector(move || label_id.clone())
@@ -480,13 +420,6 @@ pub(super) fn render_group_strip_pill(
                 .font_medium()
                 .whitespace_nowrap()
                 .child(group.name.clone()),
-        )
-        .child(
-            div()
-                .text_size(px(10.5))
-                .font_features(appearance::tabular_nums())
-                .text_color(cx.theme().muted_foreground)
-                .child(count_text),
         )
         .into_any_element()
 }
@@ -584,11 +517,11 @@ fn card(group: usize, member: usize, page: &ProxyPage, cx: &mut Context<ProxyPag
         page.lang,
     );
     let nested_group = jump_target_group(page, proxy);
-    let nested_leaf = nested_route.as_ref().map(|route| route.leaf.clone());
+    let nested_leaf = nested_route.as_ref().map(|route| route.leaf.as_str());
     let tailnet_target_name = if direct_tailnet_only {
         proxy.as_str()
     } else {
-        nested_leaf.as_deref().unwrap_or(proxy.as_str())
+        nested_leaf.unwrap_or(proxy.as_str())
     };
     let tailnet_ip = tailnet_only
         .then(|| tailnet_ipv4(tailnet_target_name, &page.tailscale_status))
@@ -602,17 +535,10 @@ fn card(group: usize, member: usize, page: &ProxyPage, cx: &mut Context<ProxyPag
         entry.name.len(),
         entry.name.clone() + proxy
     );
-    let mut metadata = h_flex()
-        .gap_1p5()
-        .items_center()
-        .min_w_0()
-        .overflow_hidden()
-        .child(protocol_badge(
-            detail.map_or("Unknown", |p| p.kind.as_str()).to_owned(),
-            cx,
-        ));
+    let mut meta_parts: Vec<&str> = Vec::with_capacity(6);
+    meta_parts.push(detail.map_or("Unknown", |p| p.kind.as_str()));
     if let Some(details) = detail {
-        for (enabled, name) in [
+        for (enabled, label) in [
             (details.udp == Some(true), "UDP"),
             (details.xudp, "XUDP"),
             (details.tfo, "TFO"),
@@ -620,64 +546,39 @@ fn card(group: usize, member: usize, page: &ProxyPage, cx: &mut Context<ProxyPag
             (details.smux, "SMUX"),
         ] {
             if enabled {
-                metadata = metadata.child(capability_badge(name, cx));
+                meta_parts.push(label);
             }
         }
-        if let Some(leaf) = nested_leaf.as_ref() {
-            let dark = cx.theme().is_dark();
-            metadata = metadata.child(
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .min_w_0()
-                    .px(px(5.))
-                    .py(px(0.5))
-                    .rounded(px(4.))
-                    .bg(if selected {
-                        cx.theme().primary.opacity(if dark { 0.16 } else { 0.12 })
-                    } else {
-                        cx.theme().accent.opacity(0.85)
-                    })
-                    .border_1()
-                    .border_color(cx.theme().list_active_border.opacity(if selected {
-                        0.75
-                    } else {
-                        0.5
-                    }))
-                    .child(
-                        Icon::new(gpui_kit::assets::IconName::Layers)
-                            .size(px(10.5))
-                            .flex_shrink_0()
-                            .text_color(cx.theme().accent_foreground),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.))
-                            .line_height(px(15.))
-                            .text_color(cx.theme().accent_foreground)
-                            .child(leaf.clone()),
-                    ),
-            );
-        }
-        if let Some(ip) = tailnet_ip {
-            metadata = metadata.child(
+    }
+    let meta_text = meta_parts.join(" · ");
+    let meta_color = cx.theme().muted_foreground.opacity(0.75);
+    let metadata = h_flex()
+        .debug_selector(move || format!("proxy-meta-{group}-{member}"))
+        .gap_1()
+        .items_center()
+        .min_w_0()
+        .overflow_hidden()
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .line_height(px(15.))
+                .text_color(meta_color)
+                .child(meta_text),
+        )
+        .when_some(tailnet_ip, |row, ip| {
+            row.child(
                 div()
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .px(px(5.))
-                    .py(px(0.5))
-                    .rounded(px(4.))
-                    .bg(cx.theme().muted.opacity(0.7))
-                    .text_size(px(10.5))
+                    .text_xs()
                     .line_height(px(15.))
                     .font_features(appearance::tabular_nums())
-                    .text_color(cx.theme().muted_foreground)
-                    .child(ip),
-            );
-        }
-    }
+                    .text_color(meta_color)
+                    .child(format!("· {ip}")),
+            )
+        });
     let full_name = proxy.clone();
     let copy_name = proxy.clone();
     let menu_group = entry.name.clone();
@@ -837,7 +738,7 @@ fn card(group: usize, member: usize, page: &ProxyPage, cx: &mut Context<ProxyPag
                 .flex_shrink_0()
                 .rounded(px(5.))
                 .border_1()
-                .border_color(delay_view.color.opacity(0.24))
+                .border_color(cx.theme().border.opacity(if dark { 0.72 } else { 0.85 }))
                 .custom(delay_view.button_style(cx))
                 // Keep the foreground on the content as well: pointer/disabled styles
                 // must never replace the color of a newly received measurement.
@@ -1067,16 +968,12 @@ impl DelayPresentation {
     }
 
     pub(super) fn button_style(&self, cx: &App) -> ButtonCustomVariant {
-        let [normal, hover, active] = if cx.theme().is_dark() {
-            [0.09, 0.13, 0.16]
-        } else {
-            [0.04, 0.06, 0.08]
-        };
+        let dark = cx.theme().is_dark();
         ButtonCustomVariant::new(cx)
             .foreground(self.color)
-            .color(self.color.opacity(normal))
-            .hover(self.color.opacity(hover))
-            .active(self.color.opacity(active))
+            .color(transparent_black())
+            .hover(cx.theme().muted.opacity(if dark { 0.55 } else { 0.65 }))
+            .active(cx.theme().muted.opacity(if dark { 0.8 } else { 0.9 }))
     }
 }
 

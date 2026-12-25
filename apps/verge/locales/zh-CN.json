@@ -1517,5 +1517,18 @@
   "test.cache.just_now": "刚刚缓存",
   "test.cache.minutes_ago": "缓存于 {minutes} 分钟前",
   "test.cache.refreshing": "后台更新中…",
-  "test.sites.click_to_probe": "点击进行分流探测"
+  "test.sites.click_to_probe": "点击进行分流探测",
+  "proxies.sort_trigger": "排序: {value}",
+  "proxies.sort_default_short": "默认",
+  "proxies.sort_delay_short": "延迟",
+  "proxies.sort_name_short": "名称",
+  "proxies.sort_delay_asc": "延迟从低到高",
+  "proxies.sort_name_asc": "名称 A → Z",
+  "proxies.filter_trigger": "筛选: {value}",
+  "proxies.filter_all": "全部",
+  "proxies.filter_count": "{count} 项",
+  "proxies.filter_udp_only": "仅 UDP",
+  "proxies.filter_reset": "重置筛选",
+  "proxies.group_items_total": "本组共 {count} 项",
+  "proxies.spectrum_subgroups": "子分组与内置"
 }

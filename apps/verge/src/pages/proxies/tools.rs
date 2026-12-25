@@ -112,6 +112,52 @@ impl ProxyPage {
         members
     }
 
+    fn prune_empty_group_filter(&mut self, group_name: &str) {
+        if self
+            .group_filters
+            .get(group_name)
+            .is_some_and(|f| f.query.is_empty() && f.sort == 0 && !f.available_only && !f.udp_only)
+        {
+            self.group_filters.remove(group_name);
+        }
+    }
+
+    pub(super) fn set_group_sort(&mut self, group_name: &str, sort: u8, cx: &mut Context<Self>) {
+        self.group_filters
+            .entry(group_name.to_owned())
+            .or_default()
+            .sort = sort;
+        self.prune_empty_group_filter(group_name);
+        self.rebuild();
+        cx.notify();
+    }
+
+    pub(super) fn toggle_group_udp_only(&mut self, group_name: &str, cx: &mut Context<Self>) {
+        let filter = self.group_filters.entry(group_name.to_owned()).or_default();
+        filter.udp_only = !filter.udp_only;
+        self.prune_empty_group_filter(group_name);
+        self.rebuild();
+        cx.notify();
+    }
+
+    pub(super) fn toggle_group_available_only(&mut self, group_name: &str, cx: &mut Context<Self>) {
+        let filter = self.group_filters.entry(group_name.to_owned()).or_default();
+        filter.available_only = !filter.available_only;
+        self.prune_empty_group_filter(group_name);
+        self.rebuild();
+        cx.notify();
+    }
+
+    pub(super) fn reset_group_filter_flags(&mut self, group_name: &str, cx: &mut Context<Self>) {
+        if let Some(filter) = self.group_filters.get_mut(group_name) {
+            filter.udp_only = false;
+            filter.available_only = false;
+        }
+        self.prune_empty_group_filter(group_name);
+        self.rebuild();
+        cx.notify();
+    }
+
     pub(super) fn test_all(&mut self, group: usize, cx: &mut Context<Self>) {
         if self.tests_blocked() {
             return;
@@ -191,7 +237,6 @@ fn trailing_action_width(lang: Lang, window: &Window) -> Pixels {
     let max_label_width = [
         tr(lang, "proxies.test_group"),
         tr(lang, "proxies.stop_testing"),
-        tr(lang, "proxies.hide_unavailable"),
     ]
     .into_iter()
     .fold(px(0.), |width, label| {
@@ -210,6 +255,18 @@ fn trailing_action_width(lang: Lang, window: &Window) -> Pixels {
     });
     let chrome = rems(1.25).to_pixels(rem) + px(14. + 2. + 4.);
     max_label_width + chrome
+}
+
+fn active_dropdown_style(button: Button, dark: bool, cx: &App) -> Button {
+    button
+        .bg(cx.theme().accent)
+        .text_color(cx.theme().accent_foreground)
+        .border_1()
+        .border_color(
+            cx.theme()
+                .list_active_border
+                .opacity(if dark { 0.65 } else { 0.8 }),
+        )
 }
 
 pub(super) fn render(
@@ -250,12 +307,30 @@ pub(super) fn render(
         .sum();
     let total_count = entry.members.len();
 
-    let entity = cx.entity().downgrade();
+    let sort_entity = cx.entity().downgrade();
+    let filter_entity = cx.entity().downgrade();
     let title_tip = name.clone();
     let sort_name = name.clone();
-    let udp_name = name.clone();
-    let avail_name = name.clone();
+    let filter_name = name.clone();
     let dark = cx.theme().is_dark();
+    let active_filters = usize::from(udp_only) + usize::from(available);
+    let sort_short_key = match sort {
+        2 => "proxies.sort_delay_short",
+        1 => "proxies.sort_name_short",
+        _ => "proxies.sort_default_short",
+    };
+    let sort_label = fmt(
+        lang,
+        "proxies.sort_trigger",
+        &[("value", tr(lang, sort_short_key))],
+    );
+    let filter_value = match (udp_only, available) {
+        (false, false) => tr(lang, "proxies.filter_all").to_owned(),
+        (true, false) => tr(lang, "proxies.filter_udp_only").to_owned(),
+        (false, true) => tr(lang, "proxies.hide_unavailable").to_owned(),
+        (true, true) => fmt(lang, "proxies.filter_count", &[("count", "2")]),
+    };
+    let filter_label = fmt(lang, "proxies.filter_trigger", &[("value", &filter_value)]);
 
     let identity_row = h_flex()
         .w_full()
@@ -430,138 +505,93 @@ pub(super) fn render(
                     .child(format!("{shown_count}/{total_count}")),
             )
         })
-        .child(crate::kubai_icons::kubai_hover_wrap(
-            crate::kubai_icons::kubai_button_content(
-                Button::new(("node-sort", group))
-                    .debug_selector(move || format!("node-sort-{group}"))
-                    .small()
-                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                    .flex_shrink_0()
-                    .rounded(px(6.))
-                    .outline(),
-                page.kubai_icons.clone(),
-                crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
-                    group,
-                    crate::kubai_icons::ProxyGroupActionSlot::Sort,
-                ),
-                crate::kubai_icons::KubaiLineIcon::ArrowUpDown,
-                px(14.),
-                Some(
-                    tr(
-                        lang,
-                        [
-                            "proxies.sort_default",
-                            "proxies.sort_name",
-                            "proxies.sort_delay",
-                        ][sort as usize],
-                    )
-                    .into(),
-                ),
-                false,
-                false,
-            )
-            .dropdown_menu(move |mut menu, _, _| {
-                for (value, key) in [
-                    "proxies.sort_default",
-                    "proxies.sort_name",
-                    "proxies.sort_delay",
-                ]
-                .iter()
-                .enumerate()
-                {
-                    let entity = entity.clone();
-                    let name = sort_name.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(tr(lang, key))
-                            .checked(sort as usize == value)
+        .child(
+            Button::new(("node-sort", group))
+                .debug_selector(move || format!("node-sort-{group}"))
+                .small()
+                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                .flex_shrink_0()
+                .rounded(px(6.))
+                .outline()
+                .dropdown_caret(true)
+                .selected(sort != 0)
+                .tooltip(sort_label.clone())
+                .label(sort_label)
+                .when(sort != 0, |button| active_dropdown_style(button, dark, cx))
+                .dropdown_menu(move |mut menu, _, _| {
+                    for (value, key) in [
+                        (0u8, "proxies.sort_default_short"),
+                        (2u8, "proxies.sort_delay_asc"),
+                        (1u8, "proxies.sort_name_asc"),
+                    ] {
+                        let entity = sort_entity.clone();
+                        let name = sort_name.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(tr(lang, key))
+                                .checked(sort == value)
+                                .on_click(move |_, _, cx| {
+                                    let _ = entity.update(cx, |this, cx| {
+                                        this.set_group_sort(&name, value, cx);
+                                    });
+                                }),
+                        );
+                    }
+                    menu
+                }),
+        )
+        .child(
+            Button::new(("node-filter", group))
+                .debug_selector(move || format!("node-filter-{group}"))
+                .small()
+                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                .flex_shrink_0()
+                .rounded(px(6.))
+                .outline()
+                .dropdown_caret(true)
+                .selected(active_filters > 0)
+                .tooltip(filter_label.clone())
+                .label(filter_label)
+                .when(active_filters > 0, |button| {
+                    active_dropdown_style(button, dark, cx)
+                })
+                .dropdown_menu(move |menu, _, _| {
+                    let udp_entity = filter_entity.clone();
+                    let udp_name = filter_name.clone();
+                    let avail_entity = filter_entity.clone();
+                    let avail_name = filter_name.clone();
+                    let reset_entity = filter_entity.clone();
+                    let reset_name = filter_name.clone();
+                    menu.item(
+                        PopupMenuItem::new(tr(lang, "proxies.filter_udp_only"))
+                            .checked(udp_only)
                             .on_click(move |_, _, cx| {
-                                let _ = entity.update(cx, |this, cx| {
-                                    this.group_filters.entry(name.clone()).or_default().sort =
-                                        value as u8;
-                                    this.rebuild();
-                                    cx.notify();
+                                let _ = udp_entity.update(cx, |this, cx| {
+                                    this.toggle_group_udp_only(&udp_name, cx);
                                 });
                             }),
-                    );
-                }
-                menu
-            }),
-            page.kubai_icons.clone(),
-            crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
-                group,
-                crate::kubai_icons::ProxyGroupActionSlot::Sort,
-            ),
-            crate::kubai_icons::KubaiLineIcon::ArrowUpDown,
-            true,
-        ))
-        .child(
-            Button::new(("udp-only", group))
-                .debug_selector(move || format!("udp-only-{group}"))
-                .small()
-                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                .flex_shrink_0()
-                .rounded(px(6.))
-                .outline()
-                .selected(udp_only)
-                .label(tr(lang, "proxies.udp_only"))
-                .tooltip(tr(lang, "proxies.udp_only_tooltip"))
-                .when(udp_only, |button| {
-                    button
-                        .bg(cx.theme().accent)
-                        .text_color(cx.theme().accent_foreground)
-                        .border_1()
-                        .border_color(cx.theme().list_active_border.opacity(if dark {
-                            0.65
-                        } else {
-                            0.8
-                        }))
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let filter = this.group_filters.entry(udp_name.clone()).or_default();
-                    filter.udp_only = !filter.udp_only;
-                    this.rebuild();
-                    cx.notify();
-                })),
+                    )
+                    .item(
+                        PopupMenuItem::new(tr(lang, "proxies.hide_unavailable"))
+                            .checked(available)
+                            .on_click(move |_, _, cx| {
+                                let _ = avail_entity.update(cx, |this, cx| {
+                                    this.toggle_group_available_only(&avail_name, cx);
+                                });
+                            }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(tr(lang, "proxies.filter_reset"))
+                            .disabled(active_filters == 0)
+                            .on_click(move |_, _, cx| {
+                                let _ = reset_entity.update(cx, |this, cx| {
+                                    this.reset_group_filter_flags(&reset_name, cx);
+                                });
+                            }),
+                    )
+                }),
         )
-        .child(crate::kubai_icons::attach_kubai_button_icon(
-            Button::new(("hide-unavailable", group))
-                .debug_selector(move || format!("hide-unavailable-{group}"))
-                .small()
-                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                .w(trailing_action_width)
-                .justify_center()
-                .flex_shrink_0()
-                .rounded(px(6.))
-                .outline()
-                .selected(available)
-                .when(available, |button| {
-                    button
-                        .bg(cx.theme().accent)
-                        .text_color(cx.theme().accent_foreground)
-                        .border_1()
-                        .border_color(cx.theme().list_active_border.opacity(if dark {
-                            0.65
-                        } else {
-                            0.8
-                        }))
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let filter = this.group_filters.entry(avail_name.clone()).or_default();
-                    filter.available_only = !filter.available_only;
-                    this.rebuild();
-                    cx.notify();
-                })),
-            page.kubai_icons.clone(),
-            crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
-                group,
-                crate::kubai_icons::ProxyGroupActionSlot::HideUnavailable,
-            ),
-            crate::kubai_icons::KubaiLineIcon::EyeOff,
-            px(14.),
-            Some(tr(lang, "proxies.hide_unavailable").into()),
-            false,
-            false,
-        ));
+        .child(super::rail::render_inline(group, page, cx));
 
     v_flex()
         .debug_selector(move || format!("proxy-tools-{group}"))

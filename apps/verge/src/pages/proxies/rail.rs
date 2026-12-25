@@ -1,6 +1,7 @@
 use super::ProxyPage;
 use crate::{
     appearance::{self, metrics},
+    domain::{AppError, ProxySnapshot, TailscaleSettings},
     i18n::{fmt, tr},
     pages::home::nodes::{
         NodeSummary, horizontal_segment_radii, lerp_hsla, scale_shadows, tier_colors,
@@ -9,6 +10,7 @@ use crate::{
 use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 #[cfg(not(test))]
@@ -26,7 +28,60 @@ const SPECTRUM_HALO_HEIGHT: f32 = 16.0;
 const SPECTRUM_IDLE_HEIGHT: f32 = 10.0;
 const SPECTRUM_ACTIVE_HEIGHT: f32 = 12.0;
 const SPECTRUM_OUTER_INSET: f32 = 2.0;
+const INLINE_SPECTRUM_WIDTH: f32 = 84.0;
 const TIER_TRACK_HEIGHT: f32 = 5.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct GroupSpectrumSummary {
+    pub(super) low: usize,
+    pub(super) slow: usize,
+    pub(super) failed: usize,
+    pub(super) untested: usize,
+    pub(super) subgroups: usize,
+}
+
+impl GroupSpectrumSummary {
+    pub(super) fn from_group(
+        snapshot: &ProxySnapshot,
+        group_index: usize,
+        delays: &HashMap<String, u32>,
+        errors: &HashMap<String, AppError>,
+        tailscale: Option<&TailscaleSettings>,
+    ) -> Self {
+        let Some(entry) = snapshot.groups.get(group_index) else {
+            return Self::default();
+        };
+        let leaf = NodeSummary::from_group(snapshot, group_index, delays, errors, tailscale);
+        let unique_members = entry
+            .members
+            .iter()
+            .map(String::as_str)
+            .collect::<HashSet<_>>()
+            .len();
+        Self {
+            low: leaf.low,
+            slow: leaf.slow,
+            failed: leaf.failed,
+            untested: leaf.untested,
+            subgroups: unique_members.saturating_sub(leaf.total()),
+        }
+    }
+
+    pub(super) fn total(&self) -> usize {
+        self.low + self.slow + self.failed + self.untested + self.subgroups
+    }
+
+    pub(super) fn percent(&self, count: usize) -> usize {
+        let total = self.total();
+        (count * 100 + total / 2).checked_div(total).unwrap_or(0)
+    }
+}
+
+fn subgroup_tier_color(cx: &App) -> Hsla {
+    cx.theme()
+        .primary
+        .opacity(if cx.theme().is_dark() { 0.65 } else { 0.55 })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct SpectrumGeometry {
@@ -538,13 +593,12 @@ impl ProxyRailOverlay {
     }
 }
 
-pub(super) fn render(
+pub(super) fn render_inline(
     group_index: usize,
     page: &ProxyPage,
-    hairline: Hsla,
     cx: &mut Context<ProxyPage>,
 ) -> AnyElement {
-    let summary = NodeSummary::from_group(
+    let summary = GroupSpectrumSummary::from_group(
         &page.snapshot,
         group_index,
         &page.delays,
@@ -554,30 +608,17 @@ pub(super) fn render(
     let total = summary.total();
     let total_tooltip = fmt(
         page.lang,
-        "proxies.group_nodes_total",
+        "proxies.group_items_total",
         &[("count", &total.to_string())],
     );
 
     h_flex()
         .debug_selector(|| "proxies-latency-strip".into())
         .flex_shrink_0()
-        .w_full()
-        .px(px(14.))
-        .py(px(6.))
-        .gap(px(10.))
+        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+        .pl(px(4.))
+        .gap(px(6.))
         .items_center()
-        .border_b_1()
-        .border_color(hairline)
-        .child(
-            div()
-                .flex_shrink_0()
-                .max_w(px(160.))
-                .truncate()
-                .text_size(px(11.))
-                .font_medium()
-                .text_color(cx.theme().muted_foreground)
-                .child(tr(page.lang, "proxies.group_latency_gradient")),
-        )
         .child(render_spectrum(group_index, page, &summary, cx))
         .child(
             div()
@@ -597,7 +638,7 @@ pub(super) fn render(
 fn render_spectrum(
     group_index: usize,
     page: &ProxyPage,
-    summary: &NodeSummary,
+    summary: &GroupSpectrumSummary,
     cx: &mut Context<ProxyPage>,
 ) -> impl IntoElement {
     let lang = page.lang;
@@ -607,11 +648,13 @@ fn render_spectrum(
     let popover_frame = page.rail_overlay.popover.frame();
     let geom = spectrum_geometry(highlight_t);
     let [low_color, slow_color, failed_color, untested_color] = tier_colors(cx);
+    let subgroup_color = subgroup_tier_color(cx);
     let active_segments: Vec<(usize, Hsla)> = [
         (summary.low, low_color),
         (summary.slow, slow_color),
         (summary.failed, failed_color),
         (summary.untested, untested_color),
+        (summary.subgroups, subgroup_color),
     ]
     .into_iter()
     .filter(|(count, _)| *count > 0)
@@ -684,8 +727,8 @@ fn render_spectrum(
         .debug_selector(|| "proxies-latency-spectrum".into())
         .relative()
         .flex()
-        .flex_1()
-        .min_w(px(100.))
+        .flex_shrink_0()
+        .w(px(INLINE_SPECTRUM_WIDTH))
         .h(px(geom.halo_height))
         .items_center()
         .justify_center()
@@ -699,10 +742,10 @@ fn render_spectrum(
         .child(halo)
         .when(popover_frame.mounted, |slot| {
             slot.child(
-                div().absolute().bottom_0().left_0().size_0().child(
+                div().absolute().bottom_0().right_0().size_0().child(
                     deferred(
                         anchored()
-                            .anchor(Anchor::TopLeft)
+                            .anchor(Anchor::TopRight)
                             .offset(point(px(0.), px(-2.)))
                             .snap_to_window_with_margin(Edges::all(px(12.)))
                             .child(render_popover(
@@ -722,7 +765,7 @@ fn render_spectrum(
 fn render_popover(
     group_index: usize,
     page: &ProxyPage,
-    summary: &NodeSummary,
+    summary: &GroupSpectrumSummary,
     popover_frame: PopoverFrame,
     cx: &mut Context<ProxyPage>,
 ) -> impl IntoElement {
@@ -735,89 +778,102 @@ fn render_popover(
         .map(|g| g.name.clone())
         .unwrap_or_default();
     let [low_color, slow_color, failed_color, untested_color] = tier_colors(cx);
-    let tiers = [
-        ("home.nodes_low", summary.low, low_color),
-        ("home.nodes_slow", summary.slow, slow_color),
-        ("home.nodes_failed", summary.failed, failed_color),
-        ("home.nodes_untested", summary.untested, untested_color),
+    let mut tiers: Vec<(&'static str, usize, Hsla, Option<&'static str>)> = vec![
+        ("home.nodes_low", summary.low, low_color, None),
+        ("home.nodes_slow", summary.slow, slow_color, None),
+        ("home.nodes_failed", summary.failed, failed_color, None),
+        (
+            "home.nodes_untested",
+            summary.untested,
+            untested_color,
+            None,
+        ),
     ];
+    if summary.subgroups > 0 {
+        tiers.push((
+            "proxies.spectrum_subgroups",
+            summary.subgroups,
+            subgroup_tier_color(cx),
+            Some("proxies-latency-tier-subgroups"),
+        ));
+    }
 
-    let tier_rows =
-        v_flex()
-            .gap(px(8.))
-            .children(tiers.into_iter().map(|(label_key, count, color)| {
-                let pct = summary.percent(count);
-                let fraction = if total == 0 {
-                    0.0
-                } else {
-                    count as f32 / total as f32
-                };
-                v_flex()
-                    .gap(px(4.))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .text_xs()
-                            .line_height(px(16.))
-                            .child(
-                                h_flex()
-                                    .min_w_0()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .size(px(7.))
-                                            .flex_shrink_0()
-                                            .rounded(px(3.5))
-                                            .bg(color),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(tr(lang, label_key)),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .gap_2()
-                                    .font_features(appearance::tabular_nums())
-                                    .child(
-                                        div()
-                                            .font_semibold()
-                                            .text_color(cx.theme().foreground)
-                                            .child(count.to_string()),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(32.))
-                                            .text_right()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(format!("{pct}%")),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(TIER_TRACK_HEIGHT))
-                            .rounded(px(TIER_TRACK_HEIGHT / 2.0))
-                            .bg(cx.theme().muted)
-                            .when(count > 0, |track| {
-                                track.child(
+    let tier_rows = v_flex().gap(px(8.)).children(tiers.into_iter().map(
+        |(label_key, count, color, selector)| {
+            let pct = summary.percent(count);
+            let fraction = if total == 0 {
+                0.0
+            } else {
+                count as f32 / total as f32
+            };
+            v_flex()
+                .when_some(selector, |row, sel| row.debug_selector(move || sel.into()))
+                .gap(px(4.))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .text_xs()
+                        .line_height(px(16.))
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
                                     div()
-                                        .h_full()
-                                        .w(relative(fraction))
-                                        .min_w(px(TIER_TRACK_HEIGHT))
-                                        .rounded(px(TIER_TRACK_HEIGHT / 2.0))
+                                        .size(px(7.))
+                                        .flex_shrink_0()
+                                        .rounded(px(3.5))
                                         .bg(color),
                                 )
-                            }),
-                    )
-            }));
+                                .child(
+                                    div()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(tr(lang, label_key)),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_2()
+                                .font_features(appearance::tabular_nums())
+                                .child(
+                                    div()
+                                        .font_semibold()
+                                        .text_color(cx.theme().foreground)
+                                        .child(count.to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(32.))
+                                        .text_right()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("{pct}%")),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(TIER_TRACK_HEIGHT))
+                        .rounded(px(TIER_TRACK_HEIGHT / 2.0))
+                        .bg(cx.theme().muted)
+                        .when(count > 0, |track| {
+                            track.child(
+                                div()
+                                    .h_full()
+                                    .w(relative(fraction))
+                                    .min_w(px(TIER_TRACK_HEIGHT))
+                                    .rounded(px(TIER_TRACK_HEIGHT / 2.0))
+                                    .bg(color),
+                            )
+                        }),
+                )
+        },
+    ));
 
     let trigger_bounds = page.rail_overlay.trigger_bounds.clone();
 
