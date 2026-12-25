@@ -1,23 +1,239 @@
+use std::cell::RefCell;
+use std::f32::consts::{FRAC_PI_2, PI};
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-    StyledExt as _, WindowExt as _,
-    alert::Alert,
+    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
+    WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::Input,
+    input::{Input, InputState},
     notification::Notification,
     scroll::ScrollableElement as _,
     v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
-use super::{MitmTab, section_bar, semantic_pill};
+use super::{section_bar, semantic_pill};
 use crate::appearance::{self, metrics};
 use crate::domain::{AppError, RuleEntry, RunMode, TapCaptureConfig, TapScopeMode};
 use crate::i18n::{self, Lang, tr};
-use crate::tap::{TAP_PROXY_NAME, TAP_RETURN_LISTENER_NAME, TapUpstreamMode};
+use crate::tap::{TAP_PROXY_NAME, TAP_RETURN_LISTENER_NAME, TapFlowSummary, TapUpstreamMode};
 use crate::ui::UiAction;
 use crate::view::MainView;
+
+const LIVE_TRAFFIC_WINDOW_SECS: i64 = 4;
+const LIVE_TRAFFIC_WINDOW: Duration = Duration::from_secs(LIVE_TRAFFIC_WINDOW_SECS as u64);
+const CLEAN_TAP_DISPLAY_NAME: &str = "Verge Tap";
+
+// Single-row 4-node horizontal proportions (sum = 1.000).
+// Shared between the GPUI vector canvas and the native GPUI card row so wires
+// always attach cleanly to card edges and centers at every window width.
+const N1_W: f32 = 0.210;
+const G1_W: f32 = 0.065;
+const N2_W: f32 = 0.225;
+const G2_W: f32 = 0.130;
+const N3_W: f32 = 0.175;
+const G3_W: f32 = 0.045;
+const N4_W: f32 = 0.150;
+
+const N1_RIGHT_FRAC: f32 = N1_W;
+const N2_LEFT_FRAC: f32 = N1_W + G1_W;
+const N2_CX_FRAC: f32 = N2_LEFT_FRAC + N2_W * 0.5;
+const N2_RIGHT_FRAC: f32 = N2_LEFT_FRAC + N2_W;
+const N3_LEFT_FRAC: f32 = N2_RIGHT_FRAC + G2_W;
+const N3_RIGHT_FRAC: f32 = N3_LEFT_FRAC + N3_W;
+const N4_LEFT_FRAC: f32 = N3_RIGHT_FRAC + G3_W;
+const N4_CX_FRAC: f32 = N4_LEFT_FRAC + N4_W * 0.5;
+
+const STAGE_PAD_X: f32 = 16.0;
+const CARD_TOP: f32 = 24.0;
+const CARD_HEIGHT: f32 = 76.0;
+const CARD_BOTTOM: f32 = CARD_TOP + CARD_HEIGHT;
+const CARD_MID_Y: f32 = CARD_TOP + CARD_HEIGHT * 0.5;
+const LOOP_FWD_Y: f32 = 50.0;
+const LOOP_RET_Y: f32 = 74.0;
+const LOOP_ARC_Y: f32 = 138.0;
+const LOOP_ARC_RADIUS: f32 = 12.0;
+const STAGE_HEIGHT_LOOPBACK: f32 = 160.0;
+const STAGE_HEIGHT_DIRECT: f32 = 120.0;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TrafficEntryMode {
+    None,
+    SystemProxy,
+    Tun,
+    Both,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RoutingLinkError {
+    NoEntry,
+    GlobalModeConflict,
+    DirectModeConflict,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RoutingVisualState {
+    Stopped,
+    Broken(RoutingLinkError),
+    Idle,
+    Live,
+}
+
+pub(crate) fn detect_traffic_entry(
+    system_proxy_enabled: bool,
+    tun_enabled: bool,
+) -> TrafficEntryMode {
+    match (system_proxy_enabled, tun_enabled) {
+        (true, true) => TrafficEntryMode::Both,
+        (true, false) => TrafficEntryMode::SystemProxy,
+        (false, true) => TrafficEntryMode::Tun,
+        (false, false) => TrafficEntryMode::None,
+    }
+}
+
+pub(crate) fn detect_routing_error(
+    entry: TrafficEntryMode,
+    run_mode: Option<RunMode>,
+) -> Option<RoutingLinkError> {
+    if entry == TrafficEntryMode::None {
+        return Some(RoutingLinkError::NoEntry);
+    }
+    match run_mode {
+        Some(RunMode::Global) => Some(RoutingLinkError::GlobalModeConflict),
+        Some(RunMode::Direct) => Some(RoutingLinkError::DirectModeConflict),
+        Some(RunMode::Rule) | None => None,
+    }
+}
+
+pub(crate) fn routing_visual_state(
+    running: bool,
+    system_proxy_enabled: bool,
+    tun_enabled: bool,
+    run_mode: Option<RunMode>,
+    has_recent_traffic: bool,
+) -> RoutingVisualState {
+    if !running {
+        return RoutingVisualState::Stopped;
+    }
+    let entry = detect_traffic_entry(system_proxy_enabled, tun_enabled);
+    if let Some(error) = detect_routing_error(entry, run_mode) {
+        return RoutingVisualState::Broken(error);
+    }
+    if has_recent_traffic {
+        RoutingVisualState::Live
+    } else {
+        RoutingVisualState::Idle
+    }
+}
+
+pub(crate) fn has_recent_flow_activity(
+    flows: &[TapFlowSummary],
+    now_utc: DateTime<Utc>,
+    window_secs: i64,
+) -> bool {
+    let min_age = chrono::Duration::seconds(-2);
+    let max_age = chrono::Duration::seconds(window_secs);
+    flows.iter().take(12).any(|flow| {
+        DateTime::parse_from_rfc3339(flow.created_at.trim())
+            .map(|dt| {
+                let age = now_utc.signed_duration_since(dt.with_timezone(&Utc));
+                age >= min_age && age <= max_age
+            })
+            .unwrap_or(false)
+    })
+}
+
+pub(crate) fn recent_flows_per_minute(flows: &[TapFlowSummary], now_utc: DateTime<Utc>) -> usize {
+    flows
+        .iter()
+        .filter(|flow| {
+            DateTime::parse_from_rfc3339(flow.created_at.trim())
+                .map(|dt| {
+                    let age = now_utc.signed_duration_since(dt.with_timezone(&Utc));
+                    age.num_seconds() >= -2 && age.num_seconds() <= 60
+                })
+                .unwrap_or(false)
+        })
+        .count()
+}
+
+struct RoutingMotionTracker {
+    epoch: Instant,
+    was_running: bool,
+    last_observed_activity_seq: u64,
+    live_until: Option<Instant>,
+    expiry_notified: bool,
+}
+
+impl RoutingMotionTracker {
+    fn new(now: Instant) -> Self {
+        Self {
+            epoch: now,
+            was_running: false,
+            last_observed_activity_seq: 0,
+            live_until: None,
+            expiry_notified: false,
+        }
+    }
+
+    fn observe(
+        &mut self,
+        running: bool,
+        flow_activity_seq: u64,
+        has_recent_flow_ts: bool,
+        now: Instant,
+    ) -> (Instant, Option<Instant>) {
+        if !running {
+            self.was_running = false;
+            self.last_observed_activity_seq = 0;
+            self.live_until = None;
+            self.expiry_notified = false;
+            return (self.epoch, None);
+        }
+
+        if !self.was_running {
+            self.was_running = true;
+            self.last_observed_activity_seq = flow_activity_seq;
+            self.live_until = has_recent_flow_ts.then(|| now + LIVE_TRAFFIC_WINDOW);
+            self.expiry_notified = false;
+        } else if flow_activity_seq != self.last_observed_activity_seq {
+            let cleared = flow_activity_seq == 0;
+            self.last_observed_activity_seq = flow_activity_seq;
+            self.live_until = if cleared {
+                has_recent_flow_ts.then(|| now + LIVE_TRAFFIC_WINDOW)
+            } else {
+                Some(now + LIVE_TRAFFIC_WINDOW)
+            };
+            self.expiry_notified = false;
+        } else if has_recent_flow_ts && self.live_until.is_none() && !self.expiry_notified {
+            self.live_until = Some(now + LIVE_TRAFFIC_WINDOW);
+            self.expiry_notified = false;
+        }
+
+        let active_deadline = self.live_until.filter(|deadline| now < *deadline);
+        if active_deadline.is_none() {
+            self.live_until = None;
+        }
+        (self.epoch, active_deadline)
+    }
+
+    fn claim_expiry_notify(&mut self) -> bool {
+        if self.expiry_notified {
+            return false;
+        }
+        self.expiry_notified = true;
+        self.live_until = None;
+        true
+    }
+}
+
+thread_local! {
+    static MOTION_TRACKER: RefCell<RoutingMotionTracker> =
+        RefCell::new(RoutingMotionTracker::new(Instant::now()));
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TapDslRuleKind {
@@ -61,11 +277,17 @@ pub(crate) struct RuleOverride {
 }
 
 impl RuleOverride {
+    #[cfg(test)]
     pub(crate) fn display_summary(&self) -> String {
         format!("{} {} -> {}", self.kind, self.payload, self.proxy)
     }
+
+    pub(crate) fn compact_summary(&self) -> String {
+        format!("{} -> {}", self.payload, self.proxy)
+    }
 }
 
+/// Technical Mihomo System-Inject DSL lines (used by Profiles inspector and technical tests).
 pub(crate) fn format_tap_dsl_rules(config: &TapCaptureConfig) -> Vec<TapDslRule> {
     let config = config.normalized();
     let mut rules = Vec::new();
@@ -148,6 +370,76 @@ pub(crate) fn format_tap_dsl_rules(config: &TapCaptureConfig) -> Vec<TapDslRule>
                 raw_entry: None,
             },
         );
+    }
+
+    rules
+}
+
+/// Clean user-facing symbolic rules for the MitM Routing view:
+/// hides internal `verge-tap-return` listener guards and `Verge-Tap` proxy names.
+pub(crate) fn format_clean_routing_rules(config: &TapCaptureConfig) -> Vec<TapDslRule> {
+    let config = config.normalized();
+    let mut rules = Vec::new();
+
+    match config.scope_mode {
+        TapScopeMode::Targeted => {
+            if config.block_quic && (!config.domains.is_empty() || !config.processes.is_empty()) {
+                rules.push(TapDslRule {
+                    kind: TapDslRuleKind::QuicReject,
+                    matcher: "UDP :443".to_owned(),
+                    target: "REJECT".to_owned(),
+                    guards: Vec::new(),
+                    raw_entry: None,
+                });
+            }
+            for domain in &config.domains {
+                let (kind, matcher) = if let Some(suffix) = domain
+                    .strip_prefix("*.")
+                    .or_else(|| domain.strip_prefix('.'))
+                {
+                    (
+                        TapDslRuleKind::DomainSuffix,
+                        format!("DOMAIN-SUFFIX {suffix}"),
+                    )
+                } else {
+                    (TapDslRuleKind::Domain, format!("DOMAIN {domain}"))
+                };
+                rules.push(TapDslRule {
+                    kind,
+                    matcher,
+                    target: CLEAN_TAP_DISPLAY_NAME.to_owned(),
+                    guards: Vec::new(),
+                    raw_entry: Some(domain.clone()),
+                });
+            }
+            for process in &config.processes {
+                rules.push(TapDslRule {
+                    kind: TapDslRuleKind::Process,
+                    matcher: format!("PROCESS {process}"),
+                    target: CLEAN_TAP_DISPLAY_NAME.to_owned(),
+                    guards: Vec::new(),
+                    raw_entry: Some(process.clone()),
+                });
+            }
+        }
+        TapScopeMode::AllHttp => {
+            if config.block_quic {
+                rules.push(TapDslRule {
+                    kind: TapDslRuleKind::QuicReject,
+                    matcher: "UDP :443".to_owned(),
+                    target: "REJECT".to_owned(),
+                    guards: Vec::new(),
+                    raw_entry: None,
+                });
+            }
+            rules.push(TapDslRule {
+                kind: TapDslRuleKind::AllTlsPorts,
+                matcher: "TCP :443,:8443".to_owned(),
+                target: CLEAN_TAP_DISPLAY_NAME.to_owned(),
+                guards: Vec::new(),
+                raw_entry: None,
+            });
+        }
     }
 
     rules
@@ -289,6 +581,15 @@ pub(crate) fn remove_target_entry(
     next.normalized()
 }
 
+fn teal_color(cx: &App) -> Hsla {
+    rgb(if cx.theme().is_dark() {
+        0x2dd4bf
+    } else {
+        0x0d9488
+    })
+    .into()
+}
+
 pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     let lang = view.lang();
     let hairline = cx.theme().border;
@@ -299,9 +600,12 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
     let config = tap_status.config.normalized();
     let upstream_mode = config.upstream_mode;
     let run_mode = view.state.mode;
-    let dsl_rules = format_tap_dsl_rules(&config);
-    let quick_input = view.mitm_page.read(cx).routing_quick_target.clone();
-
+    let system_proxy_enabled = view.state.system_proxy_enabled();
+    let tun_enabled = view
+        .state
+        .network_settings
+        .as_ref()
+        .is_some_and(|settings| settings.tun_enabled);
     let mixed_port = view
         .state
         .core_network_settings
@@ -315,87 +619,38 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                 .map(|settings| settings.system_proxy_endpoint.port)
                 .filter(|port| *port > 0)
         });
-    let mixed_port_label = mixed_port
-        .map(|port| format!(":{port}"))
-        .unwrap_or_else(|| ":mixed-port".to_owned());
-    let proxy_port_label = tap_status
-        .proxy_addr
-        .as_deref()
-        .and_then(|addr| addr.rsplit(':').next())
-        .filter(|port| !port.is_empty())
-        .map(|port| format!(":{port}"))
-        .unwrap_or_else(|| ":auto".to_owned());
-    let return_port_label = tap_status
-        .return_port
-        .map(|port| format!(":{port}"))
-        .unwrap_or_else(|| ":auto".to_owned());
 
-    let live_pill = if running {
-        semantic_pill(tr(lang, "mitm.routing.status_live"), cx.theme().success, cx)
-    } else {
-        semantic_pill(
-            tr(lang, "mitm.routing.status_preview"),
-            cx.theme().muted_foreground,
-            cx,
+    let now_utc = Utc::now();
+    let (quick_input, flow_activity_seq, captured_count, recent_flow_ts, req_per_min) = {
+        let page = view.mitm_page.read(cx);
+        let captured = page.capture_count.max(page.flows.len() as i64);
+        let recent_ts = has_recent_flow_activity(&page.flows, now_utc, LIVE_TRAFFIC_WINDOW_SECS);
+        let rate = recent_flows_per_minute(&page.flows, now_utc);
+        (
+            page.routing_quick_target.clone(),
+            page.flow_activity_seq,
+            captured,
+            recent_ts,
+            rate,
         )
     };
-    let guard_pill = match upstream_mode {
-        TapUpstreamMode::MihomoLoopback => semantic_pill(
-            format!("!IN-NAME({TAP_RETURN_LISTENER_NAME})"),
-            if running {
-                cx.theme().success
-            } else {
-                cx.theme().chart_2
-            },
-            cx,
-        ),
-        TapUpstreamMode::Direct => semantic_pill(
-            format!("IN-NAME({TAP_RETURN_LISTENER_NAME}) -> DIRECT"),
-            cx.theme().chart_2,
-            cx,
-        ),
-    };
-    let mode_pill = match run_mode {
-        Some(RunMode::Rule) => Some(semantic_pill(
-            tr(lang, "mitm.routing.mode_rule_ok"),
-            cx.theme().success,
-            cx,
-        )),
-        Some(RunMode::Global) => Some(semantic_pill(
-            tr(lang, "mitm.routing.mode_global_warn"),
-            cx.theme().warning,
-            cx,
-        )),
-        Some(RunMode::Direct) => Some(semantic_pill(
-            tr(lang, "mitm.routing.mode_direct_warn"),
-            cx.theme().warning,
-            cx,
-        )),
-        None => None,
-    };
 
-    let mode_warning_alert = match run_mode {
-        Some(RunMode::Global) => Some(
-            Alert::warning(
-                "mitm-routing-global-warning",
-                tr(lang, "mitm.routing.mode_global_alert_desc"),
-            )
-            .title(tr(lang, "mitm.routing.mode_global_alert_title")),
-        ),
-        Some(RunMode::Direct) => Some(
-            Alert::warning(
-                "mitm-routing-direct-warning",
-                tr(lang, "mitm.routing.mode_direct_alert_desc"),
-            )
-            .title(tr(lang, "mitm.routing.mode_direct_alert_title")),
-        ),
-        _ => None,
-    };
-
-    let scope_pill_label = match config.scope_mode {
-        TapScopeMode::Targeted => tr(lang, "mitm.scope.mode_targeted"),
-        TapScopeMode::AllHttp => tr(lang, "mitm.scope.mode_all"),
-    };
+    let now_instant = Instant::now();
+    let (epoch, live_until) = MOTION_TRACKER.with(|tracker| {
+        tracker
+            .borrow_mut()
+            .observe(running, flow_activity_seq, recent_flow_ts, now_instant)
+    });
+    let entry_mode = detect_traffic_entry(system_proxy_enabled, tun_enabled);
+    let visual_state = routing_visual_state(
+        running,
+        system_proxy_enabled,
+        tun_enabled,
+        run_mode,
+        live_until.is_some(),
+    );
+    let clean_rules = format_clean_routing_rules(&config);
+    let weak_view = cx.entity().downgrade();
 
     div()
         .id("mitm-routing-scroll")
@@ -410,68 +665,20 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                 .pb(px(28.))
                 .child(
                     section_bar(cx)
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .items_center()
-                                .gap_2()
-                                .flex_wrap()
-                                .child(div().child(tr(lang, "mitm.routing.pipeline_title")))
-                                .child(live_pill)
-                                .child(guard_pill)
-                                .when_some(mode_pill, |row, pill| row.child(pill)),
-                        )
+                        .child(div().child(tr(lang, "mitm.routing.pipeline_title")))
                         .child(render_upstream_quick_toggle(upstream_mode, busy, lang, cx)),
                 )
-                .child(
-                    v_flex()
-                        .debug_selector(|| "mitm-routing-diagram".into())
-                        .w_full()
-                        .px(px(18.))
-                        .py(px(14.))
-                        .gap_3()
-                        .border_b_1()
-                        .border_color(hairline)
-                        .child(render_pipeline_boxes(
-                            upstream_mode,
-                            running,
-                            &mixed_port_label,
-                            &proxy_port_label,
-                            &return_port_label,
-                            lang,
-                            &mono,
-                            cx,
-                        ))
-                        .when_some(mode_warning_alert, |col, alert| col.child(alert)),
-                )
-                .child(
-                    section_bar(cx)
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(div().child(tr(lang, "mitm.routing.targets_title")))
-                                .child(semantic_pill(scope_pill_label, cx.theme().primary, cx)),
-                        )
-                        .child(
-                            Button::new("mitm-routing-open-scope")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Settings2)
-                                .label(tr(lang, "mitm.tab.scope"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.mitm_page.update(cx, |page, cx| {
-                                        page.active_tab = MitmTab::Scope;
-                                        cx.notify();
-                                    });
-                                })),
-                        ),
-                )
-                .child(render_quick_target_section(
-                    &config,
-                    quick_input,
-                    busy,
+                .child(render_flow_stage_section(
+                    visual_state,
+                    entry_mode,
+                    upstream_mode,
+                    run_mode,
+                    mixed_port,
+                    captured_count,
+                    req_per_min,
+                    epoch,
+                    live_until,
+                    weak_view,
                     hairline,
                     lang,
                     &mono,
@@ -479,34 +686,25 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                 ))
                 .child(
                     section_bar(cx)
+                        .child(div().child(tr(lang, "mitm.routing.dsl_title")))
                         .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .flex_wrap()
-                                .child(semantic_pill("#1 TOP", cx.theme().primary, cx))
-                                .child(div().child(tr(lang, "mitm.routing.dsl_title")))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::NORMAL)
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(tr(lang, "mitm.routing.dsl_priority_desc")),
-                                ),
-                        )
-                        .child(semantic_pill(
-                            i18n::fmt(
-                                lang,
-                                "mitm.routing.rule_count",
-                                &[("count", &dsl_rules.len().to_string())],
-                            ),
-                            cx.theme().muted_foreground,
-                            cx,
-                        )),
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::NORMAL)
+                                .font_features(appearance::tabular_nums())
+                                .text_color(cx.theme().muted_foreground)
+                                .child(i18n::fmt(
+                                    lang,
+                                    "mitm.routing.rule_count",
+                                    &[("count", &clean_rules.len().to_string())],
+                                )),
+                        ),
                 )
-                .child(render_dsl_rules_list(
-                    &dsl_rules,
+                .child(render_capture_rules_section(
+                    &config,
+                    &clean_rules,
                     &view.state.rules,
+                    quick_input,
                     busy,
                     hairline,
                     lang,
@@ -518,127 +716,1201 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_pipeline_boxes(
+fn render_flow_stage_section(
+    visual_state: RoutingVisualState,
+    entry_mode: TrafficEntryMode,
     upstream_mode: TapUpstreamMode,
-    running: bool,
-    mixed_port_label: &str,
-    proxy_port_label: &str,
-    return_port_label: &str,
+    run_mode: Option<RunMode>,
+    mixed_port: Option<u16>,
+    captured_count: i64,
+    req_per_min: usize,
+    epoch: Instant,
+    live_until: Option<Instant>,
+    weak_view: WeakEntity<MainView>,
+    hairline: Hsla,
     lang: Lang,
     mono: &SharedString,
-    cx: &App,
+    cx: &mut Context<MainView>,
 ) -> impl IntoElement {
-    let arrow = || {
-        Icon::new(IconName::ArrowRight)
-            .size(px(13.))
-            .flex_shrink_0()
-            .text_color(cx.theme().muted_foreground.opacity(0.8))
+    let is_loopback = upstream_mode == TapUpstreamMode::MihomoLoopback;
+    let stage_height = if is_loopback {
+        STAGE_HEIGHT_LOOPBACK
+    } else {
+        STAGE_HEIGHT_DIRECT
     };
 
-    let mut row = h_flex()
-        .w_full()
-        .items_center()
-        .gap_2()
-        .flex_wrap()
-        .child(pipeline_box(
-            "Apps / System Proxy / TUN".to_owned(),
-            tr(lang, "mitm.routing.step_apps_sub").to_owned(),
-            None,
-            mono,
-            cx,
-        ))
-        .child(arrow())
-        .child(pipeline_box(
-            format!("Mihomo ({mixed_port_label})"),
-            tr(lang, "mitm.routing.step_mihomo_sub").to_owned(),
-            Some(cx.theme().chart_2),
-            mono,
-            cx,
-        ))
-        .child(arrow())
-        .child(pipeline_box(
-            format!("verge-tapd ({proxy_port_label})"),
-            tr(lang, "mitm.routing.step_tapd_sub").to_owned(),
-            Some(if running {
-                cx.theme().primary
-            } else {
-                cx.theme().muted_foreground
-            }),
-            mono,
-            cx,
-        ))
-        .child(arrow());
+    let (entry_title, entry_sub, entry_badge, entry_badge_color, entry_mono_sub) =
+        entry_card_meta(entry_mode, mixed_port, lang, cx);
+    let entry_border = if entry_mode == TrafficEntryMode::None {
+        cx.theme().danger.opacity(0.75)
+    } else {
+        cx.theme().border
+    };
 
-    match upstream_mode {
-        TapUpstreamMode::MihomoLoopback => {
-            row = row
-                .child(pipeline_box(
-                    format!("{TAP_RETURN_LISTENER_NAME} ({return_port_label})"),
-                    tr(lang, "mitm.routing.step_return_sub").to_owned(),
-                    Some(if running {
-                        cx.theme().success
-                    } else {
-                        cx.theme().chart_2
-                    }),
-                    mono,
+    let (mihomo_badge, mihomo_badge_color, mihomo_border) = match run_mode {
+        Some(RunMode::Global) => (
+            tr(lang, "mitm.routing.mihomo_badge_global_conflict"),
+            cx.theme().danger,
+            cx.theme().danger.opacity(0.75),
+        ),
+        Some(RunMode::Direct) => (
+            tr(lang, "mitm.routing.mihomo_badge_direct_conflict"),
+            cx.theme().danger,
+            cx.theme().danger.opacity(0.75),
+        ),
+        Some(RunMode::Rule) | None => (
+            tr(lang, "mitm.routing.mihomo_badge_rule"),
+            cx.theme().primary,
+            cx.theme().primary.opacity(0.36),
+        ),
+    };
+
+    let teal = teal_color(cx);
+    let (tap_badge, tap_badge_color, tap_border) = match visual_state {
+        RoutingVisualState::Stopped => (
+            tr(lang, "mitm.routing.tap_badge_stopped"),
+            cx.theme().muted_foreground,
+            cx.theme().border,
+        ),
+        RoutingVisualState::Live => (
+            tr(lang, "mitm.routing.tap_badge_live"),
+            teal,
+            teal.opacity(0.45),
+        ),
+        RoutingVisualState::Idle | RoutingVisualState::Broken(_) => (
+            tr(lang, "mitm.routing.tap_badge_idle"),
+            teal,
+            cx.theme().border,
+        ),
+    };
+
+    let (egress_title, egress_sub) = match upstream_mode {
+        TapUpstreamMode::MihomoLoopback => (
+            tr(lang, "mitm.routing.egress_loopback_title"),
+            tr(lang, "mitm.routing.egress_loopback_sub"),
+        ),
+        TapUpstreamMode::Direct => (
+            tr(lang, "mitm.routing.egress_direct_title"),
+            tr(lang, "mitm.routing.egress_direct_sub"),
+        ),
+    };
+
+    let wire2_broken = matches!(
+        visual_state,
+        RoutingVisualState::Broken(
+            RoutingLinkError::GlobalModeConflict | RoutingLinkError::DirectModeConflict
+        )
+    );
+    let is_live = visual_state == RoutingVisualState::Live;
+    let top_pill_label = match visual_state {
+        RoutingVisualState::Live => tr(lang, "mitm.routing.wire_capture_live"),
+        RoutingVisualState::Idle => tr(lang, "mitm.routing.wire_capture_idle"),
+        RoutingVisualState::Stopped | RoutingVisualState::Broken(_) => {
+            tr(lang, "mitm.routing.wire_capture_preview")
+        }
+    };
+    let top_pill_color = if is_live {
+        cx.theme().primary
+    } else {
+        cx.theme().muted_foreground
+    };
+    let return_pill_color = if is_live {
+        teal
+    } else {
+        cx.theme().muted_foreground
+    };
+
+    let top_pill_y = if is_loopback { 22.0 } else { 34.0 };
+
+    v_flex()
+        .debug_selector(|| "mitm-routing-diagram".into())
+        .w_full()
+        .border_b_1()
+        .border_color(hairline)
+        .bg(cx.theme().background)
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .h(px(stage_height))
+                .overflow_hidden()
+                .child(render_flow_canvas(
+                    visual_state,
+                    upstream_mode,
+                    epoch,
+                    live_until,
+                    weak_view,
                     cx,
                 ))
-                .child(arrow())
-                .child(pipeline_box(
-                    tr(lang, "mitm.routing.step_outbound_title").to_owned(),
-                    tr(lang, "mitm.routing.step_outbound_sub").to_owned(),
-                    None,
+                .child(
+                    h_flex()
+                        .debug_selector(|| "mitm-routing-nodes-row".into())
+                        .absolute()
+                        .top(px(CARD_TOP))
+                        .left(px(STAGE_PAD_X))
+                        .right(px(STAGE_PAD_X))
+                        .h(px(CARD_HEIGHT))
+                        .items_stretch()
+                        .child(div().w(relative(N1_W)).h_full().min_w_0().child(node_card(
+                            entry_title,
+                            entry_sub,
+                            Some((entry_badge, entry_badge_color)),
+                            entry_border,
+                            entry_mono_sub.then_some(mono),
+                            cx,
+                        )))
+                        .child(div().w(relative(G1_W)).h_full())
+                        .child(div().w(relative(N2_W)).h_full().min_w_0().child(node_card(
+                            "Verge Mihomo".to_owned(),
+                            tr(lang, "mitm.routing.mihomo_sub").to_owned(),
+                            Some((mihomo_badge, mihomo_badge_color)),
+                            mihomo_border,
+                            None,
+                            cx,
+                        )))
+                        .child(div().w(relative(G2_W)).h_full())
+                        .child(div().w(relative(N3_W)).h_full().min_w_0().child(node_card(
+                            CLEAN_TAP_DISPLAY_NAME.to_owned(),
+                            tr(lang, "mitm.routing.tap_sub").to_owned(),
+                            Some((tap_badge, tap_badge_color)),
+                            tap_border,
+                            None,
+                            cx,
+                        )))
+                        .child(div().w(relative(G3_W)).h_full())
+                        .child(div().w(relative(N4_W)).h_full().min_w_0().child(node_card(
+                            egress_title.to_owned(),
+                            egress_sub.to_owned(),
+                            None,
+                            cx.theme().border,
+                            None,
+                            cx,
+                        ))),
+                )
+                .when(!wire2_broken, |stage| {
+                    stage.child(
+                        h_flex()
+                            .absolute()
+                            .top(px(top_pill_y))
+                            .left(px(STAGE_PAD_X))
+                            .right(px(STAGE_PAD_X))
+                            .h(px(20.))
+                            .child(div().w(relative(N2_RIGHT_FRAC)))
+                            .child(
+                                h_flex()
+                                    .w(relative(G2_W))
+                                    .h_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(wire_pill(top_pill_label, top_pill_color, cx)),
+                            ),
+                    )
+                })
+                .when(is_loopback && !wire2_broken, |stage| {
+                    stage.child(
+                        h_flex()
+                            .absolute()
+                            .top(px(83.))
+                            .left(px(STAGE_PAD_X))
+                            .right(px(STAGE_PAD_X))
+                            .h(px(20.))
+                            .child(div().w(relative(N2_RIGHT_FRAC)))
+                            .child(
+                                h_flex()
+                                    .w(relative(G2_W))
+                                    .h_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(wire_pill(
+                                        tr(lang, "mitm.routing.wire_return_label"),
+                                        return_pill_color,
+                                        cx,
+                                    )),
+                            ),
+                    )
+                })
+                .when(is_loopback, |stage| {
+                    stage.child(
+                        h_flex()
+                            .absolute()
+                            .top(px(LOOP_ARC_Y - 10.0))
+                            .left(px(STAGE_PAD_X))
+                            .right(px(STAGE_PAD_X))
+                            .h(px(20.))
+                            .child(div().w(relative(N2_CX_FRAC)))
+                            .child(
+                                h_flex()
+                                    .w(relative(N4_CX_FRAC - N2_CX_FRAC))
+                                    .h_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(wire_pill(
+                                        tr(lang, "mitm.routing.wire_final_egress"),
+                                        return_pill_color,
+                                        cx,
+                                    )),
+                            ),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .w_full()
+                .px(px(STAGE_PAD_X))
+                .pb(px(12.))
+                .child(render_canvas_footnote(
+                    visual_state,
+                    captured_count,
+                    req_per_min,
+                    lang,
                     mono,
                     cx,
-                ));
-        }
-        TapUpstreamMode::Direct => {
-            row = row.child(pipeline_box(
-                "DIRECT".to_owned(),
-                tr(lang, "mitm.routing.step_direct_sub").to_owned(),
-                Some(cx.theme().warning),
-                mono,
-                cx,
-            ));
-        }
-    }
-
-    row
+                )),
+        )
 }
 
-fn pipeline_box(
+fn entry_card_meta(
+    entry_mode: TrafficEntryMode,
+    mixed_port: Option<u16>,
+    lang: Lang,
+    cx: &App,
+) -> (String, String, &'static str, Hsla, bool) {
+    match entry_mode {
+        TrafficEntryMode::None => (
+            tr(lang, "mitm.routing.entry_none_title").to_owned(),
+            tr(lang, "mitm.routing.entry_none_sub").to_owned(),
+            tr(lang, "mitm.routing.entry_broken_badge"),
+            cx.theme().danger,
+            false,
+        ),
+        TrafficEntryMode::SystemProxy => {
+            let sub = mixed_port
+                .map(|port| format!("127.0.0.1:{port}"))
+                .unwrap_or_else(|| "127.0.0.1".to_owned());
+            (
+                tr(lang, "mitm.routing.entry_sysproxy_title").to_owned(),
+                sub,
+                tr(lang, "mitm.routing.entry_active_badge"),
+                cx.theme().success,
+                true,
+            )
+        }
+        TrafficEntryMode::Tun => (
+            tr(lang, "mitm.routing.entry_tun_title").to_owned(),
+            tr(lang, "mitm.routing.entry_tun_sub").to_owned(),
+            tr(lang, "mitm.routing.entry_active_badge"),
+            cx.theme().success,
+            false,
+        ),
+        TrafficEntryMode::Both => {
+            let sub = match mixed_port {
+                Some(port) => i18n::fmt(
+                    lang,
+                    "mitm.routing.entry_both_sub",
+                    &[("port", &port.to_string())],
+                ),
+                None => tr(lang, "mitm.routing.entry_both_sub_no_port").to_owned(),
+            };
+            (
+                tr(lang, "mitm.routing.entry_both_title").to_owned(),
+                sub,
+                tr(lang, "mitm.routing.entry_active_badge"),
+                cx.theme().success,
+                false,
+            )
+        }
+    }
+}
+
+fn node_card(
     title: String,
     subtitle: String,
-    accent: Option<Hsla>,
-    mono: &SharedString,
+    badge: Option<(&'static str, Hsla)>,
+    border_color: Hsla,
+    mono_subtitle: Option<&SharedString>,
     cx: &App,
 ) -> impl IntoElement {
-    let border_color = accent
-        .map(|color| color.opacity(0.55))
-        .unwrap_or(cx.theme().border);
+    let sub_el = div()
+        .w_full()
+        .min_w_0()
+        .truncate()
+        .text_size(px(11.))
+        .text_color(cx.theme().muted_foreground)
+        .when_some(mono_subtitle, |el, font| el.font_family(font.clone()))
+        .child(subtitle);
+
     v_flex()
-        .flex_shrink_0()
-        .px(px(11.))
-        .py(px(8.))
-        .gap(px(2.))
-        .rounded(px(8.))
+        .size_full()
+        .min_w_0()
+        .overflow_hidden()
+        .justify_center()
+        .px(px(12.))
+        .py(px(10.))
+        .gap(px(5.))
+        .rounded(px(11.))
         .bg(cx.theme().group_box)
         .border_1()
         .border_color(border_color)
+        .shadow(appearance::panel_shadows(cx))
         .child(
-            div()
-                .font_family(mono.clone())
-                .text_xs()
-                .font_semibold()
-                .text_color(accent.unwrap_or(cx.theme().foreground))
-                .child(title),
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .font_semibold()
+                        .text_color(cx.theme().foreground)
+                        .child(title),
+                )
+                .when_some(badge, |row, (label, color)| {
+                    row.child(semantic_pill(label, color, cx))
+                }),
         )
-        .child(
-            div()
-                .text_size(px(11.))
-                .text_color(cx.theme().muted_foreground)
-                .child(subtitle),
+        .child(sub_el)
+}
+
+fn wire_pill(label: &'static str, color: Hsla, cx: &App) -> impl IntoElement {
+    div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px(px(8.))
+        .py(px(1.))
+        .rounded(px(999.))
+        .bg(cx.theme().background)
+        .border_1()
+        .border_color(cx.theme().border)
+        .text_size(px(10.5))
+        .line_height(px(16.))
+        .font_medium()
+        .text_color(color)
+        .child(label)
+}
+
+#[derive(Clone, Copy)]
+struct FlowCanvasPalette {
+    dark: bool,
+    stage_bg: Hsla,
+    dot_grid: Hsla,
+    wire_base: Hsla,
+    wire_muted: Hsla,
+    brand: Hsla,
+    teal: Hsla,
+    green: Hsla,
+    red: Hsla,
+}
+
+fn render_flow_canvas(
+    visual_state: RoutingVisualState,
+    upstream_mode: TapUpstreamMode,
+    epoch: Instant,
+    live_until: Option<Instant>,
+    weak_view: WeakEntity<MainView>,
+    cx: &App,
+) -> impl IntoElement {
+    let dark = cx.theme().is_dark();
+    let palette = FlowCanvasPalette {
+        dark,
+        stage_bg: cx.theme().background,
+        dot_grid: cx.theme().border.opacity(if dark { 0.36 } else { 0.68 }),
+        wire_base: cx.theme().border.opacity(if dark { 0.55 } else { 0.8 }),
+        wire_muted: cx
+            .theme()
+            .muted_foreground
+            .opacity(if dark { 0.48 } else { 0.45 }),
+        brand: cx.theme().primary,
+        teal: teal_color(cx),
+        green: cx.theme().success,
+        red: cx.theme().danger,
+    };
+
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, cx| {
+            if bounds.size.width <= px(0.0) || bounds.size.height <= px(0.0) {
+                return;
+            }
+            let now = Instant::now();
+            let reduce_motion = cx.reduce_motion();
+            let window_active = window.is_window_active();
+
+            let (effective_state, phase_secs, animate_next) = match visual_state {
+                RoutingVisualState::Live => match live_until {
+                    Some(deadline) if now < deadline => {
+                        let phase = now.saturating_duration_since(epoch).as_secs_f32();
+                        let keep_going = window_active && !reduce_motion;
+                        (RoutingVisualState::Live, phase, keep_going)
+                    }
+                    _ => {
+                        let should_notify = MOTION_TRACKER
+                            .with(|tracker| tracker.borrow_mut().claim_expiry_notify());
+                        if should_notify && let Some(view) = weak_view.upgrade() {
+                            cx.defer(move |cx| {
+                                view.update(cx, |_, cx| cx.notify());
+                            });
+                        }
+                        (RoutingVisualState::Idle, 0.0, false)
+                    }
+                },
+                other => (other, 0.0, false),
+            };
+
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                paint_flow_stage(
+                    bounds,
+                    effective_state,
+                    upstream_mode,
+                    phase_secs,
+                    reduce_motion,
+                    palette,
+                    window,
+                );
+            });
+
+            if animate_next {
+                window.request_animation_frame();
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+}
+
+fn paint_flow_stage(
+    bounds: Bounds<Pixels>,
+    visual_state: RoutingVisualState,
+    upstream_mode: TapUpstreamMode,
+    phase_secs: f32,
+    reduce_motion: bool,
+    palette: FlowCanvasPalette,
+    window: &mut Window,
+) {
+    paint_dot_grid(bounds, palette.dot_grid, window);
+
+    let left = f32::from(bounds.left()) + STAGE_PAD_X;
+    let top = f32::from(bounds.top());
+    let inner_w = (f32::from(bounds.size.width) - STAGE_PAD_X * 2.0).max(1.0);
+
+    let x_at = |frac: f32| left + inner_w * frac;
+    let n1_r = x_at(N1_RIGHT_FRAC);
+    let n2_l = x_at(N2_LEFT_FRAC);
+    let n2_cx = x_at(N2_CX_FRAC);
+    let n2_r = x_at(N2_RIGHT_FRAC);
+    let n3_l = x_at(N3_LEFT_FRAC);
+    let n3_r = x_at(N3_RIGHT_FRAC);
+    let n4_l = x_at(N4_LEFT_FRAC);
+    let n4_cx = x_at(N4_CX_FRAC);
+
+    let mid_y = top + CARD_MID_Y;
+    let fwd_y = top + LOOP_FWD_Y;
+    let ret_y = top + LOOP_RET_Y;
+    let card_bot = top + CARD_BOTTOM;
+    let arc_y = top + LOOP_ARC_Y;
+
+    let is_live = visual_state == RoutingVisualState::Live;
+    let is_err_entry = visual_state == RoutingVisualState::Broken(RoutingLinkError::NoEntry);
+    let is_err_wire2 = matches!(
+        visual_state,
+        RoutingVisualState::Broken(
+            RoutingLinkError::GlobalModeConflict | RoutingLinkError::DirectModeConflict
         )
+    );
+    let is_loopback = upstream_mode == TapUpstreamMode::MihomoLoopback;
+
+    // 1. Entry -> Verge Mihomo
+    paint_horizontal_connector(
+        n1_r + 1.0,
+        n2_l - 1.0,
+        mid_y,
+        true,
+        if is_err_entry {
+            WireStyle::Error
+        } else if is_live {
+            WireStyle::Live(palette.brand)
+        } else {
+            WireStyle::Static
+        },
+        palette,
+        window,
+    );
+    if is_err_entry {
+        paint_error_cross_badge((n1_r + n2_l) * 0.5, mid_y, palette, window);
+    } else if is_live {
+        let t = if reduce_motion {
+            0.5
+        } else {
+            (phase_secs / 1.35).fract()
+        };
+        paint_linear_packet(
+            n1_r + 4.0,
+            n2_l - 9.0,
+            mid_y,
+            t,
+            palette.brand,
+            palette.dark,
+            window,
+        );
+    }
+
+    // 2. Verge Mihomo <-> Verge Tap
+    let wire2_style = if is_err_wire2 {
+        WireStyle::Error
+    } else if is_live {
+        WireStyle::Live(palette.brand)
+    } else {
+        WireStyle::Static
+    };
+    if is_loopback && !is_err_wire2 {
+        paint_horizontal_connector(
+            n2_r + 1.0,
+            n3_l - 1.0,
+            fwd_y,
+            true,
+            wire2_style,
+            palette,
+            window,
+        );
+        let ret_style = if is_live {
+            WireStyle::Live(palette.teal)
+        } else {
+            WireStyle::Static
+        };
+        paint_horizontal_connector(
+            n3_l - 1.0,
+            n2_r + 1.0,
+            ret_y,
+            false,
+            ret_style,
+            palette,
+            window,
+        );
+        if is_live {
+            let t_fwd = if reduce_motion {
+                0.5
+            } else {
+                (phase_secs / 1.25).fract()
+            };
+            let t_ret = if reduce_motion {
+                0.5
+            } else {
+                (phase_secs / 1.45).fract()
+            };
+            paint_linear_packet(
+                n2_r + 4.0,
+                n3_l - 9.0,
+                fwd_y,
+                t_fwd,
+                palette.brand,
+                palette.dark,
+                window,
+            );
+            paint_linear_packet(
+                n3_l - 4.0,
+                n2_r + 9.0,
+                ret_y,
+                t_ret,
+                palette.teal,
+                palette.dark,
+                window,
+            );
+        }
+    } else {
+        paint_horizontal_connector(
+            n2_r + 1.0,
+            n3_l - 1.0,
+            mid_y,
+            true,
+            wire2_style,
+            palette,
+            window,
+        );
+        if is_err_wire2 {
+            paint_error_cross_badge((n2_r + n3_l) * 0.5, mid_y, palette, window);
+        } else if is_live {
+            let t = if reduce_motion {
+                0.5
+            } else {
+                (phase_secs / 1.25).fract()
+            };
+            paint_linear_packet(
+                n2_r + 4.0,
+                n3_l - 9.0,
+                mid_y,
+                t,
+                palette.brand,
+                palette.dark,
+                window,
+            );
+        }
+    }
+
+    // 3. Final Egress connector
+    if is_loopback {
+        let arc_style = if is_live {
+            WireStyle::Live(palette.teal)
+        } else {
+            WireStyle::Static
+        };
+        paint_loopback_bottom_arc(
+            n2_cx,
+            n4_cx,
+            card_bot + 1.0,
+            arc_y,
+            LOOP_ARC_RADIUS,
+            arc_style,
+            palette,
+            window,
+        );
+        if is_live {
+            let base_t = if reduce_motion {
+                0.28
+            } else {
+                (phase_secs / 2.10).fract()
+            };
+            for offset in [0.0_f32, 0.5_f32] {
+                let t = (base_t + offset).fract();
+                let pt =
+                    sample_loopback_arc(n2_cx, n4_cx, card_bot + 2.0, arc_y, LOOP_ARC_RADIUS, t);
+                if t > 0.04 {
+                    let tail_pt = sample_loopback_arc(
+                        n2_cx,
+                        n4_cx,
+                        card_bot + 2.0,
+                        arc_y,
+                        LOOP_ARC_RADIUS,
+                        t - 0.035,
+                    );
+                    paint_packet_tail(tail_pt, palette.teal, window);
+                }
+                paint_packet_dot(pt, palette.teal, palette.dark, window);
+            }
+        }
+    } else {
+        let direct_style = if is_live {
+            WireStyle::Live(palette.green)
+        } else {
+            WireStyle::Static
+        };
+        paint_horizontal_connector(
+            n3_r + 1.0,
+            n4_l - 1.0,
+            mid_y,
+            true,
+            direct_style,
+            palette,
+            window,
+        );
+        if is_live {
+            let t = if reduce_motion {
+                0.5
+            } else {
+                (phase_secs / 0.85).fract()
+            };
+            paint_linear_packet(
+                n3_r + 3.0,
+                n4_l - 8.0,
+                mid_y,
+                t,
+                palette.green,
+                palette.dark,
+                window,
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WireStyle {
+    Live(Hsla),
+    Static,
+    Error,
+}
+
+fn paint_dot_grid(bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
+    let spacing = 20.0_f32;
+    let left = f32::from(bounds.left()) + 10.0;
+    let top = f32::from(bounds.top()) + 10.0;
+    let right = f32::from(bounds.right());
+    let bottom = f32::from(bounds.bottom());
+
+    let mut y = top;
+    while y < bottom {
+        let mut x = left;
+        while x < right {
+            let dot = Bounds::new(point(px(x), px(y)), size(px(1.5), px(1.5)));
+            window.paint_quad(gpui_kit::fill(dot, color).corner_radii(px(0.75)));
+            x += spacing;
+        }
+        y += spacing;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_horizontal_connector(
+    from_x: f32,
+    to_x: f32,
+    y: f32,
+    pointing_right: bool,
+    style: WireStyle,
+    palette: FlowCanvasPalette,
+    window: &mut Window,
+) {
+    let line_end_x = if pointing_right {
+        (to_x - 6.0).max(from_x)
+    } else {
+        (to_x + 6.0).min(from_x)
+    };
+
+    // Subtle grounded base track.
+    let mut base = PathBuilder::stroke(px(1.5));
+    base.move_to(point(px(from_x), px(y)));
+    base.line_to(point(px(line_end_x), px(y)));
+    if let Ok(path) = base.build() {
+        window.paint_path(path, palette.wire_base);
+    }
+
+    let arrow_color = match style {
+        WireStyle::Live(color) => {
+            let mut glow = PathBuilder::stroke(px(5.0));
+            glow.move_to(point(px(from_x), px(y)));
+            glow.line_to(point(px(line_end_x), px(y)));
+            if let Ok(path) = glow.build() {
+                window.paint_path(path, color.opacity(if palette.dark { 0.16 } else { 0.12 }));
+            }
+
+            let mut active = PathBuilder::stroke(px(2.0));
+            active.move_to(point(px(from_x), px(y)));
+            active.line_to(point(px(line_end_x), px(y)));
+            if let Ok(path) = active.build() {
+                window.paint_path(path, color);
+            }
+            color
+        }
+        WireStyle::Static => {
+            let mut dashed = PathBuilder::stroke(px(1.8)).dash_array(&[px(4.), px(5.)]);
+            dashed.move_to(point(px(from_x), px(y)));
+            dashed.line_to(point(px(line_end_x), px(y)));
+            if let Ok(path) = dashed.build() {
+                window.paint_path(path, palette.wire_muted);
+            }
+            palette.wire_muted
+        }
+        WireStyle::Error => {
+            let mut dashed = PathBuilder::stroke(px(2.0)).dash_array(&[px(4.), px(4.)]);
+            dashed.move_to(point(px(from_x), px(y)));
+            dashed.line_to(point(px(line_end_x), px(y)));
+            if let Ok(path) = dashed.build() {
+                window.paint_path(path, palette.red);
+            }
+            palette.red
+        }
+    };
+
+    if pointing_right {
+        paint_arrow_right(to_x, y, arrow_color, window);
+    } else {
+        paint_arrow_left(to_x, y, arrow_color, window);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_loopback_bottom_arc(
+    x1: f32,
+    x2: f32,
+    y_top: f32,
+    y_bot: f32,
+    radius: f32,
+    style: WireStyle,
+    palette: FlowCanvasPalette,
+    window: &mut Window,
+) {
+    let r = radius
+        .min((x2 - x1) * 0.25)
+        .min((y_bot - y_top) * 0.45)
+        .max(2.0);
+    let y_end = y_top + 6.0;
+
+    let build_arc = |mut path: PathBuilder| {
+        let kappa = r * 0.552_284_8;
+        path.move_to(point(px(x1), px(y_top)));
+        path.line_to(point(px(x1), px(y_bot - r)));
+        path.cubic_bezier_to(
+            point(px(x1 + r), px(y_bot)),
+            point(px(x1), px(y_bot - r + kappa)),
+            point(px(x1 + r - kappa), px(y_bot)),
+        );
+        path.line_to(point(px(x2 - r), px(y_bot)));
+        path.cubic_bezier_to(
+            point(px(x2), px(y_bot - r)),
+            point(px(x2 - r + kappa), px(y_bot)),
+            point(px(x2), px(y_bot - r + kappa)),
+        );
+        path.line_to(point(px(x2), px(y_end)));
+        path.build().ok()
+    };
+
+    if let Some(path) = build_arc(PathBuilder::stroke(px(1.5))) {
+        window.paint_path(path, palette.wire_base);
+    }
+
+    let arrow_color = match style {
+        WireStyle::Live(color) => {
+            if let Some(path) = build_arc(PathBuilder::stroke(px(5.0))) {
+                window.paint_path(path, color.opacity(if palette.dark { 0.16 } else { 0.12 }));
+            }
+            if let Some(path) = build_arc(PathBuilder::stroke(px(2.0))) {
+                window.paint_path(path, color);
+            }
+            color
+        }
+        WireStyle::Static => {
+            if let Some(path) =
+                build_arc(PathBuilder::stroke(px(1.8)).dash_array(&[px(4.), px(5.)]))
+            {
+                window.paint_path(path, palette.wire_muted);
+            }
+            palette.wire_muted
+        }
+        WireStyle::Error => {
+            if let Some(path) =
+                build_arc(PathBuilder::stroke(px(2.0)).dash_array(&[px(4.), px(4.)]))
+            {
+                window.paint_path(path, palette.red);
+            }
+            palette.red
+        }
+    };
+
+    paint_arrow_up(x2, y_top, arrow_color, window);
+}
+
+fn sample_loopback_arc(
+    x1: f32,
+    x2: f32,
+    y_top: f32,
+    y_bot: f32,
+    radius: f32,
+    t: f32,
+) -> (f32, f32) {
+    let r = radius
+        .min((x2 - x1) * 0.25)
+        .min((y_bot - y_top) * 0.45)
+        .max(2.0);
+    let y_end = y_top + 6.0;
+    let l1 = (y_bot - r - y_top).max(0.0);
+    let l2 = FRAC_PI_2 * r;
+    let l3 = ((x2 - r) - (x1 + r)).max(0.0);
+    let l4 = FRAC_PI_2 * r;
+    let l5 = (y_bot - r - y_end).max(0.0);
+    let total = (l1 + l2 + l3 + l4 + l5).max(1.0);
+    let mut dist = t.clamp(0.0, 1.0) * total;
+
+    if dist <= l1 {
+        return (x1, y_top + dist);
+    }
+    dist -= l1;
+    if dist <= l2 {
+        let u = dist / l2;
+        let angle = PI - u * FRAC_PI_2;
+        return (x1 + r + r * angle.cos(), y_bot - r + r * angle.sin());
+    }
+    dist -= l2;
+    if dist <= l3 {
+        return (x1 + r + dist, y_bot);
+    }
+    dist -= l3;
+    if dist <= l4 {
+        let u = dist / l4;
+        let angle = FRAC_PI_2 - u * FRAC_PI_2;
+        return (x2 - r + r * angle.cos(), y_bot - r + r * angle.sin());
+    }
+    dist -= l4;
+    (x2, (y_bot - r - dist).max(y_end))
+}
+
+fn paint_arrow_right(tip_x: f32, tip_y: f32, color: Hsla, window: &mut Window) {
+    let mut arrow = PathBuilder::fill();
+    arrow.move_to(point(px(tip_x), px(tip_y)));
+    arrow.line_to(point(px(tip_x - 7.0), px(tip_y - 3.8)));
+    arrow.line_to(point(px(tip_x - 7.0), px(tip_y + 3.8)));
+    arrow.close();
+    if let Ok(path) = arrow.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_arrow_left(tip_x: f32, tip_y: f32, color: Hsla, window: &mut Window) {
+    let mut arrow = PathBuilder::fill();
+    arrow.move_to(point(px(tip_x), px(tip_y)));
+    arrow.line_to(point(px(tip_x + 7.0), px(tip_y - 3.8)));
+    arrow.line_to(point(px(tip_x + 7.0), px(tip_y + 3.8)));
+    arrow.close();
+    if let Ok(path) = arrow.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_arrow_up(tip_x: f32, tip_y: f32, color: Hsla, window: &mut Window) {
+    let mut arrow = PathBuilder::fill();
+    arrow.move_to(point(px(tip_x), px(tip_y)));
+    arrow.line_to(point(px(tip_x - 3.8), px(tip_y + 7.0)));
+    arrow.line_to(point(px(tip_x + 3.8), px(tip_y + 7.0)));
+    arrow.close();
+    if let Ok(path) = arrow.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_linear_packet(
+    from_x: f32,
+    to_x: f32,
+    y: f32,
+    t: f32,
+    color: Hsla,
+    dark: bool,
+    window: &mut Window,
+) {
+    if (to_x - from_x).abs() < 2.0 {
+        return;
+    }
+    let t = t.clamp(0.0, 1.0);
+    let x = from_x + (to_x - from_x) * t;
+    if t > 0.08 {
+        let tail_x = from_x + (to_x - from_x) * (t - 0.08);
+        paint_packet_tail((tail_x, y), color, window);
+    }
+    paint_packet_dot((x, y), color, dark, window);
+}
+
+fn paint_packet_tail((x, y): (f32, f32), color: Hsla, window: &mut Window) {
+    let tail = Bounds::new(point(px(x - 2.2), px(y - 2.2)), size(px(4.4), px(4.4)));
+    window.paint_quad(gpui_kit::fill(tail, color.opacity(0.42)).corner_radii(px(2.2)));
+}
+
+fn paint_packet_dot((x, y): (f32, f32), color: Hsla, dark: bool, window: &mut Window) {
+    let halo = Bounds::new(point(px(x - 6.0), px(y - 6.0)), size(px(12.0), px(12.0)));
+    window.paint_quad(
+        gpui_kit::fill(halo, color.opacity(if dark { 0.32 } else { 0.22 })).corner_radii(px(6.0)),
+    );
+    let core = Bounds::new(point(px(x - 3.25), px(y - 3.25)), size(px(6.5), px(6.5)));
+    window.paint_quad(gpui_kit::fill(core, color).corner_radii(px(3.25)));
+    let glint = Bounds::new(point(px(x - 1.2), px(y - 1.2)), size(px(2.4), px(2.4)));
+    window.paint_quad(gpui_kit::fill(glint, Hsla::white().opacity(0.72)).corner_radii(px(1.2)));
+}
+
+fn paint_error_cross_badge(
+    cx_pos: f32,
+    cy_pos: f32,
+    palette: FlowCanvasPalette,
+    window: &mut Window,
+) {
+    let r = 10.5_f32;
+    let circle = Bounds::new(
+        point(px(cx_pos - r), px(cy_pos - r)),
+        size(px(r * 2.0), px(r * 2.0)),
+    );
+    window.paint_quad(
+        gpui_kit::fill(circle, palette.red)
+            .corner_radii(px(r))
+            .border_widths(px(1.5))
+            .border_color(palette.stage_bg),
+    );
+
+    let arm = 3.6_f32;
+    let mut slash1 = PathBuilder::stroke(px(1.9));
+    slash1.move_to(point(px(cx_pos - arm), px(cy_pos - arm)));
+    slash1.line_to(point(px(cx_pos + arm), px(cy_pos + arm)));
+    if let Ok(path) = slash1.build() {
+        window.paint_path(path, Hsla::white());
+    }
+
+    let mut slash2 = PathBuilder::stroke(px(1.9));
+    slash2.move_to(point(px(cx_pos + arm), px(cy_pos - arm)));
+    slash2.line_to(point(px(cx_pos - arm), px(cy_pos + arm)));
+    if let Ok(path) = slash2.build() {
+        window.paint_path(path, Hsla::white());
+    }
+}
+
+fn render_canvas_footnote(
+    visual_state: RoutingVisualState,
+    captured_count: i64,
+    req_per_min: usize,
+    lang: Lang,
+    mono: &SharedString,
+    cx: &mut Context<MainView>,
+) -> impl IntoElement {
+    let dark = cx.theme().is_dark();
+    let base_row = h_flex()
+        .debug_selector(|| "mitm-routing-footnote".into())
+        .w_full()
+        .px(px(12.))
+        .py(px(8.))
+        .gap_2p5()
+        .items_center()
+        .justify_between()
+        .rounded(px(8.))
+        .border_1()
+        .text_xs();
+
+    match visual_state {
+        RoutingVisualState::Live => base_row
+            .bg(cx.theme().group_box)
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .size(px(7.))
+                            .rounded(px(999.))
+                            .bg(cx.theme().success)
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(cx.theme().foreground)
+                            .child(tr(lang, "mitm.routing.footnote_live")),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_3()
+                    .font_family(mono.clone())
+                    .font_features(appearance::tabular_nums())
+                    .text_size(px(11.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(i18n::fmt(
+                        lang,
+                        "mitm.routing.footnote_captured",
+                        &[("count", &captured_count.to_string())],
+                    ))
+                    .when(req_per_min > 0, |row| {
+                        row.child(i18n::fmt(
+                            lang,
+                            "mitm.routing.footnote_rate",
+                            &[("rate", &req_per_min.to_string())],
+                        ))
+                    }),
+            ),
+        RoutingVisualState::Idle => base_row
+            .bg(cx.theme().group_box)
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr(lang, "mitm.routing.footnote_idle")),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(mono.clone())
+                    .font_features(appearance::tabular_nums())
+                    .text_size(px(11.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(i18n::fmt(
+                        lang,
+                        "mitm.routing.footnote_captured",
+                        &[("count", &captured_count.to_string())],
+                    )),
+            ),
+        RoutingVisualState::Broken(RoutingLinkError::NoEntry) => base_row
+            .bg(cx.theme().danger.opacity(if dark { 0.14 } else { 0.09 }))
+            .border_color(cx.theme().danger.opacity(0.28))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(cx.theme().danger)
+                    .child(tr(lang, "mitm.routing.error_no_entry")),
+            )
+            .child(
+                Button::new("mitm-routing-fix-enable-sysproxy")
+                    .debug_selector(|| "mitm-routing-fix-enable-sysproxy".into())
+                    .outline()
+                    .xsmall()
+                    .label(tr(lang, "mitm.routing.action_enable_sysproxy"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dispatch(UiAction::SetSystemProxy { enabled: true }, cx);
+                    })),
+            ),
+        RoutingVisualState::Broken(RoutingLinkError::GlobalModeConflict) => base_row
+            .bg(cx.theme().danger.opacity(if dark { 0.14 } else { 0.09 }))
+            .border_color(cx.theme().danger.opacity(0.28))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(cx.theme().danger)
+                    .child(tr(lang, "mitm.routing.error_global_mode")),
+            )
+            .child(
+                Button::new("mitm-routing-fix-rule-mode")
+                    .debug_selector(|| "mitm-routing-fix-rule-mode".into())
+                    .outline()
+                    .xsmall()
+                    .label(tr(lang, "mitm.routing.action_switch_rule_mode"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dispatch(UiAction::SetMode(RunMode::Rule), cx);
+                    })),
+            ),
+        RoutingVisualState::Broken(RoutingLinkError::DirectModeConflict) => base_row
+            .bg(cx.theme().danger.opacity(if dark { 0.14 } else { 0.09 }))
+            .border_color(cx.theme().danger.opacity(0.28))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(cx.theme().danger)
+                    .child(tr(lang, "mitm.routing.error_direct_mode")),
+            )
+            .child(
+                Button::new("mitm-routing-fix-direct-rule-mode")
+                    .debug_selector(|| "mitm-routing-fix-direct-rule-mode".into())
+                    .outline()
+                    .xsmall()
+                    .label(tr(lang, "mitm.routing.action_switch_rule_mode"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dispatch(UiAction::SetMode(RunMode::Rule), cx);
+                    })),
+            ),
+        RoutingVisualState::Stopped => base_row
+            .bg(cx.theme().group_box)
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr(lang, "mitm.routing.footnote_stopped")),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(mono.clone())
+                    .text_size(px(11.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr(lang, "mitm.routing.footnote_stopped_tag")),
+            ),
+    }
 }
 
 fn render_upstream_quick_toggle(
@@ -697,27 +1969,27 @@ fn render_upstream_quick_toggle(
         }))
 }
 
-fn render_quick_target_section(
+#[allow(clippy::too_many_arguments)]
+fn render_capture_rules_section(
     config: &TapCaptureConfig,
-    quick_input: Entity<gpui_kit::component::input::InputState>,
+    clean_rules: &[TapDslRule],
+    existing_rules: &[RuleEntry],
+    quick_input: Entity<InputState>,
     busy: bool,
     hairline: Hsla,
     lang: Lang,
     mono: &SharedString,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
-    let has_chips = !config.domains.is_empty()
-        || !config.processes.is_empty()
-        || (config.scope_mode == TapScopeMode::AllHttp && !config.bypass_hosts.is_empty());
+    let show_bypass_chips =
+        config.scope_mode == TapScopeMode::AllHttp && !config.bypass_hosts.is_empty();
 
     v_flex()
         .debug_selector(|| "mitm-routing-quick-add".into())
         .w_full()
         .px(px(18.))
-        .py(px(12.))
-        .gap_2p5()
-        .border_b_1()
-        .border_color(hairline)
+        .py(px(14.))
+        .gap_3()
         .child(
             h_flex()
                 .w_full()
@@ -743,126 +2015,41 @@ fn render_quick_target_section(
                         })),
                 ),
         )
-        .when(config.scope_mode == TapScopeMode::AllHttp, |col| {
-            col.child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(tr(lang, "mitm.routing.all_http_hint")),
-            )
-        })
-        .when(has_chips, |col| {
+        .when(show_bypass_chips, |col| {
             let mut chips = h_flex().w_full().items_center().gap_1p5().flex_wrap();
-            for (idx, domain) in config.domains.iter().enumerate() {
-                let entry = domain.clone();
-                let btn_id = format!("mitm-routing-chip-domain-{idx}");
-                chips = chips.child(target_chip(
-                    btn_id,
-                    domain.clone(),
-                    false,
-                    busy,
-                    mono,
-                    cx.listener(move |this, _, window, cx| {
-                        remove_target_and_dispatch(
-                            this,
-                            TapDslRuleKind::Domain,
-                            &entry,
-                            window,
-                            cx,
-                        );
-                    }),
-                    cx,
-                ));
-            }
-            for (idx, process) in config.processes.iter().enumerate() {
-                let entry = process.clone();
-                let btn_id = format!("mitm-routing-chip-proc-{idx}");
-                chips = chips.child(target_chip(
-                    btn_id,
-                    format!("proc:{process}"),
-                    true,
-                    busy,
-                    mono,
-                    cx.listener(move |this, _, window, cx| {
-                        remove_target_and_dispatch(
-                            this,
-                            TapDslRuleKind::Process,
-                            &entry,
-                            window,
-                            cx,
-                        );
-                    }),
-                    cx,
-                ));
-            }
-            if config.scope_mode == TapScopeMode::AllHttp {
-                for bypass in &config.bypass_hosts {
-                    chips = chips.child(
-                        div()
-                            .px(px(7.))
-                            .py(px(2.))
-                            .rounded(px(6.))
-                            .bg(cx.theme().muted)
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .font_family(mono.clone())
-                            .text_size(px(11.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("!{bypass}")),
-                    );
-                }
+            for bypass in &config.bypass_hosts {
+                chips = chips.child(
+                    div()
+                        .px(px(7.))
+                        .py(px(2.))
+                        .rounded(px(6.))
+                        .bg(cx.theme().muted)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .font_family(mono.clone())
+                        .text_size(px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("!{bypass}")),
+                );
             }
             col.child(chips)
         })
+        .child(render_clean_rules_table(
+            config,
+            clean_rules,
+            existing_rules,
+            busy,
+            hairline,
+            lang,
+            mono,
+            cx,
+        ))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn target_chip(
-    id: String,
-    label: String,
-    is_process: bool,
-    disabled: bool,
-    mono: &SharedString,
-    on_remove: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    cx: &App,
-) -> impl IntoElement {
-    let accent = if is_process {
-        cx.theme().chart_2
-    } else {
-        cx.theme().primary
-    };
-    h_flex()
-        .flex_shrink_0()
-        .items_center()
-        .gap_1()
-        .pl(px(8.))
-        .pr(px(3.))
-        .py(px(2.))
-        .rounded(px(6.))
-        .bg(cx.theme().group_box)
-        .border_1()
-        .border_color(accent.opacity(0.4))
-        .child(
-            div()
-                .font_family(mono.clone())
-                .text_size(px(11.5))
-                .text_color(cx.theme().foreground)
-                .child(label),
-        )
-        .child(
-            Button::new(SharedString::from(id))
-                .ghost()
-                .xsmall()
-                .h(px(18.))
-                .w(px(18.))
-                .disabled(disabled)
-                .icon(IconName::Close)
-                .on_click(on_remove),
-        )
-}
-
-fn render_dsl_rules_list(
-    dsl_rules: &[TapDslRule],
+fn render_clean_rules_table(
+    config: &TapCaptureConfig,
+    clean_rules: &[TapDslRule],
     existing_rules: &[RuleEntry],
     busy: bool,
     hairline: Hsla,
@@ -870,13 +2057,17 @@ fn render_dsl_rules_list(
     mono: &SharedString,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
-    if dsl_rules.is_empty() {
+    if clean_rules.is_empty() {
         return v_flex()
             .debug_selector(|| "mitm-routing-rules-list".into())
             .w_full()
-            .px(px(18.))
-            .py(px(20.))
+            .px(px(16.))
+            .py(px(18.))
             .gap_1()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(hairline)
+            .bg(cx.theme().group_box)
             .child(
                 div()
                     .text_sm()
@@ -891,119 +2082,158 @@ fn render_dsl_rules_list(
             );
     }
 
-    let mut list = v_flex()
+    let last_idx = clean_rules.len().saturating_sub(1);
+    let mut table = v_flex()
         .debug_selector(|| "mitm-routing-rules-list".into())
-        .w_full();
+        .w_full()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(hairline)
+        .bg(cx.theme().group_box)
+        .overflow_hidden();
 
-    for (idx, rule) in dsl_rules.iter().enumerate() {
-        let priority_pill = match rule.kind {
+    for (idx, rule) in clean_rules.iter().enumerate() {
+        let tag_pill = match rule.kind {
             TapDslRuleKind::QuicReject => semantic_pill("QUIC", cx.theme().warning, cx),
-            TapDslRuleKind::ReturnDirect => semantic_pill("DIRECT", cx.theme().chart_2, cx),
-            _ => semantic_pill("#1", cx.theme().primary, cx),
+            _ => semantic_pill(tr(lang, "mitm.routing.tag_capture"), cx.theme().primary, cx),
         };
         let target_color = if rule.target == "REJECT" {
             cx.theme().danger
-        } else if rule.target == "DIRECT" {
-            cx.theme().chart_2
         } else {
             cx.theme().primary
         };
         let override_hit = find_overridden_rule(rule, existing_rules);
-        let guards_text = if rule.guards.is_empty() {
-            None
-        } else {
-            Some(format!("[{}]", rule.guards.join(", ")))
-        };
         let removable = rule.raw_entry.clone().map(|entry| (rule.kind, entry));
+        let quic_hint = (rule.kind == TapDslRuleKind::QuicReject)
+            .then(|| tr(lang, "mitm.routing.quic_fallback_hint"));
+        let all_http_bypass_note = (rule.kind == TapDslRuleKind::AllTlsPorts
+            && !config.bypass_hosts.is_empty())
+        .then(|| {
+            i18n::fmt(
+                lang,
+                "mitm.routing.bypass_count",
+                &[("count", &config.bypass_hosts.len().to_string())],
+            )
+        });
 
-        list = list.child(
-            h_flex()
-                .w_full()
-                .px(px(18.))
-                .py(px(9.))
-                .gap_2p5()
-                .items_center()
-                .justify_between()
-                .border_b_1()
-                .border_color(hairline.opacity(0.65))
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .items_center()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(priority_pill)
-                        .child(
-                            div()
-                                .font_family(mono.clone())
-                                .text_xs()
-                                .font_medium()
-                                .text_color(cx.theme().foreground)
-                                .child(rule.matcher.clone()),
-                        )
-                        .child(
-                            div()
-                                .font_family(mono.clone())
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("->"),
-                        )
-                        .child(
-                            div()
-                                .font_family(mono.clone())
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(target_color)
-                                .child(rule.target.clone()),
-                        )
-                        .when_some(guards_text, |row, guards| {
-                            row.child(
+        let mut row = h_flex()
+            .w_full()
+            .px(px(12.))
+            .py(px(9.))
+            .gap_2p5()
+            .items_center()
+            .justify_between();
+        if idx < last_idx {
+            row = row.border_b_1().border_color(hairline.opacity(0.75));
+        }
+
+        table = table.child(
+            row.child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(tag_pill)
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1p5()
+                            .overflow_hidden()
+                            .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .font_family(mono.clone())
-                                    .text_size(px(11.))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(guards),
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(cx.theme().foreground)
+                                    .child(rule.matcher.clone()),
                             )
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap_1p5()
-                        .when_some(override_hit, |row, ov| {
-                            let summary = ov.display_summary();
-                            row.child(semantic_pill(
-                                i18n::fmt(
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("->"),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(target_color)
+                                    .child(rule.target.clone()),
+                            )
+                            .when_some(quic_hint, |r, hint| {
+                                r.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(11.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(hint),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1p5()
+                    .when_some(all_http_bypass_note, |r, note| {
+                        r.child(
+                            div()
+                                .px(px(7.))
+                                .py(px(1.))
+                                .rounded(px(999.))
+                                .bg(cx.theme().muted)
+                                .text_size(px(11.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(note),
+                        )
+                    })
+                    .when_some(override_hit, |r, ov| {
+                        let summary = ov.compact_summary();
+                        r.child(
+                            div()
+                                .px(px(7.))
+                                .py(px(1.))
+                                .rounded(px(999.))
+                                .bg(cx.theme().muted)
+                                .text_size(px(11.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(i18n::fmt(
                                     lang,
                                     "mitm.routing.overrides_rule",
                                     &[("rule", &summary)],
-                                ),
-                                cx.theme().warning,
-                                cx,
-                            ))
-                        })
-                        .when_some(removable, |row, (kind, entry)| {
-                            let btn_id = format!("mitm-routing-remove-rule-{idx}");
-                            row.child(
-                                Button::new(SharedString::from(btn_id))
-                                    .ghost()
-                                    .xsmall()
-                                    .h(px(22.))
-                                    .w(px(22.))
-                                    .disabled(busy)
-                                    .icon(IconName::Close)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        remove_target_and_dispatch(this, kind, &entry, window, cx);
-                                    })),
-                            )
-                        }),
-                ),
+                                )),
+                        )
+                    })
+                    .when_some(removable, |r, (kind, entry)| {
+                        let btn_id = format!("mitm-routing-remove-rule-{idx}");
+                        r.child(
+                            Button::new(SharedString::from(btn_id))
+                                .ghost()
+                                .xsmall()
+                                .h(px(22.))
+                                .w(px(22.))
+                                .disabled(busy)
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    remove_target_and_dispatch(this, kind, &entry, window, cx);
+                                })),
+                        )
+                    }),
+            ),
         );
     }
 
-    list
+    table
 }
 
 pub(super) fn quick_add_target_domain(
@@ -1073,4 +2303,215 @@ fn switch_upstream_mode(
     let mut config = view.state.tap_status.config.normalized();
     config.upstream_mode = mode;
     view.dispatch(UiAction::UpdateTapConfig { config }, cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use core::prelude::v1::test;
+
+    use super::*;
+
+    fn sample_flow(id: i64, created_at: &str) -> TapFlowSummary {
+        TapFlowSummary {
+            id,
+            commit_seq: id,
+            method: "GET".to_owned(),
+            scheme: "https".to_owned(),
+            host: "fxg.jinritemai.com".to_owned(),
+            path: "/api/order".to_owned(),
+            status: 200,
+            protocol: "HTTP/2".to_owned(),
+            content_type: "application/json".to_owned(),
+            req_size: 64,
+            res_size: 256,
+            duration_ms: 18,
+            is_websocket: false,
+            ws_frame_count: 0,
+            is_sse: false,
+            sse_event_count: 0,
+            matched_rules: Vec::new(),
+            created_at: created_at.to_owned(),
+        }
+    }
+
+    #[test]
+    fn detect_traffic_entry_covers_all_four_combinations() {
+        assert_eq!(detect_traffic_entry(false, false), TrafficEntryMode::None);
+        assert_eq!(
+            detect_traffic_entry(true, false),
+            TrafficEntryMode::SystemProxy
+        );
+        assert_eq!(detect_traffic_entry(false, true), TrafficEntryMode::Tun);
+        assert_eq!(detect_traffic_entry(true, true), TrafficEntryMode::Both);
+    }
+
+    #[test]
+    fn routing_visual_state_prioritizes_stopped_errors_live_and_idle() {
+        // Stopped always stays in calm preview mode.
+        assert_eq!(
+            routing_visual_state(false, false, false, Some(RunMode::Global), true),
+            RoutingVisualState::Stopped
+        );
+        // Running with neither System Proxy nor TUN reports broken entry.
+        assert_eq!(
+            routing_visual_state(true, false, false, Some(RunMode::Rule), true),
+            RoutingVisualState::Broken(RoutingLinkError::NoEntry)
+        );
+        // Running in Global or Direct mode reports mode conflict on Mihomo -> Tap.
+        assert_eq!(
+            routing_visual_state(true, true, false, Some(RunMode::Global), true),
+            RoutingVisualState::Broken(RoutingLinkError::GlobalModeConflict)
+        );
+        assert_eq!(
+            routing_visual_state(true, false, true, Some(RunMode::Direct), false),
+            RoutingVisualState::Broken(RoutingLinkError::DirectModeConflict)
+        );
+        // Running with healthy entry + Rule mode switches cleanly between Live and Idle.
+        assert_eq!(
+            routing_visual_state(true, true, false, Some(RunMode::Rule), true),
+            RoutingVisualState::Live
+        );
+        assert_eq!(
+            routing_visual_state(true, false, true, Some(RunMode::Rule), false),
+            RoutingVisualState::Idle
+        );
+    }
+
+    #[test]
+    fn format_clean_routing_rules_hides_verge_tap_return_and_internal_proxy_name() {
+        let config = TapCaptureConfig {
+            scope_mode: TapScopeMode::Targeted,
+            upstream_mode: TapUpstreamMode::Direct,
+            domains: vec!["fxg.jinritemai.com".into(), "*.example.com".into()],
+            processes: vec!["curl".into()],
+            bypass_hosts: Vec::new(),
+            block_quic: true,
+            storage_mb: 256,
+        };
+        let rules = format_clean_routing_rules(&config);
+        let lines: Vec<String> = rules.iter().map(TapDslRule::display_line).collect();
+        assert_eq!(
+            lines,
+            vec![
+                "UDP :443  ->  REJECT",
+                "DOMAIN fxg.jinritemai.com  ->  Verge Tap",
+                "DOMAIN-SUFFIX example.com  ->  Verge Tap",
+                "PROCESS curl  ->  Verge Tap",
+            ]
+        );
+        for line in &lines {
+            assert!(
+                !line.contains(TAP_RETURN_LISTENER_NAME),
+                "clean DSL must not expose internal return listener: {line}"
+            );
+            assert!(
+                !line.contains(TAP_PROXY_NAME),
+                "clean DSL must not expose hyphenated internal proxy name: {line}"
+            );
+        }
+
+        let all_http = TapCaptureConfig {
+            scope_mode: TapScopeMode::AllHttp,
+            upstream_mode: TapUpstreamMode::Direct,
+            bypass_hosts: vec!["*.apple.com".into()],
+            block_quic: true,
+            ..TapCaptureConfig::default()
+        };
+        let all_lines: Vec<String> = format_clean_routing_rules(&all_http)
+            .iter()
+            .map(TapDslRule::display_line)
+            .collect();
+        assert_eq!(
+            all_lines,
+            vec!["UDP :443  ->  REJECT", "TCP :443,:8443  ->  Verge Tap"]
+        );
+    }
+
+    #[test]
+    fn rule_override_compact_summary_omits_rule_kind_prefix() {
+        let ov = RuleOverride {
+            kind: "DOMAIN-SUFFIX".to_owned(),
+            payload: "jinritemai.com".to_owned(),
+            proxy: "内网处理".to_owned(),
+        };
+        assert_eq!(ov.compact_summary(), "jinritemai.com -> 内网处理");
+    }
+
+    #[test]
+    fn has_recent_flow_activity_and_rate_respect_time_windows() {
+        let now = DateTime::parse_from_rfc3339("2026-12-25T10:00:10Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let fresh = sample_flow(3, "2026-12-25T10:00:08Z");
+        let stale = sample_flow(2, "2026-12-25T09:59:50Z");
+        let old = sample_flow(1, "2026-12-25T09:55:00Z");
+
+        assert!(has_recent_flow_activity(
+            &[fresh.clone(), stale.clone(), old.clone()],
+            now,
+            LIVE_TRAFFIC_WINDOW_SECS
+        ));
+        assert!(!has_recent_flow_activity(
+            &[stale.clone(), old.clone()],
+            now,
+            LIVE_TRAFFIC_WINDOW_SECS
+        ));
+        assert!(!has_recent_flow_activity(
+            &[sample_flow(4, "not-a-timestamp")],
+            now,
+            LIVE_TRAFFIC_WINDOW_SECS
+        ));
+        assert_eq!(recent_flows_per_minute(&[fresh, stale, old], now), 2);
+    }
+
+    #[test]
+    fn motion_tracker_transitions_cleanly_between_idle_live_and_stopped() {
+        let t0 = Instant::now();
+        let mut tracker = RoutingMotionTracker::new(t0);
+
+        // Starting without recent traffic stays idle (zero frame burn).
+        assert!(tracker.observe(true, 10, false, t0).1.is_none());
+
+        // New commit_seq triggers live animation window.
+        let t1 = t0 + Duration::from_secs(1);
+        let deadline = tracker.observe(true, 11, false, t1).1;
+        assert!(deadline.is_some());
+
+        // Still live inside the 4s window.
+        let t2 = t1 + Duration::from_secs(2);
+        assert!(tracker.observe(true, 11, false, t2).1.is_some());
+
+        // Expires back to idle once 4s elapse without new traffic.
+        let t3 = t1 + LIVE_TRAFFIC_WINDOW + Duration::from_millis(50);
+        assert!(tracker.observe(true, 11, false, t3).1.is_none());
+        assert!(tracker.claim_expiry_notify());
+        assert!(!tracker.claim_expiry_notify());
+
+        // Expired window stays idle even if a borderline flow timestamp is still passed.
+        assert!(tracker.observe(true, 11, true, t3).1.is_none());
+
+        // Clearing flows (seq -> 0) drops immediately to idle without recent timestamps.
+        assert!(tracker.observe(true, 12, false, t3).1.is_some());
+        assert!(tracker.observe(true, 0, false, t3).1.is_none());
+
+        // Stopping clears session tracking cleanly.
+        assert!(tracker.observe(false, 11, true, t3).1.is_none());
+    }
+
+    #[test]
+    fn loopback_arc_sampler_and_column_fractions_stay_geometrically_aligned() {
+        let total = N1_W + G1_W + N2_W + G2_W + N3_W + G3_W + N4_W;
+        assert!(
+            (total - 1.0).abs() < 1e-6,
+            "column fractions must sum to 1.0"
+        );
+
+        let start = sample_loopback_arc(200.0, 600.0, 100.0, 138.0, 12.0, 0.0);
+        let mid = sample_loopback_arc(200.0, 600.0, 100.0, 138.0, 12.0, 0.5);
+        let end = sample_loopback_arc(200.0, 600.0, 100.0, 138.0, 12.0, 1.0);
+
+        assert!((start.0 - 200.0).abs() < 1e-3 && (start.1 - 100.0).abs() < 1e-3);
+        assert!((mid.1 - 138.0).abs() < 1e-3 && mid.0 > 220.0 && mid.0 < 580.0);
+        assert!((end.0 - 600.0).abs() < 1e-3 && (end.1 - 106.0).abs() < 1e-3);
+    }
 }

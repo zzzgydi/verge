@@ -96,6 +96,7 @@ pub struct MitmPageState {
     pub stream_connected: bool,
     pub stream_error: Option<String>,
     pub last_commit_seq: i64,
+    flow_activity_seq: u64,
     pub paused_override: Option<bool>,
     pub capture_count: i64,
 
@@ -272,6 +273,7 @@ impl MitmPageState {
             stream_connected: false,
             stream_error: None,
             last_commit_seq: 0,
+            flow_activity_seq: 0,
             paused_override: None,
             capture_count: 0,
 
@@ -571,6 +573,7 @@ impl MitmPageState {
         self.rules_task = None;
         self.aux_task = None;
         self.last_commit_seq = 0;
+        self.flow_activity_seq = 0;
         self.capture_count = 0;
         self.flows.clear();
         self.selected_flow_id = None;
@@ -732,6 +735,7 @@ impl MitmPageState {
                 self.stream_connected = true;
                 self.stream_error = None;
                 self.last_commit_seq = commit_seq;
+                self.flow_activity_seq = 0;
                 if let Some(status) = status {
                     self.paused_override = Some(status.paused);
                     self.capture_count = status.capture_count;
@@ -769,6 +773,7 @@ impl MitmPageState {
             TapStreamEvent::Flow(summary) => {
                 let flow_id = summary.id;
                 self.last_commit_seq = self.last_commit_seq.max(summary.commit_seq);
+                self.flow_activity_seq = self.flow_activity_seq.wrapping_add(1);
                 tap::merge_flows(&mut self.flows, std::iter::once(summary), MAX_FLOWS);
                 self.capture_count = self.capture_count.max(self.flows.len() as i64);
                 if self.selected_flow_id == Some(flow_id) && !self.detail_loading {
@@ -778,6 +783,7 @@ impl MitmPageState {
             }
             TapStreamEvent::Sse(update) => {
                 self.last_commit_seq = self.last_commit_seq.max(update.commit_seq);
+                self.flow_activity_seq = self.flow_activity_seq.wrapping_add(1);
                 if let Some(flow) = self.flows.iter_mut().find(|flow| flow.id == update.flow_id) {
                     flow.is_sse = true;
                     flow.sse_event_count = update.total;
@@ -799,6 +805,7 @@ impl MitmPageState {
             }
             TapStreamEvent::Ws(update) => {
                 self.last_commit_seq = self.last_commit_seq.max(update.commit_seq);
+                self.flow_activity_seq = self.flow_activity_seq.wrapping_add(1);
                 if let Some(flow) = self.flows.iter_mut().find(|flow| flow.id == update.flow_id) {
                     flow.is_websocket = true;
                     flow.ws_frame_count = update.total;
@@ -816,6 +823,7 @@ impl MitmPageState {
             }
             TapStreamEvent::Reset { commit_seq } => {
                 self.last_commit_seq = commit_seq;
+                self.flow_activity_seq = 0;
                 self.flows.clear();
                 self.capture_count = 0;
                 self.selected_flow_id = None;
@@ -1163,6 +1171,7 @@ impl MitmPageState {
                     return;
                 }
                 if result.is_ok() {
+                    state.flow_activity_seq = 0;
                     state.flows.clear();
                     state.capture_count = 0;
                     state.selected_flow_id = None;
