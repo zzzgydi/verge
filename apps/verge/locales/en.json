@@ -1475,7 +1475,7 @@
   "mitm.routing.empty_rules_title": "No capture rules yet",
   "mitm.routing.empty_rules_desc": "Add a domain above to create a capture rule.",
   "mitm.routing.wire_capture_idle": "Waiting for traffic",
-  "mitm.routing.wire_capture_live": "To Tap",
+  "mitm.routing.wire_capture_live": "Decrypt",
   "mitm.routing.wire_capture_preview": "Matched",
   "mitm.routing.wire_final_egress": "Mihomo final egress",
   "mitm.routing.wire_return_label": "Back to Mihomo",

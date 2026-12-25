@@ -17,7 +17,9 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use super::{section_bar, semantic_pill};
 use crate::appearance::{self, metrics};
-use crate::domain::{AppError, RuleEntry, RunMode, TapCaptureConfig, TapScopeMode};
+#[cfg(test)]
+use crate::domain::RuleEntry;
+use crate::domain::{AppError, RunMode, TapCaptureConfig, TapScopeMode};
 use crate::i18n::{self, Lang, tr};
 use crate::tap::{TAP_PROXY_NAME, TAP_RETURN_LISTENER_NAME, TapFlowSummary, TapUpstreamMode};
 use crate::ui::UiAction;
@@ -58,6 +60,7 @@ const LOOP_ARC_Y: f32 = 138.0;
 const LOOP_ARC_RADIUS: f32 = 12.0;
 const STAGE_HEIGHT_LOOPBACK: f32 = 160.0;
 const STAGE_HEIGHT_DIRECT: f32 = 120.0;
+const QUICK_ADD_CONTROL_HEIGHT: f32 = 32.0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TrafficEntryMode {
@@ -269,6 +272,7 @@ impl TapDslRule {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RuleOverride {
     pub kind: String,
@@ -276,14 +280,10 @@ pub(crate) struct RuleOverride {
     pub proxy: String,
 }
 
+#[cfg(test)]
 impl RuleOverride {
-    #[cfg(test)]
     pub(crate) fn display_summary(&self) -> String {
         format!("{} {} -> {}", self.kind, self.payload, self.proxy)
-    }
-
-    pub(crate) fn compact_summary(&self) -> String {
-        format!("{} -> {}", self.payload, self.proxy)
     }
 }
 
@@ -445,6 +445,7 @@ pub(crate) fn format_clean_routing_rules(config: &TapCaptureConfig) -> Vec<TapDs
     rules
 }
 
+#[cfg(test)]
 pub(crate) fn find_overridden_rule(
     rule: &TapDslRule,
     existing_rules: &[RuleEntry],
@@ -461,12 +462,14 @@ pub(crate) fn find_overridden_rule(
     }
 }
 
+#[cfg(test)]
 fn is_mitm_injected_rule(entry: &RuleEntry) -> bool {
     entry.proxy == TAP_PROXY_NAME
         || entry.payload.contains(TAP_RETURN_LISTENER_NAME)
         || entry.payload.contains(TAP_PROXY_NAME)
 }
 
+#[cfg(test)]
 fn find_overridden_domain_rule(
     domain_pattern: &str,
     existing_rules: &[RuleEntry],
@@ -519,6 +522,7 @@ fn find_overridden_domain_rule(
     None
 }
 
+#[cfg(test)]
 fn find_overridden_process_rule(
     process_name: &str,
     existing_rules: &[RuleEntry],
@@ -703,7 +707,6 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                 .child(render_capture_rules_section(
                     &config,
                     &clean_rules,
-                    &view.state.rules,
                     quick_input,
                     busy,
                     hairline,
@@ -1973,7 +1976,6 @@ fn render_upstream_quick_toggle(
 fn render_capture_rules_section(
     config: &TapCaptureConfig,
     clean_rules: &[TapDslRule],
-    existing_rules: &[RuleEntry],
     quick_input: Entity<InputState>,
     busy: bool,
     hairline: Hsla,
@@ -1993,20 +1995,29 @@ fn render_capture_rules_section(
         .child(
             h_flex()
                 .w_full()
+                .h(px(QUICK_ADD_CONTROL_HEIGHT))
                 .items_center()
                 .gap_2()
                 .child(
                     div()
+                        .debug_selector(|| "mitm-routing-quick-add-input".into())
+                        .flex()
+                        .items_center()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&quick_input).small().disabled(busy)),
+                        .h(px(QUICK_ADD_CONTROL_HEIGHT))
+                        .child(gpui_kit::Styled::h(
+                            Input::new(&quick_input).small().disabled(busy),
+                            px(QUICK_ADD_CONTROL_HEIGHT),
+                        )),
                 )
                 .child(
                     Button::new("mitm-routing-quick-add-btn")
                         .debug_selector(|| "mitm-routing-quick-add-btn".into())
                         .primary()
                         .small()
-                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                        .h(px(QUICK_ADD_CONTROL_HEIGHT))
+                        .px_3()
                         .disabled(busy)
                         .icon(IconName::Plus)
                         .label(tr(lang, "mitm.routing.add_domain"))
@@ -2037,7 +2048,6 @@ fn render_capture_rules_section(
         .child(render_clean_rules_table(
             config,
             clean_rules,
-            existing_rules,
             busy,
             hairline,
             lang,
@@ -2046,11 +2056,9 @@ fn render_capture_rules_section(
         ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_clean_rules_table(
     config: &TapCaptureConfig,
     clean_rules: &[TapDslRule],
-    existing_rules: &[RuleEntry],
     busy: bool,
     hairline: Hsla,
     lang: Lang,
@@ -2102,7 +2110,6 @@ fn render_clean_rules_table(
         } else {
             cx.theme().primary
         };
-        let override_hit = find_overridden_rule(rule, existing_rules);
         let removable = rule.raw_entry.clone().map(|entry| (rule.kind, entry));
         let quic_hint = (rule.kind == TapDslRuleKind::QuicReject)
             .then(|| tr(lang, "mitm.routing.quic_fallback_hint"));
@@ -2195,23 +2202,6 @@ fn render_clean_rules_table(
                                 .text_size(px(11.))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(note),
-                        )
-                    })
-                    .when_some(override_hit, |r, ov| {
-                        let summary = ov.compact_summary();
-                        r.child(
-                            div()
-                                .px(px(7.))
-                                .py(px(1.))
-                                .rounded(px(999.))
-                                .bg(cx.theme().muted)
-                                .text_size(px(11.))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(i18n::fmt(
-                                    lang,
-                                    "mitm.routing.overrides_rule",
-                                    &[("rule", &summary)],
-                                )),
                         )
                     })
                     .when_some(removable, |r, (kind, entry)| {
@@ -2425,16 +2415,6 @@ mod tests {
             all_lines,
             vec!["UDP :443  ->  REJECT", "TCP :443,:8443  ->  Verge Tap"]
         );
-    }
-
-    #[test]
-    fn rule_override_compact_summary_omits_rule_kind_prefix() {
-        let ov = RuleOverride {
-            kind: "DOMAIN-SUFFIX".to_owned(),
-            payload: "jinritemai.com".to_owned(),
-            proxy: "内网处理".to_owned(),
-        };
-        assert_eq!(ov.compact_summary(), "jinritemai.com -> 内网处理");
     }
 
     #[test]

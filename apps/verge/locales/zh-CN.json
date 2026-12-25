@@ -1475,7 +1475,7 @@
   "mitm.routing.empty_rules_title": "暂未添加抓包规则",
   "mitm.routing.empty_rules_desc": "在上方输入域名即可自动生成抓包规则。",
   "mitm.routing.wire_capture_idle": "等待命中流量",
-  "mitm.routing.wire_capture_live": "送去抓包",
+  "mitm.routing.wire_capture_live": "转发解密",
   "mitm.routing.wire_capture_preview": "命中抓包",
   "mitm.routing.wire_final_egress": "由 Mihomo 最终出站",
   "mitm.routing.wire_return_label": "回到 Mihomo",
