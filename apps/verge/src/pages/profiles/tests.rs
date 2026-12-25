@@ -2070,11 +2070,17 @@ fn profile_overview_reorders_properties_aligns_headers_and_copies_source(cx: &mu
     });
     cx.run_until_parked();
 
-    // Left pane section headers share identical 32px centered height.
+    // Left pane section headers share identical 32px centered height, and the count badge sits
+    // on the list section header rather than the top page header.
+    let topbar = cx.debug_bounds("profiles-topbar").unwrap();
     let list_hdr = cx.debug_bounds("profiles-list-header").unwrap();
+    let list_count = cx.debug_bounds("profiles-list-count").unwrap();
     let global_hdr = cx.debug_bounds("profiles-global-header").unwrap();
     assert!((list_hdr.size.height - global_hdr.size.height).abs() <= gpui_kit::px(0.5));
     assert!((global_hdr.size.height - gpui_kit::px(32.)).abs() <= gpui_kit::px(0.5));
+    assert!(list_count.top() >= topbar.bottom());
+    assert!(list_count.top() >= list_hdr.top() && list_count.bottom() <= list_hdr.bottom());
+    assert!(list_count.left() >= list_hdr.left() && list_count.right() <= list_hdr.right());
 
     // Active profile left-rail subtitle stays clean without appending a rules count suffix.
     let active_row_without_rules = cx.debug_bounds("profile-row-sub_remote").unwrap();
@@ -2312,9 +2318,22 @@ fn profiles_system_inject_chain_node_opens_readonly_dsl_and_jumps_to_mitm(cx: &m
     cx.run_until_parked();
 
     assert!(!cx.update(|window, cx| window.has_active_sheet(cx)));
-    assert!(cx.debug_bounds("profiles-inline-system-inject").is_some());
-    assert!(cx.debug_bounds("system-inject-card-tailscale").is_some());
-    assert!(cx.debug_bounds("system-inject-card-tap").is_some());
+    let pane_bounds = cx.debug_bounds("profiles-inline-system-inject").unwrap();
+    let header_bounds = cx.debug_bounds("system-inject-header").unwrap();
+    let info_bounds = cx.debug_bounds("system-inject-info-trigger").unwrap();
+    let ts_section = cx.debug_bounds("system-inject-card-tailscale").unwrap();
+    let tap_section = cx.debug_bounds("system-inject-card-tap").unwrap();
+    assert!(
+        info_bounds.top() >= header_bounds.top() && info_bounds.bottom() <= header_bounds.bottom(),
+        "System Inject info tooltip trigger must sit inline in the header"
+    );
+    assert!(
+        (ts_section.left() - pane_bounds.left()).abs() <= gpui_kit::px(1.)
+            && (ts_section.right() - pane_bounds.right()).abs() <= gpui_kit::px(1.)
+            && (tap_section.left() - pane_bounds.left()).abs() <= gpui_kit::px(1.)
+            && (tap_section.right() - pane_bounds.right()).abs() <= gpui_kit::px(1.),
+        "System Inject sections must render full-bleed edge-to-edge without outer card padding"
+    );
     cx.update(|_, cx| {
         assert_eq!(
             view.read(cx).profiles_page.target,
@@ -2338,28 +2357,53 @@ fn profiles_system_inject_chain_node_opens_readonly_dsl_and_jumps_to_mitm(cx: &m
 fn profiles_active_chain_footer_truncates_long_profile_name_and_keeps_clean_system_inject_label(
     cx: &mut TestAppContext,
 ) {
-    use crate::i18n::Lang;
+    use crate::i18n::{Lang, tr};
 
-    assert_eq!(
+    assert_eq!(tr(Lang::En, "profiles.global_script"), "Global Script");
+    assert_eq!(tr(Lang::En, "profiles.script"), "Profile Script");
+
+    let zh_stages = [
+        super::active_chain_merge_label(Lang::ZhCn),
+        super::active_chain_global_script_label(Lang::ZhCn),
+        super::active_chain_profile_script_label(Lang::ZhCn),
         super::active_chain_system_inject_label(Lang::ZhCn),
-        "系统注入"
-    );
+        super::active_chain_runtime_label(Lang::ZhCn),
+    ];
     assert_eq!(
-        super::active_chain_system_inject_label(Lang::En),
-        "System Inject"
+        zh_stages,
+        ["全局覆写", "全局脚本", "配置脚本", "系统注入", "运行配置"]
     );
+    assert!(zh_stages.iter().all(|label| !label.starts_with('无')));
+
+    let en_stages = [
+        super::active_chain_merge_label(Lang::En),
+        super::active_chain_global_script_label(Lang::En),
+        super::active_chain_profile_script_label(Lang::En),
+        super::active_chain_system_inject_label(Lang::En),
+        super::active_chain_runtime_label(Lang::En),
+    ];
+    assert_eq!(
+        en_stages,
+        ["Merge", "Script", "Profile Script", "Inject", "Runtime"]
+    );
+    assert!(en_stages.iter().all(|label| !label.starts_with("No ")));
 
     cx.update(|cx| cx.set_reduce_motion(true));
     let (view, _rx, cx) = setup(cx);
     let main_id = ProfileId::parse("long-sub").unwrap();
     let long_name = "Ultra-Long-Subscription-Profile-Name-That-Must-Truncate-With-Ellipsis-And-Never-Wrap-The-Active-Chain-Footer";
-    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1100.), gpui_kit::px(720.)));
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(960.), gpui_kit::px(640.)));
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
             let mut core_net = crate::domain::CoreNetworkSettings::default();
             core_net.tailscale.enabled = true;
             view.state.core_network_settings = Some(core_net);
+            view.state.core_status = crate::ui::CoreStatus::Running;
             view.state.tap_status.running = true;
+            view.profiles_page.script_enabled.insert(None, true);
+            view.profiles_page
+                .script_enabled
+                .insert(Some(main_id.clone()), false);
             view.state.page = crate::ui::Page::Profiles;
             view.state.selected_profile = Some(main_id.clone());
             view.state.profiles = vec![
@@ -2382,6 +2426,7 @@ fn profiles_active_chain_footer_truncates_long_profile_name_and_keeps_clean_syst
     let profile_bounds = cx.debug_bounds("chain-node-profile").unwrap();
     let inject_bounds = cx.debug_bounds("chain-node-system-inject").unwrap();
     let runtime_bounds = cx.debug_bounds("chain-node-runtime").unwrap();
+    let core_bounds = cx.debug_bounds("chain-core-status").unwrap();
 
     assert!(
         profile_bounds.size.width <= gpui_kit::px(super::ACTIVE_CHAIN_PROFILE_MAX_WIDTH + 2.),
@@ -2398,8 +2443,13 @@ fn profiles_active_chain_footer_truncates_long_profile_name_and_keeps_clean_syst
         footer_bounds.size.height
     );
     assert!(
-        inject_bounds.size.width < gpui_kit::px(140.),
-        "System Inject pill should stay compact without Tailscale/Tap suffix: got {:?}",
+        inject_bounds.size.width < gpui_kit::px(100.),
+        "Inject pill should stay compact: got {:?}",
         inject_bounds.size.width
+    );
+    assert!(
+        runtime_bounds.right() <= core_bounds.left()
+            && core_bounds.right() <= footer_bounds.right(),
+        "Runtime pill and Core loaded pill must never collide at 960px: runtime={runtime_bounds:?}, core={core_bounds:?}, footer={footer_bounds:?}"
     );
 }

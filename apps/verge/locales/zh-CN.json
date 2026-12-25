@@ -1500,5 +1500,10 @@
   "mitm.routing.conflict_sysproxy_badge": "被系统代理忽略",
   "mitm.routing.conflict_sysproxy_tooltip": "命中系统代理忽略规则 {pattern}，走系统代理时无法进入抓包；请移除该忽略项或开启 TUN 模式。",
   "mitm.routing.conflict_tap_bypass_badge": "已直通未解密",
-  "mitm.routing.conflict_tap_bypass_tooltip": "命中抓包直通忽略规则 {pattern}，该域名连接将跳过 HTTPS 解密；如需抓包请将其从「直通忽略域名」中移除。"
+  "mitm.routing.conflict_tap_bypass_tooltip": "命中抓包直通忽略规则 {pattern}，该域名连接将跳过 HTTPS 解密；如需抓包请将其从「直通忽略域名」中移除。",
+  "profiles.chain.global_script": "全局脚本",
+  "profiles.chain.merge": "全局覆写",
+  "profiles.chain.profile_script": "配置脚本",
+  "profiles.chain.runtime": "运行配置",
+  "profiles.chain.system_inject": "系统注入"
 }

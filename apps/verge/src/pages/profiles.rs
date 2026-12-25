@@ -474,10 +474,6 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
 
     let topbar = full_bleed_topbar("profiles-topbar", hairline).child(
         PageHeader::new(tr(lang, "profiles.title"))
-            .title_suffix(
-                tag_pill(view.state.profiles.len().to_string(), false, cx)
-                    .font_features(appearance::tabular_nums()),
-            )
             .child(crate::kubai_icons::attach_kubai_button_icon(
                 Button::new("open-import-dialog")
                     .debug_selector(|| "open-import-dialog".into())
@@ -755,6 +751,12 @@ fn render_master_pane(
                 "profiles-list-header",
                 tr(lang, "profiles.section.list"),
                 cx,
+            )
+            .gap_1p5()
+            .child(
+                tag_pill(view.state.profiles.len().to_string(), false, cx)
+                    .debug_selector(|| "profiles-list-count".into())
+                    .font_features(appearance::tabular_nums()),
             )
             .border_b_1()
             .border_color(cx.theme().border),
@@ -1822,16 +1824,14 @@ fn render_active_chain_footer(
     let active_name = active_profile
         .map(|profile| profile.name.clone())
         .unwrap_or_else(|| tr(lang, "profiles.chain.no_profile").to_owned());
-    let profile_script_state = active_id.as_ref().and_then(|id| {
+    let profile_script_active = active_id.as_ref().is_some_and(|id| {
         view.profiles_page
             .script_enabled
             .get(&Some(id.clone()))
             .copied()
+            == Some(true)
     });
-    let profile_script_label = match profile_script_state {
-        Some(false) => tr(lang, "profiles.chain.no_profile_script"),
-        _ => tr(lang, "profiles.script"),
-    };
+    let global_merge_is_active = global_merge_active(view);
     let global_script_enabled = view.profiles_page.script_enabled.get(&None).copied() == Some(true);
     let viewing_global_script = matches!(resolved_target, Some(ProfileInspectTarget::GlobalScript));
     let show_global_script_node = global_script_enabled || viewing_global_script;
@@ -1853,7 +1853,6 @@ fn render_active_chain_footer(
         .is_some_and(|settings| settings.enabled);
     let tap_running = view.state.tap_status.running;
     let system_inject_active = ts_enabled || tap_running;
-    let system_inject_node_label = active_chain_system_inject_label(lang).to_owned();
 
     let (core_label, core_color) = match view.state.core_status {
         CoreStatus::Running => (tr(lang, "profiles.chain.core_loaded"), cx.theme().success),
@@ -1889,9 +1888,9 @@ fn render_active_chain_footer(
         .debug_selector(|| "profiles-active-chain".into())
         .w_full()
         .flex_shrink_0()
-        .px(px(metrics::PAGE_INSET))
+        .px(px(12.))
         .py(px(8.))
-        .gap_3()
+        .gap_1p5()
         .items_center()
         .justify_between()
         .border_t_1()
@@ -1904,10 +1903,11 @@ fn render_active_chain_footer(
                 .min_w_0()
                 .overflow_hidden()
                 .items_center()
-                .gap_1p5()
+                .gap(px(3.))
                 .child(
                     div()
                         .flex_shrink_0()
+                        .whitespace_nowrap()
                         .text_size(px(11.))
                         .font_medium()
                         .text_color(cx.theme().muted_foreground)
@@ -1917,6 +1917,7 @@ fn render_active_chain_footer(
                     "chain-node-profile",
                     active_name.clone(),
                     active_id.is_some(),
+                    active_id.is_none(),
                     viewing_active_overview,
                     active_id.is_some(),
                     Some(px(ACTIVE_CHAIN_PROFILE_MAX_WIDTH)),
@@ -1927,8 +1928,9 @@ fn render_active_chain_footer(
                 .child(chain_arrow(cx))
                 .child(chain_node(
                     "chain-node-merge",
-                    tr(lang, "profiles.global_merge").to_owned(),
-                    global_merge_active(view),
+                    active_chain_merge_label(lang).to_owned(),
+                    global_merge_is_active,
+                    !global_merge_is_active,
                     viewing_merge,
                     true,
                     on_chain_merge,
@@ -1937,8 +1939,9 @@ fn render_active_chain_footer(
                 .when(show_global_script_node, |row| {
                     row.child(chain_arrow(cx)).child(chain_node(
                         "chain-node-global-script",
-                        tr(lang, "profiles.global_script").to_owned(),
+                        active_chain_global_script_label(lang).to_owned(),
                         global_script_enabled,
+                        !global_script_enabled,
                         viewing_global_script,
                         true,
                         on_chain_global_script,
@@ -1948,8 +1951,9 @@ fn render_active_chain_footer(
                 .child(chain_arrow(cx))
                 .child(chain_node(
                     "chain-node-profile-script",
-                    profile_script_label.to_owned(),
-                    profile_script_state == Some(true),
+                    active_chain_profile_script_label(lang).to_owned(),
+                    profile_script_active,
+                    !profile_script_active,
                     viewing_active_script,
                     active_id.is_some(),
                     on_chain_profile_script,
@@ -1958,8 +1962,9 @@ fn render_active_chain_footer(
                 .child(chain_arrow(cx))
                 .child(chain_node(
                     "chain-node-system-inject",
-                    system_inject_node_label,
+                    active_chain_system_inject_label(lang).to_owned(),
                     system_inject_active,
+                    !system_inject_active,
                     viewing_system_inject,
                     true,
                     on_chain_system_inject,
@@ -1968,7 +1973,8 @@ fn render_active_chain_footer(
                 .child(chain_arrow(cx))
                 .child(chain_node(
                     "chain-node-runtime",
-                    tr(lang, "profiles.runtime_config").to_owned(),
+                    active_chain_runtime_label(lang).to_owned(),
+                    false,
                     false,
                     viewing_runtime,
                     true,
@@ -1976,27 +1982,50 @@ fn render_active_chain_footer(
                     cx,
                 )),
         )
-        .child(status_pill(core_color, core_label, cx))
+        .child(
+            status_pill(core_color, core_label, cx)
+                .debug_selector(|| "chain-core-status".into())
+                .px_2()
+                .whitespace_nowrap(),
+        )
         .into_any_element()
 }
 
 fn chain_arrow(cx: &App) -> impl IntoElement {
     Icon::new(IconName::ArrowRight)
-        .size(px(11.))
+        .size(px(9.))
         .flex_shrink_0()
         .text_color(cx.theme().muted_foreground.opacity(0.75))
 }
 
-pub(crate) const ACTIVE_CHAIN_PROFILE_MAX_WIDTH: f32 = 160.;
+pub(crate) const ACTIVE_CHAIN_PROFILE_MAX_WIDTH: f32 = 120.;
 
-pub(crate) fn active_chain_system_inject_label(lang: Lang) -> &'static str {
-    tr(lang, "profiles.system_inject.node")
+pub(crate) fn active_chain_merge_label(lang: Lang) -> &'static str {
+    tr(lang, "profiles.chain.merge")
 }
 
+pub(crate) fn active_chain_global_script_label(lang: Lang) -> &'static str {
+    tr(lang, "profiles.chain.global_script")
+}
+
+pub(crate) fn active_chain_profile_script_label(lang: Lang) -> &'static str {
+    tr(lang, "profiles.chain.profile_script")
+}
+
+pub(crate) fn active_chain_system_inject_label(lang: Lang) -> &'static str {
+    tr(lang, "profiles.chain.system_inject")
+}
+
+pub(crate) fn active_chain_runtime_label(lang: Lang) -> &'static str {
+    tr(lang, "profiles.chain.runtime")
+}
+
+#[allow(clippy::too_many_arguments)]
 fn chain_node(
     id: &'static str,
     label: String,
     active_dot: bool,
+    muted: bool,
     highlighted: bool,
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -2006,6 +2035,7 @@ fn chain_node(
         id,
         label,
         active_dot,
+        muted,
         highlighted,
         enabled,
         None,
@@ -2020,6 +2050,7 @@ fn chain_node_with_bounds(
     id: &'static str,
     label: String,
     active_dot: bool,
+    muted: bool,
     highlighted: bool,
     enabled: bool,
     max_width: Option<Pixels>,
@@ -2032,14 +2063,14 @@ fn chain_node_with_bounds(
         .debug_selector(move || id.into())
         .when_some(max_width, |node, width| {
             node.flex_shrink(1.)
-                .min_w(px(64.))
+                .min_w(px(48.))
                 .max_w(width)
                 .overflow_hidden()
         })
         .when(max_width.is_none(), |node| node.flex_shrink_0())
         .h(px(24.))
-        .px_2()
-        .gap_1p5()
+        .px(px(6.))
+        .gap(px(3.))
         .items_center()
         .rounded(px(5.))
         .border_1()
@@ -2053,7 +2084,7 @@ fn chain_node_with_bounds(
         .when(!highlighted, |node| {
             node.bg(cx.theme().background)
                 .border_color(cx.theme().border)
-                .text_color(if enabled {
+                .text_color(if enabled && !muted {
                     cx.theme().foreground
                 } else {
                     cx.theme().muted_foreground
@@ -2081,7 +2112,7 @@ fn chain_node_with_bounds(
         .child(if max_width.is_some() {
             div().min_w_0().overflow_hidden().truncate().child(label)
         } else {
-            div().child(label)
+            div().whitespace_nowrap().child(label)
         })
 }
 
@@ -2251,12 +2282,7 @@ fn render_inline_system_inject(
         Vec::new()
     };
 
-    let (summary_badge, any_active) = system_inject_badge_summary(lang, ts_enabled, tap_running);
-    let header_status_color = if any_active {
-        cx.theme().success
-    } else {
-        cx.theme().muted_foreground
-    };
+    let readonly_notice = tr(lang, "profiles.system_inject.readonly_notice").to_owned();
 
     let ts_status_label = tr(
         lang,
@@ -2296,6 +2322,7 @@ fn render_inline_system_inject(
         .w_full()
         .child(
             h_flex()
+                .debug_selector(|| "system-inject-header".into())
                 .w_full()
                 .flex_shrink_0()
                 .px(px(20.))
@@ -2320,33 +2347,24 @@ fn render_inline_system_inject(
                                 .child(tr(lang, "profiles.system_inject.title")),
                         )
                         .child(tag_pill(tr(lang, "profiles.readonly"), false, cx))
-                        .child(status_pill(header_status_color, summary_badge, cx)),
-                ),
-        )
-        .child(
-            h_flex()
-                .w_full()
-                .flex_shrink_0()
-                .px(px(20.))
-                .py(px(9.))
-                .gap_2()
-                .items_center()
-                .bg(appearance::well_background(cx))
-                .border_b_1()
-                .border_color(hairline)
-                .child(
-                    Icon::new(IconName::Info)
-                        .size(px(14.))
-                        .flex_shrink_0()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(tr(lang, "profiles.system_inject.readonly_notice")),
+                        .child(
+                            h_flex()
+                                .id("system-inject-info-trigger")
+                                .debug_selector(|| "system-inject-info-trigger".into())
+                                .justify_center()
+                                .size(px(20.))
+                                .rounded(px(5.))
+                                .text_color(cx.theme().muted_foreground)
+                                .hover(|style| {
+                                    style
+                                        .bg(cx.theme().list_hover)
+                                        .text_color(cx.theme().foreground)
+                                })
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(readonly_notice.clone()).build(window, cx)
+                                })
+                                .child(Icon::new(IconName::Info).size(px(13.))),
+                        ),
                 ),
         )
         .child(
@@ -2359,9 +2377,7 @@ fn render_inline_system_inject(
                 .child(
                     v_flex()
                         .w_full()
-                        .p(px(20.))
-                        .gap_4()
-                        .child(render_system_inject_card(
+                        .child(render_system_inject_section(
                             "system-inject-card-tailscale",
                             tr(lang, "profiles.system_inject.tailscale_title"),
                             ts_status_label,
@@ -2382,11 +2398,10 @@ fn render_inline_system_inject(
                                     );
                                 }))
                                 .into_any_element(),
-                            hairline,
                             &mono,
                             cx,
                         ))
-                        .child(render_system_inject_card(
+                        .child(render_system_inject_section(
                             "system-inject-card-tap",
                             tr(lang, "profiles.system_inject.tap_title"),
                             tap_status_label,
@@ -2409,7 +2424,6 @@ fn render_inline_system_inject(
                                     this.navigate(Page::Mitm, cx);
                                 }))
                                 .into_any_element(),
-                            hairline,
                             &mono,
                             cx,
                         )),
@@ -2419,7 +2433,7 @@ fn render_inline_system_inject(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_system_inject_card(
+fn render_system_inject_section(
     selector: &'static str,
     title: &'static str,
     status_label: &'static str,
@@ -2428,47 +2442,52 @@ fn render_system_inject_card(
     lines: &[SystemInjectDslLine],
     empty_desc: &'static str,
     action: AnyElement,
-    hairline: Hsla,
     mono: &SharedString,
     cx: &App,
 ) -> impl IntoElement {
+    let border = cx.theme().border;
+    let row_border = border.opacity(0.65);
+
     v_flex()
         .debug_selector(move || selector.into())
         .w_full()
-        .rounded(px(metrics::PANEL_RADIUS))
-        .border_1()
-        .border_color(hairline)
-        .bg(cx.theme().group_box)
-        .overflow_hidden()
         .child(
             h_flex()
                 .w_full()
-                .px(px(14.))
+                .px(px(20.))
                 .py(px(10.))
-                .gap_2()
+                .gap_3()
                 .items_center()
                 .justify_between()
+                .bg(cx.theme().table_head)
                 .border_b_1()
-                .border_color(hairline.opacity(0.75))
+                .border_color(border)
                 .child(
                     h_flex()
                         .min_w_0()
                         .items_center()
                         .gap_2()
-                        .child(div().text_sm().font_semibold().child(title))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .line_height(px(20.))
+                                .font_semibold()
+                                .text_color(cx.theme().foreground)
+                                .child(title),
+                        )
                         .child(status_pill(status_color, status_label, cx)),
                 )
                 .child(action),
         )
-        .when_some(standby_note, |card, note| {
-            card.child(
+        .when_some(standby_note, |section, note| {
+            section.child(
                 div()
                     .w_full()
-                    .px(px(14.))
-                    .py(px(7.))
+                    .px(px(20.))
+                    .py(px(9.))
                     .bg(appearance::well_background(cx))
                     .border_b_1()
-                    .border_color(hairline.opacity(0.6))
+                    .border_color(row_border)
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(note),
@@ -2477,31 +2496,44 @@ fn render_system_inject_card(
         .child(if lines.is_empty() {
             div()
                 .w_full()
-                .px(px(14.))
+                .px(px(20.))
                 .py(px(14.))
+                .bg(cx.theme().background)
+                .border_b_1()
+                .border_color(row_border)
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .child(empty_desc)
                 .into_any_element()
         } else {
-            v_flex()
-                .w_full()
-                .px(px(14.))
-                .py(px(10.))
-                .gap_1p5()
-                .children(lines.iter().map(|line| {
-                    let directive_color = match line.directive {
-                        "LISTENER" => cx.theme().success,
-                        "OUTBOUND" => cx.theme().primary,
-                        "UPSTREAM" => cx.theme().chart_2,
-                        "RULE #1" => cx.theme().warning,
-                        _ => cx.theme().chart_2,
-                    };
+            let mut rows = v_flex().w_full();
+            let mut seen: HashMap<(&'static str, &str), usize> = HashMap::new();
+            for line in lines {
+                let directive_color = match line.directive {
+                    "LISTENER" => cx.theme().success,
+                    "OUTBOUND" => cx.theme().primary,
+                    "UPSTREAM" => cx.theme().chart_2,
+                    "RULE #1" => cx.theme().warning,
+                    _ => cx.theme().chart_2,
+                };
+                let occ = *seen
+                    .entry((line.directive, line.body.as_str()))
+                    .and_modify(|count| *count += 1)
+                    .or_insert(0);
+                let text_id = SharedString::from(format!(
+                    "{selector}-line-{}-{}-{occ}",
+                    line.directive, line.body
+                ));
+                rows = rows.child(
                     h_flex()
                         .w_full()
+                        .px(px(20.))
+                        .py(px(10.))
+                        .gap_3()
                         .items_center()
-                        .gap_2()
-                        .flex_wrap()
+                        .bg(cx.theme().background)
+                        .border_b_1()
+                        .border_color(row_border)
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -2520,15 +2552,15 @@ fn render_system_inject_card(
                                 .child(line.directive),
                         )
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_family(mono.clone())
-                                .text_xs()
-                                .text_color(cx.theme().foreground)
-                                .child(line.body.clone()),
-                        )
-                }))
-                .into_any_element()
+                            div().flex_1().min_w_0().child(
+                                crate::pages::selectable_text(text_id, line.body.clone())
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground),
+                            ),
+                        ),
+                );
+            }
+            rows.into_any_element()
         })
 }

@@ -273,7 +273,7 @@
   "profiles.edit_details": "Edit details",
   "profiles.empty.desc": "Import a local YAML or a remote subscription to get started.",
   "profiles.empty.title": "No Profiles",
-  "profiles.global_script": "Global script",
+  "profiles.global_script": "Global Script",
   "profiles.import": "Import Profile",
   "profiles.merge_config": "Merge Config",
   "profiles.merged": "Merged Result",
@@ -286,7 +286,7 @@
   "profiles.policy.manual": "Manual update",
   "profiles.policy.next": "next update",
   "profiles.policy.unscheduled": "not scheduled",
-  "profiles.script": "Profile script",
+  "profiles.script": "Profile Script",
   "profiles.select": "Activate",
   "profiles.selected": "Active",
   "profiles.set_interval": "Set Interval",
@@ -1500,5 +1500,10 @@
   "mitm.routing.conflict_sysproxy_badge": "Bypassed by System Proxy",
   "mitm.routing.conflict_sysproxy_tooltip": "Matches System Proxy bypass rule {pattern}, so traffic skips capture under System Proxy; remove this bypass entry or enable TUN mode.",
   "mitm.routing.conflict_tap_bypass_badge": "Passthrough (No Decrypt)",
-  "mitm.routing.conflict_tap_bypass_tooltip": "Matches MitM bypass host {pattern}, so TLS decryption is skipped; remove it from Bypass Hosts to capture."
+  "mitm.routing.conflict_tap_bypass_tooltip": "Matches MitM bypass host {pattern}, so TLS decryption is skipped; remove it from Bypass Hosts to capture.",
+  "profiles.chain.global_script": "Script",
+  "profiles.chain.merge": "Merge",
+  "profiles.chain.profile_script": "Profile Script",
+  "profiles.chain.runtime": "Runtime",
+  "profiles.chain.system_inject": "Inject"
 }

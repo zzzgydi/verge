@@ -2322,3 +2322,94 @@ fn rapid_cross_row_clicks_do_not_trigger_double_click_inspector_toggle(cx: &mut 
         );
     });
 }
+
+#[gpui_kit::test]
+fn connections_summary_strip_locks_height_when_toggling_pause(cx: &mut TestAppContext) {
+    use gpui_kit::component::Root;
+    use std::{cell::RefCell, rc::Rc};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder: Rc<RefCell<Option<Entity<MainView>>>> = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+
+    cx.simulate_resize(size(px(1100.), px(720.)));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Connections;
+            v.state.connections = Some(snapshot((12_000, 98_000), (4_000, 16_000)));
+            v.sync_connections(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let capture = |cx: &mut VisualTestContext| {
+        (
+            cx.debug_bounds("connections-summary-strip").unwrap(),
+            cx.debug_bounds("connections-summary-total").unwrap(),
+            cx.debug_bounds("connections-summary-total-label").unwrap(),
+            cx.debug_bounds("connections-summary-total-value").unwrap(),
+            cx.debug_bounds("connections-summary-outbound").unwrap(),
+            cx.debug_bounds("connections-summary-outbound-label")
+                .unwrap(),
+            cx.debug_bounds("connections-summary-outbound-value")
+                .unwrap(),
+        )
+    };
+
+    let before = capture(cx);
+    assert!((before.0.size.height - px(SUMMARY_STRIP_HEIGHT)).abs() <= px(0.5));
+    assert!((before.2.size.height - px(SUMMARY_LABEL_ROW_HEIGHT)).abs() <= px(0.5));
+    assert!((before.5.size.height - px(SUMMARY_LABEL_ROW_HEIGHT)).abs() <= px(0.5));
+    assert!((before.2.top() - before.5.top()).abs() <= px(0.5));
+
+    // Toggle pause ON: paused badge appears beside total label without shifting any row.
+    let pause_btn = cx.debug_bounds("connections-pause-toggle").unwrap();
+    cx.simulate_click(pause_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    let paused_state =
+        cx.update(|_, cx| view.read(cx).connections_table.read(cx).delegate().paused);
+    assert!(paused_state);
+
+    let paused = capture(cx);
+    for (name, a, b) in [
+        ("strip", before.0, paused.0),
+        ("total", before.1, paused.1),
+        ("total-label", before.2, paused.2),
+        ("total-value", before.3, paused.3),
+        ("outbound", before.4, paused.4),
+        ("outbound-label", before.5, paused.5),
+        ("outbound-value", before.6, paused.6),
+    ] {
+        assert!(
+            (a.size.height - b.size.height).abs() <= px(0.5),
+            "{name} height shifted when pausing: before={a:?}, paused={b:?}"
+        );
+        assert!(
+            (a.top() - b.top()).abs() <= px(0.5),
+            "{name} vertical position shifted when pausing: before={a:?}, paused={b:?}"
+        );
+    }
+
+    // Toggle pause OFF: heights and positions remain identical.
+    cx.simulate_click(pause_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    let resumed_state =
+        cx.update(|_, cx| view.read(cx).connections_table.read(cx).delegate().paused);
+    assert!(!resumed_state);
+
+    let resumed = capture(cx);
+    assert!((before.0.size.height - resumed.0.size.height).abs() <= px(0.5));
+    assert!((before.2.top() - resumed.2.top()).abs() <= px(0.5));
+    assert!((before.5.top() - resumed.5.top()).abs() <= px(0.5));
+}

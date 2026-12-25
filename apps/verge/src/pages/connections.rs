@@ -1814,6 +1814,10 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
         .into_any_element()
 }
 
+const SUMMARY_STRIP_HEIGHT: f32 = 68.;
+const SUMMARY_LABEL_ROW_HEIGHT: f32 = 22.;
+const SUMMARY_VALUE_ROW_MIN_HEIGHT: f32 = 22.;
+
 fn render_summary_strip(
     paused: bool,
     total_for_tab: usize,
@@ -1835,7 +1839,7 @@ fn render_summary_strip(
     h_flex()
         .debug_selector(|| "connections-summary-strip".into())
         .w_full()
-        .min_h(px(60.))
+        .h(px(SUMMARY_STRIP_HEIGHT))
         .items_stretch()
         .flex_shrink_0()
         .border_b_1()
@@ -1846,15 +1850,19 @@ fn render_summary_strip(
                 .debug_selector(|| "connections-summary-total".into())
                 .flex_1()
                 .min_w_0()
+                .h_full()
                 .justify_center()
                 .gap_1()
                 .px(px(16.))
-                .py(px(10.))
+                .py(px(9.))
                 .border_r_1()
                 .border_color(hairline)
                 .tooltip(move |window, cx| Tooltip::new(total_tip.clone()).build(window, cx))
                 .child(
                     h_flex()
+                        .debug_selector(|| "connections-summary-total-label".into())
+                        .h(px(SUMMARY_LABEL_ROW_HEIGHT))
+                        .flex_shrink_0()
                         .items_center()
                         .gap_1p5()
                         .child(
@@ -1873,7 +1881,9 @@ fn render_summary_strip(
                 )
                 .child(
                     h_flex()
+                        .debug_selector(|| "connections-summary-total-value".into())
                         .min_w_0()
+                        .min_h(px(SUMMARY_VALUE_ROW_MIN_HEIGHT))
                         .items_baseline()
                         .gap_2p5()
                         .child(
@@ -1905,18 +1915,28 @@ fn render_summary_strip(
                 .debug_selector(|| "connections-summary-outbound".into())
                 .flex_1()
                 .min_w_0()
+                .h_full()
                 .justify_center()
                 .gap_1()
                 .px(px(16.))
-                .py(px(10.))
+                .py(px(9.))
                 .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(tr(lang, "connections.summary.outbound")),
+                    h_flex()
+                        .debug_selector(|| "connections-summary-outbound-label".into())
+                        .h(px(SUMMARY_LABEL_ROW_HEIGHT))
+                        .flex_shrink_0()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(tr(lang, "connections.summary.outbound")),
+                        ),
                 )
                 .child(
                     h_flex()
+                        .debug_selector(|| "connections-summary-outbound-value".into())
+                        .min_h(px(SUMMARY_VALUE_ROW_MIN_HEIGHT))
                         .items_center()
                         .flex_wrap()
                         .gap_x(px(14.))
