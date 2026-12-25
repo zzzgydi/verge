@@ -6,10 +6,12 @@ use super::{
     FlowKindFilter, ca_trust_badge_key, filter_flows,
     flows::{
         BODY_PAGE_BYTES, BODY_PRETTY_PRINT_MAX_BYTES, BODY_PREVIEW_BYTES, BODY_PREVIEW_MAX_LINES,
-        FlowMethodFilter, FlowSort, FlowSortColumn, FlowSortDirection, FlowStatusFilter,
-        FlowsRevision, FlowsUiState, SPLIT_RATIO_DEFAULT, SPLIT_RATIO_MAX, SPLIT_RATIO_MIN,
-        build_body_preview, clamp_split_ratio, compute_body_page_ranges, filter_and_sort_indices,
-        split_ratio_from_pointer, truncate_body_preview,
+        FlowColumn, FlowColumnVisibility, FlowMethodFilter, FlowSort, FlowSortColumn,
+        FlowSortDirection, FlowStatusFilter, FlowsRevision, FlowsUiState, SPLIT_RATIO_DEFAULT,
+        SPLIT_RATIO_MAX, SPLIT_RATIO_MIN, build_body_preview, clamp_split_ratio,
+        compute_body_page_ranges, filter_and_sort_indices, format_content_type_short,
+        format_protocol_short, format_rules_badge, format_started_at, split_ratio_from_pointer,
+        truncate_body_preview,
     },
     format_body_for_display, format_duration_ms, format_headers_for_edit, format_line_list,
     parse_header_lines, parse_line_list,
@@ -856,4 +858,183 @@ fn flows_split_ratio_clamping_reset_and_full_width_toggle() {
     assert!(!ui.inspector_expanded);
     ui.set_inspector_expanded(true);
     assert!(ui.inspector_expanded);
+}
+
+#[test]
+fn flow_column_visibility_defaults_toggle_reset_and_protects_core_address() {
+    let mut cols = FlowColumnVisibility::default();
+    assert!(cols.is_default());
+    assert_eq!(cols.visible_count(), 5);
+
+    // 5 default visible columns.
+    assert!(cols.is_visible(FlowColumn::Method));
+    assert!(cols.is_visible(FlowColumn::Status));
+    assert!(cols.is_visible(FlowColumn::Address));
+    assert!(cols.is_visible(FlowColumn::Duration));
+    assert!(cols.is_visible(FlowColumn::Size));
+
+    // 4 optional hidden-by-default columns.
+    assert!(!cols.is_visible(FlowColumn::Protocol));
+    assert!(!cols.is_visible(FlowColumn::ContentType));
+    assert!(!cols.is_visible(FlowColumn::StartedAt));
+    assert!(!cols.is_visible(FlowColumn::Rules));
+
+    // Core Address column cannot be hidden via toggle or set_visible.
+    assert!(FlowColumn::Address.is_core());
+    assert!(FlowColumn::Address.fixed_width().is_none());
+    cols.toggle(FlowColumn::Address);
+    assert!(cols.is_visible(FlowColumn::Address));
+    cols.set_visible(FlowColumn::Address, false);
+    assert!(cols.is_visible(FlowColumn::Address));
+    assert!(cols.is_default());
+
+    // Toggleable list covers all 8 non-core columns.
+    assert_eq!(FlowColumn::TOGGLEABLE.len(), 8);
+    assert!(FlowColumn::TOGGLEABLE.iter().all(|col| !col.is_core()));
+    assert!(
+        FlowColumn::TOGGLEABLE
+            .iter()
+            .all(|col| col.fixed_width().is_some())
+    );
+
+    // Toggling optional columns on and default columns off updates visibility and default flag.
+    cols.toggle(FlowColumn::Protocol);
+    cols.toggle(FlowColumn::ContentType);
+    cols.toggle(FlowColumn::StartedAt);
+    cols.toggle(FlowColumn::Rules);
+    assert_eq!(cols.visible_count(), 9);
+    assert!(!cols.is_default());
+
+    cols.toggle(FlowColumn::Method);
+    cols.toggle(FlowColumn::Size);
+    assert!(!cols.is_visible(FlowColumn::Method));
+    assert!(!cols.is_visible(FlowColumn::Size));
+    assert!(cols.is_visible(FlowColumn::Protocol));
+    assert_eq!(cols.visible_count(), 7);
+
+    // Reset restores exact defaults.
+    cols.reset_default();
+    assert!(cols.is_default());
+    assert_eq!(cols, FlowColumnVisibility::default());
+    assert_eq!(cols.visible_count(), 5);
+
+    // FlowsUiState column helpers delegate cleanly.
+    let mut ui = FlowsUiState::default();
+    assert!(ui.columns.is_default());
+    ui.toggle_column(FlowColumn::Rules);
+    assert!(ui.columns.is_visible(FlowColumn::Rules));
+    assert!(!ui.columns.is_default());
+    ui.toggle_column(FlowColumn::Address);
+    assert!(ui.columns.is_visible(FlowColumn::Address));
+    ui.reset_columns();
+    assert!(ui.columns.is_default());
+}
+
+#[test]
+fn flow_column_formatters_handle_common_and_malformed_utf8_inputs() {
+    // Content-Type short labels.
+    assert_eq!(format_content_type_short("application/json"), "json");
+    assert_eq!(
+        format_content_type_short("application/json; charset=utf-8"),
+        "json"
+    );
+    assert_eq!(
+        format_content_type_short("application/problem+json; charset=UTF-8"),
+        "json"
+    );
+    assert_eq!(format_content_type_short("application/javascript"), "js");
+    assert_eq!(
+        format_content_type_short("text/javascript; charset=utf-8"),
+        "js"
+    );
+    assert_eq!(
+        format_content_type_short("text/html; charset=UTF-8"),
+        "html"
+    );
+    assert_eq!(format_content_type_short("text/css"), "css");
+    assert_eq!(format_content_type_short("text/event-stream"), "sse");
+    assert_eq!(format_content_type_short("text/plain"), "text");
+    assert_eq!(format_content_type_short("image/png"), "img");
+    assert_eq!(format_content_type_short("image/webp"), "img");
+    assert_eq!(format_content_type_short("application/octet-stream"), "bin");
+    assert_eq!(format_content_type_short("application/grpc+proto"), "grpc");
+    assert_eq!(
+        format_content_type_short("multipart/form-data; boundary=x"),
+        "form"
+    );
+    // Empty, malformed, and multi-byte UTF-8 inputs stay safe.
+    assert_eq!(format_content_type_short(""), "—");
+    assert_eq!(format_content_type_short("   "), "—");
+    assert_eq!(format_content_type_short("/"), "—");
+    assert_eq!(format_content_type_short("application/"), "—");
+    assert_eq!(format_content_type_short("/json"), "—");
+    assert_eq!(format_content_type_short("中文🚀/类型"), "—");
+
+    // StartedAt (HH:MM:SS) extraction.
+    assert_eq!(format_started_at("2026-12-25T08:00:00Z"), "08:00:00");
+    assert_eq!(
+        format_started_at("2026-12-25T14:32:08.123456+08:00"),
+        "14:32:08"
+    );
+    assert_eq!(format_started_at("2026-12-25 09:15:42"), "09:15:42");
+    assert_eq!(format_started_at("2026-12-25t23:59:59z"), "23:59:59");
+    assert_eq!(format_started_at("07:05:09"), "07:05:09");
+    // Empty, malformed, out-of-range, and multi-byte UTF-8 inputs stay safe.
+    assert_eq!(format_started_at(""), "—");
+    assert_eq!(format_started_at("   "), "—");
+    assert_eq!(format_started_at("not-a-timestamp"), "—");
+    assert_eq!(format_started_at("2026-12-25T25:00:00Z"), "—");
+    assert_eq!(format_started_at("2026-12-25T12:60:00Z"), "—");
+    assert_eq!(format_started_at("2026-12-25T12:34:5"), "—");
+    assert_eq!(format_started_at("2026-12-25T12:34:567Z"), "—");
+    assert_eq!(format_started_at("中文🚀时间测试"), "—");
+    assert_eq!(format_started_at("中T12:3"), "—");
+
+    // Protocol short labels.
+    assert_eq!(format_protocol_short("HTTP/2.0", false, false), "HTTP/2");
+    assert_eq!(format_protocol_short("h2", false, false), "HTTP/2");
+    assert_eq!(format_protocol_short("HTTP/1.1", false, false), "HTTP/1.1");
+    assert_eq!(format_protocol_short("HTTP/1.1", true, false), "WS");
+    assert_eq!(format_protocol_short("HTTP/2.0", false, true), "SSE");
+    assert_eq!(format_protocol_short("", false, false), "—");
+
+    // Rules badge helper.
+    assert_eq!(format_rules_badge(None, 0), None);
+    assert_eq!(format_rules_badge(Some("mock"), 1), Some("mock".to_owned()));
+    assert_eq!(
+        format_rules_badge(Some("mock"), 3),
+        Some("mock +2".to_owned())
+    );
+    assert_eq!(format_rules_badge(Some("  "), 2), Some("2".to_owned()));
+}
+
+#[test]
+fn flows_sort_by_started_at_orders_chronologically_with_id_tie_breaker() {
+    let mut f1 = sample_flow(1, "GET", "a.dev", "/1", 200, "application/json");
+    f1.created_at = "2026-12-25T08:00:05Z".to_owned();
+    let mut f2 = sample_flow(2, "GET", "a.dev", "/2", 200, "application/json");
+    f2.created_at = "2026-12-25T08:00:10Z".to_owned();
+    let mut f3 = sample_flow(3, "GET", "a.dev", "/3", 200, "application/json");
+    f3.created_at = "2026-12-25T08:00:05Z".to_owned();
+    let flows = vec![f1, f2, f3];
+
+    let sorted = |direction: FlowSortDirection| -> Vec<i64> {
+        filter_and_sort_indices(
+            &flows,
+            FlowKindFilter::All,
+            FlowMethodFilter::All,
+            FlowStatusFilter::All,
+            FlowSort::By {
+                column: FlowSortColumn::StartedAt,
+                direction,
+            },
+            "",
+        )
+        .into_iter()
+        .map(|ix| flows[ix].id)
+        .collect()
+    };
+
+    assert_eq!(sorted(FlowSortDirection::Desc), vec![2, 3, 1]);
+    assert_eq!(sorted(FlowSortDirection::Asc), vec![3, 1, 2]);
 }

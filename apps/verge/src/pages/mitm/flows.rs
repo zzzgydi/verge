@@ -3,12 +3,13 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
-    WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _, WindowExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, Textarea},
+    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     notification::Notification,
     scroll::{ScrollableElement as _, Scrollbar},
     v_flex,
@@ -39,6 +40,28 @@ const BODY_INLINE_STEP_BYTES: usize = 16 * 1024;
 const BODY_INLINE_STEP_LINES: usize = 200;
 const BODY_PAGE_NEWLINE_LOOKBACK: usize = 512;
 const FLOW_ROW_HEIGHT: f32 = 48.0;
+const FLOW_LIST_PAD_LEFT: f32 = 14.0;
+const FLOW_LIST_PAD_RIGHT: f32 = 24.0;
+
+const FLOW_KINDS: [FlowKindFilter; 6] = [
+    FlowKindFilter::All,
+    FlowKindFilter::Api,
+    FlowKindFilter::Sse,
+    FlowKindFilter::Ws,
+    FlowKindFilter::Error,
+    FlowKindFilter::Matched,
+];
+
+fn flow_kind_label_key(kind: FlowKindFilter) -> &'static str {
+    match kind {
+        FlowKindFilter::All => "mitm.kind.all",
+        FlowKindFilter::Api => "mitm.kind.api",
+        FlowKindFilter::Sse => "mitm.kind.sse",
+        FlowKindFilter::Ws => "mitm.kind.ws",
+        FlowKindFilter::Error => "mitm.kind.error",
+        FlowKindFilter::Matched => "mitm.kind.matched",
+    }
+}
 
 #[derive(Clone)]
 struct FlowsSplitDrag;
@@ -62,6 +85,17 @@ pub(super) enum FlowMethodFilter {
 }
 
 impl FlowMethodFilter {
+    pub(super) const ALL: [Self; 7] = [
+        Self::All,
+        Self::Get,
+        Self::Post,
+        Self::Put,
+        Self::Delete,
+        Self::Patch,
+        Self::Ws,
+    ];
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn next(self) -> Self {
         match self {
             Self::All => Self::Get,
@@ -115,6 +149,16 @@ pub(super) enum FlowStatusFilter {
 }
 
 impl FlowStatusFilter {
+    pub(super) const ALL: [Self; 6] = [
+        Self::All,
+        Self::S2xx,
+        Self::S3xx,
+        Self::S4xx,
+        Self::S5xx,
+        Self::Pending,
+    ];
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn next(self) -> Self {
         match self {
             Self::All => Self::S2xx,
@@ -154,6 +198,377 @@ pub(super) enum FlowSortColumn {
     Status,
     Duration,
     Size,
+    StartedAt,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FlowColumn {
+    Method,
+    Status,
+    Address,
+    Protocol,
+    ContentType,
+    Rules,
+    Duration,
+    Size,
+    StartedAt,
+}
+
+impl FlowColumn {
+    /// All toggleable columns in popup menu order (default-visible first, then optional).
+    pub(crate) const TOGGLEABLE: [Self; 8] = [
+        Self::Method,
+        Self::Status,
+        Self::Duration,
+        Self::Size,
+        Self::Protocol,
+        Self::ContentType,
+        Self::StartedAt,
+        Self::Rules,
+    ];
+
+    /// All columns in table display order (left-to-right).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const TABLE_ORDER: [Self; 9] = [
+        Self::Method,
+        Self::Status,
+        Self::Address,
+        Self::Protocol,
+        Self::ContentType,
+        Self::Rules,
+        Self::Duration,
+        Self::Size,
+        Self::StartedAt,
+    ];
+
+    pub(crate) const fn is_core(self) -> bool {
+        matches!(self, Self::Address)
+    }
+
+    pub(crate) const fn label_key(self) -> &'static str {
+        match self {
+            Self::Method => "mitm.col.method",
+            Self::Status => "mitm.col.status",
+            Self::Address => "mitm.col.request",
+            Self::Protocol => "mitm.col.protocol",
+            Self::ContentType => "mitm.col.content_type",
+            Self::Rules => "mitm.col.rules",
+            Self::Duration => "mitm.col.duration",
+            Self::Size => "mitm.col.size",
+            Self::StartedAt => "mitm.col.started_at",
+        }
+    }
+
+    pub(crate) const fn fixed_width(self) -> Option<f32> {
+        match self {
+            Self::Method => Some(48.0),
+            Self::Status => Some(44.0),
+            Self::Address => None,
+            Self::Protocol => Some(58.0),
+            Self::ContentType => Some(58.0),
+            Self::Rules => Some(84.0),
+            Self::Duration => Some(64.0),
+            Self::Size => Some(64.0),
+            Self::StartedAt => Some(68.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FlowColumnVisibility {
+    pub(crate) method: bool,
+    pub(crate) status: bool,
+    pub(crate) protocol: bool,
+    pub(crate) content_type: bool,
+    pub(crate) rules: bool,
+    pub(crate) duration: bool,
+    pub(crate) size: bool,
+    pub(crate) started_at: bool,
+}
+
+impl Default for FlowColumnVisibility {
+    fn default() -> Self {
+        Self {
+            method: true,
+            status: true,
+            protocol: false,
+            content_type: false,
+            rules: false,
+            duration: true,
+            size: true,
+            started_at: false,
+        }
+    }
+}
+
+impl FlowColumnVisibility {
+    pub(crate) const fn is_visible(self, column: FlowColumn) -> bool {
+        match column {
+            FlowColumn::Method => self.method,
+            FlowColumn::Status => self.status,
+            FlowColumn::Address => true,
+            FlowColumn::Protocol => self.protocol,
+            FlowColumn::ContentType => self.content_type,
+            FlowColumn::Rules => self.rules,
+            FlowColumn::Duration => self.duration,
+            FlowColumn::Size => self.size,
+            FlowColumn::StartedAt => self.started_at,
+        }
+    }
+
+    pub(crate) fn set_visible(&mut self, column: FlowColumn, visible: bool) {
+        match column {
+            FlowColumn::Method => self.method = visible,
+            FlowColumn::Status => self.status = visible,
+            FlowColumn::Address => {}
+            FlowColumn::Protocol => self.protocol = visible,
+            FlowColumn::ContentType => self.content_type = visible,
+            FlowColumn::Rules => self.rules = visible,
+            FlowColumn::Duration => self.duration = visible,
+            FlowColumn::Size => self.size = visible,
+            FlowColumn::StartedAt => self.started_at = visible,
+        }
+    }
+
+    pub(crate) fn toggle(&mut self, column: FlowColumn) {
+        if column.is_core() {
+            return;
+        }
+        let next = !self.is_visible(column);
+        self.set_visible(column, next);
+    }
+
+    pub(crate) fn reset_default(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn is_default(self) -> bool {
+        self == Self::default()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn visible_count(self) -> usize {
+        FlowColumn::TABLE_ORDER
+            .into_iter()
+            .filter(|&col| self.is_visible(col))
+            .count()
+    }
+}
+
+fn col_width(column: FlowColumn) -> Pixels {
+    px(column.fixed_width().unwrap_or(0.0))
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+pub(crate) fn format_protocol_short(protocol: &str, is_ws: bool, is_sse: bool) -> &'static str {
+    if is_ws {
+        return "WS";
+    }
+    if is_sse {
+        return "SSE";
+    }
+    let trimmed = protocol.trim();
+    if trimmed.is_empty() {
+        return "—";
+    }
+    if trimmed.eq_ignore_ascii_case("HTTP/2.0")
+        || trimmed.eq_ignore_ascii_case("HTTP/2")
+        || trimmed.eq_ignore_ascii_case("h2")
+        || trimmed.eq_ignore_ascii_case("h2c")
+    {
+        return "HTTP/2";
+    }
+    if trimmed.eq_ignore_ascii_case("HTTP/3.0")
+        || trimmed.eq_ignore_ascii_case("HTTP/3")
+        || trimmed.eq_ignore_ascii_case("h3")
+    {
+        return "HTTP/3";
+    }
+    if trimmed.eq_ignore_ascii_case("HTTP/1.1") {
+        return "HTTP/1.1";
+    }
+    if trimmed.eq_ignore_ascii_case("HTTP/1.0") {
+        return "HTTP/1.0";
+    }
+    if trimmed.eq_ignore_ascii_case("WS")
+        || trimmed.eq_ignore_ascii_case("WSS")
+        || trimmed.eq_ignore_ascii_case("websocket")
+    {
+        return "WS";
+    }
+    if trimmed.eq_ignore_ascii_case("SSE") {
+        return "SSE";
+    }
+    if trimmed.eq_ignore_ascii_case("gRPC") {
+        return "gRPC";
+    }
+    "—"
+}
+
+pub(crate) fn format_content_type_short(content_type: &str) -> &'static str {
+    let mime = content_type.split(';').next().unwrap_or("").trim();
+    if mime.is_empty() {
+        return "—";
+    }
+    let Some((kind, sub)) = mime.split_once('/') else {
+        return if mime.eq_ignore_ascii_case("json") {
+            "json"
+        } else if mime.eq_ignore_ascii_case("html") {
+            "html"
+        } else if mime.eq_ignore_ascii_case("text") {
+            "text"
+        } else {
+            "—"
+        };
+    };
+    let kind = kind.trim();
+    let sub = sub.trim();
+    if kind.is_empty() || sub.is_empty() {
+        return "—";
+    }
+
+    if kind.eq_ignore_ascii_case("text") {
+        if sub.eq_ignore_ascii_case("event-stream") {
+            return "sse";
+        }
+        if sub.eq_ignore_ascii_case("html") {
+            return "html";
+        }
+        if sub.eq_ignore_ascii_case("css") {
+            return "css";
+        }
+        if sub.eq_ignore_ascii_case("javascript") || sub.eq_ignore_ascii_case("ecmascript") {
+            return "js";
+        }
+        if sub.eq_ignore_ascii_case("xml") {
+            return "xml";
+        }
+        if sub.eq_ignore_ascii_case("csv") {
+            return "csv";
+        }
+        return "text";
+    }
+
+    if kind.eq_ignore_ascii_case("application") {
+        if sub.eq_ignore_ascii_case("json")
+            || sub.eq_ignore_ascii_case("ndjson")
+            || sub.eq_ignore_ascii_case("x-ndjson")
+            || contains_ascii_ci(sub, "+json")
+            || contains_ascii_ci(sub, "json")
+        {
+            return "json";
+        }
+        if sub.eq_ignore_ascii_case("javascript")
+            || sub.eq_ignore_ascii_case("x-javascript")
+            || sub.eq_ignore_ascii_case("ecmascript")
+        {
+            return "js";
+        }
+        if sub.eq_ignore_ascii_case("xml") || contains_ascii_ci(sub, "+xml") {
+            return "xml";
+        }
+        if sub.eq_ignore_ascii_case("x-www-form-urlencoded") {
+            return "form";
+        }
+        if sub.eq_ignore_ascii_case("grpc") || contains_ascii_ci(sub, "grpc") {
+            return "grpc";
+        }
+        if contains_ascii_ci(sub, "protobuf") {
+            return "proto";
+        }
+        if sub.eq_ignore_ascii_case("wasm") {
+            return "wasm";
+        }
+        if sub.eq_ignore_ascii_case("pdf") {
+            return "pdf";
+        }
+        if sub.eq_ignore_ascii_case("octet-stream") {
+            return "bin";
+        }
+        if contains_ascii_ci(sub, "zip") || contains_ascii_ci(sub, "gzip") {
+            return "zip";
+        }
+        return "bin";
+    }
+
+    if kind.eq_ignore_ascii_case("image") {
+        return "img";
+    }
+    if kind.eq_ignore_ascii_case("font") {
+        return "font";
+    }
+    if kind.eq_ignore_ascii_case("audio") {
+        return "audio";
+    }
+    if kind.eq_ignore_ascii_case("video") {
+        return "video";
+    }
+    if kind.eq_ignore_ascii_case("multipart") {
+        return "form";
+    }
+
+    "—"
+}
+
+pub(crate) fn format_started_at(created_at: &str) -> &str {
+    let trimmed = created_at.trim();
+    if trimmed.len() < 8 {
+        return "—";
+    }
+    let bytes = trimmed.as_bytes();
+    let mut start = bytes
+        .iter()
+        .position(|&b| b == b'T' || b == b't' || b == b' ')
+        .map_or(0, |idx| idx + 1);
+    while start < bytes.len() && bytes[start] == b' ' {
+        start += 1;
+    }
+    if start + 8 > bytes.len() {
+        return "—";
+    }
+    let candidate = &bytes[start..start + 8];
+    let is_hhmmss = candidate[0].is_ascii_digit()
+        && candidate[1].is_ascii_digit()
+        && candidate[2] == b':'
+        && candidate[3].is_ascii_digit()
+        && candidate[4].is_ascii_digit()
+        && candidate[5] == b':'
+        && candidate[6].is_ascii_digit()
+        && candidate[7].is_ascii_digit();
+    if !is_hhmmss {
+        return "—";
+    }
+    if bytes.get(start + 8).is_some_and(u8::is_ascii_digit) {
+        return "—";
+    }
+    let hh = (candidate[0] - b'0') * 10 + (candidate[1] - b'0');
+    let mm = (candidate[3] - b'0') * 10 + (candidate[4] - b'0');
+    let ss = (candidate[6] - b'0') * 10 + (candidate[7] - b'0');
+    if hh > 23 || mm > 59 || ss > 60 {
+        return "—";
+    }
+    &trimmed[start..start + 8]
+}
+
+pub(crate) fn format_rules_badge(first_group: Option<&str>, count: usize) -> Option<String> {
+    if count == 0 {
+        return None;
+    }
+    let group = first_group.map(str::trim).filter(|g| !g.is_empty());
+    match (group, count) {
+        (Some(name), 1) => Some(name.to_owned()),
+        (Some(name), n) => Some(format!("{name} +{}", n - 1)),
+        (None, n) => Some(n.to_string()),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -460,6 +875,7 @@ pub(super) struct FlowsUiState {
     pub(super) method_filter: FlowMethodFilter,
     pub(super) status_filter: FlowStatusFilter,
     pub(super) sort: FlowSort,
+    pub(crate) columns: FlowColumnVisibility,
     flow_list_scroll: UniformListScrollHandle,
     cached_key: FlowListCacheKey,
     cached_indices: Rc<Vec<usize>>,
@@ -476,6 +892,7 @@ impl Default for FlowsUiState {
             method_filter: FlowMethodFilter::All,
             status_filter: FlowStatusFilter::All,
             sort: FlowSort::Default,
+            columns: FlowColumnVisibility::default(),
             flow_list_scroll: UniformListScrollHandle::new(),
             cached_key: FlowListCacheKey::default(),
             cached_indices: Rc::new(Vec::new()),
@@ -503,12 +920,30 @@ impl FlowsUiState {
         self.inspector_expanded = expanded;
     }
 
+    pub(super) fn set_method_filter(&mut self, method: FlowMethodFilter) {
+        self.method_filter = method;
+    }
+
+    pub(super) fn set_status_filter(&mut self, status: FlowStatusFilter) {
+        self.status_filter = status;
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn cycle_method_filter(&mut self) {
         self.method_filter = self.method_filter.next();
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn cycle_status_filter(&mut self) {
         self.status_filter = self.status_filter.next();
+    }
+
+    pub(crate) fn toggle_column(&mut self, column: FlowColumn) {
+        self.columns.toggle(column);
+    }
+
+    pub(crate) fn reset_columns(&mut self) {
+        self.columns.reset_default();
     }
 
     pub(super) fn toggle_sort(&mut self, column: FlowSortColumn) {
@@ -683,6 +1118,7 @@ pub(super) fn filter_and_sort_indices(
                     FlowSortColumn::Status => fa.status.cmp(&fb.status),
                     FlowSortColumn::Duration => fa.duration_ms.cmp(&fb.duration_ms),
                     FlowSortColumn::Size => fa.res_size.cmp(&fb.res_size),
+                    FlowSortColumn::StartedAt => fa.created_at.cmp(&fb.created_at),
                 };
                 let directed = match direction {
                     FlowSortDirection::Asc => ord,
@@ -1003,21 +1439,57 @@ fn render_split_divider(hairline: Hsla, cx: &mut Context<MainView>) -> AnyElemen
         .into_any_element()
 }
 
+fn build_columns_menu(
+    mut menu: PopupMenu,
+    columns: FlowColumnVisibility,
+    lang: Lang,
+    entity: WeakEntity<MainView>,
+) -> PopupMenu {
+    for col in FlowColumn::TOGGLEABLE {
+        let item_entity = entity.clone();
+        menu = menu.item(
+            PopupMenuItem::new(tr(lang, col.label_key()))
+                .checked(columns.is_visible(col))
+                .on_click(move |_, _, cx| {
+                    let _ = item_entity.update(cx, |this, cx| {
+                        this.mitm_page.update(cx, |page, cx| {
+                            page.flows_ui.toggle_column(col);
+                            cx.notify();
+                        });
+                        cx.notify();
+                    });
+                }),
+        );
+    }
+    let reset_entity = entity;
+    menu.separator().item(
+        PopupMenuItem::new(tr(lang, "mitm.flows.columns_reset"))
+            .disabled(columns.is_default())
+            .on_click(move |_, _, cx| {
+                let _ = reset_entity.update(cx, |this, cx| {
+                    this.mitm_page.update(cx, |page, cx| {
+                        page.flows_ui.reset_columns();
+                        cx.notify();
+                    });
+                    cx.notify();
+                });
+            }),
+    )
+}
+
 fn render_filter_strip(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) -> AnyElement {
-    const KINDS: [FlowKindFilter; 6] = [
-        FlowKindFilter::All,
-        FlowKindFilter::Api,
-        FlowKindFilter::Sse,
-        FlowKindFilter::Ws,
-        FlowKindFilter::Error,
-        FlowKindFilter::Matched,
-    ];
     let lang = view.lang();
+    let control_height = px(metrics::TOOLBAR_CONTROL_HEIGHT);
+    let entity = cx.entity().downgrade();
+    let mono = cx.theme().mono_font_family.clone();
+    let dark = cx.theme().is_dark();
+
     let (
         current_kind,
         method_filter,
         status_filter,
         has_extra_filter_or_sort,
+        columns,
         search,
         pending_bp_count,
         show_bp,
@@ -1030,37 +1502,51 @@ fn render_filter_strip(view: &MainView, hairline: Hsla, cx: &mut Context<MainVie
             state.flows_ui.method_filter,
             state.flows_ui.status_filter,
             state.flows_ui.has_extra_filter_or_sort(),
+            state.flows_ui.columns,
             state.flow_search.clone(),
-            state.pending_bp_count,
+            state.pending_bp_count.max(state.pending_breakpoints.len()),
             state.show_breakpoints_panel,
             state.show_compose_panel,
             !state.flows.is_empty(),
         )
     };
 
-    let bp_label = if pending_bp_count > 0 {
-        i18n::fmt(
-            lang,
-            "mitm.flows.breakpoints_count",
-            &[("count", &pending_bp_count.to_string())],
-        )
-    } else {
-        tr(lang, "mitm.flows.breakpoints").to_owned()
-    };
-
+    let kind_active = current_kind != FlowKindFilter::All;
     let method_active = method_filter != FlowMethodFilter::All;
     let status_active = status_filter != FlowStatusFilter::All;
-    let method_pill_label = i18n::fmt(
-        lang,
-        "mitm.flows.filter_method",
-        &[("value", method_filter.short_label(lang))],
-    );
-    let status_pill_label = i18n::fmt(
-        lang,
-        "mitm.flows.filter_status",
-        &[("value", status_filter.short_label(lang))],
-    );
-    let dark = cx.theme().is_dark();
+    let has_active_filter_or_sort = kind_active || has_extra_filter_or_sort;
+
+    let kind_value = tr(lang, flow_kind_label_key(current_kind));
+    let kind_full_label = i18n::fmt(lang, "mitm.flows.filter_kind", &[("value", kind_value)]);
+    let kind_btn_label = if kind_active {
+        kind_value.to_owned()
+    } else {
+        kind_full_label.clone()
+    };
+
+    let method_value = method_filter.short_label(lang);
+    let method_full_label = i18n::fmt(lang, "mitm.flows.filter_method", &[("value", method_value)]);
+    let method_btn_label = if method_active {
+        method_value.to_owned()
+    } else {
+        method_full_label.clone()
+    };
+
+    let status_value = status_filter.short_label(lang);
+    let status_full_label = i18n::fmt(lang, "mitm.flows.filter_status", &[("value", status_value)]);
+    let status_btn_label = if status_active {
+        status_value.to_owned()
+    } else {
+        status_full_label.clone()
+    };
+
+    let kind_tint = match current_kind {
+        FlowKindFilter::All => cx.theme().muted_foreground,
+        FlowKindFilter::Api | FlowKindFilter::Sse => cx.theme().primary,
+        FlowKindFilter::Ws => cx.theme().chart_2,
+        FlowKindFilter::Error => cx.theme().danger,
+        FlowKindFilter::Matched => cx.theme().warning,
+    };
     let method_tint = match method_filter {
         FlowMethodFilter::All => cx.theme().muted_foreground,
         FlowMethodFilter::Ws => cx.theme().chart_2,
@@ -1074,171 +1560,242 @@ fn render_filter_strip(view: &MainView, hairline: Hsla, cx: &mut Context<MainVie
         FlowStatusFilter::Pending => cx.theme().warning,
     };
 
+    let bp_tooltip = if pending_bp_count > 0 {
+        i18n::fmt(
+            lang,
+            "mitm.flows.breakpoints_count",
+            &[("count", &pending_bp_count.to_string())],
+        )
+    } else {
+        tr(lang, "mitm.flows.breakpoints").to_owned()
+    };
+
+    let kind_entity = entity.clone();
+    let method_entity = entity.clone();
+    let status_entity = entity.clone();
+    let columns_entity = entity;
+
     h_flex()
         .id("mitm-filter-bar")
         .debug_selector(|| "mitm-filter-bar".into())
         .w_full()
+        .h(px(44.))
         .flex_shrink_0()
         .px(px(16.))
-        .py(px(8.))
         .gap_2()
         .items_center()
-        .justify_between()
-        .flex_wrap()
+        .flex_nowrap()
         .border_b_1()
         .border_color(hairline)
         .bg(cx.theme().background)
+        // Left: flexible search input with inline clear button
         .child(
-            h_flex()
-                .items_center()
-                .gap_2()
-                .flex_wrap()
-                .child(
-                    div()
-                        .w(px(210.))
-                        .child(Input::new(&search).small().cleanable(true)),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(3.))
-                        .children(KINDS.map(|kind| {
-                            let active = current_kind == kind;
-                            let (id, label_key) = match kind {
-                                FlowKindFilter::All => ("mitm-kind-all", "mitm.kind.all"),
-                                FlowKindFilter::Api => ("mitm-kind-api", "mitm.kind.api"),
-                                FlowKindFilter::Sse => ("mitm-kind-sse", "mitm.kind.sse"),
-                                FlowKindFilter::Ws => ("mitm-kind-ws", "mitm.kind.ws"),
-                                FlowKindFilter::Error => ("mitm-kind-err", "mitm.kind.error"),
-                                FlowKindFilter::Matched => ("mitm-kind-rule", "mitm.kind.matched"),
-                            };
-                            Button::new(id)
-                                .debug_selector(move || id.into())
-                                .ghost()
-                                .xsmall()
-                                .h(px(24.))
-                                .px_2()
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(transparent_black())
-                                .label(tr(lang, label_key))
-                                .selected(active)
-                                .when(!active, |btn| btn.text_color(cx.theme().muted_foreground))
-                                .when(active, |btn| {
-                                    btn.bg(cx.theme().accent)
-                                        .text_color(cx.theme().accent_foreground)
-                                        .border_color(cx.theme().list_active_border.opacity(0.7))
-                                        .font_medium()
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.mitm_page.update(cx, |page, cx| {
-                                        page.flow_kind = kind;
-                                        cx.notify();
-                                    });
-                                }))
-                        })),
-                )
-                .child(div().w(px(1.)).h(px(16.)).bg(hairline))
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .child(
-                            Button::new("mitm-method-filter-btn")
-                                .debug_selector(|| "mitm-method-filter-btn".into())
-                                .ghost()
-                                .xsmall()
-                                .h(px(24.))
-                                .px_2()
-                                .rounded(px(6.))
-                                .border_1()
-                                .label(method_pill_label)
-                                .selected(method_active)
-                                .when(!method_active, |btn| {
-                                    btn.border_color(hairline.opacity(0.75))
-                                        .text_color(cx.theme().muted_foreground)
-                                })
-                                .when(method_active, |btn| {
-                                    btn.bg(method_tint.opacity(if dark { 0.18 } else { 0.11 }))
-                                        .border_color(method_tint.opacity(0.5))
-                                        .text_color(method_tint)
-                                        .font_medium()
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.mitm_page.update(cx, |page, cx| {
-                                        page.flows_ui.cycle_method_filter();
-                                        cx.notify();
-                                    });
-                                })),
-                        )
-                        .child(
-                            Button::new("mitm-status-filter-btn")
-                                .debug_selector(|| "mitm-status-filter-btn".into())
-                                .ghost()
-                                .xsmall()
-                                .h(px(24.))
-                                .px_2()
-                                .rounded(px(6.))
-                                .border_1()
-                                .label(status_pill_label)
-                                .selected(status_active)
-                                .when(!status_active, |btn| {
-                                    btn.border_color(hairline.opacity(0.75))
-                                        .text_color(cx.theme().muted_foreground)
-                                })
-                                .when(status_active, |btn| {
-                                    btn.bg(status_tint.opacity(if dark { 0.18 } else { 0.11 }))
-                                        .border_color(status_tint.opacity(0.5))
-                                        .text_color(status_tint)
-                                        .font_medium()
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.mitm_page.update(cx, |page, cx| {
-                                        page.flows_ui.cycle_status_filter();
-                                        cx.notify();
-                                    });
-                                })),
-                        )
-                        .when(has_extra_filter_or_sort, |row| {
-                            row.child(
-                                Button::new("mitm-filter-reset-btn")
-                                    .debug_selector(|| "mitm-filter-reset-btn".into())
-                                    .ghost()
-                                    .xsmall()
-                                    .h(px(24.))
-                                    .px_2()
-                                    .rounded(px(6.))
-                                    .icon(IconName::Close)
-                                    .label(tr(lang, "mitm.flows.reset_filters"))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.mitm_page.update(cx, |page, cx| {
-                                            page.flows_ui.reset_filters_and_sort();
-                                            cx.notify();
-                                        });
-                                    })),
-                            )
-                        }),
-                ),
+            div()
+                .debug_selector(|| "mitm-flows-search".into())
+                .flex_1()
+                .min_w(px(160.))
+                .h(control_height)
+                .child(gpui_kit::Styled::h(
+                    Input::new(&search)
+                        .small()
+                        .cleanable(true)
+                        .prefix(Icon::new(IconName::Search).size(px(13.))),
+                    control_height,
+                )),
         )
+        // Middle: 3 real dropdown selectors + conditional tiny reset icon button
         .child(
             h_flex()
                 .flex_shrink_0()
                 .items_center()
                 .gap_1p5()
                 .child(
+                    Button::new("mitm-kind-filter-btn")
+                        .debug_selector(|| "mitm-kind-filter-btn".into())
+                        .small()
+                        .h(control_height)
+                        .flex_shrink_0()
+                        .outline()
+                        .dropdown_caret(true)
+                        .tooltip(kind_full_label)
+                        .label(kind_btn_label)
+                        .when(kind_active, |btn| {
+                            btn.bg(kind_tint.opacity(if dark { 0.18 } else { 0.10 }))
+                                .border_color(kind_tint.opacity(0.5))
+                                .text_color(kind_tint)
+                                .font_medium()
+                        })
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for kind in FLOW_KINDS {
+                                let item_entity = kind_entity.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(tr(lang, flow_kind_label_key(kind)))
+                                        .checked(current_kind == kind)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = item_entity.update(cx, |this, cx| {
+                                                this.mitm_page.update(cx, |page, cx| {
+                                                    page.flow_kind = kind;
+                                                    cx.notify();
+                                                });
+                                                cx.notify();
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        }),
+                )
+                .child(
+                    Button::new("mitm-method-filter-btn")
+                        .debug_selector(|| "mitm-method-filter-btn".into())
+                        .small()
+                        .h(control_height)
+                        .flex_shrink_0()
+                        .outline()
+                        .dropdown_caret(true)
+                        .tooltip(method_full_label)
+                        .label(method_btn_label)
+                        .when(method_active, |btn| {
+                            btn.bg(method_tint.opacity(if dark { 0.18 } else { 0.10 }))
+                                .border_color(method_tint.opacity(0.5))
+                                .text_color(method_tint)
+                                .font_medium()
+                        })
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for option in FlowMethodFilter::ALL {
+                                let item_entity = method_entity.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(option.short_label(lang))
+                                        .checked(method_filter == option)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = item_entity.update(cx, |this, cx| {
+                                                this.mitm_page.update(cx, |page, cx| {
+                                                    page.flows_ui.set_method_filter(option);
+                                                    cx.notify();
+                                                });
+                                                cx.notify();
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        }),
+                )
+                .child(
+                    Button::new("mitm-status-filter-btn")
+                        .debug_selector(|| "mitm-status-filter-btn".into())
+                        .small()
+                        .h(control_height)
+                        .flex_shrink_0()
+                        .outline()
+                        .dropdown_caret(true)
+                        .tooltip(status_full_label)
+                        .label(status_btn_label)
+                        .when(status_active, |btn| {
+                            btn.bg(status_tint.opacity(if dark { 0.18 } else { 0.10 }))
+                                .border_color(status_tint.opacity(0.5))
+                                .text_color(status_tint)
+                                .font_medium()
+                        })
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for option in FlowStatusFilter::ALL {
+                                let item_entity = status_entity.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(option.short_label(lang))
+                                        .checked(status_filter == option)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = item_entity.update(cx, |this, cx| {
+                                                this.mitm_page.update(cx, |page, cx| {
+                                                    page.flows_ui.set_status_filter(option);
+                                                    cx.notify();
+                                                });
+                                                cx.notify();
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        }),
+                )
+                .when(has_active_filter_or_sort, |row| {
+                    row.child(
+                        Button::new("mitm-filter-reset-btn")
+                            .debug_selector(|| "mitm-filter-reset-btn".into())
+                            .ghost()
+                            .small()
+                            .w(control_height)
+                            .h(control_height)
+                            .flex_shrink_0()
+                            .icon(IconName::Close)
+                            .tooltip(tr(lang, "mitm.flows.reset_filters"))
+                            .accessibility_label(tr(lang, "mitm.flows.reset_filters"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.mitm_page.update(cx, |page, cx| {
+                                    page.flow_kind = FlowKindFilter::All;
+                                    page.flows_ui.reset_filters_and_sort();
+                                    cx.notify();
+                                });
+                            })),
+                    )
+                }),
+        )
+        .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(hairline))
+        // Right: compact icon/action controls (Columns, Breakpoints, Compose, Clear)
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_1()
+                .child(
+                    Button::new("mitm-columns-btn")
+                        .debug_selector(|| "mitm-columns-btn".into())
+                        .small()
+                        .w(control_height)
+                        .h(control_height)
+                        .flex_shrink_0()
+                        .ghost()
+                        .icon(Icon::new(gpui_kit::assets::IconName::Table2).size(px(14.)))
+                        .tooltip(tr(lang, "mitm.flows.columns_tooltip"))
+                        .accessibility_label(tr(lang, "mitm.flows.columns_tooltip"))
+                        .when(!columns.is_default(), |btn| {
+                            btn.text_color(cx.theme().primary)
+                        })
+                        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                            build_columns_menu(menu, columns, lang, columns_entity.clone())
+                        }),
+                )
+                .child(
                     Button::new("mitm-breakpoints-btn")
                         .debug_selector(|| "mitm-breakpoints-btn".into())
                         .small()
-                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                        .h(control_height)
+                        .flex_shrink_0()
+                        .when(pending_bp_count == 0, |btn| btn.w(control_height))
                         .when(pending_bp_count > 0 || show_bp, |btn| {
                             btn.outline()
                                 .bg(cx.theme().warning.opacity(if dark { 0.18 } else { 0.12 }))
                                 .border_color(cx.theme().warning.opacity(0.5))
                                 .text_color(cx.theme().warning)
                         })
-                        .when(pending_bp_count == 0 && !show_bp, |btn| btn.outline())
-                        .label(bp_label)
+                        .when(pending_bp_count == 0 && !show_bp, |btn| btn.ghost())
+                        .icon(Icon::new(gpui_kit::assets::IconName::CircleStop).size(px(14.)))
+                        .when(pending_bp_count > 0, |btn| {
+                            btn.child(
+                                div()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded_full()
+                                    .bg(cx.theme().warning)
+                                    .text_color(cx.theme().background)
+                                    .font_family(mono.clone())
+                                    .font_features(appearance::tabular_nums())
+                                    .text_size(px(10.))
+                                    .font_semibold()
+                                    .child(pending_bp_count.to_string()),
+                            )
+                        })
+                        .tooltip(bp_tooltip.clone())
+                        .accessibility_label(bp_tooltip)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.mitm_page.update(cx, |page, cx| {
                                 page.show_breakpoints_panel = !page.show_breakpoints_panel;
@@ -1254,11 +1811,14 @@ fn render_filter_strip(view: &MainView, hairline: Hsla, cx: &mut Context<MainVie
                     Button::new("mitm-compose-btn")
                         .debug_selector(|| "mitm-compose-btn".into())
                         .small()
-                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                        .w(control_height)
+                        .h(control_height)
+                        .flex_shrink_0()
                         .when(show_compose, |btn| btn.primary())
-                        .when(!show_compose, |btn| btn.outline())
-                        .icon(IconName::Play)
-                        .label(tr(lang, "mitm.flows.compose"))
+                        .when(!show_compose, |btn| btn.ghost())
+                        .icon(Icon::new(IconName::Play).size(px(14.)))
+                        .tooltip(tr(lang, "mitm.flows.compose"))
+                        .accessibility_label(tr(lang, "mitm.flows.compose"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.mitm_page.update(cx, |page, cx| {
                                 page.show_compose_panel = !page.show_compose_panel;
@@ -1273,10 +1833,14 @@ fn render_filter_strip(view: &MainView, hairline: Hsla, cx: &mut Context<MainVie
                     Button::new("mitm-clear-btn")
                         .debug_selector(|| "mitm-clear-btn".into())
                         .small()
-                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                        .outline()
+                        .w(control_height)
+                        .h(control_height)
+                        .flex_shrink_0()
+                        .ghost()
+                        .icon(Icon::new(gpui_kit::assets::IconName::Trash).size(px(14.)))
+                        .tooltip(tr(lang, "mitm.flows.clear_tooltip"))
+                        .accessibility_label(tr(lang, "mitm.flows.clear_tooltip"))
                         .disabled(!has_flows)
-                        .label(tr(lang, "mitm.flows.clear"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.mitm_page.update(cx, |page, cx| page.clear_flows(cx));
                             window.push_notification(
@@ -1656,6 +2220,11 @@ struct VisibleFlowRow {
     status: i32,
     host: String,
     path: String,
+    protocol: String,
+    content_type: String,
+    created_at: String,
+    first_rule_group: Option<String>,
+    matched_rule_count: usize,
     duration_ms: i64,
     res_size: i64,
     is_sse: bool,
@@ -1712,12 +2281,14 @@ fn render_flow_list(
     cx: &mut Context<MainView>,
 ) -> AnyElement {
     let lang = view.lang();
-    let (indices, item_count, sort, scroll_handle) = {
+    let header_cols_entity = cx.entity().downgrade();
+    let (indices, item_count, sort, columns, scroll_handle) = {
         let state = view.mitm_page.read(cx);
         (
             Rc::clone(&state.flows_ui.cached_indices),
             state.flows_ui.cached_indices.len(),
             state.flows_ui.sort,
+            state.flows_ui.columns,
             state.flows_ui.flow_list_scroll.clone(),
         )
     };
@@ -1732,60 +2303,144 @@ fn render_flow_list(
         .min_h_0()
         .overflow_hidden()
         .child(
-            h_flex()
+            div()
+                .relative()
                 .w_full()
                 .flex_shrink_0()
-                .pl(px(14.))
-                .pr(px(18.))
-                .py(px(6.))
-                .gap_2()
                 .bg(cx.theme().muted)
                 .border_b_1()
                 .border_color(hairline)
-                .text_size(px(11.))
-                .font_semibold()
-                .text_color(cx.theme().muted_foreground)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .pl(px(FLOW_LIST_PAD_LEFT))
+                        .pr(px(FLOW_LIST_PAD_RIGHT))
+                        .py(px(6.))
+                        .gap_2()
+                        .items_center()
+                        .text_size(px(11.))
+                        .font_semibold()
+                        .text_color(cx.theme().muted_foreground)
+                        .when(columns.method, |row| {
+                            row.child(
+                                div()
+                                    .w(col_width(FlowColumn::Method))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .child(tr(lang, FlowColumn::Method.label_key())),
+                            )
+                        })
+                        .when(columns.status, |row| {
+                            row.child(render_sort_header(
+                                "mitm-sort-status",
+                                tr(lang, FlowColumn::Status.label_key()),
+                                FlowSortColumn::Status,
+                                sort,
+                                col_width(FlowColumn::Status),
+                                false,
+                                cx,
+                            ))
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(100.))
+                                .truncate()
+                                .whitespace_nowrap()
+                                .child(tr(lang, FlowColumn::Address.label_key())),
+                        )
+                        .when(columns.protocol, |row| {
+                            row.child(
+                                div()
+                                    .w(col_width(FlowColumn::Protocol))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .child(tr(lang, FlowColumn::Protocol.label_key())),
+                            )
+                        })
+                        .when(columns.content_type, |row| {
+                            row.child(
+                                div()
+                                    .w(col_width(FlowColumn::ContentType))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .child(tr(lang, FlowColumn::ContentType.label_key())),
+                            )
+                        })
+                        .when(columns.rules, |row| {
+                            row.child(
+                                div()
+                                    .w(col_width(FlowColumn::Rules))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .child(tr(lang, FlowColumn::Rules.label_key())),
+                            )
+                        })
+                        .when(columns.duration, |row| {
+                            row.child(render_sort_header(
+                                "mitm-sort-duration",
+                                tr(lang, FlowColumn::Duration.label_key()),
+                                FlowSortColumn::Duration,
+                                sort,
+                                col_width(FlowColumn::Duration),
+                                true,
+                                cx,
+                            ))
+                        })
+                        .when(columns.size, |row| {
+                            row.child(render_sort_header(
+                                "mitm-sort-size",
+                                tr(lang, FlowColumn::Size.label_key()),
+                                FlowSortColumn::Size,
+                                sort,
+                                col_width(FlowColumn::Size),
+                                true,
+                                cx,
+                            ))
+                        })
+                        .when(columns.started_at, |row| {
+                            row.child(render_sort_header(
+                                "mitm-sort-started-at",
+                                tr(lang, FlowColumn::StartedAt.label_key()),
+                                FlowSortColumn::StartedAt,
+                                sort,
+                                col_width(FlowColumn::StartedAt),
+                                true,
+                                cx,
+                            ))
+                        }),
+                )
                 .child(
                     div()
-                        .w(px(48.))
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .child(tr(lang, "mitm.col.method")),
-                )
-                .child(render_sort_header(
-                    "mitm-sort-status",
-                    tr(lang, "mitm.col.status"),
-                    FlowSortColumn::Status,
-                    sort,
-                    px(44.),
-                    false,
-                    cx,
-                ))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .whitespace_nowrap()
-                        .child(tr(lang, "mitm.col.request")),
-                )
-                .child(render_sort_header(
-                    "mitm-sort-duration",
-                    tr(lang, "mitm.col.duration"),
-                    FlowSortColumn::Duration,
-                    sort,
-                    px(64.),
-                    true,
-                    cx,
-                ))
-                .child(render_sort_header(
-                    "mitm-sort-size",
-                    tr(lang, "mitm.col.size"),
-                    FlowSortColumn::Size,
-                    sort,
-                    px(64.),
-                    true,
-                    cx,
-                )),
+                        .absolute()
+                        .right(px(2.))
+                        .top_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                        .child(
+                            Button::new("mitm-header-columns-btn")
+                                .debug_selector(|| "mitm-header-columns-btn".into())
+                                .ghost()
+                                .xsmall()
+                                .w(px(20.))
+                                .h(px(20.))
+                                .icon(Icon::new(gpui_kit::assets::IconName::Table2).size(px(12.)))
+                                .tooltip(tr(lang, "mitm.flows.columns_tooltip"))
+                                .accessibility_label(tr(lang, "mitm.flows.columns_tooltip"))
+                                .when(!columns.is_default(), |btn| {
+                                    btn.text_color(cx.theme().primary)
+                                })
+                                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                                    build_columns_menu(
+                                        menu,
+                                        columns,
+                                        lang,
+                                        header_cols_entity.clone(),
+                                    )
+                                }),
+                        ),
+                ),
         )
         .child(if item_count == 0 {
             div()
@@ -1828,10 +2483,35 @@ fn render_flow_list(
                                 Some(VisibleFlowRow {
                                     flow_id: flow.id,
                                     active: selected_id == Some(flow.id),
-                                    method: flow.method.clone(),
+                                    method: if columns.method {
+                                        flow.method.clone()
+                                    } else {
+                                        String::new()
+                                    },
                                     status: flow.status,
                                     host: flow.host.clone(),
                                     path: flow.path.clone(),
+                                    protocol: if columns.protocol {
+                                        flow.protocol.clone()
+                                    } else {
+                                        String::new()
+                                    },
+                                    content_type: if columns.content_type {
+                                        flow.content_type.clone()
+                                    } else {
+                                        String::new()
+                                    },
+                                    created_at: if columns.started_at {
+                                        flow.created_at.clone()
+                                    } else {
+                                        String::new()
+                                    },
+                                    first_rule_group: if columns.rules {
+                                        flow.matched_rules.first().map(|r| r.group.clone())
+                                    } else {
+                                        None
+                                    },
+                                    matched_rule_count: flow.matched_rules.len(),
                                     duration_ms: flow.duration_ms,
                                     res_size: flow.res_size,
                                     is_sse: flow.is_sse || flow.sse_event_count > 0,
@@ -1849,15 +2529,6 @@ fn render_flow_list(
                         .map(|row| {
                             let flow_id = row.flow_id;
                             let active = row.active;
-                            let m_color = method_color(&row.method, cx);
-                            let s_color = status_color(row.status, cx);
-                            let status_text = if row.status > 0 {
-                                row.status.to_string()
-                            } else {
-                                "—".to_owned()
-                            };
-                            let duration_text = format_duration_ms(row.duration_ms);
-                            let size_text = crate::format::bytes(row.res_size.max(0) as u64);
                             let is_error = row.status >= 400 || row.status == 0;
 
                             div()
@@ -1865,8 +2536,8 @@ fn render_flow_list(
                                 .relative()
                                 .w_full()
                                 .h(px(FLOW_ROW_HEIGHT))
-                                .pl(px(14.))
-                                .pr(px(18.))
+                                .pl(px(FLOW_LIST_PAD_LEFT))
+                                .pr(px(FLOW_LIST_PAD_RIGHT))
                                 .overflow_hidden()
                                 .flex()
                                 .items_center()
@@ -1895,42 +2566,56 @@ fn render_flow_list(
                                         .w_full()
                                         .items_center()
                                         .gap_2()
-                                        .child(
-                                            div().w(px(48.)).flex_shrink_0().child(
+                                        .when(columns.method, |r| {
+                                            let m_color = method_color(&row.method, cx);
+                                            r.child(
                                                 div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .px(px(5.))
-                                                    .py(px(1.))
-                                                    .rounded(px(4.))
-                                                    .bg(m_color.opacity(if dark {
-                                                        0.18
-                                                    } else {
-                                                        0.10
-                                                    }))
+                                                    .w(col_width(FlowColumn::Method))
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .px(px(5.))
+                                                            .py(px(1.))
+                                                            .rounded(px(4.))
+                                                            .bg(m_color.opacity(if dark {
+                                                                0.18
+                                                            } else {
+                                                                0.10
+                                                            }))
+                                                            .font_family(mono.clone())
+                                                            .text_size(px(10.5))
+                                                            .font_semibold()
+                                                            .text_color(m_color)
+                                                            .child(row.method),
+                                                    ),
+                                            )
+                                        })
+                                        .when(columns.status, |r| {
+                                            let s_color = status_color(row.status, cx);
+                                            let status_text = if row.status > 0 {
+                                                SharedString::from(row.status.to_string())
+                                            } else {
+                                                SharedString::from("—")
+                                            };
+                                            r.child(
+                                                div()
+                                                    .w(col_width(FlowColumn::Status))
+                                                    .flex_shrink_0()
                                                     .font_family(mono.clone())
-                                                    .text_size(px(10.5))
+                                                    .font_features(appearance::tabular_nums())
+                                                    .text_xs()
                                                     .font_semibold()
-                                                    .text_color(m_color)
-                                                    .child(row.method),
-                                            ),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(44.))
-                                                .flex_shrink_0()
-                                                .font_family(mono.clone())
-                                                .font_features(appearance::tabular_nums())
-                                                .text_xs()
-                                                .font_semibold()
-                                                .text_color(s_color)
-                                                .child(status_text),
-                                        )
+                                                    .text_color(s_color)
+                                                    .child(status_text),
+                                            )
+                                        })
                                         .child(
                                             v_flex()
                                                 .flex_1()
-                                                .min_w_0()
+                                                .min_w(px(100.))
                                                 .gap(px(2.))
                                                 .child(
                                                     h_flex()
@@ -1959,13 +2644,19 @@ fn render_flow_list(
                                                                 cx,
                                                             ))
                                                         })
-                                                        .when(row.is_matched, |r| {
-                                                            r.child(semantic_pill(
-                                                                tr(lang, "mitm.badge.rewritten"),
-                                                                warning,
-                                                                cx,
-                                                            ))
-                                                        })
+                                                        .when(
+                                                            row.is_matched && !columns.rules,
+                                                            |r| {
+                                                                r.child(semantic_pill(
+                                                                    tr(
+                                                                        lang,
+                                                                        "mitm.badge.rewritten",
+                                                                    ),
+                                                                    warning,
+                                                                    cx,
+                                                                ))
+                                                            },
+                                                        )
                                                         .when(
                                                             is_error && !row.is_sse && !row.is_ws,
                                                             |r| {
@@ -1987,30 +2678,134 @@ fn render_flow_list(
                                                         .child(row.path),
                                                 ),
                                         )
-                                        .child(
-                                            div()
-                                                .w(px(64.))
-                                                .flex_shrink_0()
-                                                .whitespace_nowrap()
-                                                .text_right()
-                                                .font_family(mono.clone())
-                                                .font_features(appearance::tabular_nums())
-                                                .text_size(px(11.))
-                                                .text_color(muted_fg)
-                                                .child(duration_text),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(64.))
-                                                .flex_shrink_0()
-                                                .whitespace_nowrap()
-                                                .text_right()
-                                                .font_family(mono.clone())
-                                                .font_features(appearance::tabular_nums())
-                                                .text_size(px(11.))
-                                                .text_color(muted_fg)
-                                                .child(size_text),
-                                        ),
+                                        .when(columns.protocol, |r| {
+                                            let proto_text = format_protocol_short(
+                                                &row.protocol,
+                                                row.is_ws,
+                                                row.is_sse,
+                                            );
+                                            let proto_color = if row.is_ws {
+                                                chart_2
+                                            } else if row.is_sse {
+                                                primary
+                                            } else {
+                                                muted_fg
+                                            };
+                                            r.child(
+                                                div()
+                                                    .w(col_width(FlowColumn::Protocol))
+                                                    .flex_shrink_0()
+                                                    .whitespace_nowrap()
+                                                    .truncate()
+                                                    .font_family(mono.clone())
+                                                    .text_size(px(11.))
+                                                    .text_color(proto_color)
+                                                    .child(proto_text),
+                                            )
+                                        })
+                                        .when(columns.content_type, |r| {
+                                            let ct_text =
+                                                format_content_type_short(&row.content_type);
+                                            r.child(
+                                                div()
+                                                    .w(col_width(FlowColumn::ContentType))
+                                                    .flex_shrink_0()
+                                                    .whitespace_nowrap()
+                                                    .truncate()
+                                                    .font_family(mono.clone())
+                                                    .text_size(px(11.))
+                                                    .text_color(muted_fg)
+                                                    .child(ct_text),
+                                            )
+                                        })
+                                        .when(columns.rules, |r| {
+                                            let badge = format_rules_badge(
+                                                row.first_rule_group.as_deref(),
+                                                row.matched_rule_count,
+                                            );
+                                            r.child(
+                                                div()
+                                                    .w(col_width(FlowColumn::Rules))
+                                                    .flex_shrink_0()
+                                                    .overflow_hidden()
+                                                    .flex()
+                                                    .items_center()
+                                                    .child(match badge {
+                                                        Some(text) => div()
+                                                            .max_w_full()
+                                                            .truncate()
+                                                            .px(px(5.))
+                                                            .py(px(1.))
+                                                            .rounded(px(4.))
+                                                            .bg(warning.opacity(if dark {
+                                                                0.18
+                                                            } else {
+                                                                0.12
+                                                            }))
+                                                            .text_size(px(10.5))
+                                                            .font_medium()
+                                                            .text_color(warning)
+                                                            .child(text)
+                                                            .into_any_element(),
+                                                        None => div()
+                                                            .text_size(px(11.))
+                                                            .text_color(muted_fg)
+                                                            .child("—")
+                                                            .into_any_element(),
+                                                    }),
+                                            )
+                                        })
+                                        .when(columns.duration, |r| {
+                                            let duration_text = format_duration_ms(row.duration_ms);
+                                            r.child(
+                                                div()
+                                                    .w(col_width(FlowColumn::Duration))
+                                                    .flex_shrink_0()
+                                                    .whitespace_nowrap()
+                                                    .text_right()
+                                                    .font_family(mono.clone())
+                                                    .font_features(appearance::tabular_nums())
+                                                    .text_size(px(11.))
+                                                    .text_color(muted_fg)
+                                                    .child(duration_text),
+                                            )
+                                        })
+                                        .when(columns.size, |r| {
+                                            let size_text =
+                                                crate::format::bytes(row.res_size.max(0) as u64);
+                                            r.child(
+                                                div()
+                                                    .w(col_width(FlowColumn::Size))
+                                                    .flex_shrink_0()
+                                                    .whitespace_nowrap()
+                                                    .text_right()
+                                                    .font_family(mono.clone())
+                                                    .font_features(appearance::tabular_nums())
+                                                    .text_size(px(11.))
+                                                    .text_color(muted_fg)
+                                                    .child(size_text),
+                                            )
+                                        })
+                                        .when(columns.started_at, |r| {
+                                            let started = format_started_at(&row.created_at);
+                                            let started_text = if started == "—" {
+                                                SharedString::from("—")
+                                            } else {
+                                                SharedString::from(started.to_owned())
+                                            };
+                                            r.child(
+                                                div()
+                                                    .w(col_width(FlowColumn::StartedAt))
+                                                    .flex_shrink_0()
+                                                    .whitespace_nowrap()
+                                                    .text_right()
+                                                    .font_family(mono.clone())
+                                                    .font_features(appearance::tabular_nums())
+                                                    .text_size(px(11.))
+                                                    .text_color(muted_fg)
+                                                    .child(started_text),
+                                            )
+                                        }),
                                 )
                                 .into_any_element()
                         })
