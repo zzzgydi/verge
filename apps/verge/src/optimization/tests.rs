@@ -850,17 +850,28 @@ fn local_check_with_no_core_finishes_without_any_model() {
         false,
         &AtomicBool::new(false),
         |_| {},
-    )
-    .unwrap();
-    assert!(result.report.partial);
-    assert!(
-        result
-            .report
-            .findings
-            .iter()
-            .any(|f| f.code == "core" && f.severity == Severity::Warning)
     );
-    assert!(result.pending.is_none());
+    #[cfg(unix)]
+    {
+        let result = result.unwrap();
+        assert!(result.report.partial);
+        assert!(
+            result
+                .report
+                .findings
+                .iter()
+                .any(|f| f.code == "core" && f.severity == Severity::Warning)
+        );
+        assert!(result.pending.is_none());
+    }
+    #[cfg(not(unix))]
+    {
+        let Err(err) = result else {
+            panic!("expected optimization.core_unavailable on non-unix targets");
+        };
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert_eq!(err.message, "optimization.core_unavailable");
+    }
 }
 
 #[test]

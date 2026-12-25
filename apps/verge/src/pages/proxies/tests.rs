@@ -1374,7 +1374,7 @@ fn p1_left_rail_switching_per_group_filters_and_global_search_coordination(
         );
     });
 
-    cx.simulate_keystrokes("cmd-a backspace");
+    cx.simulate_keystrokes("secondary-a backspace");
     cx.run_until_parked();
     cx.update(|_, cx| {
         let p = page.read(cx);
@@ -1388,7 +1388,7 @@ fn p1_left_rail_switching_per_group_filters_and_global_search_coordination(
         let search = page.read(cx).group_searches["Route"].clone();
         search.read(cx).focus_handle(cx).focus(window, cx);
     });
-    cx.simulate_keystrokes("cmd-a backspace");
+    cx.simulate_keystrokes("secondary-a backspace");
     cx.simulate_input("NO-SUCH-NODE");
     cx.run_until_parked();
     assert!(cx.debug_bounds("proxies-empty-filtered").is_some());

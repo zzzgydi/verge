@@ -9,13 +9,13 @@ pub use network_context::{MacNetworkContextProvider, NetworkContextProvider};
 mod rotating_log;
 pub use pac::PacServer;
 #[cfg(unix)]
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::{
     fs,
     fs::File,
-    io,
+    io::{self, Write},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -380,6 +380,10 @@ impl<R: CommandRunner> MacKeychain<R> {
     pub fn set(&mut self, account: &str, secret: &str) -> Result<(), AppError> {
         validate_argument("keychain account", account)?;
         validate_secret(secret)?;
+        #[cfg(not(target_os = "macos"))]
+        if self.runner.uses_local_keychain_fallback() {
+            return local_keychain_set(&self.service, account, secret);
+        }
         self.runner.run(
             SECURITY,
             &strings(&[
@@ -398,6 +402,10 @@ impl<R: CommandRunner> MacKeychain<R> {
 
     pub fn get(&mut self, account: &str) -> Result<String, AppError> {
         validate_argument("keychain account", account)?;
+        #[cfg(not(target_os = "macos"))]
+        if self.runner.uses_local_keychain_fallback() {
+            return local_keychain_get(&self.service, account);
+        }
         self.runner
             .run(
                 SECURITY,
@@ -415,6 +423,10 @@ impl<R: CommandRunner> MacKeychain<R> {
 
     pub fn delete(&mut self, account: &str) -> Result<(), AppError> {
         validate_argument("keychain account", account)?;
+        #[cfg(not(target_os = "macos"))]
+        if self.runner.uses_local_keychain_fallback() {
+            return local_keychain_delete(&self.service, account);
+        }
         self.runner.run(
             SECURITY,
             &strings(&[
@@ -426,6 +438,192 @@ impl<R: CommandRunner> MacKeychain<R> {
             ]),
         )?;
         Ok(())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn local_keychain_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))
+        .filter(|value| !value.is_empty())
+    {
+        return PathBuf::from(dir).join("Verge").join("secrets");
+    }
+    #[cfg(not(windows))]
+    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
+        return PathBuf::from(dir).join("verge").join("secrets");
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|value| !value.is_empty())
+    {
+        return PathBuf::from(home)
+            .join(".config")
+            .join("verge")
+            .join("secrets");
+    }
+    std::env::temp_dir().join("verge-secrets")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn local_keychain_path(dir: &Path, service: &str, account: &str) -> PathBuf {
+    use sha2::{Digest as _, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(service.as_bytes());
+    hasher.update([0_u8]);
+    hasher.update(account.as_bytes());
+    dir.join(format!("{}.secret", hex::encode(hasher.finalize())))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn verify_secure_secret_dir(dir: &Path) -> Result<(), AppError> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(AppError::new(
+                ErrorCode::PermissionDenied,
+                "secret storage directory must not be a symlink",
+            ));
+        }
+    } else {
+        fs::create_dir_all(dir).map_err(platform_io_error)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(platform_io_error)?;
+        let meta = fs::symlink_metadata(dir).map_err(platform_io_error)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(AppError::new(
+                ErrorCode::PermissionDenied,
+                "secret storage directory must not be a symlink",
+            ));
+        }
+        if (meta.permissions().mode() & 0o077) != 0 {
+            return Err(AppError::new(
+                ErrorCode::PermissionDenied,
+                "secret storage directory permissions must be owner-only (0700)",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn reject_symlink_path(path: &Path) -> Result<(), AppError> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(AppError::new(
+            ErrorCode::PermissionDenied,
+            "secret storage file must not be a symlink",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn atomic_replace_file(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            existing_file_name: *const u16,
+            new_file_name: *const u16,
+            flags: u32,
+        ) -> i32;
+    }
+
+    let src: Vec<u16> = source
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let moved = unsafe {
+        MoveFileExW(
+            src.as_ptr(),
+            dst.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(all(not(target_os = "macos"), not(windows)))]
+fn atomic_replace_file(source: &Path, destination: &Path) -> io::Result<()> {
+    fs::rename(source, destination)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn local_keychain_set(service: &str, account: &str, secret: &str) -> Result<(), AppError> {
+    let dir = local_keychain_dir();
+    verify_secure_secret_dir(&dir)?;
+    let path = local_keychain_path(&dir, service, account);
+    reject_symlink_path(&path)?;
+    let mut nonce = [0_u8; 16];
+    getrandom::fill(&mut nonce).map_err(platform_error)?;
+    let temporary = dir.join(format!("{}.tmp", hex::encode(nonce)));
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let result = (|| -> io::Result<()> {
+        let mut file = options.open(&temporary)?;
+        file.write_all(secret.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        atomic_replace_file(&temporary, &path)
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temporary);
+        return Err(platform_io_error(error));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn local_keychain_get(service: &str, account: &str) -> Result<String, AppError> {
+    let dir = local_keychain_dir();
+    reject_symlink_path(&dir)?;
+    let path = local_keychain_path(&dir, service, account);
+    reject_symlink_path(&path)?;
+    let secret = fs::read_to_string(&path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            AppError::new(ErrorCode::NotFound, "keychain secret not found")
+        } else {
+            platform_io_error(error)
+        }
+    })?;
+    Ok(secret.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn local_keychain_delete(service: &str, account: &str) -> Result<(), AppError> {
+    let dir = local_keychain_dir();
+    reject_symlink_path(&dir)?;
+    let path = local_keychain_path(&dir, service, account);
+    reject_symlink_path(&path)?;
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(platform_io_error(error)),
     }
 }
 
@@ -474,6 +672,11 @@ fn strings(values: &[&str]) -> Vec<String> {
 
 pub trait CommandRunner {
     fn run(&mut self, program: &str, args: &[String]) -> Result<String, AppError>;
+
+    #[cfg(not(target_os = "macos"))]
+    fn uses_local_keychain_fallback(&self) -> bool {
+        false
+    }
 }
 
 /// Application-facing system proxy port. Platform implementations keep their
@@ -517,6 +720,11 @@ impl CommandRunner for ProcessRunner {
             ));
         }
         String::from_utf8(output.stdout).map_err(platform_error)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn uses_local_keychain_fallback(&self) -> bool {
+        true
     }
 }
 
@@ -1231,26 +1439,34 @@ impl<R: sysproxy::macos::CommandRunner> SystemProxyPlatform for MacSystemProxy<R
 #[cfg(not(target_os = "macos"))]
 pub struct MacSystemProxy<R> {
     _runner: R,
+    read_only: bool,
+    recovery_path: PathBuf,
 }
 
 #[cfg(not(target_os = "macos"))]
 impl MacSystemProxy<SystemProxyRunner> {
-    pub fn system(_recovery_path: impl Into<PathBuf>) -> Self {
+    pub fn system(recovery_path: impl Into<PathBuf>) -> Self {
         Self {
             _runner: SystemProxyRunner,
+            read_only: false,
+            recovery_path: recovery_path.into(),
         }
     }
 
     pub fn system_with_helper(
-        _recovery_path: impl Into<PathBuf>,
+        recovery_path: impl Into<PathBuf>,
         _helper_socket: impl Into<PathBuf>,
     ) -> Self {
         Self {
             _runner: SystemProxyRunner,
+            read_only: false,
+            recovery_path: recovery_path.into(),
         }
     }
 
-    pub fn set_read_only(&mut self) {}
+    pub fn set_read_only(&mut self) {
+        self.read_only = true;
+    }
 
     pub fn active_network_services(&mut self) -> Result<Vec<String>, AppError> {
         self.list_network_services()
@@ -1270,12 +1486,12 @@ impl MacSystemProxy<SystemProxyRunner> {
             .collect();
         Ok(SystemProxyState {
             services,
-            recovery_pending: false,
+            recovery_pending: self.recovery_pending(),
         })
     }
 
     pub fn recovery_pending(&self) -> bool {
-        false
+        !self.read_only && self.recovery_path.is_file()
     }
 
     pub fn list_network_services(&mut self) -> Result<Vec<String>, AppError> {
@@ -1297,18 +1513,33 @@ impl MacSystemProxy<SystemProxyRunner> {
         _services: &[String],
         _target: &SystemProxyTarget,
     ) -> Result<SystemProxyState, AppError> {
+        if self.read_only {
+            return Err(crate::identity::dev_restriction());
+        }
         Err(platform_error(
             "system proxy is not supported on this platform",
         ))
     }
 
     pub fn disable(&mut self, _services: &[String]) -> Result<SystemProxyState, AppError> {
+        if self.read_only {
+            return Err(crate::identity::dev_restriction());
+        }
         Err(platform_error(
             "system proxy is not supported on this platform",
         ))
     }
 
     pub fn recover_pending(&mut self) -> Result<SystemProxyState, AppError> {
+        if self.read_only {
+            return Err(crate::identity::dev_restriction());
+        }
+        if !self.recovery_path.is_file() {
+            return Err(AppError::new(
+                ErrorCode::NotFound,
+                "no pending system proxy recovery record",
+            ));
+        }
         Err(platform_error(
             "system proxy is not supported on this platform",
         ))
@@ -1776,6 +2007,35 @@ mod tests {
                 .unwrap()
                 .code,
             ErrorCode::InvalidInput
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn local_keychain_round_trips_and_deletes_secret() {
+        let mut nonce = [0_u8; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let account = format!("ci-test-{}", hex::encode(nonce));
+        let mut keychain = MacKeychain::new(ProcessRunner, "com.zzzgydi.verge.test").unwrap();
+        keychain.set(&account, "local-secret-value").unwrap();
+        assert_eq!(keychain.get(&account).unwrap(), "local-secret-value");
+        keychain.delete(&account).unwrap();
+        assert_eq!(
+            keychain.get(&account).unwrap_err().code,
+            ErrorCode::NotFound
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn non_macos_recover_pending_reports_not_found_when_record_missing() {
+        let dir = TestDir::new();
+        let recovery = dir.0.join("recovery.json");
+        let mut proxy = MacSystemProxy::system(&recovery);
+        assert!(!proxy.recovery_pending());
+        assert_eq!(
+            proxy.recover_pending().unwrap_err().code,
+            ErrorCode::NotFound
         );
     }
 

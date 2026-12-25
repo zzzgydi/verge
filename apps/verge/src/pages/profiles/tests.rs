@@ -795,7 +795,7 @@ fn profile_details_lock_edits_while_saving_and_unlock_after_failure(cx: &mut Tes
     let request = rx.try_recv().unwrap();
     while rx.try_recv().is_ok() {}
     click("profile-details-name", cx);
-    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_keystrokes("secondary-a");
     cx.simulate_input("Must not replace saved name");
     cx.run_until_parked();
     click("profile-details-save", cx);
@@ -827,7 +827,7 @@ fn profile_details_lock_edits_while_saving_and_unlock_after_failure(cx: &mut Tes
     });
     cx.run_until_parked();
     click("profile-details-name", cx);
-    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_keystrokes("secondary-a");
     cx.simulate_input("Revised name");
     cx.run_until_parked();
     cx.update(|_, cx| view.update(cx, |view, _| view.state.connection_notice = None));
