@@ -89,6 +89,20 @@ fn mihomo_download_fetcher() -> Result<ReqwestArtifactFetcher, AppError> {
     )
 }
 
+fn geo_download_fetcher(local_proxy: Option<String>) -> Result<ReqwestArtifactFetcher, AppError> {
+    ReqwestArtifactFetcher::with_local_proxy(
+        Duration::from_secs(60),
+        64 * 1024 * 1024,
+        [
+            "api.github.com".to_owned(),
+            "github.com".to_owned(),
+            "release-assets.githubusercontent.com".to_owned(),
+            "objects.githubusercontent.com".to_owned(),
+        ],
+        local_proxy,
+    )
+}
+
 #[derive(Clone)]
 struct BackendConfig {
     channel: crate::identity::AppChannel,
@@ -2168,17 +2182,7 @@ impl Backend {
         let directory = self.config.data_dir.join("mihomo");
         let (asset, _) = crate::application::geodata::geo_asset(kind, &directory)?;
         let staging = self.config.data_dir.join("updates/geodata");
-        let mut fetcher = ReqwestArtifactFetcher::new(
-            Duration::from_secs(60),
-            64 * 1024 * 1024,
-            [
-                "api.github.com",
-                "github.com",
-                "release-assets.githubusercontent.com",
-                "objects.githubusercontent.com",
-            ]
-            .map(str::to_owned),
-        )?;
+        let mut fetcher = geo_download_fetcher(self.local_proxy_url())?;
         let (candidate, digest) =
             crate::application::geodata::download_geo_candidate(&mut fetcher, asset, &staging)?;
         let result = self.apply_geo_candidate(kind, asset, &candidate, &digest);
@@ -2742,6 +2746,12 @@ impl Backend {
             system_proxy_socks_endpoint: socks_endpoint,
             system_proxy_unified,
         })
+    }
+
+    /// 当前运行中的本机 Mihomo 代理地址（用于优先走本机代理下载外部资产）。
+    fn local_proxy_url(&self) -> Option<String> {
+        self.engine.as_ref()?;
+        crate::network_test::resolve_local_proxy_url(self.runtime_settings_snapshot().as_ref())
     }
 }
 
@@ -3876,19 +3886,10 @@ fn handle_daemon_request(
             Ok((asset, _)) => {
                 backend.geo_job_running = true;
                 let staging = backend.config.data_dir.join("updates/geodata");
+                let local_proxy = backend.local_proxy_url();
                 let tx = event_tx.clone();
                 std::thread::spawn(move || {
-                    let result = ReqwestArtifactFetcher::new(
-                        Duration::from_secs(60),
-                        64 * 1024 * 1024,
-                        [
-                            "github.com",
-                            "release-assets.githubusercontent.com",
-                            "objects.githubusercontent.com",
-                        ]
-                        .map(str::to_owned),
-                    )
-                    .and_then(|mut fetcher| {
+                    let result = geo_download_fetcher(local_proxy).and_then(|mut fetcher| {
                         crate::application::geodata::download_geo_candidate(
                             &mut fetcher,
                             asset,

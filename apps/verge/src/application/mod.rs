@@ -1855,8 +1855,210 @@ fn reqwest_fetch_error(error: reqwest::Error) -> AppError {
     AppError::new(ErrorCode::CoreUnavailable, message)
 }
 
+const ARTIFACT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const ARTIFACT_RETRY_DELAY: Duration = Duration::from_millis(250);
+
 fn profile_fetch_error(error: impl fmt::Display) -> AppError {
-    AppError::new(ErrorCode::CoreUnavailable, error.to_string())
+    AppError::new(ErrorCode::StorageFailed, error.to_string())
+}
+
+fn artifact_http_status_error(host: Option<&str>, status: reqwest::StatusCode) -> AppError {
+    let status_text = match status.canonical_reason() {
+        Some(reason) if !reason.is_empty() => format!("HTTP {} {reason}", status.as_u16()),
+        _ => format!("HTTP {}", status.as_u16()),
+    };
+    let message = match host {
+        Some(host) => format!(
+            "download failed from {host} ({status_text}); check your network or proxy settings and retry"
+        ),
+        None => format!(
+            "download failed ({status_text}); check your network or proxy settings and retry"
+        ),
+    };
+    AppError::new(ErrorCode::PlatformFailed, message)
+}
+
+fn artifact_reqwest_error(error: reqwest::Error) -> AppError {
+    let host = error
+        .url()
+        .and_then(|url| url.host_str())
+        .map(str::to_owned);
+    let status = error.status();
+    let sanitized = error.without_url();
+    if sanitized.is_timeout() {
+        let message = match host {
+            Some(host) => format!("download timed out while contacting {host}"),
+            None => "download timed out".to_owned(),
+        };
+        return AppError::new(ErrorCode::RequestTimeout, message);
+    }
+    if let Some(status) = status {
+        return artifact_http_status_error(host.as_deref(), status);
+    }
+    let message = if sanitized.is_connect() {
+        match host {
+            Some(host) => format!(
+                "unable to reach {host} for download; check your network or proxy settings and retry"
+            ),
+            None => {
+                "unable to reach download server; check your network or proxy settings and retry"
+                    .to_owned()
+            }
+        }
+    } else if sanitized.is_redirect() {
+        format!("download redirect failed: {sanitized}")
+    } else {
+        match host {
+            Some(host) => format!(
+                "download failed from {host} ({sanitized}); check your network or proxy settings and retry"
+            ),
+            None => format!(
+                "download failed ({sanitized}); check your network or proxy settings and retry"
+            ),
+        }
+    };
+    AppError::new(ErrorCode::PlatformFailed, message)
+}
+
+fn artifact_io_error(error: std::io::Error) -> AppError {
+    if error.kind() == std::io::ErrorKind::TimedOut {
+        return AppError::new(
+            ErrorCode::RequestTimeout,
+            "download timed out while reading response body",
+        );
+    }
+    AppError::new(
+        ErrorCode::PlatformFailed,
+        format!(
+            "download interrupted while reading response ({}); check your network or proxy settings and retry",
+            error.kind()
+        ),
+    )
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ArtifactProxyMode {
+    LocalProxy(String),
+    SystemDefault,
+    Direct,
+}
+
+struct ArtifactFetchAttemptError {
+    error: AppError,
+    retryable: bool,
+    allow_fallback: bool,
+}
+
+fn build_artifact_client(
+    timeout: Duration,
+    allowed_hosts: &BTreeSet<String>,
+    proxy_mode: ArtifactProxyMode,
+) -> Result<reqwest::blocking::Client, AppError> {
+    let redirect_hosts = allowed_hosts.clone();
+    let mut builder = reqwest::blocking::Client::builder()
+        .connect_timeout(timeout.min(ARTIFACT_CONNECT_TIMEOUT))
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many artifact redirects");
+            }
+            let url = attempt.url();
+            if url.scheme() == "https"
+                && url
+                    .host_str()
+                    .is_some_and(|host| redirect_hosts.contains(host))
+                && url.username().is_empty()
+                && url.password().is_none()
+            {
+                attempt.follow()
+            } else {
+                attempt.error("artifact redirect left the HTTPS host allowlist")
+            }
+        }))
+        .user_agent("Verge/0.1 artifact-updater");
+    builder = match proxy_mode {
+        ArtifactProxyMode::LocalProxy(proxy_url) => {
+            let proxy = reqwest::Proxy::all(&proxy_url).map_err(|error| {
+                AppError::new(
+                    ErrorCode::InvalidInput,
+                    format!("invalid local proxy URL for artifact download: {error}"),
+                )
+            })?;
+            builder.proxy(proxy)
+        }
+        ArtifactProxyMode::SystemDefault => builder,
+        ArtifactProxyMode::Direct => builder.no_proxy(),
+    };
+    builder.build().map_err(|error| {
+        AppError::new(
+            ErrorCode::PlatformFailed,
+            format!("failed to initialize download HTTP client: {error}"),
+        )
+    })
+}
+
+fn fetch_artifact_once(
+    client: &reqwest::blocking::Client,
+    parsed: &reqwest::Url,
+    max_bytes: u64,
+) -> Result<Vec<u8>, ArtifactFetchAttemptError> {
+    let mut response = client.get(parsed.clone()).send().map_err(|error| {
+        let retryable = !error.is_builder() && !error.is_redirect();
+        ArtifactFetchAttemptError {
+            error: artifact_reqwest_error(error),
+            retryable,
+            allow_fallback: retryable,
+        }
+    })?;
+    let status = response.status();
+    if !status.is_success() {
+        let retryable = status.is_server_error()
+            || matches!(
+                status,
+                reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::TOO_MANY_REQUESTS
+            );
+        let allow_fallback =
+            retryable || status == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED;
+        return Err(ArtifactFetchAttemptError {
+            error: artifact_http_status_error(response.url().host_str(), status),
+            retryable,
+            allow_fallback,
+        });
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes)
+    {
+        return Err(ArtifactFetchAttemptError {
+            error: AppError::new(
+                ErrorCode::ValidationFailed,
+                "remote artifact exceeds the configured size limit",
+            ),
+            retryable: false,
+            allow_fallback: false,
+        });
+    }
+    let mut bytes = Vec::new();
+    response
+        .by_ref()
+        .take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| ArtifactFetchAttemptError {
+            error: artifact_io_error(error),
+            retryable: true,
+            allow_fallback: true,
+        })?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(ArtifactFetchAttemptError {
+            error: AppError::new(
+                ErrorCode::ValidationFailed,
+                "remote artifact exceeds the configured size limit",
+            ),
+            retryable: false,
+            allow_fallback: false,
+        });
+    }
+    Ok(bytes)
 }
 
 pub trait ArtifactFetcher {
@@ -1864,9 +2066,11 @@ pub trait ArtifactFetcher {
 }
 
 pub struct ReqwestArtifactFetcher {
-    client: reqwest::blocking::Client,
+    primary: reqwest::blocking::Client,
+    fallback: Option<reqwest::blocking::Client>,
     max_bytes: u64,
     allowed_hosts: BTreeSet<String>,
+    retry_delay: Duration,
 }
 
 impl ReqwestArtifactFetcher {
@@ -1874,6 +2078,15 @@ impl ReqwestArtifactFetcher {
         timeout: Duration,
         max_bytes: u64,
         allowed_hosts: impl IntoIterator<Item = String>,
+    ) -> Result<Self, AppError> {
+        Self::with_local_proxy(timeout, max_bytes, allowed_hosts, None)
+    }
+
+    pub fn with_local_proxy(
+        timeout: Duration,
+        max_bytes: u64,
+        allowed_hosts: impl IntoIterator<Item = String>,
+        local_proxy: Option<String>,
     ) -> Result<Self, AppError> {
         let allowed_hosts = allowed_hosts.into_iter().collect::<BTreeSet<_>>();
         if timeout.is_zero() || max_bytes == 0 || allowed_hosts.is_empty() {
@@ -1891,38 +2104,48 @@ impl ReqwestArtifactFetcher {
                 "artifact host allowlist contains an invalid host",
             ));
         }
-        let redirect_hosts = allowed_hosts.clone();
-        let client = reqwest::blocking::Client::builder()
-            .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                if attempt.previous().len() >= 5 {
-                    return attempt.error("too many artifact redirects");
-                }
-                let url = attempt.url();
-                if url.scheme() == "https"
-                    && url
-                        .host_str()
-                        .is_some_and(|host| redirect_hosts.contains(host))
-                    && url.username().is_empty()
-                    && url.password().is_none()
-                {
-                    attempt.follow()
-                } else {
-                    attempt.error("artifact redirect left the HTTPS host allowlist")
-                }
-            }))
-            .user_agent("Verge/0.1 artifact-updater")
-            .build()
-            .map_err(profile_fetch_error)?;
+        let local_proxy = local_proxy
+            .map(|proxy| proxy.trim().to_owned())
+            .filter(|proxy| !proxy.is_empty());
+        let primary_mode = match local_proxy {
+            Some(proxy_url) => ArtifactProxyMode::LocalProxy(proxy_url),
+            None => ArtifactProxyMode::SystemDefault,
+        };
+        let primary = build_artifact_client(timeout, &allowed_hosts, primary_mode)?;
+        let fallback = Some(build_artifact_client(
+            timeout,
+            &allowed_hosts,
+            ArtifactProxyMode::Direct,
+        )?);
         Ok(Self {
-            client,
+            primary,
+            fallback,
             max_bytes,
             allowed_hosts,
+            retry_delay: ARTIFACT_RETRY_DELAY,
+        })
+    }
+
+    #[cfg(test)]
+    fn direct_for_test(
+        timeout: Duration,
+        max_bytes: u64,
+        allowed_hosts: impl IntoIterator<Item = String>,
+    ) -> Result<Self, AppError> {
+        let allowed_hosts = allowed_hosts.into_iter().collect::<BTreeSet<_>>();
+        let primary = build_artifact_client(timeout, &allowed_hosts, ArtifactProxyMode::Direct)?;
+        Ok(Self {
+            primary,
+            fallback: None,
+            max_bytes,
+            allowed_hosts,
+            retry_delay: Duration::ZERO,
         })
     }
 
     fn validate_url(&self, url: &str) -> Result<reqwest::Url, AppError> {
-        let parsed = reqwest::Url::parse(url).map_err(profile_fetch_error)?;
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|_| AppError::new(ErrorCode::InvalidInput, "invalid artifact URL"))?;
         let host = parsed
             .host_str()
             .ok_or_else(|| AppError::new(ErrorCode::InvalidInput, "artifact URL has no host"))?;
@@ -1940,39 +2163,39 @@ impl ReqwestArtifactFetcher {
         }
         Ok(parsed)
     }
+
+    fn fetch_url(&self, parsed: &reqwest::Url) -> Result<Vec<u8>, AppError> {
+        let err = match fetch_artifact_once(&self.primary, parsed, self.max_bytes) {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) => err,
+        };
+        let last_err = if err.retryable {
+            if !self.retry_delay.is_zero() {
+                thread::sleep(self.retry_delay);
+            }
+            match fetch_artifact_once(&self.primary, parsed, self.max_bytes) {
+                Ok(bytes) => return Ok(bytes),
+                Err(retry_err) => retry_err,
+            }
+        } else {
+            err
+        };
+        if last_err.allow_fallback
+            && let Some(fallback) = &self.fallback
+        {
+            match fetch_artifact_once(fallback, parsed, self.max_bytes) {
+                Ok(bytes) => return Ok(bytes),
+                Err(fallback_err) => return Err(fallback_err.error),
+            }
+        }
+        Err(last_err.error)
+    }
 }
 
 impl ArtifactFetcher for ReqwestArtifactFetcher {
     fn fetch(&mut self, url: &str) -> Result<Vec<u8>, AppError> {
         let parsed = self.validate_url(url)?;
-        let mut response = self
-            .client
-            .get(parsed)
-            .send()
-            .and_then(reqwest::blocking::Response::error_for_status)
-            .map_err(profile_fetch_error)?;
-        if response
-            .content_length()
-            .is_some_and(|length| length > self.max_bytes)
-        {
-            return Err(AppError::new(
-                ErrorCode::ValidationFailed,
-                "remote artifact exceeds the configured size limit",
-            ));
-        }
-        let mut bytes = Vec::new();
-        response
-            .by_ref()
-            .take(self.max_bytes + 1)
-            .read_to_end(&mut bytes)
-            .map_err(profile_fetch_error)?;
-        if bytes.len() as u64 > self.max_bytes {
-            return Err(AppError::new(
-                ErrorCode::ValidationFailed,
-                "remote artifact exceeds the configured size limit",
-            ));
-        }
-        Ok(bytes)
+        self.fetch_url(&parsed)
     }
 }
 
@@ -3209,6 +3432,109 @@ mod tests {
                 ErrorCode::InvalidInput
             );
         }
+    }
+
+    #[test]
+    fn artifact_fetcher_classifies_network_and_http_errors_without_core_unavailable() {
+        let fetcher = ReqwestArtifactFetcher::direct_for_test(
+            Duration::from_secs(2),
+            1024,
+            ["github.com".to_owned()],
+        )
+        .unwrap();
+
+        let unused_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = unused_listener.local_addr().unwrap();
+        drop(unused_listener);
+        let closed_url = reqwest::Url::parse(&format!("http://{closed_addr}/geoip.dat")).unwrap();
+        let err = fetcher.fetch_url(&closed_url).unwrap_err();
+        assert_ne!(err.code, ErrorCode::CoreUnavailable);
+        assert_eq!(err.code, ErrorCode::PlatformFailed);
+
+        let (not_found_url, _) = serve_custom_response("404 Not Found", "", b"missing".to_vec());
+        let parsed = reqwest::Url::parse(&not_found_url).unwrap();
+        let err = fetcher.fetch_url(&parsed).unwrap_err();
+        assert_ne!(err.code, ErrorCode::CoreUnavailable);
+        assert_eq!(err.code, ErrorCode::PlatformFailed);
+        assert!(err.message.contains("HTTP 404"));
+
+        let invalid_proxy = ReqwestArtifactFetcher::with_local_proxy(
+            Duration::from_secs(2),
+            1024,
+            ["github.com".to_owned()],
+            Some("://bad-proxy".to_owned()),
+        );
+        assert_eq!(invalid_proxy.err().unwrap().code, ErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn artifact_fetcher_retries_transient_error_and_falls_back_from_dead_proxy() {
+        // 1) Transient 502 on first attempt succeeds on retry.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            for (status, body) in [
+                ("502 Bad Gateway", b"retry".as_slice()),
+                ("200 OK", b"geo-ok".as_slice()),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = [0_u8; 4096];
+                let _ = stream.read(&mut req);
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(header.as_bytes()).unwrap();
+                stream.write_all(body).unwrap();
+            }
+        });
+        let fetcher = ReqwestArtifactFetcher::direct_for_test(
+            Duration::from_secs(2),
+            1024,
+            ["github.com".to_owned()],
+        )
+        .unwrap();
+        let parsed = reqwest::Url::parse(&format!("http://{address}/geoip.dat")).unwrap();
+        assert_eq!(fetcher.fetch_url(&parsed).unwrap(), b"geo-ok");
+        handle.join().unwrap();
+
+        // 2) Dead local proxy falls back cleanly to direct connection.
+        let dead_proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_proxy_addr = dead_proxy_listener.local_addr().unwrap();
+        drop(dead_proxy_listener);
+        let (direct_url, _) = serve_custom_response("200 OK", "", b"geo-direct".to_vec());
+        let mut fallback_fetcher = ReqwestArtifactFetcher::with_local_proxy(
+            Duration::from_secs(2),
+            1024,
+            ["github.com".to_owned()],
+            Some(format!("http://{dead_proxy_addr}")),
+        )
+        .unwrap();
+        fallback_fetcher.retry_delay = Duration::ZERO;
+        let parsed = reqwest::Url::parse(&direct_url).unwrap();
+        assert_eq!(fallback_fetcher.fetch_url(&parsed).unwrap(), b"geo-direct");
+
+        // 3) Working local proxy is tried first before direct.
+        let dead_origin_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_origin_addr = dead_origin_listener.local_addr().unwrap();
+        drop(dead_origin_listener);
+        let (proxy_url, rx) = serve_custom_response("200 OK", "", b"geo-via-proxy".to_vec());
+        let proxy_base = proxy_url.trim_end_matches("/profile.yaml").to_owned();
+        let mut proxy_fetcher = ReqwestArtifactFetcher::with_local_proxy(
+            Duration::from_secs(2),
+            1024,
+            ["github.com".to_owned()],
+            Some(proxy_base),
+        )
+        .unwrap();
+        proxy_fetcher.retry_delay = Duration::ZERO;
+        let origin_url =
+            reqwest::Url::parse(&format!("http://{dead_origin_addr}/geoip.dat")).unwrap();
+        assert_eq!(
+            proxy_fetcher.fetch_url(&origin_url).unwrap(),
+            b"geo-via-proxy"
+        );
+        assert!(rx.recv().unwrap().contains("/geoip.dat"));
     }
 
     #[test]

@@ -481,6 +481,7 @@ pub fn run() {
     });
     application.run(|cx| {
         gpui_kit::init(cx);
+        configure_notification_layer(cx);
         sync_system_reduce_motion(cx);
         set_app_menus(Lang::En, cx);
         cx.bind_keys([
@@ -996,6 +997,21 @@ fn notification_for(lang: Lang, response: &UiResponse) -> Option<(&'static str, 
     }
 }
 
+/// Symmetric top-right inset aligned with the outer 8px window frame (`WINDOW_INSET`)
+/// plus 4px breathing room inside the floating content pane so toasts nestle neatly in the
+/// upper-right corner rather than sinking below the topbar over page section headers.
+const NOTIFICATION_EDGE_INSET: f32 = crate::appearance::metrics::WINDOW_INSET + 4.;
+
+fn notification_margins() -> gpui_kit::base::Edges<Pixels> {
+    gpui_kit::base::Edges::all(px(NOTIFICATION_EDGE_INSET))
+}
+
+fn configure_notification_layer(cx: &mut App) {
+    let notification = &mut gpui_kit::component::theme::Theme::global_mut(cx).notification;
+    notification.placement = Anchor::TopRight;
+    notification.margins = notification_margins();
+}
+
 /// 错误 toast 附带的恢复指引，按错误码给出下一步。
 fn recovery_hint(lang: Lang, error: &crate::domain::AppError) -> Option<&'static str> {
     use crate::domain::ErrorCode;
@@ -1013,13 +1029,16 @@ fn recovery_hint(lang: Lang, error: &crate::domain::AppError) -> Option<&'static
     Some(tr(lang, key))
 }
 
+fn toast_error_message(lang: Lang, error: &crate::domain::AppError) -> String {
+    i18n::fmt_toast_error(lang, &error.message, recovery_hint(lang, error))
+}
+
 /// 应用内 toast：结果不可见的写操作成功给成功提示（自动隐藏），失败给错误提示并附恢复指引（不自动隐藏）。
 /// 结果在界面上直接可见的操作（切换模式、切换节点、开关网络设置等）不再弹成功 toast。
 fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
     let ok = |message: &'static str| Notification::success(message);
     let fail = |error: &crate::domain::AppError| {
-        let message = i18n::fmt_toast_error(lang, &error.message, recovery_hint(lang, error));
-        Notification::error(message).autohide(false)
+        Notification::error(toast_error_message(lang, error)).autohide(false)
     };
     match response {
         UiResponse::Profile { request, result } => {
@@ -1231,11 +1250,18 @@ fn sync_system_reduce_motion(_cx: &mut App) {}
 
 #[cfg(test)]
 mod tests {
-    use super::toast_for;
-    use crate::domain::{
-        AppCommand, AppCommandOutput, AppCommandResult, AppError, ErrorCode, HelperStatus,
+    use gpui_kit::component::theme::{Theme, ThemeMode};
+    use gpui_kit::{Anchor, TestAppContext, px};
+
+    use super::{
+        configure_notification_layer, notification_margins, recovery_hint, toast_error_message,
+        toast_for,
     };
-    use crate::i18n::Lang;
+    use crate::domain::{
+        AppCommand, AppCommandOutput, AppCommandResult, AppError, ErrorCode, GeoDataKind,
+        HelperStatus,
+    };
+    use crate::i18n::{Lang, tr};
     use crate::ui::UiResponse;
 
     #[test]
@@ -1268,5 +1294,61 @@ mod tests {
             )),
         };
         assert!(toast_for(Lang::ZhCn, &failed).is_some());
+    }
+
+    #[test]
+    fn geo_update_download_error_toast_omits_core_unavailable_hint() {
+        let network_error = AppError::new(
+            ErrorCode::PlatformFailed,
+            "unable to reach github.com for download; check your network or proxy settings and retry",
+        );
+        assert_eq!(recovery_hint(Lang::ZhCn, &network_error), None);
+        assert_eq!(recovery_hint(Lang::En, &network_error), None);
+        let zh_message = toast_error_message(Lang::ZhCn, &network_error);
+        let en_message = toast_error_message(Lang::En, &network_error);
+        assert!(!zh_message.contains(tr(Lang::ZhCn, "hint.core_unavailable")));
+        assert!(!en_message.contains(tr(Lang::En, "hint.core_unavailable")));
+        assert!(!zh_message.contains("无法连接 Mihomo"));
+
+        let failed = UiResponse::Profile {
+            request: AppCommand::UpdateGeoData {
+                kind: GeoDataKind::GeoIp,
+            },
+            result: Err(network_error),
+        };
+        assert!(toast_for(Lang::ZhCn, &failed).is_some());
+        assert!(toast_for(Lang::En, &failed).is_some());
+
+        let timeout_error = AppError::new(
+            ErrorCode::RequestTimeout,
+            "download timed out while contacting github.com",
+        );
+        assert_eq!(
+            recovery_hint(Lang::ZhCn, &timeout_error),
+            Some(tr(Lang::ZhCn, "hint.request_timeout"))
+        );
+        assert!(!toast_error_message(Lang::ZhCn, &timeout_error).contains("无法连接 Mihomo"));
+    }
+
+    #[gpui_kit::test]
+    fn notification_layer_uses_symmetric_top_right_margins_across_theme_changes(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            configure_notification_layer(cx);
+            let expected = notification_margins();
+            assert_eq!(expected.top, px(12.));
+            assert_eq!(expected.right, px(12.));
+            assert_eq!(expected.top, expected.right);
+
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                Theme::change(mode, None, cx);
+                crate::appearance::apply(mode, cx);
+                let notification = &Theme::global(cx).notification;
+                assert_eq!(notification.placement, Anchor::TopRight);
+                assert_eq!(notification.margins, expected);
+            }
+        });
     }
 }
