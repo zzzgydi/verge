@@ -1,7 +1,6 @@
 mod flows;
 pub(crate) mod routing;
 mod rules;
-mod scope;
 #[cfg(test)]
 mod tests;
 
@@ -47,11 +46,10 @@ pub(crate) const MAX_STORAGE_MB: u32 = 10_240;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum MitmTab {
+    Routing,
     #[default]
     Flows,
-    Routing,
     Rules,
-    Scope,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1286,6 +1284,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
     let active_tab = view.mitm_page.read(cx).active_tab;
 
     let body = match active_tab {
+        MitmTab::Routing => routing::render(view, cx),
         MitmTab::Flows => {
             if running {
                 flows::render(view, cx)
@@ -1293,7 +1292,6 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
                 render_stopped_flows(view, cx)
             }
         }
-        MitmTab::Routing => routing::render(view, cx),
         MitmTab::Rules => {
             if running {
                 rules::render(view, cx)
@@ -1301,7 +1299,6 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
                 render_stopped_rules(view, cx)
             }
         }
-        MitmTab::Scope => scope::render(view, cx),
     };
 
     v_flex()
@@ -1330,12 +1327,7 @@ fn render_topbar(
     window: &mut Window,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
-    const TABS: [MitmTab; 4] = [
-        MitmTab::Flows,
-        MitmTab::Routing,
-        MitmTab::Rules,
-        MitmTab::Scope,
-    ];
+    const TABS: [MitmTab; 3] = [MitmTab::Routing, MitmTab::Flows, MitmTab::Rules];
     let lang = view.lang();
     let tap_status = &view.state.tap_status;
     let running = tap_status.running;
@@ -1343,57 +1335,18 @@ fn render_topbar(
     let page_state = view.mitm_page.read(cx);
     let current_tab = page_state.active_tab;
     let paused = page_state.is_paused(tap_status);
-    let flow_count = page_state.flows.len();
 
-    let status_badge = if running {
-        let port_label = tap_status
-            .proxy_addr
-            .as_deref()
-            .and_then(|addr| addr.rsplit(':').next())
-            .map(|port| format!(":{port}"))
-            .unwrap_or_default();
-        let label = if paused {
-            tr(lang, "mitm.status.paused").to_owned()
-        } else if !port_label.is_empty() {
-            i18n::fmt(
-                lang,
-                "mitm.status.running_port_count",
-                &[("port", &port_label), ("count", &flow_count.to_string())],
-            )
+    let (status_color, status_label) = if running {
+        if paused {
+            (cx.theme().warning, tr(lang, "mitm.status.paused"))
         } else {
-            tr(lang, "mitm.status.running").to_owned()
-        };
-        let color = if paused {
-            cx.theme().warning
-        } else {
-            cx.theme().success
-        };
-        status_pill(color, label, cx).into_any_element()
+            (cx.theme().success, tr(lang, "mitm.status.running"))
+        }
     } else {
-        div()
-            .flex_shrink_0()
-            .whitespace_nowrap()
-            .px_2p5()
-            .h(px(22.))
-            .rounded_full()
-            .bg(cx.theme().muted)
-            .border_1()
-            .border_color(cx.theme().border)
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .text_xs()
-            .font_medium()
-            .text_color(cx.theme().muted_foreground)
-            .child(
-                div()
-                    .size(px(6.))
-                    .rounded_full()
-                    .bg(cx.theme().muted_foreground.opacity(0.6)),
-            )
-            .child(tr(lang, "mitm.status.stopped"))
-            .into_any_element()
+        (cx.theme().muted_foreground, tr(lang, "mitm.status.stopped"))
     };
+    let status_badge =
+        status_pill(status_color, status_label, cx).debug_selector(|| "mitm-status-badge".into());
 
     let tabs = h_flex()
         .id("mitm-tab-group")
@@ -1409,10 +1362,9 @@ fn render_topbar(
         .children(TABS.map(|tab| {
             let active = current_tab == tab;
             let (id, label) = match tab {
-                MitmTab::Flows => ("mitm-tab-flows", tr(lang, "mitm.tab.flows")),
                 MitmTab::Routing => ("mitm-tab-routing", tr(lang, "mitm.tab.routing")),
+                MitmTab::Flows => ("mitm-tab-flows", tr(lang, "mitm.tab.flows")),
                 MitmTab::Rules => ("mitm-tab-rules", tr(lang, "mitm.tab.rules")),
-                MitmTab::Scope => ("mitm-tab-scope", tr(lang, "mitm.tab.scope")),
             };
             Button::new(id)
                 .debug_selector(move || id.into())
@@ -1525,6 +1477,20 @@ fn render_topbar(
                 .flex_shrink_0()
                 .items_center()
                 .gap_2()
+                .child(
+                    Button::new("mitm-open-settings")
+                        .debug_selector(|| "mitm-open-settings".into())
+                        .ghost()
+                        .small()
+                        .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                        .icon(IconName::Settings2)
+                        .accessibility_label(tr(lang, "mitm.action.settings"))
+                        .tooltip(tr(lang, "mitm.action.settings"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_mitm_settings(cx);
+                        })),
+                )
                 .when(running, |row| {
                     row.child(
                         Button::new("mitm-pause-toggle")
@@ -1792,19 +1758,16 @@ fn render_stopped_flows(view: &MainView, cx: &mut Context<MainView>) -> AnyEleme
                                         })),
                                 )
                                 .child(
-                                    Button::new("mitm-idle-scope")
-                                        .debug_selector(|| "mitm-idle-scope".into())
+                                    Button::new("mitm-idle-settings")
+                                        .debug_selector(|| "mitm-idle-settings".into())
                                         .outline()
                                         .small()
                                         .h(px(metrics::CONTROL))
                                         .px_3()
                                         .icon(IconName::Settings2)
-                                        .label(tr(lang, "mitm.tab.scope"))
+                                        .label(tr(lang, "mitm.action.settings"))
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.mitm_page.update(cx, |page, cx| {
-                                                page.active_tab = MitmTab::Scope;
-                                                cx.notify();
-                                            });
+                                            this.open_mitm_settings(cx);
                                         })),
                                 ),
                         ),
@@ -1869,7 +1832,7 @@ pub(super) fn section_bar(cx: &App) -> Div {
         .font_semibold()
 }
 
-pub(super) fn semantic_pill(label: impl Into<SharedString>, color: Hsla, cx: &App) -> Div {
+pub(crate) fn semantic_pill(label: impl Into<SharedString>, color: Hsla, cx: &App) -> Div {
     let dark = cx.theme().is_dark();
     div()
         .flex_shrink_0()
@@ -1937,7 +1900,7 @@ pub(super) fn ca_trust_badge_key(
     }
 }
 
-pub(super) fn ca_trust_badge(
+pub(crate) fn ca_trust_badge(
     lang: Lang,
     ca_trusted: Option<bool>,
     ca_cert_path: Option<&str>,

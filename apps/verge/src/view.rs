@@ -1397,6 +1397,11 @@ impl MainView {
         self.navigate(Page::Settings, cx);
     }
 
+    /// 深链直达「设置 → 抓包」。
+    pub fn open_mitm_settings(&mut self, cx: &mut Context<Self>) {
+        self.navigate_to_settings_category(pages::settings::SettingsCategory::Mitm, cx);
+    }
+
     pub(crate) fn restore_root_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle.focus(window, cx);
     }
@@ -1452,6 +1457,9 @@ impl MainView {
             Page::Rules => self.dispatch(UiAction::RefreshRules, cx),
             Page::Settings => {
                 self.dispatch(UiAction::RefreshSettings, cx);
+                if self.settings_category == pages::settings::SettingsCategory::Mitm {
+                    self.dispatch(UiAction::RefreshTapStatus, cx);
+                }
             }
             Page::Logs => {
                 self.dispatch(UiAction::RefreshLogSettings, cx);

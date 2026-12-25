@@ -5814,7 +5814,7 @@ fn settings_s1_full_bleed_rail_search_narrow_and_corner_mask(cx: &mut TestAppCon
     assert!((corner_mask.top() - pane.top()).abs() <= px(2.));
     assert!((corner_mask.bottom() - pane.bottom()).abs() <= px(2.));
 
-    // 2) Left navigation rail renders 7 pure entries with no secondary group headers or badges.
+    // 2) Left navigation rail renders 8 pure entries with no secondary group headers or badges.
     let rail = cx
         .debug_bounds("settings-nav-rail")
         .expect("desktop settings shows left navigation rail");
@@ -5826,6 +5826,7 @@ fn settings_s1_full_bleed_rail_search_narrow_and_corner_mask(cx: &mut TestAppCon
         "settings-category-ts.title",
         "settings-category-settings.group.automation",
         "settings-category-settings.group.mcp",
+        "settings-category-settings.group.mitm",
         "settings-category-settings.group.app_update",
         "settings-category-settings.group.system",
     ];

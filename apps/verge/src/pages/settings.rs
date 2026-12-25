@@ -2,6 +2,7 @@ mod actions;
 mod automation;
 mod components;
 pub(crate) mod mcp;
+pub(crate) mod mitm;
 pub(crate) mod network;
 mod system_proxy;
 pub(crate) mod tailscale;
@@ -89,11 +90,12 @@ pub enum SettingsCategory {
     Tailscale,
     Automation,
     Mcp,
+    Mitm,
     Updates,
     System,
 }
 
-const CATEGORIES: [(SettingsCategory, &str, &str, KubaiLineIcon); 7] = [
+const CATEGORIES: [(SettingsCategory, &str, &str, KubaiLineIcon); 8] = [
     (
         SettingsCategory::General,
         "settings.group.general",
@@ -123,6 +125,12 @@ const CATEGORIES: [(SettingsCategory, &str, &str, KubaiLineIcon); 7] = [
         "settings.group.mcp",
         "settings.nav.mcp",
         KubaiLineIcon::Bot,
+    ),
+    (
+        SettingsCategory::Mitm,
+        "settings.group.mitm",
+        "settings.nav.mitm",
+        KubaiLineIcon::Inspect,
     ),
     (
         SettingsCategory::Updates,
@@ -179,7 +187,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
     let search_active = search.is_active();
 
     let sections: Vec<SettingsSection> = if search_active {
-        let mut all = Vec::with_capacity(12);
+        let mut all = Vec::with_capacity(14);
         all.push(build_general_section(view, &settings, dev, lang, cx));
         all.push(network::render(view, cx));
         all.extend(tailscale::render(view, &search, cx));
@@ -191,6 +199,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
             cx,
         ));
         all.extend(mcp::render(view, &search, cx));
+        all.extend(mitm::render(view, &search, cx));
         all.push(build_core_section(view, lang, cx));
         all.push(build_app_update_section(view, app_version, dev, lang, cx));
         all.push(build_system_section(
@@ -214,6 +223,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
                 automation::render(view, &settings, &network_scene_status, lang, cx)
             }
             SettingsCategory::Mcp => mcp::render(view, &search, cx),
+            SettingsCategory::Mitm => mitm::render(view, &search, cx),
             SettingsCategory::Updates => vec![
                 build_core_section(view, lang, cx),
                 build_app_update_section(view, app_version, dev, lang, cx),
@@ -447,6 +457,8 @@ fn render_nav_rail(
                     this.clear_settings_search(window, cx);
                     if category == SettingsCategory::Mcp {
                         this.dispatch(UiAction::LoadMcpSnapshot, cx);
+                    } else if category == SettingsCategory::Mitm {
+                        this.dispatch(UiAction::RefreshTapStatus, cx);
                     }
                     this.kubai_icons.update(cx, |icons, cx| {
                         icons.trigger_play(slot, icon, cx);
@@ -508,9 +520,9 @@ fn render_nav_strip(
         .w_full()
         .flex_shrink_0()
         .overflow_x_scroll()
-        .px(px(16.))
+        .px(px(12.))
         .py(px(6.))
-        .gap(px(4.))
+        .gap(px(2.))
         .items_center()
         .border_b_1()
         .border_color(hairline)
@@ -533,7 +545,7 @@ fn render_nav_strip(
                 .ghost()
                 .small()
                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                .px(px(10.))
+                .px(px(7.))
                 .rounded(px(6.))
                 .border_1()
                 .border_color(gpui_kit::transparent_black())
@@ -558,18 +570,18 @@ fn render_nav_strip(
                 .child(
                     h_flex()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(px(4.))
                         .child(kubai_line_icon(
                             view.kubai_icons.clone(),
                             slot,
                             icon,
-                            px(15.),
+                            px(14.),
                             icon_color,
                         ))
                         .child(
                             div()
                                 .whitespace_nowrap()
-                                .text_size(px(13.))
+                                .text_size(px(12.5))
                                 .child(tr(lang, label_key)),
                         ),
                 )
@@ -578,6 +590,8 @@ fn render_nav_strip(
                     this.clear_settings_search(window, cx);
                     if category == SettingsCategory::Mcp {
                         this.dispatch(UiAction::LoadMcpSnapshot, cx);
+                    } else if category == SettingsCategory::Mitm {
+                        this.dispatch(UiAction::RefreshTapStatus, cx);
                     }
                     this.kubai_icons.update(cx, |icons, cx| {
                         icons.trigger_play(slot, icon, cx);
