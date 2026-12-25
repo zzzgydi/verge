@@ -598,11 +598,6 @@ fn render_master_pane(
                 .get(&Some(id.clone()))
                 .copied()
                 .unwrap_or(false);
-            let rules_count = if is_active && !view.state.rules.is_empty() {
-                Some(view.state.rules.len())
-            } else {
-                None
-            };
             let updated_text = format::updated_at(lang, profile.updated_at);
             let selector = format!("profile-row-{}", id.as_str());
 
@@ -682,13 +677,6 @@ fn render_master_pane(
                                     .child(source_label)
                                     .child("·")
                                     .child(updated_text)
-                                    .when_some(rules_count, |meta, count| {
-                                        meta.child("·").child(i18n::fmt(
-                                            lang,
-                                            "profiles.rules_count",
-                                            &[("count", &count.to_string())],
-                                        ))
-                                    })
                                     .when(script_on, |meta| meta.child(tag_pill("JS", true, cx)))
                                     .when(profile.consecutive_failures > 0, |meta| {
                                         meta.child(
@@ -1389,11 +1377,11 @@ fn render_profile_overview(
                 )))
                 .debug_selector(|| "profile-source-value".into())
                 .min_w_0()
-                .max_w(px(300.))
+                .max_w(px(210.))
                 .text_sm()
                 .truncate()
                 .text_right()
-                .text_color(cx.theme().foreground)
+                .text_color(cx.theme().muted_foreground)
                 .tooltip(move |window, cx| Tooltip::new(source_tip.clone()).build(window, cx))
                 .child(source_display)
                 .into_any_element();
@@ -1420,21 +1408,19 @@ fn render_profile_overview(
                 .truncate()
                 .text_right()
                 .text_sm()
-                .text_color(cx.theme().foreground)
+                .text_color(cx.theme().muted_foreground)
                 .child(tr(lang, "profiles.source.local_cfg"))
                 .into_any_element(),
             None,
         ),
     };
-    let updated_value = match profile.next_update_at {
-        Some(next) if next > 0 => format!(
-            "{} · {} {}",
-            format::updated_at(lang, profile.updated_at),
-            tr(lang, "profiles.policy.next"),
-            format::updated_at(lang, next)
-        ),
-        _ => format::updated_at(lang, profile.updated_at),
-    };
+    let updated_value = format::updated_at(lang, profile.updated_at);
+    let next_update_value = profile
+        .next_update_at
+        .filter(|&next| {
+            remote && matches!(profile.update_policy, UpdatePolicy::Interval { .. }) && next > 0
+        })
+        .map(|next| format::updated_at(lang, next));
     let interval_value = match profile.update_policy {
         UpdatePolicy::Manual => tr(lang, "profiles.policy.manual").to_owned(),
         UpdatePolicy::Interval { seconds } => format::interval(lang, seconds),
@@ -1510,13 +1496,31 @@ fn render_profile_overview(
                 .text_right()
                 .text_sm()
                 .font_features(appearance::tabular_nums())
-                .text_color(cx.theme().foreground)
+                .text_color(cx.theme().muted_foreground)
                 .child(updated_value)
                 .into_any_element(),
             None,
             hairline,
             cx,
         ))
+        .when_some(next_update_value, |list, next_value| {
+            list.child(property_row(
+                "profile-prop-next-update",
+                tr(lang, "profiles.next_update"),
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_right()
+                    .text_sm()
+                    .font_features(appearance::tabular_nums())
+                    .text_color(cx.theme().muted_foreground)
+                    .child(next_value)
+                    .into_any_element(),
+                None,
+                hairline,
+                cx,
+            ))
+        })
         .child(property_row(
             "profile-prop-interval",
             tr(lang, "profiles.prop.interval"),
@@ -1526,7 +1530,7 @@ fn render_profile_overview(
                 .text_right()
                 .text_sm()
                 .font_features(appearance::tabular_nums())
-                .text_color(cx.theme().foreground)
+                .text_color(cx.theme().muted_foreground)
                 .child(interval_value)
                 .into_any_element(),
             remote.then(|| {
@@ -1557,7 +1561,7 @@ fn render_profile_overview(
                 .text_right()
                 .text_sm()
                 .font_features(appearance::tabular_nums())
-                .text_color(cx.theme().foreground)
+                .text_color(cx.theme().muted_foreground)
                 .child(scale_value)
                 .into_any_element(),
             None,
@@ -1708,7 +1712,8 @@ fn property_row(
     h_flex()
         .debug_selector(move || selector.into())
         .w_full()
-        .py(px(11.))
+        .min_h(px(48.))
+        .py(px(14.))
         .gap_4()
         .items_center()
         .justify_between()
@@ -1716,10 +1721,11 @@ fn property_row(
         .border_color(hairline.opacity(0.65))
         .child(
             div()
-                .w(px(120.))
+                .min_w(px(120.))
                 .flex_shrink_0()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
+                .text_sm()
+                .font_medium()
+                .text_color(cx.theme().foreground)
                 .child(label),
         )
         .child(

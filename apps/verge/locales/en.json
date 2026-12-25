@@ -281,6 +281,7 @@
   "profiles.move_down": "Move down",
   "profiles.move_up": "Move up",
   "profiles.never_updated": "Not updated yet",
+  "profiles.next_update": "Next Update",
   "profiles.policy.failures": "consecutive failures",
   "profiles.policy.manual": "Manual update",
   "profiles.policy.next": "next update",

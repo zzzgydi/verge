@@ -281,6 +281,7 @@
   "profiles.move_down": "下移",
   "profiles.move_up": "上移",
   "profiles.never_updated": "尚未更新",
+  "profiles.next_update": "下次更新",
   "profiles.policy.failures": "连续失败",
   "profiles.policy.manual": "手动更新",
   "profiles.policy.next": "下次更新",

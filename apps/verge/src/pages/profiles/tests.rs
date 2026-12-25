@@ -2076,21 +2076,56 @@ fn profile_overview_reorders_properties_aligns_headers_and_copies_source(cx: &mu
     assert!((list_hdr.size.height - global_hdr.size.height).abs() <= gpui_kit::px(0.5));
     assert!((global_hdr.size.height - gpui_kit::px(32.)).abs() <= gpui_kit::px(0.5));
 
-    // Property table puts Profile ID first, followed by Source, Last updated, Interval, Scale.
+    // Active profile left-rail subtitle stays clean without appending a rules count suffix.
+    let active_row_without_rules = cx.debug_bounds("profile-row-sub_remote").unwrap();
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.rules = (0..698)
+                .map(|_| crate::domain::RuleEntry {
+                    kind: "DOMAIN".into(),
+                    payload: "example.invalid".into(),
+                    proxy: "DIRECT".into(),
+                    size: 0,
+                })
+                .collect();
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let active_row_with_rules = cx.debug_bounds("profile-row-sub_remote").unwrap();
+    assert!(
+        (active_row_with_rules.size.height - active_row_without_rules.size.height).abs()
+            <= gpui_kit::px(0.5)
+    );
+
+    // Property table puts Profile ID first, followed by Source, Last updated, Next update,
+    // Interval, and Scale, with comfortable >=48px row height.
     let id_row = cx.debug_bounds("profile-prop-id").unwrap();
     let source_row = cx.debug_bounds("profile-prop-source").unwrap();
     let updated_row = cx.debug_bounds("profile-prop-updated").unwrap();
+    let next_update_row = cx.debug_bounds("profile-prop-next-update").unwrap();
     let interval_row = cx.debug_bounds("profile-prop-interval").unwrap();
     let scale_row = cx.debug_bounds("profile-prop-scale").unwrap();
     assert!(id_row.top() < source_row.top());
     assert!(source_row.top() < updated_row.top());
-    assert!(updated_row.top() < interval_row.top());
+    assert!(updated_row.top() < next_update_row.top());
+    assert!(next_update_row.top() < interval_row.top());
     assert!(interval_row.top() < scale_row.top());
+    for row in [
+        id_row,
+        source_row,
+        updated_row,
+        next_update_row,
+        interval_row,
+        scale_row,
+    ] {
+        assert!(row.size.height >= gpui_kit::px(47.5));
+    }
 
     // Remote source URL is compactly capped and paired with a right-aligned 28px copy icon button.
     let source_val = cx.debug_bounds("profile-source-value").unwrap();
     let copy_btn = cx.debug_bounds("copy-profile-source").unwrap();
-    assert!(source_val.size.width <= gpui_kit::px(300.5));
+    assert!(source_val.size.width <= gpui_kit::px(210.5));
     assert!((copy_btn.size.width - gpui_kit::px(28.)).abs() <= gpui_kit::px(1.));
     assert!((copy_btn.size.height - gpui_kit::px(28.)).abs() <= gpui_kit::px(1.));
     assert!(source_val.right() <= copy_btn.left());
@@ -2105,7 +2140,18 @@ fn profile_overview_reorders_properties_aligns_headers_and_copies_source(cx: &mu
         );
     });
 
-    // Local profiles omit the subscription copy button.
+    // Remote manual-update profiles omit the standalone next-update row.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.profiles[0].update_policy = UpdatePolicy::Manual;
+            v.state.profiles[0].next_update_at = Some(1_700_003_600);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("profile-prop-next-update").is_none());
+
+    // Local profiles omit both the subscription copy button and the next-update row.
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
             v.select_profile_inspect(local_id.clone(), cx);
@@ -2113,4 +2159,5 @@ fn profile_overview_reorders_properties_aligns_headers_and_copies_source(cx: &mu
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("copy-profile-source").is_none());
+    assert!(cx.debug_bounds("profile-prop-next-update").is_none());
 }
