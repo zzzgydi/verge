@@ -884,6 +884,13 @@ fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
             Err(error) if !matches!(request, SystemProxyCommand::GetState) => Some(fail(error)),
             Err(_) => None,
         },
+        UiResponse::Tap { request, result } => match result {
+            Ok(_) => None,
+            Err(error) if !matches!(request, crate::tap::TapCommand::GetStatus) => {
+                Some(fail(error))
+            }
+            Err(_) => None,
+        },
         UiResponse::Realtime(_) => None,
         UiResponse::Optimization { .. } => None,
     }

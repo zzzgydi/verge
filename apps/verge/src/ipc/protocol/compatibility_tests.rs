@@ -216,6 +216,10 @@ fn welcome_handles_optional_capabilities_and_unknown_additions() {
         *initial.application_settings.settings.system_proxy,
         crate::domain::SystemProxySettings::default()
     );
+    assert_eq!(
+        initial.application_settings.settings.tap,
+        crate::domain::TapCaptureConfig::default()
+    );
     let mut future = old;
     future["Welcome"]["initial"]["capabilities"] = json!(["future_unknown_capability"]);
     let ClientMessage::Welcome { initial, .. } = serde_json::from_value(future).unwrap() else {
@@ -235,4 +239,16 @@ fn system_proxy_set_enabled_requires_a_value() {
         SystemProxyCommand::SetEnabled { enabled: true }
     ));
     assert!(serde_json::from_value::<SystemProxyCommand>(json!({"type": "set_enabled"})).is_err());
+}
+
+#[test]
+fn application_settings_without_tap_defaults_cleanly() {
+    let legacy = json!({
+        "theme": "dark",
+        "language": "zh-CN",
+        "log_limit": 500
+    });
+    let decoded: crate::domain::ApplicationSettings = serde_json::from_value(legacy).unwrap();
+    assert_eq!(decoded.tap, crate::domain::TapCaptureConfig::default());
+    decoded.validate().unwrap();
 }

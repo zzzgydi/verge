@@ -5,7 +5,7 @@ pub(super) enum Origin {
     Tray(u64),
     Ipc {
         conn_id: u64,
-        envelope: UiRequestEnvelope,
+        envelope: Box<UiRequestEnvelope>,
     },
 }
 
@@ -435,9 +435,10 @@ mod tests {
             UiRequest::SystemProxy(SystemProxyCommand::RecoverPending),
             1,
         ) {
-            DaemonEvent::Ipc(IpcServerEvent::Request { conn_id, envelope }) => {
-                Origin::Ipc { conn_id, envelope }
-            }
+            DaemonEvent::Ipc(IpcServerEvent::Request { conn_id, envelope }) => Origin::Ipc {
+                conn_id,
+                envelope: Box::new(envelope),
+            },
             _ => unreachable!(),
         };
         let socket = super::super::tests::temp_socket_dir()

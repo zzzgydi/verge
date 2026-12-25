@@ -35,12 +35,12 @@ use super::{
         McpProxiesOutput, McpRevertChangeOutput, McpRevertFailoverOutput, McpRulesOutput,
         McpSelectFastestProxyOutput, McpSelectProxyOutput, McpSetModeOutput, McpSetScriptOutput,
         McpStatusOutput, McpSwitchProfileOutput, McpSystemProxyOutput, McpTailRemoteTarget,
-        McpTailscaleStatusOutput, McpUpdateAppSettingsInput, McpUpdateAppSettingsOutput,
-        McpUpdateAutomationInput, McpUpdateAutomationOutput, McpUpdateGeoDataOutput,
-        McpUpdateNetworkSettingsInput, McpUpdateNetworkSettingsOutput, McpUpdateProfileMetaOutput,
-        McpUpdateProfileOutput, McpUpdateProfileYamlOutput, McpUpdateSystemProxyInput,
-        McpUpdateSystemProxyOutput, McpUpdateTailscaleSettingsInput,
-        McpUpdateTailscaleSettingsOutput,
+        McpTailscaleStatusOutput, McpTapFlowSummary, McpTapFlowsOutput, McpTapStatusOutput,
+        McpUpdateAppSettingsInput, McpUpdateAppSettingsOutput, McpUpdateAutomationInput,
+        McpUpdateAutomationOutput, McpUpdateGeoDataOutput, McpUpdateNetworkSettingsInput,
+        McpUpdateNetworkSettingsOutput, McpUpdateProfileMetaOutput, McpUpdateProfileOutput,
+        McpUpdateProfileYamlOutput, McpUpdateSystemProxyInput, McpUpdateSystemProxyOutput,
+        McpUpdateTailscaleSettingsInput, McpUpdateTailscaleSettingsOutput,
     },
     state::{AuthContext, McpSharedState},
 };
@@ -476,6 +476,40 @@ struct UpdateGeoDataArgs {
     confirmed: Option<bool>,
 }
 
+const DEFAULT_TAP_FLOWS_LIMIT: usize = 50;
+const MAX_TAP_FLOWS_LIMIT: usize = 100;
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TapListFlowsArgs {
+    /// Maximum number of flows to return (default 50, range 1..=100).
+    limit: Option<usize>,
+    /// Pagination cursor from a previous `next_cursor`.
+    cursor: Option<i64>,
+    /// Optional host substring filter.
+    host: Option<String>,
+    /// Optional flow kind filter: `"errors"`, `"matched"`, `"sse"`, or `"api"`.
+    kind: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TapGetFlowArgs {
+    /// Flow ID returned by `tap_list_flows` or `tap_search_flows`.
+    id: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TapSearchFlowsArgs {
+    /// Non-empty host substring to match against captured flows.
+    host: String,
+    /// Maximum number of flows to return (default 50, range 1..=100).
+    limit: Option<usize>,
+    /// Pagination cursor from a previous `next_cursor`.
+    cursor: Option<i64>,
+}
+
 fn read_annotations(title: &str, open_world: bool) -> ToolAnnotations {
     ToolAnnotations::with_title(title)
         .read_only(true)
@@ -800,6 +834,34 @@ fn build_tools() -> Vec<Tool> {
         )
         .with_output_schema::<McpUpdateGeoDataOutput>()
         .annotate(write_annotations("Update GeoData", true, true, true)),
+        Tool::new(
+            "tap_status",
+            "Read-only MitM capture status (`running`, `paused`, `proxy_addr`, `ca_trusted`, `capture_count`, `commit_seq`, `scope_mode`). Returns `running: false` when stopped and never auto-starts verge-tapd.",
+            schema_for_type::<EmptyArgs>(),
+        )
+        .with_output_schema::<McpTapStatusOutput>()
+        .annotate(read_annotations("MitM Capture Status", false)),
+        Tool::new(
+            "tap_list_flows",
+            "List sanitized MitM captured flow metadata (no raw headers, query parameters, or request/response bodies). Fails with conflict when MitM capture is not running.",
+            schema_for_type::<TapListFlowsArgs>(),
+        )
+        .with_output_schema::<McpTapFlowsOutput>()
+        .annotate(read_annotations("MitM List Flows", false)),
+        Tool::new(
+            "tap_get_flow",
+            "Get sanitized metadata and safe public media type for a single MitM captured flow by ID (no raw cookies, headers, query parameters, or bodies).",
+            schema_for_type::<TapGetFlowArgs>(),
+        )
+        .with_output_schema::<McpTapFlowSummary>()
+        .annotate(read_annotations("MitM Get Flow", false)),
+        Tool::new(
+            "tap_search_flows",
+            "Search sanitized MitM captured flow metadata by host substring (no raw headers, query parameters, or bodies).",
+            schema_for_type::<TapSearchFlowsArgs>(),
+        )
+        .with_output_schema::<McpTapFlowsOutput>()
+        .annotate(read_annotations("MitM Search Flows", false)),
     ]
 }
 
@@ -1811,11 +1873,119 @@ impl VergeMcpHandler {
                 let summary = out.summary.clone();
                 Ok((to_json_value(out)?, summary))
             }
+            "tap_status" => {
+                let _: EmptyArgs = parse_args(args)?;
+                let out = self.backend.tap_status().await?;
+                let summary = if out.running {
+                    format!(
+                        "MitM capture running (flows={}, commit_seq={})",
+                        out.capture_count, out.commit_seq
+                    )
+                } else {
+                    "MitM capture is not running".into()
+                };
+                Ok((to_json_value(out)?, summary))
+            }
+            "tap_list_flows" => {
+                let parsed: TapListFlowsArgs = parse_args(args)?;
+                let limit = validate_tap_limit(parsed.limit)?;
+                validate_tap_cursor(parsed.cursor)?;
+                let host = parsed
+                    .host
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty());
+                let kind = validate_tap_kind(parsed.kind)?;
+                let has_filter = host.is_some() || kind.is_some();
+                let out = self
+                    .backend
+                    .tap_list_flows(limit, parsed.cursor, host, kind)
+                    .await?;
+                let count = out.flows.len();
+                let summary = if has_filter {
+                    format!("Listed {count} MitM flows (filtered)")
+                } else {
+                    format!("Listed {count} MitM flows")
+                };
+                Ok((to_json_value(out)?, summary))
+            }
+            "tap_get_flow" => {
+                let parsed: TapGetFlowArgs = parse_args(args)?;
+                if parsed.id <= 0 {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "flow id must be a positive integer",
+                    ));
+                }
+                let out = self.backend.tap_get_flow(parsed.id).await?;
+                let summary = format!("Loaded MitM flow #{}", out.id);
+                Ok((to_json_value(out)?, summary))
+            }
+            "tap_search_flows" => {
+                let parsed: TapSearchFlowsArgs = parse_args(args)?;
+                let host = parsed.host.trim().to_owned();
+                if host.is_empty() {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "host must be non-empty",
+                    ));
+                }
+                let limit = validate_tap_limit(parsed.limit)?;
+                validate_tap_cursor(parsed.cursor)?;
+                let out = self
+                    .backend
+                    .tap_search_flows(host, limit, parsed.cursor)
+                    .await?;
+                let count = out.flows.len();
+                Ok((
+                    to_json_value(out)?,
+                    format!("Searched MitM flows ({count} matched, host filter applied)"),
+                ))
+            }
             other => Err(AppError::new(
                 ErrorCode::InvalidInput,
                 format!("unknown tool: {other}"),
             )),
         }
+    }
+}
+
+fn validate_tap_limit(limit: Option<usize>) -> Result<usize, AppError> {
+    let value = limit.unwrap_or(DEFAULT_TAP_FLOWS_LIMIT);
+    if !(1..=MAX_TAP_FLOWS_LIMIT).contains(&value) {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!("limit must be between 1 and {MAX_TAP_FLOWS_LIMIT}"),
+        ));
+    }
+    Ok(value)
+}
+
+fn validate_tap_cursor(cursor: Option<i64>) -> Result<(), AppError> {
+    if let Some(value) = cursor
+        && value < 0
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "cursor must be non-negative",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_tap_kind(kind: Option<String>) -> Result<Option<String>, AppError> {
+    let Some(raw) = kind else {
+        return Ok(None);
+    };
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Ok(None);
+    }
+    match normalized.as_str() {
+        "errors" | "matched" | "sse" | "api" => Ok(Some(normalized)),
+        _ => Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "kind must be one of: errors, matched, sse, api",
+        )),
     }
 }
 

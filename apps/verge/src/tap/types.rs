@@ -1,0 +1,498 @@
+use std::collections::{BTreeMap, HashSet};
+
+use crate::domain::{AppError, ErrorCode};
+use serde::{Deserialize, Deserializer, Serialize};
+
+pub const TAP_PROXY_NAME: &str = "Verge-Tap";
+pub const TAP_RETURN_LISTENER_NAME: &str = "verge-tap-return";
+pub const TAP_LOCAL_HOST: &str = "tap.local";
+
+pub const TAP_STORAGE_MIN_MB: u32 = 16;
+pub const TAP_STORAGE_MAX_MB: u32 = 10_240;
+pub const TAP_STORAGE_DEFAULT_MB: u32 = 256;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TapScopeMode {
+    #[default]
+    Targeted,
+    AllHttp,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TapCaptureConfig {
+    pub scope_mode: TapScopeMode,
+    pub domains: Vec<String>,
+    pub processes: Vec<String>,
+    pub bypass_hosts: Vec<String>,
+    pub block_quic: bool,
+    pub storage_mb: u32,
+}
+
+impl Default for TapCaptureConfig {
+    fn default() -> Self {
+        Self {
+            scope_mode: TapScopeMode::Targeted,
+            domains: Vec::new(),
+            processes: Vec::new(),
+            bypass_hosts: Vec::new(),
+            block_quic: true,
+            storage_mb: TAP_STORAGE_DEFAULT_MB,
+        }
+    }
+}
+
+impl TapCaptureConfig {
+    pub fn normalized(&self) -> Self {
+        Self {
+            scope_mode: self.scope_mode,
+            domains: normalize_entries(&self.domains),
+            processes: normalize_entries(&self.processes),
+            bypass_hosts: normalize_entries(&self.bypass_hosts),
+            block_quic: self.block_quic,
+            storage_mb: self.storage_mb,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), AppError> {
+        if !(TAP_STORAGE_MIN_MB..=TAP_STORAGE_MAX_MB).contains(&self.storage_mb) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "tap storage_mb must be between {TAP_STORAGE_MIN_MB} and {TAP_STORAGE_MAX_MB}"
+                ),
+            ));
+        }
+        for entry in &self.domains {
+            validate_host_entry(entry, "domain")?;
+        }
+        for entry in &self.processes {
+            validate_rule_token(entry, "process")?;
+        }
+        for entry in &self.bypass_hosts {
+            validate_host_entry(entry, "bypass_host")?;
+        }
+        Ok(())
+    }
+}
+
+fn normalize_entries(entries: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::new();
+    for entry in entries {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_owned()) {
+            normalized.push(trimmed.to_owned());
+        }
+    }
+    normalized
+}
+
+fn validate_rule_token(raw: &str, kind: &str) -> Result<(), AppError> {
+    if raw
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, ',' | '(' | ')'))
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!("invalid {kind} entry: contains disallowed Mihomo rule characters"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_host_entry(raw: &str, kind: &str) -> Result<(), AppError> {
+    validate_rule_token(raw, kind)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!("invalid {kind} entry {trimmed:?}: whitespace is not allowed"),
+        ));
+    }
+    let core = trimmed
+        .strip_prefix("*.")
+        .or_else(|| trimmed.strip_prefix('.'))
+        .unwrap_or(trimmed);
+    if core.is_empty()
+        || core.starts_with('.')
+        || core.ends_with('.')
+        || core.contains("..")
+        || core.contains('*')
+        || core.contains('/')
+        || core.contains(':')
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!("invalid {kind} entry {trimmed:?}"),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TapRuntimeInjection {
+    pub tap_proxy_port: u16,
+    pub return_port: u16,
+    pub config: TapCaptureConfig,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TapSessionStatus {
+    pub running: bool,
+    pub paused: bool,
+    pub binary_available: bool,
+    pub binary_path: Option<String>,
+    pub proxy_addr: Option<String>,
+    pub api_addr: Option<String>,
+    pub return_port: Option<u16>,
+    pub ui_token: Option<String>,
+    pub ca_cert_path: Option<String>,
+    pub ca_trusted: Option<bool>,
+    pub cert_download_url: Option<String>,
+    pub version: Option<String>,
+    pub pid: Option<u32>,
+    pub last_error: Option<String>,
+    pub config: TapCaptureConfig,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TapCommand {
+    GetStatus,
+    Start { config: TapCaptureConfig },
+    Stop,
+    UpdateConfig { config: TapCaptureConfig },
+    InstallCaCert,
+    ExportCaCert { destination: String },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TapCommandOutput {
+    Status(Box<TapSessionStatus>),
+    Exported { path: String },
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TapReadyMessage {
+    pub r#type: String,
+    pub version: String,
+    pub pid: u32,
+    pub proxy_addr: String,
+    pub api_addr: String,
+    pub ca_cert_path: String,
+    pub ui_token: String,
+    pub mcp_token: String,
+    pub upstream: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TapStatusResponse {
+    pub running: bool,
+    pub paused: bool,
+    pub capture_count: i64,
+    pub commit_seq: i64,
+    pub dropped_flows: i64,
+    pub storage_errors: i64,
+    pub cert_download_url: String,
+    pub proxy_addr: String,
+    pub api_addr: String,
+    pub ca_cert_path: String,
+    pub upstream: String,
+    pub upstream_kind: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TapRuleHit {
+    pub group: String,
+    pub action: String,
+    pub line: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TapFlowSummary {
+    pub id: i64,
+    pub commit_seq: i64,
+    pub method: String,
+    pub scheme: String,
+    pub host: String,
+    pub path: String,
+    pub status: i32,
+    pub protocol: String,
+    pub content_type: String,
+    pub req_size: i64,
+    pub res_size: i64,
+    pub duration_ms: i64,
+    pub is_websocket: bool,
+    pub ws_frame_count: i64,
+    pub is_sse: bool,
+    pub sse_event_count: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub matched_rules: Vec<TapRuleHit>,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TapFlowsPage {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub flows: Vec<TapFlowSummary>,
+    pub next_cursor: Option<i64>,
+    pub commit_seq: i64,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TapBodyRef {
+    pub captured_size: i64,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TapSseEvent {
+    pub truncated: bool,
+    pub offset_ms: i64,
+    pub event: String,
+    pub id: Option<String>,
+    pub data: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TapFlowDetail {
+    #[serde(flatten)]
+    pub summary: TapFlowSummary,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub request_headers: BTreeMap<String, Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub response_headers: BTreeMap<String, Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub request_trailers: BTreeMap<String, Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub response_trailers: BTreeMap<String, Vec<String>>,
+    pub upstream_protocol: Option<String>,
+    pub headers_ms: i64,
+    pub error: Option<String>,
+    pub sse_truncated: bool,
+    pub ws_truncated: bool,
+    pub capture_active: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub sse_events: Vec<TapSseEvent>,
+    pub request_body: TapBodyRef,
+    pub response_body: TapBodyRef,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TapBodyChunk {
+    pub data: String,
+    pub encoding: String,
+    pub offset: i64,
+    pub next_offset: i64,
+    pub has_more: bool,
+    pub truncated: bool,
+    pub decode_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TapWsFrame {
+    pub seq: i64,
+    pub direction: String,
+    pub opcode: String,
+    pub size: i64,
+    pub offset_ms: i64,
+    pub payload_preview: String,
+    pub encoding: String,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TapWsFramesPage {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub frames: Vec<TapWsFrame>,
+    pub next_after_seq: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TapRuleGroup {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub source: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TapBreakpointRule {
+    pub id: String,
+    pub pattern: String,
+    pub stage: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TapRuleset {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub groups: Vec<TapRuleGroup>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub values: BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub breakpoints: Vec<TapBreakpointRule>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TapPendingBreakpoint {
+    pub id: String,
+    pub stage: String,
+    pub method: String,
+    pub url: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub headers: BTreeMap<String, Vec<String>>,
+    pub body: Option<String>,
+    pub status: i32,
+    pub body_editable: bool,
+    pub deadline: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TapBreakpointEdit {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headers: Option<BTreeMap<String, Vec<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<i32>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TapComposeRequest {
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headers: Option<BTreeMap<String, Vec<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TapComposeResponse {
+    pub flow_id: i64,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TapSettingsPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bypass_hosts: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_mb: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TapCertificateInfo {
+    pub path: String,
+    pub proxy_addr: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub lan_addrs: Vec<String>,
+    pub lan_enabled: bool,
+    pub lan_addr: Option<String>,
+    pub cert_download_url: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TapFlowFilter {
+    pub host: Option<String>,
+    pub path: Option<String>,
+    pub method: Option<String>,
+    pub status: Option<u16>,
+    pub keyword: Option<String>,
+    pub kind: Option<String>,
+    pub limit: Option<usize>,
+    pub cursor: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TapLiveUpdate {
+    pub commit_seq: i64,
+    pub flow_id: i64,
+    pub count: i64,
+    pub total: i64,
+    pub truncated: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub events: Vec<TapSseEvent>,
+    pub last_frame_seq: Option<i64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TapStreamEvent {
+    Flow(TapFlowSummary),
+    Sse(TapLiveUpdate),
+    Ws(TapLiveUpdate),
+    Cursor { commit_seq: i64 },
+    Reset { commit_seq: i64 },
+    Breakpoints { pending_count: usize },
+}
+
+pub fn merge_flows(
+    existing: &mut Vec<TapFlowSummary>,
+    incoming: impl IntoIterator<Item = TapFlowSummary>,
+    max_items: usize,
+) {
+    let mut by_id: BTreeMap<i64, TapFlowSummary> = BTreeMap::new();
+    for flow in existing.drain(..) {
+        match by_id.get(&flow.id) {
+            Some(current) if current.commit_seq > flow.commit_seq => {}
+            _ => {
+                by_id.insert(flow.id, flow);
+            }
+        }
+    }
+    for flow in incoming {
+        match by_id.get(&flow.id) {
+            Some(current) if current.commit_seq > flow.commit_seq => {}
+            _ => {
+                by_id.insert(flow.id, flow);
+            }
+        }
+    }
+    *existing = by_id.into_values().rev().take(max_items).collect();
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}

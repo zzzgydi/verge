@@ -18,6 +18,7 @@ pub mod optimization;
 mod pages;
 pub mod platform;
 pub mod script;
+pub mod tap;
 pub mod ui;
 mod view;
 

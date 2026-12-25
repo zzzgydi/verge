@@ -883,6 +883,47 @@ pub struct McpUpdateGeoDataOutput {
     pub summary: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpTapStatusOutput {
+    pub running: bool,
+    pub paused: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_addr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ca_trusted: Option<bool>,
+    pub capture_count: i64,
+    pub commit_seq: i64,
+    pub scope_mode: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpTapFlowSummary {
+    pub id: i64,
+    pub commit_seq: i64,
+    pub method: String,
+    pub scheme: String,
+    pub host: String,
+    pub status: i32,
+    pub protocol: String,
+    pub content_type: String,
+    pub req_size: i64,
+    pub res_size: i64,
+    pub duration_ms: i64,
+    pub is_sse: bool,
+    pub sse_event_count: i64,
+    pub is_websocket: bool,
+    pub ws_frame_count: i64,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpTapFlowsOutput {
+    pub flows: Vec<McpTapFlowSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<i64>,
+    pub commit_seq: i64,
+}
+
 pub trait McpBackend: Send + Sync + 'static {
     fn status(&self) -> BoxFutureResult<McpStatusOutput>;
     fn proxies(&self) -> BoxFutureResult<McpProxiesOutput>;
@@ -1059,6 +1100,140 @@ pub trait McpBackend: Send + Sync + 'static {
         kind: String,
         confirmed: bool,
     ) -> BoxFutureResult<McpUpdateGeoDataOutput>;
+    fn tap_status(&self) -> BoxFutureResult<McpTapStatusOutput> {
+        Box::pin(async {
+            Ok(McpTapStatusOutput {
+                running: false,
+                paused: false,
+                proxy_addr: None,
+                ca_trusted: None,
+                capture_count: 0,
+                commit_seq: 0,
+                scope_mode: "targeted".into(),
+            })
+        })
+    }
+    fn tap_list_flows(
+        &self,
+        _limit: usize,
+        _cursor: Option<i64>,
+        _host: Option<String>,
+        _kind: Option<String>,
+    ) -> BoxFutureResult<McpTapFlowsOutput> {
+        Box::pin(async {
+            Err(AppError::new(
+                crate::domain::ErrorCode::Conflict,
+                "MitM capture is not running",
+            ))
+        })
+    }
+    fn tap_get_flow(&self, _id: i64) -> BoxFutureResult<McpTapFlowSummary> {
+        Box::pin(async {
+            Err(AppError::new(
+                crate::domain::ErrorCode::Conflict,
+                "MitM capture is not running",
+            ))
+        })
+    }
+    fn tap_search_flows(
+        &self,
+        _host: String,
+        _limit: usize,
+        _cursor: Option<i64>,
+    ) -> BoxFutureResult<McpTapFlowsOutput> {
+        Box::pin(async {
+            Err(AppError::new(
+                crate::domain::ErrorCode::Conflict,
+                "MitM capture is not running",
+            ))
+        })
+    }
+}
+
+pub fn sanitize_tap_content_type(raw: &str) -> String {
+    let main = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match main.as_str() {
+        "application/json"
+        | "application/xml"
+        | "application/octet-stream"
+        | "application/x-www-form-urlencoded"
+        | "multipart/form-data"
+        | "text/plain"
+        | "text/html"
+        | "text/css"
+        | "text/event-stream"
+        | "text/javascript"
+        | "application/javascript"
+        | "image/png"
+        | "image/jpeg"
+        | "image/webp"
+        | "image/gif"
+        | "image/svg+xml"
+        | "application/grpc"
+        | "application/protobuf" => main,
+        _ => String::new(),
+    }
+}
+
+fn sanitize_tap_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_userinfo = trimmed.rsplit('@').next().unwrap_or(trimmed);
+    let authority = without_userinfo.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.starts_with('[') {
+        if let Some(end) = authority.find(']') {
+            return authority[..=end].to_ascii_lowercase();
+        }
+        return String::new();
+    }
+    authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn sanitize_tap_method(raw: &str) -> String {
+    let upper = raw.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "TRACE" | "CONNECT" => {
+            upper
+        }
+        _ => "OTHER".into(),
+    }
+}
+
+fn sanitize_tap_scheme(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "http" | "https" | "ws" | "wss" => lower,
+        _ => String::new(),
+    }
+}
+
+pub fn sanitize_tap_flow_summary(flow: &crate::tap::TapFlowSummary) -> McpTapFlowSummary {
+    McpTapFlowSummary {
+        id: flow.id,
+        commit_seq: flow.commit_seq,
+        method: sanitize_tap_method(&flow.method),
+        scheme: sanitize_tap_scheme(&flow.scheme),
+        host: sanitize_tap_host(&flow.host),
+        status: flow.status,
+        protocol: flow.protocol.trim().chars().take(32).collect(),
+        content_type: sanitize_tap_content_type(&flow.content_type),
+        req_size: flow.req_size,
+        res_size: flow.res_size,
+        duration_ms: flow.duration_ms,
+        is_sse: flow.is_sse,
+        sse_event_count: flow.sse_event_count,
+        is_websocket: flow.is_websocket,
+        ws_frame_count: flow.ws_frame_count,
+        created_at: flow.created_at.clone(),
+    }
 }
 
 pub fn summarize_report_for_mcp(
@@ -1182,5 +1357,62 @@ pub fn build_rules_summary(rules: &[crate::domain::RuleEntry]) -> McpRulesSummar
         by_type: type_buckets,
         by_target: target_buckets,
         top_rules,
+    }
+}
+
+#[cfg(test)]
+mod tap_sanitize_tests {
+    use super::*;
+    use crate::tap::{TapFlowSummary, TapRuleHit};
+
+    #[test]
+    fn sanitize_tap_flow_strips_secrets_and_parameters() {
+        let raw = TapFlowSummary {
+            id: 42,
+            commit_seq: 99,
+            method: "post".into(),
+            scheme: "HTTPS".into(),
+            host: "secret:pass@API.Example.com:443/v1?token=abc".into(),
+            path: "/v1/chat?api_key=sk-secret".into(),
+            status: 200,
+            protocol: "HTTP/2.0".into(),
+            content_type: "Application/JSON; charset=utf-8; boundary=secret".into(),
+            req_size: 120,
+            res_size: 512,
+            duration_ms: 85,
+            is_websocket: false,
+            ws_frame_count: 0,
+            is_sse: true,
+            sse_event_count: 7,
+            matched_rules: vec![TapRuleHit {
+                group: "default".into(),
+                action: "resHeaders://x-secret=1".into(),
+                line: Some(1),
+            }],
+            created_at: "2026-12-25T00:00:00Z".into(),
+        };
+        let sanitized = sanitize_tap_flow_summary(&raw);
+        assert_eq!(sanitized.id, 42);
+        assert_eq!(sanitized.commit_seq, 99);
+        assert_eq!(sanitized.method, "POST");
+        assert_eq!(sanitized.scheme, "https");
+        assert_eq!(sanitized.host, "api.example.com");
+        assert_eq!(sanitized.content_type, "application/json");
+        assert!(sanitized.is_sse);
+        assert_eq!(sanitized.sse_event_count, 7);
+        let encoded = serde_json::to_string(&sanitized).unwrap();
+        assert!(!encoded.contains("sk-secret"));
+        assert!(!encoded.contains("boundary=secret"));
+        assert!(!encoded.contains("secret:pass"));
+        assert!(!encoded.contains("x-secret"));
+    }
+
+    #[test]
+    fn sanitize_tap_content_type_rejects_unknown_types() {
+        assert_eq!(
+            sanitize_tap_content_type("text/event-stream; charset=utf-8"),
+            "text/event-stream"
+        );
+        assert_eq!(sanitize_tap_content_type("application/x-custom-secret"), "");
     }
 }

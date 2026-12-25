@@ -41,12 +41,14 @@ use crate::{
         McpSelectFastestProxyOutput, McpSelectProxyOutput, McpSetModeOutput, McpSetScriptOutput,
         McpStatusOutput, McpSwitchProfileOutput, McpSystemProxyOutput, McpSystemProxyServiceStatus,
         McpSystemProxySettingsSummary, McpSystemProxyStateSummary, McpTailRemoteTarget,
-        McpTailscaleSettingsSummary, McpTailscaleStatusOutput, McpUpdateAppSettingsInput,
+        McpTailscaleSettingsSummary, McpTailscaleStatusOutput, McpTapFlowSummary,
+        McpTapFlowsOutput, McpTapStatusOutput, McpUpdateAppSettingsInput,
         McpUpdateAppSettingsOutput, McpUpdateAutomationInput, McpUpdateAutomationOutput,
         McpUpdateGeoDataOutput, McpUpdateNetworkSettingsInput, McpUpdateNetworkSettingsOutput,
         McpUpdateProfileMetaOutput, McpUpdateProfileOutput, McpUpdateProfileYamlOutput,
         McpUpdateSystemProxyInput, McpUpdateSystemProxyOutput, McpUpdateTailscaleSettingsInput,
-        McpUpdateTailscaleSettingsOutput, build_rules_summary, summarize_report_for_mcp,
+        McpUpdateTailscaleSettingsOutput, build_rules_summary, sanitize_tap_flow_summary,
+        summarize_report_for_mcp,
     },
     mcp::state::AuthContext,
     mcp::undo::McpUndoPayload,
@@ -260,6 +262,24 @@ pub(super) enum DaemonMcpTask {
         kind: String,
         confirmed: bool,
         reply: oneshot::Sender<Result<McpUpdateGeoDataOutput, AppError>>,
+    },
+    TapStatus(oneshot::Sender<Result<McpTapStatusOutput, AppError>>),
+    TapListFlows {
+        limit: usize,
+        cursor: Option<i64>,
+        host: Option<String>,
+        kind: Option<String>,
+        reply: oneshot::Sender<Result<McpTapFlowsOutput, AppError>>,
+    },
+    TapGetFlow {
+        id: i64,
+        reply: oneshot::Sender<Result<McpTapFlowSummary, AppError>>,
+    },
+    TapSearchFlows {
+        host: String,
+        limit: usize,
+        cursor: Option<i64>,
+        reply: oneshot::Sender<Result<McpTapFlowsOutput, AppError>>,
     },
 }
 
@@ -770,6 +790,44 @@ impl McpBackend for DaemonMcpBackend {
             auth,
             kind,
             confirmed,
+            reply,
+        })
+    }
+
+    fn tap_status(&self) -> BoxFutureResult<McpTapStatusOutput> {
+        self.dispatch(DaemonMcpTask::TapStatus)
+    }
+
+    fn tap_list_flows(
+        &self,
+        limit: usize,
+        cursor: Option<i64>,
+        host: Option<String>,
+        kind: Option<String>,
+    ) -> BoxFutureResult<McpTapFlowsOutput> {
+        self.dispatch(|reply| DaemonMcpTask::TapListFlows {
+            limit,
+            cursor,
+            host,
+            kind,
+            reply,
+        })
+    }
+
+    fn tap_get_flow(&self, id: i64) -> BoxFutureResult<McpTapFlowSummary> {
+        self.dispatch(|reply| DaemonMcpTask::TapGetFlow { id, reply })
+    }
+
+    fn tap_search_flows(
+        &self,
+        host: String,
+        limit: usize,
+        cursor: Option<i64>,
+    ) -> BoxFutureResult<McpTapFlowsOutput> {
+        self.dispatch(|reply| DaemonMcpTask::TapSearchFlows {
+            host,
+            limit,
+            cursor,
             reply,
         })
     }
@@ -2745,7 +2803,140 @@ pub(super) fn handle_task(
                 )));
             });
         }
+        DaemonMcpTask::TapStatus(reply) => {
+            backend.reap_tap_if_exited();
+            let scope_mode = match backend.settings.get().tap.scope_mode {
+                crate::tap::TapScopeMode::Targeted => "targeted".to_owned(),
+                crate::tap::TapScopeMode::AllHttp => "all_http".to_owned(),
+            };
+            let ca_path = backend.tap.ca_path(&backend.config.data_dir);
+            let ca_trusted = crate::tap::cert::check_ca_trusted(&ca_path);
+            let Some((api_addr, ui_token)) = backend.tap.api_credentials() else {
+                let _ = reply.send(Ok(McpTapStatusOutput {
+                    running: false,
+                    paused: false,
+                    proxy_addr: None,
+                    ca_trusted,
+                    capture_count: 0,
+                    commit_seq: 0,
+                    scope_mode,
+                }));
+                return;
+            };
+            thread::spawn(move || {
+                let result = crate::tap::client::TapClient::new(api_addr, ui_token)
+                    .and_then(|client| client.status())
+                    .map(|status| McpTapStatusOutput {
+                        running: status.running,
+                        paused: status.paused,
+                        proxy_addr: (!status.proxy_addr.is_empty()).then_some(status.proxy_addr),
+                        ca_trusted,
+                        capture_count: status.capture_count,
+                        commit_seq: status.commit_seq,
+                        scope_mode,
+                    })
+                    .map_err(sanitize_tap_mcp_error);
+                let _ = reply.send(result);
+            });
+        }
+        DaemonMcpTask::TapListFlows {
+            limit,
+            cursor,
+            host,
+            kind,
+            reply,
+        } => {
+            backend.reap_tap_if_exited();
+            let Some((api_addr, ui_token)) = backend.tap.api_credentials() else {
+                let _ = reply.send(Err(tap_not_running_error()));
+                return;
+            };
+            thread::spawn(move || {
+                let filter = crate::tap::TapFlowFilter {
+                    host,
+                    path: None,
+                    method: None,
+                    status: None,
+                    keyword: None,
+                    kind,
+                    limit: Some(limit),
+                    cursor,
+                };
+                let result = crate::tap::client::TapClient::new(api_addr, ui_token)
+                    .and_then(|client| client.list_flows(&filter))
+                    .map(|page| McpTapFlowsOutput {
+                        flows: page.flows.iter().map(sanitize_tap_flow_summary).collect(),
+                        next_cursor: page.next_cursor,
+                        commit_seq: page.commit_seq,
+                    })
+                    .map_err(sanitize_tap_mcp_error);
+                let _ = reply.send(result);
+            });
+        }
+        DaemonMcpTask::TapGetFlow { id, reply } => {
+            backend.reap_tap_if_exited();
+            let Some((api_addr, ui_token)) = backend.tap.api_credentials() else {
+                let _ = reply.send(Err(tap_not_running_error()));
+                return;
+            };
+            thread::spawn(move || {
+                let result = crate::tap::client::TapClient::new(api_addr, ui_token)
+                    .and_then(|client| client.get_flow(id))
+                    .map(|detail| sanitize_tap_flow_summary(&detail.summary))
+                    .map_err(sanitize_tap_mcp_error);
+                let _ = reply.send(result);
+            });
+        }
+        DaemonMcpTask::TapSearchFlows {
+            host,
+            limit,
+            cursor,
+            reply,
+        } => {
+            backend.reap_tap_if_exited();
+            let Some((api_addr, ui_token)) = backend.tap.api_credentials() else {
+                let _ = reply.send(Err(tap_not_running_error()));
+                return;
+            };
+            thread::spawn(move || {
+                let filter = crate::tap::TapFlowFilter {
+                    host: Some(host),
+                    path: None,
+                    method: None,
+                    status: None,
+                    keyword: None,
+                    kind: None,
+                    limit: Some(limit),
+                    cursor,
+                };
+                let result = crate::tap::client::TapClient::new(api_addr, ui_token)
+                    .and_then(|client| client.list_flows(&filter))
+                    .map(|page| McpTapFlowsOutput {
+                        flows: page.flows.iter().map(sanitize_tap_flow_summary).collect(),
+                        next_cursor: page.next_cursor,
+                        commit_seq: page.commit_seq,
+                    })
+                    .map_err(sanitize_tap_mcp_error);
+                let _ = reply.send(result);
+            });
+        }
     }
+}
+
+fn tap_not_running_error() -> AppError {
+    AppError::new(ErrorCode::Conflict, "MitM capture is not running")
+}
+
+pub(crate) fn sanitize_tap_mcp_error(error: AppError) -> AppError {
+    let message = match error.code {
+        ErrorCode::NotFound => "MitM captured flow not found",
+        ErrorCode::InvalidInput => "Invalid MitM request parameters",
+        ErrorCode::PermissionDenied => "MitM sidecar authorization failed",
+        ErrorCode::Conflict => "MitM capture is not running",
+        ErrorCode::RequestTimeout => "MitM sidecar request timed out",
+        _ => "MitM sidecar is unavailable",
+    };
+    AppError::new(error.code, message)
 }
 
 pub(super) fn handle_commit(

@@ -4355,3 +4355,129 @@ fn daemon_mcp_profile_switch_refresh_enforce_network_redline_and_live_revalidati
     let _ = fs::remove_file(&socket);
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn agent_ipc_cannot_read_tap_status_or_ui_token_and_mcp_errors_are_sanitized() {
+    assert!(!super::is_agent_allowed(&UiRequest::Tap(
+        crate::domain::TapCommand::GetStatus
+    )));
+    assert!(!super::is_agent_allowed(&UiRequest::Tap(
+        crate::domain::TapCommand::Stop
+    )));
+
+    let (mut backend, dir) = super::tests::test_backend("agent-tap-block");
+    let current_channel = crate::identity::AppChannel::current();
+    backend.config.channel = current_channel;
+    let socket = unique_sock("agent-tap-block");
+    let (server, incoming) = IpcServer::bind(&socket).unwrap();
+    server.spawn_accept();
+
+    let mut agent_stream = IpcStream::connect(&socket).unwrap();
+    agent_stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    frame::write_message(
+        &mut agent_stream,
+        &DaemonMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            app_version: "test".into(),
+            maintenance: false,
+            channel: current_channel.id().into(),
+            agent: true,
+        },
+    )
+    .unwrap();
+    let IpcServerEvent::Connected {
+        conn_id,
+        protocol_version,
+        maintenance,
+        channel,
+        agent,
+        ..
+    } = incoming.recv_timeout(Duration::from_secs(3)).unwrap()
+    else {
+        panic!("expected agent hello");
+    };
+    assert!(agent);
+    handle_daemon_connected(
+        &server,
+        &mut backend,
+        conn_id,
+        protocol_version,
+        maintenance,
+        &channel,
+        agent,
+    );
+    let welcome: ClientMessage = frame::read_message(&mut agent_stream).unwrap();
+    assert!(matches!(welcome, ClientMessage::Welcome { .. }));
+
+    let req_envelope = UiRequestEnvelope {
+        request_id: 77,
+        operation_id: 77,
+        operation_index: 0,
+        operation_len: 1,
+        context: CommandContext {
+            actor: CommandActor::Agent,
+            approval: Some(CommandApproval {
+                max_risk: crate::domain::CommandRisk::ReadOnly,
+            }),
+        },
+        request: UiRequest::Tap(crate::domain::TapCommand::GetStatus),
+    };
+    frame::write_message(&mut agent_stream, &DaemonMessage::Request(req_envelope)).unwrap();
+    let IpcServerEvent::Request { conn_id, envelope } =
+        incoming.recv_timeout(Duration::from_secs(3)).unwrap()
+    else {
+        panic!("expected agent Tap request");
+    };
+    let mut bus = CommandBus::default();
+    let (tx, _rx) = mpsc::channel();
+    let mut isolated_jobs = 0usize;
+    handle_daemon_request(
+        &mut backend,
+        &server,
+        &mut bus,
+        &tx,
+        conn_id,
+        envelope,
+        &mut isolated_jobs,
+    );
+
+    let msg: ClientMessage = frame::read_message(&mut agent_stream).unwrap();
+    let ClientMessage::Response(resp) = msg else {
+        panic!("expected Response message, got {msg:?}");
+    };
+    match resp.response {
+        UiResponse::Tap {
+            result: Err(error), ..
+        } => {
+            assert_eq!(error.code, ErrorCode::PermissionDenied);
+            assert!(!error.message.contains("ui_token"));
+        }
+        other => panic!("agent must be rejected for TapCommand::GetStatus, got {other:?}"),
+    }
+
+    // Verify MCP Tap error sanitization strips raw upstream bodies, tokens, and paths.
+    let leaky = AppError::new(
+        ErrorCode::CoreUnavailable,
+        "tapd HTTP 502: Bearer sk-secret-token /private/path raw-upstream-body",
+    );
+    let sanitized = super::mcp::sanitize_tap_mcp_error(leaky);
+    assert_eq!(sanitized.code, ErrorCode::CoreUnavailable);
+    assert_eq!(sanitized.message, "MitM sidecar is unavailable");
+    assert!(!sanitized.message.contains("sk-secret-token"));
+    assert!(!sanitized.message.contains("/private/path"));
+
+    let not_found = super::mcp::sanitize_tap_mcp_error(AppError::new(
+        ErrorCode::NotFound,
+        "tapd HTTP 404: flow /api/flows/999?token=xyz missing",
+    ));
+    assert_eq!(not_found.code, ErrorCode::NotFound);
+    assert_eq!(not_found.message, "MitM captured flow not found");
+
+    drop(agent_stream);
+    server.shutdown();
+    backend.shutdown();
+    let _ = fs::remove_file(&socket);
+    let _ = fs::remove_dir_all(dir);
+}

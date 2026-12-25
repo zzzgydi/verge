@@ -224,6 +224,10 @@ impl FileProfileStore {
         let source = serde_yaml::to_string(value).map_err(storage_error)?;
         let yaml = render_runtime_yaml(&source, &MergeConfig::default(), controller, secret)?;
         let mut value = self.apply_network(serde_yaml::from_str(&yaml).map_err(storage_error)?)?;
+        if let Some(tap) = &self.tap_injection {
+            let mapping = value.as_mapping_mut().expect("validated runtime mapping");
+            super::tap::inject(mapping, tap)?;
+        }
         if let Some(enabled) = self.dev_mode.then_some(false).or(self.runtime_tun) {
             let mapping = value.as_mapping_mut().expect("validated runtime mapping");
             let tun = mapping

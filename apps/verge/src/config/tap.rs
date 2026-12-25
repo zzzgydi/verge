@@ -1,0 +1,556 @@
+use crate::{
+    domain::{AppError, ErrorCode},
+    tap::{TAP_PROXY_NAME, TAP_RETURN_LISTENER_NAME, TapRuntimeInjection, TapScopeMode},
+};
+use serde_yaml::{Mapping, Value};
+
+pub(super) fn inject(root: &mut Mapping, injection: &TapRuntimeInjection) -> Result<(), AppError> {
+    injection.config.validate()?;
+    if injection.tap_proxy_port == 0 || injection.return_port == 0 {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "tap proxy and return ports must be non-zero",
+        ));
+    }
+    if injection.tap_proxy_port == injection.return_port {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "tap proxy port and return listener port must be distinct",
+        ));
+    }
+
+    let config = injection.config.normalized();
+
+    for key in ["proxies", "proxy-groups"] {
+        if let Some(items) = root.get_mut(key).and_then(Value::as_sequence_mut) {
+            for item in items {
+                if item.get("name").and_then(Value::as_str) == Some(TAP_PROXY_NAME) {
+                    return Err(AppError::new(
+                        ErrorCode::Conflict,
+                        format!("Proxy name {TAP_PROXY_NAME} is already in use"),
+                    ));
+                }
+                if key == "proxy-groups"
+                    && ["include-all", "include-all-proxies"]
+                        .iter()
+                        .any(|flag| is_yaml_truthy_flag(item.get(*flag)))
+                {
+                    let exclude = format!("^{TAP_PROXY_NAME}$");
+                    let filter = match item.get("exclude-filter").and_then(Value::as_str) {
+                        Some(old) if !old.is_empty() => {
+                            if old.split('`').any(|part| part == exclude) {
+                                old.to_owned()
+                            } else {
+                                format!("{old}`{exclude}")
+                            }
+                        }
+                        _ => exclude,
+                    };
+                    item["exclude-filter"] = Value::String(filter);
+                }
+            }
+        }
+    }
+
+    if let Some(listeners) = root.get("listeners").and_then(Value::as_sequence) {
+        for listener in listeners {
+            if listener.get("name").and_then(Value::as_str) == Some(TAP_RETURN_LISTENER_NAME) {
+                return Err(AppError::new(
+                    ErrorCode::Conflict,
+                    format!("Listener name {TAP_RETURN_LISTENER_NAME} is already in use"),
+                ));
+            }
+        }
+    }
+
+    let listener = serde_yaml::to_value(serde_json::json!({
+        "name": TAP_RETURN_LISTENER_NAME,
+        "type": "http",
+        "listen": "127.0.0.1",
+        "port": injection.return_port,
+    }))
+    .map_err(super::storage_error)?;
+    sequence(root, "listeners")?.push(listener);
+
+    let proxy = serde_yaml::to_value(serde_json::json!({
+        "name": TAP_PROXY_NAME,
+        "type": "http",
+        "server": "127.0.0.1",
+        "port": injection.tap_proxy_port,
+    }))
+    .map_err(super::storage_error)?;
+    sequence(root, "proxies")?.push(proxy);
+
+    let not_return = wrap_not(&format!("(IN-NAME,{TAP_RETURN_LISTENER_NAME})"));
+    let not_loopback = format!(
+        "{},{}",
+        wrap_not("(IP-CIDR,127.0.0.0/8,no-resolve)"),
+        wrap_not("(IP-CIDR6,::1/128,no-resolve)")
+    );
+
+    // Mihomo's `type: http` outbound always dials TCP via `CONNECT host:port`.
+    // `verge-tapd` rejects `CONNECT tap.local` with HTTP 405 (it only serves `http://tap.local/`
+    // to clients pointed directly at its proxy port), so we do not inject a `tap.local` CONNECT
+    // rule; CA install/export is handled directly in Verge's Cert & Scope tab.
+    let mut rules = Vec::new();
+
+    match config.scope_mode {
+        TapScopeMode::Targeted => {
+            if config.block_quic {
+                for domain in &config.domains {
+                    let clause = domain_clause(domain);
+                    rules.push(Value::String(format!(
+                        "AND,({not_return},(NETWORK,udp),(DST-PORT,443),{clause}),REJECT"
+                    )));
+                }
+                for process in &config.processes {
+                    rules.push(Value::String(format!(
+                        "AND,({not_return},(NETWORK,udp),(DST-PORT,443),(PROCESS-NAME,{process})),REJECT"
+                    )));
+                }
+            }
+            for domain in &config.domains {
+                let clause = domain_clause(domain);
+                rules.push(Value::String(format!(
+                    "AND,({not_return},(NETWORK,tcp),{not_loopback},{clause}),{TAP_PROXY_NAME}"
+                )));
+            }
+            for process in &config.processes {
+                rules.push(Value::String(format!(
+                    "AND,({not_return},(NETWORK,tcp),{not_loopback},(PROCESS-NAME,{process})),{TAP_PROXY_NAME}"
+                )));
+            }
+        }
+        TapScopeMode::AllHttp => {
+            let bypass_not = build_bypass_not(&config.bypass_hosts);
+            if config.block_quic {
+                let quic_rule = match bypass_not.as_deref() {
+                    Some(bypass) => format!(
+                        "AND,({not_return},(NETWORK,udp),(DST-PORT,443),{not_loopback},{bypass}),REJECT"
+                    ),
+                    None => format!(
+                        "AND,({not_return},(NETWORK,udp),(DST-PORT,443),{not_loopback}),REJECT"
+                    ),
+                };
+                rules.push(Value::String(quic_rule));
+            }
+            // Restrict AllHttp Mihomo capture to TLS ports (443, 8443): Mihomo dials
+            // `type: http` outbounds via `CONNECT`, and `verge-tapd`'s CONNECT handler expects
+            // an immediate TLS handshake (plaintext HTTP on 80/8080 inside CONNECT fails TLS).
+            let ports = wrap_or(&["(DST-PORT,443)".to_owned(), "(DST-PORT,8443)".to_owned()]);
+            let capture_rule = match bypass_not.as_deref() {
+                Some(bypass) => format!(
+                    "AND,({not_return},(NETWORK,tcp),{ports},{not_loopback},{bypass}),{TAP_PROXY_NAME}"
+                ),
+                None => format!(
+                    "AND,({not_return},(NETWORK,tcp),{ports},{not_loopback}),{TAP_PROXY_NAME}"
+                ),
+            };
+            rules.push(Value::String(capture_rule));
+        }
+    }
+
+    sequence(root, "rules")?.splice(..0, rules);
+    Ok(())
+}
+
+fn is_yaml_truthy_flag(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(number)) => {
+            number.as_i64().is_some_and(|value| value != 0)
+                || number.as_u64().is_some_and(|value| value != 0)
+                || number.as_f64().is_some_and(|value| value != 0.0)
+        }
+        _ => false,
+    }
+}
+
+fn domain_clause(pattern: &str) -> String {
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        format!("(DOMAIN-SUFFIX,{suffix})")
+    } else if let Some(suffix) = pattern.strip_prefix('.') {
+        format!("(DOMAIN-SUFFIX,{suffix})")
+    } else {
+        format!("(DOMAIN,{pattern})")
+    }
+}
+
+fn wrap_not(clause: &str) -> String {
+    format!("(NOT,({clause}))")
+}
+
+fn wrap_or(clauses: &[String]) -> String {
+    format!("(OR,({}))", clauses.join(","))
+}
+
+fn build_bypass_not(bypass_hosts: &[String]) -> Option<String> {
+    match bypass_hosts {
+        [] => None,
+        [single] => Some(wrap_not(&domain_clause(single))),
+        many => {
+            let clauses: Vec<String> = many.iter().map(|host| domain_clause(host)).collect();
+            Some(wrap_not(&wrap_or(&clauses)))
+        }
+    }
+}
+
+fn sequence<'a>(root: &'a mut Mapping, key: &str) -> Result<&'a mut Vec<Value>, AppError> {
+    let value = root
+        .entry(Value::String(key.to_string()))
+        .or_insert(Value::Null);
+    if value.is_null() {
+        *value = Value::Sequence(vec![]);
+    }
+    value
+        .as_sequence_mut()
+        .ok_or_else(|| AppError::new(ErrorCode::ValidationFailed, format!("{key} must be a list")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tap::TapCaptureConfig;
+
+    fn base_root() -> Mapping {
+        serde_yaml::from_str::<Value>(
+            r#"
+proxies:
+  - name: HK-01
+    type: ss
+    server: example.com
+    port: 443
+proxy-groups:
+  - name: Auto
+    type: url-test
+    include-all: true
+  - name: Select
+    type: select
+    include-all-proxies: true
+    exclude-filter: "^Verge-Tailscale$"
+  - name: Manual
+    type: select
+    proxies:
+      - HK-01
+rules:
+  - MATCH,Auto
+"#,
+        )
+        .unwrap()
+        .as_mapping()
+        .unwrap()
+        .clone()
+    }
+
+    fn rule_strings(root: &Mapping) -> Vec<String> {
+        root.get(Value::String("rules".into()))
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn targeted_mode_injects_listener_proxy_exclusions_and_quic_rules() {
+        let mut root = base_root();
+        let injection = TapRuntimeInjection {
+            tap_proxy_port: 18787,
+            return_port: 18788,
+            config: TapCaptureConfig {
+                scope_mode: TapScopeMode::Targeted,
+                domains: vec![
+                    "  *.example.com  ".into(),
+                    ".internal.dev".into(),
+                    "api.openai.com".into(),
+                    "   ".into(),
+                ],
+                processes: vec!["curl".into(), "Google Chrome".into()],
+                bypass_hosts: vec![],
+                block_quic: true,
+                storage_mb: 256,
+            },
+        };
+
+        inject(&mut root, &injection).unwrap();
+
+        let listeners = root
+            .get(Value::String("listeners".into()))
+            .and_then(Value::as_sequence)
+            .unwrap();
+        assert_eq!(listeners.len(), 1);
+        assert_eq!(
+            listeners[0].get("name").and_then(Value::as_str),
+            Some("verge-tap-return")
+        );
+        assert_eq!(
+            listeners[0].get("listen").and_then(Value::as_str),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            listeners[0].get("port").and_then(Value::as_u64),
+            Some(18788)
+        );
+
+        let proxies = root
+            .get(Value::String("proxies".into()))
+            .and_then(Value::as_sequence)
+            .unwrap();
+        assert_eq!(proxies.len(), 2);
+        assert_eq!(
+            proxies[1].get("name").and_then(Value::as_str),
+            Some("Verge-Tap")
+        );
+        assert_eq!(proxies[1].get("port").and_then(Value::as_u64), Some(18787));
+
+        let groups = root
+            .get(Value::String("proxy-groups".into()))
+            .and_then(Value::as_sequence)
+            .unwrap();
+        assert_eq!(
+            groups[0].get("exclude-filter").and_then(Value::as_str),
+            Some("^Verge-Tap$")
+        );
+        assert_eq!(
+            groups[1].get("exclude-filter").and_then(Value::as_str),
+            Some("^Verge-Tailscale$`^Verge-Tap$")
+        );
+        assert!(groups[2].get("exclude-filter").is_none());
+
+        let rules = rule_strings(&root);
+        assert_eq!(
+            rules,
+            vec![
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,udp),(DST-PORT,443),(DOMAIN-SUFFIX,example.com)),REJECT",
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,udp),(DST-PORT,443),(DOMAIN-SUFFIX,internal.dev)),REJECT",
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,udp),(DST-PORT,443),(DOMAIN,api.openai.com)),REJECT",
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,udp),(DST-PORT,443),(PROCESS-NAME,curl)),REJECT",
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,udp),(DST-PORT,443),(PROCESS-NAME,Google Chrome)),REJECT",
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,tcp),(NOT,((IP-CIDR,127.0.0.0/8,no-resolve))),(NOT,((IP-CIDR6,::1/128,no-resolve))),(DOMAIN-SUFFIX,example.com)),Verge-Tap",
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,tcp),(NOT,((IP-CIDR,127.0.0.0/8,no-resolve))),(NOT,((IP-CIDR6,::1/128,no-resolve))),(DOMAIN-SUFFIX,internal.dev)),Verge-Tap",
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,tcp),(NOT,((IP-CIDR,127.0.0.0/8,no-resolve))),(NOT,((IP-CIDR6,::1/128,no-resolve))),(DOMAIN,api.openai.com)),Verge-Tap",
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,tcp),(NOT,((IP-CIDR,127.0.0.0/8,no-resolve))),(NOT,((IP-CIDR6,::1/128,no-resolve))),(PROCESS-NAME,curl)),Verge-Tap",
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,tcp),(NOT,((IP-CIDR,127.0.0.0/8,no-resolve))),(NOT,((IP-CIDR6,::1/128,no-resolve))),(PROCESS-NAME,Google Chrome)),Verge-Tap",
+                "MATCH,Auto",
+            ]
+        );
+    }
+
+    #[test]
+    fn all_http_mode_handles_no_single_and_multiple_bypass_hosts_and_quic_toggle() {
+        let mut no_bypass = base_root();
+        inject(
+            &mut no_bypass,
+            &TapRuntimeInjection {
+                tap_proxy_port: 19001,
+                return_port: 19002,
+                config: TapCaptureConfig {
+                    scope_mode: TapScopeMode::AllHttp,
+                    bypass_hosts: vec![],
+                    block_quic: false,
+                    ..TapCaptureConfig::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rule_strings(&no_bypass),
+            vec![
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,tcp),(OR,((DST-PORT,443),(DST-PORT,8443))),(NOT,((IP-CIDR,127.0.0.0/8,no-resolve))),(NOT,((IP-CIDR6,::1/128,no-resolve)))),Verge-Tap",
+                "MATCH,Auto",
+            ]
+        );
+
+        let mut single_bypass = base_root();
+        inject(
+            &mut single_bypass,
+            &TapRuntimeInjection {
+                tap_proxy_port: 19001,
+                return_port: 19002,
+                config: TapCaptureConfig {
+                    scope_mode: TapScopeMode::AllHttp,
+                    bypass_hosts: vec!["bank.example.com".into()],
+                    block_quic: true,
+                    ..TapCaptureConfig::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rule_strings(&single_bypass),
+            vec![
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,udp),(DST-PORT,443),(NOT,((IP-CIDR,127.0.0.0/8,no-resolve))),(NOT,((IP-CIDR6,::1/128,no-resolve))),(NOT,((DOMAIN,bank.example.com)))),REJECT",
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,tcp),(OR,((DST-PORT,443),(DST-PORT,8443))),(NOT,((IP-CIDR,127.0.0.0/8,no-resolve))),(NOT,((IP-CIDR6,::1/128,no-resolve))),(NOT,((DOMAIN,bank.example.com)))),Verge-Tap",
+                "MATCH,Auto",
+            ]
+        );
+
+        let mut multi_bypass = base_root();
+        inject(
+            &mut multi_bypass,
+            &TapRuntimeInjection {
+                tap_proxy_port: 19001,
+                return_port: 19002,
+                config: TapCaptureConfig {
+                    scope_mode: TapScopeMode::AllHttp,
+                    bypass_hosts: vec!["bank.example.com".into(), "*.apple.com".into()],
+                    block_quic: true,
+                    ..TapCaptureConfig::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rule_strings(&multi_bypass),
+            vec![
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,udp),(DST-PORT,443),(NOT,((IP-CIDR,127.0.0.0/8,no-resolve))),(NOT,((IP-CIDR6,::1/128,no-resolve))),(NOT,((OR,((DOMAIN,bank.example.com),(DOMAIN-SUFFIX,apple.com)))))),REJECT",
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,tcp),(OR,((DST-PORT,443),(DST-PORT,8443))),(NOT,((IP-CIDR,127.0.0.0/8,no-resolve))),(NOT,((IP-CIDR6,::1/128,no-resolve))),(NOT,((OR,((DOMAIN,bank.example.com),(DOMAIN-SUFFIX,apple.com)))))),Verge-Tap",
+                "MATCH,Auto",
+            ]
+        );
+    }
+
+    #[test]
+    fn detects_proxy_group_and_listener_name_conflicts() {
+        let injection = TapRuntimeInjection {
+            tap_proxy_port: 18001,
+            return_port: 18002,
+            config: TapCaptureConfig::default(),
+        };
+
+        let mut proxy_conflict: Mapping = serde_yaml::from_str::<Value>(
+            r#"
+proxies:
+  - name: Verge-Tap
+    type: http
+    server: 127.0.0.1
+    port: 8888
+"#,
+        )
+        .unwrap()
+        .as_mapping()
+        .unwrap()
+        .clone();
+        assert_eq!(
+            inject(&mut proxy_conflict, &injection).unwrap_err().code,
+            ErrorCode::Conflict
+        );
+
+        let mut group_conflict: Mapping = serde_yaml::from_str::<Value>(
+            r#"
+proxy-groups:
+  - name: Verge-Tap
+    type: select
+    proxies: [DIRECT]
+"#,
+        )
+        .unwrap()
+        .as_mapping()
+        .unwrap()
+        .clone();
+        assert_eq!(
+            inject(&mut group_conflict, &injection).unwrap_err().code,
+            ErrorCode::Conflict
+        );
+
+        let mut listener_conflict: Mapping = serde_yaml::from_str::<Value>(
+            r#"
+listeners:
+  - name: verge-tap-return
+    type: http
+    listen: 127.0.0.1
+    port: 9999
+"#,
+        )
+        .unwrap()
+        .as_mapping()
+        .unwrap()
+        .clone();
+        assert_eq!(
+            inject(&mut listener_conflict, &injection).unwrap_err().code,
+            ErrorCode::Conflict
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_rule_tokens_before_mutating_config() {
+        for bad in [
+            "example.com,DIRECT",
+            "example.com)",
+            "(example.com",
+            "example.com\nMATCH,DIRECT",
+            "example.com\0",
+        ] {
+            let mut root = base_root();
+            let before = root.clone();
+            let err = inject(
+                &mut root,
+                &TapRuntimeInjection {
+                    tap_proxy_port: 18001,
+                    return_port: 18002,
+                    config: TapCaptureConfig {
+                        domains: vec![bad.into()],
+                        ..TapCaptureConfig::default()
+                    },
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput);
+            assert_eq!(root, before);
+        }
+    }
+
+    #[test]
+    fn numeric_include_all_flags_append_verge_tap_exclude_filter() {
+        let mut root: Mapping = serde_yaml::from_str::<Value>(
+            r#"
+proxies:
+  - name: HK-01
+    type: ss
+    server: example.com
+    port: 443
+proxy-groups:
+  - name: NumericEnabled
+    type: select
+    include-all: 1
+  - name: NumericProxiesEnabled
+    type: url-test
+    include-all-proxies: 2
+  - name: NumericDisabled
+    type: select
+    include-all: 0
+    include-all-proxies: 0
+rules:
+  - MATCH,NumericEnabled
+"#,
+        )
+        .unwrap()
+        .as_mapping()
+        .unwrap()
+        .clone();
+
+        inject(
+            &mut root,
+            &TapRuntimeInjection {
+                tap_proxy_port: 18001,
+                return_port: 18002,
+                config: TapCaptureConfig::default(),
+            },
+        )
+        .unwrap();
+
+        let groups = root
+            .get(Value::String("proxy-groups".into()))
+            .and_then(Value::as_sequence)
+            .unwrap();
+        assert_eq!(
+            groups[0].get("exclude-filter").and_then(Value::as_str),
+            Some("^Verge-Tap$")
+        );
+        assert_eq!(
+            groups[1].get("exclude-filter").and_then(Value::as_str),
+            Some("^Verge-Tap$")
+        );
+        assert!(groups[2].get("exclude-filter").is_none());
+    }
+}

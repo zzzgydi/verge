@@ -36,12 +36,12 @@ use super::{
         McpSelectProxyOutput, McpSetModeOutput, McpSetScriptOutput, McpStatusOutput,
         McpSwitchProfileOutput, McpSystemProxyOutput, McpSystemProxyServiceStatus,
         McpSystemProxySettingsSummary, McpSystemProxyStateSummary, McpTailscaleSettingsSummary,
-        McpTailscaleStatusOutput, McpUpdateAppSettingsInput, McpUpdateAppSettingsOutput,
-        McpUpdateAutomationInput, McpUpdateAutomationOutput, McpUpdateGeoDataOutput,
-        McpUpdateNetworkSettingsInput, McpUpdateNetworkSettingsOutput, McpUpdateProfileMetaOutput,
-        McpUpdateProfileOutput, McpUpdateProfileYamlOutput, McpUpdateSystemProxyInput,
-        McpUpdateSystemProxyOutput, McpUpdateTailscaleSettingsInput,
-        McpUpdateTailscaleSettingsOutput,
+        McpTailscaleStatusOutput, McpTapFlowSummary, McpTapFlowsOutput, McpTapStatusOutput,
+        McpUpdateAppSettingsInput, McpUpdateAppSettingsOutput, McpUpdateAutomationInput,
+        McpUpdateAutomationOutput, McpUpdateGeoDataOutput, McpUpdateNetworkSettingsInput,
+        McpUpdateNetworkSettingsOutput, McpUpdateProfileMetaOutput, McpUpdateProfileOutput,
+        McpUpdateProfileYamlOutput, McpUpdateSystemProxyInput, McpUpdateSystemProxyOutput,
+        McpUpdateTailscaleSettingsInput, McpUpdateTailscaleSettingsOutput,
     },
     security::{
         CimdClientMetadata, pkce_s256_challenge, validate_cimd_client_id_url,
@@ -1277,6 +1277,85 @@ impl McpBackend for MockBackend {
             })
         })
     }
+
+    fn tap_status(&self) -> BoxFutureResult<McpTapStatusOutput> {
+        Box::pin(async {
+            Ok(McpTapStatusOutput {
+                running: true,
+                paused: false,
+                proxy_addr: Some("127.0.0.1:8889".into()),
+                ca_trusted: Some(true),
+                capture_count: 1,
+                commit_seq: 1,
+                scope_mode: "targeted".into(),
+            })
+        })
+    }
+
+    fn tap_list_flows(
+        &self,
+        _limit: usize,
+        _cursor: Option<i64>,
+        _host: Option<String>,
+        _kind: Option<String>,
+    ) -> BoxFutureResult<McpTapFlowsOutput> {
+        Box::pin(async {
+            Ok(McpTapFlowsOutput {
+                flows: vec![McpTapFlowSummary {
+                    id: 1,
+                    commit_seq: 1,
+                    method: "GET".into(),
+                    scheme: "https".into(),
+                    host: "api.github.com".into(),
+                    status: 200,
+                    protocol: "HTTP/2".into(),
+                    content_type: "application/json".into(),
+                    req_size: 128,
+                    res_size: 1024,
+                    duration_ms: 42,
+                    is_sse: false,
+                    sse_event_count: 0,
+                    is_websocket: false,
+                    ws_frame_count: 0,
+                    created_at: "2026-12-25T00:00:00Z".into(),
+                }],
+                next_cursor: None,
+                commit_seq: 1,
+            })
+        })
+    }
+
+    fn tap_get_flow(&self, id: i64) -> BoxFutureResult<McpTapFlowSummary> {
+        Box::pin(async move {
+            Ok(McpTapFlowSummary {
+                id,
+                commit_seq: 1,
+                method: "GET".into(),
+                scheme: "https".into(),
+                host: "api.github.com".into(),
+                status: 200,
+                protocol: "HTTP/2".into(),
+                content_type: "application/json".into(),
+                req_size: 128,
+                res_size: 1024,
+                duration_ms: 42,
+                is_sse: false,
+                sse_event_count: 0,
+                is_websocket: false,
+                ws_frame_count: 0,
+                created_at: "2026-12-25T00:00:00Z".into(),
+            })
+        })
+    }
+
+    fn tap_search_flows(
+        &self,
+        host: String,
+        limit: usize,
+        cursor: Option<i64>,
+    ) -> BoxFutureResult<McpTapFlowsOutput> {
+        self.tap_list_flows(limit, cursor, Some(host), None)
+    }
 }
 
 fn post_mcp(client: &Client, port: u16, token: &str, body: Value) -> reqwest::blocking::Response {
@@ -1410,7 +1489,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     assert!(instructions.contains("verge_set_profile_script"));
     assert!(instructions.contains("verge_revert_last_change"));
 
-    // 2. tools/list: all 33 tools with inputSchema, outputSchema, and annotations
+    // 2. tools/list: all 47 tools with inputSchema, outputSchema, and annotations
     let tools_resp = post_mcp(
         &client,
         port,
@@ -1420,7 +1499,22 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     assert_eq!(tools_resp.status(), 200);
     let tools_json = resp_json(tools_resp);
     let tools = tools_json["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 43);
+    assert_eq!(tools.len(), 47);
+    for tap_tool in [
+        "tap_status",
+        "tap_list_flows",
+        "tap_get_flow",
+        "tap_search_flows",
+    ] {
+        let found = tools
+            .iter()
+            .find(|tool| tool["name"] == tap_tool)
+            .unwrap_or_else(|| panic!("missing read-only MitM tool {tap_tool}"));
+        assert_eq!(
+            found["annotations"]["readOnlyHint"], true,
+            "{tap_tool} must carry readOnlyHint=true"
+        );
+    }
     for tool in tools {
         assert!(
             tool["inputSchema"].is_object(),
@@ -1538,6 +1632,14 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
         (101, "verge_get_automation", json!({})),
         (102, "verge_get_app_settings", json!({})),
         (103, "verge_check_app_update", json!({})),
+        (104, "tap_status", json!({})),
+        (105, "tap_list_flows", json!({ "limit": 10 })),
+        (106, "tap_get_flow", json!({ "id": 1 })),
+        (
+            107,
+            "tap_search_flows",
+            json!({ "host": "github.com", "limit": 10 }),
+        ),
     ] {
         let resp = post_mcp(
             &client,
@@ -1672,7 +1774,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     // All read + write tool calls are broadcast in real time; 22 of them are successful writes.
     {
         let recorded = activities.lock().unwrap();
-        assert_eq!(recorded.len(), 43);
+        assert_eq!(recorded.len(), 47);
         assert_eq!(
             recorded
                 .iter()
@@ -1786,11 +1888,31 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
         );
     }
 
-    // Audit log recorded calls and can be cleared
+    // Audit log recorded calls, never logs raw tap host queries, and can be cleared
     let snap = handle.snapshot();
     assert!(!snap.recent_calls.is_empty());
+    let tap_search_entry = snap
+        .recent_calls
+        .iter()
+        .find(|entry| entry.target == "tap_search_flows")
+        .expect("tap_search_flows must be audited");
+    assert!(
+        !tap_search_entry.summary.contains("github.com"),
+        "tap_search_flows audit summary must not log raw user-supplied host query: {}",
+        tap_search_entry.summary
+    );
+    let tap_get_entry = snap
+        .recent_calls
+        .iter()
+        .find(|entry| entry.target == "tap_get_flow")
+        .expect("tap_get_flow must be audited");
+    assert!(
+        !tap_get_entry.summary.contains("api.github.com"),
+        "tap_get_flow audit summary must not log captured flow host: {}",
+        tap_get_entry.summary
+    );
     // Failed write + 4 resources + 6 prompts also emitted real-time McpActivity events.
-    assert_eq!(activities.lock().unwrap().len(), 54);
+    assert_eq!(activities.lock().unwrap().len(), 58);
     let cleared = handle.clear_audit_log();
     assert!(cleared.recent_calls.is_empty());
 

@@ -28,6 +28,7 @@ pub const PIN_ROUTE: &str = "pin_route";
 pub const AUTOMATION_V1: &str = "automation_v1";
 pub const CLI_MCP_V1: &str = "cli_mcp_v1";
 pub const MCP_HTTP_V1: &str = "mcp_http_v1";
+pub const TAP_MITM_V1: &str = "tap_mitm_v1";
 
 #[cfg(test)]
 mod compatibility_tests;

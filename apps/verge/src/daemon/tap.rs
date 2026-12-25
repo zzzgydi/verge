@@ -1,0 +1,461 @@
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use super::*;
+use crate::{
+    application::{CoreControl as _, RuntimeControl as _},
+    tap::{
+        TAP_LOCAL_HOST, TapCaptureConfig, TapCommand, TapCommandOutput, TapRuntimeInjection,
+        TapSessionStatus, TapSettingsPatch,
+        cert::{ca_cert_path, check_ca_trusted, export_ca_pem, install_and_trust_ca},
+        client::TapClient,
+        sidecar::{TapdProcess, allocate_loopback_port, resolve_tapd_binary, tap_data_dir},
+    },
+};
+
+#[derive(Default)]
+pub(crate) struct TapManager {
+    process: Option<TapdProcess>,
+    last_error: Option<String>,
+}
+
+fn env_tapd_override() -> Option<PathBuf> {
+    std::env::var_os("VERGE_TAPD_PATH")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+impl TapManager {
+    pub(crate) fn reap_if_exited(&mut self) -> bool {
+        if let Some(process) = self.process.as_mut()
+            && !process.is_alive()
+        {
+            self.process = None;
+            self.last_error = Some("verge-tapd exited unexpectedly".into());
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn is_running(&mut self) -> bool {
+        self.reap_if_exited();
+        self.process.is_some()
+    }
+
+    pub(crate) fn api_credentials(&mut self) -> Option<(String, String)> {
+        self.reap_if_exited();
+        let ready = self.process.as_ref()?.ready();
+        Some((ready.api_addr.clone(), ready.ui_token.clone()))
+    }
+
+    pub(crate) fn running_ports_and_credentials(&mut self) -> Option<(u16, u16, String, String)> {
+        self.reap_if_exited();
+        let process = self.process.as_ref()?;
+        let ready = process.ready();
+        Some((
+            process.proxy_port(),
+            process.return_port(),
+            ready.api_addr.clone(),
+            ready.ui_token.clone(),
+        ))
+    }
+
+    pub(crate) fn ca_path(&self, data_dir: &Path) -> PathBuf {
+        if let Some(process) = &self.process {
+            let path = &process.ready().ca_cert_path;
+            if !path.is_empty() {
+                return PathBuf::from(path);
+            }
+        }
+        ca_cert_path(data_dir)
+    }
+
+    pub(crate) fn status(
+        &mut self,
+        data_dir: &Path,
+        bundled_resources: Option<&Path>,
+        config: &TapCaptureConfig,
+    ) -> TapSessionStatus {
+        self.reap_if_exited();
+        let binary = resolve_tapd_binary(env_tapd_override(), data_dir, bundled_resources);
+        let ca_path = self.ca_path(data_dir);
+        let ca_trusted = check_ca_trusted(&ca_path);
+        if let Some(process) = &self.process {
+            let ready = process.ready();
+            TapSessionStatus {
+                running: true,
+                paused: false,
+                binary_available: true,
+                binary_path: binary.map(|path| path.display().to_string()),
+                proxy_addr: Some(ready.proxy_addr.clone()),
+                api_addr: Some(ready.api_addr.clone()),
+                return_port: Some(process.return_port()),
+                ui_token: Some(ready.ui_token.clone()),
+                ca_cert_path: Some(ca_path.display().to_string()),
+                ca_trusted,
+                cert_download_url: Some(format!("http://{TAP_LOCAL_HOST}/ca.crt")),
+                version: (!ready.version.is_empty()).then(|| ready.version.clone()),
+                pid: Some(ready.pid),
+                last_error: self.last_error.clone(),
+                config: config.clone(),
+            }
+        } else {
+            TapSessionStatus {
+                running: false,
+                paused: false,
+                binary_available: binary.is_some(),
+                binary_path: binary.map(|path| path.display().to_string()),
+                proxy_addr: None,
+                api_addr: None,
+                return_port: None,
+                ui_token: None,
+                ca_cert_path: ca_path.is_file().then(|| ca_path.display().to_string()),
+                ca_trusted,
+                cert_download_url: None,
+                version: None,
+                pid: None,
+                last_error: self.last_error.clone(),
+                config: config.clone(),
+            }
+        }
+    }
+
+    pub(crate) fn set_process(&mut self, process: TapdProcess) {
+        self.stop();
+        self.process = Some(process);
+        self.last_error = None;
+    }
+
+    pub(crate) fn set_last_error(&mut self, error: Option<String>) {
+        self.last_error = error;
+    }
+
+    pub(crate) fn stop(&mut self) {
+        if let Some(mut process) = self.process.take() {
+            process.stop();
+        }
+    }
+
+    pub(crate) fn shutdown(&mut self) {
+        self.stop();
+    }
+}
+
+impl Backend {
+    pub(super) fn reap_tap_if_exited(&mut self) {
+        if self.tap.reap_if_exited() {
+            self.profiles.set_tap_injection(None);
+            if self.engine.is_some()
+                && self.profiles.selected().is_some()
+                && let Err(error) = self.reload_mihomo_for_tap()
+            {
+                self.log_app(
+                    "warning",
+                    format!(
+                        "Failed to reload Mihomo after unexpected verge-tapd exit: {}",
+                        error.message
+                    ),
+                );
+            }
+            self.log_app(
+                "error",
+                "verge-tapd exited unexpectedly; cleared MitM runtime injection",
+            );
+        }
+    }
+
+    pub(super) fn tap_status(&mut self) -> TapSessionStatus {
+        self.reap_tap_if_exited();
+        let bundled = platform_bundled_resources();
+        let config = self.settings.get().tap.clone();
+        self.tap
+            .status(&self.config.data_dir, bundled.as_deref(), &config)
+    }
+
+    pub(super) fn shutdown_tap(&mut self) {
+        self.profiles.set_tap_injection(None);
+        self.tap.shutdown();
+    }
+
+    pub(super) fn execute_tap(
+        &mut self,
+        command: TapCommand,
+    ) -> Result<TapCommandOutput, AppError> {
+        match command {
+            TapCommand::GetStatus => Ok(TapCommandOutput::Status(Box::new(self.tap_status()))),
+            TapCommand::Start { config } => self
+                .start_tap(config)
+                .map(|status| TapCommandOutput::Status(Box::new(status))),
+            TapCommand::Stop => self
+                .stop_tap()
+                .map(|status| TapCommandOutput::Status(Box::new(status))),
+            TapCommand::UpdateConfig { config } => self
+                .update_tap_config(config)
+                .map(|status| TapCommandOutput::Status(Box::new(status))),
+            TapCommand::InstallCaCert => self
+                .install_tap_ca_cert()
+                .map(|status| TapCommandOutput::Status(Box::new(status))),
+            TapCommand::ExportCaCert { destination } => self.export_tap_ca_cert(&destination),
+        }
+    }
+
+    fn persist_tap_config(
+        &mut self,
+        config: &TapCaptureConfig,
+    ) -> Result<TapCaptureConfig, AppError> {
+        let normalized = config.normalized();
+        normalized.validate()?;
+        let mut settings = self.settings.get().clone();
+        settings.tap = normalized.clone();
+        self.persist_settings(&settings)?;
+        Ok(normalized)
+    }
+
+    fn start_tap(&mut self, config: TapCaptureConfig) -> Result<TapSessionStatus, AppError> {
+        let config = self.persist_tap_config(&config)?;
+        self.reap_tap_if_exited();
+        if self.tap.is_running() {
+            if self
+                .profiles
+                .tap_injection()
+                .is_none_or(|current| current.config != config)
+            {
+                self.apply_tap_config_to_running(&config)?;
+            }
+            return Ok(self.tap_status());
+        }
+        if self.engine.is_none() {
+            return Err(self.runtime_unavailable());
+        }
+        if self.profiles.selected().is_none() {
+            return Err(AppError::new(
+                ErrorCode::NotFound,
+                "Select a profile before starting MitM capture",
+            ));
+        }
+        if let Some(engine) = self.engine.as_mut()
+            && matches!(engine.runtime.mode(), Ok(crate::domain::RunMode::Global))
+        {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                "MitM capture requires Rule mode; switch out of Global mode before starting capture",
+            ));
+        }
+
+        let bundled = platform_bundled_resources();
+        let binary = resolve_tapd_binary(
+            env_tapd_override(),
+            &self.config.data_dir,
+            bundled.as_deref(),
+        )
+        .ok_or_else(|| AppError::new(ErrorCode::NotFound, "verge-tapd binary not found"))?;
+        let return_port = allocate_loopback_port()?;
+        let data_dir = tap_data_dir(&self.config.data_dir);
+        let mut process = TapdProcess::spawn(&binary, &data_dir, return_port, &config)?;
+
+        let initial_patch = {
+            let ready = process.ready();
+            TapClient::new(ready.api_addr.clone(), ready.ui_token.clone()).and_then(|client| {
+                client.patch_settings(&TapSettingsPatch {
+                    bypass_hosts: Some(config.bypass_hosts.clone()),
+                    paused: None,
+                    storage_mb: Some(config.storage_mb),
+                })
+            })
+        };
+        if let Err(error) = initial_patch {
+            process.stop();
+            self.tap.set_last_error(Some(error.message.clone()));
+            return Err(error);
+        }
+
+        let injection = TapRuntimeInjection {
+            tap_proxy_port: process.proxy_port(),
+            return_port,
+            config: config.clone(),
+        };
+        self.profiles.set_tap_injection(Some(injection));
+        if let Err(error) = self.reload_mihomo_for_tap() {
+            self.profiles.set_tap_injection(None);
+            process.stop();
+            self.tap.set_last_error(Some(error.message.clone()));
+            return Err(error);
+        }
+
+        let proxy_addr = process.ready().proxy_addr.clone();
+        self.tap.set_process(process);
+        self.log_app(
+            "info",
+            format!("Started MitM capture sidecar on {proxy_addr} (return_port={return_port})"),
+        );
+        Ok(self.tap_status())
+    }
+
+    fn stop_tap(&mut self) -> Result<TapSessionStatus, AppError> {
+        self.reap_tap_if_exited();
+        let previous_injection = self.profiles.tap_injection().cloned();
+        self.profiles.set_tap_injection(None);
+        if self.engine.is_some()
+            && self.profiles.selected().is_some()
+            && let Err(error) = self.reload_mihomo_for_tap()
+        {
+            self.profiles.set_tap_injection(previous_injection);
+            self.tap.set_last_error(Some(error.message.clone()));
+            return Err(error);
+        }
+        self.tap.stop();
+        self.tap.set_last_error(None);
+        self.log_app("info", "Stopped MitM capture sidecar");
+        Ok(self.tap_status())
+    }
+
+    fn update_tap_config(
+        &mut self,
+        config: TapCaptureConfig,
+    ) -> Result<TapSessionStatus, AppError> {
+        let config = self.persist_tap_config(&config)?;
+        self.reap_tap_if_exited();
+        if self.tap.is_running() {
+            self.apply_tap_config_to_running(&config)?;
+        }
+        Ok(self.tap_status())
+    }
+
+    fn apply_tap_config_to_running(&mut self, config: &TapCaptureConfig) -> Result<(), AppError> {
+        let Some((tap_proxy_port, return_port, api_addr, ui_token)) =
+            self.tap.running_ports_and_credentials()
+        else {
+            return Ok(());
+        };
+        let previous_injection = self.profiles.tap_injection().cloned();
+        self.profiles.set_tap_injection(Some(TapRuntimeInjection {
+            tap_proxy_port,
+            return_port,
+            config: config.clone(),
+        }));
+        if self.engine.is_some()
+            && self.profiles.selected().is_some()
+            && let Err(error) = self.reload_mihomo_for_tap()
+        {
+            self.profiles.set_tap_injection(previous_injection);
+            self.tap.set_last_error(Some(error.message.clone()));
+            return Err(error);
+        }
+        let client = TapClient::new(api_addr, ui_token)?;
+        client.patch_settings(&TapSettingsPatch {
+            bypass_hosts: Some(config.bypass_hosts.clone()),
+            paused: None,
+            storage_mb: Some(config.storage_mb),
+        })?;
+        self.tap.set_last_error(None);
+        Ok(())
+    }
+
+    fn install_tap_ca_cert(&mut self) -> Result<TapSessionStatus, AppError> {
+        self.reap_tap_if_exited();
+        let cert_path = self.tap.ca_path(&self.config.data_dir);
+        install_and_trust_ca(&cert_path)?;
+        self.tap.set_last_error(None);
+        Ok(self.tap_status())
+    }
+
+    fn export_tap_ca_cert(&mut self, destination: &str) -> Result<TapCommandOutput, AppError> {
+        self.reap_tap_if_exited();
+        let trimmed = destination.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "export destination must be non-empty",
+            ));
+        }
+        let cert_path = self.tap.ca_path(&self.config.data_dir);
+        let exported = export_ca_pem(&cert_path, Path::new(trimmed))?;
+        Ok(TapCommandOutput::Exported {
+            path: exported.display().to_string(),
+        })
+    }
+
+    fn reload_mihomo_for_tap(&mut self) -> Result<(), AppError> {
+        let selected = self
+            .profiles
+            .selected()
+            .cloned()
+            .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Select a profile first"))?;
+        if self.engine.is_none() {
+            return Err(self.runtime_unavailable());
+        }
+        if self.tun_lease.is_none() {
+            let live_tun = self
+                .engine
+                .as_mut()
+                .and_then(|engine| engine.runtime.network_settings().ok())
+                .map(|settings| settings.tun_enabled);
+            if let Some(tun_enabled) = live_tun {
+                self.profiles.preserve_runtime_tun(tun_enabled);
+            }
+        }
+        let baseline = self.engine.as_mut().and_then(|engine| {
+            let mode = engine.runtime.mode().ok()?;
+            let snapshot = engine.runtime.proxy_groups().ok()?;
+            let selections: Vec<(String, String)> = snapshot
+                .groups
+                .into_iter()
+                .filter(|group| group.kind.eq_ignore_ascii_case("selector"))
+                .filter_map(|group| group.selected.map(|node| (group.name, node)))
+                .collect();
+            Some((mode, selections))
+        });
+
+        let yaml = self.profiles.yaml(&selected)?;
+        let candidate = self.profiles.prepare_runtime_candidate(
+            &selected,
+            &yaml,
+            self.config.controller,
+            &self.config.secret,
+        )?;
+        {
+            let engine = self.engine.as_mut().expect("engine checked above");
+            let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
+            core.validate_candidate(candidate.path())?;
+        }
+
+        let previous = self.profiles.runtime_bytes().ok();
+        let runtime_path = self.profiles.materialize_runtime(
+            &selected,
+            self.config.controller,
+            &self.config.secret,
+        )?;
+        let applied = {
+            let engine = self.engine.as_mut().expect("engine checked above");
+            let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
+            core.apply_config(&runtime_path)
+                .and_then(|()| core.health())
+        };
+        if let Err(error) = applied {
+            if let Some(bytes) = previous
+                && crate::config::restore_runtime_artifact(&runtime_path, &bytes).is_ok()
+                && let Some(engine) = self.engine.as_mut()
+            {
+                let mut core =
+                    SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
+                let _ = core.apply_config(&runtime_path);
+                if let Some((mode, selections)) = baseline {
+                    let _ = engine.runtime.set_mode(mode);
+                    for (group, node) in selections {
+                        let _ = engine.runtime.select_proxy(&group, &node);
+                    }
+                }
+            }
+            return Err(error);
+        }
+        if let (Some(engine), Some((mode, selections))) = (&mut self.engine, baseline) {
+            let _ = engine.runtime.set_mode(mode);
+            for (group, node) in selections {
+                let _ = engine.runtime.select_proxy(&group, &node);
+            }
+        }
+        Ok(())
+    }
+}

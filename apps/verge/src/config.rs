@@ -11,6 +11,7 @@ pub mod network_test;
 mod preview;
 mod scripts;
 mod tailscale;
+mod tap;
 pub use preview::ConfigPreview;
 pub(crate) use preview::read_bounded;
 use scripts::CompileMode;
@@ -1308,6 +1309,7 @@ pub struct FileProfileStore {
     keychain_service: Option<String>,
     runtime_tun: Option<bool>,
     tun_device: Option<(String, bool)>,
+    tap_injection: Option<crate::tap::TapRuntimeInjection>,
     dev_mode: bool,
     profile_instances: BTreeMap<String, (u64, i64)>,
     next_profile_instance: u64,
@@ -1383,10 +1385,19 @@ impl FileProfileStore {
             keychain_service,
             runtime_tun: None,
             tun_device: None,
+            tap_injection: None,
             dev_mode: false,
             profile_instances,
             next_profile_instance,
         })
+    }
+
+    pub fn set_tap_injection(&mut self, injection: Option<crate::tap::TapRuntimeInjection>) {
+        self.tap_injection = injection;
+    }
+
+    pub fn tap_injection(&self) -> Option<&crate::tap::TapRuntimeInjection> {
+        self.tap_injection.as_ref()
     }
 
     pub(crate) fn profile_instance_meta(&self, id: &ProfileId) -> Option<(u64, i64)> {

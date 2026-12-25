@@ -38,6 +38,9 @@ pub use rule_explain::{
     ExplainTargetKind, RuleExplanation, explain_rule, parse_explain_target, parse_pin_rule_spec,
 };
 mod mcp;
+pub use crate::tap::{
+    TapCaptureConfig, TapCommand, TapCommandOutput, TapScopeMode, TapSessionStatus,
+};
 pub use mcp::{
     DEFAULT_MCP_PORT, MAX_AI_UNDO_SNAPSHOTS, MAX_MCP_PORT, MCP_AUDIT_LIMIT, MCP_SCOPE_READ,
     MCP_SCOPE_WRITE, MIN_MCP_PORT, McpAccessMode, McpAuditEntry, McpAuthKind, McpCallKind,
@@ -494,6 +497,9 @@ pub struct ApplicationSettings {
     /// 常用 TailRemote 远程桌面设备列表（仅用于快捷打开，不影响 Mihomo 运行配置）。
     #[serde(default)]
     pub tailremote_targets: Vec<TailRemoteTarget>,
+    /// MitM 抓包范围与本地缓存配置（按需启动 verge-tapd 时生效）。
+    #[serde(default)]
+    pub tap: TapCaptureConfig,
 }
 
 impl Default for ApplicationSettings {
@@ -507,6 +513,7 @@ impl Default for ApplicationSettings {
             global_hotkey: None,
             network_scenes: Vec::new(),
             tailremote_targets: Vec::new(),
+            tap: TapCaptureConfig::default(),
         }
     }
 }
@@ -531,6 +538,7 @@ impl ApplicationSettings {
         }
         validate_network_scenes(&self.network_scenes)?;
         validate_tailremote_targets(&self.tailremote_targets)?;
+        self.tap.validate()?;
         Ok(())
     }
 

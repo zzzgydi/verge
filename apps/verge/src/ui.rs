@@ -10,7 +10,8 @@ use crate::domain::{
     ProviderKind, ProviderSummary, ProxySnapshot, RealtimeEvent, RealtimeTopic, RuleEntry, RunMode,
     RuntimeCommand, RuntimeCommandOutput, RuntimeCommandResult, RuntimeSettings,
     SettingsImportPreview, SettingsScope, SystemProxyCommand, SystemProxyCommandResult,
-    SystemProxyState, TrafficEvent, UpdatePolicy,
+    SystemProxyState, TapCaptureConfig, TapCommand, TapCommandOutput, TapSessionStatus,
+    TrafficEvent, UpdatePolicy,
 };
 use serde::{Deserialize, Serialize};
 
@@ -221,6 +222,7 @@ pub enum UiRequest {
     Profile(AppCommand),
     Runtime(RuntimeCommand),
     SystemProxy(SystemProxyCommand),
+    Tap(TapCommand),
 }
 
 impl UiRequest {
@@ -231,6 +233,9 @@ impl UiRequest {
             Self::Profile(command) => command.risk(),
             Self::Runtime(command) => command.risk(),
             Self::SystemProxy(command) => command.risk(),
+            Self::Tap(TapCommand::GetStatus) => CommandRisk::ReadOnly,
+            Self::Tap(TapCommand::InstallCaCert) => CommandRisk::PrivilegedWrite,
+            Self::Tap(_) => CommandRisk::LowRiskWrite,
         }
     }
 }
@@ -262,6 +267,10 @@ pub enum UiResponse {
     SystemProxy {
         request: SystemProxyCommand,
         result: Result<SystemProxyCommandResult, AppError>,
+    },
+    Tap {
+        request: TapCommand,
+        result: Result<TapCommandOutput, AppError>,
     },
     Realtime(RealtimeEvent),
 }
@@ -412,6 +421,18 @@ pub enum UiAction {
         request_id: String,
         approved: bool,
         grant_write: bool,
+    },
+    RefreshTapStatus,
+    StartTap {
+        config: TapCaptureConfig,
+    },
+    StopTap,
+    UpdateTapConfig {
+        config: TapCaptureConfig,
+    },
+    InstallTapCaCert,
+    ExportTapCaCert {
+        destination: String,
     },
 }
 
@@ -713,6 +734,16 @@ impl UiAction {
                 approved,
                 grant_write,
             })],
+            Self::RefreshTapStatus => vec![UiRequest::Tap(TapCommand::GetStatus)],
+            Self::StartTap { config } => vec![UiRequest::Tap(TapCommand::Start { config })],
+            Self::StopTap => vec![UiRequest::Tap(TapCommand::Stop)],
+            Self::UpdateTapConfig { config } => {
+                vec![UiRequest::Tap(TapCommand::UpdateConfig { config })]
+            }
+            Self::InstallTapCaCert => vec![UiRequest::Tap(TapCommand::InstallCaCert)],
+            Self::ExportTapCaCert { destination } => {
+                vec![UiRequest::Tap(TapCommand::ExportCaCert { destination })]
+            }
         }
     }
 }
@@ -768,6 +799,9 @@ pub struct UiState {
     pub mcp_snapshot: Option<crate::domain::McpSnapshot>,
     /// 最近一条通过实时通道收到的 MCP 写操作记录（供 GUI 轻提示展示）。
     pub latest_mcp_activity: Option<crate::domain::McpAuditEntry>,
+    pub tap_status: TapSessionStatus,
+    pub tap_busy: bool,
+    pub tap_last_exported_path: Option<String>,
     pub connections: Option<Arc<ConnectionSnapshot>>,
     /// 从 daemon 初始快照加载的近期已关闭连接历史（最新在前）。
     pub closed_connections: Vec<crate::domain::ClosedConnectionEntry>,
@@ -784,6 +818,7 @@ pub struct UiState {
     pub pending: HashSet<&'static str>,
     pending_requests: HashMap<u64, &'static str>,
     pending_proxy_writes: HashSet<u64>,
+    pending_tap_writes: HashSet<u64>,
     /// Reads started since the last mutation can serve overlapping page refreshes.
     pending_refreshes: HashMap<u64, UiRequest>,
     latest_requests: HashMap<&'static str, u64>,
@@ -874,6 +909,8 @@ impl UiState {
         self.pending.clear();
         self.pending_requests.clear();
         self.pending_proxy_writes.clear();
+        self.pending_tap_writes.clear();
+        self.tap_busy = false;
         self.pending_refreshes.clear();
         self.latest_requests.clear();
         self.latest_delay_requests.clear();
@@ -886,6 +923,18 @@ impl UiState {
         if matches!(&envelope.request, UiRequest::SystemProxy(command) if !matches!(command, SystemProxyCommand::GetState))
         {
             self.pending_proxy_writes.insert(envelope.request_id);
+        }
+        if matches!(
+            &envelope.request,
+            UiRequest::Tap(
+                TapCommand::Start { .. }
+                    | TapCommand::Stop
+                    | TapCommand::UpdateConfig { .. }
+                    | TapCommand::InstallCaCert
+            )
+        ) {
+            self.pending_tap_writes.insert(envelope.request_id);
+            self.tap_busy = true;
         }
         let refresh_request = matches!(
             &envelope.request,
@@ -905,6 +954,7 @@ impl UiState {
                     | RuntimeCommand::ListProviders
                     | RuntimeCommand::StartRealtime { .. }
             ) | UiRequest::SystemProxy(SystemProxyCommand::GetState)
+                | UiRequest::Tap(TapCommand::GetStatus)
         );
         if refresh_request {
             self.pending_refreshes
@@ -973,6 +1023,9 @@ impl UiState {
         }
         if matches!(request, UiRequest::Runtime(_)) && error.code == ErrorCode::CoreUnavailable {
             self.core_status = CoreStatus::Offline;
+        }
+        if matches!(request, UiRequest::Tap(_)) && self.pending_tap_writes.is_empty() {
+            self.tap_busy = false;
         }
         if is_helper_user_canceled(request, &error) {
             return;
@@ -1249,6 +1302,23 @@ impl UiState {
         self.system_proxy = Some(result.state);
     }
 
+    pub fn apply_tap(&mut self, request: &TapCommand, output: TapCommandOutput) {
+        self.pending
+            .remove(request_key(&UiRequest::Tap(request.clone())));
+        if self.pending_tap_writes.is_empty() {
+            self.tap_busy = false;
+        }
+        match output {
+            TapCommandOutput::Status(status) => {
+                self.tap_status = *status;
+            }
+            TapCommandOutput::Exported { path } => {
+                self.tap_last_exported_path = Some(path);
+                self.tap_status.last_error = None;
+            }
+        }
+    }
+
     pub fn apply_realtime(&mut self, event: RealtimeEvent) {
         match event {
             RealtimeEvent::Traffic(traffic) => {
@@ -1344,6 +1414,13 @@ impl UiState {
                 Ok(result) => self.apply_system_proxy(&request, result),
                 Err(error) => self.fail(&UiRequest::SystemProxy(request), error),
             },
+            UiResponse::Tap { request, result } => match result {
+                Ok(output) => self.apply_tap(&request, output),
+                Err(error) => {
+                    self.tap_status.last_error = Some(error.message.clone());
+                    self.fail(&UiRequest::Tap(request), error);
+                }
+            },
             UiResponse::Realtime(event) => self.apply_realtime(event),
         }
     }
@@ -1380,6 +1457,8 @@ impl UiState {
             };
         self.pending_requests.remove(&request_id);
         self.pending_proxy_writes.remove(&request_id);
+        self.pending_tap_writes.remove(&request_id);
+        self.tap_busy = !self.pending_tap_writes.is_empty();
         self.pending_refreshes.remove(&request_id);
         if !stale || is_write_request(&request) {
             self.apply_response(envelope.response);
@@ -1412,6 +1491,7 @@ fn response_request(response: &UiResponse) -> Option<UiRequest> {
         UiResponse::Profile { request, .. } => Some(UiRequest::Profile(request.clone())),
         UiResponse::Runtime { request, .. } => Some(UiRequest::Runtime(request.clone())),
         UiResponse::SystemProxy { request, .. } => Some(UiRequest::SystemProxy(request.clone())),
+        UiResponse::Tap { request, .. } => Some(UiRequest::Tap(request.clone())),
         UiResponse::Realtime(_) => None,
     }
 }
@@ -1532,6 +1612,8 @@ fn request_key(request: &UiRequest) -> &'static str {
             | RuntimeCommand::DrainRealtime,
         ) => "realtime",
         UiRequest::SystemProxy(_) => "system_proxy",
+        UiRequest::Tap(TapCommand::GetStatus) => "tap_status",
+        UiRequest::Tap(_) => "tap_write",
     }
 }
 
@@ -2485,5 +2567,138 @@ mod tests {
             },
         ));
         assert!(!state.delay_errors.contains_key("Custom-Exit"));
+    }
+
+    #[test]
+    fn tap_actions_and_busy_state_lifecycle() {
+        assert_eq!(
+            UiAction::RefreshTapStatus.requests(),
+            [UiRequest::Tap(TapCommand::GetStatus)]
+        );
+        assert_eq!(
+            UiAction::StartTap {
+                config: TapCaptureConfig::default(),
+            }
+            .requests(),
+            [UiRequest::Tap(TapCommand::Start {
+                config: TapCaptureConfig::default(),
+            })]
+        );
+        assert_eq!(
+            UiAction::StopTap.requests(),
+            [UiRequest::Tap(TapCommand::Stop)]
+        );
+        assert_eq!(
+            UiAction::UpdateTapConfig {
+                config: TapCaptureConfig::default(),
+            }
+            .requests(),
+            [UiRequest::Tap(TapCommand::UpdateConfig {
+                config: TapCaptureConfig::default(),
+            })]
+        );
+        assert_eq!(
+            UiAction::InstallTapCaCert.requests(),
+            [UiRequest::Tap(TapCommand::InstallCaCert)]
+        );
+        assert_eq!(
+            UiAction::ExportTapCaCert {
+                destination: "/tmp/ca-cert.pem".into(),
+            }
+            .requests(),
+            [UiRequest::Tap(TapCommand::ExportCaCert {
+                destination: "/tmp/ca-cert.pem".into(),
+            })]
+        );
+
+        let mut state = UiState::default();
+        let req_envelope =
+            |request_id: u64, operation_id: u64, request: UiRequest| UiRequestEnvelope {
+                request_id,
+                operation_id,
+                operation_index: 0,
+                operation_len: 1,
+                context: CommandContext {
+                    actor: crate::domain::CommandActor::UserInterface,
+                    approval: None,
+                },
+                request,
+            };
+        let start_req = req_envelope(
+            1,
+            1,
+            UiRequest::Tap(TapCommand::Start {
+                config: TapCaptureConfig::default(),
+            }),
+        );
+        state.begin_envelope(&start_req);
+        assert!(state.tap_busy);
+        state.apply_response_envelope(UiResponseEnvelope::for_request(
+            &start_req,
+            UiResponse::Tap {
+                request: TapCommand::Start {
+                    config: TapCaptureConfig::default(),
+                },
+                result: Ok(TapCommandOutput::Status(Box::new(TapSessionStatus {
+                    running: true,
+                    proxy_addr: Some("127.0.0.1:8787".into()),
+                    ..TapSessionStatus::default()
+                }))),
+            },
+        ));
+        assert!(!state.tap_busy);
+        assert!(state.tap_status.running);
+        assert_eq!(
+            state.tap_status.proxy_addr.as_deref(),
+            Some("127.0.0.1:8787")
+        );
+
+        let export_req = req_envelope(
+            2,
+            2,
+            UiRequest::Tap(TapCommand::ExportCaCert {
+                destination: "/tmp/ca-cert.pem".into(),
+            }),
+        );
+        state.begin_envelope(&export_req);
+        assert!(!state.tap_busy);
+        state.apply_response_envelope(UiResponseEnvelope::for_request(
+            &export_req,
+            UiResponse::Tap {
+                request: TapCommand::ExportCaCert {
+                    destination: "/tmp/ca-cert.pem".into(),
+                },
+                result: Ok(TapCommandOutput::Exported {
+                    path: "/tmp/ca-cert.pem".into(),
+                }),
+            },
+        ));
+        assert_eq!(
+            state.tap_last_exported_path.as_deref(),
+            Some("/tmp/ca-cert.pem")
+        );
+
+        let stop_req = req_envelope(3, 3, UiRequest::Tap(TapCommand::Stop));
+        state.begin_envelope(&stop_req);
+        assert!(state.tap_busy);
+        state.apply_response_envelope(UiResponseEnvelope::for_request(
+            &stop_req,
+            UiResponse::Tap {
+                request: TapCommand::Stop,
+                result: Err(AppError::new(ErrorCode::PlatformFailed, "stop failed")),
+            },
+        ));
+        assert!(!state.tap_busy);
+        assert_eq!(state.tap_status.last_error.as_deref(), Some("stop failed"));
+        assert_eq!(
+            state.last_error.as_ref().map(|e| e.message.as_str()),
+            Some("stop failed")
+        );
+
+        let install_req = req_envelope(4, 4, UiRequest::Tap(TapCommand::InstallCaCert));
+        state.begin_envelope(&install_req);
+        assert!(state.tap_busy);
+        state.disconnect("lost connection".into());
+        assert!(!state.tap_busy);
     }
 }

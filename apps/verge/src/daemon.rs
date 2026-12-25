@@ -246,6 +246,7 @@ mod proxy_job;
 mod scenes;
 mod scripts;
 mod system_proxy;
+mod tap;
 pub use dev::stop_dev_daemon;
 mod tray;
 mod tun;
@@ -267,6 +268,7 @@ struct Backend {
     optimization_connections: std::collections::HashMap<u64, u64>,
     agent_connections: std::collections::HashSet<u64>,
     mcp: crate::mcp::McpServerHandle,
+    tap: tap::TapManager,
     geo_job_running: bool,
     provider_update_jobs: usize,
     pending_provider_ops: std::collections::HashMap<(u64, u64), Vec<UiRequestEnvelope>>,
@@ -369,6 +371,7 @@ impl Backend {
             optimization_connections: Default::default(),
             agent_connections: Default::default(),
             mcp: crate::mcp::McpServerHandle::new(mcp_store, None, None, None),
+            tap: tap::TapManager::default(),
             geo_job_running: false,
             provider_update_jobs: 0,
             pending_provider_ops: Default::default(),
@@ -513,6 +516,7 @@ impl Backend {
         let phase = Instant::now();
         self.mcp.shutdown();
         self.optimization.shutdown();
+        self.shutdown_tap();
         self.log_app(
             "info",
             format!(
@@ -574,6 +578,7 @@ impl Backend {
     }
 
     fn poll(&mut self) -> Result<(), AppError> {
+        self.reap_tap_if_exited();
         if self.optimization.verifying() {
             return Ok(());
         }
@@ -787,6 +792,21 @@ impl Backend {
                     let result = self.set_tun_network(settings);
                     return UiResponse::Runtime { request, result };
                 }
+                if matches!(
+                    request,
+                    RuntimeCommand::SetMode {
+                        mode: crate::domain::RunMode::Global
+                    }
+                ) && self.tap.is_running()
+                {
+                    return UiResponse::Runtime {
+                        request,
+                        result: Err(AppError::new(
+                            ErrorCode::Conflict,
+                            "Stop MitM capture before switching to Global mode",
+                        )),
+                    };
+                }
                 let unavailable = self.runtime_unavailable();
                 let result = match &mut self.engine {
                     Some(engine) => {
@@ -807,6 +827,10 @@ impl Backend {
                 }
                 let result = self.execute_system_proxy(request.clone());
                 UiResponse::SystemProxy { request, result }
+            }
+            UiRequest::Tap(request) => {
+                let result = self.execute_tap(request.clone());
+                UiResponse::Tap { request, result }
             }
         }
     }
@@ -923,6 +947,7 @@ impl Backend {
                 settings.system_proxy = self.settings.get().system_proxy.clone();
                 settings.network_scenes = self.settings.get().network_scenes.clone();
                 settings.tailremote_targets = self.settings.get().tailremote_targets.clone();
+                settings.tap = self.settings.get().tap.clone();
                 self.persist_settings(&settings)?;
             }
             AppCommand::UpdateSystemProxySettings { settings } => {
@@ -2408,6 +2433,7 @@ impl Backend {
                 crate::ipc::protocol::AUTOMATION_V1.into(),
                 crate::ipc::protocol::CLI_MCP_V1.into(),
                 crate::ipc::protocol::MCP_HTTP_V1.into(),
+                crate::ipc::protocol::TAP_MITM_V1.into(),
                 crate::script::CAPABILITY.into(),
                 crate::optimization::CAPABILITY.into(),
             ],
@@ -2969,7 +2995,7 @@ fn run_daemon_backend(
                             command_bus,
                             &event_tx,
                             conn_id,
-                            envelope,
+                            *envelope,
                             response,
                             &mut isolated_jobs,
                         );
@@ -3669,7 +3695,10 @@ fn handle_daemon_request(
                 }
                 spawn_remote_profile_fetch(
                     job,
-                    ProfileFetchOrigin::Ipc { conn_id, envelope },
+                    ProfileFetchOrigin::Ipc {
+                        conn_id,
+                        envelope: Box::new(envelope),
+                    },
                     event_tx,
                 );
             }
@@ -4034,7 +4063,7 @@ fn handle_daemon_request(
                     command.clone(),
                     proxy_job::Origin::Ipc {
                         conn_id,
-                        envelope: envelope.clone(),
+                        envelope: Box::new(envelope.clone()),
                     },
                     event_tx,
                 )
@@ -4245,7 +4274,7 @@ fn spawn_gui_process() -> std::io::Result<()> {
 enum ProfileFetchOrigin {
     Ipc {
         conn_id: u64,
-        envelope: UiRequestEnvelope,
+        envelope: Box<UiRequestEnvelope>,
     },
     Tray,
     Scheduled,
@@ -4347,6 +4376,12 @@ struct ScenePollOutcome {
 impl scenes::SceneActionTarget for Backend {
     fn set_mode(&mut self, mode: crate::domain::RunMode) -> Result<(), AppError> {
         use crate::application::RuntimeControl as _;
+        if mode == crate::domain::RunMode::Global && self.tap.is_running() {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                "Stop MitM capture before switching to Global mode",
+            ));
+        }
         let unavailable = self.runtime_unavailable();
         let engine = self.engine.as_mut().ok_or(unavailable)?;
         engine.runtime.set_mode(mode)
@@ -4507,6 +4542,7 @@ fn response_succeeded(response: &UiResponse) -> bool {
         UiResponse::Profile { result, .. } => result.is_ok(),
         UiResponse::Runtime { result, .. } => result.is_ok(),
         UiResponse::SystemProxy { result, .. } => result.is_ok(),
+        UiResponse::Tap { result, .. } => result.is_ok(),
         UiResponse::Realtime(_) => true,
         UiResponse::Optimization { result, .. } => result.is_ok(),
     }
@@ -4580,6 +4616,10 @@ fn failed_response(request: UiRequest, error: AppError) -> UiResponse {
             result: Err(error),
         },
         UiRequest::SystemProxy(request) => UiResponse::SystemProxy {
+            request,
+            result: Err(error),
+        },
+        UiRequest::Tap(request) => UiResponse::Tap {
             request,
             result: Err(error),
         },

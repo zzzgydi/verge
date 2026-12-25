@@ -449,6 +449,7 @@ pub(super) fn changes_menu(request: &UiRequest) -> bool {
                 | RuntimeCommand::UpdateProvider { .. }
         ),
         UiRequest::Profile(command) => command.risk() != crate::domain::CommandRisk::ReadOnly,
+        UiRequest::Tap(_) => false,
     }
 }
 
