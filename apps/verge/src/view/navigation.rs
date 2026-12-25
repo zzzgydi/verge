@@ -554,6 +554,23 @@ fn sidebar_motion(target: f32) -> SpringAnimation<f32> {
     SpringAnimation::new(SpringConfig::new(625., 50., 1.)).to(target)
 }
 
+fn is_han(ch: char) -> bool {
+    matches!(ch, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}')
+}
+
+fn sidebar_nav_label(lang: Lang, text: &str) -> String {
+    if lang != Lang::ZhCn {
+        return text.to_string();
+    }
+    let mut chars = text.chars();
+    match (chars.next(), chars.next(), chars.next()) {
+        (Some(first), Some(second), None) if is_han(first) && is_han(second) => {
+            format!("{first} {second}")
+        }
+        _ => text.to_string(),
+    }
+}
+
 fn reveal(element: Div, id: impl Into<ElementId>, expanded: f32) -> impl IntoElement {
     element.with_spring(id, sidebar_motion(expanded), |element, value| {
         element.opacity(value.clamp(0., 1.))
@@ -653,7 +670,7 @@ impl MainView {
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_size(px(13.5))
-                                .child(tr(lang, label)),
+                                .child(sidebar_nav_label(lang, tr(lang, label))),
                             SharedString::from(format!("sidebar-label-{page:?}")),
                             expanded,
                         ))
@@ -850,5 +867,36 @@ impl MainView {
                     )))
                 },
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn sidebar_nav_label_spaces_two_han_chars_in_zh_cn_only() {
+        let mut zh_labels = Vec::new();
+        for (_, key, _) in ENTRIES {
+            zh_labels.push(sidebar_nav_label(Lang::ZhCn, tr(Lang::ZhCn, key)));
+        }
+        assert_eq!(
+            zh_labels,
+            vec![
+                "概 览", "代 理", "配 置", "规 则", "连 接", "测 试", "日 志", "设 置",
+            ]
+        );
+
+        for (_, key, _) in ENTRIES {
+            let en = tr(Lang::En, key);
+            assert_eq!(sidebar_nav_label(Lang::En, en), en);
+        }
+
+        assert_eq!(sidebar_nav_label(Lang::ZhCn, "家"), "家");
+        assert_eq!(sidebar_nav_label(Lang::ZhCn, "主菜单"), "主菜单");
+        assert_eq!(sidebar_nav_label(Lang::ZhCn, "UI"), "UI");
+        assert_eq!(sidebar_nav_label(Lang::ZhCn, "A览"), "A览");
+        assert_eq!(sidebar_nav_label(Lang::En, "概览"), "概览");
     }
 }
