@@ -3120,7 +3120,11 @@ fn run_daemon_backend(
                 }
             }
             // 全局快捷键按下 = 托盘"Show Verge"：唤醒主 GUI 或拉起 GUI 进程。
-            DaemonEvent::Tray(TrayCommand::ShowMainWindow) | DaemonEvent::HotkeyPressed => {
+            DaemonEvent::Tray(TrayCommand::ShowMainWindow) => {
+                show_main_window(&server);
+            }
+            #[cfg(target_os = "macos")]
+            DaemonEvent::HotkeyPressed => {
                 show_main_window(&server);
             }
             DaemonEvent::Tray(TrayCommand::Quit) => {
@@ -4327,6 +4331,7 @@ enum DaemonEvent {
     McpAuthPending(crate::domain::PendingMcpAuthRequest),
     McpClientsUpdated(Vec<crate::domain::McpClientGrant>),
     /// 全局快捷键按下（守护进程持有注册，GUI 不在跑时也能呼出主窗口）。
+    #[cfg(target_os = "macos")]
     HotkeyPressed,
     RealtimeTick,
     PollTick,

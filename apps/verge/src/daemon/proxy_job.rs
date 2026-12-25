@@ -264,7 +264,6 @@ pub(super) fn deferred(event: &DaemonEvent, operation: Option<(u64, u64)>) -> bo
         | DaemonEvent::TrayRefreshed(_)
         | DaemonEvent::WorkerDone { .. }
         | DaemonEvent::ProviderUpdateDone { .. }
-        | DaemonEvent::HotkeyPressed
         | DaemonEvent::McpActivity(_)
         | DaemonEvent::McpAuthPending(_)
         | DaemonEvent::McpClientsUpdated(_)
@@ -272,6 +271,8 @@ pub(super) fn deferred(event: &DaemonEvent, operation: Option<(u64, u64)>) -> bo
             IpcServerEvent::Connected { .. } | IpcServerEvent::Disconnected { .. },
         )
         | DaemonEvent::Tray(TrayCommand::ShowMainWindow | TrayCommand::Quit) => false,
+        #[cfg(target_os = "macos")]
+        DaemonEvent::HotkeyPressed => false,
         DaemonEvent::McpCommit(commit)
             if matches!(
                 commit.as_ref(),

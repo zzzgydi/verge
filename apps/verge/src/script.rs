@@ -134,6 +134,7 @@ pub fn transform(
     Ok(preview)
 }
 
+#[cfg_attr(all(test, not(unix)), allow(dead_code))]
 fn run_process(
     executable: &std::path::Path,
     input: Vec<u8>,
@@ -201,6 +202,7 @@ fn memory_exceeded(pid: u32) -> bool {
 }
 
 #[cfg(not(target_os = "macos"))]
+#[cfg_attr(all(test, not(unix)), allow(dead_code))]
 fn memory_exceeded(_pid: u32) -> bool {
     false
 }
