@@ -1,4 +1,4 @@
-use super::ProxyPage;
+use super::{ProxyPage, TOOLBAR_CONTROL_RADIUS, TOOLBAR_ICON_SIZE};
 use crate::{
     appearance::{self, metrics},
     i18n::{Lang, fmt, tr},
@@ -253,7 +253,7 @@ fn trailing_action_width(lang: Lang, window: &Window) -> Pixels {
                 .ceil(),
         )
     });
-    let chrome = rems(1.25).to_pixels(rem) + px(14. + 2. + 4.);
+    let chrome = rems(1.25).to_pixels(rem) + px(TOOLBAR_ICON_SIZE + 2. + 4.);
     max_label_width + chrome
 }
 
@@ -356,10 +356,10 @@ pub(super) fn render(
             Button::new(SharedString::from(format!("locate-{group}")))
                 .debug_selector(move || format!("locate-{group}"))
                 .small()
-                .w(px(metrics::COMPACT_CONTROL))
-                .h(px(metrics::COMPACT_CONTROL))
+                .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                 .flex_shrink_0()
-                .rounded(px(6.))
+                .rounded(px(TOOLBAR_CONTROL_RADIUS))
                 .outline()
                 .accessibility_label(tr(lang, "proxies.locate"))
                 .tooltip(tr(lang, "proxies.locate"))
@@ -372,7 +372,7 @@ pub(super) fn render(
                 crate::kubai_icons::ProxyGroupActionSlot::HeaderLocate,
             ),
             crate::kubai_icons::KubaiLineIcon::LocateFixed,
-            px(14.),
+            px(TOOLBAR_ICON_SIZE),
             None,
             entry.selected.is_none(),
             false,
@@ -382,21 +382,13 @@ pub(super) fn render(
                 Button::new(("pick-fastest", group))
                     .debug_selector(move || format!("pick-fastest-{group}"))
                     .small()
-                    .h(px(metrics::COMPACT_CONTROL))
+                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                     .flex_shrink_0()
-                    .rounded(px(6.))
+                    .rounded(px(TOOLBAR_CONTROL_RADIUS))
                     .outline()
                     .tooltip(fastest_tooltip)
                     .when(fastest_actionable, |button| {
-                        button
-                            .bg(cx.theme().accent)
-                            .text_color(cx.theme().accent_foreground)
-                            .border_1()
-                            .border_color(cx.theme().list_active_border.opacity(if dark {
-                                0.65
-                            } else {
-                                0.8
-                            }))
+                        active_dropdown_style(button, dark, cx)
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.pick_fastest(group, cx);
@@ -407,7 +399,7 @@ pub(super) fn render(
                     crate::kubai_icons::ProxyGroupActionSlot::PickFastest,
                 ),
                 crate::kubai_icons::KubaiLineIcon::Zap,
-                px(14.),
+                px(TOOLBAR_ICON_SIZE),
                 Some(tr(lang, "proxies.pick_fastest").into()),
                 !fastest_actionable,
                 false,
@@ -422,7 +414,7 @@ pub(super) fn render(
                     .w(trailing_action_width)
                     .justify_center()
                     .flex_shrink_0()
-                    .rounded(px(6.))
+                    .rounded(px(TOOLBAR_CONTROL_RADIUS))
                     .danger()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.cancel_group_tests(group, cx);
@@ -433,7 +425,7 @@ pub(super) fn render(
                     crate::kubai_icons::ProxyGroupActionSlot::HeaderTestOrStop,
                 ),
                 crate::kubai_icons::KubaiLineIcon::CircleStop,
-                px(14.),
+                px(TOOLBAR_ICON_SIZE),
                 Some(tr(lang, "proxies.stop_testing").into()),
                 false,
                 false,
@@ -447,7 +439,7 @@ pub(super) fn render(
                     .w(trailing_action_width)
                     .justify_center()
                     .flex_shrink_0()
-                    .rounded(px(6.))
+                    .rounded(px(TOOLBAR_CONTROL_RADIUS))
                     .outline()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.test_all(group, cx);
@@ -458,7 +450,7 @@ pub(super) fn render(
                     crate::kubai_icons::ProxyGroupActionSlot::HeaderTestOrStop,
                 ),
                 crate::kubai_icons::KubaiLineIcon::Gauge,
-                px(14.),
+                px(TOOLBAR_ICON_SIZE),
                 Some(tr(lang, "proxies.test_group").into()),
                 page.tests_blocked(),
                 false,
@@ -480,9 +472,9 @@ pub(super) fn render(
                     slot.child(Styled::h(
                         Input::new(search)
                             .small()
-                            .rounded(px(6.))
+                            .rounded(px(TOOLBAR_CONTROL_RADIUS))
                             .cleanable(true)
-                            .prefix(Icon::new(IconName::Settings2).size(px(13.))),
+                            .prefix(Icon::new(IconName::Settings2).size(px(TOOLBAR_ICON_SIZE))),
                         px(metrics::TOOLBAR_CONTROL_HEIGHT),
                     ))
                 }),
@@ -511,7 +503,7 @@ pub(super) fn render(
                 .small()
                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                 .flex_shrink_0()
-                .rounded(px(6.))
+                .rounded(px(TOOLBAR_CONTROL_RADIUS))
                 .outline()
                 .dropdown_caret(true)
                 .selected(sort != 0)
@@ -545,7 +537,7 @@ pub(super) fn render(
                 .small()
                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                 .flex_shrink_0()
-                .rounded(px(6.))
+                .rounded(px(TOOLBAR_CONTROL_RADIUS))
                 .outline()
                 .dropdown_caret(true)
                 .selected(active_filters > 0)

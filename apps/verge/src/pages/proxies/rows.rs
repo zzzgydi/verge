@@ -591,7 +591,6 @@ fn card(group: usize, member: usize, page: &ProxyPage, cx: &mut Context<ProxyPag
     let test_label = tr(page.lang, "proxies.test_delay");
     let jump_label = tr(page.lang, "proxies.jump_to_group");
     let cursor = page.keyboard_cursor();
-    let dark = cx.theme().is_dark();
     gpui_kit::base::Button::new(SharedString::from(id.clone()))
         .role(Role::RadioButton)
         .accessibility_label(format!("{}: {}", entry.name, proxy))
@@ -671,46 +670,21 @@ fn card(group: usize, member: usize, page: &ProxyPage, cx: &mut Context<ProxyPag
                 .min_w_0()
                 .gap_1()
                 .child(
-                    h_flex()
+                    div()
+                        .debug_selector(move || format!("proxy-name-{group}-{member}"))
                         .w_full()
                         .min_w_0()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .debug_selector(move || format!("proxy-name-{group}-{member}"))
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(13.5))
-                                .line_height(px(18.))
-                                .when(selected, |title| title.font_semibold())
-                                .when(!selected, |title| title.font_medium())
-                                .text_color(if failed && !selected {
-                                    cx.theme().muted_foreground
-                                } else {
-                                    cx.theme().foreground
-                                })
-                                .truncate()
-                                .child(proxy.clone()),
-                        )
-                        .when(selected, |title_row| {
-                            title_row.child(
-                                div()
-                                    .debug_selector(move || {
-                                        format!("proxy-marker-{group}-{member}")
-                                    })
-                                    .flex_shrink_0()
-                                    .px(px(5.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .bg(cx.theme().primary.opacity(if dark { 0.2 } else { 0.12 }))
-                                    .text_size(px(10.5))
-                                    .line_height(px(14.))
-                                    .font_semibold()
-                                    .text_color(cx.theme().accent_foreground)
-                                    .child(tr(page.lang, "proxies.active_badge")),
-                            )
-                        }),
+                        .text_size(px(13.5))
+                        .line_height(px(18.))
+                        .when(selected, |title| title.font_semibold())
+                        .when(!selected, |title| title.font_medium())
+                        .text_color(if failed && !selected {
+                            cx.theme().muted_foreground
+                        } else {
+                            cx.theme().foreground
+                        })
+                        .truncate()
+                        .child(proxy.clone()),
                 )
                 .child(metadata),
         )
@@ -732,17 +706,18 @@ fn card(group: usize, member: usize, page: &ProxyPage, cx: &mut Context<ProxyPag
                 .debug_selector(move || format!("delay-{group}-{member}"))
                 .accessibility_label(format!("{}: {}", proxy, delay_view.label))
                 .xsmall()
-                .min_w(px(DELAY_BUTTON_MIN_WIDTH))
+                .w(px(DELAY_BUTTON_WIDTH))
+                .min_w(px(DELAY_BUTTON_WIDTH))
+                .max_w(px(DELAY_BUTTON_WIDTH))
                 .h(px(DELAY_BUTTON_HEIGHT))
                 .px(px(DELAY_BUTTON_PADDING_X))
+                .justify_center()
                 .flex_shrink_0()
                 .rounded(px(5.))
-                .border_1()
-                .border_color(cx.theme().border.opacity(if dark { 0.72 } else { 0.85 }))
                 .custom(delay_view.button_style(cx))
                 // Keep the foreground on the content as well: pointer/disabled styles
                 // must never replace the color of a newly received measurement.
-                .child(delay_view.content(effective_pending, group, member))
+                .child(delay_view.content(effective_pending, group, member, cx))
                 .disabled(detail.is_none())
                 .loading(effective_pending)
                 .when_some(failure_tooltip, |this, tip| this.tooltip(tip))
@@ -815,65 +790,30 @@ fn selection_color(cx: &App) -> Hsla {
     cx.theme().primary
 }
 
-pub(super) const DELAY_BUTTON_MIN_WIDTH: f32 = 76.0;
+pub(super) const DELAY_BUTTON_WIDTH: f32 = 76.0;
 pub(super) const DELAY_BUTTON_HEIGHT: f32 = 24.0;
-const DELAY_BUTTON_PADDING_X: f32 = 7.5;
-const SIGNAL_BAR_HEIGHTS: [f32; 4] = [3.5, 6.0, 8.5, 11.0];
-const SIGNAL_BAR_WIDTH: f32 = 2.0;
-const SIGNAL_BAR_GAP: f32 = 1.5;
+const DELAY_BUTTON_PADDING_X: f32 = 4.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DelayIcon {
-    SignalBars(u8),
-    Glyph(gpui_kit::assets::IconName),
+pub(super) fn delay_button_hover_bg(cx: &App) -> Hsla {
+    let dark = cx.theme().is_dark();
+    cx.theme()
+        .foreground
+        .opacity(if dark { 0.14 } else { 0.09 })
 }
 
-fn signal_bars_for_delay(ms: u32) -> u8 {
-    if ms < 100 {
-        4
-    } else if ms < 200 {
-        3
-    } else if ms < 500 {
-        2
-    } else {
-        1
-    }
-}
-
-fn render_signal_bars(active_bars: u8, color: Hsla, group: usize, member: usize) -> AnyElement {
-    let inactive_color = color.opacity(0.22);
-    h_flex()
-        .h(px(12.))
-        .items_end()
-        .gap(px(SIGNAL_BAR_GAP))
-        .flex_shrink_0()
-        .children(
-            SIGNAL_BAR_HEIGHTS
-                .into_iter()
-                .enumerate()
-                .map(move |(ix, height)| {
-                    let bar_color = if (ix as u8) < active_bars {
-                        color
-                    } else {
-                        inactive_color
-                    };
-                    div()
-                        .debug_selector(move || format!("delay-signal-bar-{group}-{member}-{ix}"))
-                        .w(px(SIGNAL_BAR_WIDTH))
-                        .h(px(height))
-                        .flex_shrink_0()
-                        .rounded(px(1.))
-                        .bg(bar_color)
-                }),
-        )
-        .into_any_element()
+pub(super) fn delay_button_active_bg(cx: &App) -> Hsla {
+    let dark = cx.theme().is_dark();
+    cx.theme()
+        .foreground
+        .opacity(if dark { 0.22 } else { 0.15 })
 }
 
 /// Text and color are derived together, including while the pointer stays on the button.
 pub(super) struct DelayPresentation {
     pub(super) label: String,
     pub(super) color: Hsla,
-    pub(super) icon: Option<DelayIcon>,
+    pub(super) icon: Option<gpui_kit::assets::IconName>,
+    pub(super) numeric: bool,
 }
 
 impl DelayPresentation {
@@ -885,8 +825,8 @@ impl DelayPresentation {
         cx: &App,
     ) -> Self {
         let neutral = crate::appearance::delay_neutral(cx);
-        let (label, color, icon) = if pending {
-            (tr(lang, "proxies.testing").into(), neutral, None)
+        let (label, color, icon, numeric) = if pending {
+            (tr(lang, "proxies.testing").into(), neutral, None, false)
         } else if let Some(error) = error {
             (
                 tr(
@@ -899,49 +839,50 @@ impl DelayPresentation {
                 )
                 .into(),
                 cx.theme().danger,
-                Some(DelayIcon::Glyph(gpui_kit::assets::IconName::CircleAlert)),
+                Some(gpui_kit::assets::IconName::CircleAlert),
+                false,
             )
         } else {
             match delay {
                 Some(0) => (
                     tr(lang, "proxies.timeout").into(),
                     cx.theme().danger,
-                    Some(DelayIcon::Glyph(gpui_kit::assets::IconName::CircleAlert)),
+                    Some(gpui_kit::assets::IconName::CircleAlert),
+                    false,
                 ),
                 Some(ms) => (
                     format!("{ms} ms"),
                     crate::appearance::delay_color(ms, cx),
-                    Some(DelayIcon::SignalBars(signal_bars_for_delay(ms))),
+                    None,
+                    true,
                 ),
-                None => (
-                    tr(lang, "proxies.test_delay").into(),
-                    neutral,
-                    Some(DelayIcon::Glyph(gpui_kit::assets::IconName::Gauge)),
-                ),
+                None => (tr(lang, "proxies.test_delay").into(), neutral, None, false),
             }
         };
-        Self { label, color, icon }
+        Self {
+            label,
+            color,
+            icon,
+            numeric,
+        }
     }
 
-    pub(super) fn content(&self, pending: bool, group: usize, member: usize) -> AnyElement {
+    pub(super) fn content(
+        &self,
+        pending: bool,
+        group: usize,
+        member: usize,
+        cx: &App,
+    ) -> AnyElement {
         let color = self.color;
+        let numeric = self.numeric;
         h_flex()
             .debug_selector(move || format!("delay-content-{group}-{member}"))
             .flex_shrink_0()
-            .gap_1()
+            .gap(px(3.))
             .items_center()
             .justify_center()
-            .when_some(self.icon.filter(|_| !pending), |row, icon| {
-                let visual = match icon {
-                    DelayIcon::SignalBars(active_bars) => {
-                        render_signal_bars(active_bars, color, group, member)
-                    }
-                    DelayIcon::Glyph(glyph) => Icon::new(glyph)
-                        .size(px(12.))
-                        .flex_shrink_0()
-                        .text_color(color)
-                        .into_any_element(),
-                };
+            .when_some(self.icon.filter(|_| !pending), |row, glyph| {
                 row.child(
                     h_flex()
                         .debug_selector(move || format!("delay-icon-{group}-{member}"))
@@ -949,7 +890,12 @@ impl DelayPresentation {
                         .px(px(1.))
                         .items_center()
                         .justify_center()
-                        .child(visual),
+                        .child(
+                            Icon::new(glyph)
+                                .size(px(12.))
+                                .flex_shrink_0()
+                                .text_color(color),
+                        ),
                 )
             })
             .child(
@@ -957,9 +903,12 @@ impl DelayPresentation {
                     .debug_selector(move || format!("delay-label-{group}-{member}"))
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .text_size(px(11.5))
+                    .text_size(px(11.))
                     .line_height(px(15.))
                     .font_semibold()
+                    .when(numeric, |label| {
+                        label.font_family(cx.theme().mono_font_family.clone())
+                    })
                     .font_features(appearance::tabular_nums())
                     .text_color(color)
                     .child(self.label.clone()),
@@ -968,12 +917,11 @@ impl DelayPresentation {
     }
 
     pub(super) fn button_style(&self, cx: &App) -> ButtonCustomVariant {
-        let dark = cx.theme().is_dark();
         ButtonCustomVariant::new(cx)
             .foreground(self.color)
             .color(transparent_black())
-            .hover(cx.theme().muted.opacity(if dark { 0.55 } else { 0.65 }))
-            .active(cx.theme().muted.opacity(if dark { 0.8 } else { 0.9 }))
+            .hover(delay_button_hover_bg(cx))
+            .active(delay_button_active_bg(cx))
     }
 }
 
@@ -1044,5 +992,56 @@ mod tests {
         cx.simulate_mouse_move(point(px(300.), px(300.)), None, Modifiers::default());
         cx.run_until_parked();
         assert_eq!(*color.borrow(), Some(expected));
+    }
+
+    #[gpui_kit::test]
+    fn delay_presentation_keeps_icons_only_for_failures_and_uses_distinct_hover_fills(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::component::theme::ThemeMode;
+
+        cx.update(gpui_kit::init);
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            cx.update(|cx| {
+                crate::appearance::apply(mode, cx);
+                let normal = DelayPresentation::new(false, Some(76), None, Lang::En, cx);
+                assert_eq!(normal.label, "76 ms");
+                assert_eq!(normal.icon, None);
+                assert!(normal.numeric);
+
+                let untested = DelayPresentation::new(false, None, None, Lang::ZhCn, cx);
+                assert_eq!(untested.icon, None);
+                assert!(!untested.numeric);
+
+                let pending = DelayPresentation::new(true, Some(76), None, Lang::En, cx);
+                assert_eq!(pending.icon, None);
+                assert!(!pending.numeric);
+
+                let timeout = DelayPresentation::new(false, Some(0), None, Lang::ZhCn, cx);
+                assert_eq!(timeout.icon, Some(gpui_kit::assets::IconName::CircleAlert));
+                assert!(!timeout.numeric);
+
+                let failed_err = AppError::new(
+                    crate::domain::ErrorCode::ProxyDelayFailed,
+                    "connection refused",
+                );
+                let failed = DelayPresentation::new(false, None, Some(&failed_err), Lang::En, cx);
+                assert_eq!(failed.icon, Some(gpui_kit::assets::IconName::CircleAlert));
+                assert!(!failed.numeric);
+
+                let hover = delay_button_hover_bg(cx);
+                let active = delay_button_active_bg(cx);
+                assert!(hover.a >= 0.08);
+                assert!(active.a > hover.a);
+                assert_eq!(
+                    normal.button_style(cx),
+                    ButtonCustomVariant::new(cx)
+                        .foreground(normal.color)
+                        .color(transparent_black())
+                        .hover(hover)
+                        .active(active)
+                );
+            });
+        }
     }
 }

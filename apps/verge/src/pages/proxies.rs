@@ -59,6 +59,9 @@ fn resolve_leaf_in<'a>(snapshot: &'a ProxySnapshot, start: &'a str) -> &'a str {
     current
 }
 
+pub(super) const TOOLBAR_CONTROL_RADIUS: f32 = 6.0;
+pub(super) const TOOLBAR_ICON_SIZE: f32 = 14.0;
+
 pub(super) struct ResolvedRoute<'a> {
     pub(super) leaf: String,
     pub(super) chained: bool,
@@ -1271,12 +1274,13 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                         .debug_selector(|| "stop-all-tests".into())
                         .small()
                         .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                        .rounded(px(TOOLBAR_CONTROL_RADIUS))
                         .danger()
                         .on_click(cx.listener(|this, _, _, cx| this.cancel_all_node_tests(cx))),
                     view.kubai_icons.clone(),
                     test_all_slot,
                     crate::kubai_icons::KubaiLineIcon::CircleStop,
-                    px(14.),
+                    px(TOOLBAR_ICON_SIZE),
                     Some(
                         fmt(
                             lang,
@@ -1295,11 +1299,12 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                         .debug_selector(|| "batch-finishing".into())
                         .small()
                         .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                        .rounded(px(TOOLBAR_CONTROL_RADIUS))
                         .outline(),
                     view.kubai_icons.clone(),
                     test_all_slot,
                     crate::kubai_icons::KubaiLineIcon::Gauge,
-                    px(14.),
+                    px(TOOLBAR_ICON_SIZE),
                     Some(format!("{done}/{total}").into()),
                     true,
                     false,
@@ -1312,6 +1317,7 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                     .debug_selector(|| "test-all-groups".into())
                     .small()
                     .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                    .rounded(px(TOOLBAR_CONTROL_RADIUS))
                     .outline()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.proxy_page
@@ -1321,7 +1327,7 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                 view.kubai_icons.clone(),
                 test_all_slot,
                 crate::kubai_icons::KubaiLineIcon::Gauge,
-                px(14.),
+                px(TOOLBAR_ICON_SIZE),
                 Some(tr(lang, "proxies.test_all_groups").into()),
                 tests_blocked,
                 false,
@@ -1346,9 +1352,9 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                     .child(Styled::h(
                         Input::new(&search)
                             .small()
-                            .rounded(px(6.))
+                            .rounded(px(TOOLBAR_CONTROL_RADIUS))
                             .cleanable(true)
-                            .prefix(Icon::new(IconName::Search).size(px(14.))),
+                            .prefix(Icon::new(IconName::Search).size(px(TOOLBAR_ICON_SIZE))),
                         px(metrics::TOOLBAR_CONTROL_HEIGHT),
                     )),
             )
@@ -1363,6 +1369,7 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
             .small()
             .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
             .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+            .rounded(px(TOOLBAR_CONTROL_RADIUS))
             .accessibility_label(tr(lang, "common.refresh"))
             .tooltip(tr(lang, "common.refresh"))
             .ghost()
@@ -1372,7 +1379,7 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
             crate::kubai_icons::ToolbarIconSlot::ProxiesRefresh,
         ),
         crate::kubai_icons::KubaiLineIcon::RotateCw,
-        px(14.),
+        px(TOOLBAR_ICON_SIZE),
         None,
         false,
         view.is_pending(&["proxy_groups"]),

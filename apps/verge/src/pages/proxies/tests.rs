@@ -150,6 +150,7 @@ fn group_filter_locate_selection_and_global_layout(cx: &mut TestAppContext) {
     assert!(name.bottom() <= first.bottom() - px(4.));
     let test_button = cx.debug_bounds("delay-0-0").unwrap();
     assert!((test_button.center().y - first.center().y).abs() < px(1.5));
+    assert!((test_button.size.width - px(super::rows::DELAY_BUTTON_WIDTH)).abs() < px(0.5));
     assert!((test_button.size.height - px(super::rows::DELAY_BUTTON_HEIGHT)).abs() < px(0.5));
     cx.update(|window, cx| {
         let search = page.read(cx).search.clone();
@@ -236,8 +237,8 @@ fn group_filter_locate_selection_and_global_layout(cx: &mut TestAppContext) {
         .debug_bounds("proxy-card-0-140")
         .expect("selected node must be painted after locating");
     assert!(
-        cx.debug_bounds("proxy-marker-0-140").is_some(),
-        "selected node must display active badge"
+        cx.debug_bounds("proxy-marker-0-140").is_none(),
+        "selected node must not render redundant active pill badge"
     );
     let list = cx.debug_bounds("proxy-list").unwrap();
     assert!(node.top() >= list.top() && node.bottom() <= list.bottom());
@@ -1616,6 +1617,20 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
     let locate = cx.debug_bounds("locate-0").unwrap();
     let pick_fastest = cx.debug_bounds("pick-fastest-0").unwrap();
     let test_group = cx.debug_bounds("test-group-0").unwrap();
+    let topbar_test_all = cx.debug_bounds("test-all-groups").unwrap();
+    let topbar_refresh = cx.debug_bounds("refresh-proxies").unwrap();
+    assert!(
+        (locate.size.width - topbar_refresh.size.width).abs() <= px(0.5),
+        "locate icon button width {:?} must match topbar refresh width {:?}",
+        locate.size.width,
+        topbar_refresh.size.width
+    );
+    assert!(
+        (test_group.size.height - topbar_test_all.size.height).abs() <= px(0.5),
+        "group test button height {:?} must match topbar test-all height {:?}",
+        test_group.size.height,
+        topbar_test_all.size.height
+    );
     assert!(
         locate.right() < pick_fastest.left() && pick_fastest.right() < test_group.left(),
         "header action order must be [Locate] [Pick fastest] [Test group]"
@@ -2393,7 +2408,14 @@ fn delay_button_keeps_spinner_signal_icon_and_label_unclipped_in_both_languages(
                 "delay-label-0-3",
                 "delay-icon-0-3",
             ),
+            (
+                "delay-0-4",
+                "delay-content-0-4",
+                "delay-label-0-4",
+                "delay-icon-0-4",
+            ),
         ];
+        let mut expected_width = None;
         for (member, (button_sel, content_sel, label_sel, icon_sel)) in
             member_selectors.into_iter().enumerate()
         {
@@ -2408,17 +2430,20 @@ fn delay_button_keeps_spinner_signal_icon_and_label_unclipped_in_both_languages(
                 .unwrap_or_else(|| panic!("{language}: missing delay label for member {member}"));
 
             assert!(
-                button.size.width >= px(super::rows::DELAY_BUTTON_MIN_WIDTH),
-                "{language}: member {member} delay button width {:?} must be >= {}px",
+                (button.size.width - px(super::rows::DELAY_BUTTON_WIDTH)).abs() < px(0.5),
+                "{language}: member {member} delay button width {:?} must equal fixed {}px",
                 button.size.width,
-                super::rows::DELAY_BUTTON_MIN_WIDTH
+                super::rows::DELAY_BUTTON_WIDTH
             );
-            if member == 1 || (member == 3 && language == "zh-CN") {
+            if let Some(width) = expected_width {
                 assert!(
-                    button.size.width < px(90.),
-                    "{language}: member {member} compact delay button width {:?} should stay narrower than 90px",
-                    button.size.width
+                    (button.size.width - width).abs() < px(0.5),
+                    "{language}: member {member} delay button width {:?} must match other states {:?}",
+                    button.size.width,
+                    width
                 );
+            } else {
+                expected_width = Some(button.size.width);
             }
             assert!(
                 (button.size.height - px(super::rows::DELAY_BUTTON_HEIGHT)).abs() < px(0.5),
@@ -2439,83 +2464,96 @@ fn delay_button_keeps_spinner_signal_icon_and_label_unclipped_in_both_languages(
                 button.right()
             );
 
-            if member == 0 {
-                assert!(
-                    cx.debug_bounds("delay-icon-0-0").is_none(),
-                    "{language}: pending delay button uses Button spinner, not static signal icon"
-                );
-                assert!(
-                    label.left() >= button.left() + px(21.),
-                    "{language}: pending spinner needs full left room before label ({:?} vs {:?})",
-                    label.left(),
-                    button.left()
-                );
-            } else {
-                let icon = cx.debug_bounds(icon_sel).unwrap_or_else(|| {
-                    panic!("{language}: missing signal/status icon for member {member}")
-                });
-                assert!(
-                    icon.left() >= button.left() + px(6.),
-                    "{language}: member {member} icon left {:?} clipped inside button left {:?}",
-                    icon.left(),
-                    button.left()
-                );
-                assert!(
-                    icon.size.width >= px(13.5),
-                    "{language}: member {member} icon box {:?} must include 1px horizontal breathing room",
-                    icon.size.width
-                );
-                assert!(
-                    icon.right() <= label.left() + px(0.5),
-                    "{language}: member {member} icon {:?} must not overlap label {:?}",
-                    icon.right(),
-                    label.left()
-                );
-                if let Some(selectors) = match member {
-                    1 => Some([
-                        "delay-signal-bar-0-1-0",
-                        "delay-signal-bar-0-1-1",
-                        "delay-signal-bar-0-1-2",
-                        "delay-signal-bar-0-1-3",
-                    ]),
-                    2 => Some([
-                        "delay-signal-bar-0-2-0",
-                        "delay-signal-bar-0-2-1",
-                        "delay-signal-bar-0-2-2",
-                        "delay-signal-bar-0-2-3",
-                    ]),
-                    _ => None,
-                } {
-                    let expected_heights = [3.5_f32, 6.0, 8.5, 11.0];
-                    let mut baseline = None;
-                    for (bar_ix, (selector, expected_height)) in
-                        selectors.into_iter().zip(expected_heights).enumerate()
-                    {
-                        let bar = cx.debug_bounds(selector).unwrap_or_else(|| {
-                            panic!("{language}: missing signal bar {bar_ix} for member {member}")
-                        });
+            match member {
+                0 => {
+                    assert!(
+                        cx.debug_bounds(icon_sel).is_none(),
+                        "{language}: pending delay button uses Button spinner, not static icon"
+                    );
+                    assert!(
+                        label.left() >= button.left() + px(21.),
+                        "{language}: pending spinner needs full left room before label ({:?} vs {:?})",
+                        label.left(),
+                        button.left()
+                    );
+                }
+                1 | 2 | 4 => {
+                    assert!(
+                        cx.debug_bounds(icon_sel).is_none(),
+                        "{language}: member {member} numeric/untested delay must render text only without leading icon"
+                    );
+                    assert!(
+                        label.left() >= button.left() + px(6.),
+                        "{language}: member {member} label left {:?} clipped inside button left {:?}",
+                        label.left(),
+                        button.left()
+                    );
+                    let signal_bars: &[&'static str] = match member {
+                        1 => &[
+                            "delay-signal-bar-0-1-0",
+                            "delay-signal-bar-0-1-1",
+                            "delay-signal-bar-0-1-2",
+                            "delay-signal-bar-0-1-3",
+                        ],
+                        2 => &[
+                            "delay-signal-bar-0-2-0",
+                            "delay-signal-bar-0-2-1",
+                            "delay-signal-bar-0-2-2",
+                            "delay-signal-bar-0-2-3",
+                        ],
+                        _ => &[],
+                    };
+                    for &bar_sel in signal_bars {
                         assert!(
-                            (f32::from(bar.size.width) - 2.0).abs() <= 0.2,
-                            "{language}: member {member} bar {bar_ix} width must be 2px, got {:?}",
-                            bar.size.width
+                            cx.debug_bounds(bar_sel).is_none(),
+                            "{language}: normal numeric latency must not render signal bar {bar_sel}"
                         );
-                        assert!(
-                            (f32::from(bar.size.height) - expected_height).abs() <= 0.2,
-                            "{language}: member {member} bar {bar_ix} must keep full stepped height {expected_height}px instead of collapsing to a dot, got {:?}",
-                            bar.size.height
-                        );
-                        if let Some(bottom) = baseline {
-                            assert!(
-                                (bar.bottom() - bottom).abs() <= px(0.5),
-                                "{language}: member {member} signal bars must be bottom-aligned"
-                            );
-                        } else {
-                            baseline = Some(bar.bottom());
-                        }
                     }
                 }
+                3 => {
+                    let icon = cx.debug_bounds(icon_sel).unwrap_or_else(|| {
+                        panic!("{language}: timeout delay button must keep alert icon")
+                    });
+                    assert!(
+                        icon.left() >= button.left() + px(6.),
+                        "{language}: member {member} icon left {:?} clipped inside button left {:?}",
+                        icon.left(),
+                        button.left()
+                    );
+                    assert!(
+                        icon.size.width >= px(13.5),
+                        "{language}: member {member} icon box {:?} must include 1px horizontal breathing room",
+                        icon.size.width
+                    );
+                    assert!(
+                        icon.right() <= label.left() + px(0.5),
+                        "{language}: member {member} icon {:?} must not overlap label {:?}",
+                        icon.right(),
+                        label.left()
+                    );
+                }
+                _ => unreachable!(),
             }
         }
+
+        // Switching a measured node into testing must not shift its delay button horizontally.
+        let idle_bounds = cx.debug_bounds("delay-0-1").unwrap();
+        cx.update(|_, cx| {
+            page.update(cx, |page, cx| {
+                page.pending.insert("Node 001".into());
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        let testing_bounds = cx.debug_bounds("delay-0-1").unwrap();
+        assert!(
+            (testing_bounds.left() - idle_bounds.left()).abs() < px(0.5)
+                && (testing_bounds.right() - idle_bounds.right()).abs() < px(0.5)
+                && (testing_bounds.size.width - idle_bounds.size.width).abs() < px(0.5),
+            "{language}: idle delay bounds {:?} must match testing bounds {:?} with zero shift",
+            idle_bounds,
+            testing_bounds
+        );
     }
 }
 
