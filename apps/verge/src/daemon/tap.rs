@@ -168,7 +168,7 @@ impl Backend {
 
     pub(super) fn tap_status(&mut self) -> TapSessionStatus {
         self.reap_tap_if_exited();
-        let bundled = platform_bundled_resources();
+        let bundled = bundled_resources_directory();
         let config = self.settings.get().tap.clone();
         self.tap
             .status(&self.config.data_dir, bundled.as_deref(), &config)
@@ -244,7 +244,7 @@ impl Backend {
             ));
         }
 
-        let bundled = platform_bundled_resources();
+        let bundled = bundled_resources_directory();
         let binary = resolve_tapd_binary(
             env_tapd_override(),
             &self.config.data_dir,

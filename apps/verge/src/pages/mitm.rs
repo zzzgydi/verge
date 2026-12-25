@@ -1532,11 +1532,12 @@ fn render_stopped_flows(view: &MainView, cx: &mut Context<MainView>) -> AnyEleme
         TapScopeMode::AllHttp => tr(lang, "mitm.scope.mode_all").to_owned(),
     };
 
-    let (ca_label, ca_color) = match tap_status.ca_trusted {
-        Some(true) => (tr(lang, "mitm.cert.trusted"), cx.theme().success),
-        Some(false) => (tr(lang, "mitm.cert.untrusted"), cx.theme().warning),
-        None => (tr(lang, "mitm.cert.unknown"), cx.theme().muted_foreground),
-    };
+    let (ca_label, ca_color) = ca_trust_badge(
+        lang,
+        tap_status.ca_trusted,
+        tap_status.ca_cert_path.as_deref(),
+        cx,
+    );
 
     let mut target_chips: Vec<String> = config.domains.iter().take(4).cloned().collect();
     if target_chips.len() < 4 {
@@ -1833,6 +1834,34 @@ pub(crate) fn parse_line_list(raw: &str) -> Vec<String> {
 
 pub(crate) fn format_line_list(entries: &[String]) -> String {
     entries.join("\n")
+}
+
+pub(super) fn ca_trust_badge_key(
+    ca_trusted: Option<bool>,
+    ca_cert_path: Option<&str>,
+) -> &'static str {
+    let ca_exists = ca_cert_path.is_some_and(|path| std::path::Path::new(path).is_file());
+    match ca_trusted {
+        Some(true) => "mitm.cert.trusted",
+        Some(false) => "mitm.cert.untrusted",
+        None if !ca_exists => "mitm.ca.auto_generate",
+        None => "mitm.cert.unknown",
+    }
+}
+
+pub(super) fn ca_trust_badge(
+    lang: Lang,
+    ca_trusted: Option<bool>,
+    ca_cert_path: Option<&str>,
+    cx: &App,
+) -> (&'static str, Hsla) {
+    let label = tr(lang, ca_trust_badge_key(ca_trusted, ca_cert_path));
+    let color = match ca_trusted {
+        Some(true) => cx.theme().success,
+        Some(false) => cx.theme().warning,
+        None => cx.theme().muted_foreground,
+    };
+    (label, color)
 }
 
 pub(crate) fn validate_storage_mb(raw: &str) -> Option<u32> {

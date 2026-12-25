@@ -73,19 +73,26 @@ pub fn resolve_tapd_binary(
         {
             roots.push(parent.to_path_buf());
         }
-        for root in roots {
-            for ancestor in root.ancestors().take(6) {
-                let candidate = ancestor
-                    .join("verge-tap")
-                    .join("bin")
-                    .join(TAPD_BINARY_NAME);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
+        if let Some(candidate) = resolve_dev_sibling_tapd(&roots) {
+            return Some(candidate);
         }
     }
 
+    None
+}
+
+pub(crate) fn resolve_dev_sibling_tapd(roots: &[PathBuf]) -> Option<PathBuf> {
+    for root in roots {
+        for ancestor in root.ancestors().take(6) {
+            let candidate = ancestor
+                .join("verge-tap")
+                .join("bin")
+                .join(TAPD_BINARY_NAME);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
     None
 }
 

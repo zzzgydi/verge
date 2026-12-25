@@ -13,7 +13,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
-use super::{section_bar, semantic_pill};
+use super::{ca_trust_badge, section_bar, semantic_pill};
 use crate::appearance::{self, metrics};
 use crate::domain::TapScopeMode;
 use crate::i18n::{self, Lang, tr};
@@ -59,11 +59,14 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
         .unwrap_or_else(|| "http://tap.local/ca.crt".to_owned());
     let copy_cert_url = cert_download_url.clone();
 
-    let (trust_label, trust_color) = match tap_status.ca_trusted {
-        Some(true) => (tr(lang, "mitm.cert.trusted"), cx.theme().success),
-        Some(false) => (tr(lang, "mitm.cert.untrusted"), cx.theme().warning),
-        None => (tr(lang, "mitm.cert.unknown"), cx.theme().muted_foreground),
-    };
+    let effective_ca_path = tap_status.ca_cert_path.as_deref().or_else(|| {
+        cert_info
+            .as_ref()
+            .map(|info| info.path.as_str())
+            .filter(|path| !path.is_empty())
+    });
+    let (trust_label, trust_color) =
+        ca_trust_badge(lang, tap_status.ca_trusted, effective_ca_path, cx);
 
     let running_route_info = if tap_status.running {
         let proxy = tap_status.proxy_addr.as_deref().unwrap_or("127.0.0.1");

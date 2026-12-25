@@ -1334,6 +1334,7 @@
   "mitm.cert.trusted": "Trusted",
   "mitm.cert.untrusted": "Not Trusted",
   "mitm.cert.unknown": "Unknown",
+  "mitm.ca.auto_generate": "Generated on first start",
   "mitm.cert.trust_action": "Trust CA",
   "mitm.cert.export_action": "Export ca-cert.pem",
   "mitm.cert.exported": "Exported CA certificate to {path}",

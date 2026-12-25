@@ -13,7 +13,10 @@ use crate::domain::ErrorCode;
 use super::{
     cert::{ca_cert_path, export_ca_pem},
     client::{TapClient, parse_sse_frame},
-    sidecar::{TAPD_BINARY_NAME, TapdProcess, allocate_loopback_port, resolve_tapd_binary},
+    sidecar::{
+        TAPD_BINARY_NAME, TapdProcess, allocate_loopback_port, resolve_dev_sibling_tapd,
+        resolve_tapd_binary,
+    },
     types::{
         TapCaptureConfig, TapComposeRequest, TapFlowFilter, TapFlowSummary, TapScopeMode,
         TapStreamEvent, merge_flows,
@@ -268,6 +271,44 @@ fn resolve_tapd_binary_follows_precedence() {
     assert_eq!(
         resolve_tapd_binary(None, &data_dir, Some(&resources)),
         Some(bundled_flat.clone())
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn resolve_dev_sibling_tapd_climbs_multiple_ancestors() {
+    let dir = temp_test_dir("dev-sibling");
+    let workspace = dir.join("workspace");
+    let manifest_dir = workspace.join("verge").join("apps").join("verge");
+    let dev_bundle_macos = workspace
+        .join("verge")
+        .join("dist")
+        .join("Verge Dev.app")
+        .join("Contents")
+        .join("MacOS");
+    let sibling_bin = workspace
+        .join("verge-tap")
+        .join("bin")
+        .join(TAPD_BINARY_NAME);
+
+    fs::create_dir_all(&manifest_dir).unwrap();
+    fs::create_dir_all(&dev_bundle_macos).unwrap();
+    assert_eq!(
+        resolve_dev_sibling_tapd(&[manifest_dir.clone(), dev_bundle_macos.clone()]),
+        None
+    );
+
+    fs::create_dir_all(sibling_bin.parent().unwrap()).unwrap();
+    fs::write(&sibling_bin, b"stub").unwrap();
+
+    assert_eq!(
+        resolve_dev_sibling_tapd(&[manifest_dir]),
+        Some(sibling_bin.clone())
+    );
+    assert_eq!(
+        resolve_dev_sibling_tapd(&[dev_bundle_macos]),
+        Some(sibling_bin)
     );
 
     let _ = fs::remove_dir_all(dir);

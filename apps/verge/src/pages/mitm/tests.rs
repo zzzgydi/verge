@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use super::{
-    FlowKindFilter, filter_flows, format_body_for_display, format_duration_ms,
+    FlowKindFilter, ca_trust_badge_key, filter_flows, format_body_for_display, format_duration_ms,
     format_headers_for_edit, format_line_list, parse_header_lines, parse_line_list,
     validate_storage_mb,
 };
@@ -200,4 +200,26 @@ fn duration_and_storage_limit_helpers_handle_boundaries() {
     assert_eq!(validate_storage_mb("10240"), Some(10_240));
     assert_eq!(validate_storage_mb("10241"), None);
     assert_eq!(validate_storage_mb("abc"), None);
+}
+
+#[test]
+fn ca_trust_badge_key_distinguishes_first_run_from_unknown() {
+    assert_eq!(ca_trust_badge_key(Some(true), None), "mitm.cert.trusted");
+    assert_eq!(ca_trust_badge_key(Some(false), None), "mitm.cert.untrusted");
+    assert_eq!(ca_trust_badge_key(None, None), "mitm.ca.auto_generate");
+    assert_eq!(
+        ca_trust_badge_key(None, Some("/nonexistent/verge-tap/ca-cert.pem")),
+        "mitm.ca.auto_generate"
+    );
+
+    let temp_cert = std::env::temp_dir().join(format!(
+        "verge-mitm-ca-badge-test-{}.pem",
+        std::process::id()
+    ));
+    std::fs::write(&temp_cert, b"stub").unwrap();
+    assert_eq!(
+        ca_trust_badge_key(None, temp_cert.to_str()),
+        "mitm.cert.unknown"
+    );
+    let _ = std::fs::remove_file(temp_cert);
 }

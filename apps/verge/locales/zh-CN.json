@@ -1334,6 +1334,7 @@
   "mitm.cert.trusted": "已信任",
   "mitm.cert.untrusted": "未信任",
   "mitm.cert.unknown": "待检测",
+  "mitm.ca.auto_generate": "首次开启自动生成",
   "mitm.cert.trust_action": "一键信任证书",
   "mitm.cert.export_action": "导出证书",
   "mitm.cert.exported": "证书已导出至 {path}",
