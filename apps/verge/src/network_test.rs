@@ -8,7 +8,7 @@ use std::{
 use serde::Deserialize;
 
 use crate::domain::{
-    IpEndpointInfo, MultiSourceProbe, NetworkTestSite, OutboundIpPair, ProxySnapshot,
+    Connection, IpEndpointInfo, MultiSourceProbe, NetworkTestSite, OutboundIpPair, ProxySnapshot,
     RouteProbeResult, RuleEntry, RunMode, RuntimeSettings, SiteRouteKind, classify_route,
 };
 
@@ -671,6 +671,15 @@ pub(crate) fn probe_http_latency_with_timeout(
     url: &str,
     timeout: Duration,
 ) -> Result<(u16, u32), String> {
+    let (code, rtt, _) = probe_http_latency_detailed_with_timeout(client, url, timeout)?;
+    Ok((code, rtt))
+}
+
+fn probe_http_latency_detailed_with_timeout(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    timeout: Duration,
+) -> Result<(u16, u32, Option<String>), String> {
     let started = Instant::now();
     let deadline = started + timeout;
     let head_response = client
@@ -680,6 +689,7 @@ pub(crate) fn probe_http_latency_with_timeout(
         .map_err(sanitize_reqwest_error)?;
     let status = head_response.status();
     let code = status.as_u16();
+    let final_host = head_response.url().host_str().map(str::to_owned);
     drop(head_response);
     if matches!(code, 405 | 501) {
         let Some(remaining) = deadline
@@ -696,12 +706,35 @@ pub(crate) fn probe_http_latency_with_timeout(
             .send()
             .map_err(sanitize_reqwest_error)?;
         let fallback_code = get_response.status().as_u16();
+        let fallback_host = get_response.url().host_str().map(str::to_owned);
         let rtt = elapsed_ms(fallback_start);
         drop(get_response);
-        return Ok((fallback_code, rtt));
+        return Ok((fallback_code, rtt, fallback_host));
     }
     let rtt = elapsed_ms(started);
-    Ok((code, rtt))
+    Ok((code, rtt, final_host))
+}
+
+fn fetch_live_mihomo_connections() -> Option<Vec<Connection>> {
+    #[cfg(all(unix, not(test)))]
+    {
+        let socket = crate::daemon::data_directory()
+            .ok()?
+            .join("control/mihomo.sock");
+        if !socket.exists() {
+            return None;
+        }
+        let transport =
+            crate::mihomo::TcpControllerTransport::unix(socket, Duration::from_millis(600)).ok()?;
+        let snapshot = crate::mihomo::MihomoClient::new(transport)
+            .connections()
+            .ok()?;
+        Some(snapshot.connections)
+    }
+    #[cfg(not(all(unix, not(test))))]
+    {
+        None
+    }
 }
 
 pub fn probe_site(
@@ -852,16 +885,26 @@ pub fn probe_route(
         }
     };
 
-    match probe_http_latency(&client, &probe_url) {
-        Ok((code, rtt)) => RouteProbeResult {
-            target: resolved.normalized_target,
-            matched_rule: resolved.matched_rule,
-            outbound_chain: resolved.outbound_chain,
-            route_kind: resolved.route_kind,
-            status_code: Some(code),
-            latency_ms: Some(rtt),
-            error: (code >= 500).then(|| format!("HTTP {code}")),
-        },
+    match probe_http_latency_detailed_with_timeout(&client, &probe_url, PROBE_TIMEOUT) {
+        Ok((code, rtt, final_host)) => {
+            let mut result = RouteProbeResult {
+                target: resolved.normalized_target,
+                matched_rule: resolved.matched_rule,
+                outbound_chain: resolved.outbound_chain,
+                route_kind: resolved.route_kind,
+                status_code: Some(code),
+                latency_ms: Some(rtt),
+                error: (code >= 500).then(|| format!("HTTP {code}")),
+            };
+            if core_running
+                && !result.has_deterministic_chain()
+                && let Some(connections) = fetch_live_mihomo_connections()
+            {
+                result.enrich_from_connections(&connections, proxies, final_host.as_deref());
+            }
+            drop(client);
+            result
+        }
         Err(error) => RouteProbeResult {
             target: resolved.normalized_target,
             matched_rule: resolved.matched_rule,

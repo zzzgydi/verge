@@ -15,9 +15,8 @@ pub use network_test::{
     MAX_SITE_URL_BYTES, MAX_SITE_URL_CHARS, MultiSourceProbe, NetworkTestSite, OutboundIpPair,
     ResolvedRoute, RouteProbeResult, SITE_PROBE_HISTORY_LIMIT, SiteProbeResult, SiteRouteKind,
     active_proxy_node_label, builtin_network_test_sites, classify_route, country_flag_emoji,
-    format_endpoint_location, mask_asn, mask_ip, mask_isp, mask_location, mask_sensitive_text,
-    merged_network_test_sites, next_custom_site_id, resolve_proxy_chain, site_host, site_initial,
-    validate_custom_site_input, validate_custom_sites,
+    format_endpoint_location, merged_network_test_sites, next_custom_site_id, resolve_proxy_chain,
+    site_host, site_initial, validate_custom_site_input, validate_custom_sites,
 };
 mod routing;
 pub use routing::{

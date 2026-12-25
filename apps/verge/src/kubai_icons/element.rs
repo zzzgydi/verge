@@ -56,7 +56,6 @@ pub enum ToolbarIconSlot {
     ConnectionsDetailCopyRule,
     ConnectionsDetailPinRoute,
     ConnectionsDetailClose,
-    TestMaskIp,
     TestRetestAll,
     TestAddSite,
     TestProbeRun,

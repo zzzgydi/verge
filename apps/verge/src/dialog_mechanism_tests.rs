@@ -8261,40 +8261,67 @@ fn test_page_topbar_privacy_filters_add_dialog_and_route_probe_idle(cx: &mut Tes
     assert!(cx.debug_bounds("test-tab-route").is_some());
     assert!(cx.debug_bounds("test-retest-all").is_some());
 
-    // 2. Privacy mask button toggles IP masking state and hides raw IP copy buttons.
-    assert!(!cx.read_entity(&view, |v, cx| v.test_page.read(cx).mask_ip));
+    // 2. Privacy mask toggle and reachable count badge are removed; raw IP copy buttons
+    // and all 7 official site SVG icons remain mounted.
+    assert!(
+        cx.debug_bounds("test-mask-ip").is_none(),
+        "test-mask-ip button must be removed from topbar"
+    );
+    assert!(
+        cx.debug_bounds("test-sites-summary").is_none(),
+        "reachable count summary must be removed from site header"
+    );
     assert!(
         cx.debug_bounds("test-copy-direct-v4").is_some(),
-        "IPv4 copy button must mount when unmasked"
+        "IPv4 copy button must mount"
     );
     assert!(
         cx.debug_bounds("test-copy-direct-v6").is_some(),
-        "IPv6 copy button must mount when unmasked"
+        "IPv6 copy button must mount"
     );
-    let mask_btn = cx
-        .debug_bounds("test-mask-ip")
-        .expect("test-mask-ip button must render in topbar");
-    cx.simulate_click(mask_btn.center(), Modifiers::default());
-    cx.run_until_parked();
-    assert!(cx.read_entity(&view, |v, cx| v.test_page.read(cx).mask_ip));
-    assert!(
-        cx.debug_bounds("test-copy-direct-v4").is_none(),
-        "IPv4 copy button must be hidden in privacy mode"
-    );
-    assert!(
-        cx.debug_bounds("test-copy-direct-v6").is_none(),
-        "IPv6 copy button must be hidden in privacy mode"
-    );
-    let mask_btn = cx
-        .debug_bounds("test-mask-ip")
-        .expect("test-mask-ip button must stay mounted after toggle");
-    cx.simulate_click(mask_btn.center(), Modifiers::default());
-    cx.run_until_parked();
-    assert!(!cx.read_entity(&view, |v, cx| v.test_page.read(cx).mask_ip));
-    assert!(
-        cx.debug_bounds("test-copy-direct-v4").is_some(),
-        "IPv4 copy button must return after exiting privacy mode"
-    );
+    for (selector, asset_path) in [
+        (
+            "test-site-brand-icon-builtin-cloudflare",
+            "icons/sites/cloudflare.svg",
+        ),
+        (
+            "test-site-brand-icon-builtin-github",
+            "icons/sites/github.svg",
+        ),
+        (
+            "test-site-brand-icon-builtin-google",
+            "icons/sites/google.svg",
+        ),
+        (
+            "test-site-brand-icon-builtin-youtube",
+            "icons/sites/youtube.svg",
+        ),
+        (
+            "test-site-brand-icon-builtin-apple",
+            "icons/sites/apple.svg",
+        ),
+        (
+            "test-site-brand-icon-builtin-openai",
+            "icons/sites/openai.svg",
+        ),
+        (
+            "test-site-brand-icon-builtin-wikipedia",
+            "icons/sites/wikipedia.svg",
+        ),
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "official brand SVG badge must mount for {selector}"
+        );
+        let loaded = gpui_kit::AssetSource::load(&crate::assets::Assets, asset_path)
+            .expect("site SVG asset load must succeed");
+        assert!(
+            loaded
+                .as_deref()
+                .is_some_and(|bytes| bytes.windows(4).any(|window| window == b"<svg")),
+            "official SVG asset must load cleanly: {asset_path}"
+        );
+    }
 
     // 3. Route filter pills (Proxy / Direct / Custom / All).
     for (selector, expected) in [
@@ -8350,9 +8377,17 @@ fn test_page_topbar_privacy_filters_add_dialog_and_route_probe_idle(cx: &mut Tes
         cx.read_entity(&view, |v, cx| v.test_page.read(cx).active_tab),
         TestTab::RouteProbe
     );
+    let route_input = cx
+        .debug_bounds("test-route-probe-input")
+        .expect("Route Probe tab must render probe input");
+    let route_run = cx
+        .debug_bounds("test-route-probe-run")
+        .expect("Route Probe tab must render probe run button");
     assert!(
-        cx.debug_bounds("test-route-probe-run").is_some(),
-        "Route Probe tab must render probe run button"
+        (route_input.size.height - route_run.size.height).abs() <= px(1.),
+        "Route Probe input height ({:?}) must match run button height ({:?})",
+        route_input.size.height,
+        route_run.size.height
     );
     assert!(
         cx.debug_bounds("test-add-site").is_none(),

@@ -8,6 +8,37 @@ use crate::kubai_icons::{
 
 pub struct Assets;
 
+const SITE_ICON_ASSETS: &[(&str, &[u8])] = &[
+    (
+        "icons/sites/cloudflare.svg",
+        include_bytes!("../../../assets/icons/sites/cloudflare.svg"),
+    ),
+    (
+        "icons/sites/github.svg",
+        include_bytes!("../../../assets/icons/sites/github.svg"),
+    ),
+    (
+        "icons/sites/google.svg",
+        include_bytes!("../../../assets/icons/sites/google.svg"),
+    ),
+    (
+        "icons/sites/youtube.svg",
+        include_bytes!("../../../assets/icons/sites/youtube.svg"),
+    ),
+    (
+        "icons/sites/apple.svg",
+        include_bytes!("../../../assets/icons/sites/apple.svg"),
+    ),
+    (
+        "icons/sites/openai.svg",
+        include_bytes!("../../../assets/icons/sites/openai.svg"),
+    ),
+    (
+        "icons/sites/wikipedia.svg",
+        include_bytes!("../../../assets/icons/sites/wikipedia.svg"),
+    ),
+];
+
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
         if path == "branding/logo.svg" {
@@ -19,6 +50,12 @@ impl AssetSource for Assets {
             return Ok(Some(Cow::Borrowed(include_bytes!(
                 "../../../assets/icons/github.svg"
             ))));
+        }
+        if let Some((_, bytes)) = SITE_ICON_ASSETS
+            .iter()
+            .find(|(asset_path, _)| *asset_path == path)
+        {
+            return Ok(Some(Cow::Borrowed(*bytes)));
         }
         if let Some((icon, variant)) = resolve_asset_path(path) {
             let svg = build_static_svg(icon.def(), variant, DEFAULT_STROKE_WIDTH);
@@ -32,6 +69,14 @@ impl AssetSource for Assets {
         for &kubai_path in KUBAI_ASSET_PATHS {
             if kubai_path.starts_with(path) {
                 let shared: SharedString = kubai_path.into();
+                if !assets.contains(&shared) {
+                    assets.push(shared);
+                }
+            }
+        }
+        for &(site_path, _) in SITE_ICON_ASSETS {
+            if site_path.starts_with(path) {
+                let shared: SharedString = site_path.into();
                 if !assets.contains(&shared) {
                     assets.push(shared);
                 }
@@ -227,5 +272,45 @@ mod tests {
             github.as_ref(),
             include_bytes!("../../../assets/icons/github.svg").as_slice()
         );
+    }
+
+    #[test]
+    fn builtin_site_brand_icons_load_and_rasterize() {
+        let renderer = SvgRenderer::new(Arc::new(Assets));
+        for &(path, expected) in SITE_ICON_ASSETS {
+            let bytes = Assets
+                .load(path)
+                .expect("site brand icon load should not error")
+                .unwrap_or_else(|| panic!("missing site brand icon: {path}"));
+            assert_eq!(bytes.as_ref(), expected);
+            assert!(
+                bytes.windows(4).any(|window| window == b"<svg"),
+                "site brand icon is not svg: {path}"
+            );
+            assert!(
+                bytes.windows(12).any(|window| window == b"currentColor"),
+                "site brand icon must use currentColor: {path}"
+            );
+            let parsed = renderer
+                .parse_svg(&bytes)
+                .unwrap_or_else(|err| panic!("usvg failed to parse {path}: {err}"));
+            let rendered = renderer
+                .render_parsed(
+                    &parsed,
+                    SvgSize::ExactSize(Size::new(DevicePixels(32), DevicePixels(32))),
+                )
+                .unwrap_or_else(|err| panic!("resvg failed to rasterize {path}: {err}"));
+            let non_empty = rendered
+                .as_bytes(0)
+                .expect("rendered frame bytes")
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] > 0);
+            assert!(
+                non_empty,
+                "site brand icon rasterized to empty pixels: {path}"
+            );
+        }
     }
 }

@@ -21,12 +21,11 @@ use super::EmptyState;
 use super::components::{PageHeader, full_bleed_topbar};
 use crate::appearance::{self, metrics};
 use crate::domain::{
-    IpEndpointInfo, MAX_CUSTOM_TEST_SITES, MAX_SITE_NAME_BYTES, MultiSourceProbe, NetworkTestSite,
-    OutboundIpPair, ProfileId, ProxySnapshot, RouteProbeResult, RuleEntry, RunMode,
-    SITE_PROBE_HISTORY_LIMIT, SiteProbeResult, SiteRouteKind, active_proxy_node_label,
-    classify_route, country_flag_emoji, format_endpoint_location, mask_asn, mask_ip, mask_isp,
-    mask_location, mask_sensitive_text, merged_network_test_sites, site_host, site_initial,
-    validate_custom_site_input,
+    Connection, IpEndpointInfo, MAX_CUSTOM_TEST_SITES, MAX_SITE_NAME_BYTES, MultiSourceProbe,
+    NetworkTestSite, OutboundIpPair, ProfileId, ProxySnapshot, RouteProbeResult, RuleEntry,
+    RunMode, SITE_PROBE_HISTORY_LIMIT, SiteProbeResult, SiteRouteKind, active_proxy_node_label,
+    classify_route, country_flag_emoji, format_endpoint_location, merged_network_test_sites,
+    site_host, site_initial, validate_custom_site_input,
 };
 use crate::i18n::{self, Lang, tr};
 use crate::kubai_icons::{KubaiIconSlot, KubaiLineIcon, ToolbarIconSlot, attach_kubai_button_icon};
@@ -42,6 +41,7 @@ const OUTBOUND_BAR_HEIGHT: f32 = 36.0;
 const IPV4_ROW_HEIGHT: f32 = 96.0;
 const IPV6_ROW_HEIGHT: f32 = 68.0;
 const MULTI_SOURCE_CELL_HEIGHT: f32 = 56.0;
+const ROUTE_PROBE_CONTROL_HEIGHT: f32 = 32.0;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum TestTab {
@@ -71,7 +71,6 @@ pub struct TestProbeContext {
 pub struct TestPageState {
     pub active_tab: TestTab,
     pub site_filter: SiteFilter,
-    pub mask_ip: bool,
     pub custom_sites: Vec<NetworkTestSite>,
     pub site_results: HashMap<String, SiteProbeResult>,
     pub direct_outbound: Option<OutboundIpPair>,
@@ -116,7 +115,6 @@ impl TestPageState {
         Self {
             active_tab: TestTab::Overview,
             site_filter: SiteFilter::All,
-            mask_ip: false,
             custom_sites,
             site_results: HashMap::new(),
             direct_outbound: None,
@@ -500,6 +498,7 @@ impl TestPageState {
         &mut self,
         raw_target: String,
         probe_ctx: TestProbeContext,
+        main_view: WeakEntity<MainView>,
         cx: &mut Context<Self>,
     ) {
         if self.route_probing || raw_target.trim().is_empty() {
@@ -518,7 +517,7 @@ impl TestPageState {
         cx.notify();
 
         self.route_probe_task = Some(cx.spawn(async move |this, cx| {
-            let result = cx
+            let mut result = cx
                 .background_executor()
                 .spawn(async move {
                     crate::network_test::probe_route(
@@ -535,6 +534,19 @@ impl TestPageState {
                 if state.route_gen != route_gen {
                     return;
                 }
+                if result.status_code.is_some()
+                    && !result.has_deterministic_chain()
+                    && let Some(view_entity) = main_view.upgrade()
+                {
+                    let (connections, latest_proxies) = {
+                        let view = view_entity.read(cx);
+                        (
+                            collect_known_connections(view, cx),
+                            Arc::clone(&view.state.proxies),
+                        )
+                    };
+                    result.enrich_from_connections(&connections, &latest_proxies, None);
+                }
                 state.route_probe_result = Some(result);
                 state.route_probing = false;
                 state.route_probe_task = None;
@@ -542,6 +554,27 @@ impl TestPageState {
             });
         }));
     }
+}
+
+fn collect_known_connections(view: &MainView, cx: &App) -> Vec<Connection> {
+    let active_len = view
+        .state
+        .connections
+        .as_ref()
+        .map_or(0, |snap| snap.connections.len());
+    let closed_table = &view.connections_table.read(cx).delegate().closed;
+    let mut connections =
+        Vec::with_capacity(active_len + view.state.closed_connections.len() + closed_table.len());
+    if let Some(snapshot) = view.state.connections.as_ref() {
+        connections.extend(snapshot.connections.iter().cloned());
+    }
+    for entry in &view.state.closed_connections {
+        connections.push(entry.connection.clone());
+    }
+    for entry in closed_table {
+        connections.push(entry.connection.clone());
+    }
+    connections
 }
 
 impl MainView {
@@ -594,8 +627,9 @@ impl MainView {
         }
         self.sync_test_page(cx);
         let probe_ctx = self.test_probe_context();
+        let main_view = cx.entity().downgrade();
         self.test_page.update(cx, |page, cx| {
-            page.start_route_probe(raw_target, probe_ctx, cx);
+            page.start_route_probe(raw_target, probe_ctx, main_view, cx);
         });
     }
 
@@ -799,7 +833,6 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
     let lang = view.lang();
     let snapshot = view.test_page.read(cx);
     let current_tab = snapshot.active_tab;
-    let masked = snapshot.mask_ip;
     let probing = snapshot.is_probing_all();
 
     let tabs = h_flex()
@@ -850,71 +883,38 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
                 }))
         }));
 
-    let mask_label = if masked {
-        tr(lang, "test.masked_ip")
-    } else {
-        tr(lang, "test.mask_ip")
-    };
-    let mask_icon = if masked {
-        KubaiLineIcon::EyeOff
-    } else {
-        KubaiLineIcon::Eye
-    };
-    let mask_btn = attach_kubai_button_icon(
-        Button::new("test-mask-ip")
-            .debug_selector(|| "test-mask-ip".into())
-            .small()
-            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-            .outline()
-            .selected(masked)
-            .when(masked, |button| {
-                button
-                    .bg(cx.theme().accent)
-                    .border_color(cx.theme().list_active_border)
-                    .text_color(cx.theme().accent_foreground)
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.test_page.update(cx, |page, cx| {
-                    page.mask_ip = !page.mask_ip;
-                    cx.notify();
-                });
-            })),
-        view.kubai_icons.clone(),
-        KubaiIconSlot::Toolbar(ToolbarIconSlot::TestMaskIp),
-        mask_icon,
-        px(14.),
-        Some(mask_label.into()),
-        false,
-        false,
-    );
-
-    let retest_label = if probing {
-        tr(lang, "test.retesting")
-    } else {
-        tr(lang, "test.retest_all")
-    };
-    let retest_btn = attach_kubai_button_icon(
+    let retest_btn = if probing {
         Button::new("test-retest-all")
             .debug_selector(|| "test-retest-all".into())
             .small()
             .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
             .primary()
-            .disabled(probing)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.trigger_test_page_full_probe(cx);
-            })),
-        view.kubai_icons.clone(),
-        KubaiIconSlot::Toolbar(ToolbarIconSlot::TestRetestAll),
-        KubaiLineIcon::RotateCw,
-        px(14.),
-        Some(retest_label.into()),
-        probing,
-        probing,
-    );
+            .loading(true)
+            .label(tr(lang, "test.retesting"))
+            .into_any_element()
+    } else {
+        attach_kubai_button_icon(
+            Button::new("test-retest-all")
+                .debug_selector(|| "test-retest-all".into())
+                .small()
+                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                .primary()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.trigger_test_page_full_probe(cx);
+                })),
+            view.kubai_icons.clone(),
+            KubaiIconSlot::Toolbar(ToolbarIconSlot::TestRetestAll),
+            KubaiLineIcon::RotateCw,
+            px(14.),
+            Some(tr(lang, "test.retest_all").into()),
+            false,
+            false,
+        )
+        .into_any_element()
+    };
 
     let header = PageHeader::new(tr(lang, "test.title"))
         .title_suffix(tabs)
-        .child(mask_btn)
         .child(retest_btn);
 
     full_bleed_topbar("test-topbar", hairline)
@@ -986,7 +986,6 @@ fn render_ip_outbound_section(
     let lang = view.lang();
     let hairline = cx.theme().border;
     let state = view.test_page.read(cx);
-    let mask = state.mask_ip;
     let direct = state.direct_outbound.clone();
     let proxy = state.proxy_outbound.clone();
     let direct_probing = state.direct_probing;
@@ -1008,7 +1007,6 @@ fn render_ip_outbound_section(
         cx.theme().muted_foreground
     };
     let proxy_node_label = match active_node {
-        Some(_) if mask => "••••••".to_owned(),
         Some(node) => node,
         None => tr(lang, "test.proxy.no_node").to_owned(),
     };
@@ -1062,7 +1060,6 @@ fn render_ip_outbound_section(
             "direct",
             direct.as_ref(),
             direct_probing,
-            mask,
             lang,
             cx,
         ));
@@ -1100,7 +1097,6 @@ fn render_ip_outbound_section(
             "proxy",
             proxy.as_ref(),
             proxy_probing,
-            mask,
             lang,
             cx,
         ));
@@ -1130,7 +1126,6 @@ fn render_ip_rows(
     prefix: &'static str,
     pair: Option<&OutboundIpPair>,
     probing: bool,
-    mask: bool,
     lang: Lang,
     cx: &App,
 ) -> Div {
@@ -1145,7 +1140,6 @@ fn render_ip_rows(
             pair.and_then(|p| p.ipv4.as_ref()),
             pair_error,
             probing,
-            mask,
             soft_border,
             lang,
             cx,
@@ -1154,19 +1148,16 @@ fn render_ip_rows(
             prefix,
             pair.and_then(|p| p.ipv6.as_ref()),
             probing,
-            mask,
             lang,
             cx,
         ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_ipv4_row(
     prefix: &'static str,
     info: Option<&IpEndpointInfo>,
     pair_error: Option<&str>,
     probing: bool,
-    mask: bool,
     soft_border: Hsla,
     lang: Lang,
     cx: &App,
@@ -1186,14 +1177,11 @@ fn render_ipv4_row(
 
     let right_head = match info {
         Some(ep) => {
-            let flag = if mask {
-                String::new()
-            } else {
-                ep.country_code
-                    .as_deref()
-                    .and_then(country_flag_emoji)
-                    .unwrap_or_default()
-            };
+            let flag = ep
+                .country_code
+                .as_deref()
+                .and_then(country_flag_emoji)
+                .unwrap_or_default();
             h_flex()
                 .flex_shrink_0()
                 .items_center()
@@ -1249,7 +1237,7 @@ fn render_ipv4_row(
 
     match info {
         Some(ep) => {
-            let display_ip = if mask { mask_ip(&ep.ip) } else { ep.ip.clone() };
+            let display_ip = ep.ip.clone();
             let real_ip = ep.ip.clone();
             let copy_selector = format!("test-copy-{prefix}-v4");
             let copy_id = SharedString::from(copy_selector.clone());
@@ -1274,44 +1262,30 @@ fn render_ipv4_row(
                             .text_color(cx.theme().foreground)
                             .child(display_ip),
                     )
-                    .when(!mask, |el| {
-                        el.child(
-                            Button::new(copy_id)
-                                .debug_selector(move || copy_selector.clone())
-                                .xsmall()
-                                .ghost()
-                                .flex_shrink_0()
-                                .label(tr(lang, "common.copy"))
-                                .text_color(cx.theme().muted_foreground)
-                                .on_click(move |_, window, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        real_ip.clone(),
-                                    ));
-                                    window.push_notification(
-                                        Notification::success(tr(lang, "common.copied")),
-                                        cx,
-                                    );
-                                }),
-                        )
-                    }),
+                    .child(
+                        Button::new(copy_id)
+                            .debug_selector(move || copy_selector.clone())
+                            .xsmall()
+                            .ghost()
+                            .flex_shrink_0()
+                            .label(tr(lang, "common.copy"))
+                            .text_color(cx.theme().muted_foreground)
+                            .on_click(move |_, window, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(real_ip.clone()));
+                                window.push_notification(
+                                    Notification::success(tr(lang, "common.copied")),
+                                    cx,
+                                );
+                            }),
+                    ),
             );
 
-            let location_text = if mask {
-                mask_location(
-                    ep.country_code.as_deref(),
-                    ep.city.as_deref(),
-                    ep.country.as_deref(),
-                )
-            } else {
-                format_endpoint_location(ep).unwrap_or_else(|| "—".into())
-            };
+            let location_text = format_endpoint_location(ep).unwrap_or_else(|| "—".into());
             let asn_text = match ep.asn.as_deref() {
-                Some(asn) if mask => mask_asn(asn),
                 Some(asn) => asn.to_owned(),
                 None => "—".into(),
             };
             let isp_text = match ep.isp.as_deref() {
-                Some(isp) if mask => mask_isp(isp),
                 Some(isp) => isp.to_owned(),
                 None => "—".into(),
             };
@@ -1429,7 +1403,6 @@ fn render_ipv6_row(
     prefix: &'static str,
     info: Option<&IpEndpointInfo>,
     probing: bool,
-    mask: bool,
     lang: Lang,
     cx: &App,
 ) -> Div {
@@ -1446,14 +1419,11 @@ fn render_ipv6_row(
 
     let right_head = match info {
         Some(ep) => {
-            let flag = if mask {
-                String::new()
-            } else {
-                ep.country_code
-                    .as_deref()
-                    .and_then(country_flag_emoji)
-                    .unwrap_or_default()
-            };
+            let flag = ep
+                .country_code
+                .as_deref()
+                .and_then(country_flag_emoji)
+                .unwrap_or_default();
             h_flex()
                 .flex_shrink_0()
                 .items_center()
@@ -1517,7 +1487,7 @@ fn render_ipv6_row(
 
     match info {
         Some(ep) => {
-            let display_ip = if mask { mask_ip(&ep.ip) } else { ep.ip.clone() };
+            let display_ip = ep.ip.clone();
             let real_ip = ep.ip.clone();
             let copy_selector = format!("test-copy-{prefix}-v6");
             let copy_id = SharedString::from(copy_selector.clone());
@@ -1542,26 +1512,22 @@ fn render_ipv6_row(
                             .text_color(cx.theme().foreground)
                             .child(display_ip),
                     )
-                    .when(!mask, |el| {
-                        el.child(
-                            Button::new(copy_id)
-                                .debug_selector(move || copy_selector.clone())
-                                .xsmall()
-                                .ghost()
-                                .flex_shrink_0()
-                                .label(tr(lang, "common.copy"))
-                                .text_color(cx.theme().muted_foreground)
-                                .on_click(move |_, window, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        real_ip.clone(),
-                                    ));
-                                    window.push_notification(
-                                        Notification::success(tr(lang, "common.copied")),
-                                        cx,
-                                    );
-                                }),
-                        )
-                    }),
+                    .child(
+                        Button::new(copy_id)
+                            .debug_selector(move || copy_selector.clone())
+                            .xsmall()
+                            .ghost()
+                            .flex_shrink_0()
+                            .label(tr(lang, "common.copy"))
+                            .text_color(cx.theme().muted_foreground)
+                            .on_click(move |_, window, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(real_ip.clone()));
+                                window.push_notification(
+                                    Notification::success(tr(lang, "common.copied")),
+                                    cx,
+                                );
+                            }),
+                    ),
             );
         }
         None => {
@@ -1592,7 +1558,6 @@ fn render_multi_source_strip(
     let soft_border = cx.theme().border.opacity(if dark { 0.5 } else { 0.65 });
     let mono = cx.theme().mono_font_family.clone();
     let state = view.test_page.read(cx);
-    let mask = state.mask_ip;
     let probing = state.multi_probing;
     let dns_override = view
         .state
@@ -1636,11 +1601,7 @@ fn render_multi_source_strip(
                 if probing && source.colo.is_none() && source.error.is_none() {
                     format!("{dns_status} · {}", tr(lang, "test.verify.probing"))
                 } else if let Some(colo) = source.colo.as_deref() {
-                    if mask {
-                        format!("{dns_status} · Edge •••")
-                    } else {
-                        format!("{dns_status} · Edge {colo}")
-                    }
+                    format!("{dns_status} · Edge {colo}")
                 } else if let Some(err) = source.error.as_deref() {
                     format!(
                         "{dns_status} · {}",
@@ -1652,11 +1613,9 @@ fn render_multi_source_strip(
             } else if probing && source.ip.is_none() && source.error.is_none() {
                 tr(lang, "test.verify.probing").to_owned()
             } else if let Some(ip) = source.ip.as_deref() {
-                let shown = if mask { mask_ip(ip) } else { ip.to_owned() };
                 match source.location.as_deref() {
-                    Some(_) if mask => format!("{shown} · •••"),
-                    Some(loc) => format!("{shown} · {loc}"),
-                    None => shown,
+                    Some(loc) => format!("{ip} · {loc}"),
+                    None => ip.to_owned(),
                 }
             } else if source.error.is_some() {
                 format_site_error_label(source.error.as_deref(), lang)
@@ -1815,6 +1774,42 @@ fn site_badge_color(index: usize, cx: &App) -> Hsla {
     palette[index % palette.len()]
 }
 
+fn builtin_site_brand(site_id: &str, cx: &App) -> Option<(&'static str, Hsla, Hsla)> {
+    let dark = cx.theme().is_dark();
+    let (path, icon_color, mono) = match site_id {
+        "builtin-cloudflare" => (
+            "icons/sites/cloudflare.svg",
+            Hsla::from(rgb(if dark { 0xfb923c } else { 0xf38020 })),
+            false,
+        ),
+        "builtin-github" => ("icons/sites/github.svg", cx.theme().foreground, true),
+        "builtin-google" => (
+            "icons/sites/google.svg",
+            Hsla::from(rgb(if dark { 0x60a5fa } else { 0x4285f4 })),
+            false,
+        ),
+        "builtin-youtube" => (
+            "icons/sites/youtube.svg",
+            Hsla::from(rgb(if dark { 0xf87171 } else { 0xe62117 })),
+            false,
+        ),
+        "builtin-apple" => ("icons/sites/apple.svg", cx.theme().foreground, true),
+        "builtin-openai" => (
+            "icons/sites/openai.svg",
+            Hsla::from(rgb(if dark { 0x34d399 } else { 0x10a37f })),
+            false,
+        ),
+        "builtin-wikipedia" => ("icons/sites/wikipedia.svg", cx.theme().foreground, true),
+        _ => return None,
+    };
+    let badge_bg = if mono {
+        icon_color.opacity(if dark { 0.14 } else { 0.08 })
+    } else {
+        icon_color.opacity(if dark { 0.18 } else { 0.12 })
+    };
+    Some((path, icon_color, badge_bg))
+}
+
 fn render_sites_section(view: &MainView, narrow: bool, cx: &mut Context<MainView>) -> AnyElement {
     const FILTERS: [(SiteFilter, &str, &str); 4] = [
         (SiteFilter::All, "test-filter-all", "test.sites.filter.all"),
@@ -1838,24 +1833,10 @@ fn render_sites_section(view: &MainView, narrow: bool, cx: &mut Context<MainView
     let lang = view.lang();
     let state = view.test_page.read(cx);
     let active_filter = state.site_filter;
-    let mask = state.mask_ip;
     let all_sites = state.all_sites();
     let results = state.site_results.clone();
     let in_flight = state.in_flight_sites.clone();
     let hovered_id = state.hovered_site_id.clone();
-
-    let ok_count = all_sites
-        .iter()
-        .filter(|site| results.get(&site.id).is_some_and(|res| res.ok))
-        .count();
-    let summary = i18n::fmt(
-        lang,
-        "test.sites.summary",
-        &[
-            ("ok", &ok_count.to_string()),
-            ("total", &all_sites.len().to_string()),
-        ],
-    );
 
     let filter_pills =
         h_flex()
@@ -1921,13 +1902,6 @@ fn render_sites_section(view: &MainView, narrow: bool, cx: &mut Context<MainView
                         .text_color(cx.theme().foreground)
                         .child(tr(lang, "test.sites.title")),
                 )
-                .child(
-                    div()
-                        .font_features(appearance::tabular_nums())
-                        .text_size(px(11.5))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(summary),
-                )
                 .child(filter_pills),
         )
         .child(add_site_btn);
@@ -1988,7 +1962,6 @@ fn render_sites_section(view: &MainView, narrow: bool, cx: &mut Context<MainView
                             res,
                             site_probing,
                             is_hovered,
-                            mask,
                             lang,
                             cx,
                         )),
@@ -2024,20 +1997,18 @@ fn render_site_cell(
     result: Option<&SiteProbeResult>,
     probing: bool,
     is_hovered: bool,
-    mask: bool,
     lang: Lang,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
     let dark = cx.theme().is_dark();
     let mono = cx.theme().mono_font_family.clone();
-    let badge_color = site_badge_color(color_index, cx);
     let route_badge = match route_kind {
         SiteRouteKind::Direct => Some((tr(lang, "test.route.direct"), cx.theme().success)),
         SiteRouteKind::Proxy => Some((tr(lang, "test.route.proxy"), cx.theme().primary)),
         SiteRouteKind::Tailscale => Some((tr(lang, "test.route.tailscale"), cx.theme().chart_2)),
         SiteRouteKind::Rule | SiteRouteKind::Unknown => None,
     };
-    let node_sublabel = route_kind.card_node_label(route_label, mask);
+    let node_sublabel = route_kind.card_node_label(route_label);
 
     let site_id_for_hover = site.id.clone();
     let site_for_retest = site.clone();
@@ -2182,6 +2153,35 @@ fn render_site_cell(
             .child(div().min_w_0().truncate().whitespace_nowrap().child(host)),
     };
 
+    let site_icon =
+        if let Some((icon_path, icon_color, badge_bg)) = builtin_site_brand(&site.id, cx) {
+            let icon_selector = format!("test-site-brand-icon-{}", site.id);
+            div()
+                .debug_selector(move || icon_selector.clone())
+                .flex_shrink_0()
+                .size(px(22.))
+                .rounded(px(6.))
+                .bg(badge_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(svg().path(icon_path).size(px(13.)).text_color(icon_color))
+        } else {
+            let badge_color = site_badge_color(color_index, cx);
+            div()
+                .flex_shrink_0()
+                .size(px(22.))
+                .rounded(px(6.))
+                .bg(badge_color.opacity(if dark { 0.18 } else { 0.12 }))
+                .text_color(badge_color)
+                .text_size(px(11.))
+                .font_weight(FontWeight::BOLD)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(site_initial(&site.name))
+        };
+
     v_flex()
         .id(cell_id)
         .size_full()
@@ -2217,20 +2217,7 @@ fn render_site_cell(
                         .flex_1()
                         .items_center()
                         .gap_1p5()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .size(px(20.))
-                                .rounded(px(5.))
-                                .bg(badge_color.opacity(if dark { 0.18 } else { 0.12 }))
-                                .text_color(badge_color)
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::BOLD)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(site_initial(&site.name)),
-                        )
+                        .child(site_icon)
                         .child(
                             div()
                                 .id(name_id)
@@ -2288,35 +2275,47 @@ fn render_route_probe_tab(view: &MainView, cx: &mut Context<MainView>) -> AnyEle
     let state = view.test_page.read(cx);
     let probe_input = state.probe_input.clone();
     let probing = state.route_probing;
-    let mask = state.mask_ip;
     let result = state.route_probe_result.clone();
 
-    let run_label = if probing {
-        tr(lang, "test.probe.running")
-    } else {
-        tr(lang, "test.probe.run")
-    };
-    let run_btn = attach_kubai_button_icon(
+    let run_btn = if probing {
         Button::new("test-route-probe-run")
             .debug_selector(|| "test-route-probe-run".into())
             .small()
-            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+            .h(px(ROUTE_PROBE_CONTROL_HEIGHT))
+            .px_3()
             .primary()
-            .disabled(probing)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.run_test_page_route_probe(cx);
-            })),
-        view.kubai_icons.clone(),
-        KubaiIconSlot::Toolbar(ToolbarIconSlot::TestProbeRun),
-        KubaiLineIcon::Search,
-        px(13.),
-        Some(run_label.into()),
-        probing,
-        probing,
-    );
+            .loading(true)
+            .label(tr(lang, "test.probe.running"))
+            .into_any_element()
+    } else {
+        attach_kubai_button_icon(
+            Button::new("test-route-probe-run")
+                .debug_selector(|| "test-route-probe-run".into())
+                .small()
+                .h(px(ROUTE_PROBE_CONTROL_HEIGHT))
+                .px_3()
+                .primary()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.run_test_page_route_probe(cx);
+                })),
+            view.kubai_icons.clone(),
+            KubaiIconSlot::Toolbar(ToolbarIconSlot::TestProbeRun),
+            KubaiLineIcon::Search,
+            px(13.),
+            Some(tr(lang, "test.probe.run").into()),
+            false,
+            false,
+        )
+        .into_any_element()
+    };
 
     let result_card: AnyElement = match result {
-        Some(res) => {
+        Some(mut res) => {
+            if res.status_code.is_some() && !res.has_deterministic_chain() {
+                let known = collect_known_connections(view, cx);
+                res.enrich_from_connections(&known, &view.state.proxies, None);
+            }
+
             let (status_text, status_color) = if probing {
                 (
                     tr(lang, "test.probe.running").to_owned(),
@@ -2329,103 +2328,88 @@ fn render_route_probe_tab(view: &MainView, cx: &mut Context<MainView>) -> AnyEle
                     appearance::delay_color(ms, cx)
                 };
                 (format!("HTTP {code} · {ms} ms"), color)
-            } else if let Some(err) = res.error {
-                let display_err = match err.as_str() {
+            } else if let Some(err) = res.error.as_deref() {
+                let display_err = match err {
                     ERROR_PROXY_UNAVAILABLE => tr(lang, "test.proxy.unavailable").to_owned(),
                     ERROR_TIMEOUT => tr(lang, "test.sites.timeout").to_owned(),
                     ERROR_CONNECT_FAILED => tr(lang, "test.sites.unreachable").to_owned(),
-                    _ => err,
+                    _ => err.to_owned(),
                 };
                 (display_err, cx.theme().danger)
             } else {
                 ("—".to_owned(), cx.theme().muted_foreground)
             };
-            let target_text = if mask {
-                mask_sensitive_text(&res.target)
-            } else {
-                res.target
-            };
-            let rule_text = if mask {
-                mask_sensitive_text(&res.matched_rule)
-            } else {
-                res.matched_rule
-            };
-            let chain_text =
-                if res.route_kind == SiteRouteKind::Rule || res.outbound_chain.trim().is_empty() {
-                    tr(lang, "test.probe.live_chain").to_owned()
-                } else if mask
-                    && !matches!(
-                        res.route_kind,
-                        SiteRouteKind::Direct | SiteRouteKind::Unknown
-                    )
-                    && !res.outbound_chain.eq_ignore_ascii_case("DIRECT")
-                    && res.outbound_chain != "—"
-                {
-                    "••••••".to_owned()
-                } else {
-                    res.outbound_chain
-                };
 
-            let probe_row = |label: &str, value: String, color: Hsla, last: bool| {
-                h_flex()
-                    .w_full()
-                    .px(px(14.))
-                    .py(px(10.))
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .text_size(px(12.5))
-                    .when(!last, |el| el.border_b_1().border_color(soft_border))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(label.to_owned()),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(mono.clone())
-                            .font_features(appearance::tabular_nums())
-                            .font_semibold()
-                            .text_color(color)
-                            .child(value),
-                    )
-            };
+            let mut rows: Vec<(&'static str, &str, String, Hsla)> = Vec::with_capacity(4);
+            rows.push((
+                "test-route-probe-row-target",
+                tr(lang, "test.probe.target"),
+                res.target.clone(),
+                cx.theme().foreground,
+            ));
+            if let Some(rule) = res.deterministic_rule() {
+                rows.push((
+                    "test-route-probe-row-rule",
+                    tr(lang, "test.probe.rule"),
+                    rule.to_owned(),
+                    cx.theme().foreground,
+                ));
+            }
+            if let Some(chain) = res.deterministic_chain() {
+                rows.push((
+                    "test-route-probe-row-chain",
+                    tr(lang, "test.probe.chain"),
+                    chain.to_owned(),
+                    cx.theme().foreground,
+                ));
+            }
+            rows.push((
+                "test-route-probe-row-status",
+                tr(lang, "test.probe.status"),
+                status_text,
+                status_color,
+            ));
 
-            v_flex()
+            let row_count = rows.len();
+            let mut card = v_flex()
                 .w_full()
                 .rounded(px(10.))
                 .bg(cx.theme().group_box)
                 .border_1()
                 .border_color(hairline)
-                .overflow_hidden()
-                .child(probe_row(
-                    tr(lang, "test.probe.target"),
-                    target_text,
-                    cx.theme().foreground,
-                    false,
-                ))
-                .child(probe_row(
-                    tr(lang, "test.probe.rule"),
-                    rule_text,
-                    cx.theme().foreground,
-                    false,
-                ))
-                .child(probe_row(
-                    tr(lang, "test.probe.chain"),
-                    chain_text,
-                    cx.theme().foreground,
-                    false,
-                ))
-                .child(probe_row(
-                    tr(lang, "test.probe.status"),
-                    status_text,
-                    status_color,
-                    true,
-                ))
-                .into_any_element()
+                .overflow_hidden();
+            for (index, (selector, label, value, color)) in rows.into_iter().enumerate() {
+                let last = index + 1 == row_count;
+                card = card.child(
+                    h_flex()
+                        .debug_selector(move || selector.into())
+                        .w_full()
+                        .px(px(14.))
+                        .py(px(10.))
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .text_size(px(12.5))
+                        .when(!last, |el| el.border_b_1().border_color(soft_border))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(label.to_owned()),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(mono.clone())
+                                .font_features(appearance::tabular_nums())
+                                .font_semibold()
+                                .text_color(color)
+                                .child(value),
+                        ),
+                );
+            }
+            card.into_any_element()
         }
         None => div()
             .w_full()
@@ -2466,16 +2450,20 @@ fn render_route_probe_tab(view: &MainView, cx: &mut Context<MainView>) -> AnyEle
                 .child(
                     h_flex()
                         .w_full()
+                        .h(px(ROUTE_PROBE_CONTROL_HEIGHT))
                         .items_center()
                         .gap_2()
                         .child(
                             div()
+                                .debug_selector(|| "test-route-probe-input".into())
+                                .flex()
+                                .items_center()
                                 .flex_1()
                                 .min_w_0()
-                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                .h(px(ROUTE_PROBE_CONTROL_HEIGHT))
                                 .child(gpui_kit::Styled::h(
                                     Input::new(&probe_input).small().cleanable(true),
-                                    px(metrics::TOOLBAR_CONTROL_HEIGHT),
+                                    px(ROUTE_PROBE_CONTROL_HEIGHT),
                                 )),
                         )
                         .child(run_btn),
@@ -2737,15 +2725,21 @@ mod tests {
         cx.run_until_parked();
         assert_zero_jitter(cx, "all_loaded");
 
-        // Stage 4: Mask IP toggle keeps heights stable too.
-        cx.update(|_, cx| {
-            test_page.update(cx, |page, cx| {
-                page.mask_ip = true;
-                cx.notify();
-            });
-        });
-        cx.run_until_parked();
-        assert_zero_jitter(cx, "masked");
+        assert!(cx.debug_bounds("test-mask-ip").is_none());
+        for selector in [
+            "test-site-brand-icon-builtin-cloudflare",
+            "test-site-brand-icon-builtin-github",
+            "test-site-brand-icon-builtin-google",
+            "test-site-brand-icon-builtin-youtube",
+            "test-site-brand-icon-builtin-apple",
+            "test-site-brand-icon-builtin-openai",
+            "test-site-brand-icon-builtin-wikipedia",
+        ] {
+            assert!(
+                cx.debug_bounds(selector).is_some(),
+                "missing brand icon for {selector}"
+            );
+        }
 
         // Deterministic-only route badges & clean cards.
         assert!(
@@ -2801,5 +2795,94 @@ mod tests {
         let col3 = cx.debug_bounds("test-site-slot-0-3").unwrap();
         assert!((col0.left() - grid.left()).abs() < px(0.5));
         assert!((col3.right() - grid.right()).abs() < px(0.5));
+    }
+
+    #[gpui_kit::test]
+    fn route_probe_aligns_controls_and_hides_undetermined_rows_unless_mihomo_connection_matches(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::domain::ConnectionSnapshot;
+        use crate::ui::Page;
+        use gpui_kit::component::Root;
+        use std::{cell::RefCell, rc::Rc, sync::mpsc};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (tx, _rx) = mpsc::sync_channel(32);
+        let holder = Rc::new(RefCell::new(None));
+        let copy = holder.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| MainView::new(tx, window, cx));
+            *copy.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = holder.borrow().clone().unwrap();
+        let test_page = cx.update(|_, cx| view.read(cx).test_page.clone());
+        cx.simulate_resize(size(px(1200.), px(800.)));
+
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate(Page::Test, cx);
+                cx.notify();
+            });
+            test_page.update(cx, |page, cx| {
+                page.active_tab = TestTab::RouteProbe;
+                page.route_probe_result = Some(RouteProbeResult {
+                    target: "www.google.com".into(),
+                    matched_rule: "Dynamic (PROCESS-NAME)".into(),
+                    outbound_chain: String::new(),
+                    route_kind: SiteRouteKind::Rule,
+                    status_code: Some(200),
+                    latency_ms: Some(92),
+                    error: None,
+                });
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+
+        let input_bounds = cx.debug_bounds("test-route-probe-input").unwrap();
+        let btn_bounds = cx.debug_bounds("test-route-probe-run").unwrap();
+        assert!((input_bounds.top() - btn_bounds.top()).abs() < px(0.5));
+        assert!((input_bounds.bottom() - btn_bounds.bottom()).abs() < px(0.5));
+        assert!((input_bounds.size.height - px(ROUTE_PROBE_CONTROL_HEIGHT)).abs() < px(0.5));
+        assert!((btn_bounds.size.height - px(ROUTE_PROBE_CONTROL_HEIGHT)).abs() < px(0.5));
+
+        assert!(cx.debug_bounds("test-route-probe-row-target").is_some());
+        assert!(cx.debug_bounds("test-route-probe-row-rule").is_none());
+        assert!(cx.debug_bounds("test-route-probe-row-chain").is_none());
+        assert!(cx.debug_bounds("test-route-probe-row-status").is_some());
+
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.state.connections = Some(Arc::new(ConnectionSnapshot {
+                    upload_total: 0,
+                    download_total: 0,
+                    connection_count: 1,
+                    connections: vec![Connection {
+                        id: "probe-conn".into(),
+                        host: "www.google.com".into(),
+                        start: "2026-12-25T14:55:00Z".into(),
+                        rule: "DOMAIN-SUFFIX".into(),
+                        rule_payload: "google.com".into(),
+                        chains: vec![
+                            "🇸🇬 15 新加坡-专线".into(),
+                            "自动选择".into(),
+                            "狗狗加速.com".into(),
+                        ],
+                        ..Connection::default()
+                    }],
+                }));
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("test-route-probe-row-target").is_some());
+        assert!(cx.debug_bounds("test-route-probe-row-rule").is_some());
+        assert!(cx.debug_bounds("test-route-probe-row-chain").is_some());
+        assert!(cx.debug_bounds("test-route-probe-row-status").is_some());
     }
 }

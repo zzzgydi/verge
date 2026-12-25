@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use super::{
-    AppError, ErrorCode, ProxySnapshot, RuleEntry, RunMode, TAILSCALE_PROXY, explain_rule,
-    is_tailnet_ip, is_tailscale_proxy_kind,
+    AppError, Connection, ErrorCode, ProxySnapshot, RuleEntry, RunMode, TAILSCALE_PROXY,
+    explain_rule, is_tailnet_ip, is_tailscale_proxy_kind,
 };
 
 pub const MAX_CUSTOM_TEST_SITES: usize = 32;
@@ -90,15 +90,11 @@ impl SiteRouteKind {
         }
     }
 
-    pub fn card_node_label(self, route_label: &str, mask: bool) -> Option<String> {
+    pub fn card_node_label(self, route_label: &str) -> Option<String> {
         match self {
             Self::Proxy | Self::Tailscale => {
-                if mask {
-                    Some("••••••".to_owned())
-                } else {
-                    let trimmed = route_label.trim();
-                    (!trimmed.is_empty() && trimmed != "—").then(|| trimmed.to_owned())
-                }
+                let trimmed = route_label.trim();
+                (!trimmed.is_empty() && trimmed != "—").then(|| trimmed.to_owned())
             }
             Self::Direct | Self::Rule | Self::Unknown => None,
         }
@@ -161,6 +157,153 @@ pub struct RouteProbeResult {
     pub status_code: Option<u16>,
     pub latency_ms: Option<u32>,
     pub error: Option<String>,
+}
+
+fn is_reject_chain(chain: &str) -> bool {
+    chain.rsplit("→").next().map(str::trim).is_some_and(|leaf| {
+        leaf.eq_ignore_ascii_case("REJECT") || leaf.eq_ignore_ascii_case("REJECT-DROP")
+    })
+}
+
+fn normalize_match_host(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(parsed) = Url::parse(trimmed)
+        && let Some(host) = parsed.host_str()
+    {
+        return host
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+    }
+    if let Some(bracketed) = trimmed.strip_prefix('[')
+        && let Some((host, _)) = bracketed.split_once(']')
+    {
+        return host.trim().to_ascii_lowercase();
+    }
+    if trimmed.parse::<Ipv6Addr>().is_ok() {
+        return trimmed.to_ascii_lowercase();
+    }
+    let without_port = match trimmed.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && port.parse::<u16>().is_ok() => host,
+        _ => trimmed,
+    };
+    without_port
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn connection_host(connection: &Connection) -> String {
+    let host = normalize_match_host(&connection.host);
+    if !host.is_empty() {
+        return host;
+    }
+    normalize_match_host(&connection.destination)
+}
+
+fn connection_sort_key(connection: &Connection) -> (i64, u32, bool) {
+    let (secs, nanos) = chrono::DateTime::parse_from_rfc3339(connection.start.trim())
+        .map(|dt| (dt.timestamp(), dt.timestamp_subsec_nanos()))
+        .unwrap_or((i64::MIN, 0));
+    let is_verge = connection.process.to_ascii_lowercase().contains("verge");
+    (secs, nanos, is_verge)
+}
+
+fn format_connection_rule(rule: &str, payload: &str) -> String {
+    let rule = rule.trim();
+    let payload = payload.trim();
+    match (rule.is_empty(), payload.is_empty()) {
+        (true, _) => String::new(),
+        (false, true) => rule.to_owned(),
+        (false, false) => format!("{rule}, {payload}"),
+    }
+}
+
+impl RouteProbeResult {
+    pub fn has_deterministic_chain(&self) -> bool {
+        let chain = self.outbound_chain.trim();
+        if chain.is_empty() || chain == "—" {
+            return false;
+        }
+        self.route_kind.is_deterministic() || is_reject_chain(chain)
+    }
+
+    pub fn deterministic_rule(&self) -> Option<&str> {
+        if !self.has_deterministic_chain() {
+            return None;
+        }
+        let rule = self.matched_rule.trim();
+        if rule.is_empty() || rule == "—" || rule.starts_with("Dynamic") {
+            None
+        } else {
+            Some(rule)
+        }
+    }
+
+    pub fn deterministic_chain(&self) -> Option<&str> {
+        self.has_deterministic_chain()
+            .then_some(self.outbound_chain.trim())
+    }
+
+    pub fn enrich_from_connections(
+        &mut self,
+        connections: &[Connection],
+        proxies: &ProxySnapshot,
+        extra_host: Option<&str>,
+    ) -> bool {
+        if self.has_deterministic_chain() || connections.is_empty() {
+            return false;
+        }
+        let primary_host = normalize_match_host(&self.target);
+        let secondary_host = extra_host
+            .map(normalize_match_host)
+            .filter(|host| !host.is_empty() && *host != primary_host);
+
+        let find_latest = |target_host: &str| -> Option<&Connection> {
+            if target_host.is_empty() {
+                return None;
+            }
+            connections
+                .iter()
+                .enumerate()
+                .filter(|(_, conn)| {
+                    conn.chains.iter().any(|entry| !entry.trim().is_empty())
+                        && connection_host(conn) == target_host
+                })
+                .max_by(|(idx_a, a), (idx_b, b)| {
+                    connection_sort_key(a)
+                        .cmp(&connection_sort_key(b))
+                        .then_with(|| idx_a.cmp(idx_b))
+                })
+                .map(|(_, conn)| conn)
+        };
+
+        let Some(matched) =
+            find_latest(&primary_host).or_else(|| secondary_host.as_deref().and_then(find_latest))
+        else {
+            return false;
+        };
+
+        let reversed: Vec<String> = matched
+            .chains
+            .iter()
+            .rev()
+            .map(|entry| entry.trim().to_owned())
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        if reversed.is_empty() {
+            return false;
+        }
+
+        let (route_kind, _route_label, outbound_chain) = classify_chain(&reversed, proxies, "");
+        self.route_kind = route_kind;
+        self.outbound_chain = outbound_chain;
+        self.matched_rule = format_connection_rule(&matched.rule, &matched.rule_payload);
+        self.has_deterministic_chain()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -334,128 +477,6 @@ pub fn site_initial(name: &str) -> String {
         .next()
         .map(|ch| ch.to_uppercase().to_string())
         .unwrap_or_else(|| "?".into())
-}
-
-pub fn mask_ip(ip: &str) -> String {
-    let trimmed = ip.trim();
-    if trimmed.parse::<Ipv4Addr>().is_ok() {
-        return "•••.•••.•••.•••".into();
-    }
-    if trimmed.parse::<Ipv6Addr>().is_ok() {
-        return "••••:••••::••••".into();
-    }
-    if trimmed.is_empty() {
-        "—".into()
-    } else {
-        "••••••••".into()
-    }
-}
-
-pub fn mask_location(
-    country_code: Option<&str>,
-    city: Option<&str>,
-    country: Option<&str>,
-) -> String {
-    let has_any = [country_code, city, country]
-        .into_iter()
-        .flatten()
-        .any(|value| !value.trim().is_empty());
-    if has_any {
-        "•••".into()
-    } else {
-        "—".into()
-    }
-}
-
-pub fn mask_asn(asn: &str) -> String {
-    if asn.trim().is_empty() {
-        "—".into()
-    } else {
-        "AS••••".into()
-    }
-}
-
-pub fn mask_isp(isp: &str) -> String {
-    if isp.trim().is_empty() {
-        "—".into()
-    } else {
-        "••••••••".into()
-    }
-}
-
-fn mask_sensitive_token(token: &str) -> String {
-    let trimmed = token.trim();
-    if trimmed.is_empty() {
-        return token.to_owned();
-    }
-    let leading_trim = trimmed.trim_start_matches(['(', '[', '"', '\'']);
-    let leading = &trimmed[..trimmed.len() - leading_trim.len()];
-    let core = leading_trim.trim_end_matches([')', ']', ',', ';', '"', '\'']);
-    let trailing = &leading_trim[core.len()..];
-
-    if let Some((ip_part, prefix)) = core.split_once('/') {
-        if ip_part.parse::<Ipv4Addr>().is_ok() && prefix.parse::<u8>().is_ok_and(|p| p <= 32) {
-            return format!("{leading}•••.•••.•••.•••/••{trailing}");
-        }
-        if ip_part.parse::<Ipv6Addr>().is_ok() && prefix.parse::<u8>().is_ok_and(|p| p <= 128) {
-            return format!("{leading}••••:••••::••••/••{trailing}");
-        }
-    }
-    if core.parse::<Ipv4Addr>().is_ok() {
-        return format!("{leading}•••.•••.•••.•••{trailing}");
-    }
-    if core.parse::<Ipv6Addr>().is_ok() {
-        return format!("{leading}••••:••••::••••{trailing}");
-    }
-    if let Some((host, port)) = core.rsplit_once(':')
-        && !host.is_empty()
-        && port.parse::<u16>().is_ok()
-    {
-        if host.parse::<Ipv4Addr>().is_ok() {
-            return format!("{leading}•••.•••.•••.•••:{port}{trailing}");
-        }
-        if host.to_ascii_lowercase().ends_with(".ts.net") {
-            return format!("{leading}•••.ts.net:{port}{trailing}");
-        }
-    }
-    if core.to_ascii_lowercase().ends_with(".ts.net") {
-        return format!("{leading}•••.ts.net{trailing}");
-    }
-    if let Ok(parsed) = Url::parse(core)
-        && let Some(host) = parsed.host_str()
-    {
-        let host_clean = host.trim_matches(['[', ']']);
-        if host_clean.parse::<Ipv4Addr>().is_ok()
-            || host_clean.parse::<Ipv6Addr>().is_ok()
-            || host_clean.to_ascii_lowercase().ends_with(".ts.net")
-        {
-            let masked_host = if host_clean.parse::<Ipv6Addr>().is_ok() {
-                "[••••:••••::••••]"
-            } else if host_clean.to_ascii_lowercase().ends_with(".ts.net") {
-                "•••.ts.net"
-            } else {
-                "•••.•••.•••.•••"
-            };
-            return format!("{leading}{}://{masked_host}{trailing}", parsed.scheme());
-        }
-    }
-    token.to_owned()
-}
-
-pub fn mask_sensitive_text(text: &str) -> String {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return "—".into();
-    }
-    let stripped = trimmed.trim_matches(['[', ']']);
-    if stripped.parse::<Ipv4Addr>().is_ok() || stripped.parse::<Ipv6Addr>().is_ok() {
-        return mask_ip(stripped);
-    }
-    trimmed
-        .split(' ')
-        .map(mask_sensitive_token)
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 pub fn format_endpoint_location(info: &IpEndpointInfo) -> Option<String> {
@@ -717,13 +738,14 @@ mod tests {
 
     #[test]
     fn validates_custom_site_inputs_and_limits() {
-        let (name, url) = validate_custom_site_input("  Claude ", " https://claude.ai ").unwrap();
-        assert_eq!(name, "Claude");
-        assert_eq!(url, "https://claude.ai");
+        let (name, url) =
+            validate_custom_site_input("  Google ", " https://www.google.com ").unwrap();
+        assert_eq!(name, "Google");
+        assert_eq!(url, "https://www.google.com");
 
-        assert!(validate_custom_site_input("", "https://claude.ai").is_err());
-        assert!(validate_custom_site_input("   ", "https://claude.ai").is_err());
-        assert!(validate_custom_site_input("Bad\nName", "https://claude.ai").is_err());
+        assert!(validate_custom_site_input("", "https://www.google.com").is_err());
+        assert!(validate_custom_site_input("   ", "https://www.google.com").is_err());
+        assert!(validate_custom_site_input("Bad\nName", "https://www.google.com").is_err());
         assert!(validate_custom_site_input("FTP", "ftp://example.com").is_err());
         assert!(validate_custom_site_input("JS", "javascript:alert(1)").is_err());
         assert!(validate_custom_site_input("NoHost", "https://").is_err());
@@ -749,30 +771,7 @@ mod tests {
     }
 
     #[test]
-    fn masks_ipv4_ipv6_location_and_isp_consistently() {
-        assert_eq!(mask_ip("191.9.81.0"), "•••.•••.•••.•••");
-        assert_eq!(mask_ip("2406:da18:88a:3304::1"), "••••:••••::••••");
-        assert_eq!(mask_ip(""), "—");
-        assert_eq!(
-            mask_location(Some("sg"), Some("Singapore"), Some("Singapore")),
-            "•••"
-        );
-        assert_eq!(mask_location(None, None, Some("Japan")), "•••");
-        assert_eq!(mask_location(None, None, None), "—");
-        assert_eq!(mask_asn("AS4134"), "AS••••");
-        assert_eq!(mask_asn(""), "—");
-        assert_eq!(mask_isp("China Telecom"), "••••••••");
-        assert_eq!(mask_sensitive_text("203.0.113.10"), "•••.•••.•••.•••");
-        assert_eq!(mask_sensitive_text("2406:da18::1"), "••••:••••::••••");
-        assert_eq!(
-            mask_sensitive_text("IP-CIDR, 10.0.0.0/8 (#2)"),
-            "IP-CIDR, •••.•••.•••.•••/•• (#2)"
-        );
-        assert_eq!(mask_sensitive_text("nas.corp.ts.net"), "•••.ts.net");
-        assert_eq!(
-            mask_sensitive_text("https://192.168.1.10/status"),
-            "https://•••.•••.•••.•••"
-        );
+    fn formats_country_flag_emoji_consistently() {
         assert_eq!(country_flag_emoji("SG").as_deref(), Some("🇸🇬"));
         assert_eq!(country_flag_emoji("cn").as_deref(), Some("🇨🇳"));
         assert_eq!(country_flag_emoji("invalid"), None);
@@ -932,20 +931,13 @@ mod tests {
         assert_eq!(SiteRouteKind::Unknown.multi_source_tag(), None);
 
         assert_eq!(
-            SiteRouteKind::Proxy.card_node_label("Singapore-01", false),
+            SiteRouteKind::Proxy.card_node_label("Singapore-01"),
             Some("Singapore-01".into())
         );
-        assert_eq!(
-            SiteRouteKind::Proxy.card_node_label("Singapore-01", true),
-            Some("••••••".into())
-        );
-        assert_eq!(SiteRouteKind::Proxy.card_node_label("—", false), None);
-        assert_eq!(SiteRouteKind::Direct.card_node_label("DIRECT", false), None);
-        assert_eq!(
-            SiteRouteKind::Rule.card_node_label("PROCESS-NAME", false),
-            None
-        );
-        assert_eq!(SiteRouteKind::Unknown.card_node_label("", false), None);
+        assert_eq!(SiteRouteKind::Proxy.card_node_label("—"), None);
+        assert_eq!(SiteRouteKind::Direct.card_node_label("DIRECT"), None);
+        assert_eq!(SiteRouteKind::Rule.card_node_label("PROCESS-NAME"), None);
+        assert_eq!(SiteRouteKind::Unknown.card_node_label(""), None);
 
         let rule_probe = MultiSourceProbe {
             name: "Cloudflare".into(),
@@ -960,5 +952,98 @@ mod tests {
             ..MultiSourceProbe::default()
         };
         assert_eq!(proxy_probe.deterministic_route_tag(), Some("PROXY"));
+    }
+
+    #[test]
+    fn enriches_dynamic_route_probe_from_mihomo_connections_and_hides_undetermined_placeholders() {
+        let proxies = ProxySnapshot::default();
+        let mut dynamic_result = RouteProbeResult {
+            target: "www.google.com".into(),
+            matched_rule: "Dynamic (PROCESS-NAME)".into(),
+            outbound_chain: String::new(),
+            route_kind: SiteRouteKind::Rule,
+            status_code: Some(200),
+            latency_ms: Some(95),
+            error: None,
+        };
+        assert!(!dynamic_result.has_deterministic_chain());
+        assert_eq!(dynamic_result.deterministic_rule(), None);
+        assert_eq!(dynamic_result.deterministic_chain(), None);
+
+        let connections = vec![
+            Connection {
+                id: "old".into(),
+                host: "www.google.com".into(),
+                start: "2026-12-25T10:00:00Z".into(),
+                rule: "MATCH".into(),
+                rule_payload: String::new(),
+                chains: vec!["OldNode".into(), "Proxy".into()],
+                ..Connection::default()
+            },
+            Connection {
+                id: "latest".into(),
+                host: "www.google.com".into(),
+                process: "verge-gpui".into(),
+                start: "2026-12-25T10:05:00Z".into(),
+                rule: "DOMAIN-SUFFIX".into(),
+                rule_payload: "google.com".into(),
+                chains: vec![
+                    "🇸🇬 15 新加坡-专线".into(),
+                    "自动选择".into(),
+                    "狗狗加速.com".into(),
+                ],
+                ..Connection::default()
+            },
+        ];
+        assert!(dynamic_result.enrich_from_connections(&connections, &proxies, None));
+        assert!(dynamic_result.has_deterministic_chain());
+        assert_eq!(dynamic_result.route_kind, SiteRouteKind::Proxy);
+        assert_eq!(
+            dynamic_result.deterministic_rule(),
+            Some("DOMAIN-SUFFIX, google.com")
+        );
+        assert_eq!(
+            dynamic_result.deterministic_chain(),
+            Some("狗狗加速.com → 自动选择 → 🇸🇬 15 新加坡-专线")
+        );
+
+        let mut static_result = RouteProbeResult {
+            target: "www.google.com".into(),
+            matched_rule: "DOMAIN-SUFFIX, google.com (#1)".into(),
+            outbound_chain: "DIRECT".into(),
+            route_kind: SiteRouteKind::Direct,
+            status_code: Some(200),
+            latency_ms: Some(12),
+            error: None,
+        };
+        assert!(!static_result.enrich_from_connections(&connections, &proxies, None));
+        assert_eq!(static_result.deterministic_chain(), Some("DIRECT"));
+
+        let mut redirected = RouteProbeResult {
+            target: "google.com".into(),
+            matched_rule: "Dynamic (GEOIP)".into(),
+            outbound_chain: String::new(),
+            route_kind: SiteRouteKind::Rule,
+            status_code: Some(200),
+            latency_ms: Some(80),
+            error: None,
+        };
+        let direct_conns = vec![Connection {
+            id: "redir".into(),
+            host: "www.google.com".into(),
+            start: "2026-12-25T10:06:00Z".into(),
+            rule: "MATCH".into(),
+            rule_payload: String::new(),
+            chains: vec!["DIRECT".into()],
+            ..Connection::default()
+        }];
+        assert!(redirected.enrich_from_connections(
+            &direct_conns,
+            &proxies,
+            Some("www.google.com")
+        ));
+        assert_eq!(redirected.route_kind, SiteRouteKind::Direct);
+        assert_eq!(redirected.deterministic_chain(), Some("DIRECT"));
+        assert_eq!(redirected.deterministic_rule(), Some("MATCH"));
     }
 }

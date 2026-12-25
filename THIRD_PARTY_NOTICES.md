@@ -81,3 +81,11 @@ SOFTWARE.
 - **Project**: [create-dmg/create-dmg](https://github.com/create-dmg/create-dmg)
 - **License**: MIT License
 - **Usage in Verge**: Optional build-time tool downloaded and SHA-256 verified by `scripts/ensure-create-dmg.sh` to assemble interactive macOS DMG installers. Not distributed inside `Verge.app`.
+
+---
+
+## Simple Icons
+
+- **Project**: [simple-icons/simple-icons](https://github.com/simple-icons/simple-icons)
+- **License**: Creative Commons Zero v1.0 Universal (`CC0-1.0`)
+- **Usage in Verge**: Official vector brand marks for built-in connectivity test sites (`assets/icons/sites/*.svg`).
