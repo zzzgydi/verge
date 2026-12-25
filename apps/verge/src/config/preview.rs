@@ -85,13 +85,20 @@ impl FileProfileStore {
         let baseline = self.preview_digest()?;
         let mut store = self.clone();
         store.root = root;
-        let mut directory = fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
-            directory.mode(0o700);
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&store.root)
+                .map_err(storage_error)?;
         }
-        directory.create(&store.root).map_err(storage_error)?;
+        #[cfg(not(unix))]
+        {
+            fs::DirBuilder::new()
+                .create(&store.root)
+                .map_err(storage_error)?;
+        }
         let preview = ConfigPreview { store, baseline };
         let mut total = 0;
         for path in self.preview_files() {
@@ -129,7 +136,9 @@ impl FileProfileStore {
 
     /// 读取磁盘上实际用于触发 Mihomo 的 `runtime-config.yaml`；
     /// 若顶层 `secret` 非空则脱敏为 `[REDACTED]` 并保持合法 YAML。
-    pub(crate) fn read_runtime_yaml_redacted(&self) -> Result<(String, Option<i64>, bool), AppError> {
+    pub(crate) fn read_runtime_yaml_redacted(
+        &self,
+    ) -> Result<(String, Option<i64>, bool), AppError> {
         let path = self.runtime_config_path();
         let bytes = match read_bounded(&path, 16 * 1024 * 1024) {
             Ok(bytes) => bytes,

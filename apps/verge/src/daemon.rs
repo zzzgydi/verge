@@ -325,7 +325,11 @@ struct Backend {
 
 impl Backend {
     fn new(mut config: BackendConfig) -> Result<Self, AppError> {
+        #[cfg(unix)]
         let mut profiles =
+            FileProfileStore::open_for_channel(config.data_dir.join("profiles"), config.channel)?;
+        #[cfg(not(unix))]
+        let profiles =
             FileProfileStore::open_for_channel(config.data_dir.join("profiles"), config.channel)?;
         let control_dir = config.data_dir.join("control");
         fs::create_dir_all(&control_dir)
@@ -5391,6 +5395,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn shutdown_logs_recovery_failure_and_preserves_recovery_record() {
         const CHILD: &str = "VERGE_TEST_SHUTDOWN_LOG";
         let Some(log_dir) = std::env::var_os(CHILD) else {
@@ -5549,7 +5554,7 @@ mod tests {
     #[ignore = "requires MIHOMO_BIN pointing to the pinned sidecar"]
     fn shutdown_signal_terminates_the_real_mihomo_child() {
         let binary = PathBuf::from(std::env::var_os("MIHOMO_BIN").expect("MIHOMO_BIN is required"));
-        let data_dir = PathBuf::from("/tmp").join(format!(
+        let data_dir = temp_socket_dir().join(format!(
             "verge-runtime-real-shutdown-{}-{}",
             std::process::id(),
             SystemTime::now()
@@ -5599,6 +5604,8 @@ mod tests {
             crate::mihomo::SupervisorState::Running { pid } => *pid,
             state => panic!("expected running Mihomo, got {state:?}"),
         };
+
+        assert!(pid > 0);
 
         // Exercise steady-state subscriptions rather than only a just-started core.
         std::thread::sleep(Duration::from_millis(350));

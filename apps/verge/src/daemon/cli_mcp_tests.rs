@@ -3056,20 +3056,34 @@ fn daemon_mcp_v2_blocks_dangerous_keys_and_revalidates_auth_after_slow_precheck(
 
     // 3. Concurrent token rotation during slow mihomo -t precheck MUST block commit!
     let marker = dir.join("mihomo-entered.flag");
-    let slow_validator = dir.join("slow-mihomo.sh");
-    fs::write(
-        &slow_validator,
-        format!(
-            "#!/bin/sh\ntouch \"{}\"\nsleep 0.25\nexit 0\n",
-            marker.display()
-        ),
-    )
-    .unwrap();
     #[cfg(unix)]
-    {
+    let slow_validator = {
+        let script = dir.join("slow-mihomo.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ntouch \"{}\"\nsleep 0.25\nexit 0\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&slow_validator, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    };
+    #[cfg(not(unix))]
+    let slow_validator = {
+        let script = dir.join("slow-mihomo.cmd");
+        fs::write(
+            &script,
+            format!(
+                "@echo off\r\ntype nul > \"{}\"\r\nping -n 2 127.0.0.1 >nul\r\nexit /b 0\r\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        script
+    };
     backend.config.binary = slow_validator;
 
     let shared_state = backend.mcp.shared_state();

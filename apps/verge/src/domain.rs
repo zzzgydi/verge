@@ -1022,7 +1022,7 @@ pub struct RuntimeCommandResult {
     pub summary: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ProxyEndpoint {
     pub host: String,
     pub port: u16,
@@ -1041,13 +1041,13 @@ impl ProxyEndpoint {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ProxyProtocolState {
     pub enabled: bool,
     pub endpoint: ProxyEndpoint,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AutoProxyState {
     pub enabled: bool,
     pub url: Option<String>,

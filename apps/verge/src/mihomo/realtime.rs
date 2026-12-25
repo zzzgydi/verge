@@ -262,6 +262,10 @@ fn run_subscription(
         if let Ok(mut socket) = connect_stream(controller, secret, topic, options) {
             #[cfg(unix)]
             let nonblocking = wake.is_some() && socket.get_ref().set_nonblocking(true).is_ok();
+            #[cfg(not(unix))]
+            let _ = socket
+                .get_ref()
+                .set_read_timeout(options.read_timeout.min(Duration::from_millis(25)));
             let mut received_event = false;
             loop {
                 if cancel.load(Ordering::Acquire) {

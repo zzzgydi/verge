@@ -2556,10 +2556,13 @@ fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
             options.mode(0o600);
         }
     }
+    #[cfg(not(unix))]
+    let _ = private;
     let result = (|| {
         let mut file = options.open(&temporary)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        drop(file);
         fs::rename(&temporary, path)
     })();
     if result.is_err() {

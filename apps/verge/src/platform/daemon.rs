@@ -142,7 +142,8 @@ mod tests {
 
     #[test]
     fn daemon_socket_path_is_inside_data_dir() {
-        let path = daemon_socket_path(Path::new("/tmp/verge-data"));
-        assert_eq!(path, PathBuf::from("/tmp/verge-data/daemon.sock"));
+        let base = std::env::temp_dir().join("verge-data");
+        let path = daemon_socket_path(&base);
+        assert_eq!(path, base.join("daemon.sock"));
     }
 }

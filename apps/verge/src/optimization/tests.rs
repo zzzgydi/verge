@@ -130,8 +130,11 @@ impl Scratch {
     fn new() -> Self {
         let mut id = [0; 8];
         getrandom::fill(&mut id).unwrap();
-        let path = std::path::PathBuf::from("/tmp")
-            .join(format!("verge-optimization-{}", hex::encode(id)));
+        #[cfg(unix)]
+        let root = std::path::PathBuf::from("/tmp");
+        #[cfg(not(unix))]
+        let root = std::env::temp_dir();
+        let path = root.join(format!("verge-optimization-{}", hex::encode(id)));
         std::fs::create_dir(&path).unwrap();
         Self(path)
     }

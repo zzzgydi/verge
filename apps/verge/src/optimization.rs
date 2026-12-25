@@ -11,7 +11,7 @@ pub(crate) fn run_readonly_check(context: &checks::Context) -> Result<Report, Ap
     let result = checks::check(context, now(), None, false, &cancel, |_| {})?;
     Ok(result.report)
 }
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) use checks::proxy_severity;
 pub use failover::{
     DEFAULT_COOLDOWN_SECS, DEFAULT_FAILURE_THRESHOLD, FailoverEvent, FailoverPolicy,
