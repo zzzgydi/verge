@@ -146,6 +146,13 @@ pub struct TapRuntimeInjection {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct TapLogEntry {
+    pub level: String,
+    pub payload: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TapSessionStatus {
     pub running: bool,
     pub paused: bool,
@@ -167,6 +174,8 @@ pub struct TapSessionStatus {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum TapCommand {
     GetStatus,
+    GetLogs,
+    ClearLogs,
     Start { config: TapCaptureConfig },
     Stop,
     UpdateConfig { config: TapCaptureConfig },
@@ -177,6 +186,7 @@ pub enum TapCommand {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum TapCommandOutput {
     Status(Box<TapSessionStatus>),
+    Logs(Vec<TapLogEntry>),
     Exported { path: String },
 }
 

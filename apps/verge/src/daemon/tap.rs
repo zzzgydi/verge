@@ -7,8 +7,8 @@ use super::*;
 use crate::{
     application::{CoreControl as _, RuntimeControl as _},
     tap::{
-        TAP_LOCAL_HOST, TapCaptureConfig, TapCommand, TapCommandOutput, TapRuntimeInjection,
-        TapSessionStatus, TapSettingsPatch,
+        TAP_LOCAL_HOST, TapCaptureConfig, TapCommand, TapCommandOutput, TapLogEntry,
+        TapRuntimeInjection, TapSessionStatus, TapSettingsPatch,
         cert::{ca_cert_path, check_ca_trusted, export_ca_pem, install_and_trust_ca},
         client::TapClient,
         sidecar::{TapdProcess, allocate_loopback_port, resolve_tapd_binary, tap_data_dir},
@@ -18,6 +18,7 @@ use crate::{
 #[derive(Default)]
 pub(crate) struct TapManager {
     process: Option<TapdProcess>,
+    retained_logs: Vec<TapLogEntry>,
     last_error: Option<String>,
 }
 
@@ -32,7 +33,10 @@ impl TapManager {
         if let Some(process) = self.process.as_mut()
             && !process.is_alive()
         {
-            self.process = None;
+            if let Some(mut exited) = self.process.take() {
+                exited.stop();
+                self.retained_logs = exited.logs();
+            }
             self.last_error = Some("verge-tapd exited unexpectedly".into());
             return true;
         }
@@ -124,6 +128,7 @@ impl TapManager {
 
     pub(crate) fn set_process(&mut self, process: TapdProcess) {
         self.stop();
+        self.retained_logs.clear();
         self.process = Some(process);
         self.last_error = None;
     }
@@ -132,9 +137,27 @@ impl TapManager {
         self.last_error = error;
     }
 
+    pub(crate) fn logs(&mut self) -> Vec<TapLogEntry> {
+        self.reap_if_exited();
+        if let Some(process) = &self.process {
+            process.logs()
+        } else {
+            self.retained_logs.clone()
+        }
+    }
+
+    pub(crate) fn clear_logs(&mut self) {
+        self.reap_if_exited();
+        if let Some(process) = &self.process {
+            process.clear_logs();
+        }
+        self.retained_logs.clear();
+    }
+
     pub(crate) fn stop(&mut self) {
         if let Some(mut process) = self.process.take() {
             process.stop();
+            self.retained_logs = process.logs();
         }
     }
 
@@ -185,6 +208,15 @@ impl Backend {
     ) -> Result<TapCommandOutput, AppError> {
         match command {
             TapCommand::GetStatus => Ok(TapCommandOutput::Status(Box::new(self.tap_status()))),
+            TapCommand::GetLogs => {
+                self.reap_tap_if_exited();
+                Ok(TapCommandOutput::Logs(self.tap.logs()))
+            }
+            TapCommand::ClearLogs => {
+                self.reap_tap_if_exited();
+                self.tap.clear_logs();
+                Ok(TapCommandOutput::Logs(Vec::new()))
+            }
             TapCommand::Start { config } => self
                 .start_tap(config)
                 .map(|status| TapCommandOutput::Status(Box::new(status))),
@@ -213,7 +245,10 @@ impl Backend {
         Ok(normalized)
     }
 
-    fn start_tap(&mut self, config: TapCaptureConfig) -> Result<TapSessionStatus, AppError> {
+    pub(super) fn start_tap(
+        &mut self,
+        config: TapCaptureConfig,
+    ) -> Result<TapSessionStatus, AppError> {
         let config = self.persist_tap_config(&config)?;
         self.reap_tap_if_exited();
         if self.tap.is_running() {
@@ -293,7 +328,7 @@ impl Backend {
         Ok(self.tap_status())
     }
 
-    fn stop_tap(&mut self) -> Result<TapSessionStatus, AppError> {
+    pub(super) fn stop_tap(&mut self) -> Result<TapSessionStatus, AppError> {
         self.reap_tap_if_exited();
         let previous_injection = self.profiles.tap_injection().cloned();
         self.profiles.set_tap_injection(None);
@@ -311,14 +346,18 @@ impl Backend {
         Ok(self.tap_status())
     }
 
-    fn update_tap_config(
+    pub(super) fn update_tap_config(
         &mut self,
         config: TapCaptureConfig,
     ) -> Result<TapSessionStatus, AppError> {
+        let previous_config = self.settings.get().tap.clone();
         let config = self.persist_tap_config(&config)?;
         self.reap_tap_if_exited();
-        if self.tap.is_running() {
-            self.apply_tap_config_to_running(&config)?;
+        if self.tap.is_running()
+            && let Err(error) = self.apply_tap_config_to_running(&config)
+        {
+            let _ = self.persist_tap_config(&previous_config);
+            return Err(error);
         }
         Ok(self.tap_status())
     }
@@ -343,12 +382,21 @@ impl Backend {
             self.tap.set_last_error(Some(error.message.clone()));
             return Err(error);
         }
-        let client = TapClient::new(api_addr, ui_token)?;
-        client.patch_settings(&TapSettingsPatch {
-            bypass_hosts: Some(config.bypass_hosts.clone()),
-            paused: None,
-            storage_mb: Some(config.storage_mb),
-        })?;
+        let patch_result = TapClient::new(api_addr, ui_token).and_then(|client| {
+            client.patch_settings(&TapSettingsPatch {
+                bypass_hosts: Some(config.bypass_hosts.clone()),
+                paused: None,
+                storage_mb: Some(config.storage_mb),
+            })
+        });
+        if let Err(error) = patch_result {
+            self.profiles.set_tap_injection(previous_injection);
+            if self.engine.is_some() && self.profiles.selected().is_some() {
+                let _ = self.reload_mihomo_for_tap();
+            }
+            self.tap.set_last_error(Some(error.message.clone()));
+            return Err(error);
+        }
         self.tap.set_last_error(None);
         Ok(())
     }

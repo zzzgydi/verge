@@ -1467,7 +1467,27 @@ fn overview_latency_pillar_hover_pin_popover_and_lifecycle_cleanup(cx: &mut Test
     assert!(cx.debug_bounds("home-latency-popover").is_none());
 
     // Hover pillar -> leftward gradient popover appears without squeezing waveform width.
+    // Quick sweep (< 300ms) must not open the popover.
     cx.simulate_mouse_move(pillar.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(150));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("home-latency-popover").is_none(),
+        "hovering latency pillar for < 300ms must not open popover prematurely"
+    );
+    cx.simulate_mouse_move(point(px(40.), px(40.)), None, Modifiers::default());
+    cx.executor().advance_clock(Duration::from_millis(350));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("home-latency-popover").is_none(),
+        "leaving pillar before 300ms must cancel pending open"
+    );
+
+    // Dwell >= 300ms -> leftward gradient popover opens cleanly.
+    cx.simulate_mouse_move(pillar.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(320));
     cx.run_until_parked();
     let popover = cx
         .debug_bounds("home-latency-popover")
@@ -1920,6 +1940,8 @@ fn overview_popovers_anchor_flush_to_rail_and_survive_stepped_hover_move(cx: &mu
             let trigger = cx.debug_bounds(trigger_sel).unwrap();
             cx.simulate_mouse_move(trigger.center(), None, Modifiers::default());
             cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(320));
+            cx.run_until_parked();
             settle_overlay(cx, &view);
             let popover = cx.debug_bounds(popover_sel).unwrap_or_else(|| {
                 panic!("{width}x{height}: hovering {trigger_sel} must open {popover_sel}")
@@ -2049,6 +2071,8 @@ fn overview_switching_popovers_in_short_window_prevents_exiting_card_from_steali
 
     // 1. Open and settle the latency popover.
     cx.simulate_mouse_move(pillar.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(320));
     cx.run_until_parked();
     for _ in 0..3 {
         advance_overlay(cx, &view, 80.0);
@@ -2225,6 +2249,8 @@ fn overview_popovers_and_pillar_animate_enter_exit_reversal_and_respect_reduce_m
         // Enter: hovering trigger starts smooth slide-left + fade-in.
         cx.simulate_mouse_move(trigger.center(), None, Modifiers::default());
         cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(320));
+        cx.run_until_parked();
         let start_bounds = cx
             .debug_bounds(popover_sel)
             .expect("popover mounts on hover enter");
@@ -2368,6 +2394,8 @@ fn overview_popovers_and_pillar_animate_enter_exit_reversal_and_respect_reduce_m
     let pillar = cx.debug_bounds("home-latency-pillar").unwrap();
     cx.simulate_mouse_move(pillar.center(), None, Modifiers::default());
     cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(320));
+    cx.run_until_parked();
     let _ = advance_frame(cx, &view, &icons, 50.0);
     assert!(cx.read_entity(&view, |v, _| v.home_overlay.is_animating()));
     cx.deactivate_window();
@@ -2391,6 +2419,8 @@ fn overview_popovers_and_pillar_animate_enter_exit_reversal_and_respect_reduce_m
     cx.run_until_parked();
     let pillar = cx.debug_bounds("home-latency-pillar").unwrap();
     cx.simulate_mouse_move(pillar.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(320));
     cx.run_until_parked();
     let _ = advance_frame(cx, &view, &icons, 30.0);
     assert!(cx.read_entity(&view, |v, _| v.home_overlay.is_animating()));
@@ -2423,6 +2453,8 @@ fn overview_popovers_and_pillar_animate_enter_exit_reversal_and_respect_reduce_m
     cx.run_until_parked();
     let pillar = cx.debug_bounds("home-latency-pillar").unwrap();
     cx.simulate_mouse_move(pillar.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(320));
     cx.run_until_parked();
     let _ = advance_frame(cx, &view, &icons, 30.0);
     assert!(cx.read_entity(&view, |v, _| v.home_overlay.is_animating()));
@@ -2468,6 +2500,8 @@ fn overview_popovers_and_pillar_animate_enter_exit_reversal_and_respect_reduce_m
     cx.run_until_parked();
     let frames_before_rm = cx.read_entity(&view, |v, _| v.home_overlay.frames_requested());
     cx.simulate_mouse_move(pillar.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(320));
     cx.run_until_parked();
     let (rm_opacity, rm_slide) = cx.read_entity(&view, |v, _| {
         v.home_overlay.popover_progress(HomePopoverKind::Latency)

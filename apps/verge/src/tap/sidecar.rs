@@ -12,7 +12,7 @@ use std::{
 
 use crate::{
     domain::{AppError, ErrorCode},
-    tap::types::{TapCaptureConfig, TapReadyMessage},
+    tap::types::{TapCaptureConfig, TapLogEntry, TapReadyMessage},
 };
 
 #[cfg(windows)]
@@ -24,6 +24,8 @@ const READY_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_STDERR_BYTES: usize = 16 * 1024;
+const MAX_TAP_LOG_LINES: usize = 1000;
+const MAX_TAP_PENDING_LINE_BYTES: usize = 8 * 1024;
 
 pub fn tap_data_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("tap")
@@ -121,6 +123,7 @@ pub struct TapdProcess {
     proxy_port: u16,
     return_port: u16,
     stderr_tail: Arc<Mutex<VecDeque<u8>>>,
+    logs: Arc<Mutex<VecDeque<TapLogEntry>>>,
     stderr_thread: Option<JoinHandle<()>>,
 }
 
@@ -222,8 +225,10 @@ impl TapdProcess {
 
         let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(1024)));
         let stderr_buffer = Arc::clone(&stderr_tail);
+        let logs = Arc::new(Mutex::new(VecDeque::with_capacity(256)));
+        let logs_buffer = Arc::clone(&logs);
         let stderr_thread = thread::spawn(move || {
-            drain_stderr(stderr, stderr_buffer);
+            drain_stderr(stderr, stderr_buffer, logs_buffer);
         });
 
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -338,6 +343,7 @@ impl TapdProcess {
             proxy_port,
             return_port,
             stderr_tail,
+            logs,
             stderr_thread: Some(stderr_thread),
         })
     }
@@ -356,6 +362,19 @@ impl TapdProcess {
 
     pub fn stderr_tail(&self) -> String {
         read_stderr_tail(&self.stderr_tail)
+    }
+
+    pub fn logs(&self) -> Vec<TapLogEntry> {
+        let Ok(guard) = self.logs.lock() else {
+            return Vec::new();
+        };
+        guard.iter().cloned().collect()
+    }
+
+    pub fn clear_logs(&self) {
+        if let Ok(mut guard) = self.logs.lock() {
+            guard.clear();
+        }
     }
 
     pub fn is_alive(&mut self) -> bool {
@@ -416,8 +435,13 @@ fn kill_and_reap(child: &mut Child) {
     let _ = child.wait();
 }
 
-fn drain_stderr(mut reader: impl Read, buffer: Arc<Mutex<VecDeque<u8>>>) {
+fn drain_stderr(
+    mut reader: impl Read,
+    buffer: Arc<Mutex<VecDeque<u8>>>,
+    logs: Arc<Mutex<VecDeque<TapLogEntry>>>,
+) {
     let mut chunk = [0u8; 1024];
+    let mut pending_line = Vec::with_capacity(256);
     loop {
         match reader.read(&mut chunk) {
             Ok(0) | Err(_) => break,
@@ -435,8 +459,88 @@ fn drain_stderr(mut reader: impl Read, buffer: Arc<Mutex<VecDeque<u8>>>) {
                     };
                     guard.extend(slice.iter().copied());
                 }
+                for &byte in &chunk[..count] {
+                    if byte == b'\n' {
+                        flush_log_line(&mut pending_line, &logs);
+                    } else {
+                        pending_line.push(byte);
+                        if pending_line.len() >= MAX_TAP_PENDING_LINE_BYTES {
+                            flush_log_line(&mut pending_line, &logs);
+                        }
+                    }
+                }
             }
         }
+    }
+    if !pending_line.is_empty() {
+        flush_log_line(&mut pending_line, &logs);
+    }
+}
+
+fn flush_log_line(pending_line: &mut Vec<u8>, logs: &Arc<Mutex<VecDeque<TapLogEntry>>>) {
+    if pending_line.is_empty() {
+        return;
+    }
+    let raw = String::from_utf8_lossy(pending_line);
+    let trimmed = raw.trim_end_matches('\r').trim();
+    if !trimmed.is_empty() {
+        let entry = TapLogEntry {
+            level: infer_tap_log_level(trimmed).to_owned(),
+            payload: trimmed.to_owned(),
+        };
+        if let Ok(mut guard) = logs.lock() {
+            while guard.len() >= MAX_TAP_LOG_LINES {
+                guard.pop_front();
+            }
+            guard.push_back(entry);
+        }
+    }
+    pending_line.clear();
+}
+
+pub(crate) fn infer_tap_log_level(line: &str) -> &'static str {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("level=error")
+        || lower.contains("level=fatal")
+        || lower.contains("\"level\":\"error\"")
+        || lower.contains("\"level\":\"fatal\"")
+        || lower.contains("[error]")
+        || lower.contains("[err]")
+        || lower.contains("[fatal]")
+        || lower.starts_with("error:")
+        || lower.starts_with("err:")
+        || lower.starts_with("fatal:")
+        || lower.starts_with("panic:")
+        || lower.contains(" error ")
+        || lower.contains(" fatal ")
+        || lower.contains(" error: ")
+    {
+        "error"
+    } else if lower.contains("level=warn")
+        || lower.contains("\"level\":\"warn")
+        || lower.contains("[warn]")
+        || lower.contains("[warning]")
+        || lower.starts_with("warn:")
+        || lower.starts_with("warning:")
+        || lower.contains(" warn ")
+        || lower.contains(" warning ")
+        || lower.contains(" warn: ")
+        || lower.contains(" warning: ")
+    {
+        "warning"
+    } else if lower.contains("level=debug")
+        || lower.contains("level=trace")
+        || lower.contains("\"level\":\"debug\"")
+        || lower.contains("\"level\":\"trace\"")
+        || lower.contains("[debug]")
+        || lower.contains("[trace]")
+        || lower.starts_with("debug:")
+        || lower.contains(" debug ")
+        || lower.contains(" debug: ")
+    {
+        "debug"
+    } else {
+        "info"
     }
 }
 
@@ -471,5 +575,72 @@ fn parse_addr_port(addr: &str) -> Result<u16, AppError> {
             ErrorCode::CoreUnavailable,
             format!("invalid verge-tapd proxy_addr {addr:?}"),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn infer_tap_log_level_recognizes_common_formats_and_falls_back_to_info() {
+        assert_eq!(
+            infer_tap_log_level("time=2026-12-25 level=ERROR msg=\"dial failed\""),
+            "error"
+        );
+        assert_eq!(
+            infer_tap_log_level("2026/12/25 18:00:00 WARN upstream slow"),
+            "warning"
+        );
+        assert_eq!(
+            infer_tap_log_level("[DEBUG] tls handshake started"),
+            "debug"
+        );
+        assert_eq!(
+            infer_tap_log_level("2026/12/25 18:00:00 listening on 127.0.0.1:8888"),
+            "info"
+        );
+        assert_eq!(
+            infer_tap_log_level("GET https://example.com/debug?error=nil 200"),
+            "info"
+        );
+    }
+
+    #[test]
+    fn drain_stderr_captures_bounded_log_ring_and_preserves_stderr_tail() {
+        let mut input = String::new();
+        for index in 0..(MAX_TAP_LOG_LINES + 25) {
+            let level = match index % 4 {
+                0 => "ERROR",
+                1 => "WARN",
+                2 => "DEBUG",
+                _ => "INFO",
+            };
+            input.push_str(&format!("time=2026 level={level} msg=line-{index}\r\n"));
+        }
+        input.push_str("trailing partial line without newline");
+
+        let tail = Arc::new(Mutex::new(VecDeque::new()));
+        let logs = Arc::new(Mutex::new(VecDeque::new()));
+        drain_stderr(
+            Cursor::new(input.as_bytes()),
+            Arc::clone(&tail),
+            Arc::clone(&logs),
+        );
+
+        let entries: Vec<TapLogEntry> = logs.lock().unwrap().iter().cloned().collect();
+        assert_eq!(entries.len(), MAX_TAP_LOG_LINES);
+        assert_eq!(
+            entries.first().unwrap().payload,
+            "time=2026 level=DEBUG msg=line-26"
+        );
+        assert_eq!(entries.first().unwrap().level, "debug");
+        assert_eq!(
+            entries.last().unwrap().payload,
+            "trailing partial line without newline"
+        );
+        assert_eq!(entries.last().unwrap().level, "info");
+        assert!(read_stderr_tail(&tail).ends_with("trailing partial line without newline"));
     }
 }

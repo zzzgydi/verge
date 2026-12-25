@@ -3,11 +3,12 @@ pub use layout::LogLayout;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::time::Instant;
 
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Sizable as _, StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::Input,
@@ -21,12 +22,19 @@ use crate::{
     appearance::{self, metrics},
     domain::LogEvent,
     i18n::{self, Lang, tr},
-    ui::Page,
+    ui::{Page, UiAction, UiState},
     view::MainView,
 };
 
 use super::components::{PageHeader, full_bleed_topbar};
-use super::filters::{self, LogFilter, normalized_level};
+use super::filters::{self, LogFilter, PreparedLogFilter, normalized_level};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LogSource {
+    #[default]
+    Mihomo,
+    Tap,
+}
 
 /// 日志行高。虚拟列表要求渲染行高与 item_sizes 逐像素一致。
 const LOG_ROW_HEIGHT: f32 = 24.;
@@ -352,8 +360,40 @@ struct LevelCounts {
     extras: HashMap<String, usize>,
 }
 
+fn accumulate_level_count(
+    counts: &mut LevelCounts,
+    log: &LogEvent,
+    prepared: &PreparedLogFilter<'_>,
+) {
+    if !prepared.matches(log) {
+        return;
+    }
+    counts.all += 1;
+    let level = normalized_level(&log.level);
+    match level.as_ref() {
+        "error" => {
+            counts.error += 1;
+            counts.problems += 1;
+        }
+        "warning" => {
+            counts.warning += 1;
+            counts.problems += 1;
+        }
+        "info" => counts.info += 1,
+        "debug" => counts.debug += 1,
+        "fatal" | "panic" => {
+            counts.problems += 1;
+            *counts.extras.entry(level.into_owned()).or_insert(0) += 1;
+        }
+        _ => {
+            *counts.extras.entry(level.into_owned()).or_insert(0) += 1;
+        }
+    }
+}
+
 fn compute_level_counts(
-    logs: &VecDeque<LogEvent>,
+    source: LogSource,
+    state: &UiState,
     filter: &LogFilter,
     extra_levels: &[String],
 ) -> LevelCounts {
@@ -372,29 +412,19 @@ fn compute_level_counts(
         level: None,
     };
     let prepared = text_filter.prepare();
-    for log in logs {
-        if !prepared.matches(log) {
-            continue;
+    match source {
+        LogSource::Mihomo => {
+            for log in &state.logs {
+                accumulate_level_count(&mut counts, log, &prepared);
+            }
         }
-        counts.all += 1;
-        let level = normalized_level(&log.level);
-        match level.as_ref() {
-            "error" => {
-                counts.error += 1;
-                counts.problems += 1;
-            }
-            "warning" => {
-                counts.warning += 1;
-                counts.problems += 1;
-            }
-            "info" => counts.info += 1,
-            "debug" => counts.debug += 1,
-            "fatal" | "panic" => {
-                counts.problems += 1;
-                *counts.extras.entry(level.into_owned()).or_insert(0) += 1;
-            }
-            _ => {
-                *counts.extras.entry(level.into_owned()).or_insert(0) += 1;
+        LogSource::Tap => {
+            for entry in &state.tap_logs {
+                let log = LogEvent {
+                    level: entry.level.clone(),
+                    payload: entry.payload.clone(),
+                };
+                accumulate_level_count(&mut counts, &log, &prepared);
             }
         }
     }
@@ -494,11 +524,15 @@ fn display_text(row: &LogEvent) -> String {
 }
 
 fn display_payload(row: &LogEvent) -> String {
-    if !row.payload.contains(['\r', '\t']) {
-        return row.payload.clone();
+    display_payload_str(&row.payload)
+}
+
+pub(super) fn display_payload_str(payload: &str) -> String {
+    if !payload.contains(['\r', '\t']) {
+        return payload.to_owned();
     }
-    let mut out = String::with_capacity(row.payload.len());
-    append_normalized(&mut out, &row.payload);
+    let mut out = String::with_capacity(payload.len());
+    append_normalized(&mut out, payload);
     out
 }
 
@@ -691,7 +725,8 @@ fn render_log_row(
 }
 
 pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) -> AnyElement {
-    view.log_layout.sync(&view.state, window, cx);
+    let source = view.log_source;
+    view.log_layout.sync(source, &view.state, window, cx);
     let lang = view.lang();
     let dark = cx.theme().is_dark();
     let hairline = cx.theme().border.opacity(if dark { 0.85 } else { 0.9 });
@@ -707,13 +742,18 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
     let narrow = content_width < LOGS_NARROW_BREAKPOINT;
 
     // Retain only indices; clone/format payloads only for the visible range.
-    let (rows, item_sizes) = view.log_layout.filtered(&view.state, &view.filters.logs);
-    let matched_count = rows.len();
-    let total_count = view.state.logs.len();
+    let (rows, item_sizes) = view
+        .log_layout
+        .filtered(source, &view.state, &view.filters.logs);
+    let total_count = match source {
+        LogSource::Mihomo => view.state.logs.len(),
+        LogSource::Tap => view.state.tap_logs.len(),
+    };
     let level_counts = compute_level_counts(
-        &view.state.logs,
+        source,
+        &view.state,
         &view.filters.logs,
-        view.log_layout.extra_levels(),
+        view.log_layout.extra_levels(source),
     );
 
     let drawer_frame = view.log_drawer.frame();
@@ -728,13 +768,88 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
         .as_ref()
         .is_some_and(|item| view.log_drawer.is_copied(item.seq_id, item.epoch));
 
-    let search_width = if narrow { 172. } else { 196. };
-    let exclude_width = if narrow { 172. } else { 192. };
+    let search_width = if narrow { 152. } else { 188. };
+    let exclude_width = if narrow { 148. } else { 184. };
     let control_height = px(metrics::TOOLBAR_CONTROL_HEIGHT);
+
+    const SOURCES: [LogSource; 2] = [LogSource::Mihomo, LogSource::Tap];
+    let source_switcher = h_flex()
+        .id("logs-source-group")
+        .debug_selector(|| "logs-source-group".into())
+        .h(control_height)
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded(px(8.))
+        .bg(cx.theme().muted)
+        .border_1()
+        .border_color(cx.theme().border)
+        .children(SOURCES.map(|item| {
+            let active = source == item;
+            let (id, label) = match item {
+                LogSource::Mihomo => ("logs-source-mihomo", tr(lang, "logs.source.mihomo")),
+                LogSource::Tap => ("logs-source-tap", tr(lang, "logs.source.tap")),
+            };
+            Button::new(id)
+                .debug_selector(move || id.into())
+                .ghost()
+                .xsmall()
+                .label(label)
+                .h_full()
+                .px_2p5()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(transparent_black())
+                .selected(active)
+                .when(active, |button| {
+                    button
+                        .bg(cx.theme().group_box)
+                        .text_color(cx.theme().accent_foreground)
+                        .border_color(cx.theme().list_active_border.opacity(0.75))
+                        .shadow(appearance::elevated_pill_shadows(cx))
+                        .font_medium()
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.log_source != item {
+                        this.log_source = item;
+                        this.log_drawer.reset_closed();
+                        this.log_scroll.set_offset(point(px(0.), px(0.)));
+                        if item == LogSource::Tap {
+                            this.dispatch(UiAction::RefreshTapStatus, cx);
+                            this.dispatch(UiAction::RefreshTapLogs, cx);
+                        }
+                        cx.notify();
+                    }
+                }))
+        }));
+
+    let clear_logs_btn = Button::new("logs-clear-entries")
+        .debug_selector(|| "logs-clear-entries".into())
+        .small()
+        .w(control_height)
+        .h(control_height)
+        .ghost()
+        .icon(Icon::new(gpui_kit::assets::IconName::Trash).size(px(14.)))
+        .tooltip(tr(lang, "logs.clear_logs"))
+        .accessibility_label(tr(lang, "logs.clear_logs"))
+        .disabled(total_count == 0)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            match source {
+                LogSource::Mihomo => {
+                    this.state.clear_mihomo_logs();
+                }
+                LogSource::Tap => {
+                    this.state.clear_tap_logs();
+                    this.dispatch(UiAction::ClearTapLogs, cx);
+                }
+            }
+            this.log_drawer.reset_closed();
+            this.log_scroll.set_offset(point(px(0.), px(0.)));
+            cx.notify();
+        }));
 
     let topbar = full_bleed_topbar("logs-topbar", hairline).child(
         PageHeader::new(tr(lang, "logs.title"))
-            .title_suffix(filters::count(matched_count, total_count, cx))
+            .title_suffix(source_switcher)
             .child(
                 div()
                     .debug_selector(|| "logs-search".into())
@@ -759,12 +874,48 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
                         control_height,
                     )),
             )
-            .child(filters::clear_button(view, Page::Logs, cx).h(control_height)),
+            .child(filters::clear_button(view, Page::Logs, cx).h(control_height))
+            .child(clear_logs_btn),
     );
 
-    let level_band = level_filter_band(view, &level_counts, hairline, cx);
+    let level_band = level_filter_band(view, source, &level_counts, hairline, cx);
 
     let stream_area: AnyElement = if rows.is_empty() {
+        let empty_state = if view.filters.active(Page::Logs) {
+            super::EmptyState::new(
+                IconName::SquareTerminal,
+                tr(lang, "filters.empty"),
+                tr(lang, "filters.empty.desc"),
+            )
+        } else if source == LogSource::Tap && !view.state.tap_status.running && total_count == 0 {
+            super::EmptyState::new(
+                IconName::SquareTerminal,
+                tr(lang, "logs.tap.empty.stopped.title"),
+                tr(lang, "logs.tap.empty.stopped.desc"),
+            )
+            .action(
+                Button::new("logs-open-mitm")
+                    .debug_selector(|| "logs-open-mitm".into())
+                    .small()
+                    .outline()
+                    .label(tr(lang, "logs.tap.empty.open_mitm"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.navigate(Page::Mitm, cx);
+                    })),
+            )
+        } else if source == LogSource::Tap {
+            super::EmptyState::new(
+                IconName::SquareTerminal,
+                tr(lang, "logs.empty.title"),
+                tr(lang, "logs.tap.empty.running"),
+            )
+        } else {
+            super::EmptyState::new(
+                IconName::SquareTerminal,
+                tr(lang, "logs.empty.title"),
+                tr(lang, "logs.empty.unfiltered"),
+            )
+        };
         div()
             .debug_selector(|| "log-viewport".into())
             .flex_1()
@@ -773,25 +924,7 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
             .flex()
             .items_center()
             .justify_center()
-            .child(super::EmptyState::new(
-                IconName::SquareTerminal,
-                tr(
-                    lang,
-                    if view.filters.active(Page::Logs) {
-                        "filters.empty"
-                    } else {
-                        "logs.empty.title"
-                    },
-                ),
-                tr(
-                    lang,
-                    if view.filters.active(Page::Logs) {
-                        "filters.empty.desc"
-                    } else {
-                        "logs.empty.unfiltered"
-                    },
-                ),
-            ))
+            .child(empty_state)
             .into_any_element()
     } else {
         let view_entity = cx.entity();
@@ -809,33 +942,67 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
                     "log-list",
                     item_sizes,
                     move |this, range, _, cx| {
-                        let first = this
-                            .state
-                            .log_revision
-                            .saturating_sub(this.state.logs.len() as u64);
-                        let epoch = this.state.log_layout_epoch;
                         let selected = this.log_drawer.selected().cloned();
-                        range
-                            .filter_map(|ix| {
-                                rows.get(ix).and_then(|&source| {
-                                    this.state
-                                        .logs
-                                        .get(source)
-                                        .map(|log| (source, log, row_sizes[ix]))
-                                })
-                            })
-                            .map(|(source, log, dimensions)| {
-                                render_log_row(
-                                    source,
-                                    log,
-                                    dimensions,
-                                    first,
-                                    epoch,
-                                    selected.as_ref(),
-                                    cx,
-                                )
-                            })
-                            .collect()
+                        match source {
+                            LogSource::Mihomo => {
+                                let first = this
+                                    .state
+                                    .log_revision
+                                    .saturating_sub(this.state.logs.len() as u64);
+                                let epoch = this.state.log_layout_epoch;
+                                range
+                                    .filter_map(|ix| {
+                                        rows.get(ix).and_then(|&source_ix| {
+                                            this.state
+                                                .logs
+                                                .get(source_ix)
+                                                .map(|log| (source_ix, log, row_sizes[ix]))
+                                        })
+                                    })
+                                    .map(|(source_ix, log, dimensions)| {
+                                        render_log_row(
+                                            source_ix,
+                                            log,
+                                            dimensions,
+                                            first,
+                                            epoch,
+                                            selected.as_ref(),
+                                            cx,
+                                        )
+                                    })
+                                    .collect()
+                            }
+                            LogSource::Tap => {
+                                let epoch = this.state.tap_log_revision;
+                                range
+                                    .filter_map(|ix| {
+                                        rows.get(ix).and_then(|&source_ix| {
+                                            this.state.tap_logs.get(source_ix).map(|entry| {
+                                                (
+                                                    source_ix,
+                                                    LogEvent {
+                                                        level: entry.level.clone(),
+                                                        payload: entry.payload.clone(),
+                                                    },
+                                                    row_sizes[ix],
+                                                )
+                                            })
+                                        })
+                                    })
+                                    .map(|(source_ix, log, dimensions)| {
+                                        render_log_row(
+                                            source_ix,
+                                            &log,
+                                            dimensions,
+                                            0,
+                                            epoch,
+                                            selected.as_ref(),
+                                            cx,
+                                        )
+                                    })
+                                    .collect()
+                            }
+                        }
                     },
                 )
                 .track_scroll(&view.log_scroll)
@@ -857,11 +1024,16 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
     if drawer_frame.mounted
         && let Some(mut item) = drawer_snapshot
     {
-        let first = view
-            .state
-            .log_revision
-            .saturating_sub(view.state.logs.len() as u64);
-        item.line_number = item.current_line_number(first, view.state.log_layout_epoch);
+        let (first, epoch) = match source {
+            LogSource::Mihomo => (
+                view.state
+                    .log_revision
+                    .saturating_sub(view.state.logs.len() as u64),
+                view.state.log_layout_epoch,
+            ),
+            LogSource::Tap => (0, view.state.tap_log_revision),
+        };
+        item.line_number = item.current_line_number(first, epoch);
         let drawer = render_detail_drawer(
             lang,
             item,
@@ -888,6 +1060,7 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
 
 fn level_filter_band(
     view: &MainView,
+    source: LogSource,
     counts: &LevelCounts,
     hairline: Hsla,
     cx: &mut Context<MainView>,
@@ -969,7 +1142,7 @@ fn level_filter_band(
         },
     ];
 
-    for extra in view.log_layout.extra_levels() {
+    for extra in view.log_layout.extra_levels(source) {
         let color = level_color(extra, cx);
         pills.push(PillSpec {
             key: extra.clone(),

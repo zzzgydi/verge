@@ -134,6 +134,8 @@ pub struct MainView {
     pub log_scroll: VirtualListScrollHandle,
     pub log_layout: pages::logs::LogLayout,
     pub log_drawer: pages::logs::LogDrawerState,
+    pub log_source: pages::logs::LogSource,
+    tap_logs_poll_task: Option<Task<()>>,
     pub proxy_page: Entity<pages::proxies::ProxyPage>,
     pub test_page: Entity<pages::test::TestPageState>,
     pub mitm_page: Entity<pages::mitm::MitmPageState>,
@@ -186,7 +188,9 @@ impl MainView {
             let active = window.is_window_active();
             if active {
                 view.resume_tailscale_login(cx);
+                view.sync_tap_logs_polling(window, cx);
             } else {
+                view.tap_logs_poll_task = None;
                 let mut dismissed = view.home_overlay.dismiss_all();
                 if view.proxy_page.read(cx).has_active_overlay() {
                     dismissed |= view.proxy_page.update(cx, |page, _| page.dismiss_overlay());
@@ -425,6 +429,8 @@ impl MainView {
             log_scroll: VirtualListScrollHandle::new(),
             log_layout: pages::logs::LogLayout::default(),
             log_drawer: pages::logs::LogDrawerState::default(),
+            log_source: pages::logs::LogSource::Mihomo,
+            tap_logs_poll_task: None,
             proxy_page,
             test_page,
             mitm_page,
@@ -904,6 +910,7 @@ impl MainView {
         }
         self.connections_inspector.settle_to_target();
         self.log_drawer.reset_closed();
+        self.tap_logs_poll_task = None;
         self.mitm_page.update(cx, |page, cx| page.stop_stream(cx));
         self.clear_pending_close_connections();
         self.clear_pending_provider_updates();
@@ -973,7 +980,10 @@ impl MainView {
         let lang = self.lang();
         for event in events {
             redraw |= match &event {
-                crate::domain::RealtimeEvent::Log(_) => self.state.page == Page::Logs,
+                crate::domain::RealtimeEvent::Log(_) => {
+                    self.state.page == Page::Logs
+                        && self.log_source == pages::logs::LogSource::Mihomo
+                }
                 crate::domain::RealtimeEvent::Connections(_) => {
                     connections_updated = true;
                     self.state.page == Page::Connections
@@ -1319,6 +1329,7 @@ impl MainView {
         }
         if page != Page::Logs {
             self.log_drawer.reset_closed();
+            self.tap_logs_poll_task = None;
         }
         self.optimization_overlay.close(cx.reduce_motion());
         self.pipeline_beam.update(cx, |beam, cx| {
@@ -1386,6 +1397,48 @@ impl MainView {
         self.focus_handle.focus(window, cx);
     }
 
+    fn sync_tap_logs_polling(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let should_poll = self.state.page == Page::Logs
+            && self.log_source == pages::logs::LogSource::Tap
+            && self.state.tap_status.running
+            && window.is_window_active();
+        if !should_poll {
+            self.tap_logs_poll_task = None;
+            return;
+        }
+        if self.tap_logs_poll_task.is_some() {
+            return;
+        }
+        self.tap_logs_poll_task = Some(cx.spawn(async move |view, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+                let keep_going = view
+                    .update(cx, |this, cx| {
+                        let active = this.state.page == Page::Logs
+                            && this.log_source == pages::logs::LogSource::Tap
+                            && this.state.tap_status.running;
+                        if active {
+                            this.dispatch(UiAction::RefreshTapLogs, cx);
+                        } else {
+                            this.tap_logs_poll_task = None;
+                        }
+                        active
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_tap_logs_poll_task(&self) -> bool {
+        self.tap_logs_poll_task.is_some()
+    }
+
     /// 刷新当前页；连接与日志内容走实时推送，日志页另刷新最低日志等级。
     pub(crate) fn refresh_current_page(&mut self, cx: &mut Context<Self>) {
         match self.state.page {
@@ -1396,7 +1449,13 @@ impl MainView {
             Page::Settings => {
                 self.dispatch(UiAction::RefreshSettings, cx);
             }
-            Page::Logs => self.dispatch(UiAction::RefreshLogSettings, cx),
+            Page::Logs => {
+                self.dispatch(UiAction::RefreshLogSettings, cx);
+                if self.log_source == pages::logs::LogSource::Tap {
+                    self.dispatch(UiAction::RefreshTapStatus, cx);
+                    self.dispatch(UiAction::RefreshTapLogs, cx);
+                }
+            }
             Page::Connections => {}
             Page::Test => {}
             Page::Mitm => self.dispatch(UiAction::RefreshTapStatus, cx),
@@ -1464,6 +1523,7 @@ impl Render for MainView {
         } else {
             self.log_drawer.begin_frame(window, cx);
         }
+        self.sync_tap_logs_polling(window, cx);
         if page != Page::Settings || self.pending_clear_settings_search {
             self.clear_settings_search(window, cx);
         }

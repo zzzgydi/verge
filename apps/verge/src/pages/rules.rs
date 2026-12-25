@@ -3,6 +3,7 @@ use super::filters;
 use crate::appearance::{self, metrics};
 use crate::domain::{ProviderKind, ProviderSummary, RuleEntry, TAILSCALE_PROXY};
 use crate::i18n::{self, Lang, tr};
+use crate::tap::TAP_PROXY_NAME;
 use crate::ui::{Page, UiAction, UiState};
 use crate::view::MainView;
 use gpui_kit::component::{
@@ -43,15 +44,17 @@ enum TargetCategory {
     Proxy,
     Direct,
     Tailscale,
+    Tap,
     Reject,
     Pass,
 }
 
 impl TargetCategory {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Proxy,
         Self::Direct,
         Self::Tailscale,
+        Self::Tap,
         Self::Reject,
         Self::Pass,
     ];
@@ -61,6 +64,7 @@ impl TargetCategory {
             Self::Proxy => "proxy",
             Self::Direct => "direct",
             Self::Tailscale => "tailscale",
+            Self::Tap => "tap",
             Self::Reject => "reject",
             Self::Pass => "pass",
         }
@@ -71,6 +75,7 @@ impl TargetCategory {
             Self::Proxy => "rules.spectrum.proxy",
             Self::Direct => "rules.spectrum.direct",
             Self::Tailscale => "rules.spectrum.tailscale",
+            Self::Tap => "rules.spectrum.tap",
             Self::Reject => "rules.spectrum.reject",
             Self::Pass => "rules.spectrum.pass",
         }
@@ -81,6 +86,11 @@ impl TargetCategory {
             Self::Proxy => cx.theme().primary,
             Self::Direct => cx.theme().success,
             Self::Tailscale => cx.theme().chart_2,
+            Self::Tap => Hsla::from(rgb(if cx.theme().is_dark() {
+                0xfb923c
+            } else {
+                0xc2410c
+            })),
             Self::Reject => cx.theme().danger,
             Self::Pass => cx.theme().warning,
         }
@@ -99,6 +109,8 @@ fn classify_target(proxy: &str) -> TargetCategory {
         TargetCategory::Pass
     } else if proxy == TAILSCALE_PROXY || filters::contains_ignore_case(proxy, "tailscale") {
         TargetCategory::Tailscale
+    } else if proxy.eq_ignore_ascii_case(TAP_PROXY_NAME) {
+        TargetCategory::Tap
     } else {
         TargetCategory::Proxy
     }
@@ -157,16 +169,17 @@ fn compute_spectrum(rules: &[RuleEntry]) -> Vec<SpectrumSegment> {
         Single(&'a str),
         Multiple,
     }
-    let mut counts = [0usize; 5];
-    let mut targets = [BucketTarget::Empty; 5];
+    let mut counts = [0usize; 6];
+    let mut targets = [BucketTarget::Empty; 6];
 
     for rule in rules {
         let bucket = match classify_target(&rule.proxy) {
             TargetCategory::Proxy => 0,
             TargetCategory::Direct => 1,
             TargetCategory::Tailscale => 2,
-            TargetCategory::Reject => 3,
-            TargetCategory::Pass => 4,
+            TargetCategory::Tap => 3,
+            TargetCategory::Reject => 4,
+            TargetCategory::Pass => 5,
         };
         counts[bucket] += 1;
         targets[bucket] = match targets[bucket] {
@@ -1372,17 +1385,22 @@ mod tests {
             rule("DOMAIN-SUFFIX", "github.com", "Proxy"),
             rule("GEOIP", "CN", "DIRECT"),
             rule("DOMAIN-SUFFIX", "ts.net", TAILSCALE_PROXY),
+            rule("DOMAIN-SUFFIX", "api.example.com", TAP_PROXY_NAME),
             rule("DOMAIN-SUFFIX", "ads.example", "REJECT"),
             rule("MATCH", "", "Proxy"),
         ];
+        assert_eq!(classify_target(TAP_PROXY_NAME), TargetCategory::Tap);
+        assert_eq!(classify_target("verge-tap"), TargetCategory::Tap);
+        assert_eq!(classify_target("Tapestry"), TargetCategory::Proxy);
+
         let spectrum = compute_spectrum(&rules);
-        assert_eq!(spectrum.len(), 4);
+        assert_eq!(spectrum.len(), 5);
         assert_eq!(spectrum[0].category, TargetCategory::Proxy);
         assert_eq!(spectrum[0].count, 3);
         assert_eq!(spectrum[0].single_target, None);
         assert_eq!(
             segment_tooltip(Lang::ZhCn, &spectrum[0], rules.len()),
-            format!("{} · 3 (50%)", tr(Lang::ZhCn, "rules.spectrum.proxy"))
+            format!("{} · 3 (43%)", tr(Lang::ZhCn, "rules.spectrum.proxy"))
         );
         assert!(
             !segment_tooltip(Lang::En, &spectrum[0], rules.len()).contains('—'),
@@ -1397,9 +1415,21 @@ mod tests {
         assert_eq!(spectrum[2].count, 1);
         assert_eq!(spectrum[2].single_target.as_deref(), Some(TAILSCALE_PROXY));
 
-        assert_eq!(spectrum[3].category, TargetCategory::Reject);
+        assert_eq!(spectrum[3].category, TargetCategory::Tap);
         assert_eq!(spectrum[3].count, 1);
-        assert_eq!(spectrum[3].single_target.as_deref(), Some("REJECT"));
+        assert_eq!(spectrum[3].single_target.as_deref(), Some(TAP_PROXY_NAME));
+        assert_eq!(
+            segment_tooltip(Lang::ZhCn, &spectrum[3], rules.len()),
+            format!("{} · 1 (14%)", tr(Lang::ZhCn, "rules.spectrum.tap"))
+        );
+        assert_eq!(
+            segment_tooltip(Lang::En, &spectrum[3], rules.len()),
+            format!("{} · 1 (14%)", tr(Lang::En, "rules.spectrum.tap"))
+        );
+
+        assert_eq!(spectrum[4].category, TargetCategory::Reject);
+        assert_eq!(spectrum[4].count, 1);
+        assert_eq!(spectrum[4].single_target.as_deref(), Some("REJECT"));
     }
 
     #[test]
@@ -1729,5 +1759,68 @@ mod tests {
                 "{selector} must not be clipped at 960px: item={item:?}, band={band_960:?}, legend={legend_960:?}"
             );
         }
+    }
+
+    #[gpui_kit::test]
+    fn tap_spectrum_segment_filters_verge_tap_rules_and_populates_target_options(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::component::Root;
+        use std::{cell::RefCell, rc::Rc, sync::mpsc};
+
+        cx.update(gpui_kit::init);
+        let (tx, _rx) = mpsc::sync_channel(32);
+        let holder = Rc::new(RefCell::new(None));
+        let slot = holder.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| MainView::new(tx, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = holder.borrow().clone().unwrap();
+        cx.simulate_resize(size(px(1200.), px(720.)));
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.state.page = Page::Rules;
+                v.state.rules = vec![
+                    rule("DOMAIN-SUFFIX", "github.com", "Proxy"),
+                    rule("GEOIP", "CN", "DIRECT"),
+                    rule("DOMAIN-SUFFIX", "ts.net", TAILSCALE_PROXY),
+                    rule("DOMAIN-SUFFIX", "api.example.com", TAP_PROXY_NAME),
+                    rule("DOMAIN-SUFFIX", "ads.example", "REJECT"),
+                ];
+                v.state.rules_revision = 1;
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("rules-spectrum-legend-tap").is_some());
+        assert!(cx.debug_bounds("rules-spectrum-legend-count-tap").is_none());
+        assert!(cx.read_entity(&view, |v, _| {
+            v.rule_layout
+                .target_options
+                .iter()
+                .any(|(value, _)| value == TAP_PROXY_NAME)
+        }));
+
+        let tap_seg = cx.debug_bounds("rules-spectrum-segment-tap").unwrap();
+        cx.simulate_click(tap_seg.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_entity(&view, |v, _| v.filters.rules.target.clone()),
+            Some(TAP_PROXY_NAME.to_owned())
+        );
+        assert!(cx.debug_bounds("rules-spectrum-legend-count-tap").is_some());
+        assert_eq!(cx.read_entity(&view, |v, _| v.rule_layout.rows.len()), 1);
+
+        let tap_seg = cx.debug_bounds("rules-spectrum-segment-tap").unwrap();
+        cx.simulate_click(tap_seg.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_entity(&view, |v, _| v.filters.rules.target.clone()),
+            None
+        );
+        assert_eq!(cx.read_entity(&view, |v, _| v.rule_layout.rows.len()), 5);
     }
 }

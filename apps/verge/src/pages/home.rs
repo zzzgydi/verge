@@ -31,6 +31,7 @@ use std::time::Duration;
 #[cfg(not(test))]
 use std::time::Instant;
 
+const HOVER_OPEN_DELAY: Duration = Duration::from_millis(300);
 const HOVER_CLOSE_DELAY: Duration = Duration::from_millis(180);
 const POPOVER_ENTER_DURATION_MS: f64 = 180.0;
 const POPOVER_EXIT_DURATION_MS: f64 = 130.0;
@@ -301,6 +302,8 @@ pub struct HomeOverlayState {
     pinned: Option<HomePopoverKind>,
     trigger_hovered: Option<HomePopoverKind>,
     popover_hovered: Option<HomePopoverKind>,
+    pending_open_kind: Option<HomePopoverKind>,
+    open_task: Option<Task<()>>,
     close_task: Option<Task<()>>,
     latency_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     optimization_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -322,6 +325,8 @@ impl Default for HomeOverlayState {
             pinned: None,
             trigger_hovered: None,
             popover_hovered: None,
+            pending_open_kind: None,
+            open_task: None,
             close_task: None,
             latency_trigger_bounds: Rc::new(Cell::new(None)),
             optimization_trigger_bounds: Rc::new(Cell::new(None)),
@@ -356,10 +361,6 @@ impl HomeOverlayState {
         self.pinned == Some(kind)
     }
 
-    pub fn is_hovered(&self, kind: HomePopoverKind) -> bool {
-        self.trigger_hovered == Some(kind) || self.popover_hovered == Some(kind)
-    }
-
     pub(super) fn allows_popover_hover(&self, kind: HomePopoverKind) -> bool {
         self.active().is_none_or(|active| active == kind)
     }
@@ -390,13 +391,27 @@ impl HomeOverlayState {
         }
     }
 
+    fn is_popover_mounted(&self, kind: HomePopoverKind) -> bool {
+        match kind {
+            HomePopoverKind::Latency => self.latency_popover.is_mounted(),
+            HomePopoverKind::Optimization => self.optimization_popover.is_mounted(),
+        }
+    }
+
+    fn cancel_pending_open(&mut self) -> bool {
+        let had_pending = self.pending_open_kind.is_some() || self.open_task.is_some();
+        self.pending_open_kind = None;
+        self.open_task = None;
+        had_pending
+    }
+
     fn sync_targets_at(&mut self, now_ms: f64, reduce_motion: bool) -> bool {
         let active = self.active();
         let latency_open = active == Some(HomePopoverKind::Latency);
         let optimization_open = active == Some(HomePopoverKind::Optimization);
         let pillar_active = latency_open
             || self.is_pinned(HomePopoverKind::Latency)
-            || self.is_hovered(HomePopoverKind::Latency);
+            || self.popover_hovered == Some(HomePopoverKind::Latency);
         let c1 = self
             .latency_popover
             .set_target(latency_open, now_ms, reduce_motion);
@@ -436,6 +451,7 @@ impl HomeOverlayState {
             || self.trigger_hovered.is_some()
             || self.popover_hovered.is_some()
             || self.close_task.is_some();
+        let had_pending = self.cancel_pending_open();
         self.active = None;
         self.pinned = None;
         self.trigger_hovered = None;
@@ -444,7 +460,7 @@ impl HomeOverlayState {
         let m1 = self.latency_popover.snap_closed();
         let m2 = self.optimization_popover.snap_closed();
         let m3 = self.pillar_highlight.snap_closed();
-        had_state || m1 || m2 || m3
+        had_state || had_pending || m1 || m2 || m3
     }
 
     pub fn close_animated(&mut self, cx: &mut Context<MainView>) -> bool {
@@ -453,13 +469,14 @@ impl HomeOverlayState {
             || self.trigger_hovered.is_some()
             || self.popover_hovered.is_some()
             || self.close_task.is_some();
+        let had_pending = self.cancel_pending_open();
         self.active = None;
         self.pinned = None;
         self.trigger_hovered = None;
         self.popover_hovered = None;
         self.close_task = None;
         let motion_changed = self.sync_targets(cx.reduce_motion());
-        had_state || motion_changed
+        had_state || had_pending || motion_changed
     }
 
     pub fn set_trigger_hovered(
@@ -469,20 +486,35 @@ impl HomeOverlayState {
         cx: &mut Context<MainView>,
     ) {
         if hovered {
-            let changed = self.trigger_hovered != Some(kind) || self.active != Some(kind);
             self.trigger_hovered = Some(kind);
             if self.popover_hovered != Some(kind) {
                 self.popover_hovered = None;
             }
-            self.active = Some(kind);
             self.close_task = None;
-            let motion_changed = self.sync_targets(cx.reduce_motion());
-            if changed || motion_changed {
-                cx.notify();
+            if kind == HomePopoverKind::Latency
+                && self.active != Some(kind)
+                && self.pinned != Some(kind)
+                && !self.is_popover_mounted(kind)
+            {
+                if self.pending_open_kind != Some(kind) || self.open_task.is_none() {
+                    self.pending_open_kind = Some(kind);
+                    self.schedule_open(kind, cx);
+                }
+            } else {
+                let changed = self.active != Some(kind);
+                self.cancel_pending_open();
+                self.active = Some(kind);
+                let motion_changed = self.sync_targets(cx.reduce_motion());
+                if changed || motion_changed {
+                    cx.notify();
+                }
             }
         } else {
             if self.trigger_hovered == Some(kind) {
                 self.trigger_hovered = None;
+            }
+            if self.pending_open_kind == Some(kind) {
+                self.cancel_pending_open();
             }
             if self.active == Some(kind)
                 && self.popover_hovered != Some(kind)
@@ -490,8 +522,9 @@ impl HomeOverlayState {
             {
                 self.schedule_close(kind, cx);
             }
-            self.sync_targets(cx.reduce_motion());
-            cx.notify();
+            if self.sync_targets(cx.reduce_motion()) {
+                cx.notify();
+            }
         }
     }
 
@@ -511,6 +544,7 @@ impl HomeOverlayState {
             let changed = self.popover_hovered != Some(kind) || self.active != Some(kind);
             self.popover_hovered = Some(kind);
             self.active = Some(kind);
+            self.cancel_pending_open();
             self.close_task = None;
             let motion_changed = self.sync_targets(cx.reduce_motion());
             if changed || motion_changed {
@@ -532,6 +566,7 @@ impl HomeOverlayState {
     }
 
     pub fn toggle_pin(&mut self, kind: HomePopoverKind, cx: &mut Context<MainView>) {
+        self.cancel_pending_open();
         self.close_task = None;
         if self.pinned == Some(kind) {
             self.pinned = None;
@@ -542,6 +577,27 @@ impl HomeOverlayState {
         }
         self.sync_targets(cx.reduce_motion());
         cx.notify();
+    }
+
+    fn schedule_open(&mut self, kind: HomePopoverKind, cx: &mut Context<MainView>) {
+        self.open_task = Some(cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(HOVER_OPEN_DELAY).await;
+            let _ = view.update(cx, |this, cx| {
+                this.home_overlay.open_task = None;
+                let still_pending = this.home_overlay.pending_open_kind == Some(kind);
+                if still_pending {
+                    this.home_overlay.pending_open_kind = None;
+                }
+                if still_pending
+                    && this.home_overlay.trigger_hovered == Some(kind)
+                    && this.home_overlay.active != Some(kind)
+                {
+                    this.home_overlay.active = Some(kind);
+                    this.home_overlay.sync_targets(cx.reduce_motion());
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     fn schedule_close(&mut self, kind: HomePopoverKind, cx: &mut Context<MainView>) {
@@ -564,7 +620,7 @@ impl HomeOverlayState {
 
     #[cfg(test)]
     pub(crate) fn has_pending_timer(&self) -> bool {
-        self.close_task.is_some()
+        self.open_task.is_some() || self.close_task.is_some()
     }
 
     #[cfg(test)]
@@ -1820,5 +1876,147 @@ mod tests {
             ..NetworkSettings::default()
         });
         assert!(!routes_column_dimmed(&state));
+    }
+
+    #[gpui_kit::test]
+    fn latency_popover_requires_300ms_hover_intent_and_pins_immediately(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::HomePopoverKind;
+        use crate::domain::{ProxyDetails, ProxyGroup, ProxySnapshot};
+        use crate::ui::{CoreStatus, Page};
+        use crate::view::MainView;
+        use gpui_kit::component::Root;
+        use gpui_kit::{AppContext as _, Modifiers, point, px, size};
+        use std::{
+            cell::RefCell,
+            collections::BTreeMap,
+            rc::Rc,
+            sync::{Arc, mpsc},
+            time::Duration,
+        };
+
+        cx.update(gpui_kit::init);
+        let (tx, _rx) = mpsc::sync_channel(32);
+        let holder = Rc::new(RefCell::new(None));
+        let slot = holder.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| MainView::new(tx, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = holder.borrow().clone().unwrap();
+        cx.simulate_resize(size(px(1200.), px(760.)));
+        cx.update(|window, app| {
+            app.set_reduce_motion(false);
+            window.activate_window();
+            view.update(app, |v, cx| {
+                v.state.page = Page::Home;
+                v.state.core_status = CoreStatus::Running;
+                v.state.mode = Some(RunMode::Rule);
+                v.state.proxies = Arc::new(ProxySnapshot {
+                    groups: vec![ProxyGroup {
+                        name: "Proxy".into(),
+                        kind: "Selector".into(),
+                        selected: Some("Fast".into()),
+                        members: vec!["Fast".into(), "Slow".into()],
+                    }],
+                    proxies: BTreeMap::from([
+                        (
+                            "Fast".into(),
+                            ProxyDetails {
+                                kind: "Shadowsocks".into(),
+                                delay: Some(42),
+                                ..Default::default()
+                            },
+                        ),
+                        (
+                            "Slow".into(),
+                            ProxyDetails {
+                                kind: "Vless".into(),
+                                delay: Some(260),
+                                ..Default::default()
+                            },
+                        ),
+                    ]),
+                });
+                v.sync_proxies(cx);
+                v.sync_form_inputs(window, cx);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        let kpi = cx.read_entity(&view, |v, _| v.telemetry_kpi.clone());
+        cx.update(|window, app| {
+            kpi.update(app, |k, _| k.advance_test_clock_ms(500.0));
+            let _ = window.simulate_next_frame(app);
+        });
+        cx.run_until_parked();
+
+        let pillar = cx.debug_bounds("home-latency-pillar").unwrap();
+        let frames_before = cx.read_entity(&view, |v, _| v.home_overlay.frames_requested());
+
+        // Quick sweep onto the latency pillar and away before 300ms never opens the popover.
+        cx.simulate_mouse_move(pillar.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("home-latency-popover").is_none());
+        assert!(cx.read_entity(&view, |v, _| v.home_overlay.has_pending_timer()));
+        assert_eq!(
+            cx.read_entity(&view, |v, _| v.home_overlay.frames_requested()),
+            frames_before
+        );
+        assert_eq!(cx.update(|window, app| window.simulate_next_frame(app)), 0);
+
+        cx.executor().advance_clock(Duration::from_millis(150));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("home-latency-popover").is_none());
+
+        cx.simulate_mouse_move(point(px(24.), px(24.)), None, Modifiers::default());
+        cx.run_until_parked();
+        assert!(!cx.read_entity(&view, |v, _| v.home_overlay.has_pending_timer()));
+
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("home-latency-popover").is_none());
+        assert_eq!(cx.read_entity(&view, |v, _| v.home_overlay.active()), None);
+        assert_eq!(
+            cx.read_entity(&view, |v, _| v.home_overlay.frames_requested()),
+            frames_before
+        );
+        assert_eq!(cx.update(|window, app| window.simulate_next_frame(app)), 0);
+
+        // Hovering >= 300ms opens the popover smoothly.
+        cx.simulate_mouse_move(pillar.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("home-latency-popover").is_none());
+        cx.executor().advance_clock(Duration::from_millis(120));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("home-latency-popover").is_some());
+        assert_eq!(
+            cx.read_entity(&view, |v, _| v.home_overlay.active()),
+            Some(HomePopoverKind::Latency)
+        );
+
+        // Leave and settle closed, then verify clicking the pillar pins immediately without 300ms wait.
+        cx.simulate_mouse_move(point(px(24.), px(24.)), None, Modifiers::default());
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        for _ in 0..3 {
+            cx.update(|window, app| {
+                view.update(app, |v, _| v.home_overlay.advance_test_clock_ms(200.0));
+                let _ = window.simulate_next_frame(app);
+            });
+            cx.run_until_parked();
+        }
+        assert!(cx.debug_bounds("home-latency-popover").is_none());
+
+        cx.simulate_click(pillar.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("home-latency-popover").is_some());
+        assert!(cx.read_entity(&view, |v, _| {
+            v.home_overlay.is_pinned(HomePopoverKind::Latency)
+        }));
     }
 }

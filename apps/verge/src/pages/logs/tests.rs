@@ -268,3 +268,135 @@ fn selected_log_recomputes_live_line_number_after_front_eviction() {
     assert_eq!(selected.current_line_number(15, 3), 13);
     assert_eq!(selected.current_line_number(5, 4), 13);
 }
+
+#[gpui_kit::test]
+fn logs_source_switcher_decouples_mihomo_and_tap_logs_clear_and_polling(cx: &mut TestAppContext) {
+    use crate::domain::{TapCommand, TapCommandOutput};
+    use crate::tap::TapLogEntry;
+    use crate::ui::UiRequest;
+    use std::time::Duration;
+
+    cx.update(gpui_kit::init);
+    let (tx, rx) = mpsc::sync_channel(64);
+    let holder = Rc::new(RefCell::new(None));
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1100.), px(680.)));
+    cx.update(|window, app| {
+        window.activate_window();
+        view.update(app, |v, cx| {
+            v.state.page = Page::Logs;
+            v.state.apply_realtime(RealtimeEvent::Log(LogEvent {
+                level: "info".into(),
+                payload: "mihomo runtime message".into(),
+            }));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("logs-source-group").is_some());
+    assert!(cx.debug_bounds("log-row-0").is_some());
+    assert!(!cx.read_entity(&view, |v, _| v.has_tap_logs_poll_task()));
+
+    // Switch to Tap while stopped with no logs -> shows empty state with quick jump to MitM.
+    let tap_btn = cx.debug_bounds("logs-source-tap").unwrap();
+    cx.simulate_click(tap_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.log_source),
+        super::LogSource::Tap
+    );
+    assert!(cx.debug_bounds("log-row-0").is_none());
+    assert!(cx.debug_bounds("logs-open-mitm").is_some());
+    assert!(!cx.read_entity(&view, |v, _| v.has_tap_logs_poll_task()));
+    let mut saw_status = false;
+    let mut saw_get_logs = false;
+    while let Ok(envelope) = rx.try_recv() {
+        match envelope.request {
+            UiRequest::Tap(TapCommand::GetStatus) => saw_status = true,
+            UiRequest::Tap(TapCommand::GetLogs) => saw_get_logs = true,
+            _ => {}
+        }
+    }
+    assert!(saw_status && saw_get_logs);
+
+    // Populate Tap logs and mark running -> renders Tap rows and polls every 1s.
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.tap_status.running = true;
+            v.state.apply_tap(
+                &TapCommand::GetLogs,
+                TapCommandOutput::Logs(vec![
+                    TapLogEntry {
+                        level: "error".into(),
+                        payload: "tapd dial timeout".into(),
+                    },
+                    TapLogEntry {
+                        level: "info".into(),
+                        payload: "tapd proxy listening".into(),
+                    },
+                ]),
+            );
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("log-row-0").is_some());
+    assert!(cx.debug_bounds("log-row-1").is_some());
+    assert!(cx.read_entity(&view, |v, _| v.has_tap_logs_poll_task()));
+
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    let mut polled = false;
+    while let Ok(envelope) = rx.try_recv() {
+        if matches!(envelope.request, UiRequest::Tap(TapCommand::GetLogs)) {
+            polled = true;
+        }
+    }
+    assert!(
+        polled,
+        "active Tap logs view must poll RefreshTapLogs after 1s"
+    );
+
+    // Clearing Tap logs dispatches ClearTapLogs and leaves Mihomo logs untouched.
+    let clear_btn = cx.debug_bounds("logs-clear-entries").unwrap();
+    cx.simulate_click(clear_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.read_entity(&view, |v, _| v.state.tap_logs.is_empty()));
+    assert_eq!(cx.read_entity(&view, |v, _| v.state.logs.len()), 1);
+    let mut saw_clear_tap = false;
+    while let Ok(envelope) = rx.try_recv() {
+        if matches!(envelope.request, UiRequest::Tap(TapCommand::ClearLogs)) {
+            saw_clear_tap = true;
+        }
+    }
+    assert!(saw_clear_tap);
+
+    // Switching back to Mihomo cancels Tap polling and shows Mihomo logs intact.
+    let mihomo_btn = cx.debug_bounds("logs-source-mihomo").unwrap();
+    cx.simulate_click(mihomo_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(!cx.read_entity(&view, |v, _| v.has_tap_logs_poll_task()));
+    assert!(cx.debug_bounds("log-row-0").is_some());
+
+    // Clicking the MitM button from Tap stopped empty state navigates to Page::Mitm.
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.tap_status.running = false;
+            v.log_source = super::LogSource::Tap;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let open_mitm = cx.debug_bounds("logs-open-mitm").unwrap();
+    cx.simulate_click(open_mitm.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(cx.read_entity(&view, |v, _| v.state.page), Page::Mitm);
+    assert!(!cx.read_entity(&view, |v, _| v.has_tap_logs_poll_task()));
+}

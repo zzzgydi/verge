@@ -13,6 +13,7 @@ use crate::domain::{
     SystemProxyState, TapCaptureConfig, TapCommand, TapCommandOutput, TapSessionStatus,
     TrafficEvent, UpdatePolicy,
 };
+use crate::tap::TapLogEntry;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -234,7 +235,7 @@ impl UiRequest {
             Self::Profile(command) => command.risk(),
             Self::Runtime(command) => command.risk(),
             Self::SystemProxy(command) => command.risk(),
-            Self::Tap(TapCommand::GetStatus) => CommandRisk::ReadOnly,
+            Self::Tap(TapCommand::GetStatus | TapCommand::GetLogs) => CommandRisk::ReadOnly,
             Self::Tap(TapCommand::InstallCaCert) => CommandRisk::PrivilegedWrite,
             Self::Tap(_) => CommandRisk::LowRiskWrite,
         }
@@ -424,6 +425,8 @@ pub enum UiAction {
         grant_write: bool,
     },
     RefreshTapStatus,
+    RefreshTapLogs,
+    ClearTapLogs,
     StartTap {
         config: TapCaptureConfig,
     },
@@ -736,6 +739,8 @@ impl UiAction {
                 grant_write,
             })],
             Self::RefreshTapStatus => vec![UiRequest::Tap(TapCommand::GetStatus)],
+            Self::RefreshTapLogs => vec![UiRequest::Tap(TapCommand::GetLogs)],
+            Self::ClearTapLogs => vec![UiRequest::Tap(TapCommand::ClearLogs)],
             Self::StartTap { config } => vec![UiRequest::Tap(TapCommand::Start { config })],
             Self::StopTap => vec![UiRequest::Tap(TapCommand::Stop)],
             Self::UpdateTapConfig { config } => {
@@ -803,6 +808,8 @@ pub struct UiState {
     pub tap_status: TapSessionStatus,
     pub tap_busy: bool,
     pub tap_last_exported_path: Option<String>,
+    pub tap_logs: Vec<TapLogEntry>,
+    pub tap_log_revision: u64,
     pub connections: Option<Arc<ConnectionSnapshot>>,
     /// 从 daemon 初始快照加载的近期已关闭连接历史（最新在前）。
     pub closed_connections: Vec<crate::domain::ClosedConnectionEntry>,
@@ -955,7 +962,7 @@ impl UiState {
                     | RuntimeCommand::ListProviders
                     | RuntimeCommand::StartRealtime { .. }
             ) | UiRequest::SystemProxy(SystemProxyCommand::GetState)
-                | UiRequest::Tap(TapCommand::GetStatus)
+                | UiRequest::Tap(TapCommand::GetStatus | TapCommand::GetLogs)
         );
         if refresh_request {
             self.pending_refreshes
@@ -1313,10 +1320,32 @@ impl UiState {
             TapCommandOutput::Status(status) => {
                 self.tap_status = *status;
             }
+            TapCommandOutput::Logs(logs) => {
+                if self.tap_logs != logs {
+                    self.tap_logs = logs;
+                    self.tap_log_revision = self.tap_log_revision.wrapping_add(1);
+                }
+            }
             TapCommandOutput::Exported { path } => {
                 self.tap_last_exported_path = Some(path);
                 self.tap_status.last_error = None;
             }
+        }
+    }
+
+    pub fn clear_mihomo_logs(&mut self) {
+        if !self.logs.is_empty() {
+            self.logs.clear();
+            self.log_bytes = 0;
+            self.log_layout_epoch = self.log_layout_epoch.wrapping_add(1);
+            self.log_revision += 1;
+        }
+    }
+
+    pub fn clear_tap_logs(&mut self) {
+        if !self.tap_logs.is_empty() {
+            self.tap_logs.clear();
+            self.tap_log_revision = self.tap_log_revision.wrapping_add(1);
         }
     }
 
@@ -1418,7 +1447,9 @@ impl UiState {
             UiResponse::Tap { request, result } => match result {
                 Ok(output) => self.apply_tap(&request, output),
                 Err(error) => {
-                    self.tap_status.last_error = Some(error.message.clone());
+                    if !matches!(request, TapCommand::GetLogs) {
+                        self.tap_status.last_error = Some(error.message.clone());
+                    }
                     self.fail(&UiRequest::Tap(request), error);
                 }
             },
@@ -1614,6 +1645,8 @@ fn request_key(request: &UiRequest) -> &'static str {
         ) => "realtime",
         UiRequest::SystemProxy(_) => "system_proxy",
         UiRequest::Tap(TapCommand::GetStatus) => "tap_status",
+        UiRequest::Tap(TapCommand::GetLogs) => "tap_logs",
+        UiRequest::Tap(TapCommand::ClearLogs) => "tap_clear_logs",
         UiRequest::Tap(_) => "tap_write",
     }
 }
@@ -2577,6 +2610,22 @@ mod tests {
             [UiRequest::Tap(TapCommand::GetStatus)]
         );
         assert_eq!(
+            UiAction::RefreshTapLogs.requests(),
+            [UiRequest::Tap(TapCommand::GetLogs)]
+        );
+        assert_eq!(
+            UiAction::ClearTapLogs.requests(),
+            [UiRequest::Tap(TapCommand::ClearLogs)]
+        );
+        assert_eq!(
+            UiRequest::Tap(TapCommand::GetLogs).risk(),
+            CommandRisk::ReadOnly
+        );
+        assert_eq!(
+            UiRequest::Tap(TapCommand::ClearLogs).risk(),
+            CommandRisk::LowRiskWrite
+        );
+        assert_eq!(
             UiAction::StartTap {
                 config: TapCaptureConfig::default(),
             }
@@ -2653,6 +2702,44 @@ mod tests {
             state.tap_status.proxy_addr.as_deref(),
             Some("127.0.0.1:8787")
         );
+
+        state.apply_realtime(RealtimeEvent::Log(LogEvent {
+            level: "info".into(),
+            payload: "mihomo line".into(),
+        }));
+        state.apply_tap(
+            &TapCommand::GetLogs,
+            TapCommandOutput::Logs(vec![TapLogEntry {
+                level: "warning".into(),
+                payload: "tapd line".into(),
+            }]),
+        );
+        let tap_rev = state.tap_log_revision;
+        assert_eq!(state.tap_logs.len(), 1);
+        assert_eq!(state.logs.len(), 1);
+        // Identical snapshot does not bump tap_log_revision.
+        state.apply_tap(
+            &TapCommand::GetLogs,
+            TapCommandOutput::Logs(vec![TapLogEntry {
+                level: "warning".into(),
+                payload: "tapd line".into(),
+            }]),
+        );
+        assert_eq!(state.tap_log_revision, tap_rev);
+        // Clearing Tap logs never touches Mihomo logs, and vice versa.
+        state.clear_tap_logs();
+        assert!(state.tap_logs.is_empty());
+        assert_eq!(state.logs.len(), 1);
+        state.apply_tap(
+            &TapCommand::GetLogs,
+            TapCommandOutput::Logs(vec![TapLogEntry {
+                level: "error".into(),
+                payload: "tapd err".into(),
+            }]),
+        );
+        state.clear_mihomo_logs();
+        assert!(state.logs.is_empty());
+        assert_eq!(state.tap_logs.len(), 1);
 
         let export_req = req_envelope(
             2,
