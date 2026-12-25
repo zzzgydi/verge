@@ -1253,7 +1253,7 @@
   "mitm.action.refresh": "刷新",
   "mitm.action.copy": "复制",
   "mitm.idle.title": "按需开启流量抓包",
-  "mitm.idle.desc": "关闭时不常驻后台进程、零额外开销；开启后自动接管所选流量并兼容系统代理与 TUN 模式，停止即恢复原分流链路。",
+  "mitm.idle.desc": "按需开启，关闭时零后台开销\n兼容系统代理与 TUN，停止即恢复原分流",
   "mitm.idle.binary_missing_title": "未找到内置抓包组件",
   "mitm.idle.binary_missing_desc": "请安装或配置 verge-tapd 后再开启抓包，也可以先前往「设置 → 抓包」预设抓包目标。",
   "mitm.idle.scope_empty": "尚未指定目标（可先添加域名或进程）",
@@ -1273,7 +1273,7 @@
   "mitm.flows.columns_tooltip": "显示/隐藏列",
   "mitm.flows.cleared": "已清空抓包记录",
   "mitm.flows.empty_title": "暂无抓包流量",
-  "mitm.flows.empty_desc": "发起匹配的 HTTP/HTTPS 请求后，流量会实时出现在这里。",
+  "mitm.flows.empty_desc": "发起匹配请求后，流量将实时显示于此",
   "mitm.flows.status_pending": "进行中",
   "mitm.kind.all": "全部",
   "mitm.kind.api": "API",
@@ -1491,5 +1491,14 @@
   "mitm.scope.upstream_desc": "决定解密并改包后的流量如何出站：默认回环回 Mihomo 沿用原分流规则，也可直接直连出站。",
   "mitm.scope.upstream_loopback": "回环",
   "mitm.scope.upstream_direct": "直连",
-  "mitm.settings.active_port_label": "当前监听端口"
+  "mitm.settings.active_port_label": "当前监听端口",
+  "mitm.inspector.collapse_full": "收起全宽",
+  "mitm.inspector.req_body": "请求体",
+  "mitm.inspector.req_headers": "请求头",
+  "mitm.inspector.res_body": "响应体",
+  "mitm.inspector.res_headers": "响应头",
+  "mitm.routing.conflict_sysproxy_badge": "被系统代理忽略",
+  "mitm.routing.conflict_sysproxy_tooltip": "命中系统代理忽略规则 {pattern}，走系统代理时无法进入抓包；请移除该忽略项或开启 TUN 模式。",
+  "mitm.routing.conflict_tap_bypass_badge": "已直通未解密",
+  "mitm.routing.conflict_tap_bypass_tooltip": "命中抓包直通忽略规则 {pattern}，该域名连接将跳过 HTTPS 解密；如需抓包请将其从「直通忽略域名」中移除。"
 }

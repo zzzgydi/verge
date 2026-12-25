@@ -4,13 +4,14 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
-    WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState},
     notification::Notification,
     scroll::ScrollableElement as _,
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
@@ -549,6 +550,157 @@ fn find_overridden_process_rule(
     None
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BypassConflictKind {
+    SystemProxy,
+    TapBypass,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct BypassConflict {
+    pub kind: BypassConflictKind,
+    pub pattern: String,
+}
+
+fn normalize_host_entry(raw: &str) -> String {
+    raw.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn is_subdomain_of(host: &str, suffix: &str) -> bool {
+    host.len() > suffix.len()
+        && host.ends_with(suffix)
+        && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+}
+
+fn wildcard_matches(pattern: &str, candidate: &str) -> bool {
+    let p = pattern.as_bytes();
+    let s = candidate.as_bytes();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let (mut star_pi, mut match_si) = (None, 0usize);
+    while si < s.len() {
+        if pi < p.len() && p[pi] == s[si] {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            match_si = si;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            match_si += 1;
+            si = match_si;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Checks whether a capture target domain (exact host or `*.suffix` / `.suffix`)
+/// is shadowed by a System Proxy or Tap bypass entry.
+pub(crate) fn bypass_pattern_matches_domain(target_domain: &str, bypass_pattern: &str) -> bool {
+    let target = normalize_host_entry(target_domain);
+    let pattern = normalize_host_entry(bypass_pattern);
+    if target.is_empty() || pattern.is_empty() || pattern == "<local>" || pattern.contains('/') {
+        return false;
+    }
+    let (target_is_wildcard, target_host) = if let Some(suffix) = target.strip_prefix("*.") {
+        (true, suffix)
+    } else if let Some(suffix) = target.strip_prefix('.') {
+        (true, suffix)
+    } else {
+        (false, target.as_str())
+    };
+    if target_host.is_empty() {
+        return false;
+    }
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        if suffix.is_empty() {
+            return false;
+        }
+        return (target_is_wildcard && target_host == suffix)
+            || is_subdomain_of(target_host, suffix);
+    }
+    if let Some(suffix) = pattern.strip_prefix('.') {
+        if suffix.is_empty() {
+            return false;
+        }
+        return target_host == suffix || is_subdomain_of(target_host, suffix);
+    }
+    if pattern.contains('*') {
+        if target_is_wildcard {
+            return wildcard_matches(&pattern, &target);
+        }
+        return wildcard_matches(&pattern, target_host);
+    }
+    !target_is_wildcard && target_host == pattern
+}
+
+pub(crate) fn match_bypass_pattern<'a>(
+    target_domain: &str,
+    patterns: &'a [String],
+) -> Option<&'a str> {
+    patterns
+        .iter()
+        .find(|pattern| bypass_pattern_matches_domain(target_domain, pattern))
+        .map(String::as_str)
+}
+
+pub(crate) fn find_domain_bypass_conflicts(
+    target_domain: &str,
+    system_proxy_bypass: &[String],
+    tap_bypass_hosts: &[String],
+) -> Vec<BypassConflict> {
+    let mut conflicts = Vec::new();
+    if let Some(pattern) = match_bypass_pattern(target_domain, system_proxy_bypass) {
+        conflicts.push(BypassConflict {
+            kind: BypassConflictKind::SystemProxy,
+            pattern: pattern.to_owned(),
+        });
+    }
+    if let Some(pattern) = match_bypass_pattern(target_domain, tap_bypass_hosts) {
+        conflicts.push(BypassConflict {
+            kind: BypassConflictKind::TapBypass,
+            pattern: pattern.to_owned(),
+        });
+    }
+    conflicts
+}
+
+fn active_system_proxy_bypass(
+    view: &MainView,
+    system_proxy_enabled: bool,
+    tun_enabled: bool,
+) -> Vec<String> {
+    if !system_proxy_enabled || tun_enabled {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Some(sp) = view.state.system_proxy.as_ref() {
+        for service in &sp.services {
+            for entry in &service.bypass {
+                if !out.contains(entry) {
+                    out.push(entry.clone());
+                }
+            }
+        }
+    }
+    if let Some(app_settings) = view.state.application_settings.as_ref() {
+        for entry in app_settings.settings.system_proxy.effective_bypass() {
+            if !out.contains(&entry) {
+                out.push(entry);
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn append_target_domain(
     config: &TapCaptureConfig,
     raw_input: &str,
@@ -654,6 +806,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
         live_until.is_some(),
     );
     let clean_rules = format_clean_routing_rules(&config);
+    let sysproxy_bypass = active_system_proxy_bypass(view, system_proxy_enabled, tun_enabled);
     let weak_view = cx.entity().downgrade();
 
     div()
@@ -707,6 +860,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                 .child(render_capture_rules_section(
                     &config,
                     &clean_rules,
+                    &sysproxy_bypass,
                     quick_input,
                     busy,
                     hairline,
@@ -1976,6 +2130,7 @@ fn render_upstream_quick_toggle(
 fn render_capture_rules_section(
     config: &TapCaptureConfig,
     clean_rules: &[TapDslRule],
+    sysproxy_bypass: &[String],
     quick_input: Entity<InputState>,
     busy: bool,
     hairline: Hsla,
@@ -2048,6 +2203,7 @@ fn render_capture_rules_section(
         .child(render_clean_rules_table(
             config,
             clean_rules,
+            sysproxy_bypass,
             busy,
             hairline,
             lang,
@@ -2056,9 +2212,11 @@ fn render_capture_rules_section(
         ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_clean_rules_table(
     config: &TapCaptureConfig,
     clean_rules: &[TapDslRule],
+    sysproxy_bypass: &[String],
     busy: bool,
     hairline: Hsla,
     lang: Lang,
@@ -2122,6 +2280,19 @@ fn render_clean_rules_table(
                 &[("count", &config.bypass_hosts.len().to_string())],
             )
         });
+        let conflicts = if matches!(
+            rule.kind,
+            TapDslRuleKind::Domain | TapDslRuleKind::DomainSuffix
+        ) {
+            rule.raw_entry
+                .as_deref()
+                .map(|domain| {
+                    find_domain_bypass_conflicts(domain, sysproxy_bypass, &config.bypass_hosts)
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         let mut row = h_flex()
             .w_full()
@@ -2204,6 +2375,55 @@ fn render_clean_rules_table(
                                 .child(note),
                         )
                     })
+                    .children(conflicts.into_iter().enumerate().map(|(c_idx, conflict)| {
+                        let (badge_label, tooltip_text) = match conflict.kind {
+                            BypassConflictKind::SystemProxy => (
+                                tr(lang, "mitm.routing.conflict_sysproxy_badge"),
+                                i18n::fmt(
+                                    lang,
+                                    "mitm.routing.conflict_sysproxy_tooltip",
+                                    &[("pattern", &conflict.pattern)],
+                                ),
+                            ),
+                            BypassConflictKind::TapBypass => (
+                                tr(lang, "mitm.routing.conflict_tap_bypass_badge"),
+                                i18n::fmt(
+                                    lang,
+                                    "mitm.routing.conflict_tap_bypass_tooltip",
+                                    &[("pattern", &conflict.pattern)],
+                                ),
+                            ),
+                        };
+                        let warning = cx.theme().warning;
+                        let dark = cx.theme().is_dark();
+                        h_flex()
+                            .id(SharedString::from(format!(
+                                "mitm-routing-rule-conflict-{idx}-{c_idx}"
+                            )))
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1()
+                            .px(px(7.))
+                            .py(px(1.5))
+                            .rounded(px(999.))
+                            .bg(warning.opacity(if dark { 0.18 } else { 0.12 }))
+                            .border_1()
+                            .border_color(warning.opacity(if dark { 0.40 } else { 0.32 }))
+                            .text_size(px(10.5))
+                            .line_height(px(15.))
+                            .font_semibold()
+                            .text_color(warning)
+                            .cursor_default()
+                            .child(
+                                Icon::new(IconName::TriangleAlert)
+                                    .size(px(11.))
+                                    .text_color(warning),
+                            )
+                            .child(badge_label)
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tooltip_text.clone()).build(window, cx)
+                            })
+                    }))
                     .when_some(removable, |r, (kind, entry)| {
                         let btn_id = format!("mitm-routing-remove-rule-{idx}");
                         r.child(

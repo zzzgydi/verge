@@ -13,7 +13,7 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use super::{section_bar, semantic_pill};
-use crate::appearance::metrics;
+use crate::appearance::{self, metrics};
 use crate::i18n::{Lang, tr};
 use crate::pages::EmptyState;
 use crate::tap::{TapBreakpointRule, TapRuleGroup};
@@ -67,8 +67,11 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                 .overflow_hidden()
                 .child(
                     section_bar(cx)
+                        .h(px(40.))
+                        .py_0()
+                        .items_center()
                         .child(
-                            div().truncate().child(
+                            div().flex_1().min_w_0().truncate().child(
                                 active_group_name
                                     .clone()
                                     .unwrap_or_else(|| tr(lang, "mitm.rules.editor_title").into()),
@@ -83,7 +86,8 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                                     Button::new("mitm-rules-reload")
                                         .debug_selector(|| "mitm-rules-reload".into())
                                         .outline()
-                                        .xsmall()
+                                        .small()
+                                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                         .disabled(busy)
                                         .icon(IconName::RefreshCw)
                                         .label(tr(lang, "mitm.action.refresh"))
@@ -96,7 +100,8 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                                     Button::new("mitm-rules-save")
                                         .debug_selector(|| "mitm-rules-save".into())
                                         .primary()
-                                        .xsmall()
+                                        .small()
+                                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                         .loading(busy)
                                         .disabled(busy)
                                         .icon(IconName::Check)
@@ -210,11 +215,48 @@ fn render_left_rail(
                 .w_full()
                 .child(
                     section_bar(cx)
-                        .child(div().child(tr(lang, "mitm.rules.groups_title")))
+                        .h(px(40.))
+                        .py_0()
+                        .items_center()
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(tr(lang, "mitm.rules.groups_title")),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_features(appearance::tabular_nums())
                                 .text_color(cx.theme().muted_foreground)
                                 .child(group_count.to_string()),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .gap_1p5()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(hairline)
+                        .child(div().flex_1().min_w_0().child(gpui_kit::Styled::h(
+                            Input::new(&new_group_name).small(),
+                            px(metrics::TOOLBAR_CONTROL_HEIGHT),
+                        )))
+                        .child(
+                            Button::new("mitm-add-rule-group")
+                                .debug_selector(|| "mitm-add-rule-group".into())
+                                .outline()
+                                .small()
+                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                .disabled(busy)
+                                .icon(IconName::Plus)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    add_rule_group(this, window, cx);
+                                })),
                         ),
                 )
                 .children(groups.into_iter().map(|group| {
@@ -333,40 +375,101 @@ fn render_left_rail(
                         )
                 }))
                 .child(
-                    h_flex()
-                        .w_full()
-                        .px(px(10.))
-                        .py(px(8.))
-                        .gap_1p5()
+                    section_bar(cx)
+                        .h(px(36.))
+                        .py_0()
                         .items_center()
-                        .border_b_1()
-                        .border_color(hairline)
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(Input::new(&new_group_name).small()),
+                                .truncate()
+                                .child(tr(lang, "mitm.rules.breakpoints_title")),
                         )
                         .child(
-                            Button::new("mitm-add-rule-group")
-                                .debug_selector(|| "mitm-add-rule-group".into())
-                                .outline()
-                                .small()
-                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                .disabled(busy)
-                                .icon(IconName::Plus)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    add_rule_group(this, window, cx);
-                                })),
+                            div()
+                                .flex_shrink_0()
+                                .font_features(appearance::tabular_nums())
+                                .text_color(cx.theme().muted_foreground)
+                                .child(bp_count.to_string()),
                         ),
                 )
                 .child(
-                    section_bar(cx)
-                        .child(div().child(tr(lang, "mitm.rules.breakpoints_title")))
+                    v_flex()
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .gap_1p5()
+                        .border_b_1()
+                        .border_color(hairline)
+                        .child(Input::new(&new_bp_pattern).small())
                         .child(
-                            div()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(bp_count.to_string()),
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_1p5()
+                                .child(
+                                    h_flex()
+                                        .gap(px(2.))
+                                        .p(px(2.))
+                                        .rounded(px(6.))
+                                        .bg(cx.theme().muted)
+                                        .border_1()
+                                        .border_color(hairline)
+                                        .child(
+                                            Button::new("mitm-bp-stage-req")
+                                                .ghost()
+                                                .xsmall()
+                                                .h(px(20.))
+                                                .px_2()
+                                                .selected(stage_is_req)
+                                                .label(tr(lang, "mitm.rules.stage_request"))
+                                                .when(stage_is_req, |btn| {
+                                                    btn.bg(cx.theme().group_box)
+                                                        .text_color(cx.theme().accent_foreground)
+                                                        .font_medium()
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.mitm_page.update(cx, |page, cx| {
+                                                        page.new_bp_stage = "request".to_owned();
+                                                        cx.notify();
+                                                    });
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("mitm-bp-stage-res")
+                                                .ghost()
+                                                .xsmall()
+                                                .h(px(20.))
+                                                .px_2()
+                                                .selected(!stage_is_req)
+                                                .label(tr(lang, "mitm.rules.stage_response"))
+                                                .when(!stage_is_req, |btn| {
+                                                    btn.bg(cx.theme().group_box)
+                                                        .text_color(cx.theme().accent_foreground)
+                                                        .font_medium()
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.mitm_page.update(cx, |page, cx| {
+                                                        page.new_bp_stage = "response".to_owned();
+                                                        cx.notify();
+                                                    });
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("mitm-add-bp-rule")
+                                        .debug_selector(|| "mitm-add-bp-rule".into())
+                                        .outline()
+                                        .xsmall()
+                                        .disabled(busy)
+                                        .icon(IconName::Plus)
+                                        .label(tr(lang, "mitm.rules.add_bp"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            add_breakpoint_rule(this, window, cx);
+                                        })),
+                                ),
                         ),
                 )
                 .children(breakpoints.into_iter().map(|rule| {
@@ -452,83 +555,7 @@ fn render_left_rail(
                                         })),
                                 ),
                         )
-                }))
-                .child(
-                    v_flex()
-                        .w_full()
-                        .px(px(10.))
-                        .py(px(8.))
-                        .gap_1p5()
-                        .child(Input::new(&new_bp_pattern).small())
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .gap_1p5()
-                                .child(
-                                    h_flex()
-                                        .gap(px(2.))
-                                        .p(px(2.))
-                                        .rounded(px(6.))
-                                        .bg(cx.theme().muted)
-                                        .border_1()
-                                        .border_color(hairline)
-                                        .child(
-                                            Button::new("mitm-bp-stage-req")
-                                                .ghost()
-                                                .xsmall()
-                                                .h(px(20.))
-                                                .px_2()
-                                                .selected(stage_is_req)
-                                                .label(tr(lang, "mitm.rules.stage_request"))
-                                                .when(stage_is_req, |btn| {
-                                                    btn.bg(cx.theme().group_box)
-                                                        .text_color(cx.theme().accent_foreground)
-                                                        .font_medium()
-                                                })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.mitm_page.update(cx, |page, cx| {
-                                                        page.new_bp_stage = "request".to_owned();
-                                                        cx.notify();
-                                                    });
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("mitm-bp-stage-res")
-                                                .ghost()
-                                                .xsmall()
-                                                .h(px(20.))
-                                                .px_2()
-                                                .selected(!stage_is_req)
-                                                .label(tr(lang, "mitm.rules.stage_response"))
-                                                .when(!stage_is_req, |btn| {
-                                                    btn.bg(cx.theme().group_box)
-                                                        .text_color(cx.theme().accent_foreground)
-                                                        .font_medium()
-                                                })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.mitm_page.update(cx, |page, cx| {
-                                                        page.new_bp_stage = "response".to_owned();
-                                                        cx.notify();
-                                                    });
-                                                })),
-                                        ),
-                                )
-                                .child(
-                                    Button::new("mitm-add-bp-rule")
-                                        .debug_selector(|| "mitm-add-bp-rule".into())
-                                        .outline()
-                                        .xsmall()
-                                        .disabled(busy)
-                                        .icon(IconName::Plus)
-                                        .label(tr(lang, "mitm.rules.add_bp"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            add_breakpoint_rule(this, window, cx);
-                                        })),
-                                ),
-                        ),
-                ),
+                })),
         )
         .into_any_element()
 }
@@ -558,12 +585,15 @@ fn add_rule_group(view: &mut MainView, window: &mut Window, cx: &mut Context<Mai
             index += 1;
             id = format!("group-{index}");
         }
-        page.ruleset.groups.push(TapRuleGroup {
-            id: id.clone(),
-            name,
-            enabled: true,
-            source: String::new(),
-        });
+        page.ruleset.groups.insert(
+            0,
+            TapRuleGroup {
+                id: id.clone(),
+                name,
+                enabled: true,
+                source: String::new(),
+            },
+        );
         page.selected_group_id = Some(id);
         page.rule_editor
             .update(cx, |editor, cx| editor.set_value("", window, cx));
@@ -597,12 +627,15 @@ fn add_breakpoint_rule(view: &mut MainView, window: &mut Window, cx: &mut Contex
             index += 1;
             id = format!("bp-{index}");
         }
-        page.ruleset.breakpoints.push(TapBreakpointRule {
-            id,
-            pattern,
-            stage: page.new_bp_stage.clone(),
-            enabled: true,
-        });
+        page.ruleset.breakpoints.insert(
+            0,
+            TapBreakpointRule {
+                id,
+                pattern,
+                stage: page.new_bp_stage.clone(),
+                enabled: true,
+            },
+        );
         page.new_bp_pattern
             .update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();

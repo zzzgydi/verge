@@ -3,21 +3,23 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use super::{
-    FlowKindFilter, ca_trust_badge_key, filter_flows,
+    FlowKindFilter, InspectorTab, ca_trust_badge_key, filter_flows,
     flows::{
         BODY_PAGE_BYTES, BODY_PRETTY_PRINT_MAX_BYTES, BODY_PREVIEW_BYTES, BODY_PREVIEW_MAX_LINES,
         FlowColumn, FlowColumnVisibility, FlowMethodFilter, FlowSort, FlowSortColumn,
-        FlowSortDirection, FlowStatusFilter, FlowsRevision, FlowsUiState, SPLIT_RATIO_DEFAULT,
-        SPLIT_RATIO_MAX, SPLIT_RATIO_MIN, build_body_preview, clamp_split_ratio,
-        compute_body_page_ranges, filter_and_sort_indices, format_content_type_short,
-        format_protocol_short, format_rules_badge, format_started_at, split_ratio_from_pointer,
+        FlowSortDirection, FlowStatusFilter, FlowsRevision, FlowsUiState, MITM_UI_PREFS_FILENAME,
+        MitmUiPrefs, SPLIT_RATIO_DEFAULT, SPLIT_RATIO_MAX, SPLIT_RATIO_MIN, build_body_preview,
+        clamp_split_ratio, compute_body_page_ranges, filter_and_sort_indices,
+        format_content_type_short, format_protocol_short, format_rules_badge, format_started_at,
+        load_ui_prefs, prefs_file_path, save_ui_prefs, split_ratio_from_pointer,
         truncate_body_preview,
     },
     format_body_for_display, format_duration_ms, format_headers_for_edit, format_line_list,
     parse_header_lines, parse_line_list,
     routing::{
-        TapDslRuleKind, append_target_domain, find_overridden_rule, format_tap_dsl_rules,
-        remove_target_entry,
+        BypassConflict, BypassConflictKind, TapDslRuleKind, append_target_domain,
+        bypass_pattern_matches_domain, find_domain_bypass_conflicts, find_overridden_rule,
+        format_tap_dsl_rules, remove_target_entry,
     },
     validate_storage_mb,
 };
@@ -1037,4 +1039,241 @@ fn flows_sort_by_started_at_orders_chronologically_with_id_tie_breaker() {
 
     assert_eq!(sorted(FlowSortDirection::Desc), vec![2, 3, 1]);
     assert_eq!(sorted(FlowSortDirection::Asc), vec![3, 1, 2]);
+}
+
+#[test]
+fn system_proxy_and_tap_bypass_conflict_matching_handles_exact_wildcards_and_non_matches() {
+    // Exact host match (case-insensitive, ignores trailing dot).
+    assert!(bypass_pattern_matches_domain(
+        "data.bytedance.net",
+        "data.bytedance.net"
+    ));
+    assert!(bypass_pattern_matches_domain(
+        "DATA.ByteDance.NET.",
+        "data.bytedance.net"
+    ));
+    assert!(!bypass_pattern_matches_domain(
+        "sub.data.bytedance.net",
+        "data.bytedance.net"
+    ));
+
+    // Leading wildcard `*.bytedance.net` matches subdomains and same wildcard target, not suffix collisions.
+    assert!(bypass_pattern_matches_domain(
+        "data.bytedance.net",
+        "*.bytedance.net"
+    ));
+    assert!(bypass_pattern_matches_domain(
+        "a.b.bytedance.net",
+        "*.bytedance.net"
+    ));
+    assert!(bypass_pattern_matches_domain(
+        "*.bytedance.net",
+        "*.bytedance.net"
+    ));
+    assert!(!bypass_pattern_matches_domain(
+        "notbytedance.net",
+        "*.bytedance.net"
+    ));
+    assert!(!bypass_pattern_matches_domain(
+        "bytedance.net",
+        "*.bytedance.net"
+    ));
+
+    // Leading dot `.example.com` matches both apex and subdomains, not unrelated suffix.
+    assert!(bypass_pattern_matches_domain(
+        "api.example.com",
+        ".example.com"
+    ));
+    assert!(bypass_pattern_matches_domain("example.com", ".example.com"));
+    assert!(bypass_pattern_matches_domain(
+        "*.example.com",
+        ".example.com"
+    ));
+    assert!(!bypass_pattern_matches_domain(
+        "badexample.com",
+        ".example.com"
+    ));
+
+    // General wildcard suffix / prefix globs.
+    assert!(bypass_pattern_matches_domain(
+        "data.bytedance.net",
+        "*bytedance.net"
+    ));
+    assert!(bypass_pattern_matches_domain(
+        "api-v2.example.com",
+        "api-*.example.com"
+    ));
+    assert!(!bypass_pattern_matches_domain(
+        "web.example.com",
+        "api-*.example.com"
+    ));
+
+    // Non-domain bypass entries (<local>, CIDR) never false-match domains.
+    assert!(!bypass_pattern_matches_domain(
+        "data.bytedance.net",
+        "<local>"
+    ));
+    assert!(!bypass_pattern_matches_domain(
+        "data.bytedance.net",
+        "192.168.0.0/16"
+    ));
+
+    // Combined System Proxy bypass + Tap bypass conflict detection.
+    let sysproxy_bypass = vec![
+        "localhost".to_owned(),
+        "*.bytedance.net".to_owned(),
+        ".internal.corp".to_owned(),
+    ];
+    let tap_bypass = vec!["data.bytedance.net".to_owned(), "*.apple.com".to_owned()];
+
+    let both = find_domain_bypass_conflicts("data.bytedance.net", &sysproxy_bypass, &tap_bypass);
+    assert_eq!(
+        both,
+        vec![
+            BypassConflict {
+                kind: BypassConflictKind::SystemProxy,
+                pattern: "*.bytedance.net".to_owned(),
+            },
+            BypassConflict {
+                kind: BypassConflictKind::TapBypass,
+                pattern: "data.bytedance.net".to_owned(),
+            },
+        ]
+    );
+
+    let tap_only = find_domain_bypass_conflicts("swscan.apple.com", &sysproxy_bypass, &tap_bypass);
+    assert_eq!(
+        tap_only,
+        vec![BypassConflict {
+            kind: BypassConflictKind::TapBypass,
+            pattern: "*.apple.com".to_owned(),
+        }]
+    );
+
+    let none = find_domain_bypass_conflicts("api.openai.com", &sysproxy_bypass, &tap_bypass);
+    assert!(none.is_empty());
+}
+
+#[test]
+fn mitm_ui_prefs_round_trip_persists_columns_and_split_ratio_in_temp_dir() {
+    let unique = format!(
+        "verge-mitm-ui-prefs-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let temp_dir = std::env::temp_dir().join(unique);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    // Missing file returns None without creating anything.
+    assert_eq!(load_ui_prefs(&temp_dir), None);
+
+    // Direct save/load round-trip clamps out-of-range split_ratio and preserves columns.
+    let mut columns = FlowColumnVisibility::default();
+    columns.toggle(FlowColumn::Protocol);
+    columns.toggle(FlowColumn::StartedAt);
+    columns.toggle(FlowColumn::Size);
+
+    save_ui_prefs(
+        &temp_dir,
+        MitmUiPrefs {
+            columns,
+            split_ratio: 0.99,
+        },
+    )
+    .expect("save prefs");
+
+    let expected_path = prefs_file_path(&temp_dir);
+    assert_eq!(
+        expected_path.file_name().and_then(|n| n.to_str()),
+        Some(MITM_UI_PREFS_FILENAME)
+    );
+    assert!(expected_path.is_file());
+
+    let loaded = load_ui_prefs(&temp_dir).expect("load saved prefs");
+    assert_eq!(loaded.columns, columns);
+    assert!((loaded.split_ratio - SPLIT_RATIO_MAX).abs() < 1e-6);
+
+    // FlowsUiState lifecycle: load from temp_dir, mutate, persist, reload into fresh state.
+    let dir_str = temp_dir.to_string_lossy().to_string();
+    let mut ui = FlowsUiState::default();
+    ui.ensure_ui_prefs_loaded(Some("   ")); // blank dir is a safe no-op
+    assert_eq!(ui.columns, FlowColumnVisibility::default());
+    assert!((ui.split_ratio - SPLIT_RATIO_DEFAULT).abs() < 1e-6);
+
+    ui.ensure_ui_prefs_loaded(Some(&dir_str));
+    assert_eq!(ui.columns, columns);
+    assert!((ui.split_ratio - SPLIT_RATIO_MAX).abs() < 1e-6);
+
+    ui.toggle_column(FlowColumn::Rules);
+    ui.set_split_ratio(0.55);
+    ui.persist_ui_prefs();
+
+    let mut restarted = FlowsUiState::default();
+    restarted.ensure_ui_prefs_loaded(Some(&dir_str));
+    assert!(restarted.columns.is_visible(FlowColumn::Rules));
+    assert!(restarted.columns.is_visible(FlowColumn::Protocol));
+    assert!(!restarted.columns.is_visible(FlowColumn::Size));
+    assert!((restarted.split_ratio - 0.55).abs() < 1e-6);
+
+    // Corrupt JSON falls back gracefully to None.
+    std::fs::write(&expected_path, "{ not valid json").expect("write corrupt prefs");
+    assert_eq!(load_ui_prefs(&temp_dir), None);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn inspector_tab_enum_exposes_five_split_base_tabs_and_optional_stream_tabs() {
+    assert_eq!(InspectorTab::default(), InspectorTab::Overview);
+    assert_eq!(
+        InspectorTab::BASE_TABS,
+        [
+            InspectorTab::Overview,
+            InspectorTab::RequestHeaders,
+            InspectorTab::RequestBody,
+            InspectorTab::ResponseHeaders,
+            InspectorTab::ResponseBody,
+        ]
+    );
+    assert_eq!(
+        InspectorTab::visible_tabs(false, false),
+        InspectorTab::BASE_TABS.to_vec()
+    );
+    assert_eq!(
+        InspectorTab::visible_tabs(true, false),
+        vec![
+            InspectorTab::Overview,
+            InspectorTab::RequestHeaders,
+            InspectorTab::RequestBody,
+            InspectorTab::ResponseHeaders,
+            InspectorTab::ResponseBody,
+            InspectorTab::Sse,
+        ]
+    );
+    assert_eq!(
+        InspectorTab::visible_tabs(false, true),
+        vec![
+            InspectorTab::Overview,
+            InspectorTab::RequestHeaders,
+            InspectorTab::RequestBody,
+            InspectorTab::ResponseHeaders,
+            InspectorTab::ResponseBody,
+            InspectorTab::Ws,
+        ]
+    );
+    assert_eq!(
+        InspectorTab::visible_tabs(true, true),
+        vec![
+            InspectorTab::Overview,
+            InspectorTab::RequestHeaders,
+            InspectorTab::RequestBody,
+            InspectorTab::ResponseHeaders,
+            InspectorTab::ResponseBody,
+            InspectorTab::Sse,
+            InspectorTab::Ws,
+        ]
+    );
 }

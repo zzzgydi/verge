@@ -67,10 +67,33 @@ pub enum FlowKindFilter {
 pub enum InspectorTab {
     #[default]
     Overview,
-    Request,
-    Response,
+    RequestHeaders,
+    RequestBody,
+    ResponseHeaders,
+    ResponseBody,
     Sse,
     Ws,
+}
+
+impl InspectorTab {
+    pub(crate) const BASE_TABS: [Self; 5] = [
+        Self::Overview,
+        Self::RequestHeaders,
+        Self::RequestBody,
+        Self::ResponseHeaders,
+        Self::ResponseBody,
+    ];
+
+    pub(crate) fn visible_tabs(is_sse: bool, is_ws: bool) -> Vec<Self> {
+        let mut tabs = Self::BASE_TABS.to_vec();
+        if is_sse {
+            tabs.push(Self::Sse);
+        }
+        if is_ws {
+            tabs.push(Self::Ws);
+        }
+        tabs
+    }
 }
 
 enum StreamMessage {
@@ -184,6 +207,7 @@ impl Drop for MitmPageState {
         if let Some(flag) = self.stream_stop.take() {
             flag.store(true, Ordering::SeqCst);
         }
+        self.flows_ui.flush_dirty_prefs();
     }
 }
 
@@ -356,6 +380,10 @@ impl MitmPageState {
             bp_refresh_task: None,
             aux_task: None,
         }
+    }
+
+    pub(crate) fn ensure_ui_prefs_loaded(&mut self, data_dir: Option<&str>) {
+        self.flows_ui.ensure_ui_prefs_loaded(data_dir);
     }
 
     pub fn sync_placeholders(&self, lang: Lang, window: &mut Window, cx: &mut App) {
@@ -1256,8 +1284,14 @@ impl MainView {
     pub(crate) fn sync_mitm_page(&self, window: &mut Window, cx: &mut Context<Self>) {
         let status = self.state.tap_status.clone();
         let exported = self.state.tap_last_exported_path.clone();
+        let data_dir = self
+            .state
+            .application_settings
+            .as_ref()
+            .map(|settings| settings.data_directory.clone());
         let lang = self.lang();
         self.mitm_page.update(cx, |page, cx| {
+            page.ensure_ui_prefs_loaded(data_dir.as_deref());
             page.sync_with_status(&status, exported.as_deref(), lang, window, cx);
         });
     }
@@ -1281,7 +1315,13 @@ impl MainView {
 }
 
 pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) -> AnyElement {
+    let data_dir = view
+        .state
+        .application_settings
+        .as_ref()
+        .map(|settings| settings.data_directory.clone());
     let trigger_quick_add = view.mitm_page.update(cx, |page, cx| {
+        page.ensure_ui_prefs_loaded(data_dir.as_deref());
         page.flush_pending_editor_syncs(window, cx);
         std::mem::take(&mut page.pending_routing_quick_add)
     });
@@ -1637,14 +1677,16 @@ fn render_stopped_flows(view: &MainView, cx: &mut Context<MainView>) -> AnyEleme
                                         .font_semibold()
                                         .child(tr(lang, "mitm.idle.title")),
                                 )
-                                .child(
-                                    div()
-                                        .max_w(px(480.))
-                                        .text_sm()
-                                        .text_center()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(tr(lang, "mitm.idle.desc")),
-                                ),
+                                .child(v_flex().items_center().gap(px(2.)).children(
+                                    tr(lang, "mitm.idle.desc").lines().map(|line| {
+                                        div()
+                                            .max_w(px(480.))
+                                            .text_sm()
+                                            .text_center()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(line.to_owned())
+                                    }),
+                                )),
                         )
                         .when(!tap_status.binary_available, |col| {
                             col.child(

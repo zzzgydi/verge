@@ -1,6 +1,10 @@
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+
+use serde::{Deserialize, Serialize};
 
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
@@ -41,7 +45,7 @@ const BODY_INLINE_STEP_LINES: usize = 200;
 const BODY_PAGE_NEWLINE_LOOKBACK: usize = 512;
 const FLOW_ROW_HEIGHT: f32 = 48.0;
 const FLOW_LIST_PAD_LEFT: f32 = 14.0;
-const FLOW_LIST_PAD_RIGHT: f32 = 24.0;
+const FLOW_LIST_PAD_RIGHT: f32 = 28.0;
 
 const FLOW_KINDS: [FlowKindFilter; 6] = [
     FlowKindFilter::All,
@@ -274,7 +278,8 @@ impl FlowColumn {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub(crate) struct FlowColumnVisibility {
     pub(crate) method: bool,
     pub(crate) status: bool,
@@ -353,6 +358,70 @@ impl FlowColumnVisibility {
             .filter(|&col| self.is_visible(col))
             .count()
     }
+}
+
+pub(crate) const MITM_UI_PREFS_FILENAME: &str = "mitm-ui-prefs.json";
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct MitmUiPrefs {
+    pub(crate) columns: FlowColumnVisibility,
+    pub(crate) split_ratio: f32,
+}
+
+impl Default for MitmUiPrefs {
+    fn default() -> Self {
+        Self {
+            columns: FlowColumnVisibility::default(),
+            split_ratio: SPLIT_RATIO_DEFAULT,
+        }
+    }
+}
+
+impl MitmUiPrefs {
+    pub(crate) fn normalized(mut self) -> Self {
+        self.split_ratio = clamp_split_ratio(self.split_ratio);
+        self
+    }
+}
+
+pub(crate) fn prefs_file_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(MITM_UI_PREFS_FILENAME)
+}
+
+pub(crate) fn load_ui_prefs(data_dir: &Path) -> Option<MitmUiPrefs> {
+    let raw = std::fs::read_to_string(prefs_file_path(data_dir)).ok()?;
+    serde_json::from_str::<MitmUiPrefs>(&raw)
+        .ok()
+        .map(MitmUiPrefs::normalized)
+}
+
+pub(crate) fn save_ui_prefs(data_dir: &Path, prefs: MitmUiPrefs) -> std::io::Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    let path = prefs_file_path(data_dir);
+    let normalized = prefs.normalized();
+    let bytes = serde_json::to_vec_pretty(&normalized)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let unique = format!(
+        ".{MITM_UI_PREFS_FILENAME}.{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmp_path = data_dir.join(unique);
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp_path, &path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_result
 }
 
 fn col_width(column: FlowColumn) -> Pixels {
@@ -876,6 +945,9 @@ pub(super) struct FlowsUiState {
     pub(super) status_filter: FlowStatusFilter,
     pub(super) sort: FlowSort,
     pub(crate) columns: FlowColumnVisibility,
+    prefs_dir: Option<PathBuf>,
+    prefs_loaded: bool,
+    split_ratio_dirty: bool,
     flow_list_scroll: UniformListScrollHandle,
     cached_key: FlowListCacheKey,
     cached_indices: Rc<Vec<usize>>,
@@ -893,6 +965,9 @@ impl Default for FlowsUiState {
             status_filter: FlowStatusFilter::All,
             sort: FlowSort::Default,
             columns: FlowColumnVisibility::default(),
+            prefs_dir: None,
+            prefs_loaded: false,
+            split_ratio_dirty: false,
             flow_list_scroll: UniformListScrollHandle::new(),
             cached_key: FlowListCacheKey::default(),
             cached_indices: Rc::new(Vec::new()),
@@ -904,12 +979,54 @@ impl Default for FlowsUiState {
 }
 
 impl FlowsUiState {
+    pub(crate) fn ensure_ui_prefs_loaded(&mut self, data_dir: Option<&str>) {
+        let Some(raw) = data_dir.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let dir = PathBuf::from(raw);
+        if self.prefs_loaded && self.prefs_dir.as_deref() == Some(dir.as_path()) {
+            return;
+        }
+        self.prefs_dir = Some(dir.clone());
+        self.prefs_loaded = true;
+        if let Some(prefs) = load_ui_prefs(&dir) {
+            self.columns = prefs.columns;
+            self.split_ratio = clamp_split_ratio(prefs.split_ratio);
+        }
+    }
+
+    pub(crate) fn snapshot_prefs(&self) -> MitmUiPrefs {
+        MitmUiPrefs {
+            columns: self.columns,
+            split_ratio: clamp_split_ratio(self.split_ratio),
+        }
+    }
+
+    pub(crate) fn persist_ui_prefs(&mut self) {
+        self.split_ratio_dirty = false;
+        let Some(dir) = self.prefs_dir.as_deref() else {
+            return;
+        };
+        let _ = save_ui_prefs(dir, self.snapshot_prefs());
+    }
+
+    pub(super) fn flush_dirty_prefs(&mut self) {
+        if self.split_ratio_dirty {
+            self.persist_ui_prefs();
+        }
+    }
+
     pub(super) fn set_split_ratio(&mut self, ratio: f32) {
-        self.split_ratio = clamp_split_ratio(ratio);
+        let clamped = clamp_split_ratio(ratio);
+        if (self.split_ratio - clamped).abs() > f32::EPSILON {
+            self.split_ratio = clamped;
+            self.split_ratio_dirty = true;
+        }
     }
 
     pub(super) fn reset_split_ratio(&mut self) {
         self.split_ratio = SPLIT_RATIO_DEFAULT;
+        self.split_ratio_dirty = false;
     }
 
     pub(super) fn toggle_inspector_expanded(&mut self) {
@@ -1291,7 +1408,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
 
         if let Some(detail) = page.selected_detail.as_ref() {
             match page.inspector_tab {
-                InspectorTab::Request => {
+                InspectorTab::RequestBody => {
                     let ct = header_content_type(
                         &detail.request_headers,
                         detail.summary.content_type.as_str(),
@@ -1304,7 +1421,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                         ct,
                     );
                 }
-                InspectorTab::Response => {
+                InspectorTab::ResponseBody => {
                     let ct = header_content_type(
                         &detail.response_headers,
                         detail.summary.content_type.as_str(),
@@ -1367,6 +1484,27 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                     }
                 },
             ))
+            .on_drop::<FlowsSplitDrag>(cx.listener(|this, _: &FlowsSplitDrag, _, cx| {
+                this.mitm_page.update(cx, |page, _| {
+                    page.flows_ui.flush_dirty_prefs();
+                });
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.mitm_page.update(cx, |page, _| {
+                        page.flows_ui.flush_dirty_prefs();
+                    });
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.mitm_page.update(cx, |page, _| {
+                        page.flows_ui.flush_dirty_prefs();
+                    });
+                }),
+            )
             .child(render_flow_list(view, hairline, split_ratio, cx))
             .child(render_split_divider(hairline, cx))
             .child(render_inspector(view, hairline, false, cx))
@@ -1410,8 +1548,11 @@ fn render_split_divider(hairline: Hsla, cx: &mut Context<MainView>) -> AnyElemen
         .id("mitm-flows-split-divider")
         .debug_selector(|| "mitm-flows-split-divider".into())
         .group("mitm-flows-split-divider")
+        .relative()
         .flex_shrink_0()
         .w(px(7.))
+        .ml(px(-3.))
+        .mr(px(-3.))
         .h_full()
         .flex()
         .items_center()
@@ -1423,6 +1564,7 @@ fn render_split_divider(hairline: Hsla, cx: &mut Context<MainView>) -> AnyElemen
             if event.click_count() >= 2 {
                 this.mitm_page.update(cx, |page, cx| {
                     page.flows_ui.reset_split_ratio();
+                    page.flows_ui.persist_ui_prefs();
                     cx.notify();
                 });
             }
@@ -1454,6 +1596,7 @@ fn build_columns_menu(
                     let _ = item_entity.update(cx, |this, cx| {
                         this.mitm_page.update(cx, |page, cx| {
                             page.flows_ui.toggle_column(col);
+                            page.flows_ui.persist_ui_prefs();
                             cx.notify();
                         });
                         cx.notify();
@@ -1469,6 +1612,7 @@ fn build_columns_menu(
                 let _ = reset_entity.update(cx, |this, cx| {
                     this.mitm_page.update(cx, |page, cx| {
                         page.flows_ui.reset_columns();
+                        page.flows_ui.persist_ui_prefs();
                         cx.notify();
                     });
                     cx.notify();
@@ -2413,7 +2557,7 @@ fn render_flow_list(
                 .child(
                     div()
                         .absolute()
-                        .right(px(2.))
+                        .right(px(6.))
                         .top_0()
                         .bottom_0()
                         .flex()
@@ -2449,7 +2593,7 @@ fn render_flow_list(
                 .flex()
                 .items_center()
                 .justify_center()
-                .px_4()
+                .px_3()
                 .child(EmptyState::new(
                     IconName::Inbox,
                     tr(lang, "mitm.flows.empty_title"),
@@ -2870,36 +3014,32 @@ fn render_inspector(
     let flow_id = summary.id;
     let mono = cx.theme().mono_font_family.clone();
 
-    let mut sub_tabs = vec![
-        (
-            InspectorTab::Overview,
-            "mitm-insp-overview",
-            "mitm.inspector.overview",
-        ),
-        (
-            InspectorTab::Request,
-            "mitm-insp-req",
-            "mitm.inspector.request",
-        ),
-        (
-            InspectorTab::Response,
-            "mitm-insp-res",
-            "mitm.inspector.response",
-        ),
-    ];
-    if is_sse {
-        sub_tabs.push((InspectorTab::Sse, "mitm-insp-sse", "mitm.inspector.sse"));
-    }
-    if is_ws {
-        sub_tabs.push((InspectorTab::Ws, "mitm-insp-ws", "mitm.inspector.ws"));
-    }
+    let sub_tabs: Vec<(InspectorTab, &'static str, &'static str)> =
+        InspectorTab::visible_tabs(is_sse, is_ws)
+            .into_iter()
+            .map(|tab| match tab {
+                InspectorTab::Overview => (tab, "mitm-insp-overview", "mitm.inspector.overview"),
+                InspectorTab::RequestHeaders => {
+                    (tab, "mitm-insp-req-headers", "mitm.inspector.req_headers")
+                }
+                InspectorTab::RequestBody => (tab, "mitm-insp-req-body", "mitm.inspector.req_body"),
+                InspectorTab::ResponseHeaders => {
+                    (tab, "mitm-insp-res-headers", "mitm.inspector.res_headers")
+                }
+                InspectorTab::ResponseBody => {
+                    (tab, "mitm-insp-res-body", "mitm.inspector.res_body")
+                }
+                InspectorTab::Sse => (tab, "mitm-insp-sse", "mitm.inspector.sse"),
+                InspectorTab::Ws => (tab, "mitm-insp-ws", "mitm.inspector.ws"),
+            })
+            .collect();
 
     let replay_summary = summary.clone();
     let replay_detail = detail.clone();
     let edit_summary = summary.clone();
     let edit_detail = detail.clone();
 
-    let req_body_snapshot = if active_tab == InspectorTab::Request {
+    let req_body_snapshot = if active_tab == InspectorTab::RequestBody {
         Some(state.flows_ui.body_snapshot("request"))
     } else {
         None
@@ -2909,7 +3049,7 @@ fn render_inspector(
     let req_body_loading = state.req_body_loading;
     let req_body_decode_error = state.req_body_decode_error.clone();
 
-    let res_body_snapshot = if active_tab == InspectorTab::Response {
+    let res_body_snapshot = if active_tab == InspectorTab::ResponseBody {
         Some(state.flows_ui.body_snapshot("response"))
     } else {
         None
@@ -2940,7 +3080,10 @@ fn render_inspector(
     } else {
         match active_tab {
             InspectorTab::Overview => render_overview_tab(&summary, detail.as_ref(), lang, cx),
-            InspectorTab::Request => render_message_tab(
+            InspectorTab::RequestHeaders => {
+                render_headers_tab("request", detail.as_ref(), &summary, lang, cx)
+            }
+            InspectorTab::RequestBody => render_body_tab(
                 "request",
                 detail.as_ref(),
                 &summary,
@@ -2953,7 +3096,10 @@ fn render_inspector(
                 lang,
                 cx,
             ),
-            InspectorTab::Response => render_message_tab(
+            InspectorTab::ResponseHeaders => {
+                render_headers_tab("response", detail.as_ref(), &summary, lang, cx)
+            }
+            InspectorTab::ResponseBody => render_body_tab(
                 "response",
                 detail.as_ref(),
                 &summary,
@@ -2978,6 +3124,20 @@ fn render_inspector(
         }
     };
 
+    let (expand_toggle_id, expand_toggle_icon, expand_toggle_tip) = if expanded {
+        (
+            "mitm-inspector-collapse",
+            IconName::Minimize,
+            tr(lang, "mitm.inspector.collapse_full"),
+        )
+    } else {
+        (
+            "mitm-inspector-expand",
+            IconName::Maximize,
+            tr(lang, "mitm.inspector.expand_full"),
+        )
+    };
+
     v_flex()
         .id("mitm-inspector-pane")
         .debug_selector(|| "mitm-inspector-pane".into())
@@ -3000,22 +3160,6 @@ fn render_inspector(
                         .w_full()
                         .items_start()
                         .gap_2()
-                        .when(expanded, |row| {
-                            row.child(
-                                Button::new("mitm-inspector-collapse")
-                                    .debug_selector(|| "mitm-inspector-collapse".into())
-                                    .outline()
-                                    .xsmall()
-                                    .icon(IconName::ArrowLeft)
-                                    .label(tr(lang, "mitm.inspector.collapse_split"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.mitm_page.update(cx, |page, cx| {
-                                            page.flows_ui.toggle_inspector_expanded();
-                                            cx.notify();
-                                        });
-                                    })),
-                            )
-                        })
                         .child(semantic_pill(
                             summary.method.clone(),
                             method_color(&summary.method, cx),
@@ -3069,22 +3213,21 @@ fn render_inspector(
                             h_flex()
                                 .items_center()
                                 .gap_1p5()
-                                .when(!expanded, |row| {
-                                    row.child(
-                                        Button::new("mitm-inspector-expand")
-                                            .debug_selector(|| "mitm-inspector-expand".into())
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::Maximize)
-                                            .label(tr(lang, "mitm.inspector.expand_full"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.mitm_page.update(cx, |page, cx| {
-                                                    page.flows_ui.toggle_inspector_expanded();
-                                                    cx.notify();
-                                                });
-                                            })),
-                                    )
-                                })
+                                .child(
+                                    Button::new(expand_toggle_id)
+                                        .debug_selector(move || expand_toggle_id.into())
+                                        .outline()
+                                        .xsmall()
+                                        .icon(expand_toggle_icon)
+                                        .tooltip(expand_toggle_tip)
+                                        .accessibility_label(expand_toggle_tip)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.mitm_page.update(cx, |page, cx| {
+                                                page.flows_ui.toggle_inspector_expanded();
+                                                cx.notify();
+                                            });
+                                        })),
+                                )
                                 .child(
                                     Button::new("mitm-copy-curl")
                                         .debug_selector(|| "mitm-copy-curl".into())
@@ -3117,7 +3260,8 @@ fn render_inspector(
                                 )
                                 .child(
                                     Button::new("mitm-edit-replay")
-                                        .ghost()
+                                        .debug_selector(|| "mitm-edit-replay".into())
+                                        .outline()
                                         .xsmall()
                                         .label(tr(lang, "mitm.inspector.edit_replay"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -3140,6 +3284,7 @@ fn render_inspector(
             h_flex()
                 .w_full()
                 .flex_shrink_0()
+                .flex_wrap()
                 .px(px(12.))
                 .py(px(6.))
                 .gap_1()
@@ -3153,7 +3298,7 @@ fn render_inspector(
                         .ghost()
                         .xsmall()
                         .h(px(24.))
-                        .px_2p5()
+                        .px_2()
                         .rounded(px(6.))
                         .label(tr(lang, label_key))
                         .selected(active)
@@ -3357,8 +3502,66 @@ fn copy_cached_body(
     window.push_notification(Notification::success(tr(view.lang(), "common.copied")), cx);
 }
 
+fn render_headers_tab(
+    side: &'static str,
+    detail: Option<&TapFlowDetail>,
+    summary: &TapFlowSummary,
+    lang: Lang,
+    cx: &App,
+) -> AnyElement {
+    let hairline = cx.theme().border;
+    let mono = cx.theme().mono_font_family.clone();
+    let (headers, trailers) = match detail {
+        Some(detail) if side == "request" => (&detail.request_headers, &detail.request_trailers),
+        Some(detail) => (&detail.response_headers, &detail.response_trailers),
+        None => {
+            return div()
+                .p(px(14.))
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(tr(lang, "mitm.inspector.loading"))
+                .into_any_element();
+        }
+    };
+
+    v_flex()
+        .w_full()
+        .p(px(14.))
+        .gap_3()
+        .child(render_headers_table(
+            headers,
+            &format!("mitm-hdr-{side}-{}", summary.id),
+            hairline,
+            &mono,
+            lang,
+            cx,
+        ))
+        .when(!trailers.is_empty(), |col| {
+            col.child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .child(tr(lang, "mitm.inspector.trailers")),
+                    )
+                    .child(render_headers_table(
+                        trailers,
+                        &format!("mitm-trl-{side}-{}", summary.id),
+                        hairline,
+                        &mono,
+                        lang,
+                        cx,
+                    )),
+            )
+        })
+        .into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
-fn render_message_tab(
+fn render_body_tab(
     side: &'static str,
     detail: Option<&TapFlowDetail>,
     summary: &TapFlowSummary,
@@ -3374,16 +3577,12 @@ fn render_message_tab(
     let hairline = cx.theme().border;
     let mono = cx.theme().mono_font_family.clone();
     let dark = cx.theme().is_dark();
-    let (headers, trailers, captured_size, body_ref_truncated) = match detail {
+    let (captured_size, body_ref_truncated) = match detail {
         Some(detail) if side == "request" => (
-            &detail.request_headers,
-            &detail.request_trailers,
             detail.request_body.captured_size,
             detail.request_body.truncated,
         ),
         Some(detail) => (
-            &detail.response_headers,
-            &detail.response_trailers,
             detail.response_body.captured_size,
             detail.response_body.truncated,
         ),
@@ -3427,97 +3626,55 @@ fn render_message_tab(
     let show_full_pagination_bar = expanded
         && has_body
         && (snapshot.page_count > 1 || has_more || snapshot.pretty_print_skipped);
+    let show_body_meta = has_body || total_bytes > 0 || is_preview_truncated;
 
     v_flex()
         .w_full()
         .p(px(14.))
-        .gap_3()
-        .child(
-            v_flex()
-                .w_full()
-                .gap_1()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .child(tr(lang, "mitm.inspector.headers")),
-                )
-                .child(render_headers_table(
-                    headers,
-                    &format!("mitm-hdr-{side}-{}", summary.id),
-                    hairline,
-                    &mono,
-                    lang,
-                    cx,
-                )),
-        )
-        .when(!trailers.is_empty(), |col| {
-            col.child(
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .child(tr(lang, "mitm.inspector.trailers")),
-                    )
-                    .child(render_headers_table(
-                        trailers,
-                        &format!("mitm-trl-{side}-{}", summary.id),
-                        hairline,
-                        &mono,
-                        lang,
-                        cx,
-                    )),
-            )
-        })
+        .gap_2()
         .child(
             v_flex()
                 .w_full()
                 .gap_1p5()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_semibold()
-                                        .child(tr(lang, "mitm.inspector.body")),
-                                )
-                                .when(total_bytes > 0, |row| {
-                                    row.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(crate::format::bytes(total_bytes as u64)),
-                                    )
-                                })
-                                .when(is_preview_truncated, |row| {
-                                    row.child(semantic_pill(
-                                        tr(lang, "mitm.inspector.truncated"),
-                                        cx.theme().warning,
-                                        cx,
-                                    ))
-                                })
-                                .when(snapshot.pretty_print_skipped, |row| {
-                                    row.child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(tr(lang, "mitm.inspector.pretty_skipped")),
-                                    )
-                                }),
-                        )
-                        .when(has_body, |row| {
-                            row.child(
-                                Button::new(SharedString::from(format!("mitm-copy-body-{side}")))
+                .when(show_body_meta, |col| {
+                    col.child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(total_bytes > 0, |row| {
+                                        row.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(crate::format::bytes(total_bytes as u64)),
+                                        )
+                                    })
+                                    .when(is_preview_truncated, |row| {
+                                        row.child(semantic_pill(
+                                            tr(lang, "mitm.inspector.truncated"),
+                                            cx.theme().warning,
+                                            cx,
+                                        ))
+                                    })
+                                    .when(snapshot.pretty_print_skipped, |row| {
+                                        row.child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(tr(lang, "mitm.inspector.pretty_skipped")),
+                                        )
+                                    }),
+                            )
+                            .when(has_body, |row| {
+                                row.child(
+                                    Button::new(SharedString::from(format!(
+                                        "mitm-copy-body-{side}"
+                                    )))
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::Copy)
@@ -3525,9 +3682,10 @@ fn render_message_tab(
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         copy_cached_body(this, side, window, cx);
                                     })),
-                            )
-                        }),
-                )
+                                )
+                            }),
+                    )
+                })
                 .when_some(decode_error, |col, err| {
                     col.child(Alert::warning(
                         SharedString::from(format!("mitm-decode-err-{side}")),
