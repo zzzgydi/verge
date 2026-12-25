@@ -88,4 +88,4 @@ SOFTWARE.
 
 - **Project**: [simple-icons/simple-icons](https://github.com/simple-icons/simple-icons)
 - **License**: Creative Commons Zero v1.0 Universal (`CC0-1.0`)
-- **Usage in Verge**: Official vector brand marks for built-in connectivity test sites (`assets/icons/sites/*.svg`).
+- **Usage in Verge**: Official vector brand marks for built-in connectivity test sites (`assets/icons/sites/`: `apple.svg`, `claude.svg`, `cloudflare.svg`, `github.svg`, `google.svg`, `meta.svg`, `openai.svg`, `youtube.svg`).

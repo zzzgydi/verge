@@ -1512,5 +1512,10 @@
   "mitm.cert.qr_dialog.hint": "先将手机代理指向本机，再用系统相机扫码打开下载页",
   "mitm.cert.qr_dialog.proxy_hint": "当前监听地址：{addr}",
   "mitm.cert.qr_dialog.title": "手机扫码安装根证书",
-  "mitm.settings.active_port_desc": "本地代理监听地址"
+  "mitm.settings.active_port_desc": "本地代理监听地址",
+  "test.cache.hours_ago": "缓存于 {hours} 小时前",
+  "test.cache.just_now": "刚刚缓存",
+  "test.cache.minutes_ago": "缓存于 {minutes} 分钟前",
+  "test.cache.refreshing": "后台更新中…",
+  "test.sites.click_to_probe": "点击进行分流探测"
 }

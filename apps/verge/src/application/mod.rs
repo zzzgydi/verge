@@ -2039,6 +2039,8 @@ impl<'a, C: CoreControl> ProfileCommandHandler<'a, C> {
             | AppCommand::UpdateSystemProxySettings { .. }
             | AppCommand::UpdateNetworkScenes { .. }
             | AppCommand::UpdateTailRemoteTargets { .. }
+            | AppCommand::GetNetworkTestCache
+            | AppCommand::SaveNetworkTestCache { .. }
             | AppCommand::GetRuntimeConfigYaml
             | AppCommand::RevealRuntimeConfig
             | AppCommand::GetMcpSnapshot

@@ -132,7 +132,7 @@ fn group_filter_locate_selection_and_global_layout(cx: &mut TestAppContext) {
     assert!(name.bottom() <= first.bottom() - px(4.));
     let test_button = cx.debug_bounds("delay-0-0").unwrap();
     assert!((test_button.center().y - first.center().y).abs() < px(1.5));
-    assert!(test_button.size.height >= px(28.));
+    assert!((test_button.size.height - px(super::rows::DELAY_BUTTON_HEIGHT)).abs() < px(0.5));
     cx.update(|window, cx| {
         let search = page.read(cx).search.clone();
         search.read(cx).focus_handle(cx).focus(window, cx);
@@ -2384,23 +2384,32 @@ fn delay_button_keeps_spinner_signal_icon_and_label_unclipped_in_both_languages(
                 .unwrap_or_else(|| panic!("{language}: missing delay label for member {member}"));
 
             assert!(
-                button.size.width >= px(90.),
-                "{language}: member {member} delay button width {:?} must be >= 90px",
-                button.size.width
+                button.size.width >= px(super::rows::DELAY_BUTTON_MIN_WIDTH),
+                "{language}: member {member} delay button width {:?} must be >= {}px",
+                button.size.width,
+                super::rows::DELAY_BUTTON_MIN_WIDTH
+            );
+            if member == 1 || (member == 3 && language == "zh-CN") {
+                assert!(
+                    button.size.width < px(90.),
+                    "{language}: member {member} compact delay button width {:?} should stay narrower than 90px",
+                    button.size.width
+                );
+            }
+            assert!(
+                (button.size.height - px(super::rows::DELAY_BUTTON_HEIGHT)).abs() < px(0.5),
+                "{language}: member {member} delay button height {:?} must match compact {}px",
+                button.size.height,
+                super::rows::DELAY_BUTTON_HEIGHT
             );
             assert!(
-                button.size.height >= px(crate::appearance::metrics::COMPACT_CONTROL),
-                "{language}: member {member} delay button height {:?} must be >= COMPACT_CONTROL",
-                button.size.height
-            );
-            assert!(
-                content.right() <= button.right() - px(8.),
+                content.right() <= button.right() - px(6.),
                 "{language}: member {member} content right {:?} clipped inside button right {:?}",
                 content.right(),
                 button.right()
             );
             assert!(
-                label.right() <= button.right() - px(8.),
+                label.right() <= button.right() - px(6.),
                 "{language}: member {member} label right {:?} clipped inside button right {:?}",
                 label.right(),
                 button.right()
@@ -2412,7 +2421,7 @@ fn delay_button_keeps_spinner_signal_icon_and_label_unclipped_in_both_languages(
                     "{language}: pending delay button uses Button spinner, not static signal icon"
                 );
                 assert!(
-                    label.left() >= button.left() + px(24.),
+                    label.left() >= button.left() + px(21.),
                     "{language}: pending spinner needs full left room before label ({:?} vs {:?})",
                     label.left(),
                     button.left()
@@ -2422,7 +2431,7 @@ fn delay_button_keeps_spinner_signal_icon_and_label_unclipped_in_both_languages(
                     panic!("{language}: missing signal/status icon for member {member}")
                 });
                 assert!(
-                    icon.left() >= button.left() + px(8.),
+                    icon.left() >= button.left() + px(6.),
                     "{language}: member {member} icon left {:?} clipped inside button left {:?}",
                     icon.left(),
                     button.left()

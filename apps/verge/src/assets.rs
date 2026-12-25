@@ -34,8 +34,12 @@ const SITE_ICON_ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../../../assets/icons/sites/openai.svg"),
     ),
     (
-        "icons/sites/wikipedia.svg",
-        include_bytes!("../../../assets/icons/sites/wikipedia.svg"),
+        "icons/sites/claude.svg",
+        include_bytes!("../../../assets/icons/sites/claude.svg"),
+    ),
+    (
+        "icons/sites/meta.svg",
+        include_bytes!("../../../assets/icons/sites/meta.svg"),
     ),
 ];
 

@@ -25,9 +25,10 @@ use crate::domain::{
     BUILTIN_IP_PROVIDERS, Connection, CustomIpFieldMapping, CustomIpProviderConfig,
     CustomIpResponseFormat, IpEndpointInfo, IpProviderKind, IpProviderSettings,
     MAX_CUSTOM_TEST_SITES, MAX_IP_PROVIDER_NAME_BYTES, MAX_IP_PROVIDER_NAME_CHARS,
-    MAX_SITE_NAME_BYTES, MultiSourceProbe, NetworkTestSite, OutboundIpPair, ProfileId,
-    ProxySnapshot, RouteProbeResult, RuleEntry, RunMode, SITE_PROBE_HISTORY_LIMIT, SiteProbeResult,
-    SiteRouteKind, active_proxy_node_label, classify_route, country_flag_emoji,
+    MAX_SITE_NAME_BYTES, MultiSourceProbe, NETWORK_TEST_CACHE_TTL_MS, NetworkTestCacheFingerprint,
+    NetworkTestCacheFreshness, NetworkTestCacheSnapshot, NetworkTestSite, OutboundIpPair,
+    ProfileId, ProxySnapshot, RouteProbeResult, RuleEntry, RunMode, SITE_PROBE_HISTORY_LIMIT,
+    SiteProbeResult, SiteRouteKind, active_proxy_node_label, classify_route, country_flag_emoji,
     format_endpoint_location, merged_network_test_sites, site_host, site_initial,
     validate_custom_site_input, validate_ip_provider_settings,
 };
@@ -37,7 +38,7 @@ use crate::network_test::{
     ERROR_CONNECT_FAILED, ERROR_PROXY_UNAVAILABLE, ERROR_TIMEOUT, SingleSiteProbeSample,
     resolve_local_proxy_url,
 };
-use crate::ui::CoreStatus;
+use crate::ui::{CoreStatus, Page, UiAction};
 use crate::view::MainView;
 
 const TEST_NARROW_BREAKPOINT: f32 = 820.0;
@@ -93,6 +94,11 @@ pub struct TestPageState {
     pub route_probing: bool,
     pub has_initial_probed: bool,
     pub auto_probe_on_enter: bool,
+    pub cache_updated_at_ms: Option<i64>,
+    pub cache_fingerprint: Option<NetworkTestCacheFingerprint>,
+    pub revalidating_in_background: bool,
+    pub awaiting_daemon_cache: bool,
+    pub cache_checked: bool,
     bulk_gen: u64,
     ip_probe_gen: u64,
     site_gen: HashMap<String, u64>,
@@ -102,8 +108,12 @@ pub struct TestPageState {
     synced_proxy_selections: Vec<(String, Option<String>)>,
     synced_rules_revision: u64,
     synced_proxy_revision: u64,
+    synced_cache_revision: u64,
     synced_proxy_url: Option<String>,
     synced_once: bool,
+    last_seen_page: Option<Page>,
+    in_flight_bulk_fingerprint: Option<NetworkTestCacheFingerprint>,
+    in_flight_ip_fingerprint: Option<NetworkTestCacheFingerprint>,
     probe_tasks: Vec<Task<()>>,
     ip_probe_tasks: Vec<Task<()>>,
     single_site_tasks: HashMap<String, Task<()>>,
@@ -145,6 +155,11 @@ impl TestPageState {
             route_probing: false,
             has_initial_probed: false,
             auto_probe_on_enter: !cfg!(test),
+            cache_updated_at_ms: None,
+            cache_fingerprint: None,
+            revalidating_in_background: false,
+            awaiting_daemon_cache: false,
+            cache_checked: false,
             bulk_gen: 0,
             ip_probe_gen: 0,
             site_gen: HashMap::new(),
@@ -154,8 +169,12 @@ impl TestPageState {
             synced_proxy_selections: Vec::new(),
             synced_rules_revision: 0,
             synced_proxy_revision: 0,
+            synced_cache_revision: 0,
             synced_proxy_url: None,
             synced_once: false,
+            last_seen_page: None,
+            in_flight_bulk_fingerprint: None,
+            in_flight_ip_fingerprint: None,
             probe_tasks: Vec::new(),
             ip_probe_tasks: Vec::new(),
             single_site_tasks: HashMap::new(),
@@ -164,7 +183,150 @@ impl TestPageState {
     }
 
     pub fn should_auto_probe_on_enter(&self) -> bool {
-        self.auto_probe_on_enter && !self.has_initial_probed && !self.is_probing_all()
+        self.auto_probe_on_enter
+            && !self.has_initial_probed
+            && !self.is_probing_all()
+            && !self.awaiting_daemon_cache
+    }
+
+    pub(crate) fn hydrate_from_cache(&mut self, snapshot: &NetworkTestCacheSnapshot) {
+        let has_direct = snapshot.direct.ipv4.is_some()
+            || snapshot.direct.ipv6.is_some()
+            || snapshot.direct.error.is_some();
+        let has_proxy = snapshot.proxy.ipv4.is_some()
+            || snapshot.proxy.ipv6.is_some()
+            || snapshot.proxy.error.is_some();
+        self.direct_outbound = has_direct.then(|| snapshot.direct.clone());
+        self.proxy_outbound = has_proxy.then(|| snapshot.proxy.clone());
+        self.multi_sources = snapshot.multi_source.clone();
+        self.site_results.clear();
+        for site_res in &snapshot.sites {
+            self.site_results
+                .insert(site_res.site_id.clone(), site_res.clone());
+        }
+        self.cache_updated_at_ms = Some(snapshot.updated_at_ms);
+        self.cache_fingerprint = Some(snapshot.fingerprint.clone());
+    }
+
+    pub(crate) fn build_cache_snapshot(
+        &self,
+        fingerprint: NetworkTestCacheFingerprint,
+        updated_at_ms: i64,
+    ) -> NetworkTestCacheSnapshot {
+        let mut sites = Vec::new();
+        for site in self.all_sites() {
+            if let Some(res) = self.site_results.get(&site.id) {
+                sites.push(res.clone());
+            }
+        }
+        NetworkTestCacheSnapshot {
+            fingerprint,
+            updated_at_ms,
+            direct: self.direct_outbound.clone().unwrap_or_default(),
+            proxy: self.proxy_outbound.clone().unwrap_or_default(),
+            multi_source: self.multi_sources.clone(),
+            sites,
+        }
+    }
+
+    pub(crate) fn apply_daemon_cache_snapshot(
+        &mut self,
+        cached: Option<&NetworkTestCacheSnapshot>,
+        live_fingerprint: NetworkTestCacheFingerprint,
+        now_ms: i64,
+        probe_ctx: TestProbeContext,
+        main_view: WeakEntity<MainView>,
+        cx: &mut Context<Self>,
+    ) -> NetworkTestCacheFreshness {
+        self.awaiting_daemon_cache = false;
+        self.cache_checked = true;
+        let freshness = NetworkTestCacheSnapshot::evaluate_freshness(
+            cached,
+            &live_fingerprint,
+            now_ms,
+            NETWORK_TEST_CACHE_TTL_MS,
+        );
+        match freshness {
+            NetworkTestCacheFreshness::Fresh { .. } => {
+                if let Some(snap) = cached {
+                    self.hydrate_from_cache(snap);
+                }
+                self.has_initial_probed = true;
+                self.revalidating_in_background = false;
+                cx.notify();
+            }
+            NetworkTestCacheFreshness::StaleWhileRevalidate { .. } => {
+                if let Some(snap) = cached {
+                    self.hydrate_from_cache(snap);
+                }
+                self.has_initial_probed = true;
+                self.revalidating_in_background = true;
+                self.start_full_probe(probe_ctx, live_fingerprint, main_view, true, cx);
+            }
+            NetworkTestCacheFreshness::Empty => {
+                self.revalidating_in_background = false;
+                self.start_full_probe(probe_ctx, live_fingerprint, main_view, false, cx);
+            }
+        }
+        freshness
+    }
+
+    fn maybe_commit_full_probe_cache(
+        &mut self,
+        expected_bulk_gen: u64,
+        main_view: &WeakEntity<MainView>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.bulk_gen != expected_bulk_gen || self.is_probing_all() {
+            return;
+        }
+        let Some(fingerprint) = self.in_flight_bulk_fingerprint.take() else {
+            return;
+        };
+        let now_ms = current_unix_ms();
+        let snapshot = self.build_cache_snapshot(fingerprint.clone(), now_ms);
+        self.cache_updated_at_ms = Some(now_ms);
+        self.cache_fingerprint = Some(fingerprint);
+        self.revalidating_in_background = false;
+        if let Some(view) = main_view.upgrade() {
+            let boxed = Box::new(snapshot);
+            cx.defer(move |cx| {
+                view.update(cx, |view, cx| {
+                    view.dispatch(UiAction::SaveNetworkTestCache(boxed), cx);
+                });
+            });
+        }
+    }
+
+    fn maybe_commit_ip_probe_cache(
+        &mut self,
+        expected_ip_gen: u64,
+        main_view: &WeakEntity<MainView>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ip_probe_gen != expected_ip_gen
+            || self.direct_probing
+            || self.proxy_probing
+            || self.is_probing_all()
+            || !self.has_initial_probed
+        {
+            return;
+        }
+        let Some(fingerprint) = self.in_flight_ip_fingerprint.take() else {
+            return;
+        };
+        let now_ms = current_unix_ms();
+        let snapshot = self.build_cache_snapshot(fingerprint.clone(), now_ms);
+        self.cache_updated_at_ms = Some(now_ms);
+        self.cache_fingerprint = Some(fingerprint);
+        if let Some(view) = main_view.upgrade() {
+            let boxed = Box::new(snapshot);
+            cx.defer(move |cx| {
+                view.update(cx, |view, cx| {
+                    view.dispatch(UiAction::SaveNetworkTestCache(boxed), cx);
+                });
+            });
+        }
     }
 
     pub fn is_probing_all(&self) -> bool {
@@ -240,6 +402,9 @@ impl TestPageState {
         self.multi_probing = false;
         self.batch_sites_probing = false;
         self.route_probing = false;
+        self.revalidating_in_background = false;
+        self.in_flight_bulk_fingerprint = None;
+        self.in_flight_ip_fingerprint = None;
         self.in_flight_sites.clear();
     }
 
@@ -273,7 +438,13 @@ impl TestPageState {
         }
     }
 
-    pub fn sync_with_ui_state(&mut self, ui_state: &crate::ui::UiState, cx: &mut Context<Self>) {
+    pub fn sync_with_ui_state(
+        &mut self,
+        ui_state: &crate::ui::UiState,
+        probe_ctx: TestProbeContext,
+        main_view: WeakEntity<MainView>,
+        cx: &mut Context<Self>,
+    ) {
         let proxy_selections: Vec<(String, Option<String>)> = ui_state
             .proxies
             .groups
@@ -281,7 +452,11 @@ impl TestPageState {
             .map(|group| (group.name.clone(), group.selected.clone()))
             .collect();
         let proxy_url = resolve_local_proxy_url(ui_state.runtime_settings.as_ref());
+        let entered_test_page =
+            self.last_seen_page != Some(Page::Test) && ui_state.page == Page::Test;
+        self.last_seen_page = Some(ui_state.page);
 
+        let mut changed = false;
         if !self.synced_once {
             self.synced_once = true;
             self.synced_profile = ui_state.selected_profile.clone();
@@ -291,47 +466,103 @@ impl TestPageState {
             self.synced_proxy_revision = ui_state.proxy_revision;
             self.synced_proxy_url = proxy_url;
             self.refresh_route_labels(&ui_state.rules, &ui_state.proxies, ui_state.mode);
-            return;
+        } else {
+            let profile_changed =
+                self.synced_profile.is_some() && self.synced_profile != ui_state.selected_profile;
+            let mode_changed = self.synced_mode.is_some() && self.synced_mode != ui_state.mode;
+            let proxy_selection_changed = !self.synced_proxy_selections.is_empty()
+                && !proxy_selections.is_empty()
+                && self.synced_proxy_selections != proxy_selections;
+            let proxy_url_changed =
+                self.synced_proxy_url.is_some() && self.synced_proxy_url != proxy_url;
+
+            let should_invalidate =
+                profile_changed || mode_changed || proxy_selection_changed || proxy_url_changed;
+            let rules_or_proxies_changed = self.synced_rules_revision != ui_state.rules_revision
+                || self.synced_proxy_revision != ui_state.proxy_revision
+                || self.synced_mode != ui_state.mode
+                || self.synced_proxy_selections != proxy_selections;
+
+            self.synced_profile = ui_state.selected_profile.clone();
+            self.synced_mode = ui_state.mode;
+            self.synced_proxy_selections = proxy_selections;
+            self.synced_rules_revision = ui_state.rules_revision;
+            self.synced_proxy_revision = ui_state.proxy_revision;
+            self.synced_proxy_url = proxy_url;
+
+            if should_invalidate {
+                self.invalidate_in_flight_probes();
+                changed = true;
+            }
+            if rules_or_proxies_changed {
+                self.refresh_route_labels(&ui_state.rules, &ui_state.proxies, ui_state.mode);
+                changed = true;
+            }
         }
 
-        let profile_changed =
-            self.synced_profile.is_some() && self.synced_profile != ui_state.selected_profile;
-        let mode_changed = self.synced_mode.is_some() && self.synced_mode != ui_state.mode;
-        let proxy_selection_changed = !self.synced_proxy_selections.is_empty()
-            && !proxy_selections.is_empty()
-            && self.synced_proxy_selections != proxy_selections;
-        let proxy_url_changed =
-            self.synced_proxy_url.is_some() && self.synced_proxy_url != proxy_url;
-
-        let should_invalidate =
-            profile_changed || mode_changed || proxy_selection_changed || proxy_url_changed;
-        let rules_or_proxies_changed = self.synced_rules_revision != ui_state.rules_revision
-            || self.synced_proxy_revision != ui_state.proxy_revision
-            || self.synced_mode != ui_state.mode
-            || self.synced_proxy_selections != proxy_selections;
-
-        self.synced_profile = ui_state.selected_profile.clone();
-        self.synced_mode = ui_state.mode;
-        self.synced_proxy_selections = proxy_selections;
-        self.synced_rules_revision = ui_state.rules_revision;
-        self.synced_proxy_revision = ui_state.proxy_revision;
-        self.synced_proxy_url = proxy_url;
-
-        let mut changed = false;
-        if should_invalidate {
-            self.invalidate_in_flight_probes();
-            changed = true;
+        if self.synced_cache_revision != ui_state.network_test_cache_revision {
+            self.synced_cache_revision = ui_state.network_test_cache_revision;
+            if self.awaiting_daemon_cache {
+                let live_fp = build_live_cache_fingerprint(ui_state, &self.ip_provider);
+                let cached = ui_state
+                    .network_test_cache
+                    .as_ref()
+                    .and_then(|opt| opt.as_ref());
+                self.apply_daemon_cache_snapshot(
+                    cached,
+                    live_fp,
+                    current_unix_ms(),
+                    probe_ctx,
+                    main_view,
+                    cx,
+                );
+                return;
+            }
         }
-        if rules_or_proxies_changed {
-            self.refresh_route_labels(&ui_state.rules, &ui_state.proxies, ui_state.mode);
-            changed = true;
+
+        if entered_test_page
+            && self.auto_probe_on_enter
+            && self.has_initial_probed
+            && !self.is_probing_all()
+            && !self.awaiting_daemon_cache
+        {
+            let live_fp = build_live_cache_fingerprint(ui_state, &self.ip_provider);
+            let cached_local = self
+                .cache_updated_at_ms
+                .zip(self.cache_fingerprint.clone())
+                .map(|(updated_at_ms, fingerprint)| {
+                    self.build_cache_snapshot(fingerprint, updated_at_ms)
+                });
+            let freshness = NetworkTestCacheSnapshot::evaluate_freshness(
+                cached_local.as_ref(),
+                &live_fp,
+                current_unix_ms(),
+                NETWORK_TEST_CACHE_TTL_MS,
+            );
+            if !matches!(freshness, NetworkTestCacheFreshness::Fresh { .. }) {
+                let silent = matches!(
+                    freshness,
+                    NetworkTestCacheFreshness::StaleWhileRevalidate { .. }
+                );
+                self.revalidating_in_background = silent;
+                self.start_full_probe(probe_ctx, live_fp, main_view, silent, cx);
+                return;
+            }
         }
+
         if changed {
             cx.notify();
         }
     }
 
-    pub fn start_full_probe(&mut self, probe_ctx: TestProbeContext, cx: &mut Context<Self>) {
+    pub fn start_full_probe(
+        &mut self,
+        probe_ctx: TestProbeContext,
+        fingerprint: NetworkTestCacheFingerprint,
+        main_view: WeakEntity<MainView>,
+        silent_background: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_probing_all() {
             return;
         }
@@ -343,6 +574,9 @@ impl TestPageState {
             mode,
         } = probe_ctx;
         self.has_initial_probed = true;
+        self.revalidating_in_background = silent_background;
+        self.in_flight_bulk_fingerprint = Some(fingerprint);
+        self.in_flight_ip_fingerprint = None;
         self.bulk_gen = self.bulk_gen.wrapping_add(1);
         let bulk_gen = self.bulk_gen;
         self.ip_probe_gen = self.ip_probe_gen.wrapping_add(1);
@@ -369,6 +603,7 @@ impl TestPageState {
         cx.notify();
 
         let direct_provider = provider.clone();
+        let main_view_for_direct = main_view.clone();
         let direct_task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -382,12 +617,14 @@ impl TestPageState {
                 }
                 state.direct_outbound = Some(result);
                 state.direct_probing = false;
+                state.maybe_commit_full_probe_cache(bulk_gen, &main_view_for_direct, cx);
                 cx.notify();
             });
         });
 
         let proxy_url_for_ip = proxy_url.clone();
         let proxy_provider = provider;
+        let main_view_for_proxy = main_view.clone();
         let proxy_task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -405,6 +642,7 @@ impl TestPageState {
                 }
                 state.proxy_outbound = Some(result);
                 state.proxy_probing = false;
+                state.maybe_commit_full_probe_cache(bulk_gen, &main_view_for_proxy, cx);
                 cx.notify();
             });
         });
@@ -412,6 +650,7 @@ impl TestPageState {
         let proxy_url_for_multi = proxy_url.clone();
         let rules_for_multi = rules.clone();
         let proxies_for_multi = Arc::clone(&proxies);
+        let main_view_for_multi = main_view.clone();
         let multi_task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -431,6 +670,7 @@ impl TestPageState {
                 }
                 state.multi_sources = result;
                 state.multi_probing = false;
+                state.maybe_commit_full_probe_cache(bulk_gen, &main_view_for_multi, cx);
                 cx.notify();
             });
         });
@@ -467,6 +707,7 @@ impl TestPageState {
             bg.await;
             let _ = this.update(cx, |state, cx| {
                 if state.finish_bulk_batch_if_current(bulk_gen, &batch_site_gens) {
+                    state.maybe_commit_full_probe_cache(bulk_gen, &main_view, cx);
                     cx.notify();
                 }
             });
@@ -476,7 +717,13 @@ impl TestPageState {
         self.probe_tasks = vec![multi_task, sites_task];
     }
 
-    pub fn start_outbound_ip_probe(&mut self, probe_ctx: TestProbeContext, cx: &mut Context<Self>) {
+    pub fn start_outbound_ip_probe(
+        &mut self,
+        probe_ctx: TestProbeContext,
+        fingerprint: NetworkTestCacheFingerprint,
+        main_view: WeakEntity<MainView>,
+        cx: &mut Context<Self>,
+    ) {
         let TestProbeContext {
             proxy_url,
             core_running,
@@ -484,6 +731,7 @@ impl TestPageState {
         } = probe_ctx;
         self.ip_probe_gen = self.ip_probe_gen.wrapping_add(1);
         let ip_gen = self.ip_probe_gen;
+        self.in_flight_ip_fingerprint = Some(fingerprint);
         let provider = self.ip_provider.clone();
         self.ip_probe_tasks.clear();
         self.direct_outbound = None;
@@ -493,6 +741,7 @@ impl TestPageState {
         cx.notify();
 
         let direct_provider = provider.clone();
+        let main_view_for_direct = main_view.clone();
         let direct_task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -506,6 +755,7 @@ impl TestPageState {
                 }
                 state.direct_outbound = Some(result);
                 state.direct_probing = false;
+                state.maybe_commit_ip_probe_cache(ip_gen, &main_view_for_direct, cx);
                 cx.notify();
             });
         });
@@ -528,6 +778,7 @@ impl TestPageState {
                 }
                 state.proxy_outbound = Some(result);
                 state.proxy_probing = false;
+                state.maybe_commit_ip_probe_cache(ip_gen, &main_view, cx);
                 cx.notify();
             });
         });
@@ -664,6 +915,58 @@ fn collect_known_connections(view: &MainView, cx: &App) -> Vec<Connection> {
     connections
 }
 
+fn current_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+pub(crate) fn build_live_cache_fingerprint(
+    ui_state: &crate::ui::UiState,
+    ip_provider: &IpProviderSettings,
+) -> NetworkTestCacheFingerprint {
+    let profile_id = ui_state
+        .selected_profile
+        .as_ref()
+        .map(|id| id.as_str().to_owned());
+    let primary_node = active_proxy_node_label(&ui_state.proxies, ui_state.mode);
+    let network_key = ui_state
+        .application_settings
+        .as_ref()
+        .map(|snap| snap.network_scene_status.context.display_label())
+        .unwrap_or_default();
+    NetworkTestCacheFingerprint::build(
+        profile_id.as_deref(),
+        ui_state.mode,
+        primary_node.as_deref(),
+        &network_key,
+        ip_provider,
+    )
+}
+
+pub(crate) fn format_cache_age_label(updated_at_ms: i64, now_ms: i64, lang: Lang) -> String {
+    let age_ms = now_ms.saturating_sub(updated_at_ms).max(0);
+    let mins = age_ms / 60_000;
+    if mins < 1 {
+        tr(lang, "test.cache.just_now").to_owned()
+    } else if mins < 60 {
+        i18n::fmt(
+            lang,
+            "test.cache.minutes_ago",
+            &[("minutes", &mins.to_string())],
+        )
+    } else {
+        let hours = mins / 60;
+        i18n::fmt(
+            lang,
+            "test.cache.hours_ago",
+            &[("hours", &hours.to_string())],
+        )
+    }
+}
+
 impl MainView {
     fn test_probe_context(&self) -> TestProbeContext {
         TestProbeContext {
@@ -676,24 +979,95 @@ impl MainView {
     }
 
     pub(crate) fn sync_test_page(&self, cx: &mut Context<Self>) {
-        self.test_page
-            .update(cx, |page, cx| page.sync_with_ui_state(&self.state, cx));
+        let probe_ctx = self.test_probe_context();
+        let main_view = cx.entity().downgrade();
+        self.test_page.update(cx, |page, cx| {
+            page.sync_with_ui_state(&self.state, probe_ctx, main_view, cx);
+        });
     }
 
     pub(crate) fn trigger_test_page_full_probe(&mut self, cx: &mut Context<Self>) {
         self.sync_test_page(cx);
+        let should_check_cache = {
+            let page = self.test_page.read(cx);
+            !page.cache_checked
+                && !page.has_initial_probed
+                && !page.awaiting_daemon_cache
+                && self.state.connection_notice.is_none()
+        };
+        if should_check_cache {
+            if let Some(cached_opt) = self.state.network_test_cache.clone() {
+                let probe_ctx = self.test_probe_context();
+                let main_view = cx.entity().downgrade();
+                self.test_page.update(cx, |page, cx| {
+                    let live_fp = build_live_cache_fingerprint(&self.state, &page.ip_provider);
+                    page.synced_cache_revision = self.state.network_test_cache_revision;
+                    page.apply_daemon_cache_snapshot(
+                        cached_opt.as_ref(),
+                        live_fp,
+                        current_unix_ms(),
+                        probe_ctx,
+                        main_view,
+                        cx,
+                    );
+                });
+                return;
+            }
+            self.test_page.update(cx, |page, cx| {
+                page.awaiting_daemon_cache = true;
+                cx.notify();
+            });
+            self.dispatch(UiAction::LoadNetworkTestCache, cx);
+            return;
+        }
+        self.force_test_page_full_probe(cx);
+    }
+
+    pub(crate) fn force_test_page_full_probe(&mut self, cx: &mut Context<Self>) {
+        self.sync_test_page(cx);
         let probe_ctx = self.test_probe_context();
+        let main_view = cx.entity().downgrade();
         self.test_page.update(cx, |page, cx| {
-            page.start_full_probe(probe_ctx, cx);
+            page.awaiting_daemon_cache = false;
+            page.cache_checked = true;
+            let live_fp = build_live_cache_fingerprint(&self.state, &page.ip_provider);
+            page.start_full_probe(probe_ctx, live_fp, main_view, false, cx);
         });
     }
 
     pub(crate) fn trigger_test_page_outbound_ip_probe(&mut self, cx: &mut Context<Self>) {
         self.sync_test_page(cx);
         let probe_ctx = self.test_probe_context();
+        let main_view = cx.entity().downgrade();
         self.test_page.update(cx, |page, cx| {
-            page.start_outbound_ip_probe(probe_ctx, cx);
+            let live_fp = build_live_cache_fingerprint(&self.state, &page.ip_provider);
+            page.start_outbound_ip_probe(probe_ctx, live_fp, main_view, cx);
         });
+    }
+
+    pub(crate) fn jump_to_route_probe_for_site(
+        &mut self,
+        raw_target: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = raw_target.trim();
+        if target.is_empty() {
+            return;
+        }
+        let probe_input = self.test_page.read(cx).probe_input.clone();
+        probe_input.update(cx, |input, cx| {
+            input.set_value(target.to_owned(), window, cx);
+        });
+        self.test_page.update(cx, |page, cx| {
+            page.active_tab = TestTab::RouteProbe;
+            page.hovered_site_id = None;
+            page.route_gen = page.route_gen.wrapping_add(1);
+            page.route_probing = false;
+            page.route_probe_task = None;
+            cx.notify();
+        });
+        self.run_test_page_route_probe(cx);
     }
 
     pub(crate) fn select_ip_provider_preset(
@@ -1321,6 +1695,23 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
                 }))
         }));
 
+    let cache_pill = if snapshot.revalidating_in_background && probing {
+        Some(
+            neutral_pill(tr(lang, "test.cache.refreshing"), cx)
+                .debug_selector(|| "test-cache-badge".into()),
+        )
+    } else if !probing {
+        snapshot.cache_updated_at_ms.map(|updated_at_ms| {
+            neutral_pill(
+                format_cache_age_label(updated_at_ms, current_unix_ms(), lang),
+                cx,
+            )
+            .debug_selector(|| "test-cache-badge".into())
+        })
+    } else {
+        None
+    };
+
     let retest_btn = if probing {
         Button::new("test-retest-all")
             .debug_selector(|| "test-retest-all".into())
@@ -1338,7 +1729,7 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                 .primary()
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.trigger_test_page_full_probe(cx);
+                    this.force_test_page_full_probe(cx);
                 })),
             view.kubai_icons.clone(),
             KubaiIconSlot::Toolbar(ToolbarIconSlot::TestRetestAll),
@@ -1353,6 +1744,7 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
 
     let header = PageHeader::new(tr(lang, "test.title"))
         .title_suffix(tabs)
+        .when_some(cache_pill, |header, pill| header.child(pill))
         .child(retest_btn);
 
     full_bleed_topbar("test-topbar", hairline)
@@ -2450,7 +2842,16 @@ fn builtin_site_brand(site_id: &str, cx: &App) -> Option<(&'static str, Hsla, Hs
             Hsla::from(rgb(if dark { 0x34d399 } else { 0x10a37f })),
             false,
         ),
-        "builtin-wikipedia" => ("icons/sites/wikipedia.svg", cx.theme().foreground, true),
+        "builtin-claude" => (
+            "icons/sites/claude.svg",
+            Hsla::from(rgb(if dark { 0xe58e6b } else { 0xd97757 })),
+            false,
+        ),
+        "builtin-meta" => (
+            "icons/sites/meta.svg",
+            Hsla::from(rgb(if dark { 0x3b82f6 } else { 0x0668e1 })),
+            false,
+        ),
         _ => return None,
     };
     let badge_bg = if mono {
@@ -2735,6 +3136,7 @@ fn render_site_cell(
                 .disabled(probing)
                 .tooltip(tr(lang, "test.sites.retest"))
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
                     this.trigger_test_page_single_site(site_for_retest.clone(), cx);
                 })),
         );
@@ -2750,6 +3152,7 @@ fn render_site_cell(
                     .text_color(cx.theme().danger)
                     .tooltip(tr(lang, "test.sites.remove"))
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
                         this.remove_custom_test_site(
                             site_id_for_del.clone(),
                             site_name_for_del.clone(),
@@ -2762,6 +3165,9 @@ fn render_site_cell(
     }
 
     let cell_id = SharedString::from(format!("test-site-cell-{}", site.id));
+    let cell_selector = format!("test-site-cell-{}", site.id);
+    let probe_target = host.clone();
+    let click_probe_tip = tr(lang, "test.sites.click_to_probe").to_owned();
     let name_id = SharedString::from(format!("test-site-name-{}", site.id));
     let site_id_for_badge = site.id.clone();
     let site_id_for_node = site.id.clone();
@@ -2835,12 +3241,18 @@ fn render_site_cell(
 
     v_flex()
         .id(cell_id)
+        .debug_selector(move || cell_selector.clone())
         .size_full()
         .min_w_0()
         .px(px(15.))
         .py(px(12.))
         .gap(px(8.))
+        .cursor_pointer()
         .hover(|style| style.bg(cx.theme().list_hover))
+        .tooltip(move |window, cx| Tooltip::new(click_probe_tip.clone()).build(window, cx))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.jump_to_route_probe_for_site(&probe_target, window, cx);
+        }))
         .on_hover(cx.listener(move |this, hovered, _, cx| {
             let id = site_id_for_hover.clone();
             this.test_page.update(cx, |page, cx| {
@@ -3166,7 +3578,6 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         use crate::domain::ProxyGroup;
-        use crate::ui::Page;
         use gpui_kit::component::Root;
         use std::{cell::RefCell, rc::Rc, sync::mpsc};
 
@@ -3387,7 +3798,8 @@ mod tests {
             "test-site-brand-icon-builtin-youtube",
             "test-site-brand-icon-builtin-apple",
             "test-site-brand-icon-builtin-openai",
-            "test-site-brand-icon-builtin-wikipedia",
+            "test-site-brand-icon-builtin-claude",
+            "test-site-brand-icon-builtin-meta",
         ] {
             assert!(
                 cx.debug_bounds(selector).is_some(),
@@ -3415,7 +3827,7 @@ mod tests {
         assert!(cx.debug_bounds("test-multi-route-badge-1").is_some());
         assert!(cx.debug_bounds("test-multi-route-badge-2").is_none());
 
-        // 4-column site grid alignment: row 0 (4 cards) and row 1 (3 cards + 1 empty pad) align column-for-column.
+        // 4-column site grid alignment: row 0 (4 cards) and row 1 (4 cards) form a full 2x4 grid.
         let grid = cx.debug_bounds("test-sites-grid").unwrap();
         let slot_pairs = [
             ("test-site-slot-0-0", "test-site-slot-1-0"),
@@ -3456,7 +3868,6 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         use crate::domain::ConnectionSnapshot;
-        use crate::ui::Page;
         use gpui_kit::component::Root;
         use std::{cell::RefCell, rc::Rc, sync::mpsc};
 
@@ -3538,5 +3949,352 @@ mod tests {
         assert!(cx.debug_bounds("test-route-probe-row-rule").is_some());
         assert!(cx.debug_bounds("test-route-probe-row-chain").is_some());
         assert!(cx.debug_bounds("test-route-probe-row-status").is_some());
+    }
+
+    #[gpui_kit::test]
+    fn daemon_cache_fresh_skips_reprobe_and_stale_or_changed_revalidates_in_background(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::domain::{
+            ApplicationSettings, ApplicationSettingsSnapshot, NetworkContext, NetworkSceneStatus,
+            ProxyGroup,
+        };
+        use gpui_kit::component::Root;
+        use std::{cell::RefCell, rc::Rc, sync::mpsc};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (tx, _rx) = mpsc::sync_channel(32);
+        let holder = Rc::new(RefCell::new(None));
+        let copy = holder.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| MainView::new(tx, window, cx));
+            *copy.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = holder.borrow().clone().unwrap();
+        let test_page = cx.update(|_, cx| view.read(cx).test_page.clone());
+        cx.simulate_resize(size(px(1200.), px(800.)));
+
+        let now_ms = current_unix_ms();
+        let mut gh = SiteProbeResult::new("builtin-github");
+        gh.record_probe(Some(58), true, None, SiteRouteKind::Proxy, "SG-01".into());
+        let base_fp = NetworkTestCacheFingerprint::build(
+            Some("daily"),
+            Some(RunMode::Rule),
+            Some("SG-01"),
+            "Wi-Fi · Office",
+            &IpProviderSettings::default(),
+        );
+        let fresh_snapshot = NetworkTestCacheSnapshot {
+            fingerprint: base_fp.clone(),
+            updated_at_ms: now_ms - 120_000,
+            direct: OutboundIpPair {
+                ipv4: Some(IpEndpointInfo {
+                    ip: "203.0.113.20".into(),
+                    country_code: Some("CN".into()),
+                    city: Some("Shanghai".into()),
+                    latency_ms: Some(25),
+                    ..IpEndpointInfo::default()
+                }),
+                ..OutboundIpPair::default()
+            },
+            proxy: OutboundIpPair {
+                ipv4: Some(IpEndpointInfo {
+                    ip: "198.51.100.20".into(),
+                    country_code: Some("SG".into()),
+                    city: Some("Singapore".into()),
+                    latency_ms: Some(72),
+                    ..IpEndpointInfo::default()
+                }),
+                ..OutboundIpPair::default()
+            },
+            multi_source: Vec::new(),
+            sites: vec![gh],
+        };
+
+        // 1. Fresh cache (< 5 min, same fingerprint): hydrates immediately, skips auto-reprobe, shows cache pill.
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.state.selected_profile = Some(ProfileId::parse("daily").unwrap());
+                v.state.mode = Some(RunMode::Rule);
+                v.state.proxies = Arc::new(ProxySnapshot {
+                    groups: vec![ProxyGroup {
+                        name: "Proxy".into(),
+                        kind: "Selector".into(),
+                        selected: Some("SG-01".into()),
+                        members: vec!["SG-01".into(), "JP-01".into()],
+                    }],
+                    proxies: Default::default(),
+                });
+                v.state.application_settings = Some(ApplicationSettingsSnapshot {
+                    settings: ApplicationSettings::default(),
+                    data_directory: "/tmp/verge-test-cache".into(),
+                    app_version: None,
+                    network_scene_status: NetworkSceneStatus {
+                        context: NetworkContext {
+                            primary_service: Some("Wi-Fi".into()),
+                            primary_interface: Some("en0".into()),
+                            wifi_ssid: Some("Office".into()),
+                        },
+                        ..NetworkSceneStatus::default()
+                    },
+                });
+                v.navigate(Page::Test, cx);
+                let probe_ctx = v.test_probe_context();
+                let main_view = cx.entity().downgrade();
+                let state_ref = &v.state;
+                v.test_page.update(cx, |page, cx| {
+                    let live_fp = build_live_cache_fingerprint(state_ref, &page.ip_provider);
+                    assert_eq!(live_fp, base_fp);
+                    let freshness = page.apply_daemon_cache_snapshot(
+                        Some(&fresh_snapshot),
+                        live_fp,
+                        now_ms,
+                        probe_ctx,
+                        main_view,
+                        cx,
+                    );
+                    assert!(matches!(freshness, NetworkTestCacheFreshness::Fresh { .. }));
+                    assert!(!page.is_probing_all());
+                    assert!(!page.revalidating_in_background);
+                    assert_eq!(
+                        page.direct_outbound
+                            .as_ref()
+                            .and_then(|pair| pair.ipv4.as_ref())
+                            .map(|ep| ep.ip.as_str()),
+                        Some("203.0.113.20")
+                    );
+                    assert_eq!(
+                        page.site_results
+                            .get("builtin-github")
+                            .and_then(|res| res.latest_ms),
+                        Some(58)
+                    );
+                });
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("test-cache-badge").is_some(),
+            "fresh daemon cache must display subtle cache timestamp pill"
+        );
+
+        // 2. Stale cache (>= 5 min) or fingerprint change: keeps cached data visible while revalidating in background.
+        let stale_snapshot = NetworkTestCacheSnapshot {
+            updated_at_ms: now_ms - NETWORK_TEST_CACHE_TTL_MS - 1_000,
+            ..fresh_snapshot.clone()
+        };
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                let probe_ctx = v.test_probe_context();
+                let main_view = cx.entity().downgrade();
+                let state_ref = &v.state;
+                v.test_page.update(cx, |page, cx| {
+                    let live_fp = build_live_cache_fingerprint(state_ref, &page.ip_provider);
+                    let freshness = page.apply_daemon_cache_snapshot(
+                        Some(&stale_snapshot),
+                        live_fp,
+                        now_ms,
+                        probe_ctx,
+                        main_view,
+                        cx,
+                    );
+                    assert_eq!(
+                        freshness,
+                        NetworkTestCacheFreshness::StaleWhileRevalidate {
+                            age_ms: NETWORK_TEST_CACHE_TTL_MS + 1_000,
+                            fingerprint_changed: false,
+                        }
+                    );
+                    assert!(page.revalidating_in_background);
+                    assert!(page.is_probing_all());
+                    assert_eq!(
+                        page.direct_outbound
+                            .as_ref()
+                            .and_then(|pair| pair.ipv4.as_ref())
+                            .map(|ep| ep.ip.as_str()),
+                        Some("203.0.113.20"),
+                        "stale-while-revalidate must keep previous cached IP visible without blank flash"
+                    );
+                    page.invalidate_in_flight_probes();
+                });
+            });
+        });
+
+        // 3. Fingerprint changed (node switched from SG-01 to JP-01) within TTL triggers stale-while-revalidate.
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.state.proxies = Arc::new(ProxySnapshot {
+                    groups: vec![ProxyGroup {
+                        name: "Proxy".into(),
+                        kind: "Selector".into(),
+                        selected: Some("JP-01".into()),
+                        members: vec!["SG-01".into(), "JP-01".into()],
+                    }],
+                    proxies: Default::default(),
+                });
+                let probe_ctx = v.test_probe_context();
+                let main_view = cx.entity().downgrade();
+                let state_ref = &v.state;
+                v.test_page.update(cx, |page, cx| {
+                    let live_fp = build_live_cache_fingerprint(state_ref, &page.ip_provider);
+                    let freshness = page.apply_daemon_cache_snapshot(
+                        Some(&fresh_snapshot),
+                        live_fp,
+                        now_ms,
+                        probe_ctx,
+                        main_view,
+                        cx,
+                    );
+                    assert_eq!(
+                        freshness,
+                        NetworkTestCacheFreshness::StaleWhileRevalidate {
+                            age_ms: 120_000,
+                            fingerprint_changed: true,
+                        }
+                    );
+                    assert!(page.revalidating_in_background);
+                    assert!(page.is_probing_all());
+                    page.invalidate_in_flight_probes();
+                });
+            });
+        });
+
+        // 4. Empty cache starts a normal full probe (not background revalidation).
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                let probe_ctx = v.test_probe_context();
+                let main_view = cx.entity().downgrade();
+                let state_ref = &v.state;
+                v.test_page.update(cx, |page, cx| {
+                    let live_fp = build_live_cache_fingerprint(state_ref, &page.ip_provider);
+                    let freshness = page.apply_daemon_cache_snapshot(
+                        None, live_fp, now_ms, probe_ctx, main_view, cx,
+                    );
+                    assert_eq!(freshness, NetworkTestCacheFreshness::Empty);
+                    assert!(!page.revalidating_in_background);
+                    assert!(page.is_probing_all());
+                    page.invalidate_in_flight_probes();
+                });
+            });
+        });
+
+        // Keep test_page referenced cleanly.
+        assert!(cx.read_entity(&test_page, |page, _| page.cache_checked));
+    }
+
+    #[gpui_kit::test]
+    fn clicking_site_card_jumps_to_route_probe_populates_host_and_runs_probe(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::domain::ProxyGroup;
+        use gpui_kit::component::Root;
+        use std::{cell::RefCell, rc::Rc, sync::mpsc};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (tx, _rx) = mpsc::sync_channel(32);
+        let holder = Rc::new(RefCell::new(None));
+        let copy = holder.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| MainView::new(tx, window, cx));
+            *copy.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = holder.borrow().clone().unwrap();
+        let test_page = cx.update(|_, cx| view.read(cx).test_page.clone());
+        cx.simulate_resize(size(px(1200.), px(800.)));
+
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.state.mode = Some(RunMode::Rule);
+                v.state.rules = vec![
+                    RuleEntry {
+                        kind: "DOMAIN-SUFFIX".into(),
+                        payload: "github.com".into(),
+                        proxy: "Proxy".into(),
+                        size: -1,
+                    },
+                    RuleEntry {
+                        kind: "DOMAIN-SUFFIX".into(),
+                        payload: "claude.ai".into(),
+                        proxy: "Proxy".into(),
+                        size: -1,
+                    },
+                    RuleEntry {
+                        kind: "MATCH".into(),
+                        payload: String::new(),
+                        proxy: "DIRECT".into(),
+                        size: -1,
+                    },
+                ];
+                v.state.proxies = Arc::new(ProxySnapshot {
+                    groups: vec![ProxyGroup {
+                        name: "Proxy".into(),
+                        kind: "Selector".into(),
+                        selected: Some("SG-01".into()),
+                        members: vec!["SG-01".into()],
+                    }],
+                    proxies: Default::default(),
+                });
+                v.navigate(Page::Test, cx);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+
+        // Click GitHub site card -> switches to Route Probe tab, fills "github.com", runs probe_route.
+        let github_card = cx
+            .debug_bounds("test-site-cell-builtin-github")
+            .expect("GitHub site card must mount");
+        cx.simulate_click(github_card.center(), Modifiers::default());
+        cx.run_until_parked();
+
+        let (active_tab, input_val, probe_result) = cx.read_entity(&test_page, |page, cx| {
+            (
+                page.active_tab,
+                page.probe_input.read(cx).value().to_string(),
+                page.route_probe_result.clone(),
+            )
+        });
+        assert_eq!(active_tab, TestTab::RouteProbe);
+        assert_eq!(input_val, "github.com");
+        let res = probe_result.expect("clicking site card must trigger route probe immediately");
+        assert_eq!(res.target, "github.com");
+        assert_eq!(res.route_kind, SiteRouteKind::Proxy);
+        assert_eq!(res.matched_rule, "DOMAIN-SUFFIX, github.com (#1)");
+
+        // Switch back to Overview and click the new Claude card -> fills "claude.ai" and runs probe_route.
+        let overview_tab = cx
+            .debug_bounds("test-tab-overview")
+            .expect("Overview tab button must mount");
+        cx.simulate_click(overview_tab.center(), Modifiers::default());
+        cx.run_until_parked();
+
+        let claude_card = cx
+            .debug_bounds("test-site-cell-builtin-claude")
+            .expect("Claude site card must mount");
+        cx.simulate_click(claude_card.center(), Modifiers::default());
+        cx.run_until_parked();
+
+        let (active_tab, input_val, probe_result) = cx.read_entity(&test_page, |page, cx| {
+            (
+                page.active_tab,
+                page.probe_input.read(cx).value().to_string(),
+                page.route_probe_result.clone(),
+            )
+        });
+        assert_eq!(active_tab, TestTab::RouteProbe);
+        assert_eq!(input_val, "claude.ai");
+        let res = probe_result.expect("clicking Claude card must trigger route probe immediately");
+        assert_eq!(res.target, "claude.ai");
+        assert_eq!(res.route_kind, SiteRouteKind::Proxy);
+        assert_eq!(res.matched_rule, "DOMAIN-SUFFIX, claude.ai (#2)");
     }
 }

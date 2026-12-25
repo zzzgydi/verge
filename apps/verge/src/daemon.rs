@@ -25,8 +25,9 @@ use crate::config::{
 use crate::domain::{
     AppCommand, AppCommandOutput, AppCommandResult, AppError, ApplicationSettings,
     ApplicationSettingsSnapshot, ClosedConnectionEntry, Connection, ConnectionSnapshot, ErrorCode,
-    LogEvent, Profile, RealtimeEvent, RuntimeCommand, RuntimeCommandOutput, RuntimeSettings,
-    SystemProxyCommand, SystemProxyCommandResult, TrafficEvent,
+    LogEvent, NetworkTestCacheSnapshot, Profile, RealtimeEvent, RuntimeCommand,
+    RuntimeCommandOutput, RuntimeSettings, SystemProxyCommand, SystemProxyCommandResult,
+    TrafficEvent,
 };
 use crate::ipc::{
     ClientMessage, InitialSnapshot, IpcServer, IpcServerEvent, PROTOCOL_VERSION, ServerError,
@@ -313,6 +314,8 @@ struct Backend {
     last_active_connections: Vec<Connection>,
     /// 后台维护的近期已关闭连接滑动窗口（最新在前，上限 150 条）。
     closed_connections: std::collections::VecDeque<ClosedConnectionEntry>,
+    /// 测试页（IP 与站点连通性）在守护进程内持有的智能缓存快照，关闭/重开 GUI 窗口后仍保留。
+    network_test_cache: Option<NetworkTestCacheSnapshot>,
     /// 全局快捷键注册同步请求通道（守护主线程消费；测试中 None 表示未接线）。
     hotkey_sync: Option<Sender<Option<String>>>,
     /// 应用自身运行事件的有界缓冲（引擎状态、IPC、错误等），
@@ -427,6 +430,7 @@ impl Backend {
             traffic_total_down: 0,
             last_active_connections: Vec::new(),
             closed_connections: std::collections::VecDeque::with_capacity(CLOSED_CONNECTIONS_CAP),
+            network_test_cache: None,
             hotkey_sync: None,
             app_log_buffer: std::collections::VecDeque::new(),
             recent_logs: std::collections::VecDeque::new(),
@@ -756,7 +760,10 @@ impl Backend {
             && request.risk() != crate::domain::CommandRisk::ReadOnly
             && !matches!(
                 request,
-                UiRequest::Optimization(_) | UiRequest::Profile(AppCommand::QuitApplication)
+                UiRequest::Optimization(_)
+                    | UiRequest::Profile(
+                        AppCommand::QuitApplication | AppCommand::SaveNetworkTestCache { .. }
+                    )
             )
         {
             return failed_response(
@@ -765,7 +772,11 @@ impl Backend {
             );
         }
         if request.risk() != crate::domain::CommandRisk::ReadOnly
-            && !matches!(request, UiRequest::Optimization(_))
+            && !matches!(
+                request,
+                UiRequest::Optimization(_)
+                    | UiRequest::Profile(AppCommand::SaveNetworkTestCache { .. })
+            )
         {
             self.optimization.invalidate();
         }
@@ -1226,6 +1237,21 @@ impl Backend {
                 return Ok(AppCommandResult {
                     output: AppCommandOutput::RecentLogs(logs),
                     summary: "Recent logs loaded".into(),
+                });
+            }
+            AppCommand::GetNetworkTestCache => {
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::NetworkTestCache(
+                        self.network_test_cache.clone().map(Box::new),
+                    ),
+                    summary: "Network test cache loaded".into(),
+                });
+            }
+            AppCommand::SaveNetworkTestCache { snapshot } => {
+                self.network_test_cache = Some((**snapshot).clone());
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::NetworkTestCache(Some(snapshot.clone())),
+                    summary: "Network test cache saved".into(),
                 });
             }
             AppCommand::GetMcpSnapshot => {
@@ -6048,6 +6074,70 @@ mod tests {
             .unwrap();
         assert_eq!(updated.consecutive_failures, 1);
         assert_eq!(updated.last_error.as_deref(), Some("timeout"));
+
+        let _ = fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn daemon_holds_network_test_cache_across_gui_reconnections() {
+        use crate::domain::{
+            IpEndpointInfo, IpProviderSettings, NetworkTestCacheFingerprint, OutboundIpPair,
+            RunMode, SiteProbeResult, SiteRouteKind,
+        };
+
+        let (mut backend, data_dir) = test_backend("network-test-cache");
+
+        let empty = backend
+            .execute_profile(AppCommand::GetNetworkTestCache)
+            .unwrap();
+        assert_eq!(empty.output, AppCommandOutput::NetworkTestCache(None));
+
+        let mut gh = SiteProbeResult::new("builtin-github");
+        gh.record_probe(Some(64), true, None, SiteRouteKind::Proxy, "SG-01".into());
+        let snapshot = NetworkTestCacheSnapshot {
+            fingerprint: NetworkTestCacheFingerprint::build(
+                Some("daily"),
+                Some(RunMode::Rule),
+                Some("SG-01"),
+                "Wi-Fi · Office",
+                &IpProviderSettings::default(),
+            ),
+            updated_at_ms: 1_700_000_000_000,
+            direct: OutboundIpPair {
+                ipv4: Some(IpEndpointInfo {
+                    ip: "203.0.113.5".into(),
+                    ..IpEndpointInfo::default()
+                }),
+                ..OutboundIpPair::default()
+            },
+            proxy: OutboundIpPair {
+                ipv4: Some(IpEndpointInfo {
+                    ip: "198.51.100.8".into(),
+                    ..IpEndpointInfo::default()
+                }),
+                ..OutboundIpPair::default()
+            },
+            multi_source: Vec::new(),
+            sites: vec![gh],
+        };
+
+        let saved = backend
+            .execute_profile(AppCommand::SaveNetworkTestCache {
+                snapshot: Box::new(snapshot.clone()),
+            })
+            .unwrap();
+        assert_eq!(
+            saved.output,
+            AppCommandOutput::NetworkTestCache(Some(Box::new(snapshot.clone())))
+        );
+
+        let reloaded = backend
+            .execute_profile(AppCommand::GetNetworkTestCache)
+            .unwrap();
+        assert_eq!(
+            reloaded.output,
+            AppCommandOutput::NetworkTestCache(Some(Box::new(snapshot)))
+        );
 
         let _ = fs::remove_dir_all(data_dir);
     }

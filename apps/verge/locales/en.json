@@ -1512,5 +1512,10 @@
   "mitm.cert.qr_dialog.hint": "Point your phone proxy to this device, then scan to download the CA certificate",
   "mitm.cert.qr_dialog.proxy_hint": "Capture proxy: {addr}",
   "mitm.cert.qr_dialog.title": "Scan to Install Root CA",
-  "mitm.settings.active_port_desc": "Local capture proxy address"
+  "mitm.settings.active_port_desc": "Local capture proxy address",
+  "test.cache.hours_ago": "Cached {hours}h ago",
+  "test.cache.just_now": "Cached just now",
+  "test.cache.minutes_ago": "Cached {minutes}m ago",
+  "test.cache.refreshing": "Refreshing…",
+  "test.sites.click_to_probe": "Click to probe route"
 }

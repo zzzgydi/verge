@@ -438,6 +438,8 @@ pub enum UiAction {
     ExportTapCaCert {
         destination: String,
     },
+    LoadNetworkTestCache,
+    SaveNetworkTestCache(Box<crate::domain::NetworkTestCacheSnapshot>),
 }
 
 impl UiAction {
@@ -750,6 +752,14 @@ impl UiAction {
             Self::ExportTapCaCert { destination } => {
                 vec![UiRequest::Tap(TapCommand::ExportCaCert { destination })]
             }
+            Self::LoadNetworkTestCache => {
+                vec![UiRequest::Profile(AppCommand::GetNetworkTestCache)]
+            }
+            Self::SaveNetworkTestCache(snapshot) => {
+                vec![UiRequest::Profile(AppCommand::SaveNetworkTestCache {
+                    snapshot,
+                })]
+            }
         }
     }
 }
@@ -805,6 +815,10 @@ pub struct UiState {
     pub mcp_snapshot: Option<crate::domain::McpSnapshot>,
     /// 最近一条通过实时通道收到的 MCP 写操作记录（供 GUI 轻提示展示）。
     pub latest_mcp_activity: Option<crate::domain::McpAuditEntry>,
+    /// 守护进程持有的测试页智能缓存快照（`None` 尚未请求，`Some(None)` 已查为空，`Some(Some(..))` 命中缓存）。
+    pub network_test_cache: Option<Option<crate::domain::NetworkTestCacheSnapshot>>,
+    /// 每次收到 `GetNetworkTestCache`/`SaveNetworkTestCache` 响应（或查询失败回退）时递增。
+    pub network_test_cache_revision: u64,
     pub tap_status: TapSessionStatus,
     pub tap_busy: bool,
     pub tap_last_exported_path: Option<String>,
@@ -968,6 +982,7 @@ impl UiState {
                     | AppCommand::GetApplicationSettings
                     | AppCommand::GetHelperStatus
                     | AppCommand::GetMcpSnapshot
+                    | AppCommand::GetNetworkTestCache
                     | AppCommand::ListProfiles
                     | AppCommand::GetMergeConfig
             ) | UiRequest::Runtime(
@@ -1049,6 +1064,12 @@ impl UiState {
         }
         if matches!(request, UiRequest::Profile(AppCommand::GetRuntimeSettings)) {
             self.runtime_settings = None;
+        }
+        if matches!(request, UiRequest::Profile(AppCommand::GetNetworkTestCache)) {
+            if self.network_test_cache.is_none() {
+                self.network_test_cache = Some(None);
+            }
+            self.network_test_cache_revision = self.network_test_cache_revision.wrapping_add(1);
         }
         if let UiRequest::Runtime(RuntimeCommand::TestProxyDelay { proxy, .. }) = request {
             self.delay_pending.remove(proxy);
@@ -1311,6 +1332,10 @@ impl UiState {
             | AppCommandOutput::RuntimeConfigAudit(_) => {}
             AppCommandOutput::McpSnapshot(snapshot) => {
                 self.mcp_snapshot = Some(snapshot);
+            }
+            AppCommandOutput::NetworkTestCache(snapshot) => {
+                self.network_test_cache = Some(snapshot.map(|boxed| *boxed));
+                self.network_test_cache_revision = self.network_test_cache_revision.wrapping_add(1);
             }
             AppCommandOutput::None => {
                 // SelectProfile 本身已经是事务提交点；不要依赖后续 ListProfiles
@@ -1606,7 +1631,14 @@ fn is_suppressed_transient_probe_error(
     if is_write_request(request) {
         return false;
     }
-    if matches!(request, UiRequest::Tap(TapCommand::GetLogs)) {
+    if matches!(request, UiRequest::Tap(TapCommand::GetLogs))
+        || matches!(
+            request,
+            UiRequest::Profile(
+                AppCommand::GetNetworkTestCache | AppCommand::SaveNetworkTestCache { .. }
+            )
+        )
+    {
         return true;
     }
     let transient = matches!(
@@ -1645,6 +1677,8 @@ fn request_key(request: &UiRequest) -> &'static str {
         UiRequest::Profile(AppCommand::GetApplicationSettings) => "application_settings",
         UiRequest::Profile(AppCommand::GetHelperStatus) => "helper_status",
         UiRequest::Profile(AppCommand::GetMcpSnapshot) => "mcp_snapshot",
+        UiRequest::Profile(AppCommand::GetNetworkTestCache) => "network_test_cache",
+        UiRequest::Profile(AppCommand::SaveNetworkTestCache { .. }) => "network_test_cache_save",
         UiRequest::Profile(
             AppCommand::UpdateMcpSettings { .. }
             | AppCommand::RotateMcpStaticToken
@@ -2980,5 +3014,68 @@ mod tests {
             state.last_error.is_some(),
             "write failures must not be silently cleared by realtime telemetry"
         );
+    }
+
+    #[test]
+    fn network_test_cache_actions_map_and_update_state_without_blocking_writes() {
+        use crate::domain::{
+            IpEndpointInfo, IpProviderSettings, NetworkTestCacheFingerprint,
+            NetworkTestCacheSnapshot, OutboundIpPair,
+        };
+
+        let load_reqs = UiAction::LoadNetworkTestCache.requests();
+        assert_eq!(
+            load_reqs,
+            [UiRequest::Profile(AppCommand::GetNetworkTestCache)]
+        );
+        assert_eq!(request_key(&load_reqs[0]), "network_test_cache");
+        assert!(!is_write_request(&load_reqs[0]));
+
+        let snap = NetworkTestCacheSnapshot {
+            fingerprint: NetworkTestCacheFingerprint::build(
+                Some("daily"),
+                Some(RunMode::Rule),
+                Some("HK-01"),
+                "Wi-Fi · Office",
+                &IpProviderSettings::default(),
+            ),
+            updated_at_ms: 1_700_000_000_000,
+            direct: OutboundIpPair {
+                ipv4: Some(IpEndpointInfo {
+                    ip: "203.0.113.10".into(),
+                    ..IpEndpointInfo::default()
+                }),
+                ..OutboundIpPair::default()
+            },
+            ..NetworkTestCacheSnapshot::default()
+        };
+        let save_reqs = UiAction::SaveNetworkTestCache(Box::new(snap.clone())).requests();
+        assert_eq!(save_reqs.len(), 1);
+        assert_eq!(request_key(&save_reqs[0]), "network_test_cache_save");
+        assert!(!is_write_request(&save_reqs[0]));
+
+        let mut state = UiState::default();
+        assert_eq!(state.network_test_cache, None);
+        assert_eq!(state.network_test_cache_revision, 0);
+
+        state.apply_profile(
+            &AppCommand::GetNetworkTestCache,
+            AppCommandResult {
+                output: AppCommandOutput::NetworkTestCache(Some(Box::new(snap.clone()))),
+                summary: "Network test cache loaded".into(),
+            },
+        );
+        assert_eq!(state.network_test_cache, Some(Some(snap)));
+        assert_eq!(state.network_test_cache_revision, 1);
+
+        let mut err_state = UiState::default();
+        err_state.fail_with_origin(
+            &UiRequest::Profile(AppCommand::GetNetworkTestCache),
+            AppError::new(ErrorCode::CoreUnavailable, "daemon old"),
+            false,
+        );
+        assert_eq!(err_state.network_test_cache, Some(None));
+        assert_eq!(err_state.network_test_cache_revision, 1);
+        assert_eq!(err_state.last_error, None);
     }
 }

@@ -15,8 +15,9 @@ pub use network_test::{
     IpEndpointInfo, IpProviderKind, IpProviderPresetInfo, IpProviderSettings,
     MAX_CUSTOM_TEST_SITES, MAX_IP_PROVIDER_NAME_BYTES, MAX_IP_PROVIDER_NAME_CHARS,
     MAX_IP_PROVIDER_PATH_CHARS, MAX_SITE_NAME_BYTES, MAX_SITE_NAME_CHARS, MAX_SITE_URL_BYTES,
-    MAX_SITE_URL_CHARS, MultiSourceProbe, NetworkTestSite, OutboundIpPair, ResolvedRoute,
-    RouteProbeResult, SITE_PROBE_HISTORY_LIMIT, SiteProbeResult, SiteRouteKind,
+    MAX_SITE_URL_CHARS, MultiSourceProbe, NETWORK_TEST_CACHE_TTL_MS, NetworkTestCacheFingerprint,
+    NetworkTestCacheFreshness, NetworkTestCacheSnapshot, NetworkTestSite, OutboundIpPair,
+    ResolvedRoute, RouteProbeResult, SITE_PROBE_HISTORY_LIMIT, SiteProbeResult, SiteRouteKind,
     active_proxy_node_label, builtin_network_test_sites, classify_route, country_flag_emoji,
     extract_json_dot_path, format_endpoint_location, ip_provider_preset_info,
     merged_network_test_sites, next_custom_site_id, normalize_ip_provider_settings,
@@ -284,6 +285,10 @@ pub enum AppCommand {
         approved: bool,
         grant_write: bool,
     },
+    GetNetworkTestCache,
+    SaveNetworkTestCache {
+        snapshot: Box<NetworkTestCacheSnapshot>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -425,6 +430,7 @@ pub enum AppCommandOutput {
     RuntimeConfigAudit(Option<RuntimeConfigAudit>),
     RecentLogs(Vec<LogEvent>),
     McpSnapshot(McpSnapshot),
+    NetworkTestCache(Option<Box<NetworkTestCacheSnapshot>>),
     None,
 }
 
@@ -1158,7 +1164,8 @@ impl AppCommand {
             | Self::AuditRuntimeConfig
             | Self::GetRecentLogs { .. }
             | Self::CheckAppUpdate
-            | Self::GetMcpSnapshot => CommandRisk::ReadOnly,
+            | Self::GetMcpSnapshot
+            | Self::GetNetworkTestCache => CommandRisk::ReadOnly,
             Self::MoveProfile { .. }
             | Self::ImportProfile { .. }
             | Self::ImportRemoteProfile { .. }
@@ -1182,7 +1189,8 @@ impl AppCommand {
             | Self::RotateMcpStaticToken
             | Self::RevokeMcpClient { .. }
             | Self::ClearMcpAuditLog
-            | Self::ResolveMcpAuthRequest { .. } => CommandRisk::LowRiskWrite,
+            | Self::ResolveMcpAuthRequest { .. }
+            | Self::SaveNetworkTestCache { .. } => CommandRisk::LowRiskWrite,
             Self::UpdateNetworkScenes { scenes } => {
                 if scenes.iter().any(|rule| rule.action.system_proxy.is_some()) {
                     CommandRisk::PrivilegedWrite

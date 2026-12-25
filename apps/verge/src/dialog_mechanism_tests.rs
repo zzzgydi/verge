@@ -8346,9 +8346,10 @@ fn test_page_topbar_privacy_filters_add_dialog_and_route_probe_idle(cx: &mut Tes
             "icons/sites/openai.svg",
         ),
         (
-            "test-site-brand-icon-builtin-wikipedia",
-            "icons/sites/wikipedia.svg",
+            "test-site-brand-icon-builtin-claude",
+            "icons/sites/claude.svg",
         ),
+        ("test-site-brand-icon-builtin-meta", "icons/sites/meta.svg"),
     ] {
         assert!(
             cx.debug_bounds(selector).is_some(),

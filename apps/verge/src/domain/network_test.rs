@@ -10,6 +10,7 @@ use super::{
 };
 
 pub const MAX_CUSTOM_TEST_SITES: usize = 32;
+pub const NETWORK_TEST_CACHE_TTL_MS: i64 = 5 * 60 * 1_000;
 pub const SITE_PROBE_HISTORY_LIMIT: usize = 12;
 pub const MAX_SITE_NAME_CHARS: usize = 48;
 pub const MAX_SITE_NAME_BYTES: usize = 128;
@@ -271,6 +272,108 @@ impl SiteProbeResult {
     }
 }
 
+fn default_cache_run_mode() -> RunMode {
+    RunMode::Rule
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkTestCacheFingerprint {
+    pub profile_id: Option<String>,
+    #[serde(default = "default_cache_run_mode")]
+    pub run_mode: RunMode,
+    pub primary_node: Option<String>,
+    pub network_key: String,
+    pub ip_provider_json: String,
+}
+
+impl Default for NetworkTestCacheFingerprint {
+    fn default() -> Self {
+        Self {
+            profile_id: None,
+            run_mode: default_cache_run_mode(),
+            primary_node: None,
+            network_key: String::new(),
+            ip_provider_json: String::new(),
+        }
+    }
+}
+
+impl NetworkTestCacheFingerprint {
+    pub fn build(
+        profile_id: Option<&str>,
+        run_mode: Option<RunMode>,
+        primary_node: Option<&str>,
+        network_key: &str,
+        ip_provider: &IpProviderSettings,
+    ) -> Self {
+        Self {
+            profile_id: profile_id.map(str::to_owned),
+            run_mode: run_mode.unwrap_or_else(default_cache_run_mode),
+            primary_node: primary_node.map(str::to_owned),
+            network_key: network_key.trim().to_owned(),
+            ip_provider_json: serde_json::to_string(ip_provider).unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NetworkTestCacheFreshness {
+    Empty,
+    Fresh {
+        age_ms: i64,
+    },
+    StaleWhileRevalidate {
+        age_ms: i64,
+        fingerprint_changed: bool,
+    },
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkTestCacheSnapshot {
+    pub fingerprint: NetworkTestCacheFingerprint,
+    pub updated_at_ms: i64,
+    pub direct: OutboundIpPair,
+    pub proxy: OutboundIpPair,
+    pub multi_source: Vec<MultiSourceProbe>,
+    pub sites: Vec<SiteProbeResult>,
+}
+
+impl NetworkTestCacheSnapshot {
+    pub fn has_data(&self) -> bool {
+        self.direct.ipv4.is_some()
+            || self.direct.ipv6.is_some()
+            || self.direct.error.is_some()
+            || self.proxy.ipv4.is_some()
+            || self.proxy.ipv6.is_some()
+            || self.proxy.error.is_some()
+            || !self.multi_source.is_empty()
+            || !self.sites.is_empty()
+    }
+
+    pub fn evaluate_freshness(
+        snapshot: Option<&Self>,
+        live_fingerprint: &NetworkTestCacheFingerprint,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> NetworkTestCacheFreshness {
+        let Some(snapshot) = snapshot.filter(|snap| snap.has_data()) else {
+            return NetworkTestCacheFreshness::Empty;
+        };
+        let raw_age_ms = now_ms.saturating_sub(snapshot.updated_at_ms);
+        let fingerprint_changed = snapshot.fingerprint != *live_fingerprint;
+        if !fingerprint_changed && raw_age_ms >= 0 && raw_age_ms < ttl_ms {
+            NetworkTestCacheFreshness::Fresh { age_ms: raw_age_ms }
+        } else {
+            NetworkTestCacheFreshness::StaleWhileRevalidate {
+                age_ms: raw_age_ms.max(0),
+                fingerprint_changed,
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RouteProbeResult {
     pub target: String,
@@ -455,11 +558,8 @@ pub fn builtin_network_test_sites() -> Vec<NetworkTestSite> {
         ("builtin-youtube", "YouTube", "https://www.youtube.com"),
         ("builtin-apple", "Apple", "https://captive.apple.com"),
         ("builtin-openai", "OpenAI", "https://chatgpt.com"),
-        (
-            "builtin-wikipedia",
-            "Wikipedia",
-            "https://www.wikipedia.org",
-        ),
+        ("builtin-claude", "Claude", "https://claude.ai"),
+        ("builtin-meta", "Meta", "https://www.meta.com"),
     ]
     .into_iter()
     .map(|(id, name, url)| NetworkTestSite {
@@ -1724,5 +1824,167 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.asn.as_deref(), Some("中ASN"));
         assert_eq!(parsed.isp.as_deref(), Some("é123 运营商"));
+    }
+
+    #[test]
+    fn builtin_sites_include_claude_and_meta_in_eight_card_grid() {
+        let sites = builtin_network_test_sites();
+        assert_eq!(sites.len(), 8);
+        assert!(sites.iter().all(|site| !site.custom));
+        assert!(sites.iter().all(|site| site.id != "builtin-wikipedia"));
+
+        let claude = sites
+            .iter()
+            .find(|site| site.id == "builtin-claude")
+            .expect("Claude must be a built-in test site");
+        assert_eq!(claude.name, "Claude");
+        assert_eq!(claude.url, "https://claude.ai");
+
+        let meta = sites
+            .iter()
+            .find(|site| site.id == "builtin-meta")
+            .expect("Meta must be a built-in test site");
+        assert_eq!(meta.name, "Meta");
+        assert_eq!(meta.url, "https://www.meta.com");
+    }
+
+    #[test]
+    fn network_test_cache_evaluates_empty_fresh_ttl_and_fingerprint_invalidation() {
+        let base_provider = IpProviderSettings::default();
+        let fp = NetworkTestCacheFingerprint::build(
+            Some("daily"),
+            Some(RunMode::Rule),
+            Some("HK-01"),
+            "Wi-Fi · Office",
+            &base_provider,
+        );
+        let now_ms = 1_700_000_000_000_i64;
+
+        // 1. Missing or empty snapshot => Empty.
+        assert_eq!(
+            NetworkTestCacheSnapshot::evaluate_freshness(
+                None,
+                &fp,
+                now_ms,
+                NETWORK_TEST_CACHE_TTL_MS
+            ),
+            NetworkTestCacheFreshness::Empty
+        );
+        let empty_snap = NetworkTestCacheSnapshot {
+            fingerprint: fp.clone(),
+            updated_at_ms: now_ms,
+            ..NetworkTestCacheSnapshot::default()
+        };
+        assert_eq!(
+            NetworkTestCacheSnapshot::evaluate_freshness(
+                Some(&empty_snap),
+                &fp,
+                now_ms,
+                NETWORK_TEST_CACHE_TTL_MS
+            ),
+            NetworkTestCacheFreshness::Empty
+        );
+
+        // 2. Populated snapshot within 5-minute TTL and matching fingerprint => Fresh.
+        let mut snap = NetworkTestCacheSnapshot {
+            fingerprint: fp.clone(),
+            updated_at_ms: now_ms - 120_000,
+            direct: OutboundIpPair {
+                ipv4: Some(IpEndpointInfo {
+                    ip: "203.0.113.10".into(),
+                    ..IpEndpointInfo::default()
+                }),
+                ..OutboundIpPair::default()
+            },
+            ..NetworkTestCacheSnapshot::default()
+        };
+        assert_eq!(
+            NetworkTestCacheSnapshot::evaluate_freshness(
+                Some(&snap),
+                &fp,
+                now_ms,
+                NETWORK_TEST_CACHE_TTL_MS
+            ),
+            NetworkTestCacheFreshness::Fresh { age_ms: 120_000 }
+        );
+        snap.updated_at_ms = now_ms - (NETWORK_TEST_CACHE_TTL_MS - 1);
+        assert_eq!(
+            NetworkTestCacheSnapshot::evaluate_freshness(
+                Some(&snap),
+                &fp,
+                now_ms,
+                NETWORK_TEST_CACHE_TTL_MS
+            ),
+            NetworkTestCacheFreshness::Fresh {
+                age_ms: NETWORK_TEST_CACHE_TTL_MS - 1
+            }
+        );
+
+        // 3. Age >= 5 minutes => StaleWhileRevalidate (fingerprint unchanged).
+        snap.updated_at_ms = now_ms - NETWORK_TEST_CACHE_TTL_MS;
+        assert_eq!(
+            NetworkTestCacheSnapshot::evaluate_freshness(
+                Some(&snap),
+                &fp,
+                now_ms,
+                NETWORK_TEST_CACHE_TTL_MS
+            ),
+            NetworkTestCacheFreshness::StaleWhileRevalidate {
+                age_ms: NETWORK_TEST_CACHE_TTL_MS,
+                fingerprint_changed: false,
+            }
+        );
+
+        // 4. Within TTL, any fingerprint dimension changing => StaleWhileRevalidate.
+        snap.updated_at_ms = now_ms - 10_000;
+        let variants = [
+            NetworkTestCacheFingerprint {
+                profile_id: Some("other".into()),
+                ..fp.clone()
+            },
+            NetworkTestCacheFingerprint {
+                run_mode: RunMode::Global,
+                ..fp.clone()
+            },
+            NetworkTestCacheFingerprint {
+                primary_node: Some("SG-02".into()),
+                ..fp.clone()
+            },
+            NetworkTestCacheFingerprint {
+                network_key: "Wi-Fi · Home".into(),
+                ..fp.clone()
+            },
+            NetworkTestCacheFingerprint::build(
+                Some("daily"),
+                Some(RunMode::Rule),
+                Some("HK-01"),
+                "Wi-Fi · Office",
+                &IpProviderSettings {
+                    active: IpProviderKind::Cloudflare,
+                    ..IpProviderSettings::default()
+                },
+            ),
+        ];
+        for changed_fp in variants {
+            assert_eq!(
+                NetworkTestCacheSnapshot::evaluate_freshness(
+                    Some(&snap),
+                    &changed_fp,
+                    now_ms,
+                    NETWORK_TEST_CACHE_TTL_MS
+                ),
+                NetworkTestCacheFreshness::StaleWhileRevalidate {
+                    age_ms: 10_000,
+                    fingerprint_changed: true,
+                }
+            );
+        }
+
+        // 5. Serde roundtrip and #[serde(default)] compatibility.
+        let json = serde_json::to_string(&snap).unwrap();
+        let decoded: NetworkTestCacheSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, snap);
+        let fallback: NetworkTestCacheSnapshot = serde_json::from_str("{}").unwrap();
+        assert_eq!(fallback, NetworkTestCacheSnapshot::default());
     }
 }

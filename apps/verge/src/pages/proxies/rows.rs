@@ -830,12 +830,12 @@ fn card(group: usize, member: usize, page: &ProxyPage, cx: &mut Context<ProxyPag
             Button::new(SharedString::from(format!("delay-{group}-{member}")))
                 .debug_selector(move || format!("delay-{group}-{member}"))
                 .accessibility_label(format!("{}: {}", proxy, delay_view.label))
-                .small()
-                .min_w(px(90.))
-                .h(px(metrics::COMPACT_CONTROL))
-                .px(px(10.))
+                .xsmall()
+                .min_w(px(DELAY_BUTTON_MIN_WIDTH))
+                .h(px(DELAY_BUTTON_HEIGHT))
+                .px(px(DELAY_BUTTON_PADDING_X))
                 .flex_shrink_0()
-                .rounded(px(6.))
+                .rounded(px(5.))
                 .border_1()
                 .border_color(delay_view.color.opacity(0.24))
                 .custom(delay_view.button_style(cx))
@@ -914,6 +914,9 @@ fn selection_color(cx: &App) -> Hsla {
     cx.theme().primary
 }
 
+pub(super) const DELAY_BUTTON_MIN_WIDTH: f32 = 76.0;
+pub(super) const DELAY_BUTTON_HEIGHT: f32 = 24.0;
+const DELAY_BUTTON_PADDING_X: f32 = 7.5;
 const SIGNAL_BAR_HEIGHTS: [f32; 4] = [3.5, 6.0, 8.5, 11.0];
 const SIGNAL_BAR_WIDTH: f32 = 2.0;
 const SIGNAL_BAR_GAP: f32 = 1.5;
@@ -1053,8 +1056,8 @@ impl DelayPresentation {
                     .debug_selector(move || format!("delay-label-{group}-{member}"))
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .text_size(px(12.))
-                    .line_height(px(16.))
+                    .text_size(px(11.5))
+                    .line_height(px(15.))
                     .font_semibold()
                     .font_features(appearance::tabular_nums())
                     .text_color(color)

@@ -448,6 +448,7 @@ pub(super) fn changes_menu(request: &UiRequest) -> bool {
                 | RuntimeCommand::SetNetworkSettings { .. }
                 | RuntimeCommand::UpdateProvider { .. }
         ),
+        UiRequest::Profile(AppCommand::SaveNetworkTestCache { .. }) => false,
         UiRequest::Profile(command) => command.risk() != crate::domain::CommandRisk::ReadOnly,
         UiRequest::Tap(_) => false,
     }
