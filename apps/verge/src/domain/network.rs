@@ -1,6 +1,98 @@
 use super::{AppError, ErrorCode};
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TunStack {
+    #[default]
+    Mixed,
+    System,
+    Gvisor,
+}
+
+impl TunStack {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mixed => "mixed",
+            Self::System => "system",
+            Self::Gvisor => "gvisor",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "mixed" => Some(Self::Mixed),
+            "system" => Some(Self::System),
+            "gvisor" => Some(Self::Gvisor),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TunConfigSettings {
+    pub stack: TunStack,
+    pub mtu: u16,
+    pub strict_route: bool,
+    pub auto_detect_interface: bool,
+    pub dns_hijack: Vec<String>,
+    pub endpoint_independent_nat: bool,
+    pub gso: bool,
+    pub udp_timeout: u32,
+}
+
+impl Default for TunConfigSettings {
+    fn default() -> Self {
+        Self {
+            stack: TunStack::default(),
+            mtu: 9000,
+            strict_route: false,
+            auto_detect_interface: true,
+            dns_hijack: vec!["any:53".to_string()],
+            endpoint_independent_nat: false,
+            gso: false,
+            udp_timeout: 300,
+        }
+    }
+}
+
+impl TunConfigSettings {
+    pub const fn stack_name(&self) -> &'static str {
+        self.stack.as_str()
+    }
+
+    pub fn set_stack_name(&mut self, name: &str) -> bool {
+        let Some(stack) = TunStack::from_name(name) else {
+            return false;
+        };
+        self.stack = stack;
+        true
+    }
+
+    pub fn validate(&self) -> Result<(), AppError> {
+        let invalid = |message| AppError::new(ErrorCode::ValidationFailed, message);
+        if self.mtu < 1280 {
+            return Err(invalid("TUN MTU 必须在 1280–65535 之间"));
+        }
+        if !(10..=3600).contains(&self.udp_timeout) {
+            return Err(invalid("UDP 会话超时必须在 10–3600 秒之间"));
+        }
+        for entry in &self.dns_hijack {
+            let trimmed = entry.trim();
+            if trimmed.is_empty()
+                || trimmed != entry.as_str()
+                || entry.chars().any(char::is_control)
+            {
+                return Err(invalid(
+                    "DNS 劫持条目不能为空，且不能包含前后空白、换行或控制字符",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// User overrides are separate from subscription YAML and temporary TUN state.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -14,6 +106,8 @@ pub struct CoreNetworkSettings {
     pub dns_override: bool,
     pub dns_yaml: String,
     pub external_controller: ExternalControllerSettings,
+    #[serde(default)]
+    pub tun: TunConfigSettings,
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -48,12 +142,14 @@ impl Default for CoreNetworkSettings {
             log_level: "info".into(), mixed_port: 7897, dns_override: false,
             dns_yaml: "enable: true\nenhanced-mode: fake-ip\nfake-ip-range: 198.18.0.1/16\nnameserver:\n  - https://1.1.1.1/dns-query\n  - https://dns.alidns.com/dns-query\n".into(),
             external_controller: ExternalControllerSettings::default(),
+            tun: TunConfigSettings::default(),
         }
     }
 }
 impl CoreNetworkSettings {
     pub fn validate(&self) -> Result<(), AppError> {
         self.tailscale.validate()?;
+        self.tun.validate()?;
         let invalid = |message| AppError::new(ErrorCode::ValidationFailed, message);
         if self.mixed_port == 0 {
             return Err(invalid("代理端口必须在 1–65535 之间"));
@@ -134,6 +230,109 @@ mod tests {
             },
         ];
         for settings in invalid {
+            assert!(settings.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn tun_config_defaults_and_backwards_compatible_serde() {
+        let defaults = TunConfigSettings::default();
+        assert_eq!(defaults.stack, TunStack::Mixed);
+        assert_eq!(defaults.stack.as_str(), "mixed");
+        assert_eq!(TunStack::System.as_str(), "system");
+        assert_eq!(TunStack::Gvisor.as_str(), "gvisor");
+        assert_eq!(defaults.mtu, 9000);
+        assert!(!defaults.strict_route);
+        assert!(defaults.auto_detect_interface);
+        assert_eq!(defaults.dns_hijack, vec!["any:53".to_string()]);
+        assert!(!defaults.endpoint_independent_nat);
+        assert!(!defaults.gso);
+        assert_eq!(defaults.udp_timeout, 300);
+        assert!(defaults.validate().is_ok());
+
+        let legacy_json = r#"{"allow_lan":true,"mixed_port":7897}"#;
+        let decoded: CoreNetworkSettings = serde_json::from_str(legacy_json).unwrap();
+        assert!(decoded.allow_lan);
+        assert_eq!(decoded.tun, TunConfigSettings::default());
+
+        let stack_json = serde_json::to_string(&TunStack::Gvisor).unwrap();
+        assert_eq!(stack_json, r#""gvisor""#);
+        let parsed_stack: TunStack = serde_json::from_str(&stack_json).unwrap();
+        assert_eq!(parsed_stack, TunStack::Gvisor);
+    }
+
+    #[test]
+    fn tun_config_validates_bounds_and_dns_hijack_entries() {
+        let baseline = CoreNetworkSettings::default();
+        let valid_cases = [
+            TunConfigSettings {
+                mtu: 1280,
+                udp_timeout: 10,
+                dns_hijack: vec![],
+                ..Default::default()
+            },
+            TunConfigSettings {
+                stack: TunStack::System,
+                mtu: 65535,
+                strict_route: true,
+                auto_detect_interface: false,
+                dns_hijack: vec!["any:53".into(), "tcp://any:53".into()],
+                endpoint_independent_nat: true,
+                gso: true,
+                udp_timeout: 3600,
+            },
+        ];
+        for tun in valid_cases {
+            let settings = CoreNetworkSettings {
+                tun,
+                ..baseline.clone()
+            };
+            assert!(settings.validate().is_ok());
+        }
+
+        let invalid_cases = [
+            TunConfigSettings {
+                mtu: 0,
+                ..Default::default()
+            },
+            TunConfigSettings {
+                mtu: 1279,
+                ..Default::default()
+            },
+            TunConfigSettings {
+                udp_timeout: 9,
+                ..Default::default()
+            },
+            TunConfigSettings {
+                udp_timeout: 3601,
+                ..Default::default()
+            },
+            TunConfigSettings {
+                dns_hijack: vec![String::new()],
+                ..Default::default()
+            },
+            TunConfigSettings {
+                dns_hijack: vec!["   ".into()],
+                ..Default::default()
+            },
+            TunConfigSettings {
+                dns_hijack: vec![" any:53".into()],
+                ..Default::default()
+            },
+            TunConfigSettings {
+                dns_hijack: vec!["any:53\ntcp://any:53".into()],
+                ..Default::default()
+            },
+            TunConfigSettings {
+                dns_hijack: vec!["any:53\u{0007}".into()],
+                ..Default::default()
+            },
+        ];
+        for tun in invalid_cases {
+            let settings = CoreNetworkSettings {
+                tun,
+                ..baseline.clone()
+            };
             assert!(settings.validate().is_err());
         }
     }

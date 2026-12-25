@@ -308,15 +308,36 @@ impl FileProfileStore {
             let tun = tun.as_mapping_mut().unwrap();
             tun.remove(Value::String("file-descriptor".into()));
             if let Some((device, _)) = self.tun_device.as_ref().filter(|_| !self.dev_mode) {
+                let tun_cfg = self
+                    .network
+                    .as_ref()
+                    .map(|n| &n.tun)
+                    .cloned()
+                    .unwrap_or_default();
+                let dns_hijack =
+                    Value::Sequence(tun_cfg.dns_hijack.into_iter().map(Value::String).collect());
                 for (key, value) in [
+                    // Safe user-configured Mihomo TUN knobs.
+                    ("stack", Value::String(tun_cfg.stack.as_str().into())),
+                    ("mtu", Value::Number(tun_cfg.mtu.into())),
+                    ("strict-route", Value::Bool(tun_cfg.strict_route)),
+                    (
+                        "auto-detect-interface",
+                        Value::Bool(tun_cfg.auto_detect_interface),
+                    ),
+                    ("dns-hijack", dns_hijack),
+                    (
+                        "endpoint-independent-nat",
+                        Value::Bool(tun_cfg.endpoint_independent_nat),
+                    ),
+                    ("gso", Value::Bool(tun_cfg.gso)),
+                    ("udp-timeout", Value::Number(tun_cfg.udp_timeout.into())),
+                    // App-owned lease invariants: never overridable by profiles, scripts, or settings.
                     ("enable", Value::Bool(true)),
                     ("device", Value::String(device.clone())),
                     ("file-descriptor", Value::Number(3.into())),
-                    ("mtu", Value::Number(9000.into())),
                     ("auto-route", Value::Bool(false)),
                     ("auto-redirect", Value::Bool(false)),
-                    ("auto-detect-interface", Value::Bool(true)),
-                    ("dns-hijack", serde_yaml::to_value(["any:53"]).unwrap()),
                     (
                         "inet6-address",
                         serde_yaml::to_value(["fdfe:dcba:9876::1/126"]).unwrap(),
@@ -916,5 +937,70 @@ rules:
                 .code,
             ErrorCode::Conflict
         );
+    }
+
+    #[test]
+    fn custom_tun_knobs_render_in_leased_runtime_while_lease_invariants_stay_locked() {
+        let directory = TestDir::new("leased-tun-knobs");
+        let mut store = FileProfileStore::open(&directory.0).unwrap();
+        store.set_internal_socket(directory.0.join("controller.sock"));
+        let id = ProfileId::parse("daily").unwrap();
+        let source = "ipv6: false\ndns: {enable: true, nameserver: [1.1.1.1]}\ntun: {enable: false, device: utun99, file-descriptor: 88, auto-route: true, auto-redirect: true, inet6-address: ['::1/128'], stack: system, mtu: 1400}\n";
+        store
+            .import(profile("daily", UpdatePolicy::Manual), source)
+            .unwrap();
+        store.select(&id).unwrap();
+
+        let mut settings = CoreNetworkSettings::default();
+        assert!(settings.tun.set_stack_name("gvisor"));
+        settings.tun.mtu = 1500;
+        settings.tun.strict_route = true;
+        settings.tun.auto_detect_interface = false;
+        settings.tun.dns_hijack = vec!["any:53".into(), "tcp://any:53".into()];
+        settings.tun.endpoint_independent_nat = true;
+        settings.tun.gso = true;
+        settings.tun.udp_timeout = 600;
+        store.set_network_override(Some(settings.clone())).unwrap();
+        store.set_tun_device(Some(("utun7".into(), false)));
+
+        let mut script = store.script(None).unwrap();
+        script.active = Some(
+            "function main(c){c.tun={enable:false,device:'utun55','file-descriptor':77,'auto-route':true,'auto-redirect':true,'inet6-address':['fd00::1/128']};return c}"
+                .into(),
+        );
+        store.set_script(None, &script).unwrap();
+
+        let controller = "127.0.0.1:9090".parse().unwrap();
+        let path = store.materialize_runtime(&id, controller, "test").unwrap();
+        let value: Value = serde_yaml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        let tun = &value["tun"];
+
+        // User-configured safe Mihomo TUN knobs.
+        assert_eq!(tun["stack"], "gvisor");
+        assert_eq!(tun["mtu"], 1500);
+        assert_eq!(tun["strict-route"], true);
+        assert_eq!(tun["auto-detect-interface"], false);
+        assert_eq!(
+            tun["dns-hijack"],
+            serde_yaml::to_value(["any:53", "tcp://any:53"]).unwrap()
+        );
+        assert_eq!(tun["endpoint-independent-nat"], true);
+        assert_eq!(tun["gso"], true);
+        assert_eq!(tun["udp-timeout"], 600);
+
+        // App-owned lease invariants remain locked.
+        assert_eq!(tun["enable"], true);
+        assert_eq!(tun["device"], "utun7");
+        assert_eq!(tun["file-descriptor"], 3);
+        assert_eq!(tun["auto-route"], false);
+        assert_eq!(tun["auto-redirect"], false);
+        assert_eq!(
+            tun["inet6-address"],
+            serde_yaml::to_value(["fdfe:dcba:9876::1/126"]).unwrap()
+        );
+
+        // Persisted TUN settings survive store reload.
+        let reopened = FileProfileStore::open(&directory.0).unwrap();
+        assert_eq!(reopened.network_settings().unwrap().tun, settings.tun);
     }
 }

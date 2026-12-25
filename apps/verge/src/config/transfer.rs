@@ -37,6 +37,7 @@ impl PortableNetwork {
             dns_yaml: self.dns_yaml.clone(),
             external_controller: current.external_controller.clone(),
             tailscale: current.tailscale.clone(),
+            tun: current.tun.clone(),
         }
     }
 }
@@ -118,8 +119,7 @@ mod tests {
         network.external_controller.secret = "private-controller-token".into();
         network.external_controller.enabled = true;
         *network.tailscale =
-            crate::domain::TailscaleSettings::from_inputs("office", "10.20.0.0/16", "")
-                .unwrap();
+            crate::domain::TailscaleSettings::from_inputs("office", "10.20.0.0/16", "").unwrap();
         let bytes = export_portable_settings(&settings, &network).unwrap();
         let text = String::from_utf8(bytes.clone()).unwrap();
         assert!(!text.contains("private-controller-token"));

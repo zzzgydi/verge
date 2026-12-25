@@ -200,7 +200,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                     _ => (tr(lang, "settings.network.tun.desc"), None),
                 }
             };
-        let mut control = h_flex().justify_end().items_center().gap_2();
+        let mut control = h_flex().justify_end().items_center().gap_3();
         if let Some((button_id, label_key)) = helper_action {
             control = control.child(
                 Button::new(button_id)
@@ -216,6 +216,20 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                     })),
             );
         }
+        control = control.child(
+            Button::new("settings-tun-configure")
+                .debug_selector(|| "settings-tun-configure".into())
+                .accessibility_label(tr(lang, "settings.network.tun.settings.title"))
+                .tooltip(tr(lang, "settings.network.tun.settings.title"))
+                .icon(IconName::Settings)
+                .ghost()
+                .small()
+                .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
+                .disabled(busy)
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.open_tun_settings_dialog(window, cx)),
+                ),
+        );
         if helper_action.is_none() || network.tun_enabled {
             control = control.child(
                 div().debug_selector(|| "switch-tun".into()).child(
@@ -237,7 +251,18 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                 .debug_id("settings-network-tun")
                 .label(tr(lang, "settings.network.tun"))
                 .description(description)
-                .keywords(&["tun", "helper", "vpn", "虚拟网卡"])
+                .keywords(&[
+                    "tun",
+                    "helper",
+                    "vpn",
+                    "stack",
+                    "mtu",
+                    "gso",
+                    "dns-hijack",
+                    "虚拟网卡",
+                    "协议栈",
+                    "路由",
+                ])
                 .child(control),
         );
     }
@@ -422,6 +447,536 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
     section
 }
 
+mod tun_dialog {
+    use super::super::components::{field, segmented_group, segmented_option, v_form};
+    use crate::{
+        appearance::metrics,
+        domain::{CoreNetworkSettings, HelperStatus},
+        i18n::{self, Lang, tr},
+        pages::components::status_pill,
+        ui::UiAction,
+        view::MainView,
+    };
+    use gpui_kit::component::{
+        ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _,
+        button::{Button, ButtonVariants as _},
+        h_flex,
+        input::{Input, InputState, Textarea, TextareaState},
+        notification::Notification,
+        scroll::ScrollableElement as _,
+        switch::Switch,
+        v_flex,
+    };
+    use gpui_kit::{prelude::FluentBuilder as _, *};
+
+    struct TunSettingsDialog {
+        settings: CoreNetworkSettings,
+        mtu: Entity<InputState>,
+        udp_timeout: Entity<InputState>,
+        dns_hijack: Entity<TextareaState>,
+    }
+
+    pub(super) fn parse_dns_hijack_input(raw: &str) -> Vec<String> {
+        raw.split([',', ';', '\n', '\r'])
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn helper_status_badge(status: Option<&HelperStatus>, lang: Lang, cx: &App) -> (Hsla, String) {
+        match status {
+            Some(HelperStatus::Ready { protocol_version }) => (
+                cx.theme().success,
+                i18n::fmt_helper_ready(lang, *protocol_version),
+            ),
+            Some(HelperStatus::Incompatible { message }) => (
+                cx.theme().warning,
+                i18n::fmt_helper_incompatible(lang, message),
+            ),
+            Some(HelperStatus::NotInstalled) => (
+                cx.theme().muted_foreground,
+                tr(lang, "settings.helper.not_installed").into(),
+            ),
+            None => (
+                cx.theme().muted_foreground,
+                tr(lang, "common.unknown").into(),
+            ),
+        }
+    }
+
+    impl MainView {
+        pub(crate) fn open_tun_settings_dialog(
+            &mut self,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) {
+            let Some(settings) = self.state.core_network_settings.clone() else {
+                return;
+            };
+            self.network_form.pending_dialog = None;
+            let lang = self.lang();
+            let mtu = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(settings.tun.mtu.to_string())
+                    .placeholder("9000")
+            });
+            let udp_timeout = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(settings.tun.udp_timeout.to_string())
+                    .placeholder("300")
+            });
+            let dns_hijack = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .default_value(settings.tun.dns_hijack.join("\n"))
+                    .placeholder("any:53\ntcp://any:53")
+            });
+            let draft = cx.new(|_| TunSettingsDialog {
+                settings,
+                mtu,
+                udp_timeout,
+                dns_hijack,
+            });
+            let owner = cx.entity();
+            let observation = std::rc::Rc::new(cx.observe(&draft, |_, _, cx| cx.notify()));
+            window.open_dialog(cx, move |dialog, _, cx| {
+                let _observation = &observation;
+                let (dev, is_macos, helper_status, helper_busy, save_busy) = {
+                    let view = owner.read(cx);
+                    (
+                        crate::identity::AppChannel::current().is_dev(),
+                        cfg!(target_os = "macos"),
+                        view.state.helper_status.clone(),
+                        view.is_pending(&["helper_write"]),
+                        view.is_pending(&["core_network_write"]),
+                    )
+                };
+                let helper_installed = matches!(
+                    helper_status,
+                    Some(HelperStatus::Ready { .. } | HelperStatus::Incompatible { .. })
+                );
+                let (badge_color, badge_label) =
+                    helper_status_badge(helper_status.as_ref(), lang, cx);
+                let helper_note = if dev {
+                    tr(lang, "dev.system_read_only")
+                } else if !is_macos {
+                    tr(lang, "settings.network.tun.helper.non_macos_note")
+                } else {
+                    tr(lang, "settings.system.helper.desc")
+                };
+
+                let (
+                    current_stack,
+                    strict_route,
+                    auto_detect_interface,
+                    endpoint_independent_nat,
+                    gso,
+                    mtu_input,
+                    udp_timeout_input,
+                    dns_hijack_input,
+                ) = {
+                    let state = draft.read(cx);
+                    (
+                        state.settings.tun.stack_name(),
+                        state.settings.tun.strict_route,
+                        state.settings.tun.auto_detect_interface,
+                        state.settings.tun.endpoint_independent_nat,
+                        state.settings.tun.gso,
+                        state.mtu.clone(),
+                        state.udp_timeout.clone(),
+                        state.dns_hijack.clone(),
+                    )
+                };
+
+                let install_owner = owner.clone();
+                let uninstall_owner = owner.clone();
+                let helper_card = v_flex()
+                    .debug_selector(|| "tun-dialog-helper-section".into())
+                    .w_full()
+                    .gap_2()
+                    .px_3()
+                    .py(px(10.))
+                    .mb_2()
+                    .rounded_lg()
+                    .bg(cx.theme().muted)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_medium()
+                                            .text_color(cx.theme().foreground)
+                                            .child(tr(lang, "settings.system.helper")),
+                                    )
+                                    .child(status_pill(badge_color, badge_label, cx)),
+                            )
+                            .when(is_macos, |row| {
+                                row.child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Button::new("tun-dialog-install-helper")
+                                                .debug_selector(|| {
+                                                    "tun-dialog-install-helper".into()
+                                                })
+                                                .label(tr(
+                                                    lang,
+                                                    "settings.network.tun.helper.reinstall",
+                                                ))
+                                                .small()
+                                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                                .outline()
+                                                .loading(helper_busy)
+                                                .disabled(dev || helper_busy)
+                                                .on_click(move |_, _, cx| {
+                                                    install_owner.update(cx, |this, cx| {
+                                                        this.dispatch(UiAction::InstallHelper, cx);
+                                                    });
+                                                }),
+                                        )
+                                        .when(!dev && helper_installed, |actions| {
+                                            actions.child(
+                                                Button::new("tun-dialog-uninstall-helper")
+                                                    .debug_selector(|| {
+                                                        "tun-dialog-uninstall-helper".into()
+                                                    })
+                                                    .label(tr(
+                                                        lang,
+                                                        "settings.network.tun.helper.uninstall",
+                                                    ))
+                                                    .small()
+                                                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                                    .outline()
+                                                    .danger()
+                                                    .loading(helper_busy)
+                                                    .disabled(helper_busy)
+                                                    .on_click(move |_, window, cx| {
+                                                        uninstall_owner.update(cx, |this, cx| {
+                                                            this.confirm_uninstall_helper(
+                                                                window, cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            )
+                                        }),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(helper_note),
+                    );
+
+                let stack_control = segmented_group(cx)
+                    .id("tun-stack-group")
+                    .debug_selector(|| "tun-stack-group".into())
+                    .flex_shrink_0()
+                    .children(
+                        [
+                            (
+                                "tun-stack-mixed",
+                                "mixed",
+                                "settings.network.tun.stack.mixed",
+                            ),
+                            (
+                                "tun-stack-system",
+                                "system",
+                                "settings.network.tun.stack.system",
+                            ),
+                            (
+                                "tun-stack-gvisor",
+                                "gvisor",
+                                "settings.network.tun.stack.gvisor",
+                            ),
+                        ]
+                        .map(|(id, stack_name, label_key)| {
+                            let stack_draft = draft.clone();
+                            let active = current_stack == stack_name;
+                            segmented_option(id, tr(lang, label_key), active, cx)
+                                .debug_selector(move || id.into())
+                                .disabled(save_busy)
+                                .on_click(move |_, _, cx| {
+                                    stack_draft.update(cx, |draft, cx| {
+                                        draft.settings.tun.set_stack_name(stack_name);
+                                        cx.notify();
+                                    });
+                                })
+                        }),
+                    );
+
+                let mut content = v_form()
+                    .pl(px(4.))
+                    .pr(px(18.))
+                    .pt(px(2.))
+                    .pb(px(6.))
+                    .child(helper_card)
+                    .child(
+                        field()
+                            .label(tr(lang, "settings.network.tun.stack"))
+                            .description(tr(lang, "settings.network.tun.stack.desc"))
+                            .child(h_flex().justify_end().child(stack_control)),
+                    )
+                    .child(
+                        field()
+                            .label(tr(lang, "settings.network.tun.mtu"))
+                            .description(tr(lang, "settings.network.tun.mtu.desc"))
+                            .child(
+                                h_flex().justify_end().items_center().child(
+                                    div()
+                                        .w(px(110.))
+                                        .child(Input::new(&mtu_input).small().disabled(save_busy)),
+                                ),
+                            ),
+                    );
+
+                for (id, label_key, desc_key, checked) in [
+                    (
+                        "tun-dialog-strict-route",
+                        "settings.network.tun.strict_route",
+                        "settings.network.tun.strict_route.desc",
+                        strict_route,
+                    ),
+                    (
+                        "tun-dialog-auto-detect-interface",
+                        "settings.network.tun.auto_detect_interface",
+                        "settings.network.tun.auto_detect_interface.desc",
+                        auto_detect_interface,
+                    ),
+                    (
+                        "tun-dialog-endpoint-independent-nat",
+                        "settings.network.tun.endpoint_independent_nat",
+                        "settings.network.tun.endpoint_independent_nat.desc",
+                        endpoint_independent_nat,
+                    ),
+                    (
+                        "tun-dialog-gso",
+                        "settings.network.tun.gso",
+                        "settings.network.tun.gso.desc",
+                        gso,
+                    ),
+                ] {
+                    let toggle_draft = draft.clone();
+                    content = content.child(
+                        field()
+                            .label(tr(lang, label_key))
+                            .description(tr(lang, desc_key))
+                            .child(
+                                h_flex().justify_end().child(
+                                    div().debug_selector(move || id.into()).child(
+                                        Switch::new(id)
+                                            .accessibility_label(tr(lang, label_key))
+                                            .checked(checked)
+                                            .disabled(save_busy)
+                                            .on_click(move |value: &bool, _, cx| {
+                                                toggle_draft.update(cx, |draft, cx| {
+                                                    match id {
+                                                        "tun-dialog-strict-route" => {
+                                                            draft.settings.tun.strict_route =
+                                                                *value;
+                                                        }
+                                                        "tun-dialog-auto-detect-interface" => {
+                                                            draft
+                                                                .settings
+                                                                .tun
+                                                                .auto_detect_interface = *value;
+                                                        }
+                                                        "tun-dialog-endpoint-independent-nat" => {
+                                                            draft
+                                                                .settings
+                                                                .tun
+                                                                .endpoint_independent_nat = *value;
+                                                        }
+                                                        _ => {
+                                                            draft.settings.tun.gso = *value;
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    ),
+                                ),
+                            ),
+                    );
+                }
+
+                content = content
+                    .child(
+                        field()
+                            .label(tr(lang, "settings.network.tun.udp_timeout"))
+                            .description(tr(lang, "settings.network.tun.udp_timeout.desc"))
+                            .child(
+                                h_flex()
+                                    .justify_end()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().w(px(96.)).child(
+                                        Input::new(&udp_timeout_input).small().disabled(save_busy),
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(tr(lang, "proxy.seconds")),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pt_2()
+                            .pb_1()
+                            .text_sm()
+                            .font_medium()
+                            .text_color(cx.theme().foreground)
+                            .child(tr(lang, "settings.network.tun.dns_hijack")),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "tun-dns-hijack-editor".into())
+                            .child(Textarea::new(&dns_hijack_input).h(px(96.))),
+                    )
+                    .child(
+                        div()
+                            .pt_2()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(tr(lang, "settings.network.tun.dns_hijack.desc")),
+                    );
+
+                let save = draft.clone();
+                let save_owner = owner.clone();
+                let cancel_owner = owner.clone();
+                let close_owner = owner.clone();
+                dialog
+                    .on_close(move |_, _, cx| {
+                        close_owner.update(cx, |this, _| this.network_form.pending_dialog = None);
+                    })
+                    .title(tr(lang, "settings.network.tun.settings.title"))
+                    .width(px(640.))
+                    .child(
+                        div()
+                            .id("tun-settings-dialog-scroll")
+                            .debug_selector(|| "tun-settings-dialog-scroll".into())
+                            .h(px(460.))
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .child(content),
+                    )
+                    .footer(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("tun-dialog-cancel")
+                                    .label(tr(lang, "common.cancel"))
+                                    .on_click(move |_, window, cx| {
+                                        cancel_owner.update(cx, |this, _| {
+                                            this.network_form.pending_dialog = None
+                                        });
+                                        window.close_dialog(cx);
+                                    }),
+                            )
+                            .child(
+                                Button::new("tun-dialog-save")
+                                    .debug_selector(|| "tun-dialog-save".into())
+                                    .label(tr(lang, "common.save"))
+                                    .primary()
+                                    .loading(save_busy)
+                                    .disabled(save_busy)
+                                    .on_click(move |_, window, cx| {
+                                        let draft = save.read(cx);
+                                        let mut tun = draft.settings.tun.clone();
+                                        let Ok(mtu) =
+                                            draft.mtu.read(cx).value().trim().parse::<u16>()
+                                        else {
+                                            window.push_notification(
+                                                Notification::error(tr(
+                                                    lang,
+                                                    "settings.network.tun.mtu.invalid",
+                                                )),
+                                                cx,
+                                            );
+                                            return;
+                                        };
+                                        let Ok(udp_timeout) = draft
+                                            .udp_timeout
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .parse::<u32>()
+                                        else {
+                                            window.push_notification(
+                                                Notification::error(tr(
+                                                    lang,
+                                                    "settings.network.tun.udp_timeout.invalid",
+                                                )),
+                                                cx,
+                                            );
+                                            return;
+                                        };
+                                        tun.mtu = mtu;
+                                        tun.udp_timeout = udp_timeout;
+                                        tun.dns_hijack = parse_dns_hijack_input(
+                                            &draft.dns_hijack.read(cx).value(),
+                                        );
+                                        if let Err(error) = tun.validate() {
+                                            window.push_notification(
+                                                Notification::error(error.message),
+                                                cx,
+                                            );
+                                            return;
+                                        }
+                                        save_owner.update(cx, |this, cx| {
+                                            if this.is_pending(&["core_network_write"]) {
+                                                return;
+                                            }
+                                            let Some(mut latest) =
+                                                this.state.core_network_settings.clone()
+                                            else {
+                                                return;
+                                            };
+                                            if latest.tun == tun {
+                                                window.close_dialog(cx);
+                                                return;
+                                            }
+                                            latest.tun = tun;
+                                            if let Err(error) = latest.validate() {
+                                                window.push_notification(
+                                                    Notification::error(error.message),
+                                                    cx,
+                                                );
+                                                return;
+                                            }
+                                            let focus = window.focused(cx);
+                                            this.network_form.pending_dialog = this
+                                                .dispatch_sheet_request(
+                                                    UiAction::UpdateCoreNetworkSettings(latest),
+                                                    cx,
+                                                )
+                                                .zip(focus);
+                                        });
+                                    }),
+                            ),
+                    )
+            });
+            cx.notify();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::resolve_proxy_env_command;
@@ -470,5 +1025,20 @@ mod tests {
             Some("export all_proxy=socks5://[::1]:7891")
         );
         assert_eq!(resolve_proxy_env_command(None), None);
+    }
+
+    #[test]
+    fn parses_dns_hijack_entries_from_multiline_and_comma_input() {
+        assert_eq!(
+            super::tun_dialog::parse_dns_hijack_input(
+                "any:53, tcp://any:53\n ; 198.18.0.2:53 \r\n"
+            ),
+            vec![
+                "any:53".to_string(),
+                "tcp://any:53".to_string(),
+                "198.18.0.2:53".to_string(),
+            ]
+        );
+        assert!(super::tun_dialog::parse_dns_hijack_input("  , ; \n ").is_empty());
     }
 }

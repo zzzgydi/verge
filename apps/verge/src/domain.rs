@@ -8,7 +8,7 @@ pub use tailscale::{
 };
 pub(crate) use tailscale::{is_tailnet_ip, tailremote_display, tailremote_url};
 mod network;
-pub use network::{CoreNetworkSettings, ExternalControllerSettings};
+pub use network::{CoreNetworkSettings, ExternalControllerSettings, TunConfigSettings, TunStack};
 mod network_test;
 pub use network_test::{
     BUILTIN_IP_PROVIDERS, CustomIpFieldMapping, CustomIpProviderConfig, CustomIpResponseFormat,
