@@ -666,6 +666,7 @@ fn all_pages_render_at_minimum_window_size(cx: &mut TestAppContext) {
             crate::ui::Page::Profiles => "profiles-topbar",
             crate::ui::Page::Rules => "rules-topbar",
             crate::ui::Page::Test => "test-topbar",
+            crate::ui::Page::Mitm => "mitm-topbar",
             crate::ui::Page::Logs => "logs-topbar",
             crate::ui::Page::Settings => "settings-topbar",
         };
@@ -4865,8 +4866,9 @@ fn navigation_shortcuts_follow_sidebar_including_ai(cx: &mut TestAppContext) {
         Root::new(view, window, cx)
     });
     let view = holder.borrow().clone().unwrap();
-    assert_eq!(crate::view::navigation::ENTRIES.len(), 8);
+    assert_eq!(crate::view::navigation::ENTRIES.len(), 9);
     assert_eq!(crate::view::navigation::ENTRIES[5].0, crate::ui::Page::Test);
+    assert_eq!(crate::view::navigation::ENTRIES[6].0, crate::ui::Page::Mitm);
     for (index, (page, _, _)) in crate::view::navigation::ENTRIES.iter().enumerate() {
         cx.simulate_keystrokes(&format!("cmd-{}", index + 1));
         cx.run_until_parked();

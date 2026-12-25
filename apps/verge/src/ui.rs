@@ -24,6 +24,7 @@ pub enum Page {
     Connections,
     Rules,
     Test,
+    Mitm,
     Logs,
     Settings,
 }

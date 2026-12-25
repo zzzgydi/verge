@@ -1,0 +1,1951 @@
+mod flows;
+mod rules;
+mod scope;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::Duration;
+
+use futures::StreamExt as _;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _, WindowExt as _,
+    alert::Alert,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{InputState, TextareaState},
+    notification::Notification,
+    scroll::ScrollableElement as _,
+    v_flex,
+};
+use gpui_kit::{prelude::FluentBuilder as _, *};
+
+use super::components::{full_bleed_topbar, status_pill, window_drag_region};
+use crate::appearance::{self, metrics};
+use crate::domain::{TapCaptureConfig, TapScopeMode, TapSessionStatus};
+use crate::i18n::{self, Lang, tr};
+use crate::tap::{
+    self, TapBodyChunk, TapCertificateInfo, TapFlowDetail, TapFlowFilter, TapFlowSummary,
+    TapPendingBreakpoint, TapRuleset, TapSettingsPatch, TapStatusResponse, TapStreamEvent,
+    TapWsFrame, client::TapClient,
+};
+use crate::ui::UiAction;
+use crate::view::MainView;
+
+pub(super) const MAX_FLOWS: usize = 500;
+pub(super) const BODY_CHUNK_LIMIT: usize = 65_536;
+pub(super) const WS_FRAMES_PAGE_LIMIT: usize = 100;
+const MAX_LIVE_SSE_EVENTS: usize = 2_000;
+pub(crate) const MIN_STORAGE_MB: u32 = 16;
+pub(crate) const MAX_STORAGE_MB: u32 = 10_240;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MitmTab {
+    #[default]
+    Flows,
+    Rules,
+    Scope,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FlowKindFilter {
+    #[default]
+    All,
+    Api,
+    Sse,
+    Ws,
+    Error,
+    Matched,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum InspectorTab {
+    #[default]
+    Overview,
+    Request,
+    Response,
+    Sse,
+    Ws,
+}
+
+enum StreamMessage {
+    Bootstrap {
+        status: Option<TapStatusResponse>,
+        flows: Vec<TapFlowSummary>,
+        commit_seq: i64,
+        breakpoints: Vec<TapPendingBreakpoint>,
+        rules: Option<TapRuleset>,
+        cert: Option<TapCertificateInfo>,
+    },
+    Event(TapStreamEvent),
+    Connected,
+    Disconnected(String),
+}
+
+pub struct MitmPageState {
+    pub active_tab: MitmTab,
+    active_session: Option<(String, String)>,
+    session_gen: u64,
+    stream_stop: Option<Arc<AtomicBool>>,
+    stream_task: Option<Task<()>>,
+    pub stream_connected: bool,
+    pub stream_error: Option<String>,
+    pub last_commit_seq: i64,
+    pub paused_override: Option<bool>,
+    pub capture_count: i64,
+
+    pub flows: Vec<TapFlowSummary>,
+    pub flow_kind: FlowKindFilter,
+    pub flow_search: Entity<InputState>,
+    pub selected_flow_id: Option<i64>,
+    pub inspector_tab: InspectorTab,
+    pub selected_detail: Option<TapFlowDetail>,
+    pub detail_loading: bool,
+    pub detail_error: Option<String>,
+    detail_gen: u64,
+    detail_task: Option<Task<()>>,
+
+    pub req_body_text: String,
+    pub req_body_next_offset: i64,
+    pub req_body_has_more: bool,
+    pub req_body_truncated: bool,
+    pub req_body_loading: bool,
+    pub req_body_decode_error: Option<String>,
+    pub res_body_text: String,
+    pub res_body_next_offset: i64,
+    pub res_body_has_more: bool,
+    pub res_body_truncated: bool,
+    pub res_body_loading: bool,
+    pub res_body_decode_error: Option<String>,
+    body_load_task: Option<Task<()>>,
+
+    pub ws_frames: Vec<TapWsFrame>,
+    pub ws_next_after_seq: Option<i64>,
+    pub ws_loading: bool,
+    ws_load_task: Option<Task<()>>,
+
+    pub pending_breakpoints: Vec<TapPendingBreakpoint>,
+    pub pending_bp_count: usize,
+    pub show_breakpoints_panel: bool,
+    pub active_bp_id: Option<String>,
+    pub bp_edit_method: Entity<InputState>,
+    pub bp_edit_url: Entity<InputState>,
+    pub bp_edit_status: Entity<InputState>,
+    pub bp_edit_body: Entity<TextareaState>,
+    pub bp_busy: bool,
+    pending_bp_sync: Option<TapPendingBreakpoint>,
+
+    pub show_compose_panel: bool,
+    pub compose_method: Entity<InputState>,
+    pub compose_url: Entity<InputState>,
+    pub compose_headers: Entity<TextareaState>,
+    pub compose_body: Entity<TextareaState>,
+    pub compose_busy: bool,
+
+    pub ruleset: TapRuleset,
+    pub rules_loaded: bool,
+    pub rules_busy: bool,
+    pub rules_error: Option<String>,
+    pub selected_group_id: Option<String>,
+    pub rule_editor: Entity<TextareaState>,
+    pub new_group_name: Entity<InputState>,
+    pub new_bp_pattern: Entity<InputState>,
+    pub new_bp_stage: String,
+    pending_rule_editor_text: Option<String>,
+    rules_task: Option<Task<()>>,
+
+    pub scope_mode: TapScopeMode,
+    pub scope_domains: Entity<TextareaState>,
+    pub scope_processes: Entity<TextareaState>,
+    pub scope_bypass: Entity<TextareaState>,
+    pub scope_block_quic: bool,
+    pub scope_storage_mb: Entity<InputState>,
+    pub cert_info: Option<TapCertificateInfo>,
+    scope_synced_config: Option<TapCaptureConfig>,
+    last_notified_export: Option<String>,
+
+    bp_refresh_task: Option<Task<()>>,
+    pub(super) aux_task: Option<Task<()>>,
+}
+
+impl Drop for MitmPageState {
+    fn drop(&mut self) {
+        if let Some(flag) = self.stream_stop.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+impl MitmPageState {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let lang = Lang::En;
+        let flow_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(lang, "mitm.flows.search_placeholder"))
+        });
+        let bp_edit_method = cx.new(|cx| InputState::new(window, cx).placeholder("GET / POST"));
+        let bp_edit_url =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://api.example.com/path"));
+        let bp_edit_status = cx.new(|cx| InputState::new(window, cx).placeholder("200"));
+        let bp_edit_body = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder(tr(lang, "mitm.bp.body_placeholder"))
+                .rows(4)
+        });
+        let compose_method = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value("GET")
+                .placeholder("GET")
+        });
+        let compose_url = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(lang, "mitm.compose.url_placeholder"))
+        });
+        let compose_headers = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder(tr(lang, "mitm.compose.headers_placeholder"))
+                .rows(3)
+        });
+        let compose_body = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder(tr(lang, "mitm.compose.body_placeholder"))
+                .rows(4)
+        });
+        let rule_editor = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder(tr(lang, "mitm.rules.editor_placeholder"))
+                .rows(14)
+        });
+        let new_group_name = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(lang, "mitm.rules.new_group_placeholder"))
+        });
+        let new_bp_pattern = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(lang, "mitm.rules.bp_pattern_placeholder"))
+        });
+        let scope_domains = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder(tr(lang, "mitm.scope.domains_placeholder"))
+                .rows(4)
+        });
+        let scope_processes = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder(tr(lang, "mitm.scope.processes_placeholder"))
+                .rows(3)
+        });
+        let scope_bypass = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder(tr(lang, "mitm.scope.bypass_placeholder"))
+                .rows(3)
+        });
+        let scope_storage_mb = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value("256")
+                .placeholder("16 – 10240")
+        });
+
+        Self {
+            active_tab: MitmTab::Flows,
+            active_session: None,
+            session_gen: 0,
+            stream_stop: None,
+            stream_task: None,
+            stream_connected: false,
+            stream_error: None,
+            last_commit_seq: 0,
+            paused_override: None,
+            capture_count: 0,
+
+            flows: Vec::new(),
+            flow_kind: FlowKindFilter::All,
+            flow_search,
+            selected_flow_id: None,
+            inspector_tab: InspectorTab::Overview,
+            selected_detail: None,
+            detail_loading: false,
+            detail_error: None,
+            detail_gen: 0,
+            detail_task: None,
+
+            req_body_text: String::new(),
+            req_body_next_offset: 0,
+            req_body_has_more: false,
+            req_body_truncated: false,
+            req_body_loading: false,
+            req_body_decode_error: None,
+            res_body_text: String::new(),
+            res_body_next_offset: 0,
+            res_body_has_more: false,
+            res_body_truncated: false,
+            res_body_loading: false,
+            res_body_decode_error: None,
+            body_load_task: None,
+
+            ws_frames: Vec::new(),
+            ws_next_after_seq: None,
+            ws_loading: false,
+            ws_load_task: None,
+
+            pending_breakpoints: Vec::new(),
+            pending_bp_count: 0,
+            show_breakpoints_panel: false,
+            active_bp_id: None,
+            bp_edit_method,
+            bp_edit_url,
+            bp_edit_status,
+            bp_edit_body,
+            bp_busy: false,
+            pending_bp_sync: None,
+
+            show_compose_panel: false,
+            compose_method,
+            compose_url,
+            compose_headers,
+            compose_body,
+            compose_busy: false,
+
+            ruleset: TapRuleset::default(),
+            rules_loaded: false,
+            rules_busy: false,
+            rules_error: None,
+            selected_group_id: None,
+            rule_editor,
+            new_group_name,
+            new_bp_pattern,
+            new_bp_stage: "request".to_owned(),
+            pending_rule_editor_text: None,
+            rules_task: None,
+
+            scope_mode: TapScopeMode::Targeted,
+            scope_domains,
+            scope_processes,
+            scope_bypass,
+            scope_block_quic: true,
+            scope_storage_mb,
+            cert_info: None,
+            scope_synced_config: None,
+            last_notified_export: None,
+
+            bp_refresh_task: None,
+            aux_task: None,
+        }
+    }
+
+    pub fn sync_placeholders(&self, lang: Lang, window: &mut Window, cx: &mut App) {
+        let single_inputs: [(Entity<InputState>, &'static str); 4] = [
+            (self.flow_search.clone(), "mitm.flows.search_placeholder"),
+            (self.compose_url.clone(), "mitm.compose.url_placeholder"),
+            (
+                self.new_group_name.clone(),
+                "mitm.rules.new_group_placeholder",
+            ),
+            (
+                self.new_bp_pattern.clone(),
+                "mitm.rules.bp_pattern_placeholder",
+            ),
+        ];
+        for (input, key) in single_inputs {
+            input.update(cx, |state, cx| {
+                state.set_placeholder(tr(lang, key), window, cx)
+            });
+        }
+        let textareas: [(Entity<TextareaState>, &'static str); 7] = [
+            (self.bp_edit_body.clone(), "mitm.bp.body_placeholder"),
+            (
+                self.compose_headers.clone(),
+                "mitm.compose.headers_placeholder",
+            ),
+            (self.compose_body.clone(), "mitm.compose.body_placeholder"),
+            (self.rule_editor.clone(), "mitm.rules.editor_placeholder"),
+            (self.scope_domains.clone(), "mitm.scope.domains_placeholder"),
+            (
+                self.scope_processes.clone(),
+                "mitm.scope.processes_placeholder",
+            ),
+            (self.scope_bypass.clone(), "mitm.scope.bypass_placeholder"),
+        ];
+        for (textarea, key) in textareas {
+            textarea.update(cx, |state, cx| {
+                state.set_placeholder(tr(lang, key), window, cx)
+            });
+        }
+    }
+
+    pub fn flush_pending_editor_syncs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(source) = self.pending_rule_editor_text.take() {
+            self.rule_editor.update(cx, |editor, cx| {
+                editor.set_value(source, window, cx);
+            });
+        }
+        if let Some(bp) = self.pending_bp_sync.take() {
+            self.bp_edit_method.update(cx, |input, cx| {
+                input.set_value(bp.method.clone(), window, cx);
+            });
+            self.bp_edit_url.update(cx, |input, cx| {
+                input.set_value(bp.url.clone(), window, cx);
+            });
+            self.bp_edit_status.update(cx, |input, cx| {
+                let status = if bp.status > 0 {
+                    bp.status.to_string()
+                } else {
+                    String::new()
+                };
+                input.set_value(status, window, cx);
+            });
+            self.bp_edit_body.update(cx, |input, cx| {
+                input.set_value(bp.body.unwrap_or_default(), window, cx);
+            });
+        }
+    }
+
+    pub fn sync_with_status(
+        &mut self,
+        status: &TapSessionStatus,
+        exported_path: Option<&str>,
+        lang: Lang,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_scope_form(&status.config, window, cx);
+
+        if let Some(path) = exported_path
+            && self.last_notified_export.as_deref() != Some(path)
+        {
+            self.last_notified_export = Some(path.to_owned());
+            window.push_notification(
+                Notification::success(i18n::fmt(lang, "mitm.cert.exported", &[("path", path)])),
+                cx,
+            );
+        }
+
+        let next_session = if status.running {
+            status
+                .api_addr
+                .as_ref()
+                .zip(status.ui_token.as_ref())
+                .filter(|(addr, token)| !addr.is_empty() && !token.is_empty())
+                .map(|(addr, token)| (addr.clone(), token.clone()))
+        } else {
+            None
+        };
+
+        if self.active_session != next_session {
+            match next_session {
+                Some((api_addr, ui_token)) => {
+                    self.paused_override = Some(status.paused);
+                    self.start_stream(api_addr, ui_token, cx);
+                }
+                None => {
+                    self.stop_stream(cx);
+                    self.paused_override = None;
+                    self.cert_info = None;
+                }
+            }
+        }
+    }
+
+    pub fn sync_scope_form(
+        &mut self,
+        config: &TapCaptureConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.scope_synced_config.as_ref() == Some(config) {
+            return;
+        }
+        let any_focused = self
+            .scope_domains
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+            || self
+                .scope_processes
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .scope_bypass
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .scope_storage_mb
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
+        if any_focused {
+            return;
+        }
+        self.apply_config_to_scope_form(config, window, cx);
+    }
+
+    pub fn apply_config_to_scope_form(
+        &mut self,
+        config: &TapCaptureConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scope_mode = config.scope_mode;
+        self.scope_block_quic = config.block_quic;
+        let domains = format_line_list(&config.domains);
+        let processes = format_line_list(&config.processes);
+        let bypass = format_line_list(&config.bypass_hosts);
+        let storage = config.storage_mb.to_string();
+        self.scope_domains
+            .update(cx, |input, cx| input.set_value(domains, window, cx));
+        self.scope_processes
+            .update(cx, |input, cx| input.set_value(processes, window, cx));
+        self.scope_bypass
+            .update(cx, |input, cx| input.set_value(bypass, window, cx));
+        self.scope_storage_mb
+            .update(cx, |input, cx| input.set_value(storage, window, cx));
+        self.scope_synced_config = Some(config.clone());
+    }
+
+    pub fn build_scope_config(&self, cx: &App) -> Result<TapCaptureConfig, &'static str> {
+        let storage_raw = self.scope_storage_mb.read(cx).value();
+        let Some(storage_mb) = validate_storage_mb(&storage_raw) else {
+            return Err("mitm.scope.storage_invalid");
+        };
+        let config = TapCaptureConfig {
+            scope_mode: self.scope_mode,
+            domains: parse_line_list(&self.scope_domains.read(cx).value()),
+            processes: parse_line_list(&self.scope_processes.read(cx).value()),
+            bypass_hosts: parse_line_list(&self.scope_bypass.read(cx).value()),
+            block_quic: self.scope_block_quic,
+            storage_mb,
+        };
+        Ok(config.normalized())
+    }
+
+    pub fn is_paused(&self, status: &TapSessionStatus) -> bool {
+        self.paused_override.unwrap_or(status.paused)
+    }
+
+    pub(super) fn session_gen(&self) -> u64 {
+        self.session_gen
+    }
+
+    pub fn current_client(&self) -> Option<Result<TapClient, crate::domain::AppError>> {
+        self.active_session
+            .as_ref()
+            .map(|(addr, token)| TapClient::new(addr.clone(), token.clone()))
+    }
+
+    fn reset_session_state(&mut self) {
+        self.session_gen = self.session_gen.wrapping_add(1);
+        self.detail_gen = self.detail_gen.wrapping_add(1);
+        self.detail_task = None;
+        self.body_load_task = None;
+        self.ws_load_task = None;
+        self.bp_refresh_task = None;
+        self.rules_task = None;
+        self.aux_task = None;
+        self.last_commit_seq = 0;
+        self.capture_count = 0;
+        self.flows.clear();
+        self.selected_flow_id = None;
+        self.selected_detail = None;
+        self.detail_loading = false;
+        self.detail_error = None;
+        self.reset_body_buffers();
+        self.ws_frames.clear();
+        self.ws_next_after_seq = None;
+        self.ws_loading = false;
+        self.pending_breakpoints.clear();
+        self.pending_bp_count = 0;
+        self.active_bp_id = None;
+        self.pending_bp_sync = None;
+        self.bp_busy = false;
+        self.compose_busy = false;
+        self.ruleset = TapRuleset::default();
+        self.rules_loaded = false;
+        self.rules_busy = false;
+        self.rules_error = None;
+        self.selected_group_id = None;
+        self.pending_rule_editor_text = None;
+        self.cert_info = None;
+    }
+
+    pub fn stop_stream(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = self.stream_stop.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        self.stream_task = None;
+        self.active_session = None;
+        self.stream_connected = false;
+        self.stream_error = None;
+        self.reset_session_state();
+        cx.notify();
+    }
+
+    fn start_stream(&mut self, api_addr: String, ui_token: String, cx: &mut Context<Self>) {
+        if let Some(flag) = self.stream_stop.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        self.stream_task = None;
+        self.reset_session_state();
+        let expected_session = self.session_gen;
+        let stop = Arc::new(AtomicBool::new(false));
+        self.stream_stop = Some(Arc::clone(&stop));
+        self.active_session = Some((api_addr.clone(), ui_token.clone()));
+        self.stream_connected = false;
+        self.stream_error = None;
+
+        let (sender, mut receiver) = futures::channel::mpsc::unbounded::<StreamMessage>();
+        let thread_stop = Arc::clone(&stop);
+        let _ = std::thread::Builder::new()
+            .name("verge-tap-sse".into())
+            .spawn(move || {
+                let client = match TapClient::new(api_addr, ui_token) {
+                    Ok(client) => client,
+                    Err(error) => {
+                        let _ = sender.unbounded_send(StreamMessage::Disconnected(error.message));
+                        return;
+                    }
+                };
+                let initial_filter = TapFlowFilter {
+                    limit: Some(200),
+                    ..TapFlowFilter::default()
+                };
+                let status = client.status().ok();
+                let (flows, mut after_seq) = match client.list_flows(&initial_filter) {
+                    Ok(page) => (page.flows, page.commit_seq),
+                    Err(_) => (Vec::new(), 0),
+                };
+                let breakpoints = client.list_pending_breakpoints().unwrap_or_default();
+                let rules = client.get_rules().ok();
+                let cert = client.get_certificate().ok();
+                if sender
+                    .unbounded_send(StreamMessage::Bootstrap {
+                        status,
+                        flows,
+                        commit_seq: after_seq,
+                        breakpoints,
+                        rules,
+                        cert,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+
+                let stream_filter = TapFlowFilter::default();
+                while !thread_stop.load(Ordering::Relaxed) {
+                    let _ = sender.unbounded_send(StreamMessage::Connected);
+                    let result = client.stream_events(
+                        after_seq,
+                        &stream_filter,
+                        true,
+                        Arc::clone(&thread_stop),
+                        |event| {
+                            match &event {
+                                TapStreamEvent::Flow(flow) => {
+                                    after_seq = after_seq.max(flow.commit_seq);
+                                }
+                                TapStreamEvent::Sse(update) | TapStreamEvent::Ws(update) => {
+                                    after_seq = after_seq.max(update.commit_seq);
+                                }
+                                TapStreamEvent::Cursor { commit_seq }
+                                | TapStreamEvent::Reset { commit_seq } => {
+                                    after_seq = *commit_seq;
+                                }
+                                TapStreamEvent::Breakpoints { .. } => {}
+                            }
+                            sender.unbounded_send(StreamMessage::Event(event)).is_ok()
+                                && !thread_stop.load(Ordering::Relaxed)
+                        },
+                    );
+                    if thread_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Err(error) = result {
+                        let _ = sender.unbounded_send(StreamMessage::Disconnected(error.message));
+                    }
+                    for _ in 0..8 {
+                        if thread_stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            });
+
+        let ui_stop = Arc::clone(&stop);
+        self.stream_task = Some(cx.spawn(async move |this, cx| {
+            while let Some(message) = receiver.next().await {
+                if ui_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let ok = this.update(cx, |state, cx| {
+                    if state.session_gen == expected_session {
+                        state.handle_stream_message(message, cx);
+                    }
+                });
+                if ok.is_err() {
+                    ui_stop.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn handle_stream_message(&mut self, message: StreamMessage, cx: &mut Context<Self>) {
+        match message {
+            StreamMessage::Bootstrap {
+                status,
+                flows,
+                commit_seq,
+                breakpoints,
+                rules,
+                cert,
+            } => {
+                self.stream_connected = true;
+                self.stream_error = None;
+                self.last_commit_seq = commit_seq;
+                if let Some(status) = status {
+                    self.paused_override = Some(status.paused);
+                    self.capture_count = status.capture_count;
+                }
+                self.flows.clear();
+                tap::merge_flows(&mut self.flows, flows, MAX_FLOWS);
+                self.pending_bp_count = breakpoints.len();
+                self.pending_breakpoints = breakpoints;
+                if let Some(ruleset) = rules {
+                    self.apply_loaded_ruleset(ruleset);
+                }
+                if let Some(cert) = cert {
+                    self.cert_info = Some(cert);
+                }
+                cx.notify();
+            }
+            StreamMessage::Connected => {
+                self.stream_connected = true;
+                self.stream_error = None;
+                cx.notify();
+            }
+            StreamMessage::Disconnected(error) => {
+                self.stream_connected = false;
+                self.stream_error = Some(error);
+                cx.notify();
+            }
+            StreamMessage::Event(event) => {
+                self.apply_stream_event(event, cx);
+            }
+        }
+    }
+
+    fn apply_stream_event(&mut self, event: TapStreamEvent, cx: &mut Context<Self>) {
+        match event {
+            TapStreamEvent::Flow(summary) => {
+                let flow_id = summary.id;
+                self.last_commit_seq = self.last_commit_seq.max(summary.commit_seq);
+                tap::merge_flows(&mut self.flows, std::iter::once(summary), MAX_FLOWS);
+                self.capture_count = self.capture_count.max(self.flows.len() as i64);
+                if self.selected_flow_id == Some(flow_id) && !self.detail_loading {
+                    self.fetch_flow_detail(flow_id, false, cx);
+                }
+                cx.notify();
+            }
+            TapStreamEvent::Sse(update) => {
+                self.last_commit_seq = self.last_commit_seq.max(update.commit_seq);
+                if let Some(flow) = self.flows.iter_mut().find(|flow| flow.id == update.flow_id) {
+                    flow.is_sse = true;
+                    flow.sse_event_count = update.total;
+                }
+                if self.selected_flow_id == Some(update.flow_id)
+                    && let Some(detail) = self.selected_detail.as_mut()
+                {
+                    detail.sse_truncated |= update.truncated;
+                    if !update.events.is_empty() {
+                        detail.sse_events.extend(update.events);
+                        if detail.sse_events.len() > MAX_LIVE_SSE_EVENTS {
+                            let drop_count = detail.sse_events.len() - MAX_LIVE_SSE_EVENTS;
+                            detail.sse_events.drain(..drop_count);
+                            detail.sse_truncated = true;
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            TapStreamEvent::Ws(update) => {
+                self.last_commit_seq = self.last_commit_seq.max(update.commit_seq);
+                if let Some(flow) = self.flows.iter_mut().find(|flow| flow.id == update.flow_id) {
+                    flow.is_websocket = true;
+                    flow.ws_frame_count = update.total;
+                }
+                if self.selected_flow_id == Some(update.flow_id)
+                    && self.inspector_tab == InspectorTab::Ws
+                    && !self.ws_loading
+                {
+                    self.load_more_ws_frames(cx);
+                }
+                cx.notify();
+            }
+            TapStreamEvent::Cursor { commit_seq } => {
+                self.last_commit_seq = self.last_commit_seq.max(commit_seq);
+            }
+            TapStreamEvent::Reset { commit_seq } => {
+                self.last_commit_seq = commit_seq;
+                self.flows.clear();
+                self.capture_count = 0;
+                self.selected_flow_id = None;
+                self.selected_detail = None;
+                self.ws_frames.clear();
+                self.ws_next_after_seq = None;
+                self.reset_body_buffers();
+                cx.notify();
+            }
+            TapStreamEvent::Breakpoints { pending_count } => {
+                self.pending_bp_count = pending_count;
+                if pending_count == 0 {
+                    self.pending_breakpoints.clear();
+                    self.active_bp_id = None;
+                } else {
+                    self.refresh_pending_breakpoints(cx);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn reset_body_buffers(&mut self) {
+        self.req_body_text.clear();
+        self.req_body_next_offset = 0;
+        self.req_body_has_more = false;
+        self.req_body_truncated = false;
+        self.req_body_loading = false;
+        self.req_body_decode_error = None;
+        self.res_body_text.clear();
+        self.res_body_next_offset = 0;
+        self.res_body_has_more = false;
+        self.res_body_truncated = false;
+        self.res_body_loading = false;
+        self.res_body_decode_error = None;
+    }
+
+    pub fn select_flow(&mut self, flow_id: i64, cx: &mut Context<Self>) {
+        if self.selected_flow_id == Some(flow_id) && self.selected_detail.is_some() {
+            return;
+        }
+        self.selected_flow_id = Some(flow_id);
+        let is_sse = self
+            .flows
+            .iter()
+            .find(|flow| flow.id == flow_id)
+            .is_some_and(|flow| flow.is_sse || flow.sse_event_count > 0);
+        let is_ws = self
+            .flows
+            .iter()
+            .find(|flow| flow.id == flow_id)
+            .is_some_and(|flow| flow.is_websocket || flow.ws_frame_count > 0);
+        if (self.inspector_tab == InspectorTab::Sse && !is_sse)
+            || (self.inspector_tab == InspectorTab::Ws && !is_ws)
+        {
+            self.inspector_tab = InspectorTab::Overview;
+        }
+        self.selected_detail = None;
+        self.detail_error = None;
+        self.ws_frames.clear();
+        self.ws_next_after_seq = None;
+        self.reset_body_buffers();
+        self.fetch_flow_detail(flow_id, true, cx);
+        cx.notify();
+    }
+
+    fn fetch_flow_detail(&mut self, flow_id: i64, fetch_bodies: bool, cx: &mut Context<Self>) {
+        let Some(Ok(client)) = self.current_client() else {
+            return;
+        };
+        let is_ws = self
+            .flows
+            .iter()
+            .find(|flow| flow.id == flow_id)
+            .is_some_and(|flow| flow.is_websocket || flow.ws_frame_count > 0);
+        self.detail_gen = self.detail_gen.wrapping_add(1);
+        let expected_gen = self.detail_gen;
+        self.detail_loading = true;
+        if fetch_bodies {
+            self.req_body_loading = true;
+            self.res_body_loading = true;
+        }
+        if is_ws && fetch_bodies {
+            self.ws_loading = true;
+        }
+
+        self.detail_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let detail = client.get_flow(flow_id)?;
+                    let req_chunk = if fetch_bodies && detail.request_body.captured_size > 0 {
+                        client
+                            .get_body(flow_id, "request", 0, BODY_CHUNK_LIMIT, true)
+                            .ok()
+                    } else {
+                        None
+                    };
+                    let res_chunk = if fetch_bodies && detail.response_body.captured_size > 0 {
+                        client
+                            .get_body(flow_id, "response", 0, BODY_CHUNK_LIMIT, true)
+                            .ok()
+                    } else {
+                        None
+                    };
+                    let ws_page = if is_ws && fetch_bodies {
+                        client.get_ws_frames(flow_id, 0, WS_FRAMES_PAGE_LIMIT).ok()
+                    } else {
+                        None
+                    };
+                    Ok::<_, crate::domain::AppError>((detail, req_chunk, res_chunk, ws_page))
+                })
+                .await;
+
+            let _ = this.update(cx, |state, cx| {
+                if state.detail_gen != expected_gen || state.selected_flow_id != Some(flow_id) {
+                    return;
+                }
+                state.detail_loading = false;
+                state.req_body_loading = false;
+                state.res_body_loading = false;
+                state.ws_loading = false;
+                match outcome {
+                    Ok((detail, req_chunk, res_chunk, ws_page)) => {
+                        state.detail_error = None;
+                        state.selected_detail = Some(detail);
+                        if let Some(chunk) = req_chunk {
+                            state.apply_body_chunk("request", chunk, true);
+                        }
+                        if let Some(chunk) = res_chunk {
+                            state.apply_body_chunk("response", chunk, true);
+                        }
+                        if let Some(page) = ws_page {
+                            state.ws_frames = page.frames;
+                            state.ws_next_after_seq = page.next_after_seq;
+                        }
+                    }
+                    Err(error) => {
+                        state.detail_error = Some(error.message);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn apply_body_chunk(&mut self, side: &str, chunk: TapBodyChunk, replace: bool) {
+        if side == "request" {
+            if replace {
+                self.req_body_text = chunk.data;
+            } else {
+                self.req_body_text.push_str(&chunk.data);
+            }
+            self.req_body_next_offset = chunk.next_offset;
+            self.req_body_has_more = chunk.has_more;
+            self.req_body_truncated = chunk.truncated;
+            self.req_body_decode_error = chunk.decode_error;
+        } else {
+            if replace {
+                self.res_body_text = chunk.data;
+            } else {
+                self.res_body_text.push_str(&chunk.data);
+            }
+            self.res_body_next_offset = chunk.next_offset;
+            self.res_body_has_more = chunk.has_more;
+            self.res_body_truncated = chunk.truncated;
+            self.res_body_decode_error = chunk.decode_error;
+        }
+    }
+
+    pub fn load_more_body(&mut self, side: &'static str, cx: &mut Context<Self>) {
+        let Some(flow_id) = self.selected_flow_id else {
+            return;
+        };
+        let (offset, loading) = if side == "request" {
+            (self.req_body_next_offset, self.req_body_loading)
+        } else {
+            (self.res_body_next_offset, self.res_body_loading)
+        };
+        if loading {
+            return;
+        }
+        let Some(Ok(client)) = self.current_client() else {
+            return;
+        };
+        if side == "request" {
+            self.req_body_loading = true;
+        } else {
+            self.res_body_loading = true;
+        }
+        let expected_gen = self.detail_gen;
+        cx.notify();
+
+        self.body_load_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(
+                    async move { client.get_body(flow_id, side, offset, BODY_CHUNK_LIMIT, true) },
+                )
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.detail_gen != expected_gen || state.selected_flow_id != Some(flow_id) {
+                    return;
+                }
+                if side == "request" {
+                    state.req_body_loading = false;
+                } else {
+                    state.res_body_loading = false;
+                }
+                if let Ok(chunk) = result {
+                    state.apply_body_chunk(side, chunk, false);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub fn load_more_ws_frames(&mut self, cx: &mut Context<Self>) {
+        let Some(flow_id) = self.selected_flow_id else {
+            return;
+        };
+        if self.ws_loading {
+            return;
+        }
+        let Some(Ok(client)) = self.current_client() else {
+            return;
+        };
+        let after_seq = self
+            .ws_next_after_seq
+            .or_else(|| self.ws_frames.last().map(|frame| frame.seq))
+            .unwrap_or(0);
+        let expected_gen = self.detail_gen;
+        self.ws_loading = true;
+        cx.notify();
+
+        self.ws_load_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(
+                    async move { client.get_ws_frames(flow_id, after_seq, WS_FRAMES_PAGE_LIMIT) },
+                )
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.detail_gen != expected_gen || state.selected_flow_id != Some(flow_id) {
+                    return;
+                }
+                state.ws_loading = false;
+                if let Ok(page) = result {
+                    for frame in page.frames {
+                        if state
+                            .ws_frames
+                            .last()
+                            .is_none_or(|last| frame.seq > last.seq)
+                        {
+                            state.ws_frames.push(frame);
+                        }
+                    }
+                    state.ws_next_after_seq = page.next_after_seq;
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub fn refresh_pending_breakpoints(&mut self, cx: &mut Context<Self>) {
+        let Some(Ok(client)) = self.current_client() else {
+            return;
+        };
+        let expected_session = self.session_gen;
+        self.bp_refresh_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.list_pending_breakpoints() })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.session_gen != expected_session {
+                    return;
+                }
+                if let Ok(list) = result {
+                    state.pending_bp_count = list.len();
+                    state.pending_breakpoints = list;
+                    if let Some(active_id) = state.active_bp_id.clone() {
+                        if !state
+                            .pending_breakpoints
+                            .iter()
+                            .any(|bp| bp.id == active_id)
+                        {
+                            state.active_bp_id =
+                                state.pending_breakpoints.first().map(|bp| bp.id.clone());
+                            if let Some(first) = state.pending_breakpoints.first().cloned() {
+                                state.pending_bp_sync = Some(first);
+                            }
+                        }
+                    } else if let Some(first) = state.pending_breakpoints.first().cloned() {
+                        state.active_bp_id = Some(first.id.clone());
+                        state.pending_bp_sync = Some(first);
+                    }
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    pub fn toggle_pause(&mut self, target_paused: bool, cx: &mut Context<Self>) {
+        let Some(Ok(client)) = self.current_client() else {
+            return;
+        };
+        let expected_session = self.session_gen;
+        self.paused_override = Some(target_paused);
+        cx.notify();
+        self.aux_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    client.patch_settings(&TapSettingsPatch {
+                        bypass_hosts: None,
+                        paused: Some(target_paused),
+                        storage_mb: None,
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.session_gen != expected_session {
+                    return;
+                }
+                if result.is_err() {
+                    state.paused_override = Some(!target_paused);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub fn clear_flows(&mut self, cx: &mut Context<Self>) {
+        let Some(Ok(client)) = self.current_client() else {
+            return;
+        };
+        let expected_session = self.session_gen;
+        self.aux_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.clear_flows() })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.session_gen != expected_session {
+                    return;
+                }
+                if result.is_ok() {
+                    state.flows.clear();
+                    state.capture_count = 0;
+                    state.selected_flow_id = None;
+                    state.selected_detail = None;
+                    state.ws_frames.clear();
+                    state.ws_next_after_seq = None;
+                    state.reset_body_buffers();
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    pub(super) fn apply_loaded_ruleset(&mut self, ruleset: TapRuleset) {
+        let previous_id = self.selected_group_id.clone();
+        self.ruleset = ruleset;
+        self.rules_loaded = true;
+        self.rules_error = None;
+        let next_group = previous_id
+            .and_then(|id| self.ruleset.groups.iter().find(|group| group.id == id))
+            .or_else(|| self.ruleset.groups.first())
+            .cloned();
+        if let Some(group) = next_group {
+            self.selected_group_id = Some(group.id);
+            self.pending_rule_editor_text = Some(group.source);
+        } else {
+            self.selected_group_id = None;
+            self.pending_rule_editor_text = Some(String::new());
+        }
+    }
+
+    pub(super) fn commit_active_rule_editor_to_ruleset(&mut self, cx: &App) {
+        let Some(selected_id) = self.selected_group_id.as_deref() else {
+            return;
+        };
+        let source = self.rule_editor.read(cx).value().to_string();
+        if let Some(group) = self
+            .ruleset
+            .groups
+            .iter_mut()
+            .find(|group| group.id == selected_id)
+        {
+            group.source = source;
+        }
+    }
+
+    pub fn reload_rules(&mut self, cx: &mut Context<Self>) {
+        let Some(Ok(client)) = self.current_client() else {
+            return;
+        };
+        let expected_session = self.session_gen;
+        self.rules_busy = true;
+        self.rules_error = None;
+        cx.notify();
+        self.rules_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.get_rules() })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.session_gen != expected_session {
+                    return;
+                }
+                state.rules_busy = false;
+                match result {
+                    Ok(ruleset) => state.apply_loaded_ruleset(ruleset),
+                    Err(error) => state.rules_error = Some(error.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+}
+
+impl MainView {
+    pub(crate) fn sync_mitm_page(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let status = self.state.tap_status.clone();
+        let exported = self.state.tap_last_exported_path.clone();
+        let lang = self.lang();
+        self.mitm_page.update(cx, |page, cx| {
+            page.sync_with_status(&status, exported.as_deref(), lang, window, cx);
+        });
+    }
+
+    pub(crate) fn sync_mitm_placeholders(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang();
+        self.mitm_page.update(cx, |page, cx| {
+            page.sync_placeholders(lang, window, cx);
+        });
+    }
+
+    pub(crate) fn start_mitm_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang();
+        match self.mitm_page.read(cx).build_scope_config(cx) {
+            Ok(config) => self.dispatch(UiAction::StartTap { config }, cx),
+            Err(key) => {
+                window.push_notification(Notification::error(tr(lang, key)), cx);
+            }
+        }
+    }
+}
+
+pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) -> AnyElement {
+    view.mitm_page.update(cx, |page, cx| {
+        page.flush_pending_editor_syncs(window, cx);
+    });
+
+    let hairline = cx.theme().border;
+    let running = view.state.tap_status.running;
+    let active_tab = view.mitm_page.read(cx).active_tab;
+
+    let body = match active_tab {
+        MitmTab::Flows => {
+            if running {
+                flows::render(view, cx)
+            } else {
+                render_stopped_flows(view, cx)
+            }
+        }
+        MitmTab::Rules => {
+            if running {
+                rules::render(view, cx)
+            } else {
+                render_stopped_rules(view, cx)
+            }
+        }
+        MitmTab::Scope => scope::render(view, cx),
+    };
+
+    v_flex()
+        .id("mitm-page")
+        .debug_selector(|| "mitm-page".into())
+        .size_full()
+        .min_h_0()
+        .overflow_hidden()
+        .child(render_topbar(view, hairline, window, cx))
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(body),
+        )
+        .into_any_element()
+}
+
+fn render_topbar(
+    view: &MainView,
+    hairline: Hsla,
+    window: &mut Window,
+    cx: &mut Context<MainView>,
+) -> AnyElement {
+    const TABS: [MitmTab; 3] = [MitmTab::Flows, MitmTab::Rules, MitmTab::Scope];
+    let lang = view.lang();
+    let tap_status = &view.state.tap_status;
+    let running = tap_status.running;
+    let busy = view.state.tap_busy;
+    let page_state = view.mitm_page.read(cx);
+    let current_tab = page_state.active_tab;
+    let paused = page_state.is_paused(tap_status);
+    let flow_count = page_state.flows.len();
+
+    let status_badge = if running {
+        let port_label = tap_status
+            .proxy_addr
+            .as_deref()
+            .and_then(|addr| addr.rsplit(':').next())
+            .map(|port| format!(":{port}"))
+            .unwrap_or_default();
+        let label = if paused {
+            tr(lang, "mitm.status.paused").to_owned()
+        } else if !port_label.is_empty() {
+            i18n::fmt(
+                lang,
+                "mitm.status.running_port_count",
+                &[("port", &port_label), ("count", &flow_count.to_string())],
+            )
+        } else {
+            tr(lang, "mitm.status.running").to_owned()
+        };
+        let color = if paused {
+            cx.theme().warning
+        } else {
+            cx.theme().success
+        };
+        status_pill(color, label, cx).into_any_element()
+    } else {
+        div()
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .px_2p5()
+            .h(px(22.))
+            .rounded_full()
+            .bg(cx.theme().muted)
+            .border_1()
+            .border_color(cx.theme().border)
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .text_xs()
+            .font_medium()
+            .text_color(cx.theme().muted_foreground)
+            .child(
+                div()
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(cx.theme().muted_foreground.opacity(0.6)),
+            )
+            .child(tr(lang, "mitm.status.stopped"))
+            .into_any_element()
+    };
+
+    let tabs = h_flex()
+        .id("mitm-tab-group")
+        .debug_selector(|| "mitm-tab-group".into())
+        .flex_shrink_0()
+        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded(px(8.))
+        .bg(cx.theme().muted)
+        .border_1()
+        .border_color(cx.theme().border)
+        .children(TABS.map(|tab| {
+            let active = current_tab == tab;
+            let (id, label) = match tab {
+                MitmTab::Flows => ("mitm-tab-flows", tr(lang, "mitm.tab.flows")),
+                MitmTab::Rules => ("mitm-tab-rules", tr(lang, "mitm.tab.rules")),
+                MitmTab::Scope => ("mitm-tab-scope", tr(lang, "mitm.tab.scope")),
+            };
+            Button::new(id)
+                .debug_selector(move || id.into())
+                .ghost()
+                .xsmall()
+                .label(label)
+                .h_full()
+                .px_2p5()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(transparent_black())
+                .selected(active)
+                .when(!active, |button| {
+                    button.text_color(cx.theme().muted_foreground)
+                })
+                .when(active, |button| {
+                    button
+                        .bg(cx.theme().group_box)
+                        .text_color(cx.theme().accent_foreground)
+                        .border_color(cx.theme().list_active_border.opacity(0.75))
+                        .shadow(appearance::elevated_pill_shadows(cx))
+                        .font_medium()
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.mitm_page.update(cx, |page, cx| {
+                        if page.active_tab != tab {
+                            page.active_tab = tab;
+                            if tab == MitmTab::Rules
+                                && !page.rules_loaded
+                                && page.active_session.is_some()
+                            {
+                                page.reload_rules(cx);
+                            }
+                            cx.notify();
+                        }
+                    });
+                }))
+        }));
+
+    let power_btn = if running {
+        Button::new("mitm-stop-btn")
+            .debug_selector(|| "mitm-stop-btn".into())
+            .small()
+            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+            .danger()
+            .loading(busy)
+            .disabled(busy)
+            .icon(IconName::Square)
+            .label(tr(lang, "mitm.action.stop"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.dispatch(UiAction::StopTap, cx);
+            }))
+            .into_any_element()
+    } else {
+        Button::new("mitm-start-btn")
+            .debug_selector(|| "mitm-start-btn".into())
+            .small()
+            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+            .primary()
+            .loading(busy)
+            .disabled(busy || !tap_status.binary_available)
+            .icon(IconName::Play)
+            .label(tr(lang, "mitm.action.start"))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.start_mitm_capture(window, cx);
+            }))
+            .into_any_element()
+    };
+
+    full_bleed_topbar("mitm-topbar", hairline)
+        .gap_2()
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(metrics::PAGE_TITLE))
+                        .line_height(px(metrics::CONTROL))
+                        .font_semibold()
+                        .child(tr(lang, "mitm.title")),
+                )
+                .child(status_badge),
+        )
+        .child(
+            window_drag_region("mitm-topbar-drag-left", window, cx)
+                .flex_1()
+                .h_full()
+                .min_w(px(8.)),
+        )
+        .child(tabs)
+        .child(
+            window_drag_region("mitm-topbar-drag-right", window, cx)
+                .flex_1()
+                .h_full()
+                .min_w(px(8.)),
+        )
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_2()
+                .when(running, |row| {
+                    row.child(
+                        Button::new("mitm-pause-toggle")
+                            .debug_selector(|| "mitm-pause-toggle".into())
+                            .small()
+                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .outline()
+                            .icon(if paused {
+                                IconName::Play
+                            } else {
+                                IconName::Pause
+                            })
+                            .label(tr(
+                                lang,
+                                if paused {
+                                    "mitm.action.resume"
+                                } else {
+                                    "mitm.action.pause"
+                                },
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.mitm_page.update(cx, |page, cx| {
+                                    page.toggle_pause(!paused, cx);
+                                });
+                            })),
+                    )
+                })
+                .child(power_btn),
+        )
+        .into_any_element()
+}
+
+fn render_stopped_flows(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
+    let lang = view.lang();
+    let dark = cx.theme().is_dark();
+    let tap_status = &view.state.tap_status;
+    let busy = view.state.tap_busy;
+    let config = &tap_status.config;
+
+    let scope_summary = match config.scope_mode {
+        TapScopeMode::Targeted => {
+            let domain_count = config.domains.len();
+            let proc_count = config.processes.len();
+            if domain_count == 0 && proc_count == 0 {
+                tr(lang, "mitm.idle.scope_empty").to_owned()
+            } else {
+                i18n::fmt(
+                    lang,
+                    "mitm.idle.scope_targeted_summary",
+                    &[
+                        ("domains", &domain_count.to_string()),
+                        ("processes", &proc_count.to_string()),
+                    ],
+                )
+            }
+        }
+        TapScopeMode::AllHttp => tr(lang, "mitm.scope.mode_all").to_owned(),
+    };
+
+    let (ca_label, ca_color) = match tap_status.ca_trusted {
+        Some(true) => (tr(lang, "mitm.cert.trusted"), cx.theme().success),
+        Some(false) => (tr(lang, "mitm.cert.untrusted"), cx.theme().warning),
+        None => (tr(lang, "mitm.cert.unknown"), cx.theme().muted_foreground),
+    };
+
+    let mut target_chips: Vec<String> = config.domains.iter().take(4).cloned().collect();
+    if target_chips.len() < 4 {
+        target_chips.extend(
+            config
+                .processes
+                .iter()
+                .take(4 - target_chips.len())
+                .cloned(),
+        );
+    }
+
+    div()
+        .id("mitm-idle-scroll")
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_y_scrollbar()
+        .child(
+            v_flex()
+                .w_full()
+                .items_center()
+                .justify_center()
+                .px(px(24.))
+                .py(px(36.))
+                .gap_4()
+                .child(
+                    div()
+                        .size(px(52.))
+                        .rounded(px(14.))
+                        .bg(appearance::emblem_surface(cx))
+                        .border_1()
+                        .border_color(cx.theme().list_active_border.opacity(if dark {
+                            0.4
+                        } else {
+                            0.55
+                        }))
+                        .shadow(appearance::panel_shadows(cx))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(IconName::Inspector)
+                                .size_6()
+                                .text_color(cx.theme().primary),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_semibold()
+                                .child(tr(lang, "mitm.idle.title")),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(480.))
+                                .text_sm()
+                                .text_center()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(tr(lang, "mitm.idle.desc")),
+                        ),
+                )
+                .when(!tap_status.binary_available, |col| {
+                    col.child(
+                        div().w_full().max_w(px(480.)).child(
+                            Alert::warning(
+                                "mitm-binary-missing",
+                                tr(lang, "mitm.idle.binary_missing_desc"),
+                            )
+                            .title(tr(lang, "mitm.idle.binary_missing_title")),
+                        ),
+                    )
+                })
+                .when_some(tap_status.last_error.clone(), |col, err| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .max_w(px(480.))
+                            .child(Alert::error("mitm-last-error", err)),
+                    )
+                })
+                .child(
+                    v_flex()
+                        .w_full()
+                        .max_w(px(480.))
+                        .rounded(px(metrics::PANEL_RADIUS))
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().group_box)
+                        .overflow_hidden()
+                        .child(
+                            h_flex()
+                                .px(px(14.))
+                                .py(px(10.))
+                                .border_b_1()
+                                .border_color(cx.theme().border.opacity(0.7))
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(tr(lang, "mitm.scope.mode_label")),
+                                )
+                                .child(div().text_xs().font_semibold().child(scope_summary)),
+                        )
+                        .when(!target_chips.is_empty(), |box_el| {
+                            let mono = cx.theme().mono_font_family.clone();
+                            box_el.child(
+                                h_flex()
+                                    .px(px(14.))
+                                    .py(px(9.))
+                                    .border_b_1()
+                                    .border_color(cx.theme().border.opacity(0.7))
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(tr(lang, "mitm.idle.targets_label")),
+                                    )
+                                    .child(h_flex().flex_wrap().justify_end().gap_1().children(
+                                        target_chips.into_iter().map(|chip| {
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded(px(5.))
+                                                .bg(cx.theme().muted)
+                                                .border_1()
+                                                .border_color(cx.theme().border.opacity(0.7))
+                                                .font_family(mono.clone())
+                                                .text_size(px(11.))
+                                                .child(chip)
+                                        }),
+                                    )),
+                            )
+                        })
+                        .child(
+                            h_flex()
+                                .px(px(14.))
+                                .py(px(10.))
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(tr(lang, "mitm.cert.title")),
+                                )
+                                .child(semantic_pill(ca_label, ca_color, cx)),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2p5()
+                        .child(
+                            Button::new("mitm-idle-start")
+                                .debug_selector(|| "mitm-idle-start".into())
+                                .primary()
+                                .small()
+                                .h(px(metrics::CONTROL))
+                                .px_4()
+                                .loading(busy)
+                                .disabled(busy || !tap_status.binary_available)
+                                .icon(IconName::Play)
+                                .label(tr(lang, "mitm.action.start"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_mitm_capture(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("mitm-idle-scope")
+                                .debug_selector(|| "mitm-idle-scope".into())
+                                .outline()
+                                .small()
+                                .h(px(metrics::CONTROL))
+                                .px_3()
+                                .icon(IconName::Settings2)
+                                .label(tr(lang, "mitm.tab.scope"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.mitm_page.update(cx, |page, cx| {
+                                        page.active_tab = MitmTab::Scope;
+                                        cx.notify();
+                                    });
+                                })),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_stopped_rules(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
+    let lang = view.lang();
+    let tap_status = &view.state.tap_status;
+    let busy = view.state.tap_busy;
+    super::EmptyState::new(
+        IconName::Replace,
+        tr(lang, "mitm.rules.stopped_title"),
+        tr(lang, "mitm.rules.stopped_desc"),
+    )
+    .action(
+        Button::new("mitm-rules-start")
+            .primary()
+            .small()
+            .h(px(metrics::CONTROL))
+            .loading(busy)
+            .disabled(busy || !tap_status.binary_available)
+            .icon(IconName::Play)
+            .label(tr(lang, "mitm.action.start"))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.start_mitm_capture(window, cx);
+            })),
+    )
+    .into_any_element()
+}
+
+pub(super) fn section_bar(cx: &App) -> Div {
+    h_flex()
+        .w_full()
+        .px(px(16.))
+        .py(px(7.))
+        .bg(cx.theme().muted)
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .text_xs()
+        .font_semibold()
+}
+
+pub(super) fn semantic_pill(label: impl Into<SharedString>, color: Hsla, cx: &App) -> Div {
+    let dark = cx.theme().is_dark();
+    div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(px(5.))
+        .text_size(px(10.5))
+        .line_height(px(16.))
+        .font_semibold()
+        .bg(color.opacity(if dark { 0.16 } else { 0.11 }))
+        .text_color(color)
+        .child(label.into())
+}
+
+pub(super) fn method_color(method: &str, cx: &App) -> Hsla {
+    match method.to_ascii_uppercase().as_str() {
+        "GET" | "HEAD" => cx.theme().chart_2,
+        "POST" => cx.theme().primary,
+        "PUT" | "PATCH" => cx.theme().warning,
+        "DELETE" => cx.theme().danger,
+        _ => cx.theme().muted_foreground,
+    }
+}
+
+pub(super) fn status_color(status: i32, cx: &App) -> Hsla {
+    match status {
+        101 => cx.theme().chart_2,
+        200..=299 => cx.theme().success,
+        300..=399 => cx.theme().chart_2,
+        400..=599 | 0 => cx.theme().danger,
+        _ => cx.theme().muted_foreground,
+    }
+}
+
+pub(crate) fn parse_line_list(raw: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_owned()) {
+            result.push(trimmed.to_owned());
+        }
+    }
+    result
+}
+
+pub(crate) fn format_line_list(entries: &[String]) -> String {
+    entries.join("\n")
+}
+
+pub(crate) fn validate_storage_mb(raw: &str) -> Option<u32> {
+    raw.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|value| (MIN_STORAGE_MB..=MAX_STORAGE_MB).contains(value))
+}
+
+pub(crate) fn flow_matches_kind(flow: &TapFlowSummary, kind: FlowKindFilter) -> bool {
+    match kind {
+        FlowKindFilter::All => true,
+        FlowKindFilter::Api => {
+            let ct = flow.content_type.to_ascii_lowercase();
+            let path = flow.path.to_ascii_lowercase();
+            ct.contains("json")
+                || ct.contains("xml")
+                || ct.contains("graphql")
+                || ct.contains("grpc")
+                || ct.contains("x-www-form-urlencoded")
+                || path.starts_with("/api")
+                || path.starts_with("/v1/")
+                || path.starts_with("/v2/")
+        }
+        FlowKindFilter::Sse => flow.is_sse || flow.sse_event_count > 0,
+        FlowKindFilter::Ws => flow.is_websocket || flow.ws_frame_count > 0,
+        FlowKindFilter::Error => flow.status >= 400 || flow.status == 0,
+        FlowKindFilter::Matched => !flow.matched_rules.is_empty(),
+    }
+}
+
+pub(crate) fn flow_matches_query(flow: &TapFlowSummary, query_lower: &str) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    flow.host.to_ascii_lowercase().contains(query_lower)
+        || flow.path.to_ascii_lowercase().contains(query_lower)
+        || flow.method.to_ascii_lowercase().contains(query_lower)
+        || flow.content_type.to_ascii_lowercase().contains(query_lower)
+        || flow.status.to_string().contains(query_lower)
+        || flow.matched_rules.iter().any(|hit| {
+            hit.group.to_ascii_lowercase().contains(query_lower)
+                || hit.action.to_ascii_lowercase().contains(query_lower)
+        })
+}
+
+pub(crate) fn filter_flows<'a>(
+    flows: &'a [TapFlowSummary],
+    kind: FlowKindFilter,
+    query: &str,
+) -> Vec<&'a TapFlowSummary> {
+    let query_lower = query.trim().to_ascii_lowercase();
+    flows
+        .iter()
+        .filter(|flow| flow_matches_kind(flow, kind) && flow_matches_query(flow, &query_lower))
+        .collect()
+}
+
+pub(crate) fn format_body_for_display(raw: &str, content_type: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let looks_json = content_type.to_ascii_lowercase().contains("json")
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('[');
+    if looks_json
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Ok(pretty) = serde_json::to_string_pretty(&value)
+    {
+        return pretty;
+    }
+    raw.to_owned()
+}
+
+pub(crate) fn parse_header_lines(raw: &str) -> BTreeMap<String, Vec<String>> {
+    let mut headers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if !name.is_empty() {
+            headers
+                .entry(name.to_owned())
+                .or_default()
+                .push(value.to_owned());
+        }
+    }
+    headers
+}
+
+pub(crate) fn format_headers_for_edit(headers: &BTreeMap<String, Vec<String>>) -> String {
+    let mut lines = Vec::new();
+    for (name, values) in headers {
+        for value in values {
+            lines.push(format!("{name}: {value}"));
+        }
+    }
+    lines.join("\n")
+}
+
+pub(crate) fn format_duration_ms(ms: i64) -> String {
+    if ms <= 0 {
+        "<1 ms".into()
+    } else if ms >= 1_000 {
+        format!("{:.2} s", ms as f64 / 1_000.0)
+    } else {
+        format!("{ms} ms")
+    }
+}

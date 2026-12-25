@@ -3,6 +3,7 @@ pub mod connections;
 pub mod filters;
 pub mod home;
 pub mod logs;
+pub mod mitm;
 pub mod profiles;
 pub mod proxies;
 pub mod rules;

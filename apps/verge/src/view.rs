@@ -34,6 +34,7 @@ actions!(
         GoToConnections,
         GoToRules,
         GoToTest,
+        GoToMitm,
         GoToLogs,
         GoToSettings,
         RefreshPage
@@ -135,6 +136,7 @@ pub struct MainView {
     pub log_drawer: pages::logs::LogDrawerState,
     pub proxy_page: Entity<pages::proxies::ProxyPage>,
     pub test_page: Entity<pages::test::TestPageState>,
+    pub mitm_page: Entity<pages::mitm::MitmPageState>,
     pub rule_scroll: VirtualListScrollHandle,
     pub rule_layout: pages::rules::RuleLayout,
     /// 各数据页的本地筛选条件和输入框。
@@ -243,6 +245,15 @@ impl MainView {
                 }
             },
         );
+        let mitm_page = cx.new(|cx| pages::mitm::MitmPageState::new(window, cx));
+        let mitm_page_subscription = cx.observe(&mitm_page, |_, _, cx| cx.notify());
+        let mitm_search_input = mitm_page.read(cx).flow_search.clone();
+        let mitm_search_subscription =
+            cx.subscribe(&mitm_search_input, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
         let connections_table = cx.new(|cx| {
             TableState::new(ConnectionsDelegate::new(actions), window, cx)
                 .col_selectable(false)
@@ -416,6 +427,7 @@ impl MainView {
             log_drawer: pages::logs::LogDrawerState::default(),
             proxy_page,
             test_page,
+            mitm_page,
             rule_scroll: VirtualListScrollHandle::new(),
             rule_layout: Default::default(),
             filters: pages::filters::PageFilters::new(window, cx),
@@ -441,6 +453,8 @@ impl MainView {
                 mcp_port_subscription,
                 test_page_subscription,
                 test_probe_subscription,
+                mitm_page_subscription,
+                mitm_search_subscription,
                 column_subscription,
                 sheet_subscription,
                 kubai_icons_subscription,
@@ -492,6 +506,7 @@ impl MainView {
                 input.set_placeholder(tr(lang, key), window, cx)
             });
         }
+        self.sync_mitm_placeholders(window, cx);
     }
 
     /// Only the matching save response may close the originating, still-focused dialog.
@@ -556,6 +571,7 @@ impl MainView {
             window,
             cx,
         );
+        self.sync_mitm_page(window, cx);
         let Some(snapshot) = self.state.application_settings.clone() else {
             return;
         };
@@ -782,6 +798,7 @@ impl MainView {
                 | UiAction::RefreshProfiles
                 | UiAction::RefreshSettings
                 | UiAction::RefreshLogSettings
+                | UiAction::RefreshTapStatus
                 | UiAction::LoadMcpSnapshot
         );
         let requests: Vec<_> = action
@@ -887,6 +904,7 @@ impl MainView {
         }
         self.connections_inspector.settle_to_target();
         self.log_drawer.reset_closed();
+        self.mitm_page.update(cx, |page, cx| page.stop_stream(cx));
         self.clear_pending_close_connections();
         self.clear_pending_provider_updates();
         self.sync_proxies(cx);
@@ -1208,6 +1226,14 @@ impl MainView {
                 cx,
             );
         }
+        if self
+            .state
+            .daemon_capabilities
+            .iter()
+            .any(|c| c == crate::ipc::protocol::TAP_MITM_V1)
+        {
+            self.dispatch(UiAction::RefreshTapStatus, cx);
+        }
         self.dispatch(UiAction::RefreshSettings, cx);
         self.dispatch(UiAction::RefreshProfiles, cx);
         if !matches!(
@@ -1373,6 +1399,7 @@ impl MainView {
             Page::Logs => self.dispatch(UiAction::RefreshLogSettings, cx),
             Page::Connections => {}
             Page::Test => {}
+            Page::Mitm => self.dispatch(UiAction::RefreshTapStatus, cx),
         }
     }
 
@@ -1458,6 +1485,7 @@ impl Render for MainView {
             Page::Connections => pages::connections::render(self, window, cx),
             Page::Rules => pages::rules::render(self, cx),
             Page::Test => pages::test::render(self, window, cx),
+            Page::Mitm => pages::mitm::render(self, window, cx),
             Page::Logs => pages::logs::render(self, window, cx),
             Page::Settings => pages::settings::render(self, window, cx),
         };
@@ -1514,6 +1542,7 @@ impl Render for MainView {
             )
             .on_action(cx.listener(|this, _: &GoToRules, _, cx| this.navigate(Page::Rules, cx)))
             .on_action(cx.listener(|this, _: &GoToTest, _, cx| this.navigate(Page::Test, cx)))
+            .on_action(cx.listener(|this, _: &GoToMitm, _, cx| this.navigate(Page::Mitm, cx)))
             .on_action(cx.listener(|this, _: &GoToLogs, _, cx| this.navigate(Page::Logs, cx)))
             .on_action(
                 cx.listener(|this, _: &GoToSettings, _, cx| this.navigate(Page::Settings, cx)),

@@ -485,7 +485,7 @@ impl Render for SidebarTrafficStrip {
     }
 }
 
-pub(crate) const ENTRIES: [(Page, &str, KubaiLineIcon); 8] = [
+pub(crate) const ENTRIES: [(Page, &str, KubaiLineIcon); 9] = [
     (Page::Home, "home.title", KubaiLineIcon::LayoutDashboard),
     (Page::Proxies, "proxies.title", KubaiLineIcon::Globe),
     (Page::Profiles, "profiles.title", KubaiLineIcon::FileText),
@@ -496,6 +496,7 @@ pub(crate) const ENTRIES: [(Page, &str, KubaiLineIcon); 8] = [
         KubaiLineIcon::Network,
     ),
     (Page::Test, "test.title", KubaiLineIcon::Zap),
+    (Page::Mitm, "mitm.title", KubaiLineIcon::Inspect),
     (Page::Logs, "logs.title", KubaiLineIcon::SquareTerminal),
     (Page::Settings, "settings.title", KubaiLineIcon::Settings),
 ];
@@ -508,23 +509,25 @@ pub(crate) const fn icon_for_page(page: Page) -> KubaiLineIcon {
         Page::Rules => KubaiLineIcon::BookOpen,
         Page::Connections => KubaiLineIcon::Network,
         Page::Test => KubaiLineIcon::Zap,
+        Page::Mitm => KubaiLineIcon::Inspect,
         Page::Logs => KubaiLineIcon::SquareTerminal,
         Page::Settings => KubaiLineIcon::Settings,
     }
 }
 
 pub(crate) fn key_bindings(modifier: &str) -> Vec<KeyBinding> {
-    let (settings_key, page_keys): (&'static str, [&'static str; 8]) = match modifier {
+    let (settings_key, page_keys): (&'static str, [&'static str; 9]) = match modifier {
         "cmd" => (
             "cmd-,",
             [
-                "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8",
+                "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
             ],
         ),
         "ctrl" => (
             "ctrl-,",
             [
                 "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8",
+                "ctrl-9",
             ],
         ),
         other => panic!("unsupported navigation key modifier: {other}"),
@@ -539,6 +542,7 @@ pub(crate) fn key_bindings(modifier: &str) -> Vec<KeyBinding> {
             Page::Rules => KeyBinding::new(key, GoToRules, Some("Verge")),
             Page::Connections => KeyBinding::new(key, GoToConnections, Some("Verge")),
             Page::Test => KeyBinding::new(key, GoToTest, Some("Verge")),
+            Page::Mitm => KeyBinding::new(key, GoToMitm, Some("Verge")),
             Page::Logs => KeyBinding::new(key, GoToLogs, Some("Verge")),
             Page::Settings => KeyBinding::new(key, GoToSettings, Some("Verge")),
         });
@@ -719,6 +723,18 @@ impl MainView {
                                 .rounded_full()
                                 .bg(cx.theme().primary),
                         )
+                    })
+                    .when(page == Page::Mitm && self.state.tap_status.running, |row| {
+                        row.child(
+                            div()
+                                .debug_selector(|| "nav-mitm-live-dot".into())
+                                .absolute()
+                                .right(px(if collapsed { 9. } else { 11. }))
+                                .top(px(if collapsed { 8. } else { 15. }))
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(cx.theme().success),
+                        )
                     }),
             );
         }
@@ -884,7 +900,7 @@ mod tests {
         assert_eq!(
             zh_labels,
             vec![
-                "概 览", "代 理", "配 置", "规 则", "连 接", "测 试", "日 志", "设 置",
+                "概 览", "代 理", "配 置", "规 则", "连 接", "测 试", "抓 包", "日 志", "设 置",
             ]
         );
 
@@ -893,6 +909,8 @@ mod tests {
             assert_eq!(sidebar_nav_label(Lang::En, en), en);
         }
 
+        assert_eq!(sidebar_nav_label(Lang::ZhCn, "抓包"), "抓 包");
+        assert_eq!(sidebar_nav_label(Lang::En, "MitM"), "MitM");
         assert_eq!(sidebar_nav_label(Lang::ZhCn, "家"), "家");
         assert_eq!(sidebar_nav_label(Lang::ZhCn, "主菜单"), "主菜单");
         assert_eq!(sidebar_nav_label(Lang::ZhCn, "UI"), "UI");
