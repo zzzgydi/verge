@@ -1,8 +1,10 @@
 mod flows;
+mod reads;
 pub(crate) mod routing;
 mod rules;
 #[cfg(test)]
 mod tests;
+mod timing;
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{
@@ -67,6 +69,7 @@ pub enum FlowKindFilter {
 pub enum InspectorTab {
     #[default]
     Overview,
+    Timing,
     RequestHeaders,
     RequestBody,
     ResponseHeaders,
@@ -76,8 +79,9 @@ pub enum InspectorTab {
 }
 
 impl InspectorTab {
-    pub(crate) const BASE_TABS: [Self; 5] = [
+    pub(crate) const BASE_TABS: [Self; 6] = [
         Self::Overview,
+        Self::Timing,
         Self::RequestHeaders,
         Self::RequestBody,
         Self::ResponseHeaders,

@@ -26,7 +26,7 @@ use super::{
 use crate::domain::{RuleEntry, TapCaptureConfig, TapScopeMode};
 use crate::tap::{TAP_PROXY_NAME, TapFlowSummary, TapRuleHit, TapUpstreamMode};
 
-fn sample_flow(
+pub(super) fn sample_flow(
     id: i64,
     method: &str,
     host: &str,
@@ -1268,12 +1268,13 @@ fn mitm_ui_prefs_round_trip_persists_columns_and_split_ratio_in_temp_dir() {
 }
 
 #[test]
-fn inspector_tab_enum_exposes_five_split_base_tabs_and_optional_stream_tabs() {
+fn inspector_exposes_timing_and_optional_stream_tabs() {
     assert_eq!(InspectorTab::default(), InspectorTab::Overview);
     assert_eq!(
         InspectorTab::BASE_TABS,
         [
             InspectorTab::Overview,
+            InspectorTab::Timing,
             InspectorTab::RequestHeaders,
             InspectorTab::RequestBody,
             InspectorTab::ResponseHeaders,
@@ -1288,6 +1289,7 @@ fn inspector_tab_enum_exposes_five_split_base_tabs_and_optional_stream_tabs() {
         InspectorTab::visible_tabs(true, false),
         vec![
             InspectorTab::Overview,
+            InspectorTab::Timing,
             InspectorTab::RequestHeaders,
             InspectorTab::RequestBody,
             InspectorTab::ResponseHeaders,
@@ -1299,6 +1301,7 @@ fn inspector_tab_enum_exposes_five_split_base_tabs_and_optional_stream_tabs() {
         InspectorTab::visible_tabs(false, true),
         vec![
             InspectorTab::Overview,
+            InspectorTab::Timing,
             InspectorTab::RequestHeaders,
             InspectorTab::RequestBody,
             InspectorTab::ResponseHeaders,
@@ -1310,6 +1313,7 @@ fn inspector_tab_enum_exposes_five_split_base_tabs_and_optional_stream_tabs() {
         InspectorTab::visible_tabs(true, true),
         vec![
             InspectorTab::Overview,
+            InspectorTab::Timing,
             InspectorTab::RequestHeaders,
             InspectorTab::RequestBody,
             InspectorTab::ResponseHeaders,
@@ -1878,4 +1882,47 @@ fn mitm_diagnosis_banner_supports_take_over_and_stop_and_hides_take_over_after_t
         }
     }
     assert!(sent_stop, "clicking Stop must dispatch TapCommand::Stop");
+}
+
+#[gpui_kit::test]
+fn timing_tab_can_be_opened_for_a_live_flow(cx: &mut gpui_kit::TestAppContext) {
+    use crate::{tap::TapTiming, ui::Page, view::MainView};
+    use gpui_kit::{AppContext as _, Modifiers, component::Root, px, size};
+    cx.update(gpui_kit::init);
+    let (tx, _rx) = std::sync::mpsc::sync_channel(32);
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Mitm;
+            v.state.tap_status.running = true;
+            v.mitm_page.update(cx, |page, cx| {
+                let mut flow = sample_flow(
+                    42,
+                    "GET",
+                    "demo.example",
+                    "/events",
+                    200,
+                    "text/event-stream",
+                );
+                flow.is_sse = true;
+                flow.diagnostics.capture_active = Some(true);
+                flow.diagnostics.timing = Some(Box::new(TapTiming {
+                    connection_reused: Some(true),
+                    first_body_byte_ms: Some(0),
+                    ..Default::default()
+                }));
+                page.flows.push(flow);
+                page.selected_flow_id = Some(42);
+                page.detail_error = Some("Request body unavailable".into());
+                cx.notify();
+            });
+        });
+        Root::new(view, window, cx)
+    });
+    cx.simulate_resize(size(px(1100.), px(720.)));
+    cx.run_until_parked();
+    let button = cx.debug_bounds("mitm-insp-timing").expect("timing tab");
+    cx.simulate_click(button.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("mitm-timing-list").is_some());
 }

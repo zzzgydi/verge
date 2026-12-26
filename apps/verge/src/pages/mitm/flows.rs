@@ -2424,7 +2424,7 @@ struct VisibleFlowRow {
     created_at: String,
     first_rule_group: Option<String>,
     matched_rule_count: usize,
-    duration_ms: i64,
+    duration_ms: Option<i64>,
     capture_active: bool,
     res_size: i64,
     is_sse: bool,
@@ -2713,7 +2713,7 @@ fn render_flow_list(
                                         None
                                     },
                                     matched_rule_count: flow.matched_rules.len(),
-                                    duration_ms: flow.duration_ms,
+                                    duration_ms: super::timing::total_ms(flow),
                                     capture_active: flow.diagnostics.capture_active == Some(true),
                                     res_size: flow.res_size,
                                     is_sse: flow.is_sse || flow.sse_event_count > 0,
@@ -2961,7 +2961,9 @@ fn render_flow_list(
                                             let duration_text = if row.capture_active {
                                                 tr(lang, "mitm.overview.streaming").to_owned()
                                             } else {
-                                                format_duration_ms(row.duration_ms)
+                                                row.duration_ms
+                                                    .map(format_duration_ms)
+                                                    .unwrap_or_else(|| "—".into())
                                             };
                                             r.child(
                                                 div()
@@ -3039,17 +3041,15 @@ fn render_inspector(
 ) -> AnyElement {
     let lang = view.lang();
     let state = view.mitm_page.read(cx);
+    let detail = state
+        .selected_detail
+        .as_ref()
+        .filter(|d| Some(d.summary.id) == state.selected_flow_id);
     let selected_summary = state
         .selected_flow_id
-        .and_then(|id| {
-            state.flows.iter().find(|flow| flow.id == id).or_else(|| {
-                state
-                    .selected_detail
-                    .as_ref()
-                    .filter(|detail| detail.summary.id == id)
-                    .map(|detail| &detail.summary)
-            })
-        })
+        .and_then(|id| state.flows.iter().find(|flow| flow.id == id))
+        .map(|flow| super::timing::latest(flow, detail))
+        .or_else(|| detail.map(|d| &d.summary))
         .cloned();
 
     let Some(summary) = selected_summary else {
@@ -3101,7 +3101,7 @@ fn render_inspector(
             .into_any_element();
     };
 
-    let detail = state.selected_detail.clone();
+    let detail = detail.cloned();
     let detail_loading = state.detail_loading;
     let detail_error = state.detail_error.clone();
     let active_tab = state.inspector_tab;
@@ -3116,6 +3116,7 @@ fn render_inspector(
             .into_iter()
             .map(|tab| match tab {
                 InspectorTab::Overview => (tab, "mitm-insp-overview", "mitm.inspector.overview"),
+                InspectorTab::Timing => (tab, "mitm-insp-timing", "mitm.inspector.timing"),
                 InspectorTab::RequestHeaders => {
                     (tab, "mitm-insp-req-headers", "mitm.inspector.req_headers")
                 }
@@ -3164,19 +3165,28 @@ fn render_inspector(
     let ws_has_more = state.ws_next_after_seq.is_some();
     let ws_loading = state.ws_loading;
 
-    let tab_body = if let Some(error) = detail_error {
+    // Timing is already present on the live summary, even if a body page fails.
+    let needs_detail = active_tab != InspectorTab::Timing;
+    let tab_body = if needs_detail && let Some(error) = detail_error {
         div()
             .p(px(16.))
             .child(Alert::error("mitm-detail-error", error))
             .into_any_element()
-    } else if detail_loading && detail.is_none() {
+    } else if needs_detail && detail_loading && detail.is_none() {
         div()
             .p(px(16.))
             .child(crate::pages::skeleton_rows(6))
             .into_any_element()
     } else {
         match active_tab {
-            InspectorTab::Overview => render_overview_tab(&summary, detail.as_ref(), lang, cx),
+            InspectorTab::Overview => render_overview_tab(
+                &summary,
+                detail.as_ref(),
+                lang,
+                super::reads::render_flow_reads(view, flow_id, cx),
+                cx,
+            ),
+            InspectorTab::Timing => super::timing::render(&summary, lang, cx),
             InspectorTab::RequestHeaders => {
                 render_headers_tab("request", detail.as_ref(), &summary, lang, cx)
             }
@@ -3302,17 +3312,14 @@ fn render_inspector(
                                         }),
                                 )
                                 .child({
-                                    let header_duration = if detail
-                                        .as_ref()
-                                        .map_or(summary.diagnostics.capture_active, |d| {
-                                            d.summary.diagnostics.capture_active
-                                        })
-                                        == Some(true)
-                                    {
-                                        tr(lang, "mitm.overview.streaming").to_owned()
-                                    } else {
-                                        format_duration_ms(summary.duration_ms)
-                                    };
+                                    let header_duration =
+                                        if summary.diagnostics.capture_active == Some(true) {
+                                            tr(lang, "mitm.overview.streaming").to_owned()
+                                        } else {
+                                            super::timing::total_ms(&summary)
+                                                .map(format_duration_ms)
+                                                .unwrap_or_else(|| "—".into())
+                                        };
                                     format!(
                                         "{} · {} · {}",
                                         summary.protocol,
@@ -3456,6 +3463,7 @@ fn render_overview_tab(
     summary: &TapFlowSummary,
     detail: Option<&TapFlowDetail>,
     lang: Lang,
+    reads: Option<AnyElement>,
     cx: &App,
 ) -> AnyElement {
     let hairline = cx.theme().border;
@@ -3491,12 +3499,7 @@ fn render_overview_tab(
             upstream.to_owned(),
         ));
     }
-    let diagnostics = detail
-        .filter(|d| {
-            d.summary.commit_seq >= summary.commit_seq
-                || summary.diagnostics.capture_active.is_none()
-        })
-        .map_or(&summary.diagnostics, |d| &d.summary.diagnostics);
+    let diagnostics = &summary.diagnostics;
     let timing = diagnostics.timing.as_ref();
     let progress = diagnostics.stream_progress.as_ref();
     for (key, time) in [
@@ -3508,10 +3511,6 @@ fn render_overview_tab(
         (
             "mitm.overview.first_byte",
             timing.and_then(|t| t.first_body_byte_ms),
-        ),
-        (
-            "mitm.overview.rule_delay",
-            timing.and_then(|t| t.rule_delay_ms),
         ),
         (
             "mitm.overview.first_write",
@@ -3535,11 +3534,17 @@ fn render_overview_tab(
         ),
     ] {
         if let Some(ms) = time {
-            rows.push((tr(lang, key).to_owned(), format_duration_ms(ms)));
+            rows.push((tr(lang, key).to_owned(), format!("+{ms} ms")));
         }
     }
+    if let Some(delay) = timing.and_then(|t| t.rule_delay_ms) {
+        rows.push((
+            tr(lang, "mitm.overview.rule_delay").to_owned(),
+            format!("{delay} ms"),
+        ));
+    }
     if let Some(progress) = progress
-        && summary.is_sse
+        && (summary.is_sse || progress.sse_comment_count > 0)
     {
         rows.push((
             tr(lang, "mitm.overview.comments").to_owned(),
@@ -3551,7 +3556,9 @@ fn render_overview_tab(
         if diagnostics.capture_active == Some(true) {
             tr(lang, "mitm.overview.streaming").to_owned()
         } else {
-            format_duration_ms(summary.duration_ms)
+            super::timing::total_ms(summary)
+                .map(format_duration_ms)
+                .unwrap_or_else(|| "—".into())
         },
     ));
     rows.push((
@@ -3584,6 +3591,7 @@ fn render_overview_tab(
         .when_some(detail.and_then(|d| d.error.clone()), |col, err| {
             col.child(Alert::error("mitm-flow-error", err))
         })
+        .when_some(reads, |col, reads| col.child(reads))
         .child(
             v_flex()
                 .w_full()

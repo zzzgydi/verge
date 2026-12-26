@@ -300,7 +300,7 @@ pub(crate) fn format_mcp_activity_toast(lang: Lang, entry: &McpAuditEntry) -> St
 pub(crate) struct AuditFlowLocator {
     pub instance_id: String,
     pub flow_id: i64,
-    pub read_scope: Option<String>,
+    pub read_scope: ParsedAuditReadScope,
 }
 
 pub(crate) fn is_valid_tap_instance_id(raw: &str) -> bool {
@@ -313,39 +313,44 @@ pub(crate) fn matches_current_tap_instance(status: &TapSessionStatus, instance_i
         && status.instance_id.as_deref() == Some(instance_id)
 }
 
-fn extract_read_scope(target: &str, after_prefix: &str) -> Option<String> {
-    let trimmed = after_prefix.trim();
-    if target == "tap_get_flow" {
-        if let Some(start) = trimmed.find('(')
-            && let Some(end) = trimmed[start + 1..].find(')')
-        {
-            let inside = trimmed[start + 1..start + 1 + end].trim();
-            if !inside.is_empty() {
-                return Some(inside.to_owned());
-            }
-        }
-        if trimmed.is_empty()
-            || trimmed.eq_ignore_ascii_case("metadata")
-            || trimmed.eq_ignore_ascii_case("summary")
-            || trimmed.eq_ignore_ascii_case("loaded")
-        {
-            return Some("metadata".to_owned());
-        }
-        return Some(trimmed.to_owned());
-    }
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ParsedAuditReadScope {
+    parts: Vec<&'static str>,
+    has_unrecognized: bool,
+}
 
+impl ParsedAuditReadScope {
+    pub(crate) fn display(&self, lang: Lang) -> String {
+        if self.parts.is_empty() {
+            return tr(lang, "mitm.overview.reads.scope.details").to_owned();
+        }
+        if self.parts.as_slice() == ["mitm.overview.reads.scope.metadata"] && !self.has_unrecognized
+        {
+            return tr(lang, "mcp.audit.scope_metadata").to_owned();
+        }
+        let sep = if lang == Lang::ZhCn { "、" } else { ", " };
+        let mut labels: Vec<&'static str> = self.parts.iter().map(|part| tr(lang, part)).collect();
+        if self.has_unrecognized {
+            labels.push(tr(lang, "mitm.overview.reads.scope.other"));
+        }
+        labels.join(sep)
+    }
+}
+
+fn extract_raw_scope_candidate(after_prefix: &str) -> &str {
+    let trimmed = after_prefix.trim();
     if let Some(start) = trimmed.find('(')
         && let Some(end) = trimmed[start + 1..].find(')')
     {
         let inside = trimmed[start + 1..start + 1 + end].trim();
         let is_byte_count = inside.to_ascii_lowercase().ends_with(" bytes");
         if !inside.is_empty() && !is_byte_count {
-            return Some(inside.to_owned());
+            return inside;
         }
         if is_byte_count {
             let before = trimmed[..start].trim().trim_end_matches(',');
             if !before.is_empty() {
-                return Some(before.to_owned());
+                return before;
             }
         }
     }
@@ -358,20 +363,45 @@ fn extract_read_scope(target: &str, after_prefix: &str) -> Option<String> {
                 .map(|_| head.trim())
         })
         .unwrap_or(trimmed);
-    let cleaned = without_bytes
+    without_bytes
         .strip_prefix("Inspected ")
         .or_else(|| without_bytes.strip_prefix("inspected "))
         .unwrap_or(without_bytes)
-        .trim();
-    if cleaned.is_empty() {
-        Some("metadata".to_owned())
-    } else {
-        Some(cleaned.to_owned())
-    }
+        .trim()
 }
 
-/// Strictly parses the fixed audit summary prefix `'MitM[<instance_id>] flow #<id> '`
-/// only for successful `tap_inspect_flow` / `tap_get_flow` tool calls.
+// Only render allowlisted labels. Older audit summaries may contain arbitrary text.
+fn extract_read_scope(target: &str, after_prefix: &str) -> ParsedAuditReadScope {
+    let raw = if target == "tap_get_flow" {
+        "metadata"
+    } else {
+        extract_raw_scope_candidate(after_prefix)
+    };
+    let mut scope = ParsedAuditReadScope::default();
+    for token in raw.split(',') {
+        let key = match token.trim().to_ascii_lowercase().as_str() {
+            "metadata" | "summary" | "loaded" => "mitm.overview.reads.scope.metadata",
+            "path" => "mitm.overview.reads.scope.path",
+            "query" => "mitm.overview.reads.scope.query",
+            "request headers" => "mitm.overview.reads.scope.request_headers",
+            "response headers" => "mitm.overview.reads.scope.response_headers",
+            "request body" => "mitm.overview.reads.scope.request_body",
+            "response body" => "mitm.overview.reads.scope.response_body",
+            "sse" => "mitm.overview.reads.scope.sse",
+            "ws" => "mitm.overview.reads.scope.ws",
+            "" => continue,
+            _ => {
+                scope.has_unrecognized = true;
+                continue;
+            }
+        };
+        if !scope.parts.contains(&key) {
+            scope.parts.push(key);
+        }
+    }
+    scope
+}
+
 pub(crate) fn parse_tap_flow_audit(entry: &McpAuditEntry) -> Option<AuditFlowLocator> {
     if !entry.ok
         || entry.kind != McpCallKind::Tool
@@ -409,12 +439,7 @@ pub(crate) fn audit_read_scope_display(
         return None;
     }
     if let Some(loc) = locator {
-        let scope = loc.read_scope.as_deref().unwrap_or("metadata");
-        return if scope.eq_ignore_ascii_case("metadata") {
-            Some(tr(lang, "mcp.audit.scope_metadata").to_owned())
-        } else {
-            Some(scope.to_owned())
-        };
+        return Some(loc.read_scope.display(lang));
     }
     if matches!(
         entry.target.as_str(),
@@ -435,7 +460,7 @@ fn format_grant_time(timestamp: i64) -> String {
         .unwrap_or_else(|| "-".into())
 }
 
-fn format_audit_time(timestamp: i64) -> String {
+pub(crate) fn format_audit_time(timestamp: i64) -> String {
     chrono::DateTime::from_timestamp(timestamp, 0)
         .map(|dt| {
             let local = dt.with_timezone(&chrono::Local);
@@ -2291,7 +2316,10 @@ mod tests {
             Some(AuditFlowLocator {
                 instance_id: "a1b2c3d4".into(),
                 flow_id: 42,
-                read_scope: Some("metadata".into()),
+                read_scope: super::ParsedAuditReadScope {
+                    parts: vec!["mitm.overview.reads.scope.metadata"],
+                    has_unrecognized: false
+                },
             })
         );
 
@@ -2305,7 +2333,13 @@ mod tests {
             Some(AuditFlowLocator {
                 instance_id: "0123456789ABCDEF".into(),
                 flow_id: 7,
-                read_scope: Some("metadata, response body".into()),
+                read_scope: super::ParsedAuditReadScope {
+                    parts: vec![
+                        "mitm.overview.reads.scope.metadata",
+                        "mitm.overview.reads.scope.response_body"
+                    ],
+                    has_unrecognized: false
+                },
             })
         );
 
