@@ -330,6 +330,7 @@ fn mode_selector_sized(
                 .border_1()
                 .border_color(gpui_kit::transparent_black())
                 .disabled(disabled)
+                .when(!disabled, |button| button.cursor_pointer())
                 .selected(active)
                 .when(!active, |button| {
                     button.text_color(cx.theme().muted_foreground)

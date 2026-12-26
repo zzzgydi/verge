@@ -93,6 +93,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                                         .small()
                                         .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                         .disabled(busy)
+                                        .when(!busy, |btn| btn.cursor_pointer())
                                         .icon(IconName::RefreshCw)
                                         .label(tr(lang, "mitm.action.refresh"))
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -107,6 +108,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                                         .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                         .loading(busy)
                                         .disabled(save_disabled)
+                                        .when(!busy && !save_disabled, |btn| btn.cursor_pointer())
                                         .icon(IconName::Check)
                                         .label(tr(
                                             lang,
@@ -273,6 +275,7 @@ fn render_left_rail(
                                 .small()
                                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                 .disabled(busy)
+                                .when(!busy, |btn| btn.cursor_pointer())
                                 .icon(IconName::Plus)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     add_rule_group(this, window, cx);
@@ -342,6 +345,7 @@ fn render_left_rail(
                                         .accessibility_label(tr(lang, "mitm.rules.toggle_group"))
                                         .checked(group_enabled)
                                         .disabled(busy)
+                                        .when(!busy, |sw| sw.cursor_pointer())
                                         .on_click(cx.listener(
                                             move |this, checked: &bool, _, cx| {
                                                 let id = toggle_id.clone();
@@ -365,6 +369,7 @@ fn render_left_rail(
                                         .ghost()
                                         .xsmall()
                                         .disabled(busy)
+                                        .when(!busy, |btn| btn.cursor_pointer())
                                         .icon(IconName::Close)
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             let id = delete_id.clone();
@@ -440,6 +445,7 @@ fn render_left_rail(
                                         .child(
                                             Button::new("mitm-bp-stage-req")
                                                 .ghost()
+                                                .cursor_pointer()
                                                 .xsmall()
                                                 .h(px(20.))
                                                 .px_2()
@@ -460,6 +466,7 @@ fn render_left_rail(
                                         .child(
                                             Button::new("mitm-bp-stage-res")
                                                 .ghost()
+                                                .cursor_pointer()
                                                 .xsmall()
                                                 .h(px(20.))
                                                 .px_2()
@@ -484,6 +491,7 @@ fn render_left_rail(
                                         .outline()
                                         .xsmall()
                                         .disabled(busy)
+                                        .when(!busy, |btn| btn.cursor_pointer())
                                         .icon(IconName::Plus)
                                         .label(tr(lang, "mitm.rules.add_bp"))
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -542,6 +550,7 @@ fn render_left_rail(
                                         .accessibility_label(tr(lang, "mitm.rules.toggle_bp"))
                                         .checked(rule.enabled)
                                         .disabled(busy)
+                                        .when(!busy, |sw| sw.cursor_pointer())
                                         .on_click(cx.listener(
                                             move |this, checked: &bool, _, cx| {
                                                 let id = toggle_id.clone();
@@ -565,6 +574,7 @@ fn render_left_rail(
                                         .ghost()
                                         .xsmall()
                                         .disabled(busy)
+                                        .when(!busy, |btn| btn.cursor_pointer())
                                         .icon(IconName::Close)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let id = delete_id.clone();

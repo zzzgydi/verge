@@ -490,6 +490,7 @@ fn render_topbar(
             Button::new(id)
                 .debug_selector(move || id.into())
                 .ghost()
+                .cursor_pointer()
                 .xsmall()
                 .label(label)
                 .h_full()
@@ -545,6 +546,7 @@ fn render_topbar(
     let route_probe_btn = Button::new("rules-route-probe")
         .debug_selector(|| "rules-route-probe".into())
         .small()
+        .cursor_pointer()
         .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
         .px_2p5()
         .text_size(px(12.))
@@ -591,6 +593,8 @@ fn render_topbar(
         let core_offline = view.state.core_status != crate::ui::CoreStatus::Running;
         let updating = view.is_pending(&["provider_write"]) || view.has_pending_provider_updates();
         let all_bundled = updatable_count == 0;
+        let update_all_disabled =
+            all_bundled || updating || view.state.connection_notice.is_some() || core_offline;
         let update_all_btn = Button::new("update-all-providers")
             .debug_selector(|| "update-all-providers".into())
             .small()
@@ -600,9 +604,8 @@ fn render_topbar(
             .outline()
             .label(tr(lang, "rules.update_all"))
             .loading(updating && !all_bundled)
-            .disabled(
-                all_bundled || updating || view.state.connection_notice.is_some() || core_offline,
-            )
+            .disabled(update_all_disabled)
+            .when(!update_all_disabled, |button| button.cursor_pointer())
             .when(all_bundled, |button| {
                 button.tooltip(tr(lang, "rules.update_all_bundled_hint"))
             })
@@ -657,6 +660,7 @@ fn render_rule_choice(
     Button::new(id)
         .debug_selector(move || id.into())
         .small()
+        .cursor_pointer()
         .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
         .w(px(spec.width))
         .flex_shrink_0()
@@ -1109,6 +1113,7 @@ fn render_rule_row(
             Button::new(("copy-rule", rule_ix))
                 .small()
                 .ghost()
+                .cursor_pointer()
                 .w(px(28.))
                 .h(px(28.))
                 .icon(IconName::Copy)
@@ -1213,6 +1218,9 @@ fn render_provider_row(
                     .outline()
                     .loading(updatable && updating)
                     .disabled(!updatable || disabled)
+                    .when(updatable && !disabled && !updating, |button| {
+                        button.cursor_pointer()
+                    })
                     .when(!updatable, |button| {
                         button.tooltip(tr(lang, "rules.provider.bundled_hint"))
                     })
@@ -1323,6 +1331,7 @@ fn render_empty_or_loading(
                     Button::new("empty-clear-rules-filter")
                         .small()
                         .outline()
+                        .cursor_pointer()
                         .label(tr(lang, "filters.clear"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.rule_layout.category_filter = None;
@@ -1364,6 +1373,7 @@ fn render_empty_or_loading(
                     Button::new("empty-clear-provider-filter")
                         .small()
                         .outline()
+                        .cursor_pointer()
                         .label(tr(lang, "filters.clear"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.rule_layout.category_filter = None;

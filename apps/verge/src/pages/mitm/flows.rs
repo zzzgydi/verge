@@ -1784,6 +1784,7 @@ fn render_filter_strip(view: &MainView, hairline: Hsla, cx: &mut Context<MainVie
                     Button::new("mitm-kind-filter-btn")
                         .debug_selector(|| "mitm-kind-filter-btn".into())
                         .small()
+                        .cursor_pointer()
                         .h(control_height)
                         .flex_shrink_0()
                         .outline()
@@ -1820,6 +1821,7 @@ fn render_filter_strip(view: &MainView, hairline: Hsla, cx: &mut Context<MainVie
                     Button::new("mitm-method-filter-btn")
                         .debug_selector(|| "mitm-method-filter-btn".into())
                         .small()
+                        .cursor_pointer()
                         .h(control_height)
                         .flex_shrink_0()
                         .outline()
@@ -1856,6 +1858,7 @@ fn render_filter_strip(view: &MainView, hairline: Hsla, cx: &mut Context<MainVie
                     Button::new("mitm-status-filter-btn")
                         .debug_selector(|| "mitm-status-filter-btn".into())
                         .small()
+                        .cursor_pointer()
                         .h(control_height)
                         .flex_shrink_0()
                         .outline()
@@ -1893,6 +1896,7 @@ fn render_filter_strip(view: &MainView, hairline: Hsla, cx: &mut Context<MainVie
                         Button::new("mitm-filter-reset-btn")
                             .debug_selector(|| "mitm-filter-reset-btn".into())
                             .ghost()
+                            .cursor_pointer()
                             .small()
                             .w(control_height)
                             .h(control_height)
@@ -1921,6 +1925,7 @@ fn render_filter_strip(view: &MainView, hairline: Hsla, cx: &mut Context<MainVie
                     Button::new("mitm-columns-btn")
                         .debug_selector(|| "mitm-columns-btn".into())
                         .small()
+                        .cursor_pointer()
                         .w(control_height)
                         .h(control_height)
                         .flex_shrink_0()
@@ -1939,6 +1944,7 @@ fn render_filter_strip(view: &MainView, hairline: Hsla, cx: &mut Context<MainVie
                     Button::new("mitm-breakpoints-btn")
                         .debug_selector(|| "mitm-breakpoints-btn".into())
                         .small()
+                        .cursor_pointer()
                         .h(control_height)
                         .flex_shrink_0()
                         .when(pending_bp_count == 0, |btn| btn.w(control_height))
@@ -1982,6 +1988,7 @@ fn render_filter_strip(view: &MainView, hairline: Hsla, cx: &mut Context<MainVie
                     Button::new("mitm-compose-btn")
                         .debug_selector(|| "mitm-compose-btn".into())
                         .small()
+                        .cursor_pointer()
                         .w(control_height)
                         .h(control_height)
                         .flex_shrink_0()
@@ -2012,6 +2019,7 @@ fn render_filter_strip(view: &MainView, hairline: Hsla, cx: &mut Context<MainVie
                         .tooltip(tr(lang, "mitm.flows.clear_tooltip"))
                         .accessibility_label(tr(lang, "mitm.flows.clear_tooltip"))
                         .disabled(!has_flows)
+                        .when(has_flows, |btn| btn.cursor_pointer())
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.mitm_page.update(cx, |page, cx| page.clear_flows(cx));
                             window.push_notification(
@@ -2062,6 +2070,7 @@ fn render_breakpoints_panel(
                         .child(
                             Button::new("mitm-bp-refresh")
                                 .ghost()
+                                .cursor_pointer()
                                 .xsmall()
                                 .icon(IconName::RefreshCw)
                                 .label(tr(lang, "mitm.action.refresh"))
@@ -2074,6 +2083,7 @@ fn render_breakpoints_panel(
                         .child(
                             Button::new("mitm-bp-close")
                                 .ghost()
+                                .cursor_pointer()
                                 .xsmall()
                                 .icon(IconName::Close)
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2248,6 +2258,7 @@ fn render_breakpoints_panel(
                                                     .small()
                                                     .danger()
                                                     .disabled(busy)
+                                                    .when(!busy, |btn| btn.cursor_pointer())
                                                     .label(tr(lang, "mitm.bp.abort"))
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
@@ -2265,6 +2276,7 @@ fn render_breakpoints_panel(
                                                     .primary()
                                                     .loading(busy)
                                                     .disabled(busy)
+                                                    .when(!busy, |btn| btn.cursor_pointer())
                                                     .label(tr(lang, "mitm.bp.resume"))
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
@@ -2310,6 +2322,7 @@ fn render_compose_panel(view: &MainView, hairline: Hsla, cx: &mut Context<MainVi
                 .child(
                     Button::new("mitm-compose-close")
                         .ghost()
+                        .cursor_pointer()
                         .xsmall()
                         .icon(IconName::Close)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -2341,6 +2354,7 @@ fn render_compose_panel(view: &MainView, hairline: Hsla, cx: &mut Context<MainVi
                                 .primary()
                                 .loading(busy)
                                 .disabled(busy)
+                                .when(!busy, |btn| btn.cursor_pointer())
                                 .icon(IconName::Play)
                                 .label(tr(lang, "mitm.compose.send"))
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -2595,6 +2609,7 @@ fn render_flow_list(
                             Button::new("mitm-header-columns-btn")
                                 .debug_selector(|| "mitm-header-columns-btn".into())
                                 .ghost()
+                                .cursor_pointer()
                                 .xsmall()
                                 .w(px(20.))
                                 .h(px(20.))
@@ -3243,6 +3258,7 @@ fn render_inspector(
                                     Button::new(expand_toggle_id)
                                         .debug_selector(move || expand_toggle_id.into())
                                         .outline()
+                                        .cursor_pointer()
                                         .xsmall()
                                         .icon(expand_toggle_icon)
                                         .tooltip(expand_toggle_tip)
@@ -3258,6 +3274,7 @@ fn render_inspector(
                                     Button::new("mitm-copy-curl")
                                         .debug_selector(|| "mitm-copy-curl".into())
                                         .outline()
+                                        .cursor_pointer()
                                         .xsmall()
                                         .icon(IconName::Copy)
                                         .label(tr(lang, "mitm.inspector.copy_curl"))
@@ -3269,6 +3286,7 @@ fn render_inspector(
                                     Button::new("mitm-replay-flow")
                                         .debug_selector(|| "mitm-replay-flow".into())
                                         .outline()
+                                        .cursor_pointer()
                                         .xsmall()
                                         .icon(IconName::RotateCw)
                                         .label(tr(lang, "mitm.inspector.replay"))
@@ -3288,6 +3306,7 @@ fn render_inspector(
                                     Button::new("mitm-edit-replay")
                                         .debug_selector(|| "mitm-edit-replay".into())
                                         .outline()
+                                        .cursor_pointer()
                                         .xsmall()
                                         .label(tr(lang, "mitm.inspector.edit_replay"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -3322,6 +3341,7 @@ fn render_inspector(
                     Button::new(id)
                         .debug_selector(move || id.into())
                         .ghost()
+                        .cursor_pointer()
                         .xsmall()
                         .h(px(24.))
                         .px_2()
@@ -3702,6 +3722,7 @@ fn render_body_tab(
                                         "mitm-copy-body-{side}"
                                     )))
                                     .ghost()
+                                    .cursor_pointer()
                                     .xsmall()
                                     .icon(IconName::Copy)
                                     .label(tr(lang, "mitm.inspector.copy_body"))
@@ -3760,6 +3781,7 @@ fn render_body_tab(
                                             "mitm-banner-expand-{side}"
                                         )))
                                         .outline()
+                                        .cursor_pointer()
                                         .xsmall()
                                         .icon(IconName::Maximize)
                                         .label(tr(lang, "mitm.inspector.expand_view_body"))
@@ -3781,6 +3803,7 @@ fn render_body_tab(
                                             .xsmall()
                                             .loading(loading)
                                             .disabled(loading)
+                                            .when(!loading, |btn| btn.cursor_pointer())
                                             .label(tr(lang, "mitm.inspector.load_more"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.mitm_page.update(cx, |page, cx| {
@@ -3799,6 +3822,7 @@ fn render_body_tab(
                                             "mitm-banner-copy-{side}"
                                         )))
                                         .ghost()
+                                        .cursor_pointer()
                                         .xsmall()
                                         .icon(IconName::Copy)
                                         .label(tr(lang, "mitm.inspector.copy_body"))
@@ -3860,6 +3884,7 @@ fn render_body_tab(
                                         .outline()
                                         .xsmall()
                                         .disabled(current_page == 0)
+                                        .when(current_page > 0, |btn| btn.cursor_pointer())
                                         .icon(IconName::ChevronLeft)
                                         .label(tr(lang, "mitm.inspector.page_prev"))
                                         .on_click(
@@ -3878,6 +3903,9 @@ fn render_body_tab(
                                         .outline()
                                         .xsmall()
                                         .disabled(current_page + 1 >= page_count)
+                                        .when(current_page + 1 < page_count, |btn| {
+                                            btn.cursor_pointer()
+                                        })
                                         .icon(IconName::ChevronRight)
                                         .label(tr(lang, "mitm.inspector.page_next"))
                                         .on_click(
@@ -3898,6 +3926,7 @@ fn render_body_tab(
                                             .xsmall()
                                             .loading(loading)
                                             .disabled(loading)
+                                            .when(!loading, |btn| btn.cursor_pointer())
                                             .label(tr(lang, "mitm.inspector.load_more"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.mitm_page.update(cx, |page, cx| {
@@ -3945,6 +3974,7 @@ fn render_body_tab(
                                 .outline()
                                 .xsmall()
                                 .disabled(current_page == 0)
+                                .when(current_page > 0, |btn| btn.cursor_pointer())
                                 .icon(IconName::ChevronLeft)
                                 .label(tr(lang, "mitm.inspector.page_prev"))
                                 .on_click(cx.listener(
@@ -3963,6 +3993,9 @@ fn render_body_tab(
                                 .outline()
                                 .xsmall()
                                 .disabled(current_page + 1 >= page_count)
+                                .when(current_page + 1 < page_count, |btn| {
+                                    btn.cursor_pointer()
+                                })
                                 .icon(IconName::ChevronRight)
                                 .label(tr(lang, "mitm.inspector.page_next"))
                                 .on_click(cx.listener(
@@ -3984,6 +4017,7 @@ fn render_body_tab(
                                 .small()
                                 .loading(loading)
                                 .disabled(loading)
+                                .when(!loading, |btn| btn.cursor_pointer())
                                 .label(tr(lang, "mitm.inspector.load_more"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.mitm_page
@@ -4230,6 +4264,7 @@ fn render_ws_tab(
                         .small()
                         .loading(loading)
                         .disabled(loading)
+                        .when(!loading, |btn| btn.cursor_pointer())
                         .label(tr(lang, "mitm.ws.load_more"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.mitm_page

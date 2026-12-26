@@ -1621,6 +1621,7 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
             Button::new(id)
                 .debug_selector(move || id.into())
                 .ghost()
+                .cursor_pointer()
                 .xsmall()
                 .label(label)
                 .h_full()
@@ -1673,6 +1674,7 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
             .danger()
             .loading(busy)
             .disabled(busy)
+            .when(!busy, |btn| btn.cursor_pointer())
             .icon(IconName::Square)
             .label(tr(lang, "mitm.action.stop_short"))
             .tooltip(tr(lang, "mitm.action.stop"))
@@ -1689,6 +1691,9 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
             .primary()
             .loading(busy)
             .disabled(busy || !tap_status.binary_available)
+            .when(!busy && tap_status.binary_available, |btn| {
+                btn.cursor_pointer()
+            })
             .icon(IconName::Play)
             .label(tr(lang, "mitm.action.start"))
             .on_click(cx.listener(|this, _, window, cx| {
@@ -1710,6 +1715,7 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
             Button::new("mitm-open-settings")
                 .debug_selector(|| "mitm-open-settings".into())
                 .ghost()
+                .cursor_pointer()
                 .small()
                 .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
@@ -1725,6 +1731,7 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
             Button::new("mitm-pause-toggle")
                 .debug_selector(|| "mitm-pause-toggle".into())
                 .small()
+                .cursor_pointer()
                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                 .outline()
                 .icon(if paused {
@@ -1982,6 +1989,9 @@ fn render_stopped_flows(view: &MainView, cx: &mut Context<MainView>) -> AnyEleme
                                         .px_4()
                                         .loading(busy)
                                         .disabled(busy || !tap_status.binary_available)
+                                        .when(!busy && tap_status.binary_available, |btn| {
+                                            btn.cursor_pointer()
+                                        })
                                         .icon(IconName::Play)
                                         .label(tr(lang, "mitm.action.start"))
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1992,6 +2002,7 @@ fn render_stopped_flows(view: &MainView, cx: &mut Context<MainView>) -> AnyEleme
                                     Button::new("mitm-idle-settings")
                                         .debug_selector(|| "mitm-idle-settings".into())
                                         .outline()
+                                        .cursor_pointer()
                                         .small()
                                         .h(px(metrics::CONTROL))
                                         .px_3()

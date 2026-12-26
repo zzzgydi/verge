@@ -793,6 +793,7 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
             Button::new(id)
                 .debug_selector(move || id.into())
                 .ghost()
+                .cursor_pointer()
                 .xsmall()
                 .label(label)
                 .h_full()
@@ -832,6 +833,7 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
         .tooltip(tr(lang, "logs.clear_logs"))
         .accessibility_label(tr(lang, "logs.clear_logs"))
         .disabled(total_count == 0)
+        .when(total_count > 0, |button| button.cursor_pointer())
         .on_click(cx.listener(move |this, _, _, cx| {
             match source {
                 LogSource::Mihomo => {
@@ -897,6 +899,7 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
                     .debug_selector(|| "logs-open-mitm".into())
                     .small()
                     .outline()
+                    .cursor_pointer()
                     .label(tr(lang, "logs.tap.empty.open_mitm"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.navigate(Page::Mitm, cx);
@@ -1222,6 +1225,7 @@ fn level_filter_band(
                     Button::new(format!("log-level-pill-{}", pill.key))
                         .debug_selector(move || format!("log-level-pill-{debug_key}"))
                         .ghost()
+                        .cursor_pointer()
                         .xsmall()
                         .h(px(24.))
                         .px(px(8.))
@@ -1364,6 +1368,7 @@ fn render_detail_drawer(
                     Button::new("log-detail-close")
                         .debug_selector(|| "log-detail-close".into())
                         .ghost()
+                        .cursor_pointer()
                         .xsmall()
                         .icon(IconName::Close)
                         .accessibility_label(tr(lang, "logs.detail.close"))
@@ -1464,6 +1469,7 @@ fn render_detail_drawer(
                     Button::new("log-detail-copy")
                         .debug_selector(|| "log-detail-copy".into())
                         .primary()
+                        .cursor_pointer()
                         .small()
                         .w_full()
                         .icon(if is_copied {

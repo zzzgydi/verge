@@ -641,6 +641,7 @@ impl MainView {
             let button = Button::new(format!("nav-{page:?}"))
                 .debug_selector(move || format!("nav-{page:?}"))
                 .ghost()
+                .cursor_pointer()
                 .w_full()
                 .h(px(crate::appearance::metrics::NAV_ROW))
                 // Leave room for the icon and button borders when collapsed.
@@ -842,6 +843,7 @@ impl MainView {
                                         Button::new("sidebar-toggle")
                                             .debug_selector(|| "sidebar-toggle".into())
                                             .ghost()
+                                            .cursor_pointer()
                                             .small()
                                             .p_0()
                                             .size(px(32.))

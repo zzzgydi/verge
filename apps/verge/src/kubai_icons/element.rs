@@ -5,11 +5,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::component::button::Button;
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::theme::ThemeMode;
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, Size as ComponentSize,
-};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _};
 use gpui_kit::{
     App, Bounds, Context, Corners, Element, ElementId, Entity, GlobalElementId, Hsla,
     InspectorElementId, InteractiveElement as _, IntoElement, LayoutId, Length, ParentElement as _,
@@ -542,8 +539,9 @@ fn slot_hover_element_id(slot: KubaiIconSlot) -> ElementId {
     )))
 }
 
-/// Populates a `gpui-component` `Button` with a Kubai Line icon (or `Spinner` when loading)
-/// without registering `.on_hover` on the `Button` itself, keeping `Button::tooltip` safe.
+/// Populates a `gpui-component` `Button` with a Kubai Line icon (relying on `Button::loading`
+/// for its single built-in `Spinner` when loading) without registering `.on_hover` on the
+/// `Button` itself, keeping `Button::tooltip` safe.
 #[allow(clippy::too_many_arguments)]
 pub fn kubai_button_content(
     button: Button,
@@ -557,33 +555,44 @@ pub fn kubai_button_content(
 ) -> Button {
     let interactive = !disabled && !loading;
     let button = button.disabled(disabled).loading(loading);
-    let leading = if loading {
-        div()
-            .relative()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(Spinner::new().with_size(ComponentSize::Size(icon_size)))
-            .child(KubaiSlotSuspendElement { icons, slot, icon })
-            .into_any_element()
+    let button = if interactive {
+        button.cursor_pointer()
     } else {
-        kubai_line_icon_inherit(icons, slot, icon, icon_size)
-            .interactive(interactive)
-            .into_any_element()
-    };
-    if let Some(label_text) = label {
         button
-            .accessibility_label(label_text.clone())
-            .child(leading)
-            .child(
-                div()
-                    .min_w_0()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(label_text),
-            )
+    };
+    if loading {
+        let suspend = KubaiSlotSuspendElement { icons, slot, icon };
+        if let Some(label_text) = label {
+            button
+                .accessibility_label(label_text.clone())
+                .child(
+                    div()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(label_text),
+                )
+                .child(suspend)
+        } else {
+            button.px_0().child(suspend)
+        }
     } else {
-        button.px_0().child(leading)
+        let leading =
+            kubai_line_icon_inherit(icons, slot, icon, icon_size).interactive(interactive);
+        if let Some(label_text) = label {
+            button
+                .accessibility_label(label_text.clone())
+                .child(leading)
+                .child(
+                    div()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(label_text),
+                )
+        } else {
+            button.px_0().child(leading)
+        }
     }
 }
 
@@ -610,7 +619,7 @@ pub fn kubai_hover_wrap(
         .child(child)
 }
 
-/// Zero-layout element rendered alongside `Spinner` during `loading` so the slot's playback
+/// Zero-layout element rendered while `Button::loading(true)` shows its built-in `Spinner` so the slot's playback
 /// stops immediately while `kubai_hover_wrap` continues tracking physical pointer enter/leave.
 struct KubaiSlotSuspendElement {
     icons: Entity<KubaiIcons>,
