@@ -240,6 +240,7 @@ impl MainView {
                                 .small()
                                 .outline()
                                 .disabled(busy || scope.is_some())
+                                .when(!(busy || scope.is_some()), |b| b.cursor_pointer())
                                 .label(format!("{}{name}", tr(lang, "script.preview_target")))
                                 .dropdown_menu({
                                     let profiles = profiles.clone();
@@ -294,6 +295,9 @@ impl MainView {
                                         .label(tr(lang, "script.enable_toggle"))
                                         .checked(enabled)
                                         .disabled(!loaded || busy || (!enabled && !has_profile))
+                                        .when(loaded && !busy && (enabled || has_profile), |s| {
+                                            s.cursor_pointer()
+                                        })
                                         .on_click({
                                             let view = view.clone();
                                             move |checked: &bool, _, cx| {
@@ -312,6 +316,7 @@ impl MainView {
                                 .label(tr(lang, "script.preview"))
                                 .outline()
                                 .disabled(!loaded || busy || !has_profile)
+                                .when(loaded && !busy && has_profile, |b| b.cursor_pointer())
                                 .on_click({
                                     let view = view.clone();
                                     move |_, _, cx| {
@@ -327,6 +332,7 @@ impl MainView {
                                 .label(tr(lang, "script.save"))
                                 .primary()
                                 .disabled(!loaded || busy)
+                                .when(loaded && !busy, |b| b.cursor_pointer())
                                 .on_click({
                                     let view = view.clone();
                                     move |_, _, cx| {
@@ -579,6 +585,7 @@ pub(super) fn render_inline_script(
                     .label(tr(lang, "common.refresh"))
                     .small()
                     .outline()
+                    .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_inline_script(scope_owned.clone(), window, cx);
                     })),
@@ -680,6 +687,7 @@ pub(super) fn render_inline_script(
             .outline()
             .dropdown_caret(true)
             .disabled(busy || profiles.is_empty())
+            .when(!(busy || profiles.is_empty()), |b| b.cursor_pointer())
             .label(format!(
                 "{}{}",
                 tr(lang, "script.preview_target"),
@@ -730,6 +738,9 @@ pub(super) fn render_inline_script(
                         .label(tr(lang, "script.enable_toggle"))
                         .checked(enabled)
                         .disabled(!loaded || busy || (!enabled && !has_profile))
+                        .when(loaded && !busy && (enabled || has_profile), |s| {
+                            s.cursor_pointer()
+                        })
                         .on_click(cx.listener(|this, checked: &bool, _, cx| {
                             this.submit_script(if *checked { "enable" } else { "disable" }, cx);
                         })),
@@ -745,6 +756,7 @@ pub(super) fn render_inline_script(
                     .h(control_h)
                     .ghost()
                     .disabled(busy)
+                    .when(!busy, |b| b.cursor_pointer())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.discard_inline_draft(
                             super::ProfileDraftKey::Script(discard_scope.clone()),
@@ -762,6 +774,7 @@ pub(super) fn render_inline_script(
                 .h(control_h)
                 .outline()
                 .disabled(!loaded || busy || !has_profile)
+                .when(loaded && !busy && has_profile, |b| b.cursor_pointer())
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.submit_script("preview", cx);
                 })),
@@ -774,6 +787,7 @@ pub(super) fn render_inline_script(
                 .h(control_h)
                 .primary()
                 .disabled(!loaded || busy)
+                .when(loaded && !busy, |b| b.cursor_pointer())
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.submit_script("save", cx);
                 })),

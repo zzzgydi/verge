@@ -99,6 +99,7 @@ pub(super) fn render_pinned_rule_banner(
                             .xsmall()
                             .outline()
                             .disabled(pending)
+                            .when(!pending, |b| b.cursor_pointer())
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.dispatch(UiAction::UndoLastPinnedRule, cx);
                             })),
@@ -109,6 +110,7 @@ pub(super) fn render_pinned_rule_banner(
                             .icon(IconName::Close)
                             .xsmall()
                             .ghost()
+                            .cursor_pointer()
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.state.last_pinned_rule = None;
                                 cx.notify();
@@ -223,6 +225,7 @@ impl MainView {
                                             .debug_selector(move || id.into())
                                             .small()
                                             .outline()
+                                            .cursor_pointer()
                                             .selected(active)
                                             .when(active, |b| {
                                                 b.bg(cx.theme().primary.opacity(0.12))
@@ -260,6 +263,7 @@ impl MainView {
                                         .debug_selector(move || format!("pin-route-target-{ix}"))
                                         .small()
                                         .outline()
+                                        .cursor_pointer()
                                         .selected(active)
                                         .when(active, |b| {
                                             b.bg(cx.theme().primary.opacity(0.12))
@@ -323,6 +327,7 @@ impl MainView {
                                 .label(tr(lang, "common.cancel"))
                                 .small()
                                 .outline()
+                                .cursor_pointer()
                                 .on_click(|_, window, cx| {
                                     window.close_dialog(cx);
                                 }),
@@ -334,6 +339,7 @@ impl MainView {
                                 .small()
                                 .primary()
                                 .disabled(request.is_none())
+                                .when(request.is_some(), |b| b.cursor_pointer())
                                 .on_click(move |_, window, cx| {
                                     if let Some(req) = request.clone() {
                                         view.update(cx, |view, cx| {

@@ -2510,7 +2510,7 @@ fn system_inject_dsl_formatters_cover_tailscale_and_tap_modes() {
         config: TapCaptureConfig {
             scope_mode: TapScopeMode::Targeted,
             upstream_mode: TapUpstreamMode::MihomoLoopback,
-            domains: vec!["fxg.jinritemai.com".into()],
+            domains: vec!["api.example.com".into()],
             block_quic: true,
             ..TapCaptureConfig::default()
         },
@@ -2527,7 +2527,7 @@ fn system_inject_dsl_formatters_cover_tailscale_and_tap_modes() {
             "OUTBOUND Verge-Tap (127.0.0.1:18787)",
             "UPSTREAM -> mihomo-loopback",
             "RULE #1 UDP :443  ->  REJECT  [QUIC fallback]",
-            "RULE #1 DOMAIN fxg.jinritemai.com  ->  Verge-Tap  [!IN-NAME(verge-tap-return)]",
+            "RULE #1 DOMAIN api.example.com  ->  Verge-Tap  [!IN-NAME(verge-tap-return)]",
         ]
     );
 
@@ -2538,7 +2538,7 @@ fn system_inject_dsl_formatters_cover_tailscale_and_tap_modes() {
         config: TapCaptureConfig {
             scope_mode: TapScopeMode::Targeted,
             upstream_mode: TapUpstreamMode::Direct,
-            domains: vec!["fxg.jinritemai.com".into()],
+            domains: vec!["api.example.com".into()],
             block_quic: false,
             ..TapCaptureConfig::default()
         },
@@ -2555,7 +2555,7 @@ fn system_inject_dsl_formatters_cover_tailscale_and_tap_modes() {
             "OUTBOUND Verge-Tap (127.0.0.1:18787)",
             "UPSTREAM -> direct",
             "RULE #1 IN-NAME verge-tap-return  ->  DIRECT  [loop-safe direct]",
-            "RULE #1 DOMAIN fxg.jinritemai.com  ->  Verge-Tap  [!IN-NAME(verge-tap-return)]",
+            "RULE #1 DOMAIN api.example.com  ->  Verge-Tap  [!IN-NAME(verge-tap-return)]",
         ]
     );
 }
@@ -2574,7 +2574,7 @@ fn profiles_system_inject_nav_opens_readonly_dsl_and_jumps_to_mitm(cx: &mut Test
             view.state.tap_status.running = true;
             view.state.tap_status.proxy_addr = Some("127.0.0.1:18787".into());
             view.state.tap_status.return_port = Some(18788);
-            view.state.tap_status.config.domains = vec!["fxg.jinritemai.com".into()];
+            view.state.tap_status.config.domains = vec!["api.example.com".into()];
             view.state.page = crate::ui::Page::Profiles;
             view.state.selected_profile = Some(main_id.clone());
             view.state.profiles = vec![
@@ -3209,6 +3209,16 @@ fn merge_editors_provide_independent_enable_switches_and_default_prepend_append_
     assert!(cx.debug_bounds("chain-node-merge").is_some());
     assert!(cx.debug_bounds("chain-node-merge-active-dot").is_none());
 
+    // Global Merge toolbar order matches Script toolbar: [Enabled Switch] -> [Preview] -> [Save].
+    let global_switch = cx.debug_bounds("merge-enable-switch").unwrap();
+    let global_preview = cx.debug_bounds("preview-merge").unwrap();
+    let global_save = cx.debug_bounds("save-merge").unwrap();
+    assert!(
+        global_switch.right() < global_preview.left()
+            && global_preview.right() < global_save.left(),
+        "Global Merge toolbar must match Script order (switch -> preview -> save): switch={global_switch:?}, preview={global_preview:?}, save={global_save:?}"
+    );
+
     // Toggling Global Merge Switch dispatches SetMergeEnabled immediately without saving YAML.
     click("merge-enable-switch", cx);
     let toggle_global_on = rx.try_recv().expect("SetMergeEnabled dispatched");
@@ -3265,6 +3275,16 @@ fn merge_editors_provide_independent_enable_switches_and_default_prepend_append_
     assert!(
         cx.debug_bounds("chain-node-profile-merge-active-dot")
             .is_none()
+    );
+
+    // Profile Merge toolbar order matches Script toolbar: [Enabled Switch] -> [Preview] -> [Save].
+    let profile_switch = cx.debug_bounds("profile-merge-enable-switch").unwrap();
+    let profile_preview = cx.debug_bounds("preview-profile-merge").unwrap();
+    let profile_save = cx.debug_bounds("save-profile-merge").unwrap();
+    assert!(
+        profile_switch.right() < profile_preview.left()
+            && profile_preview.right() < profile_save.left(),
+        "Profile Merge toolbar must match Script order (switch -> preview -> save): switch={profile_switch:?}, preview={profile_preview:?}, save={profile_save:?}"
     );
 
     // Toggling Profile Merge Switch dispatches SetProfileMergeEnabled immediately.

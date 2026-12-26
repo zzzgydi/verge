@@ -430,10 +430,14 @@ fn pin_route_works_from_active_closed_and_details_and_dispatches_undo(cx: &mut T
     cx.simulate_resize(size(px(1080.), px(720.)));
     cx.run_until_parked();
 
-    // 1) Active card shows Pin Route button -> opens dialog -> defaults to exact DOMAIN + DIRECT -> dispatches PinConnectionRule.
+    // 1) Row omits the '+' pin column; Pin Route is triggered from the right inspector -> opens dialog -> defaults to exact DOMAIN + DIRECT -> dispatches PinConnectionRule.
+    assert!(
+        cx.debug_bounds("pin-connection-0").is_none(),
+        "connection rows must not render the '+' quick-pin column"
+    );
     let pin_btn = cx
-        .debug_bounds("pin-connection-0")
-        .expect("active card must show pin route button");
+        .debug_bounds("connections-inspector-pin")
+        .expect("right live inspector must show pin route button");
     cx.simulate_click(pin_btn.center(), Modifiers::default());
     cx.run_until_parked();
 
@@ -506,8 +510,8 @@ fn pin_route_works_from_active_closed_and_details_and_dispatches_undo(cx: &mut T
     });
     cx.run_until_parked();
     assert!(
-        cx.debug_bounds("pin-connection-0").is_some(),
-        "closed card must also expose pin route button"
+        cx.debug_bounds("pin-connection-0").is_none(),
+        "closed card must not render the '+' quick-pin column"
     );
     assert!(
         cx.debug_bounds("connections-inspector-pin").is_some(),
@@ -782,9 +786,40 @@ fn inspector_switches_states_handles_vanished_selection_and_animates_with_zero_i
     };
 
     cx.update(|window, _| window.activate_window());
+
+    // 0) Entering Connections with 0 connections must NOT open or render the right-hand inspector.
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
             v.state.page = Page::Connections;
+            v.state.connections = Some(Arc::new(ConnectionSnapshot {
+                connections: Vec::new(),
+                connection_count: 0,
+                upload_total: 0,
+                download_total: 0,
+            }));
+            v.sync_connections(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("connections-inspector").is_none(),
+        "empty active connections page must not render right-hand details panel"
+    );
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_connections_tab(ConnectionTab::Closed, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("connections-inspector").is_none(),
+        "empty closed connections page must not render right-hand details panel"
+    );
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_connections_tab(ConnectionTab::Active, cx);
             v.state.connections = Some(Arc::new(ConnectionSnapshot {
                 connections: vec![c1.clone(), c2.clone()],
                 connection_count: 2,
@@ -862,9 +897,29 @@ fn inspector_switches_states_handles_vanished_selection_and_animates_with_zero_i
         });
     });
     cx.run_until_parked();
-    assert!(cx.debug_bounds("connections-inspector-empty").is_some());
+    assert!(
+        cx.debug_bounds("connections-inspector").is_none(),
+        "inspector must hide automatically when connection list becomes empty"
+    );
+    assert!(cx.debug_bounds("connections-inspector-empty").is_none());
     assert!(cx.debug_bounds("connections-inspector-pin").is_none());
     assert!(cx.debug_bounds("connections-inspector-close").is_none());
+
+    // Restore an active connection so the inspector reappears for toggle/animation tests.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.connections = Some(Arc::new(ConnectionSnapshot {
+                connections: vec![c1.clone()],
+                connection_count: 1,
+                upload_total: 300,
+                download_total: 1200,
+            }));
+            v.sync_connections(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("connections-inspector").is_some());
 
     // 3) Smooth collapsible animation converges cleanly to 0 idle frames & supports mid-flight interruption.
     let toggle = cx.debug_bounds("connections-inspector-toggle").unwrap();
@@ -1831,16 +1886,20 @@ fn grouped_child_dividers_group_header_metric_order_and_no_filter_clear_button(
         let share = cx
             .debug_bounds("connection-group-share-0")
             .expect("group header share bar must render");
-        let pin = cx
-            .debug_bounds("pin-connection-group-0")
-            .expect("group header pin button must render");
+        assert!(
+            cx.debug_bounds("pin-connection-group-0").is_none(),
+            "group header must not render the '+' quick-pin column in {mode:?}"
+        );
+        let close = cx
+            .debug_bounds("close-connection-group-0")
+            .expect("group header close button must render");
         assert!(
             traffic.right() <= share.left(),
             "cumulative traffic must appear to the left of percentage+progress bar in {mode:?}: {traffic:?} vs {share:?}"
         );
         assert!(
-            share.right() <= pin.left(),
-            "percentage+progress bar must appear to the left of action buttons in {mode:?}: {share:?} vs {pin:?}"
+            share.right() <= close.left(),
+            "percentage+progress bar must appear to the left of close button in {mode:?}: {share:?} vs {close:?}"
         );
         assert!(
             (share.size.width - px(cards::GROUP_SHARE_WIDTH)).abs() <= px(1.),
@@ -2458,7 +2517,7 @@ fn pin_route_dialog_always_shows_active_profile_merge_scope_hint(cx: &mut TestAp
                 .push(crate::ipc::protocol::PIN_ROUTE.into());
             v.state.proxies = std::sync::Arc::new(crate::domain::ProxySnapshot {
                 groups: vec![crate::domain::ProxyGroup {
-                    name: "狗狗加速.com".into(),
+                    name: "示例代理.example".into(),
                     kind: "Selector".into(),
                     selected: Some("HK-01".into()),
                     members: vec!["HK-01".into()],
@@ -2471,9 +2530,9 @@ fn pin_route_dialog_always_shows_active_profile_merge_scope_hint(cx: &mut TestAp
                 connection_count: 1,
                 connections: vec![Connection {
                     id: "c-scope".into(),
-                    host: "220.197.30.67".into(),
-                    destination: "220.197.30.67:443".into(),
-                    chains: vec!["狗狗加速.com".into()],
+                    host: "203.0.113.67".into(),
+                    destination: "203.0.113.67:443".into(),
+                    chains: vec!["示例代理.example".into()],
                     upload: 100,
                     download: 200,
                     ..Default::default()
@@ -2488,9 +2547,13 @@ fn pin_route_dialog_always_shows_active_profile_merge_scope_hint(cx: &mut TestAp
     cx.simulate_resize(size(px(1080.), px(720.)));
     cx.run_until_parked();
 
+    assert!(
+        cx.debug_bounds("pin-connection-0").is_none(),
+        "connection rows must not render the '+' quick-pin column"
+    );
     let pin_btn = cx
-        .debug_bounds("pin-connection-0")
-        .expect("active card must show pin route button");
+        .debug_bounds("connections-inspector-pin")
+        .expect("right live inspector must show pin route button");
     cx.simulate_click(pin_btn.center(), Modifiers::default());
     cx.run_until_parked();
 

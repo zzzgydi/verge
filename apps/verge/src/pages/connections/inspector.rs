@@ -801,6 +801,7 @@ fn render_connection_inspector(
                                     .accessibility_label(tr(lang, "connections.copy_target"))
                                     .xsmall()
                                     .ghost()
+                                    .cursor_pointer()
                                     .w(px(22.))
                                     .h(px(22.))
                                     .on_click(move |_, _, cx| {
@@ -1169,6 +1170,7 @@ fn inspector_action_button(
         .flex_1()
         .min_w_0()
         .small()
+        .cursor_pointer()
         .h(px(metrics::CONTROL))
         .px(px(6.))
         .when(primary, |btn| btn.primary())

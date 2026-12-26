@@ -58,6 +58,7 @@ pub(super) fn inline_back_button(lang: Lang, cx: &mut Context<MainView>) -> Butt
         .w(px(appearance::metrics::COMPACT_CONTROL))
         .h(px(appearance::metrics::COMPACT_CONTROL))
         .ghost()
+        .cursor_pointer()
         .on_click(cx.listener(|this, _, _, cx| {
             this.return_to_profile_overview(cx);
         }))
@@ -250,6 +251,7 @@ impl MainView {
                                 .label(tr(lang, "common.copy"))
                                 .ghost()
                                 .disabled(loading)
+                                .when(!loading, |b| b.cursor_pointer())
                                 .on_click({
                                     let editor = editor.clone();
                                     move |_, window, cx| {
@@ -263,6 +265,7 @@ impl MainView {
                                 .label(tr(lang, "sheet.yaml.save"))
                                 .primary()
                                 .disabled(loading)
+                                .when(!loading, |b| b.cursor_pointer())
                                 .on_click({
                                     let view = view.clone();
                                     let id = id.clone();
@@ -741,6 +744,9 @@ impl MainView {
                                 .label(tr(lang, "sheet.merge.preview"))
                                 .outline()
                                 .disabled(loading || selected_profile.is_none())
+                                .when(!(loading || selected_profile.is_none()), |b| {
+                                    b.cursor_pointer()
+                                })
                                 .on_click({
                                     let view = view.clone();
                                     let selected = selected_profile.clone();
@@ -758,6 +764,7 @@ impl MainView {
                                 .label(tr(lang, "sheet.merge.save"))
                                 .primary()
                                 .disabled(loading)
+                                .when(!loading, |b| b.cursor_pointer())
                                 .on_click({
                                     let view = view.clone();
                                     move |_, window, cx| {
@@ -1085,6 +1092,7 @@ impl MainView {
                             .label(tr(lang, "common.copy"))
                             .ghost()
                             .disabled(loading)
+                            .when(!loading, |b| b.cursor_pointer())
                             .on_click({
                                 let editor = editor.clone();
                                 move |_, window, cx| {
@@ -1287,6 +1295,7 @@ pub(super) fn render_inline_yaml(
                                     .small()
                                     .h(px(appearance::metrics::COMPACT_CONTROL))
                                     .ghost()
+                                    .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.discard_inline_draft(
                                             super::ProfileDraftKey::Yaml(discard_id.clone()),
@@ -1303,6 +1312,7 @@ pub(super) fn render_inline_yaml(
                                 .h(px(appearance::metrics::COMPACT_CONTROL))
                                 .ghost()
                                 .disabled(loading)
+                                .when(!loading, |b| b.cursor_pointer())
                                 .on_click(move |_, window, cx| {
                                     copy_editor_value(lang, &copy_editor, window, cx);
                                 }),
@@ -1315,6 +1325,7 @@ pub(super) fn render_inline_yaml(
                                 .h(px(appearance::metrics::COMPACT_CONTROL))
                                 .primary()
                                 .disabled(loading)
+                                .when(!loading, |b| b.cursor_pointer())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.confirm_save_yaml(save_id.clone(), window, cx);
                                 })),
@@ -1391,6 +1402,7 @@ pub(super) fn render_inline_merged(
                         .h(px(appearance::metrics::COMPACT_CONTROL))
                         .ghost()
                         .disabled(loading)
+                        .when(!loading, |b| b.cursor_pointer())
                         .on_click(move |_, window, cx| {
                             copy_editor_value(lang, &copy_editor, window, cx);
                         }),
@@ -1440,7 +1452,7 @@ pub(super) fn render_inline_merge(
                 .flex_shrink_0()
                 .px(px(appearance::metrics::PAGE_INSET))
                 .py(px(10.))
-                .gap_3()
+                .gap_2()
                 .items_center()
                 .justify_between()
                 .flex_wrap()
@@ -1466,6 +1478,26 @@ pub(super) fn render_inline_merge(
                         .flex_shrink_0()
                         .gap_1p5()
                         .items_center()
+                        .child(
+                            h_flex()
+                                .debug_selector(|| "merge-enable-switch".into())
+                                .flex_shrink_0()
+                                .h(control_h)
+                                .items_center()
+                                .child(
+                                    Switch::new("merge-enabled-switch")
+                                        .small()
+                                        .label_side(Side::Left)
+                                        .label(tr(lang, "script.enable_toggle"))
+                                        .checked(merge_enabled)
+                                        .disabled(loading || write_pending)
+                                        .when(!(loading || write_pending), |s| s.cursor_pointer())
+                                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                            this.dispatch(UiAction::SetMergeEnabled(*checked), cx);
+                                        })),
+                                ),
+                        )
+                        .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(hairline))
                         .when(dirty, |row| {
                             row.child(
                                 Button::new("profiles-discard-draft")
@@ -1475,6 +1507,7 @@ pub(super) fn render_inline_merge(
                                     .h(control_h)
                                     .ghost()
                                     .disabled(loading || write_pending)
+                                    .when(!(loading || write_pending), |b| b.cursor_pointer())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.discard_inline_draft(
                                             super::ProfileDraftKey::GlobalMerge,
@@ -1492,30 +1525,14 @@ pub(super) fn render_inline_merge(
                                 .h(control_h)
                                 .outline()
                                 .disabled(loading || selected_profile.is_none())
+                                .when(!(loading || selected_profile.is_none()), |b| {
+                                    b.cursor_pointer()
+                                })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if let Some(id) = selected_profile.clone() {
                                         this.preview_merge_draft(id, window, cx);
                                     }
                                 })),
-                        )
-                        .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(hairline))
-                        .child(
-                            h_flex()
-                                .debug_selector(|| "merge-enable-switch".into())
-                                .flex_shrink_0()
-                                .h(control_h)
-                                .items_center()
-                                .child(
-                                    Switch::new("merge-enabled-switch")
-                                        .small()
-                                        .label_side(Side::Left)
-                                        .label(tr(lang, "script.enable_toggle"))
-                                        .checked(merge_enabled)
-                                        .disabled(loading || write_pending)
-                                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                            this.dispatch(UiAction::SetMergeEnabled(*checked), cx);
-                                        })),
-                                ),
                         )
                         .child(
                             Button::new("save-merge")
@@ -1525,6 +1542,7 @@ pub(super) fn render_inline_merge(
                                 .h(control_h)
                                 .primary()
                                 .disabled(loading || write_pending)
+                                .when(!(loading || write_pending), |b| b.cursor_pointer())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.confirm_save_merge(window, cx);
                                 })),
@@ -1579,7 +1597,7 @@ pub(super) fn render_inline_profile_merge(
                 .flex_shrink_0()
                 .px(px(appearance::metrics::PAGE_INSET))
                 .py(px(10.))
-                .gap_3()
+                .gap_2()
                 .items_center()
                 .justify_between()
                 .flex_wrap()
@@ -1607,6 +1625,34 @@ pub(super) fn render_inline_profile_merge(
                         .flex_shrink_0()
                         .gap_1p5()
                         .items_center()
+                        .child(
+                            h_flex()
+                                .debug_selector(|| "profile-merge-enable-switch".into())
+                                .flex_shrink_0()
+                                .h(control_h)
+                                .items_center()
+                                .child(
+                                    Switch::new("profile-merge-enabled-switch")
+                                        .small()
+                                        .label_side(Side::Left)
+                                        .label(tr(lang, "script.enable_toggle"))
+                                        .checked(merge_enabled)
+                                        .disabled(loading || write_pending)
+                                        .when(!(loading || write_pending), |s| s.cursor_pointer())
+                                        .on_click(cx.listener(
+                                            move |this, checked: &bool, _, cx| {
+                                                this.dispatch(
+                                                    UiAction::SetProfileMergeEnabled {
+                                                        id: toggle_id.clone(),
+                                                        enabled: *checked,
+                                                    },
+                                                    cx,
+                                                );
+                                            },
+                                        )),
+                                ),
+                        )
+                        .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(hairline))
                         .when(dirty, |row| {
                             row.child(
                                 Button::new("profiles-discard-draft")
@@ -1616,6 +1662,7 @@ pub(super) fn render_inline_profile_merge(
                                     .h(control_h)
                                     .ghost()
                                     .disabled(loading || write_pending)
+                                    .when(!(loading || write_pending), |b| b.cursor_pointer())
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.discard_inline_draft(
                                             super::ProfileDraftKey::ProfileMerge(
@@ -1635,6 +1682,7 @@ pub(super) fn render_inline_profile_merge(
                                 .h(control_h)
                                 .outline()
                                 .disabled(loading)
+                                .when(!loading, |b| b.cursor_pointer())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.preview_profile_merge_draft(
                                         preview_id.clone(),
@@ -1642,33 +1690,6 @@ pub(super) fn render_inline_profile_merge(
                                         cx,
                                     );
                                 })),
-                        )
-                        .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(hairline))
-                        .child(
-                            h_flex()
-                                .debug_selector(|| "profile-merge-enable-switch".into())
-                                .flex_shrink_0()
-                                .h(control_h)
-                                .items_center()
-                                .child(
-                                    Switch::new("profile-merge-enabled-switch")
-                                        .small()
-                                        .label_side(Side::Left)
-                                        .label(tr(lang, "script.enable_toggle"))
-                                        .checked(merge_enabled)
-                                        .disabled(loading || write_pending)
-                                        .on_click(cx.listener(
-                                            move |this, checked: &bool, _, cx| {
-                                                this.dispatch(
-                                                    UiAction::SetProfileMergeEnabled {
-                                                        id: toggle_id.clone(),
-                                                        enabled: *checked,
-                                                    },
-                                                    cx,
-                                                );
-                                            },
-                                        )),
-                                ),
                         )
                         .child(
                             Button::new("save-profile-merge")
@@ -1678,6 +1699,7 @@ pub(super) fn render_inline_profile_merge(
                                 .h(control_h)
                                 .primary()
                                 .disabled(loading || write_pending)
+                                .when(!(loading || write_pending), |b| b.cursor_pointer())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.confirm_save_profile_merge(save_id.clone(), window, cx);
                                 })),
@@ -1781,6 +1803,7 @@ pub(super) fn render_inline_runtime(
                                 .h(px(appearance::metrics::COMPACT_CONTROL))
                                 .ghost()
                                 .disabled(loading || !has_file)
+                                .when(!(loading || !has_file), |b| b.cursor_pointer())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.dispatch(UiAction::RevealRuntimeConfig, cx);
                                 })),
@@ -1792,6 +1815,7 @@ pub(super) fn render_inline_runtime(
                                 .h(px(appearance::metrics::COMPACT_CONTROL))
                                 .ghost()
                                 .disabled(loading)
+                                .when(!loading, |b| b.cursor_pointer())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.refresh_runtime_sheet(window, cx);
                                 })),
@@ -1803,6 +1827,7 @@ pub(super) fn render_inline_runtime(
                                 .h(px(appearance::metrics::COMPACT_CONTROL))
                                 .primary()
                                 .disabled(loading || !has_file)
+                                .when(!(loading || !has_file), |b| b.cursor_pointer())
                                 .on_click(move |_, window, cx| {
                                     copy_editor_value(lang, &copy_editor, window, cx);
                                 }),

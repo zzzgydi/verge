@@ -558,6 +558,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
                     .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                     .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                     .ghost()
+                    .when(!refreshing, |b| b.cursor_pointer())
                     .on_click(
                         cx.listener(|this, _, _, cx| this.dispatch(UiAction::RefreshProfiles, cx)),
                     ),
@@ -579,6 +580,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
                     .px(px(10.))
                     .text_size(px(12.))
                     .primary()
+                    .cursor_pointer()
                     .on_click(
                         cx.listener(|this, _, window, cx| this.open_import_dialog(window, cx)),
                     ),
@@ -1230,6 +1232,7 @@ fn render_empty_detail(lang: Lang, refreshing: bool, cx: &mut Context<MainView>)
                     .small()
                     .h(px(metrics::COMPACT_CONTROL))
                     .primary()
+                    .cursor_pointer()
                     .on_click(
                         cx.listener(|this, _, window, cx| this.open_import_dialog(window, cx)),
                     ),
@@ -1313,6 +1316,7 @@ fn render_profile_overview(
                                     .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                     .primary()
                                     .loading(write_pending)
+                                    .when(!write_pending, |b| b.cursor_pointer())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.dispatch(
                                             UiAction::SelectProfile(select_id.clone()),
@@ -1331,6 +1335,7 @@ fn render_profile_overview(
                                     .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                     .outline()
                                     .loading(write_pending)
+                                    .when(!write_pending, |b| b.cursor_pointer())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.dispatch(
                                             UiAction::UpdateRemoteProfile(update_id.clone()),
@@ -1347,6 +1352,7 @@ fn render_profile_overview(
                                 .small()
                                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                 .outline()
+                                .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_profile_details(details_profile.clone(), window, cx);
                                 }))
@@ -1362,6 +1368,7 @@ fn render_profile_overview(
                                     .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                     .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                     .outline()
+                                    .cursor_pointer()
                                     .accessibility_label(tr(lang, "common.more"))
                                     .tooltip(tr(lang, "common.more"))
                                     .dropdown_menu(move |menu, _, _| {
@@ -1602,6 +1609,7 @@ fn render_profile_overview(
                 .w(px(metrics::COMPACT_CONTROL))
                 .h(px(metrics::COMPACT_CONTROL))
                 .outline()
+                .cursor_pointer()
                 .accessibility_label(tr(lang, "common.copy"))
                 .tooltip(tr(lang, "common.copy"))
                 .on_click(move |_, window, cx| {
@@ -1749,6 +1757,7 @@ fn render_profile_overview(
                     .label(tr(lang, "profiles.prop.change_interval"))
                     .xsmall()
                     .outline()
+                    .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_interval_dialog(
                             interval_id.clone(),
@@ -1820,6 +1829,7 @@ fn render_profile_overview(
                         .h(px(metrics::COMPACT_CONTROL))
                         .danger()
                         .disabled(is_active)
+                        .when(!is_active, |b| b.cursor_pointer())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.confirm_delete_profile(
                                 delete_id.clone(),
@@ -2555,6 +2565,7 @@ fn render_inline_system_inject(
                                 .debug_selector(|| "system-inject-open-tailscale".into())
                                 .outline()
                                 .xsmall()
+                                .cursor_pointer()
                                 .icon(IconName::Settings2)
                                 .label(tr(lang, "profiles.system_inject.open_tailscale"))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2580,6 +2591,7 @@ fn render_inline_system_inject(
                                 .debug_selector(|| "system-inject-open-mitm".into())
                                 .outline()
                                 .xsmall()
+                                .cursor_pointer()
                                 .icon(IconName::Inspector)
                                 .label(tr(lang, "profiles.system_inject.open_mitm"))
                                 .on_click(cx.listener(|this, _, _, cx| {

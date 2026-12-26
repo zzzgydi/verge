@@ -442,6 +442,7 @@ impl MainView {
                                                     .h(px(appearance::metrics::COMPACT_CONTROL))
                                                     .outline()
                                                     .disabled(busy)
+                                                    .when(!busy, |b| b.cursor_pointer())
                                                     .on_click(move |_, _, cx| {
                                                         view_file.update(cx, |this, cx| {
                                                             this.choose_local_profile_file(cx);
@@ -485,6 +486,7 @@ impl MainView {
                                 .justify_end()
                                 .child(
                                     Button::new("cancel")
+                                        .cursor_pointer()
                                         .label(tr(
                                             lang,
                                             if busy {
@@ -506,6 +508,7 @@ impl MainView {
                                         .label(tr(lang, "dialog.import.local"))
                                         .outline()
                                         .disabled(busy)
+                                        .when(!busy, |b| b.cursor_pointer())
                                         .on_click(move |_, _, cx| {
                                             view_local.update(cx, |this, cx| {
                                                 this.import_profile(false, cx)
@@ -517,6 +520,7 @@ impl MainView {
                                         .label(tr(lang, "dialog.import.remote"))
                                         .primary()
                                         .disabled(busy)
+                                        .when(!busy, |b| b.cursor_pointer())
                                         .on_click(move |_, _, cx| {
                                             view_remote.update(cx, |this, cx| {
                                                 this.import_profile(true, cx)

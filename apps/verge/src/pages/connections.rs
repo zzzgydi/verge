@@ -1384,6 +1384,7 @@ impl TableDelegate for ConnectionsDelegate {
                     .overflow_x_hidden()
                     .truncate()
                     .text_color(cx.theme().link)
+                    .cursor_pointer()
                     .hover(|style| style.underline())
                     .child(target.clone())
                     .tooltip(move |window, cx| Tooltip::new(target.clone()).build(window, cx))
@@ -1445,6 +1446,7 @@ impl TableDelegate for ConnectionsDelegate {
                             .label(tr(self.language, "connections.close"))
                             .xsmall()
                             .ghost()
+                            .cursor_pointer()
                             .on_click(move |_, _, cx| {
                                 let _ = actions.update(cx, |view, cx| {
                                     view.dispatch(UiAction::CloseConnection(id.clone()), cx)
@@ -1467,6 +1469,7 @@ impl TableDelegate for ConnectionsDelegate {
         div()
             .id(("row", row_ix))
             .debug_selector(move || format!("connection-table-row-{row_ix}"))
+            .cursor_pointer()
             .on_click(move |event: &ClickEvent, window, cx| {
                 let _ = actions.update(cx, |view, cx| {
                     view.handle_table_row_click(row_ix, event.click_count(), window, cx);
@@ -1554,12 +1557,6 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
     let content_width = available_content_width(view, window);
     let narrow = content_width < metrics::CONNECTIONS_NARROW_BREAKPOINT;
     let compact_topbar = content_width < 1040.0;
-    let inspector_progress = if narrow {
-        0.0
-    } else {
-        view.connections_inspector.progress()
-    };
-    let inspector_open = !narrow && view.connections_inspector.is_effectively_open();
 
     let (
         tab,
@@ -1603,7 +1600,19 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
         )
     };
 
+    let list_empty = filtered_count == 0 || (tab == ConnectionTab::Active && waiting_active);
+    let inspector_progress = if narrow || list_empty {
+        0.0
+    } else {
+        view.connections_inspector.progress()
+    };
+    let inspector_open =
+        !narrow && !list_empty && view.connections_inspector.is_effectively_open();
+
     let header_action = if tab == ConnectionTab::Active {
+        let close_all_disabled = view.state.connection_notice.is_some()
+            || view.is_pending(&["connections_write"])
+            || active_count == 0;
         Button::new("close-all-connections")
             .debug_selector(|| "close-all-connections".into())
             .label(tr(lang, "connections.close_all"))
@@ -1611,11 +1620,8 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
             .h(px(metrics::COMPACT_CONTROL))
             .outline()
             .text_color(cx.theme().danger)
-            .disabled(
-                view.state.connection_notice.is_some()
-                    || view.is_pending(&["connections_write"])
-                    || active_count == 0,
-            )
+            .disabled(close_all_disabled)
+            .when(!close_all_disabled, |b| b.cursor_pointer())
             .on_click(
                 cx.listener(|view, _, window, cx| view.confirm_close_all_connections(window, cx)),
             )
@@ -1627,6 +1633,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
                 .small()
                 .h(px(metrics::COMPACT_CONTROL))
                 .outline()
+                .when(closed_count > 0, |b| b.cursor_pointer())
                 .on_click(cx.listener(|view, _, _, cx| view.clear_closed_connections(cx))),
             view.kubai_icons.clone(),
             crate::kubai_icons::KubaiIconSlot::Toolbar(
@@ -2137,6 +2144,7 @@ fn outbound_filter_pills(
                 .debug_selector(move || id.into())
                 .ghost()
                 .xsmall()
+                .cursor_pointer()
                 .h_full()
                 .px_2()
                 .rounded(px(6.))
@@ -2200,6 +2208,7 @@ fn tab_switcher(
                 .debug_selector(move || id.into())
                 .ghost()
                 .xsmall()
+                .cursor_pointer()
                 .label(label)
                 .h_full()
                 .px_2p5()
@@ -2259,6 +2268,7 @@ fn pause_button(
             .tooltip(label)
             .accessibility_label(label)
             .outline()
+            .cursor_pointer()
             .when(paused, |btn| btn.text_color(cx.theme().warning))
             .on_click(cx.listener(move |view, _, _, cx| {
                 view.kubai_icons.update(cx, |state, cx| {
@@ -2330,6 +2340,7 @@ fn layout_switcher(
                     .debug_selector(move || id.into())
                     .ghost()
                     .xsmall()
+                    .cursor_pointer()
                     .tooltip(label)
                     .accessibility_label(label)
                     .h_full()
@@ -2393,6 +2404,7 @@ fn radar_group_switcher(
                 .debug_selector(move || id.into())
                 .ghost()
                 .xsmall()
+                .cursor_pointer()
                 .label(tr(lang, label_key))
                 .h_full()
                 .px_2()
@@ -2448,6 +2460,7 @@ fn stream_group_switcher(
                 .debug_selector(move || id.into())
                 .ghost()
                 .xsmall()
+                .cursor_pointer()
                 .label(tr(lang, label_key))
                 .h_full()
                 .px_2()
@@ -2497,7 +2510,7 @@ fn inspector_toggle_button(
     } else {
         tr(lang, "connections.inspector.show")
     };
-    let disabled = narrow && empty;
+    let disabled = empty;
     crate::kubai_icons::attach_kubai_button_icon(
         Button::new("connections-inspector-toggle")
             .debug_selector(|| "connections-inspector-toggle".into())
@@ -2505,6 +2518,7 @@ fn inspector_toggle_button(
             .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
             .when(narrow, |btn| btn.w(px(metrics::TOOLBAR_CONTROL_HEIGHT)))
             .outline()
+            .when(!disabled, |btn| btn.cursor_pointer())
             .selected(open)
             .when(open, |btn| {
                 btn.bg(cx.theme().accent)
@@ -2561,6 +2575,7 @@ fn expand_all_button(
             .debug_selector(|| "connections-expand-all".into())
             .xsmall()
             .outline()
+            .cursor_pointer()
             .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
             .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
             .tooltip(tip)
@@ -2598,6 +2613,7 @@ fn sort_controls(
                     .debug_selector(|| "connections-sort".into())
                     .xsmall()
                     .outline()
+                    .cursor_pointer()
                     .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                     .tooltip(tr(lang, "connections.sort.label")),
                 icons.clone(),
@@ -2638,6 +2654,7 @@ fn sort_controls(
                     .debug_selector(|| "connections-sort-dir".into())
                     .xsmall()
                     .outline()
+                    .cursor_pointer()
                     .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                     .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                     .icon(if descending {
@@ -2873,6 +2890,9 @@ impl MainView {
     }
 
     pub fn toggle_connections_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.connections_table.read(cx).delegate().rows.is_empty() {
+            return;
+        }
         let narrow = available_content_width(self, window) < metrics::CONNECTIONS_NARROW_BREAKPOINT;
         if narrow {
             let selected = self
@@ -3044,6 +3064,7 @@ impl MainView {
                                             Button::new("detail-copy-target")
                                                 .small()
                                                 .outline()
+                                                .cursor_pointer()
                                                 .on_click(move |_, _, cx| {
                                                     cx.write_to_clipboard(
                                                         ClipboardItem::new_string(
@@ -3069,6 +3090,7 @@ impl MainView {
                                             Button::new("detail-copy-rule")
                                                 .small()
                                                 .outline()
+                                                .cursor_pointer()
                                                 .on_click(move |_, _, cx| {
                                                     cx.write_to_clipboard(
                                                         ClipboardItem::new_string(
@@ -3095,6 +3117,7 @@ impl MainView {
                                                 .debug_selector(|| "detail-pin-route".into())
                                                 .small()
                                                 .outline()
+                                                .cursor_pointer()
                                                 .on_click(move |_, window, cx| {
                                                     let conn = pin_connection.clone();
                                                     window.close_sheet(cx);
@@ -3122,6 +3145,7 @@ impl MainView {
                                             Button::new("detail-close-connection")
                                                 .small()
                                                 .outline()
+                                                .cursor_pointer()
                                                 .text_color(cx.theme().danger)
                                                 .on_click(move |_, window, cx| {
                                                     view_entity.update(cx, |view, cx| {

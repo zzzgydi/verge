@@ -12,7 +12,7 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use crate::{
     appearance::{self, metrics},
-    domain::{Connection, ConnectionPinCandidates, ProxySnapshot},
+    domain::{Connection, ProxySnapshot},
     format,
     i18n::{Lang, tr},
     pages::components::tag_pill,
@@ -31,7 +31,7 @@ pub const STREAM_GROUP_HEIGHT: f32 = 46.;
 pub const GROUP_CHILD_HEIGHT: f32 = 54.;
 pub const GROUP_HEADER_LEFT_INSET: f32 = metrics::PAGE_INSET - 2.;
 pub const GROUP_CHILD_INDENT: f32 = 38.;
-pub const GROUP_SHARE_WIDTH: f32 = 40.;
+pub const GROUP_SHARE_WIDTH: f32 = 28.;
 pub const GROUP_SHARE_PIE_SIZE: f32 = 15.;
 
 #[derive(Clone, Debug)]
@@ -327,7 +327,6 @@ pub fn render_cards(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                 },
                 GroupHeader {
                     group: Box<ConnectionGroup>,
-                    rep_connection: Option<Connection>,
                     group_ix: usize,
                     expanded: bool,
                     selected: bool,
@@ -368,10 +367,6 @@ pub fn render_cards(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                         }
                         CardListItem::GroupHeader { group_ix, radar } => {
                             if let Some(group) = delegate.card_groups.get(*group_ix) {
-                                let rep_connection = group
-                                    .representative_entry
-                                    .and_then(|ix| delegate.entry(ix))
-                                    .map(|(conn, _, _)| conn.clone());
                                 let selected = matches!(
                                     selection,
                                     Some(ConnectionSelection::Group(key)) if key == &group.key
@@ -379,7 +374,6 @@ pub fn render_cards(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                                 VisibleRow::GroupHeader {
                                     expanded: delegate.expanded_groups.contains(&group.key),
                                     group: Box::new(group.clone()),
-                                    rep_connection,
                                     group_ix: *group_ix,
                                     selected,
                                     radar: *radar,
@@ -437,14 +431,12 @@ pub fn render_cards(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                     ),
                     VisibleRow::GroupHeader {
                         group,
-                        rep_connection,
                         group_ix,
                         expanded,
                         selected,
                         radar,
                     } => render_group_header(
                         &group,
-                        rep_connection,
                         group_ix,
                         expanded,
                         selected,
@@ -530,8 +522,6 @@ fn render_connection_row(
     let has_rate = tab == ConnectionTab::Active && (up_rate > 0 || down_rate > 0);
     let detail_conn = connection.clone();
     let select_id = connection.id.clone();
-    let pin_conn = connection.clone();
-    let can_pin = !ConnectionPinCandidates::from_connection(connection).is_empty();
     let close_id = connection.id.clone();
     let row_id = SharedString::from(format!(
         "conn-card-{}-{}",
@@ -655,32 +645,6 @@ fn render_connection_row(
                                     .child(text),
                             )
                         })
-                        .when(can_pin, |el| {
-                            let mut wrap = div().on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            });
-                            if let Some(ix) = close_selector_ix {
-                                wrap = wrap.debug_selector(move || format!("pin-connection-{ix}"));
-                            }
-                            el.child(
-                                wrap.child(
-                                    Button::new(SharedString::from(format!(
-                                        "pin-card-conn-{}",
-                                        connection.id
-                                    )))
-                                    .icon(IconName::Plus)
-                                    .tooltip(tr(lang, "connections.pin_route"))
-                                    .accessibility_label(tr(lang, "connections.pin_route"))
-                                    .xsmall()
-                                    .ghost()
-                                    .w(px(22.))
-                                    .h(px(22.))
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.open_pin_route_dialog(pin_conn.clone(), window, cx);
-                                    })),
-                                ),
-                            )
-                        })
                         .when(tab == ConnectionTab::Active, |el| {
                             let mut wrap = div().on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
@@ -700,6 +664,7 @@ fn render_connection_row(
                                     .accessibility_label(tr(lang, "connections.close_menu"))
                                     .xsmall()
                                     .ghost()
+                                    .cursor_pointer()
                                     .w(px(22.))
                                     .h(px(22.))
                                     .on_click(cx.listener(move |view, _, _, cx| {
@@ -794,7 +759,6 @@ fn render_connection_row(
 #[allow(clippy::too_many_arguments)]
 fn render_group_header(
     group: &ConnectionGroup,
-    rep_connection: Option<Connection>,
     group_ix: usize,
     expanded: bool,
     selected: bool,
@@ -814,7 +778,6 @@ fn render_group_header(
     let accent = outbound_color(outbound, cx);
     let has_rate =
         tab == ConnectionTab::Active && (group.upload_rate > 0 || group.download_rate > 0);
-    let can_pin = group.can_pin && rep_connection.is_some();
     let height = px(if radar {
         RADAR_GROUP_HEIGHT
     } else {
@@ -919,7 +882,7 @@ fn render_group_header(
         .child(
             h_flex()
                 .flex_shrink_0()
-                .gap_2()
+                .gap_1p5()
                 .items_center()
                 .child(
                     v_flex()
@@ -976,31 +939,6 @@ fn render_group_header(
                             ),
                     )
                 })
-                .when(can_pin, |el| {
-                    let conn = rep_connection.clone().unwrap();
-                    let mut wrap = div().on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    });
-                    if expose_row_selectors {
-                        wrap = wrap.debug_selector(move || format!("pin-connection-{group_ix}"));
-                    }
-                    el.child(
-                        wrap.child(
-                            Button::new(SharedString::from(format!("pin-group-{group_ix}")))
-                                .debug_selector(move || format!("pin-connection-group-{group_ix}"))
-                                .icon(IconName::Plus)
-                                .tooltip(tr(lang, "connections.pin_route"))
-                                .accessibility_label(tr(lang, "connections.pin_route"))
-                                .xsmall()
-                                .ghost()
-                                .w(px(22.))
-                                .h(px(22.))
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.open_pin_route_dialog(conn.clone(), window, cx);
-                                })),
-                        ),
-                    )
-                })
                 .when(
                     tab == ConnectionTab::Active && !active_ids.is_empty(),
                     |el| {
@@ -1022,6 +960,7 @@ fn render_group_header(
                                     .accessibility_label(tr(lang, "connections.close_group"))
                                     .xsmall()
                                     .ghost()
+                                    .cursor_pointer()
                                     .w(px(22.))
                                     .h(px(22.))
                                     .on_click(cx.listener(move |view, _, _, cx| {

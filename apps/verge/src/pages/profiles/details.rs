@@ -178,6 +178,7 @@ impl MainView {
                         .justify_end()
                         .child(
                             Button::new("profile-details-cancel")
+                                .cursor_pointer()
                                 .label(tr(lang, "common.cancel"))
                                 .on_click({
                                     let view = view.clone();
@@ -199,6 +200,7 @@ impl MainView {
                                 .primary()
                                 .loading(busy)
                                 .disabled(busy)
+                                .when(!busy, |b| b.cursor_pointer())
                                 .on_click(move |event, window, cx| {
                                     save_click(event, window, cx);
                                 }),
