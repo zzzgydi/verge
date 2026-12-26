@@ -386,37 +386,60 @@ impl MainView {
                 .width(rems(35.).to_pixels(window.rem_size()))
                 .child(
                     v_form()
+                        .columns(2)
+                        .gap_x(px(12.))
                         .child(
                             field()
                                 .label(tr(lang, "dialog.import.id"))
                                 .required(true)
-                                .child(Input::new(&id_input).readonly(busy)),
+                                .child(
+                                    div()
+                                        .debug_selector(|| "import-profile-id".into())
+                                        .child(Input::new(&id_input).readonly(busy)),
+                                ),
                         )
                         .child(
                             field()
                                 .label(tr(lang, "dialog.import.name"))
                                 .required(true)
-                                .child(Input::new(&name_input).readonly(busy)),
+                                .child(
+                                    div()
+                                        .debug_selector(|| "import-profile-name".into())
+                                        .child(Input::new(&name_input).readonly(busy)),
+                                ),
                         )
                         .child(
                             field()
+                                .col_span(2)
                                 .label(tr(lang, "dialog.import.url"))
                                 .description(tr(lang, "dialog.import.url.desc"))
-                                .child(Input::new(&url_input).readonly(busy)),
+                                .child(
+                                    div()
+                                        .debug_selector(|| "import-profile-url".into())
+                                        .child(Input::new(&url_input).readonly(busy)),
+                                ),
                         )
                         .child(
                             field()
                                 .label(tr(lang, "dialog.import.interval"))
-                                .child(Input::new(&interval_input).readonly(busy)),
+                                .child(
+                                    div()
+                                        .debug_selector(|| "import-profile-interval".into())
+                                        .child(Input::new(&interval_input).readonly(busy)),
+                                ),
                         )
                         .child(
                             field()
                                 .label("User-Agent")
                                 .description(tr(lang, "dialog.import.user_agent.desc"))
-                                .child(Input::new(&ua_input).readonly(busy)),
+                                .child(
+                                    div()
+                                        .debug_selector(|| "import-profile-ua".into())
+                                        .child(Input::new(&ua_input).readonly(busy)),
+                                ),
                         )
                         .child(
-                            field().label_indent(false).child(
+                            field().col_span(2).label_indent(false).child(
                                 v_flex()
                                     .w_full()
                                     .gap_1p5()

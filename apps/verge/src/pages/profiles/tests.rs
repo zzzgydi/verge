@@ -100,11 +100,18 @@ fn profile_import_waits_for_own_result_and_preserves_failed_drafts(cx: &mut Test
         cx.simulate_click(bounds.center(), Default::default());
         cx.run_until_parked();
         let feedback = cx.debug_bounds("profile-import-feedback").unwrap();
+        let button_bounds = cx.update(|window, _| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|s| s.visible() && s.path().contains(&gpui_kit::ElementId::from(button)))
+                .unwrap()
+                .bounds()
+        });
         assert!(feedback.top() >= gpui_kit::px(0.));
         assert!(feedback.size.height > gpui_kit::px(0.));
         assert!(feedback.bottom() <= gpui_kit::px(640.));
         assert!(
-            feedback.bottom() <= bounds.top(),
+            feedback.bottom() <= button_bounds.top(),
             "pending feedback stays above the fixed buttons"
         );
         let request = rx.try_recv().unwrap();
@@ -148,11 +155,18 @@ fn profile_import_waits_for_own_result_and_preserves_failed_drafts(cx: &mut Test
         cx.run_until_parked();
         assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
         let feedback = cx.debug_bounds("profile-import-feedback").unwrap();
+        let button_bounds = cx.update(|window, _| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|s| s.visible() && s.path().contains(&gpui_kit::ElementId::from(button)))
+                .unwrap()
+                .bounds()
+        });
         assert!(feedback.top() >= gpui_kit::px(0.));
         assert!(feedback.size.height > gpui_kit::px(0.));
         assert!(feedback.bottom() <= gpui_kit::px(640.));
         assert!(
-            feedback.bottom() <= bounds.top(),
+            feedback.bottom() <= button_bounds.top(),
             "errors stay visible without scrolling the form"
         );
         cx.update(|window, cx| {
@@ -2220,6 +2234,28 @@ fn import_dialog_prefills_short_random_id_and_preserves_custom_draft(cx: &mut Te
     assert!(ProfileId::parse(first_id.clone()).is_ok());
     assert_ne!(first_id, existing_id.as_str());
     assert!(cx.debug_bounds("import-choose-local-file").is_some());
+    let id_bounds = cx
+        .debug_bounds("import-profile-id")
+        .expect("import ID input must mount");
+    let name_bounds = cx
+        .debug_bounds("import-profile-name")
+        .expect("import Name input must mount");
+    let url_bounds = cx
+        .debug_bounds("import-profile-url")
+        .expect("import URL input must mount");
+    let interval_bounds = cx
+        .debug_bounds("import-profile-interval")
+        .expect("import interval input must mount");
+    let ua_bounds = cx
+        .debug_bounds("import-profile-ua")
+        .expect("import User-Agent input must mount");
+    assert!((id_bounds.origin.y - name_bounds.origin.y).abs() < gpui::px(1.));
+    assert!(id_bounds.right() < name_bounds.left());
+    assert!(url_bounds.origin.y > id_bounds.bottom());
+    assert!(url_bounds.size.width > id_bounds.size.width * 1.5);
+    assert!((interval_bounds.origin.y - ua_bounds.origin.y).abs() < gpui::px(1.));
+    assert!(interval_bounds.right() < ua_bounds.left());
+    assert!(interval_bounds.origin.y > url_bounds.bottom());
 
     // Closing and reopening without editing regenerates an untouched auto ID.
     cx.simulate_keystrokes("escape");
