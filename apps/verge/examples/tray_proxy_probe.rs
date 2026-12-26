@@ -12,6 +12,13 @@ mod i18n;
 mod native {
     include!("../src/platform/tray.rs");
 
+    fn menu_index(menu: &NSMenu, state: &TrayMenuState, key: &'static str) -> isize {
+        let title = tr(Lang::from_code(&state.language), key);
+        let index = menu.indexOfItemWithTitle(&NSString::from_str(title));
+        assert!(index >= 0, "missing native tray item: {title}");
+        index
+    }
+
     pub fn verify_quit() {
         use objc2::MainThreadMarker;
         use objc2_app_kit::{
@@ -224,8 +231,10 @@ mod native {
             .status
             .menu(marker)
             .expect("native status menu must be attached");
-        let proxy = menu.itemAtIndex(7).unwrap();
-        let nodes = menu.itemAtIndex(5).unwrap();
+        let proxy_index = menu_index(&menu, &snapshot.menu, "tray.system_proxy");
+        let nodes_index = menu_index(&menu, &snapshot.menu, "tray.proxies");
+        let proxy = menu.itemAtIndex(proxy_index).unwrap();
+        let nodes = menu.itemAtIndex(nodes_index).unwrap();
         let original_image = status
             .button(marker)
             .unwrap()
@@ -236,7 +245,7 @@ mod native {
             .to_vec();
 
         let started = Instant::now();
-        menu.performActionForItemAtIndex(7);
+        menu.performActionForItemAtIndex(proxy_index);
         let feedback = started.elapsed();
         assert_eq!(
             rx.try_recv().unwrap(),
@@ -336,7 +345,7 @@ mod native {
                 .to_string()
                 .is_empty()
         );
-        menu.performActionForItemAtIndex(7);
+        menu.performActionForItemAtIndex(proxy_index);
         assert_eq!(
             rx.try_recv().unwrap(),
             TrayCommand::SetSystemProxy {
@@ -405,9 +414,15 @@ mod native {
             tray.menu.borrow().ns_menu().cast::<objc2_app_kit::NSMenu>(),
             &*menu
         ));
-        assert!(std::ptr::eq(&*menu.itemAtIndex(7).unwrap(), &*proxy));
-        assert!(std::ptr::eq(&*menu.itemAtIndex(5).unwrap(), &*nodes));
-        menu.performActionForItemAtIndex(7);
+        assert!(std::ptr::eq(
+            &*menu.itemAtIndex(proxy_index).unwrap(),
+            &*proxy
+        ));
+        assert!(std::ptr::eq(
+            &*menu.itemAtIndex(nodes_index).unwrap(),
+            &*nodes
+        ));
+        menu.performActionForItemAtIndex(proxy_index);
         assert_eq!(
             rx.try_recv().unwrap(),
             TrayCommand::SetSystemProxy {
@@ -457,7 +472,7 @@ mod native {
             enabled_image,
             "failed disable must restore the enabled icon"
         );
-        menu.performActionForItemAtIndex(7);
+        menu.performActionForItemAtIndex(proxy_index);
         assert_eq!(
             rx.try_recv().unwrap(),
             TrayCommand::SetSystemProxy {
@@ -491,7 +506,7 @@ mod native {
         assert_eq!(tray.indicator.get(), TrayIndicator::Tun);
 
         // Rebuilding/localizing the menu while pending must retain the user's intent.
-        menu.performActionForItemAtIndex(7);
+        menu.performActionForItemAtIndex(proxy_index);
         assert_eq!(
             rx.try_recv().unwrap(),
             TrayCommand::SetSystemProxy {
@@ -513,7 +528,9 @@ mod native {
             .status
             .menu(marker)
             .expect("native status menu must be attached");
-        let localized_proxy = localized_menu.itemAtIndex(7).unwrap();
+        let localized_proxy_index =
+            menu_index(&localized_menu, &localized.menu, "tray.system_proxy");
+        let localized_proxy = localized_menu.itemAtIndex(localized_proxy_index).unwrap();
         assert_eq!(localized_proxy.title().to_string(), "系统代理");
         assert!(!localized_proxy.isEnabled());
         assert_eq!(localized_proxy.state(), 1);
@@ -590,7 +607,8 @@ mod native {
             let mut refreshed = snapshot.clone();
             Arc::make_mut(&mut refreshed.menu).groups[0].selected = Some("B".into());
             tray.update(&refreshed).unwrap();
-            let proxy = menu.itemAtIndex(7).unwrap();
+            let proxy_index = menu_index(menu, &snapshot.menu, "tray.system_proxy");
+            let proxy = menu.itemAtIndex(proxy_index).unwrap();
             let mut observations = observed.lock().unwrap();
             observations.push((
                 "menu survives structural refresh",
@@ -599,7 +617,7 @@ mod native {
             // Another refresh supersedes the deferred structure, not the visible actions.
             Arc::make_mut(&mut refreshed.menu).groups[0].selected = Some("C".into());
             tray.update(&refreshed).unwrap();
-            menu.performActionForItemAtIndex(7);
+            menu.performActionForItemAtIndex(proxy_index);
             observations.push((
                 "visible proxy changes immediately without a pending label",
                 proxy.state() == 1
@@ -761,16 +779,17 @@ mod native {
             tray.update(&snapshot).unwrap();
             let original = current_image();
             for frame in Frame::all() {
-                tray.set_icon(indicator, frame).unwrap();
+                tray.set_icon(indicator, TapIndicator::Off, frame).unwrap();
                 current_image();
                 if let Some(output) = &output {
-                    icon_image(indicator, frame)
+                    icon_image(indicator, TapIndicator::Off, frame)
                         .unwrap()
                         .save(output.join(format!("{indicator:?}-{frame:?}.png")))
                         .unwrap();
                 }
             }
-            tray.set_icon(indicator, Frame::REST).unwrap();
+            tray.set_icon(indicator, TapIndicator::Off, Frame::REST)
+                .unwrap();
             assert_eq!(current_image(), original);
 
             TrayService::animate_click(&bound);
