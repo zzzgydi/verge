@@ -1651,6 +1651,13 @@
   "profiles.action.edit": "Edit",
   "profiles.action.update": "Update",
   "sheet.merge.default_template": "# Standard Clash/Mihomo override example (uncomment to apply)\n# prepend-rules:\n#   - DOMAIN-SUFFIX,example.com,DIRECT\n# append-rules:\n#   - DOMAIN-SUFFIX,local.test,DIRECT\n# tcp-concurrent: true\n",
+  "logs.clear_short": "Clear",
+  "mitm.action.stop_short": "Stop",
+  "network.log_level.desc.debug": "Outputs verbose protocol and rule diagnostics; high volume",
+  "network.log_level.desc.error": "Logs only connection failures, config errors, and critical issues",
+  "network.log_level.desc.info": "Logs everyday rule matches, connections, and node switches (recommended)",
+  "network.log_level.desc.silent": "Silent: suppresses all core log output",
+  "network.log_level.desc.warning": "Logs errors along with timeouts, fallbacks, and warnings",
   "rules.route_probe": "Route Probe",
   "test.ip_provider.menu.subtitle": "Switch exit IP lookup provider",
   "test.ip_provider.short_label": "IP Source"

@@ -1651,6 +1651,13 @@
   "profiles.action.edit": "编辑",
   "profiles.action.update": "更新",
   "sheet.merge.default_template": "# 标准 Clash/Mihomo 覆写示例（取消注释即可生效）\n# prepend-rules:\n#   - DOMAIN-SUFFIX,example.com,DIRECT\n# append-rules:\n#   - DOMAIN-SUFFIX,local.test,DIRECT\n# tcp-concurrent: true\n",
+  "logs.clear_short": "清空",
+  "mitm.action.stop_short": "停止",
+  "network.log_level.desc.debug": "输出完整协议与规则调试细节，日志量较大",
+  "network.log_level.desc.error": "仅记录连接失败、配置错误等严重异常",
+  "network.log_level.desc.info": "记录日常分流命中、连接建立与节点切换（推荐）",
+  "network.log_level.desc.silent": "静默模式：不输出任何内核日志",
+  "network.log_level.desc.warning": "记录错误与超时、回退等告警信息",
   "rules.route_probe": "分流探测",
   "test.ip_provider.menu.subtitle": "切换出口 IP 查询服务",
   "test.ip_provider.short_label": "IP 源"

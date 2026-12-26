@@ -1142,7 +1142,7 @@ impl Render for ProxyPage {
                     .debug_selector(|| "proxy-group-strip".into())
                     .flex_shrink_0()
                     .w_full()
-                    .px(px(12.))
+                    .px(px(metrics::PAGE_INSET))
                     .py(px(8.))
                     .gap_1p5()
                     .border_b_1()
@@ -1179,7 +1179,8 @@ impl Render for ProxyPage {
                                 .debug_selector(|| "proxy-group-nav-header".into())
                                 .w_full()
                                 .flex_shrink_0()
-                                .px(px(if compact_nav { 10. } else { 14. }))
+                                .pl(px(metrics::PAGE_INSET))
+                                .pr(px(if compact_nav { 12. } else { 14. }))
                                 .pt(px(10.))
                                 .pb(px(8.))
                                 .items_center()
@@ -1189,6 +1190,7 @@ impl Render for ProxyPage {
                                 .border_color(hairline)
                                 .child(
                                     div()
+                                        .debug_selector(|| "proxy-group-nav-header-title".into())
                                         .text_size(px(11.))
                                         .font_medium()
                                         .text_color(cx.theme().muted_foreground)
@@ -1405,31 +1407,35 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                     )),
             )
         });
-    let mut header = PageHeader::new(tr(lang, "proxies.title")).title_suffix(title_suffix);
+    let mut header = PageHeader::new(tr(lang, "proxies.title"))
+        .title_suffix(title_suffix)
+        .child(crate::kubai_icons::attach_kubai_button_icon(
+            Button::new("refresh-proxies")
+                .debug_selector(|| "refresh-proxies".into())
+                .small()
+                .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                .flex_shrink_0()
+                .rounded(px(TOOLBAR_CONTROL_RADIUS))
+                .accessibility_label(tr(lang, "common.refresh"))
+                .tooltip(tr(lang, "common.refresh"))
+                .ghost()
+                .on_click(
+                    cx.listener(|this, _, _, cx| this.dispatch(UiAction::RefreshProxies, cx)),
+                ),
+            view.kubai_icons.clone(),
+            crate::kubai_icons::KubaiIconSlot::Toolbar(
+                crate::kubai_icons::ToolbarIconSlot::ProxiesRefresh,
+            ),
+            crate::kubai_icons::KubaiLineIcon::RotateCw,
+            px(TOOLBAR_ICON_SIZE),
+            None,
+            false,
+            view.is_pending(&["proxy_groups"]),
+        ));
     if let Some(btn) = batch_action {
         header = header.child(btn);
     }
-    header = header.child(crate::kubai_icons::attach_kubai_button_icon(
-        Button::new("refresh-proxies")
-            .debug_selector(|| "refresh-proxies".into())
-            .small()
-            .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-            .rounded(px(TOOLBAR_CONTROL_RADIUS))
-            .accessibility_label(tr(lang, "common.refresh"))
-            .tooltip(tr(lang, "common.refresh"))
-            .ghost()
-            .on_click(cx.listener(|this, _, _, cx| this.dispatch(UiAction::RefreshProxies, cx))),
-        view.kubai_icons.clone(),
-        crate::kubai_icons::KubaiIconSlot::Toolbar(
-            crate::kubai_icons::ToolbarIconSlot::ProxiesRefresh,
-        ),
-        crate::kubai_icons::KubaiLineIcon::RotateCw,
-        px(TOOLBAR_ICON_SIZE),
-        None,
-        false,
-        view.is_pending(&["proxy_groups"]),
-    ));
 
     let topbar = full_bleed_topbar("proxies-topbar", hairline).child(header);
 

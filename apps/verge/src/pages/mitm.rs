@@ -1674,7 +1674,9 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
             .loading(busy)
             .disabled(busy)
             .icon(IconName::Square)
-            .label(tr(lang, "mitm.action.stop"))
+            .label(tr(lang, "mitm.action.stop_short"))
+            .tooltip(tr(lang, "mitm.action.stop"))
+            .accessibility_label(tr(lang, "mitm.action.stop"))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.dispatch(UiAction::StopTap, cx);
             }))

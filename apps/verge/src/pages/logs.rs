@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-    StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
+    WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::Input,
@@ -40,9 +40,9 @@ pub enum LogSource {
 const LOG_ROW_HEIGHT: f32 = 24.;
 const LOG_FONT_SIZE: f32 = 12.;
 const LOG_ROW_PAD_X: f32 = metrics::PAGE_INSET;
-const LOG_LINE_NUM_WIDTH: f32 = 36.;
+const LOG_LINE_NUM_WIDTH: f32 = 34.;
 const LOG_LEVEL_BADGE_WIDTH: f32 = 54.;
-/// 行内除日志正文外的固定水平占用：左右内边距 + 行号列 + 级别胶囊列（20*2 + 36 + 54 = 130px）。
+/// 行内除日志正文外的固定水平占用：左右内边距 + 行号列 + 级别胶囊列（20*2 + 34 + 54 = 128px）。
 const LOG_ROW_HORIZONTAL_CHROME: f32 =
     LOG_ROW_PAD_X * 2. + LOG_LINE_NUM_WIDTH + LOG_LEVEL_BADGE_WIDTH;
 /// 供 layout.rs 预留右侧文字余量，避免长行或无级别前缀的续行贴边。
@@ -685,10 +685,11 @@ fn render_log_row(
                         .w(px(LOG_LINE_NUM_WIDTH))
                         .h(px(LOG_ROW_HEIGHT))
                         .flex_shrink_0()
-                        .pr(px(8.))
+                        .pr(px(6.))
                         .flex()
                         .items_center()
-                        .justify_end()
+                        .justify_start()
+                        .text_left()
                         .font_family(cx.theme().mono_font_family.clone())
                         .font_features(appearance::tabular_nums())
                         .text_size(px(11.))
@@ -824,11 +825,10 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
 
     let clear_logs_btn = Button::new("logs-clear-entries")
         .debug_selector(|| "logs-clear-entries".into())
+        .outline()
         .small()
-        .w(control_height)
         .h(control_height)
-        .ghost()
-        .icon(Icon::new(gpui_kit::assets::IconName::Trash).size(px(14.)))
+        .label(tr(lang, "logs.clear_short"))
         .tooltip(tr(lang, "logs.clear_logs"))
         .accessibility_label(tr(lang, "logs.clear_logs"))
         .disabled(total_count == 0)

@@ -1541,6 +1541,26 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
         .expect("left rail must render group section header");
     let nav = cx.debug_bounds("proxy-group-nav").unwrap();
     assert!((nav_header.top() - nav.top()).abs() <= px(1.));
+    let nav_header_title = cx
+        .debug_bounds("proxy-group-nav-header-title")
+        .expect("left rail must render group section title");
+    let first_group_name = cx
+        .debug_bounds("group-nav-name-0")
+        .expect("left rail must render first group name");
+    assert!(
+        (nav_header_title.left() - (nav.left() + px(crate::appearance::metrics::PAGE_INSET))).abs()
+            <= px(0.5),
+        "left rail header title {:?} must align to PAGE_INSET from nav left {:?}",
+        nav_header_title.left(),
+        nav.left()
+    );
+    assert!(
+        (first_group_name.left() - (nav.left() + px(crate::appearance::metrics::PAGE_INSET))).abs()
+            <= px(0.5),
+        "left rail group name {:?} must align to PAGE_INSET from nav left {:?}",
+        first_group_name.left(),
+        nav.left()
+    );
     let strip = cx
         .debug_bounds("proxies-latency-strip")
         .expect("horizontal latency spectrum strip must render in middle pane");
@@ -1636,6 +1656,10 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
         "group test button width {:?} must match topbar test-all width {:?}",
         test_group.size.width,
         topbar_test_all.size.width
+    );
+    assert!(
+        topbar_refresh.right() < topbar_test_all.left(),
+        "topbar action order must be [Refresh] [Test all]"
     );
     assert!(
         locate.right() < pick_fastest.left() && pick_fastest.right() < test_group.left(),

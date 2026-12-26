@@ -485,7 +485,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
     section = section.row(
         field()
             .label(tr(lang, "network.log"))
-            .description(tr(lang, "network.log.desc"))
+            .description(tr(lang, log_level_desc_key(&current_log_level)))
             .keywords(&["log", "level", "日志"])
             .child(
                 h_flex().justify_end().child(
@@ -1096,6 +1096,17 @@ mod tun_dialog {
     }
 }
 
+fn log_level_desc_key(level: &str) -> &'static str {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "silent" => "network.log_level.desc.silent",
+        "error" => "network.log_level.desc.error",
+        "warning" | "warn" => "network.log_level.desc.warning",
+        "info" => "network.log_level.desc.info",
+        "debug" => "network.log_level.desc.debug",
+        _ => "network.log.desc",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::resolve_proxy_env_command;
@@ -1191,5 +1202,38 @@ mod tests {
                 format!("{detected}:7897")
             );
         }
+    }
+
+    #[test]
+    fn log_level_desc_key_maps_known_levels_and_falls_back() {
+        assert_eq!(
+            super::log_level_desc_key("silent"),
+            "network.log_level.desc.silent"
+        );
+        assert_eq!(
+            super::log_level_desc_key("error"),
+            "network.log_level.desc.error"
+        );
+        assert_eq!(
+            super::log_level_desc_key("warning"),
+            "network.log_level.desc.warning"
+        );
+        assert_eq!(
+            super::log_level_desc_key("warn"),
+            "network.log_level.desc.warning"
+        );
+        assert_eq!(
+            super::log_level_desc_key("info"),
+            "network.log_level.desc.info"
+        );
+        assert_eq!(
+            super::log_level_desc_key("debug"),
+            "network.log_level.desc.debug"
+        );
+        assert_eq!(
+            super::log_level_desc_key(" INFO "),
+            "network.log_level.desc.info"
+        );
+        assert_eq!(super::log_level_desc_key("unknown"), "network.log.desc");
     }
 }

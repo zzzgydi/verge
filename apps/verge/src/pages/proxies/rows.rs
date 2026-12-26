@@ -260,7 +260,7 @@ pub(super) fn render_group_nav_row(
         .aria_selected(active)
         .relative()
         .w_full()
-        .pl(px(if compact { 10. } else { 12. }))
+        .pl(px(metrics::PAGE_INSET))
         .pr(px(if compact { 12. } else { 14. }))
         .py(px(10.))
         .border_b_1()
@@ -294,6 +294,7 @@ pub(super) fn render_group_nav_row(
                         .child(
                             div()
                                 .id(SharedString::from(format!("group-nav-name-{ix}")))
+                                .debug_selector(move || format!("group-nav-name-{ix}"))
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
