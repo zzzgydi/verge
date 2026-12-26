@@ -115,11 +115,8 @@ fn decode_png_ksni(png_bytes: &[u8]) -> Vec<ksni::Icon> {
     let rgba = img.to_rgba8();
     let (width, height) = rgba.dimensions();
     let mut argb = Vec::with_capacity((width * height * 4) as usize);
-    for px in rgba.as_raw().chunks_exact(4) {
-        argb.push(px[3]);
-        argb.push(px[0]);
-        argb.push(px[1]);
-        argb.push(px[2]);
+    for &[r, g, b, a] in rgba.as_raw().as_chunks::<4>().0 {
+        argb.extend_from_slice(&[a, r, g, b]);
     }
     vec![ksni::Icon {
         width: width as i32,

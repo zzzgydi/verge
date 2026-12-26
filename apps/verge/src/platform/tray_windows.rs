@@ -969,12 +969,10 @@ fn decode_png_hicon(png_bytes: &[u8]) -> Option<HICON> {
     let dst = unsafe {
         std::slice::from_raw_parts_mut(bits.cast::<u8>(), (width * height * 4) as usize)
     };
-    for (src_px, dst_px) in rgba.as_raw().chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-        // RGBA -> BGRA
-        dst_px[0] = src_px[2];
-        dst_px[1] = src_px[1];
-        dst_px[2] = src_px[0];
-        dst_px[3] = src_px[3];
+    let (src_pixels, _) = rgba.as_raw().as_chunks::<4>();
+    let (dst_pixels, _) = dst.as_chunks_mut::<4>();
+    for (&[r, g, b, a], pixel) in src_pixels.iter().zip(dst_pixels) {
+        *pixel = [b, g, r, a];
     }
 
     let mask_bmp = unsafe { CreateBitmap(width as i32, height as i32, 1, 1, std::ptr::null()) };
