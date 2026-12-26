@@ -10,7 +10,7 @@ use crate::domain::{
     ProviderKind, ProviderSummary, ProxySnapshot, RealtimeEvent, RealtimeTopic, RuleEntry, RunMode,
     RuntimeCommand, RuntimeCommandOutput, RuntimeCommandResult, RuntimeSettings,
     SettingsImportPreview, SettingsScope, SystemProxyCommand, SystemProxyCommandResult,
-    SystemProxyState, TapCaptureConfig, TapCommand, TapCommandOutput, TapSessionStatus,
+    SystemProxyState, TapCaptureConfig, TapCommand, TapCommandOutput, TapRuleset, TapSessionStatus,
     TrafficEvent, UpdatePolicy,
 };
 use crate::tap::{TapCoreUpdateResult, TapLogEntry};
@@ -235,7 +235,9 @@ impl UiRequest {
             Self::Profile(command) => command.risk(),
             Self::Runtime(command) => command.risk(),
             Self::SystemProxy(command) => command.risk(),
-            Self::Tap(TapCommand::GetStatus | TapCommand::GetLogs) => CommandRisk::ReadOnly,
+            Self::Tap(TapCommand::GetStatus | TapCommand::GetLogs | TapCommand::GetRules) => {
+                CommandRisk::ReadOnly
+            }
             Self::Tap(TapCommand::InstallCaCert) => CommandRisk::PrivilegedWrite,
             Self::Tap(_) => CommandRisk::LowRiskWrite,
         }
@@ -436,6 +438,10 @@ pub enum UiAction {
     RefreshTapStatus,
     RefreshTapLogs,
     ClearTapLogs,
+    LoadTapRules,
+    UpdateTapRules {
+        ruleset: TapRuleset,
+    },
     StartTap {
         config: TapCaptureConfig,
     },
@@ -772,6 +778,10 @@ impl UiAction {
             Self::RefreshTapStatus => vec![UiRequest::Tap(TapCommand::GetStatus)],
             Self::RefreshTapLogs => vec![UiRequest::Tap(TapCommand::GetLogs)],
             Self::ClearTapLogs => vec![UiRequest::Tap(TapCommand::ClearLogs)],
+            Self::LoadTapRules => vec![UiRequest::Tap(TapCommand::GetRules)],
+            Self::UpdateTapRules { ruleset } => {
+                vec![UiRequest::Tap(TapCommand::UpdateRules { ruleset })]
+            }
             Self::StartTap { config } => vec![UiRequest::Tap(TapCommand::Start { config })],
             Self::StopTap => vec![UiRequest::Tap(TapCommand::Stop)],
             Self::SetTapPaused { paused } => vec![UiRequest::Tap(TapCommand::SetPaused { paused })],
@@ -1039,7 +1049,9 @@ impl UiState {
                     | RuntimeCommand::ListProviders
                     | RuntimeCommand::StartRealtime { .. }
             ) | UiRequest::SystemProxy(SystemProxyCommand::GetState)
-                | UiRequest::Tap(TapCommand::GetStatus | TapCommand::GetLogs)
+                | UiRequest::Tap(
+                    TapCommand::GetStatus | TapCommand::GetLogs | TapCommand::GetRules
+                )
         );
         if refresh_request {
             self.pending_refreshes
@@ -1070,7 +1082,10 @@ impl UiState {
             self.delay_pending.insert(proxy.clone());
             self.delay_errors.remove(proxy);
         }
-        if !matches!(request, UiRequest::Tap(TapCommand::GetLogs)) {
+        if !matches!(
+            request,
+            UiRequest::Tap(TapCommand::GetLogs | TapCommand::GetRules)
+        ) {
             self.last_error = None;
             self.last_error_from_write = false;
         }
@@ -1488,6 +1503,7 @@ impl UiState {
                     self.tap_log_revision = self.tap_log_revision.wrapping_add(1);
                 }
             }
+            TapCommandOutput::Rules(_) => {}
             TapCommandOutput::Exported { path } => {
                 self.tap_last_exported_path = Some(path);
                 self.tap_status.last_error = None;
@@ -1657,7 +1673,10 @@ impl UiState {
             UiResponse::Tap { request, result } => match result {
                 Ok(output) => self.apply_tap(&request, output),
                 Err(error) => {
-                    if !matches!(request, TapCommand::GetLogs) {
+                    if !matches!(
+                        request,
+                        TapCommand::GetLogs | TapCommand::GetRules | TapCommand::UpdateRules { .. }
+                    ) {
                         self.tap_status.last_error = Some(error.message.clone());
                     }
                     self.fail_with_origin(&UiRequest::Tap(request), error, is_connect_refresh);
@@ -1764,14 +1783,15 @@ fn is_suppressed_transient_probe_error(
     if is_write_request(request) {
         return false;
     }
-    if matches!(request, UiRequest::Tap(TapCommand::GetLogs))
-        || matches!(
-            request,
-            UiRequest::Profile(
-                AppCommand::GetNetworkTestCache | AppCommand::SaveNetworkTestCache { .. }
-            )
+    if matches!(
+        request,
+        UiRequest::Tap(TapCommand::GetLogs | TapCommand::GetRules)
+    ) || matches!(
+        request,
+        UiRequest::Profile(
+            AppCommand::GetNetworkTestCache | AppCommand::SaveNetworkTestCache { .. }
         )
-    {
+    ) {
         return true;
     }
     let transient = matches!(
@@ -1901,6 +1921,8 @@ fn request_key(request: &UiRequest) -> &'static str {
         UiRequest::Tap(TapCommand::GetStatus) => "tap_status",
         UiRequest::Tap(TapCommand::GetLogs) => "tap_logs",
         UiRequest::Tap(TapCommand::ClearLogs) => "tap_clear_logs",
+        UiRequest::Tap(TapCommand::GetRules) => "tap_rules",
+        UiRequest::Tap(TapCommand::UpdateRules { .. }) => "tap_rules_write",
         UiRequest::Tap(TapCommand::UpdateCore) => "tap_core_update",
         UiRequest::Tap(_) => "tap_write",
     }
@@ -2937,6 +2959,30 @@ mod tests {
         assert_eq!(
             UiAction::ClearTapLogs.requests(),
             [UiRequest::Tap(TapCommand::ClearLogs)]
+        );
+        assert_eq!(
+            UiAction::LoadTapRules.requests(),
+            [UiRequest::Tap(TapCommand::GetRules)]
+        );
+        assert_eq!(
+            UiAction::UpdateTapRules {
+                ruleset: TapRuleset::default(),
+            }
+            .requests(),
+            [UiRequest::Tap(TapCommand::UpdateRules {
+                ruleset: TapRuleset::default(),
+            })]
+        );
+        assert_eq!(
+            UiRequest::Tap(TapCommand::GetRules).risk(),
+            CommandRisk::ReadOnly
+        );
+        assert_eq!(
+            UiRequest::Tap(TapCommand::UpdateRules {
+                ruleset: TapRuleset::default(),
+            })
+            .risk(),
+            CommandRisk::LowRiskWrite
         );
         assert_eq!(
             UiRequest::Tap(TapCommand::GetLogs).risk(),

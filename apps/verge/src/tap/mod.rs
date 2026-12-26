@@ -1,5 +1,6 @@
 pub mod cert;
 pub mod client;
+pub mod rules;
 pub mod sidecar;
 pub mod types;
 

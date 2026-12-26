@@ -2658,6 +2658,7 @@ impl Backend {
                 crate::ipc::protocol::MCP_HTTP_V1.into(),
                 crate::ipc::protocol::TAP_MITM_V1.into(),
                 crate::ipc::protocol::PROFILE_MERGE_V1.into(),
+                crate::ipc::protocol::TAP_OFFLINE_RULES_V1.into(),
                 crate::script::CAPABILITY.into(),
                 crate::optimization::CAPABILITY.into(),
             ],

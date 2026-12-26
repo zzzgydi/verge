@@ -4926,3 +4926,209 @@ fn mcp_tap_scope_control_overrides_and_undo_roundtrip() {
     let _ = fs::remove_file(&socket);
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn tap_rules_work_offline_for_gui_ipc_and_mcp_with_undo() {
+    assert!(!super::is_agent_allowed(&UiRequest::Tap(
+        crate::domain::TapCommand::GetRules
+    )));
+    assert!(!super::is_agent_allowed(&UiRequest::Tap(
+        crate::domain::TapCommand::UpdateRules {
+            ruleset: crate::domain::TapRuleset::default(),
+        }
+    )));
+
+    let (mut backend, dir) = super::tests::test_backend("tap-rules-offline");
+    let socket = unique_sock("tap-rules-offline");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let mut tray_state = super::tray::TrayState::new();
+    let (event_tx, _event_rx) = mpsc::channel();
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            event_tx.clone(),
+        )));
+    let port = pick_free_port();
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port,
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let token = backend.mcp.snapshot().static_token.expect("static token");
+    let auth_rw = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token)
+        .expect("live write auth");
+
+    // 0. Daemon advertises TAP_OFFLINE_RULES_V1 capability.
+    assert!(
+        backend
+            .initial_snapshot()
+            .capabilities
+            .iter()
+            .any(|cap| cap == crate::ipc::protocol::TAP_OFFLINE_RULES_V1)
+    );
+
+    // 1. Daemon TapCommand::GetRules returns default empty ruleset when stopped and missing.
+    let initial = backend
+        .execute_tap(crate::domain::TapCommand::GetRules)
+        .expect("offline GetRules should succeed");
+    assert_eq!(
+        initial,
+        crate::domain::TapCommandOutput::Rules(crate::domain::TapRuleset::default())
+    );
+
+    // 2. Daemon TapCommand::UpdateRules validates and persists offline to <tap_data_dir>/rules.json.
+    let updated_ruleset = crate::domain::TapRuleset {
+        groups: vec![crate::tap::TapRuleGroup {
+            id: "grp-1".into(),
+            name: "Offline Group".into(),
+            enabled: true,
+            source: "api.example.com resHeaders://x-offline=1".into(),
+        }],
+        values: std::collections::BTreeMap::from([("v1".into(), "hello".into())]),
+        breakpoints: vec![crate::tap::TapBreakpointRule {
+            id: "bp-1".into(),
+            pattern: "*/v1/pay".into(),
+            stage: "request".into(),
+            enabled: true,
+        }],
+    };
+    let saved = backend
+        .execute_tap(crate::domain::TapCommand::UpdateRules {
+            ruleset: updated_ruleset.clone(),
+        })
+        .expect("offline UpdateRules should succeed");
+    assert_eq!(
+        saved,
+        crate::domain::TapCommandOutput::Rules(updated_ruleset.clone())
+    );
+
+    let rules_path = crate::tap::sidecar::tap_data_dir(&dir).join("rules.json");
+    assert!(
+        rules_path.is_file(),
+        "rules.json should be persisted offline"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(&rules_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let reloaded = backend
+        .execute_tap(crate::domain::TapCommand::GetRules)
+        .expect("offline reload should succeed");
+    assert_eq!(
+        reloaded,
+        crate::domain::TapCommandOutput::Rules(updated_ruleset.clone())
+    );
+
+    // 3. Invalid ruleset is rejected without clobbering persisted rules.json.
+    let bad_err = backend
+        .execute_tap(crate::domain::TapCommand::UpdateRules {
+            ruleset: crate::domain::TapRuleset {
+                groups: vec![crate::tap::TapRuleGroup {
+                    id: "bad".into(),
+                    name: "Broken".into(),
+                    enabled: true,
+                    source: "api.example.com resBody://\"unterminated".into(),
+                }],
+                ..Default::default()
+            },
+        })
+        .expect_err("unterminated quote must be rejected offline");
+    assert_eq!(bad_err.code, ErrorCode::InvalidInput);
+    assert_eq!(
+        backend
+            .execute_tap(crate::domain::TapCommand::GetRules)
+            .unwrap(),
+        crate::domain::TapCommandOutput::Rules(updated_ruleset.clone())
+    );
+
+    // 4. MCP tap_get_rules, tap_update_rules, and revert_last_change all work offline.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::TapGetRules(tx),
+    );
+    let mcp_read = rx
+        .blocking_recv()
+        .unwrap()
+        .expect("MCP TapGetRules offline");
+    assert_eq!(mcp_read.groups.len(), 1);
+    assert_eq!(mcp_read.groups[0].id, "grp-1");
+    assert_eq!(mcp_read.breakpoints.len(), 1);
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::TapUpdateRules {
+            auth: auth_rw.clone(),
+            input: crate::mcp::backend::McpTapUpdateRulesInput {
+                groups: vec![crate::mcp::backend::McpTapRuleGroup {
+                    id: "grp-2".into(),
+                    name: "MCP Group".into(),
+                    enabled: true,
+                    source: "mcp.example.com statusCode://201".into(),
+                }],
+                values: None,
+                breakpoints: None,
+            },
+            reply: tx,
+        },
+    );
+    let mcp_updated = rx
+        .blocking_recv()
+        .unwrap()
+        .expect("MCP TapUpdateRules offline");
+    assert!(mcp_updated.applied);
+    assert_eq!(mcp_updated.ruleset.groups.len(), 1);
+    assert_eq!(mcp_updated.ruleset.groups[0].id, "grp-2");
+    assert_eq!(
+        mcp_updated.ruleset.values.get("v1").map(String::as_str),
+        Some("hello")
+    );
+    assert_eq!(mcp_updated.ruleset.breakpoints.len(), 1);
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth: auth_rw.clone(),
+            snapshot_id: mcp_updated.snapshot_id.clone(),
+            reply: tx,
+        },
+    );
+    let reverted = rx
+        .blocking_recv()
+        .unwrap()
+        .expect("MCP revert TapRuleset offline");
+    assert!(reverted.reverted);
+    assert_eq!(
+        backend
+            .execute_tap(crate::domain::TapCommand::GetRules)
+            .unwrap(),
+        crate::domain::TapCommandOutput::Rules(updated_ruleset)
+    );
+
+    server.shutdown();
+    backend.shutdown();
+    let _ = fs::remove_file(&socket);
+    let _ = fs::remove_dir_all(dir);
+}

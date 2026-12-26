@@ -2747,22 +2747,13 @@ pub(super) fn handle_task(
                 return;
             }
             if let McpUndoPayload::TapRuleset { previous_ruleset } = entry.payload.clone() {
-                backend.reap_tap_if_exited();
-                let Some((api_addr, ui_token)) = backend.tap.api_credentials() else {
-                    let _ = reply.send(Err(tap_not_running_error()));
-                    return;
-                };
+                let rules = backend.tap_rules_handle();
                 let shared_state = backend.mcp.shared_state();
-                let rules_lock = backend.tap.rules_lock();
                 thread::spawn(move || {
-                    let result = (|| {
-                        let _guard = rules_lock
-                            .lock()
-                            .unwrap_or_else(|poison| poison.into_inner());
+                    let result = rules.with_locked_rules(|tap_dir, live_ref| {
                         shared_state.revalidate_write(&auth)?;
-                        let client = crate::tap::client::TapClient::new(api_addr, ui_token)
+                        let current = crate::tap::rules::load_tap_rules_locked(tap_dir, live_ref)
                             .map_err(sanitize_tap_mcp_error)?;
-                        let current = client.get_rules().map_err(sanitize_tap_mcp_error)?;
                         let current_fp = sha256_json("tap_ruleset:v1", &current)?;
                         if current_fp != entry.after_fingerprint {
                             return Err(AppError::new(
@@ -2774,9 +2765,12 @@ pub(super) fn handle_task(
                             ));
                         }
                         shared_state.revalidate_write(&auth)?;
-                        let _ = client
-                            .put_rules(&previous_ruleset)
-                            .map_err(sanitize_tap_mcp_error)?;
+                        let _ = crate::tap::rules::save_tap_rules_locked(
+                            tap_dir,
+                            live_ref,
+                            &previous_ruleset,
+                        )
+                        .map_err(sanitize_tap_mcp_error)?;
                         let remaining_snapshots = shared_state.remove_undo_snapshot(&entry.id);
                         Ok(McpRevertChangeOutput {
                             reverted: true,
@@ -2786,7 +2780,7 @@ pub(super) fn handle_task(
                             remaining_snapshots,
                             summary: "Reverted MitM Whistle ruleset to previous snapshot".into(),
                         })
-                    })();
+                    });
                     let _ = reply.send(result);
                 });
                 return;
@@ -3159,14 +3153,10 @@ pub(super) fn handle_task(
             });
         }
         DaemonMcpTask::TapGetRules(reply) => {
-            backend.reap_tap_if_exited();
-            let Some((api_addr, ui_token)) = backend.tap.api_credentials() else {
-                let _ = reply.send(Err(tap_not_running_error()));
-                return;
-            };
+            let rules = backend.tap_rules_handle();
             thread::spawn(move || {
-                let result = crate::tap::client::TapClient::new(api_addr, ui_token)
-                    .and_then(|client| client.get_rules())
+                let result = rules
+                    .get_rules()
                     .map(tap_ruleset_to_mcp)
                     .map_err(sanitize_tap_mcp_error);
                 let _ = reply.send(result);
@@ -3177,22 +3167,14 @@ pub(super) fn handle_task(
                 let _ = reply.send(Err(err));
                 return;
             }
-            backend.reap_tap_if_exited();
-            let Some((api_addr, ui_token)) = backend.tap.api_credentials() else {
-                let _ = reply.send(Err(tap_not_running_error()));
-                return;
-            };
+            let rules = backend.tap_rules_handle();
             let shared_state = backend.mcp.shared_state();
-            let rules_lock = backend.tap.rules_lock();
             thread::spawn(move || {
-                let result = (|| {
-                    let _guard = rules_lock
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner());
+                let result = rules.with_locked_rules(|tap_dir, live_ref| {
                     shared_state.revalidate_write(&auth)?;
-                    let client = crate::tap::client::TapClient::new(api_addr, ui_token)
-                        .map_err(sanitize_tap_mcp_error)?;
-                    let previous_ruleset = client.get_rules().map_err(sanitize_tap_mcp_error)?;
+                    let previous_ruleset =
+                        crate::tap::rules::load_tap_rules_locked(tap_dir, live_ref)
+                            .map_err(sanitize_tap_mcp_error)?;
                     let next_ruleset = crate::tap::TapRuleset {
                         groups: input
                             .groups
@@ -3223,9 +3205,9 @@ pub(super) fn handle_task(
                             .unwrap_or_else(|| previous_ruleset.breakpoints.clone()),
                     };
                     shared_state.revalidate_write(&auth)?;
-                    let applied = client
-                        .put_rules(&next_ruleset)
-                        .map_err(sanitize_tap_mcp_error)?;
+                    let applied =
+                        crate::tap::rules::save_tap_rules_locked(tap_dir, live_ref, &next_ruleset)
+                            .map_err(sanitize_tap_mcp_error)?;
                     let after_fingerprint = sha256_json("tap_ruleset:v1", &applied)?;
                     let group_count = applied.groups.len();
                     let bp_count = applied.breakpoints.len();
@@ -3246,7 +3228,7 @@ pub(super) fn handle_task(
                             "Updated MitM rules ({group_count} groups, {bp_count} breakpoints)"
                         ),
                     })
-                })();
+                });
                 let _ = reply.send(result);
             });
         }
@@ -3318,6 +3300,7 @@ pub(crate) fn sanitize_tap_mcp_error(error: AppError) -> AppError {
         ErrorCode::PermissionDenied => "MitM sidecar authorization failed",
         ErrorCode::Conflict => "MitM capture is not running",
         ErrorCode::RequestTimeout => "MitM sidecar request timed out",
+        ErrorCode::StorageFailed => "Failed to access persisted MitM rules",
         _ => "MitM sidecar is unavailable",
     };
     AppError::new(error.code, message)

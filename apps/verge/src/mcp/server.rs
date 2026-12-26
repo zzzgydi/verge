@@ -982,14 +982,14 @@ fn build_tools() -> Vec<Tool> {
         .annotate(read_annotations("MitM Inspect Flow", false)),
         Tool::new(
             "tap_get_rules",
-            "Read current Whistle rule groups, values, and breakpoint rules from the running `verge-tapd` sidecar.",
+            "Read current Whistle rule groups, values, and breakpoint rules (live from `verge-tapd` when running, or from persisted rules when stopped).",
             schema_for_type::<EmptyArgs>(),
         )
         .with_output_schema::<McpTapRulesetOutput>()
         .annotate(read_annotations("MitM Get Rules", false)),
         Tool::new(
             "tap_update_rules",
-            "Replace Whistle rule groups, values, and breakpoint rules on the running `verge-tapd` sidecar. Records an undo snapshot so `verge_revert_last_change` can restore the previous ruleset.",
+            "Replace Whistle rule groups, values, and breakpoint rules (hot-reloaded when `verge-tapd` is running, or persisted to disk for the next capture start when stopped). Records an undo snapshot so `verge_revert_last_change` can restore the previous ruleset.",
             schema_for_type::<TapUpdateRulesArgs>(),
         )
         .with_output_schema::<McpTapUpdateRulesOutput>()
@@ -2164,7 +2164,7 @@ impl VergeMcpHandler {
                 if let Some(ref breakpoints) = parsed.breakpoints {
                     for bp in breakpoints {
                         let stage = bp.stage.trim().to_ascii_lowercase();
-                        if !matches!(stage.as_str(), "request" | "response") {
+                        if !matches!(stage.as_str(), "" | "request" | "response") {
                             return Err(AppError::new(
                                 ErrorCode::InvalidInput,
                                 "breakpoint stage must be \"request\" or \"response\"",

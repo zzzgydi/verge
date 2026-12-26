@@ -1321,3 +1321,399 @@ fn inspector_tab_enum_exposes_five_split_base_tabs_and_optional_stream_tabs() {
         ]
     );
 }
+
+#[gpui_kit::test]
+fn mitm_topbar_tabs_precede_status_pill_and_rules_tab_edits_offline(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use std::{cell::RefCell, rc::Rc, sync::mpsc};
+
+    use gpui_kit::{AppContext as _, Modifiers, component::Root, px, size};
+
+    use crate::{
+        domain::{TapCommand, TapCommandOutput, TapRuleset},
+        tap::{TapBreakpointRule, TapRuleGroup},
+        ui::{Page, UiRequest, UiResponse, UiResponseEnvelope},
+        view::MainView,
+    };
+
+    cx.update(gpui_kit::init);
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder = Rc::new(RefCell::new(None));
+    let copy = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *copy.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1100.), px(720.)));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Mitm;
+            v.state.tap_status.running = false;
+            v.state
+                .daemon_capabilities
+                .push(crate::ipc::protocol::TAP_OFFLINE_RULES_V1.into());
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // 1. Segmented tabs appear before the status pill in the MitM header.
+    let tabs_bounds = cx
+        .debug_bounds("mitm-tab-group")
+        .expect("mitm-tab-group must render");
+    let status_bounds = cx
+        .debug_bounds("mitm-status-badge")
+        .expect("mitm-status-badge must render");
+    assert!(
+        tabs_bounds.right() <= status_bounds.left(),
+        "segmented tabs must appear to the left of status pill: tabs={tabs_bounds:?}, status={status_bounds:?}"
+    );
+
+    // 2. Switching to Rewrite (`MitmTab::Rules`) while stopped renders the full rules editor and dispatches GetRules.
+    let rules_tab = cx
+        .debug_bounds("mitm-tab-rules")
+        .expect("mitm-tab-rules must render");
+    cx.simulate_click(rules_tab.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("mitm-rules-view").is_some(),
+        "mitm-rules-view must render when capture is stopped"
+    );
+    assert!(
+        cx.debug_bounds("mitm-rules-offline-hint").is_some(),
+        "offline hint should be visible when capture is stopped"
+    );
+
+    let mut get_rules_req = None;
+    while let Ok(env) = rx.try_recv() {
+        if matches!(env.request, UiRequest::Tap(TapCommand::GetRules)) {
+            get_rules_req = Some(env);
+        }
+    }
+    let get_rules_req = get_rules_req.expect("switching to Rules tab must dispatch GetRules");
+
+    // 3. Deliver loaded rules response, edit group text, and save offline via Daemon IPC.
+    let loaded = TapRuleset {
+        groups: vec![TapRuleGroup {
+            id: "grp-1".into(),
+            name: "Local Mock".into(),
+            enabled: true,
+            source: "api.example.com resHeaders://x-test=1".into(),
+        }],
+        values: BTreeMap::from([("hidden_val".into(), "keep-me".into())]),
+        breakpoints: vec![TapBreakpointRule {
+            id: "bp-1".into(),
+            pattern: "*/checkout".into(),
+            stage: "request".into(),
+            enabled: true,
+        }],
+    };
+    let resp = UiResponseEnvelope::for_request(
+        &get_rules_req,
+        UiResponse::Tap {
+            request: TapCommand::GetRules,
+            result: Ok(TapCommandOutput::Rules(loaded.clone())),
+        },
+    );
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.mitm_rules_response(&resp, window, cx);
+            v.state.apply_response_envelope(resp);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.mitm_page.update(cx, |page, cx| {
+                assert!(page.rules_loaded);
+                assert!(!page.rules_busy);
+                assert!(!page.is_rules_dirty(cx));
+                page.rule_editor.update(cx, |ed, cx| {
+                    ed.set_value("api.example.com resHeaders://x-test=2", window, cx);
+                });
+                assert!(page.is_rules_dirty(cx));
+            });
+        });
+    });
+    cx.run_until_parked();
+
+    let save_btn = cx
+        .debug_bounds("mitm-rules-save")
+        .expect("mitm-rules-save must render");
+    cx.simulate_click(save_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    let mut update_req = None;
+    while let Ok(env) = rx.try_recv() {
+        if matches!(env.request, UiRequest::Tap(TapCommand::UpdateRules { .. })) {
+            update_req = Some(env);
+        }
+    }
+    let update_req =
+        update_req.expect("clicking Save offline must dispatch TapCommand::UpdateRules");
+    let UiRequest::Tap(TapCommand::UpdateRules { ruleset: sent }) = &update_req.request else {
+        unreachable!();
+    };
+    assert_eq!(
+        sent.groups[0].source,
+        "api.example.com resHeaders://x-test=2"
+    );
+    assert_eq!(
+        sent.values.get("hidden_val").map(String::as_str),
+        Some("keep-me"),
+        "hidden ruleset.values must be preserved intact across GUI edits"
+    );
+
+    let save_resp = UiResponseEnvelope::for_request(
+        &update_req,
+        UiResponse::Tap {
+            request: TapCommand::UpdateRules {
+                ruleset: sent.clone(),
+            },
+            result: Ok(TapCommandOutput::Rules(sent.clone())),
+        },
+    );
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.mitm_rules_response(&save_resp, window, cx);
+            v.state.apply_response_envelope(save_resp);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // 4. When capture is running, offline hint hides while rules view stays visible and preserves unsaved drafts.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.mitm_page.update(cx, |page, cx| {
+                assert!(!page.is_rules_dirty(cx));
+                page.rule_editor.update(cx, |ed, cx| {
+                    ed.set_value("api.example.com resDelay://200", window, cx);
+                });
+                assert!(page.is_rules_dirty(cx));
+            });
+            v.state.tap_status.running = true;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("mitm-rules-view").is_some());
+    assert!(
+        cx.debug_bounds("mitm-rules-offline-hint").is_none(),
+        "offline hint should hide when capture is running"
+    );
+    cx.update(|_, cx| {
+        let draft = view
+            .read(cx)
+            .mitm_page
+            .read(cx)
+            .rule_editor
+            .read(cx)
+            .value()
+            .to_string();
+        assert_eq!(draft, "api.example.com resDelay://200");
+    });
+}
+
+#[gpui_kit::test]
+fn mitm_rules_save_disabled_on_failed_initial_load_and_legacy_daemon_guards_ipc(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use std::{cell::RefCell, rc::Rc, sync::mpsc};
+
+    use gpui_kit::{AppContext as _, Modifiers, component::Root, px, size};
+
+    use crate::{
+        domain::{AppError, ErrorCode, TapCommand, TapCommandOutput, TapRuleset},
+        tap::TapRuleGroup,
+        ui::{Page, UiRequest, UiResponse, UiResponseEnvelope},
+        view::MainView,
+    };
+
+    cx.update(gpui_kit::init);
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder = Rc::new(RefCell::new(None));
+    let copy = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *copy.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1100.), px(720.)));
+
+    // 1. Legacy daemon (no TAP_OFFLINE_RULES_V1) while stopped must NEVER emit GetRules/UpdateRules.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Mitm;
+            v.state.tap_status.running = false;
+            v.state.daemon_capabilities.clear();
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let rules_tab = cx
+        .debug_bounds("mitm-tab-rules")
+        .expect("mitm-tab-rules must render");
+    cx.simulate_click(rules_tab.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    while let Ok(env) = rx.try_recv() {
+        assert!(
+            !matches!(
+                env.request,
+                UiRequest::Tap(TapCommand::GetRules | TapCommand::UpdateRules { .. })
+            ),
+            "legacy daemon without TAP_OFFLINE_RULES_V1 must never receive offline rule IPC commands"
+        );
+    }
+    cx.update(|_, cx| {
+        let page = view.read(cx).mitm_page.read(cx);
+        assert!(!page.rules_loaded);
+        assert!(
+            page.rules_error.is_some(),
+            "legacy daemon stopped state should surface a clear non-crashing error notice"
+        );
+    });
+
+    // 2. Modern daemon with TAP_OFFLINE_RULES_V1: failed initial GetRules leaves Save disabled.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state
+                .daemon_capabilities
+                .push(crate::ipc::protocol::TAP_OFFLINE_RULES_V1.into());
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let reload_btn = cx
+        .debug_bounds("mitm-rules-reload")
+        .expect("mitm-rules-reload must render");
+    cx.simulate_click(reload_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    let mut failed_req = None;
+    while let Ok(env) = rx.try_recv() {
+        if matches!(env.request, UiRequest::Tap(TapCommand::GetRules)) {
+            failed_req = Some(env);
+        }
+    }
+    let failed_req = failed_req.expect("clicking reload must dispatch GetRules");
+
+    let err_resp = UiResponseEnvelope::for_request(
+        &failed_req,
+        UiResponse::Tap {
+            request: TapCommand::GetRules,
+            result: Err(AppError::new(
+                ErrorCode::StorageFailed,
+                "failed to parse rules.json",
+            )),
+        },
+    );
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.mitm_rules_response(&err_resp, window, cx);
+            v.state.apply_response_envelope(err_resp);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    cx.update(|_, cx| {
+        let page = view.read(cx).mitm_page.read(cx);
+        assert!(
+            !page.rules_loaded,
+            "failed initial load must keep rules_loaded false"
+        );
+        assert!(page.rules_error.is_some());
+    });
+
+    // Clicking disabled Save button AND invoking save_mitm_rules directly must never dispatch UpdateRules.
+    let save_btn = cx
+        .debug_bounds("mitm-rules-save")
+        .expect("mitm-rules-save must render");
+    cx.simulate_click(save_btn.center(), Modifiers::default());
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.save_mitm_rules(cx);
+        });
+    });
+    cx.run_until_parked();
+
+    while let Ok(env) = rx.try_recv() {
+        assert!(
+            !matches!(env.request, UiRequest::Tap(TapCommand::UpdateRules { .. })),
+            "Save must be blocked when !rules_loaded so failed load can never wipe rules.json"
+        );
+    }
+
+    // 3. Once a subsequent reload succeeds, rules_loaded becomes true and Save dispatches UpdateRules.
+    let reload_btn = cx
+        .debug_bounds("mitm-rules-reload")
+        .expect("mitm-rules-reload must render");
+    cx.simulate_click(reload_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    let mut ok_req = None;
+    while let Ok(env) = rx.try_recv() {
+        if matches!(env.request, UiRequest::Tap(TapCommand::GetRules)) {
+            ok_req = Some(env);
+        }
+    }
+    let ok_req = ok_req.expect("second reload must dispatch GetRules");
+
+    let loaded = TapRuleset {
+        groups: vec![TapRuleGroup {
+            id: "g1".into(),
+            name: "Recovered".into(),
+            enabled: true,
+            source: "api.example.com resDelay://300".into(),
+        }],
+        ..TapRuleset::default()
+    };
+    let ok_resp = UiResponseEnvelope::for_request(
+        &ok_req,
+        UiResponse::Tap {
+            request: TapCommand::GetRules,
+            result: Ok(TapCommandOutput::Rules(loaded)),
+        },
+    );
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.mitm_rules_response(&ok_resp, window, cx);
+            v.state.apply_response_envelope(ok_resp);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    cx.update(|_, cx| {
+        assert!(view.read(cx).mitm_page.read(cx).rules_loaded);
+    });
+
+    let save_btn = cx
+        .debug_bounds("mitm-rules-save")
+        .expect("mitm-rules-save must render");
+    cx.simulate_click(save_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    let mut update_sent = false;
+    while let Ok(env) = rx.try_recv() {
+        if matches!(env.request, UiRequest::Tap(TapCommand::UpdateRules { .. })) {
+            update_sent = true;
+        }
+    }
+    assert!(
+        update_sent,
+        "Save button must become enabled and dispatch UpdateRules once rules load succeeds"
+    );
+}

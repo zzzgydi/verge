@@ -9,9 +9,11 @@ use crate::{
     application::{CoreControl as _, RuntimeControl as _},
     tap::{
         TAP_LOCAL_HOST, TapCaptureConfig, TapCommand, TapCommandOutput, TapCoreUpdateResult,
-        TapCoreUpdateStatus, TapLogEntry, TapRuntimeInjection, TapSessionStatus, TapSettingsPatch,
+        TapCoreUpdateStatus, TapLogEntry, TapRuleset, TapRuntimeInjection, TapSessionStatus,
+        TapSettingsPatch,
         cert::{ca_cert_path, check_ca_trusted, export_ca_pem, install_and_trust_ca},
         client::TapClient,
+        rules::{load_tap_rules_locked, save_tap_rules_locked},
         sidecar::{
             TapCoreDownloadOutcome, TapdProcess, allocate_loopback_port, install_tap_core_binary,
             prepare_tap_core_update, resolve_tapd_binary, tap_data_dir, tap_version,
@@ -25,7 +27,7 @@ pub(crate) struct TapManager {
     paused: bool,
     retained_logs: Vec<TapLogEntry>,
     last_error: Option<String>,
-    rules_lock: Arc<Mutex<()>>,
+    rules_lock: Arc<Mutex<Option<(String, String)>>>,
 }
 
 fn env_tapd_override() -> Option<PathBuf> {
@@ -49,6 +51,11 @@ impl TapManager {
         if let Some(process) = self.process.as_mut()
             && !process.is_alive()
         {
+            let mut live_creds = self
+                .rules_lock
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            *live_creds = None;
             if let Some(mut exited) = self.process.take() {
                 exited.stop();
                 self.retained_logs = exited.logs();
@@ -104,7 +111,7 @@ impl TapManager {
         ))
     }
 
-    pub(crate) fn rules_lock(&self) -> Arc<Mutex<()>> {
+    pub(crate) fn rules_lock(&self) -> Arc<Mutex<Option<(String, String)>>> {
         Arc::clone(&self.rules_lock)
     }
 
@@ -171,8 +178,14 @@ impl TapManager {
         }
     }
 
-    pub(crate) fn set_process(&mut self, process: TapdProcess) {
-        self.stop();
+    pub(crate) fn set_process_locked(
+        &mut self,
+        live_creds: &mut Option<(String, String)>,
+        process: TapdProcess,
+    ) {
+        self.stop_unlocked();
+        let ready = process.ready();
+        *live_creds = Some((ready.api_addr.clone(), ready.ui_token.clone()));
         self.retained_logs.clear();
         self.process = Some(process);
         self.paused = false;
@@ -200,7 +213,7 @@ impl TapManager {
         self.retained_logs.clear();
     }
 
-    pub(crate) fn stop(&mut self) {
+    fn stop_unlocked(&mut self) {
         self.paused = false;
         if let Some(mut process) = self.process.take() {
             process.stop();
@@ -208,8 +221,49 @@ impl TapManager {
         }
     }
 
+    pub(crate) fn stop(&mut self) {
+        let rules_lock = Arc::clone(&self.rules_lock);
+        let mut live_creds = rules_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *live_creds = None;
+        self.stop_unlocked();
+    }
+
     pub(crate) fn shutdown(&mut self) {
         self.stop();
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct TapRulesHandle {
+    tap_dir: PathBuf,
+    live_credentials: Arc<Mutex<Option<(String, String)>>>,
+}
+
+impl TapRulesHandle {
+    pub(super) fn get_rules(&self) -> Result<TapRuleset, AppError> {
+        self.with_locked_rules(load_tap_rules_locked)
+    }
+
+    pub(super) fn update_rules(&self, ruleset: &TapRuleset) -> Result<TapRuleset, AppError> {
+        self.with_locked_rules(|tap_dir, live_ref| {
+            save_tap_rules_locked(tap_dir, live_ref, ruleset)
+        })
+    }
+
+    pub(super) fn with_locked_rules<T>(
+        &self,
+        f: impl FnOnce(&Path, Option<(&str, &str)>) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        let guard = self
+            .live_credentials
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let live_ref = guard
+            .as_ref()
+            .map(|(addr, token)| (addr.as_str(), token.as_str()));
+        f(&self.tap_dir, live_ref)
     }
 }
 
@@ -263,6 +317,10 @@ impl Backend {
                 self.reap_tap_if_exited();
                 self.tap.clear_logs();
                 Ok(TapCommandOutput::Logs(Vec::new()))
+            }
+            TapCommand::GetRules => self.get_tap_rules().map(TapCommandOutput::Rules),
+            TapCommand::UpdateRules { ruleset } => {
+                self.update_tap_rules(ruleset).map(TapCommandOutput::Rules)
             }
             TapCommand::Start { config } => self
                 .start_tap(config)
@@ -347,6 +405,12 @@ impl Backend {
         .ok_or_else(|| AppError::new(ErrorCode::NotFound, "verge-tapd binary not found"))?;
         let return_port = allocate_loopback_port()?;
         let data_dir = tap_data_dir(&self.config.data_dir);
+        // Serialize sidecar startup (`rules.json` read through live process registration)
+        // against offline rule reads/writes and MCP undo operations.
+        let rules_lock = self.tap.rules_lock();
+        let mut live_creds = rules_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         let mut process = TapdProcess::spawn(&binary, &data_dir, return_port, &config)?;
 
         let client = {
@@ -412,7 +476,8 @@ impl Backend {
         }
 
         let proxy_addr = process.ready().proxy_addr.clone();
-        self.tap.set_process(process);
+        self.tap.set_process_locked(&mut live_creds, process);
+        drop(live_creds);
         self.log_app(
             "info",
             format!("Started MitM capture sidecar on {proxy_addr} (return_port={return_port})"),
@@ -511,6 +576,22 @@ impl Backend {
         install_and_trust_ca(&cert_path)?;
         self.tap.set_last_error(None);
         Ok(self.tap_status())
+    }
+
+    pub(super) fn tap_rules_handle(&mut self) -> TapRulesHandle {
+        self.reap_tap_if_exited();
+        TapRulesHandle {
+            tap_dir: tap_data_dir(&self.config.data_dir),
+            live_credentials: self.tap.rules_lock(),
+        }
+    }
+
+    pub(super) fn get_tap_rules(&mut self) -> Result<TapRuleset, AppError> {
+        self.tap_rules_handle().get_rules()
+    }
+
+    pub(super) fn update_tap_rules(&mut self, ruleset: TapRuleset) -> Result<TapRuleset, AppError> {
+        self.tap_rules_handle().update_rules(&ruleset)
     }
 
     fn export_tap_ca_cert(&mut self, destination: &str) -> Result<TapCommandOutput, AppError> {

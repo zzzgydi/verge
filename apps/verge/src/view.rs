@@ -658,6 +658,13 @@ impl MainView {
         );
     }
 
+    pub(crate) fn daemon_supports_tap_offline_rules(&self) -> bool {
+        self.state
+            .daemon_capabilities
+            .iter()
+            .any(|c| c == crate::ipc::protocol::TAP_OFFLINE_RULES_V1)
+    }
+
     fn dispatch_with_context(
         &mut self,
         action: UiAction,
@@ -778,6 +785,18 @@ impl MainView {
             .daemon_capabilities
             .iter()
             .any(|c| c == crate::ipc::protocol::PROFILE_MERGE_V1)
+        {
+            self.state.set_error(crate::domain::AppError::new(
+                crate::domain::ErrorCode::Conflict,
+                tr(self.lang(), "connection.incompatible"),
+            ));
+            cx.notify();
+            return false;
+        }
+        if matches!(
+            action,
+            UiAction::LoadTapRules | UiAction::UpdateTapRules { .. }
+        ) && !self.daemon_supports_tap_offline_rules()
         {
             self.state.set_error(crate::domain::AppError::new(
                 crate::domain::ErrorCode::Conflict,
@@ -950,7 +969,10 @@ impl MainView {
         self.connections_inspector.settle_to_target();
         self.log_drawer.reset_closed();
         self.tap_logs_poll_task = None;
-        self.mitm_page.update(cx, |page, cx| page.stop_stream(cx));
+        self.mitm_page.update(cx, |page, cx| {
+            page.cancel_pending_rules_request();
+            page.stop_stream(cx);
+        });
         self.clear_pending_close_connections();
         self.clear_pending_provider_updates();
         self.sync_proxies(cx);
@@ -1526,7 +1548,18 @@ impl MainView {
             }
             Page::Connections => {}
             Page::Test => {}
-            Page::Mitm => self.dispatch(UiAction::RefreshTapStatus, cx),
+            Page::Mitm => {
+                self.dispatch(UiAction::RefreshTapStatus, cx);
+                let should_load_rules = {
+                    let page = self.mitm_page.read(cx);
+                    page.active_tab == pages::mitm::MitmTab::Rules
+                        && (!page.rules_loaded || !page.is_rules_dirty(cx))
+                        && !page.has_pending_rules_request()
+                };
+                if should_load_rules {
+                    self.load_mitm_rules(cx);
+                }
+            }
         }
     }
 

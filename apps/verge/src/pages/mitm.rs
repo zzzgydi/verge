@@ -30,11 +30,11 @@ use crate::appearance::{self, metrics};
 use crate::domain::{TapCaptureConfig, TapScopeMode, TapSessionStatus};
 use crate::i18n::{self, Lang, tr};
 use crate::tap::{
-    self, TapBodyChunk, TapCertificateInfo, TapFlowDetail, TapFlowFilter, TapFlowSummary,
-    TapPendingBreakpoint, TapRuleset, TapSettingsPatch, TapStatusResponse, TapStreamEvent,
-    TapUpstreamMode, TapWsFrame, client::TapClient,
+    self, TapBodyChunk, TapCertificateInfo, TapCommand, TapCommandOutput, TapFlowDetail,
+    TapFlowFilter, TapFlowSummary, TapPendingBreakpoint, TapRuleset, TapSettingsPatch,
+    TapStatusResponse, TapStreamEvent, TapUpstreamMode, TapWsFrame, client::TapClient,
 };
-use crate::ui::{CoreStatus, UiAction};
+use crate::ui::{CoreStatus, UiAction, UiResponse, UiResponseEnvelope};
 use crate::view::MainView;
 
 pub(super) const MAX_FLOWS: usize = 500;
@@ -173,6 +173,7 @@ pub struct MitmPageState {
     pub compose_busy: bool,
 
     pub ruleset: TapRuleset,
+    pub saved_ruleset: TapRuleset,
     pub rules_loaded: bool,
     pub rules_busy: bool,
     pub rules_error: Option<String>,
@@ -182,6 +183,7 @@ pub struct MitmPageState {
     pub new_bp_pattern: Entity<InputState>,
     pub new_bp_stage: String,
     pending_rule_editor_text: Option<String>,
+    pub pending_rules_request_id: Option<u64>,
     rules_task: Option<Task<()>>,
 
     pub scope_mode: TapScopeMode,
@@ -353,6 +355,7 @@ impl MitmPageState {
             compose_busy: false,
 
             ruleset: TapRuleset::default(),
+            saved_ruleset: TapRuleset::default(),
             rules_loaded: false,
             rules_busy: false,
             rules_error: None,
@@ -362,6 +365,7 @@ impl MitmPageState {
             new_bp_pattern,
             new_bp_stage: "request".to_owned(),
             pending_rule_editor_text: None,
+            pending_rules_request_id: None,
             rules_task: None,
 
             scope_mode: TapScopeMode::Targeted,
@@ -466,7 +470,7 @@ impl MitmPageState {
         lang: Lang,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         self.sync_scope_form(&status.config, window, cx);
 
         if let Some(path) = exported_path
@@ -490,7 +494,8 @@ impl MitmPageState {
             None
         };
 
-        if self.active_session != next_session {
+        let session_changed = self.active_session != next_session;
+        if session_changed {
             match next_session {
                 Some((api_addr, ui_token)) => {
                     self.paused_override = Some(status.paused);
@@ -503,6 +508,7 @@ impl MitmPageState {
                 }
             }
         }
+        session_changed
     }
 
     pub fn sync_scope_form(
@@ -605,6 +611,9 @@ impl MitmPageState {
         self.ws_load_task = None;
         self.bp_refresh_task = None;
         self.rules_task = None;
+        if self.pending_rules_request_id.is_none() {
+            self.rules_busy = false;
+        }
         self.aux_task = None;
         self.last_commit_seq = 0;
         self.flow_activity_seq = 0;
@@ -625,12 +634,6 @@ impl MitmPageState {
         self.pending_bp_sync = None;
         self.bp_busy = false;
         self.compose_busy = false;
-        self.ruleset = TapRuleset::default();
-        self.rules_loaded = false;
-        self.rules_busy = false;
-        self.rules_error = None;
-        self.selected_group_id = None;
-        self.pending_rule_editor_text = None;
         self.cert_info = None;
     }
 
@@ -779,7 +782,10 @@ impl MitmPageState {
                 tap::merge_flows(&mut self.flows, flows, MAX_FLOWS);
                 self.pending_bp_count = breakpoints.len();
                 self.pending_breakpoints = breakpoints;
-                if let Some(ruleset) = rules {
+                if let Some(ruleset) = rules
+                    && !self.is_rules_dirty(cx)
+                    && !self.has_pending_rules_request()
+                {
                     self.apply_loaded_ruleset(ruleset);
                 }
                 if let Some(cert) = cert {
@@ -1225,6 +1231,7 @@ impl MitmPageState {
 
     pub(super) fn apply_loaded_ruleset(&mut self, ruleset: TapRuleset) {
         let previous_id = self.selected_group_id.clone();
+        self.saved_ruleset = ruleset.clone();
         self.ruleset = ruleset;
         self.rules_loaded = true;
         self.rules_error = None;
@@ -1256,36 +1263,37 @@ impl MitmPageState {
         }
     }
 
-    pub fn reload_rules(&mut self, cx: &mut Context<Self>) {
-        let Some(Ok(client)) = self.current_client() else {
-            return;
-        };
-        let expected_session = self.session_gen;
-        self.rules_busy = true;
-        self.rules_error = None;
-        cx.notify();
-        self.rules_task = Some(cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { client.get_rules() })
-                .await;
-            let _ = this.update(cx, |state, cx| {
-                if state.session_gen != expected_session {
-                    return;
-                }
-                state.rules_busy = false;
-                match result {
-                    Ok(ruleset) => state.apply_loaded_ruleset(ruleset),
-                    Err(error) => state.rules_error = Some(error.message),
-                }
-                cx.notify();
-            });
-        }));
+    pub fn effective_ruleset(&self, cx: &App) -> TapRuleset {
+        let mut current = self.ruleset.clone();
+        if self.pending_rule_editor_text.is_none()
+            && let Some(selected_id) = self.selected_group_id.as_deref()
+            && let Some(group) = current.groups.iter_mut().find(|g| g.id == selected_id)
+        {
+            group.source = self.rule_editor.read(cx).value().to_string();
+        }
+        current
+    }
+
+    pub fn is_rules_dirty(&self, cx: &App) -> bool {
+        if !self.rules_loaded {
+            return self.effective_ruleset(cx) != TapRuleset::default();
+        }
+        self.effective_ruleset(cx) != self.saved_ruleset
+    }
+
+    pub fn has_pending_rules_request(&self) -> bool {
+        self.pending_rules_request_id.is_some() || self.rules_task.is_some()
+    }
+
+    pub fn cancel_pending_rules_request(&mut self) {
+        self.pending_rules_request_id = None;
+        self.rules_task = None;
+        self.rules_busy = false;
     }
 }
 
 impl MainView {
-    pub(crate) fn sync_mitm_page(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn sync_mitm_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let status = self.state.tap_status.clone();
         let exported = self.state.tap_last_exported_path.clone();
         let data_dir = self
@@ -1294,10 +1302,206 @@ impl MainView {
             .as_ref()
             .map(|settings| settings.data_directory.clone());
         let lang = self.lang();
-        self.mitm_page.update(cx, |page, cx| {
+        let session_changed = self.mitm_page.update(cx, |page, cx| {
             page.ensure_ui_prefs_loaded(data_dir.as_deref());
-            page.sync_with_status(&status, exported.as_deref(), lang, window, cx);
+            page.sync_with_status(&status, exported.as_deref(), lang, window, cx)
         });
+        if session_changed && !status.running {
+            let should_load = {
+                let page = self.mitm_page.read(cx);
+                page.active_tab == MitmTab::Rules
+                    && !page.is_rules_dirty(cx)
+                    && !page.has_pending_rules_request()
+            };
+            if should_load {
+                self.load_mitm_rules(cx);
+            }
+        }
+    }
+
+    pub(crate) fn load_mitm_rules(&mut self, cx: &mut Context<Self>) {
+        if self.daemon_supports_tap_offline_rules() {
+            self.mitm_page.update(cx, |page, cx| {
+                page.rules_task = None;
+                page.rules_busy = true;
+                page.rules_error = None;
+                cx.notify();
+            });
+            let request_id = self.dispatch_sheet_request(UiAction::LoadTapRules, cx);
+            self.mitm_page.update(cx, |page, cx| {
+                page.pending_rules_request_id = request_id;
+                if request_id.is_none() {
+                    page.rules_busy = false;
+                }
+                cx.notify();
+            });
+            return;
+        }
+        let lang = self.lang();
+        self.mitm_page.update(cx, |page, cx| {
+            page.pending_rules_request_id = None;
+            page.rules_task = None;
+            let Some(Ok(client)) = page.current_client() else {
+                page.rules_busy = false;
+                page.rules_error = Some(tr(lang, "connection.incompatible").to_owned());
+                cx.notify();
+                return;
+            };
+            let expected_session = page.session_gen;
+            page.rules_busy = true;
+            page.rules_error = None;
+            cx.notify();
+            page.rules_task = Some(cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { client.get_rules() })
+                    .await;
+                let _ = this.update(cx, |state, cx| {
+                    if state.session_gen != expected_session {
+                        return;
+                    }
+                    state.rules_task = None;
+                    state.rules_busy = false;
+                    match result {
+                        Ok(ruleset) => state.apply_loaded_ruleset(ruleset),
+                        Err(error) => state.rules_error = Some(error.message),
+                    }
+                    cx.notify();
+                });
+            }));
+        });
+    }
+
+    pub(crate) fn save_mitm_rules(&mut self, cx: &mut Context<Self>) {
+        if !self.mitm_page.read(cx).rules_loaded {
+            return;
+        }
+        if self.daemon_supports_tap_offline_rules() {
+            let ruleset = self.mitm_page.update(cx, |page, cx| {
+                page.rules_task = None;
+                page.commit_active_rule_editor_to_ruleset(cx);
+                page.rules_busy = true;
+                page.rules_error = None;
+                cx.notify();
+                page.ruleset.clone()
+            });
+            let request_id = self.dispatch_sheet_request(UiAction::UpdateTapRules { ruleset }, cx);
+            self.mitm_page.update(cx, |page, cx| {
+                page.pending_rules_request_id = request_id;
+                if request_id.is_none() {
+                    page.rules_busy = false;
+                }
+                cx.notify();
+            });
+            return;
+        }
+        let lang = self.lang();
+        let legacy_save = self.mitm_page.update(cx, |page, cx| {
+            page.pending_rules_request_id = None;
+            page.rules_task = None;
+            let Some(Ok(client)) = page.current_client() else {
+                page.rules_busy = false;
+                page.rules_error = Some(tr(lang, "connection.incompatible").to_owned());
+                cx.notify();
+                return None;
+            };
+            page.commit_active_rule_editor_to_ruleset(cx);
+            page.rules_busy = true;
+            page.rules_error = None;
+            cx.notify();
+            Some((client, page.ruleset.clone(), page.session_gen()))
+        });
+        let Some((client, ruleset, expected_session)) = legacy_save else {
+            return;
+        };
+        let task = cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.put_rules(&ruleset) })
+                .await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                if this.mitm_page.read(cx).session_gen() != expected_session {
+                    return;
+                }
+                this.mitm_page.update(cx, |page, cx| {
+                    page.rules_task = None;
+                    page.rules_busy = false;
+                    match &result {
+                        Ok(saved) => {
+                            page.apply_loaded_ruleset(saved.clone());
+                            page.flush_pending_editor_syncs(window, cx);
+                        }
+                        Err(error) => page.rules_error = Some(error.message.clone()),
+                    }
+                    cx.notify();
+                });
+                match result {
+                    Ok(_) => window
+                        .push_notification(Notification::success(tr(lang, "mitm.rules.saved")), cx),
+                    Err(error) => {
+                        window.push_notification(Notification::error(error.message), cx);
+                    }
+                }
+            });
+        });
+        self.mitm_page.update(cx, |page, _| {
+            page.rules_task = Some(task);
+        });
+    }
+
+    pub(crate) fn mitm_rules_response(
+        &mut self,
+        envelope: &UiResponseEnvelope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let UiResponse::Tap { request, result } = &envelope.response else {
+            return;
+        };
+        let is_save = match request {
+            TapCommand::GetRules => false,
+            TapCommand::UpdateRules { .. } => true,
+            _ => return,
+        };
+        let pending_id = self.mitm_page.read(cx).pending_rules_request_id;
+        match (pending_id, envelope.request_id) {
+            (Some(expected), actual) if actual != Some(expected) => return,
+            (None, Some(_)) => return,
+            _ => {}
+        }
+        let lang = self.lang();
+        let running = self.state.tap_status.running;
+        self.mitm_page.update(cx, |page, cx| {
+            page.pending_rules_request_id = None;
+            page.rules_busy = false;
+            match result {
+                Ok(TapCommandOutput::Rules(ruleset)) => {
+                    page.apply_loaded_ruleset(ruleset.clone());
+                    page.flush_pending_editor_syncs(window, cx);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    page.rules_error = Some(error.message.clone());
+                }
+            }
+            cx.notify();
+        });
+        if is_save {
+            match result {
+                Ok(TapCommandOutput::Rules(_)) => {
+                    let key = if running {
+                        "mitm.rules.saved"
+                    } else {
+                        "mitm.rules.saved_offline"
+                    };
+                    window.push_notification(Notification::success(tr(lang, key)), cx);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    window.push_notification(Notification::error(error.message.clone()), cx);
+                }
+            }
+        }
     }
 
     pub(crate) fn sync_mitm_placeholders(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1351,13 +1555,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
                 render_stopped_flows(view, cx)
             }
         }
-        MitmTab::Rules => {
-            if running {
-                rules::render(view, cx)
-            } else {
-                render_stopped_rules(view, cx)
-            }
-        }
+        MitmTab::Rules => rules::render(view, cx),
     };
 
     v_flex()
@@ -1444,19 +1642,20 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let mut switched_to_routing = false;
+                    let mut should_load_rules = false;
                     this.mitm_page.update(cx, |page, cx| {
                         if page.active_tab != tab {
                             page.active_tab = tab;
                             switched_to_routing = tab == MitmTab::Routing;
-                            if tab == MitmTab::Rules
-                                && !page.rules_loaded
-                                && page.active_session.is_some()
-                            {
-                                page.reload_rules(cx);
-                            }
+                            should_load_rules = tab == MitmTab::Rules
+                                && (!page.rules_loaded || !page.is_rules_dirty(cx))
+                                && !page.has_pending_rules_request();
                             cx.notify();
                         }
                     });
+                    if should_load_rules {
+                        this.load_mitm_rules(cx);
+                    }
                     if switched_to_routing
                         && this.state.rules.is_empty()
                         && this.state.core_status == CoreStatus::Running
@@ -1500,8 +1699,8 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
         .flex_shrink_0()
         .items_center()
         .gap_2p5()
-        .child(status_badge)
-        .child(tabs);
+        .child(tabs)
+        .child(status_badge);
 
     let mut header = PageHeader::new(tr(lang, "mitm.title"))
         .title_suffix(title_suffix)
@@ -1652,16 +1851,14 @@ fn render_stopped_flows(view: &MainView, cx: &mut Context<MainView>) -> AnyEleme
                                         .font_semibold()
                                         .child(tr(lang, "mitm.idle.title")),
                                 )
-                                .child(v_flex().items_center().gap(px(2.)).children(
-                                    tr(lang, "mitm.idle.desc").lines().map(|line| {
-                                        div()
-                                            .max_w(px(480.))
-                                            .text_sm()
-                                            .text_center()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(line.to_owned())
-                                    }),
-                                )),
+                                .child(
+                                    div()
+                                        .max_w(px(480.))
+                                        .text_sm()
+                                        .text_center()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(tr(lang, "mitm.idle.desc")),
+                                ),
                         )
                         .when(!tap_status.binary_available, |col| {
                             col.child(
@@ -1803,47 +2000,6 @@ fn render_stopped_flows(view: &MainView, cx: &mut Context<MainView>) -> AnyEleme
                                         })),
                                 ),
                         ),
-                ),
-        )
-        .into_any_element()
-}
-
-fn render_stopped_rules(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
-    let lang = view.lang();
-    let tap_status = &view.state.tap_status;
-    let busy = view.state.tap_busy;
-    div()
-        .id("mitm-rules-idle-scroll")
-        .flex_1()
-        .min_h_0()
-        .size_full()
-        .overflow_y_scrollbar()
-        .child(
-            v_flex()
-                .w_full()
-                .min_h_full()
-                .items_center()
-                .justify_center()
-                .pb(px(48.))
-                .child(
-                    super::EmptyState::new(
-                        IconName::Replace,
-                        tr(lang, "mitm.rules.stopped_title"),
-                        tr(lang, "mitm.rules.stopped_desc"),
-                    )
-                    .action(
-                        Button::new("mitm-rules-start")
-                            .primary()
-                            .small()
-                            .h(px(metrics::CONTROL))
-                            .loading(busy)
-                            .disabled(busy || !tap_status.binary_available)
-                            .icon(IconName::Play)
-                            .label(tr(lang, "mitm.action.start"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.start_mitm_capture(window, cx);
-                            })),
-                    ),
                 ),
         )
         .into_any_element()

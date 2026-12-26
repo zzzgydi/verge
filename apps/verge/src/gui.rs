@@ -631,6 +631,7 @@ pub fn run() {
                                     view.details_response(&envelope, window, cx);
                                     view.settings_dialog_response(&envelope, window, cx);
                                     view.profile_sheet_response(&envelope, window, cx);
+                                    view.mitm_rules_response(&envelope, window, cx);
                                     let navigate_mitm = matches!(
                                         &envelope.response,
                                         UiResponse::Tap {
@@ -1198,7 +1199,14 @@ fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
                 }
             },
             Ok(_) => None,
-            Err(error) if !matches!(request, TapCommand::GetStatus) => Some(fail(error)),
+            Err(error)
+                if !matches!(
+                    request,
+                    TapCommand::GetStatus | TapCommand::GetRules | TapCommand::UpdateRules { .. }
+                ) =>
+            {
+                Some(fail(error))
+            }
             Err(_) => None,
         },
         UiResponse::Realtime(_) => None,

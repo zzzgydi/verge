@@ -30,6 +30,7 @@ pub const CLI_MCP_V1: &str = "cli_mcp_v1";
 pub const MCP_HTTP_V1: &str = "mcp_http_v1";
 pub const TAP_MITM_V1: &str = "tap_mitm_v1";
 pub const PROFILE_MERGE_V1: &str = "profile_merge_v1";
+pub const TAP_OFFLINE_RULES_V1: &str = "tap_offline_rules_v1";
 
 #[cfg(test)]
 mod compatibility_tests;

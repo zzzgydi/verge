@@ -667,3 +667,374 @@ fn tap_client_sse_handles_chunked_encoding_and_prompt_idle_cancellation() {
         "idle SSE stream must exit promptly on stop flag, took {elapsed:?}"
     );
 }
+
+#[test]
+fn offline_rules_missing_file_returns_empty_default_ruleset() {
+    use super::TapRuleset;
+    let dir = std::env::temp_dir().join(format!(
+        "verge-tap-rules-missing-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let ruleset =
+        super::rules::read_offline_rules(&dir).expect("missing rules.json should default");
+    assert_eq!(ruleset, TapRuleset::default());
+    assert!(ruleset.groups.is_empty());
+    assert!(ruleset.values.is_empty());
+    assert!(ruleset.breakpoints.is_empty());
+    assert!(!dir.exists());
+}
+
+#[test]
+fn offline_rules_write_atomic_0600_and_roundtrip_without_null_fields() {
+    use super::{TapBreakpointRule, TapRuleGroup, TapRuleset};
+    let dir = std::env::temp_dir().join(format!(
+        "verge-tap-rules-roundtrip-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 1. Empty ruleset writes [] and {}, never null.
+    let empty_saved =
+        super::rules::write_offline_rules(&dir, &TapRuleset::default()).expect("write empty");
+    assert_eq!(empty_saved, TapRuleset::default());
+    let rules_path = super::rules::rules_file_path(&dir);
+    let raw_empty: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&rules_path).expect("read rules.json")).unwrap();
+    assert_eq!(raw_empty["groups"], serde_json::json!([]));
+    assert_eq!(raw_empty["values"], serde_json::json!({}));
+    assert_eq!(raw_empty["breakpoints"], serde_json::json!([]));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&rules_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "tap data dir should be 0700");
+        assert_eq!(file_mode, 0o600, "rules.json should be 0600");
+    }
+
+    // 2. Populated ruleset round-trips cleanly.
+    let mut values = std::collections::BTreeMap::new();
+    values.insert("mock.json".into(), r#"{"ok":true}"#.into());
+    let populated = TapRuleset {
+        groups: vec![TapRuleGroup {
+            id: "group-1".into(),
+            name: "Debug Headers".into(),
+            enabled: true,
+            source: concat!(
+                "# leading comment with 'unclosed quote ignored\n",
+                "api.example.com resHeaders://x-debug=1 # trailing comment\n",
+                "/^https:\\/\\/api\\.example\\.com\\/[a-z0-9]+/i resDelay://150\n",
+                "mock.example.com resBody://(\"ok\")\n"
+            )
+            .into(),
+        }],
+        values,
+        breakpoints: vec![
+            TapBreakpointRule {
+                id: "bp-1".into(),
+                pattern: "*/v2/checkout".into(),
+                stage: "request".into(),
+                enabled: true,
+            },
+            TapBreakpointRule {
+                id: "bp-2".into(),
+                pattern: "api.example.com/status".into(),
+                stage: "response".into(),
+                enabled: false,
+            },
+        ],
+    };
+
+    let saved = super::rules::write_offline_rules(&dir, &populated).expect("write populated");
+    assert_eq!(saved, populated);
+    let loaded = super::rules::read_offline_rules(&dir).expect("read populated");
+    assert_eq!(loaded, populated);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let file_mode = std::fs::metadata(&rules_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "rewritten rules.json must stay 0600");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn validate_ruleset_rejects_invalid_groups_breakpoints_and_whistle_syntax() {
+    use super::{TapBreakpointRule, TapRuleGroup, TapRuleset};
+    use crate::domain::ErrorCode;
+
+    let valid_group = |id: &str, name: &str, source: &str| TapRuleGroup {
+        id: id.into(),
+        name: name.into(),
+        enabled: true,
+        source: source.into(),
+    };
+    let valid_bp = |id: &str, pattern: &str, stage: &str| TapBreakpointRule {
+        id: id.into(),
+        pattern: pattern.into(),
+        stage: stage.into(),
+        enabled: true,
+    };
+
+    let cases: [(&str, TapRuleset); 12] = [
+        (
+            "empty group id",
+            TapRuleset {
+                groups: vec![valid_group("  ", "G", "")],
+                ..TapRuleset::default()
+            },
+        ),
+        (
+            "empty group name",
+            TapRuleset {
+                groups: vec![valid_group("g1", "   ", "")],
+                ..TapRuleset::default()
+            },
+        ),
+        (
+            "duplicate group id",
+            TapRuleset {
+                groups: vec![valid_group("dup", "A", ""), valid_group("dup", "B", "")],
+                ..TapRuleset::default()
+            },
+        ),
+        (
+            "empty breakpoint id",
+            TapRuleset {
+                breakpoints: vec![valid_bp("", "api.example.com", "request")],
+                ..TapRuleset::default()
+            },
+        ),
+        (
+            "duplicate breakpoint id",
+            TapRuleset {
+                breakpoints: vec![
+                    valid_bp("bp1", "a.com", "request"),
+                    valid_bp("bp1", "b.com", "response"),
+                ],
+                ..TapRuleset::default()
+            },
+        ),
+        (
+            "empty breakpoint pattern",
+            TapRuleset {
+                breakpoints: vec![valid_bp("bp1", "  ", "request")],
+                ..TapRuleset::default()
+            },
+        ),
+        (
+            "bad breakpoint stage",
+            TapRuleset {
+                breakpoints: vec![valid_bp("bp1", "a.com", "both")],
+                ..TapRuleset::default()
+            },
+        ),
+        (
+            "unbalanced double quote",
+            TapRuleset {
+                groups: vec![valid_group(
+                    "g1",
+                    "Quotes",
+                    "api.example.com resBody://\"unclosed",
+                )],
+                ..TapRuleset::default()
+            },
+        ),
+        (
+            "unbalanced single quote",
+            TapRuleset {
+                groups: vec![valid_group(
+                    "g1",
+                    "Quotes",
+                    "api.example.com resBody://'unclosed",
+                )],
+                ..TapRuleset::default()
+            },
+        ),
+        (
+            "unbalanced parentheses",
+            TapRuleset {
+                groups: vec![valid_group(
+                    "g1",
+                    "Parens",
+                    "api.example.com resBody://(a:1))",
+                )],
+                ..TapRuleset::default()
+            },
+        ),
+        (
+            "unfinished trailing escape",
+            TapRuleset {
+                groups: vec![valid_group(
+                    "g1",
+                    "Escape",
+                    "api.example.com resHeaders://foo\\",
+                )],
+                ..TapRuleset::default()
+            },
+        ),
+        (
+            "single token line missing action",
+            TapRuleset {
+                groups: vec![valid_group("g1", "Incomplete", "api.example.com")],
+                ..TapRuleset::default()
+            },
+        ),
+    ];
+
+    for (label, ruleset) in cases {
+        let err = super::rules::validate_ruleset(&ruleset)
+            .expect_err(&format!("case '{label}' must fail validation"));
+        assert_eq!(
+            err.code,
+            ErrorCode::InvalidInput,
+            "case '{label}' error code"
+        );
+    }
+}
+
+#[test]
+fn offline_rules_normalize_empty_breakpoint_stage_to_request() {
+    use super::{TapBreakpointRule, TapRuleset};
+
+    let dir = std::env::temp_dir().join(format!(
+        "verge-tap-rules-bp-stage-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+
+    let ruleset = TapRuleset {
+        breakpoints: vec![
+            TapBreakpointRule {
+                id: "bp-empty".into(),
+                pattern: "api.example.com/v1".into(),
+                stage: String::new(),
+                enabled: true,
+            },
+            TapBreakpointRule {
+                id: "bp-spaces".into(),
+                pattern: "api.example.com/v2".into(),
+                stage: "   ".into(),
+                enabled: true,
+            },
+            TapBreakpointRule {
+                id: "bp-res".into(),
+                pattern: "api.example.com/v3".into(),
+                stage: "response".into(),
+                enabled: false,
+            },
+        ],
+        ..TapRuleset::default()
+    };
+
+    let saved = super::rules::write_offline_rules(&dir, &ruleset).expect("empty stage must pass");
+    assert_eq!(saved.breakpoints[0].stage, "request");
+    assert_eq!(saved.breakpoints[1].stage, "request");
+    assert_eq!(saved.breakpoints[2].stage, "response");
+
+    let reloaded = super::rules::read_offline_rules(&dir).expect("reload normalized rules");
+    assert_eq!(reloaded, saved);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn validate_ruleset_accepts_supported_verge_tapd_operators_and_ui_example() {
+    use super::{TapRuleGroup, TapRuleset};
+
+    let values = std::collections::BTreeMap::from([
+        ("resp_hdr".into(), "x-from-values: yes".into()),
+        ("body_json".into(), r#"{"ok":true}"#.into()),
+    ]);
+    let ruleset = TapRuleset {
+        groups: vec![TapRuleGroup {
+            id: "supported".into(),
+            name: "Supported Ops".into(),
+            enabled: true,
+            source: concat!(
+                "# Exact UI syntax hint examples\n",
+                "api.example.com resHeaders://x-debug=1\n",
+                "api.example.com resDelay://300\n",
+                "# All 10 verge-tapd operators (case-insensitive) + operator-first syntax\n",
+                "api.example.com/req reqHeaders://(x-req:1) resHeaders://{resp_hdr}\n",
+                "api.example.com/body resBody://{body_json} statusCode://201\n",
+                "api.example.com/file file://mock/sample.json\n",
+                "api.example.com/proxy proxy://127.0.0.1:8888\n",
+                "api.example.com/http http://127.0.0.1:3000/api\n",
+                "api.example.com/https https://staging.example.com/api\n",
+                "api.example.com/bp break://request\n",
+                "api.example.com/bp-default break://\n",
+                "RESDELAY://0 https://operator-first.example.com\n",
+            )
+            .into(),
+        }],
+        values,
+        breakpoints: Vec::new(),
+    };
+
+    super::rules::validate_ruleset(&ruleset)
+        .expect("all supported verge-tapd operators and UI example must pass offline validation");
+}
+
+#[test]
+fn validate_ruleset_rejects_unsupported_operators_and_invalid_numeric_ranges() {
+    use super::{TapRuleGroup, TapRuleset};
+    use crate::domain::ErrorCode;
+
+    let make = |source: &str| TapRuleset {
+        groups: vec![TapRuleGroup {
+            id: "g1".into(),
+            name: "Checks".into(),
+            enabled: true,
+            source: source.into(),
+        }],
+        ..TapRuleset::default()
+    };
+
+    let req_delay_err = super::rules::validate_ruleset(&make("api.example.com reqDelay://300"))
+        .expect_err("reqDelay://300 is unsupported in verge-tapd and must be rejected offline");
+    assert_eq!(req_delay_err.code, ErrorCode::InvalidInput);
+    assert!(
+        req_delay_err.message.contains("unsupported action")
+            && req_delay_err.message.contains("reqDelay://300"),
+        "expected clear unsupported action message, got: {}",
+        req_delay_err.message
+    );
+
+    for (label, source) in [
+        ("unknown operator", "api.example.com fooBar://1"),
+        ("missing scheme", "api.example.com not-an-operator"),
+        (
+            "undefined Values ref",
+            "api.example.com resHeaders://{x-debug:1}",
+        ),
+        ("non-numeric resDelay", "api.example.com resDelay://abc"),
+        ("negative resDelay", "api.example.com resDelay://-1"),
+        ("overflow resDelay", "api.example.com resDelay://1000000"),
+        ("non-numeric statusCode", "api.example.com statusCode://ok"),
+        ("low statusCode", "api.example.com statusCode://199"),
+        ("high statusCode", "api.example.com statusCode://600"),
+        ("bad break stage", "api.example.com break://both"),
+        ("parent dir file", "api.example.com file://../secret.txt"),
+    ] {
+        let err = super::rules::validate_ruleset(&make(source))
+            .expect_err(&format!("case '{label}' must fail offline validation"));
+        assert_eq!(err.code, ErrorCode::InvalidInput, "case '{label}'");
+    }
+}

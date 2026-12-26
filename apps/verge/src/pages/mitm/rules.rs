@@ -21,6 +21,7 @@ use crate::view::MainView;
 
 pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     let lang = view.lang();
+    let running = view.state.tap_status.running;
     let hairline = cx.theme().border;
     let mono = cx.theme().mono_font_family.clone();
     let state = view.mitm_page.read(cx);
@@ -28,6 +29,9 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
     let breakpoints = state.ruleset.breakpoints.clone();
     let selected_group_id = state.selected_group_id.clone();
     let busy = state.rules_busy;
+    let rules_loaded = state.rules_loaded;
+    let supports_offline_rules = view.daemon_supports_tap_offline_rules();
+    let save_disabled = busy || !rules_loaded || (!running && !supports_offline_rules);
     let error = state.rules_error.clone();
     let rule_editor = state.rule_editor.clone();
     let new_group_name = state.new_group_name.clone();
@@ -92,8 +96,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                                         .icon(IconName::RefreshCw)
                                         .label(tr(lang, "mitm.action.refresh"))
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.mitm_page
-                                                .update(cx, |page, cx| page.reload_rules(cx));
+                                            this.load_mitm_rules(cx);
                                         })),
                                 )
                                 .child(
@@ -103,11 +106,18 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                                         .small()
                                         .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                         .loading(busy)
-                                        .disabled(busy)
+                                        .disabled(save_disabled)
                                         .icon(IconName::Check)
-                                        .label(tr(lang, "mitm.rules.save_apply"))
+                                        .label(tr(
+                                            lang,
+                                            if running {
+                                                "mitm.rules.save_apply"
+                                            } else {
+                                                "mitm.rules.save_offline"
+                                            },
+                                        ))
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            save_rules_with_toast(this, cx);
+                                            this.save_mitm_rules(cx);
                                         })),
                                 ),
                         ),
@@ -141,14 +151,24 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                         )
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .font_family(mono.clone())
                                 .text_size(px(11.))
                                 .text_color(cx.theme().muted_foreground)
                                 .truncate()
-                                .child(
-                                    "api.example.com resHeaders://{x-debug:1}  ·  reqDelay://300",
-                                ),
-                        ),
+                                .child("api.example.com resHeaders://x-debug=1  ·  resDelay://300"),
+                        )
+                        .when(!running, |row| {
+                            row.child(
+                                div()
+                                    .debug_selector(|| "mitm-rules-offline-hint".into())
+                                    .flex_shrink_0()
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(tr(lang, "mitm.rules.offline_hint")),
+                            )
+                        }),
                 )
                 .child(if active_group_name.is_some() {
                     div()
@@ -640,46 +660,4 @@ fn add_breakpoint_rule(view: &mut MainView, window: &mut Window, cx: &mut Contex
             .update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();
     });
-}
-
-fn save_rules_with_toast(view: &mut MainView, cx: &mut Context<MainView>) {
-    let lang = view.lang();
-    let (client, ruleset, expected_session) = {
-        view.mitm_page.update(cx, |page, cx| {
-            page.commit_active_rule_editor_to_ruleset(cx);
-            page.rules_busy = true;
-            page.rules_error = None;
-            cx.notify();
-        });
-        let page = view.mitm_page.read(cx);
-        let Some(Ok(client)) = page.current_client() else {
-            return;
-        };
-        (client, page.ruleset.clone(), page.session_gen())
-    };
-    cx.spawn(async move |view, cx| {
-        let result = cx
-            .background_executor()
-            .spawn(async move { client.put_rules(&ruleset) })
-            .await;
-        let _ = view.update_in(cx, |this, window, cx| {
-            if this.mitm_page.read(cx).session_gen() != expected_session {
-                return;
-            }
-            this.mitm_page.update(cx, |page, cx| {
-                page.rules_busy = false;
-                match &result {
-                    Ok(saved) => page.apply_loaded_ruleset(saved.clone()),
-                    Err(error) => page.rules_error = Some(error.message.clone()),
-                }
-                cx.notify();
-            });
-            match result {
-                Ok(_) => window
-                    .push_notification(Notification::success(tr(lang, "mitm.rules.saved")), cx),
-                Err(error) => window.push_notification(Notification::error(error.message), cx),
-            }
-        });
-    })
-    .detach();
 }

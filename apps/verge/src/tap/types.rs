@@ -215,6 +215,8 @@ pub enum TapCommand {
     GetStatus,
     GetLogs,
     ClearLogs,
+    GetRules,
+    UpdateRules { ruleset: TapRuleset },
     Start { config: TapCaptureConfig },
     Stop,
     SetPaused { paused: bool },
@@ -228,6 +230,7 @@ pub enum TapCommand {
 pub enum TapCommandOutput {
     Status(Box<TapSessionStatus>),
     Logs(Vec<TapLogEntry>),
+    Rules(TapRuleset),
     Exported { path: String },
     CoreUpdate(TapCoreUpdateResult),
     NavigateMitm,

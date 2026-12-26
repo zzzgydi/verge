@@ -336,3 +336,88 @@ fn initial_snapshot_and_pinned_rule_stay_backward_and_forward_compatible_for_pro
         }
     );
 }
+
+#[test]
+fn initial_snapshot_and_tap_rules_commands_stay_compatible_for_tap_offline_rules_v1() {
+    // Legacy daemon snapshot without TAP_OFFLINE_RULES_V1 decodes cleanly and omits the capability.
+    let legacy_snapshot = json!({
+        "capabilities": [TAP_MITM_V1],
+        "profiles": [],
+        "selected_profile": null,
+        "application_settings": {
+            "settings": {},
+            "data_directory": "/tmp/verge"
+        },
+        "runtime_settings": null
+    });
+    let decoded_legacy: InitialSnapshot = serde_json::from_value(legacy_snapshot).unwrap();
+    assert!(
+        decoded_legacy
+            .capabilities
+            .iter()
+            .any(|cap| cap == TAP_MITM_V1)
+    );
+    assert!(
+        !decoded_legacy
+            .capabilities
+            .iter()
+            .any(|cap| cap == TAP_OFFLINE_RULES_V1)
+    );
+
+    // Newer daemon snapshot with TAP_OFFLINE_RULES_V1 decodes cleanly and advertises the capability.
+    let newer_snapshot = json!({
+        "capabilities": [TAP_MITM_V1, TAP_OFFLINE_RULES_V1],
+        "profiles": [],
+        "selected_profile": null,
+        "application_settings": {
+            "settings": {},
+            "data_directory": "/tmp/verge"
+        },
+        "runtime_settings": null
+    });
+    let decoded_newer: InitialSnapshot = serde_json::from_value(newer_snapshot).unwrap();
+    assert!(
+        decoded_newer
+            .capabilities
+            .iter()
+            .any(|cap| cap == TAP_OFFLINE_RULES_V1)
+    );
+
+    // TapCommand::GetRules, UpdateRules, and TapCommandOutput::Rules round-trip over JSON cleanly.
+    let ruleset = crate::domain::TapRuleset {
+        groups: vec![crate::tap::TapRuleGroup {
+            id: "g1".into(),
+            name: "Rules".into(),
+            enabled: true,
+            source: "api.example.com resDelay://300".into(),
+        }],
+        values: std::collections::BTreeMap::from([("v".into(), "1".into())]),
+        breakpoints: vec![crate::tap::TapBreakpointRule {
+            id: "bp1".into(),
+            pattern: "api.example.com/pay".into(),
+            stage: "request".into(),
+            enabled: true,
+        }],
+    };
+    let get_wire = serde_json::to_value(crate::domain::TapCommand::GetRules).unwrap();
+    assert_eq!(
+        serde_json::from_value::<crate::domain::TapCommand>(get_wire).unwrap(),
+        crate::domain::TapCommand::GetRules
+    );
+    let update_wire = serde_json::to_value(crate::domain::TapCommand::UpdateRules {
+        ruleset: ruleset.clone(),
+    })
+    .unwrap();
+    assert_eq!(
+        serde_json::from_value::<crate::domain::TapCommand>(update_wire).unwrap(),
+        crate::domain::TapCommand::UpdateRules {
+            ruleset: ruleset.clone(),
+        }
+    );
+    let out_wire =
+        serde_json::to_value(crate::domain::TapCommandOutput::Rules(ruleset.clone())).unwrap();
+    assert_eq!(
+        serde_json::from_value::<crate::domain::TapCommandOutput>(out_wire).unwrap(),
+        crate::domain::TapCommandOutput::Rules(ruleset)
+    );
+}
