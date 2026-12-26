@@ -1496,7 +1496,7 @@
   "mitm.routing.step_outbound_sub": "按原规则转发",
   "mitm.routing.step_direct_sub": "直接出站",
   "mitm.routing.targets_title": "抓包目标",
-  "mitm.routing.quick_add_placeholder": "输入域名快速加入抓包，如 fxg.jinritemai.com 或 *.example.com",
+  "mitm.routing.quick_add_placeholder": "输入域名快速加入抓包，如 api.example.com 或 *.example.net",
   "mitm.routing.add_domain": "添加",
   "mitm.routing.all_http_hint": "当前为全部 HTTP/HTTPS 抓包模式，下方列出的直通忽略域名不会做 HTTPS 解密。",
   "mitm.routing.target_added": "已添加抓包目标：{target}",

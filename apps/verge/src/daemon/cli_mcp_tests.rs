@@ -4695,7 +4695,7 @@ fn mcp_tap_scope_control_overrides_and_undo_roundtrip() {
         RuleEntry {
             kind: "AND".into(),
             payload: format!(
-                "((NOT,((IN-NAME,{}))),(NETWORK,tcp),(DOMAIN,fxg.jinritemai.com))",
+                "((NOT,((IN-NAME,{}))),(NETWORK,tcp),(DOMAIN,shop.example.com))",
                 crate::tap::TAP_RETURN_LISTENER_NAME
             ),
             proxy: crate::tap::TAP_PROXY_NAME.into(),
@@ -4703,7 +4703,7 @@ fn mcp_tap_scope_control_overrides_and_undo_roundtrip() {
         },
         RuleEntry {
             kind: "DOMAIN-SUFFIX".into(),
-            payload: "jinritemai.com".into(),
+            payload: "example.com".into(),
             proxy: "内网处理".into(),
             size: 0,
         },
@@ -4715,13 +4715,13 @@ fn mcp_tap_scope_control_overrides_and_undo_roundtrip() {
         },
     ];
     let overrides = super::mcp::find_tap_overridden_rules(
-        &["fxg.jinritemai.com".into()],
+        &["shop.example.com".into()],
         &["curl".into()],
         &live_rules,
     );
     assert_eq!(overrides.len(), 2);
-    assert_eq!(overrides[0].target, "fxg.jinritemai.com");
-    assert_eq!(overrides[0].rule, "DOMAIN-SUFFIX,jinritemai.com,内网处理");
+    assert_eq!(overrides[0].target, "shop.example.com");
+    assert_eq!(overrides[0].rule, "DOMAIN-SUFFIX,example.com,内网处理");
     assert_eq!(overrides[1].target, "curl");
     assert_eq!(overrides[1].rule, "PROCESS-NAME,curl,DIRECT");
 
@@ -4779,7 +4779,7 @@ fn mcp_tap_scope_control_overrides_and_undo_roundtrip() {
         super::mcp::DaemonMcpTask::TapUpdateScope {
             auth: auth_rw.clone(),
             input: crate::mcp::backend::McpTapUpdateScopeInput {
-                add_domains: Some(vec!["fxg.jinritemai.com".into()]),
+                add_domains: Some(vec!["shop.example.com".into()]),
                 upstream_mode: Some("direct".into()),
                 ..Default::default()
             },
@@ -4791,7 +4791,7 @@ fn mcp_tap_scope_control_overrides_and_undo_roundtrip() {
     assert!(updated.snapshot_id.is_some());
     assert_eq!(
         updated.config.domains,
-        vec!["fxg.jinritemai.com".to_owned()]
+        vec!["shop.example.com".to_owned()]
     );
     assert_eq!(updated.config.upstream_mode, "direct");
     assert_eq!(

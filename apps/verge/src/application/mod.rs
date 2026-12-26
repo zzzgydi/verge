@@ -4050,7 +4050,7 @@ mod tests {
                     None,
                 )
                 .unwrap(),
-                "mode: rule\nproxy-groups:\n  - name: 狗狗加速.com\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,狗狗加速.com\n",
+                "mode: rule\nproxy-groups:\n  - name: 示例代理.example\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,示例代理.example\n",
             )
             .unwrap();
         store
@@ -4071,27 +4071,27 @@ mod tests {
 
         let mut core = FakeCore::default();
         // Pinning a proxy group that exists ONLY in active profile `dog1` must succeed even though
-        // `test_local` does not define `狗狗加速.com`.
+        // `test_local` does not define `示例代理.example`.
         let (_, rule, _, _, script_note) =
             ConfigCommandHandler::with_runtime_credentials(&mut store, &mut core, credentials())
                 .pin_connection_rule(
                     &crate::domain::PinRuleRequest {
                         match_kind: crate::domain::PinMatchKind::IpCidr,
-                        pattern: "220.197.30.67/32".into(),
-                        target: "狗狗加速.com".into(),
+                        pattern: "203.0.113.67/32".into(),
+                        target: "示例代理.example".into(),
                     },
                     2_000,
                 )
                 .unwrap();
-        assert_eq!(rule, "IP-CIDR,220.197.30.67/32,狗狗加速.com,no-resolve");
+        assert_eq!(rule, "IP-CIDR,203.0.113.67/32,示例代理.example,no-resolve");
         assert!(!script_note);
         assert!(core.applied_yaml[0].contains(&rule));
-        assert!(!store.merge_yaml().unwrap().contains("220.197.30.67"));
+        assert!(!store.merge_yaml().unwrap().contains("203.0.113.67"));
         assert!(
             !store
                 .merged_yaml(&inactive_id)
                 .unwrap()
-                .contains("220.197.30.67")
+                .contains("203.0.113.67")
         );
 
         // Pinning a group that only exists in inactive `test_local` must still be rejected.
@@ -4112,7 +4112,7 @@ mod tests {
         let mut scheduler = crate::config::UpdateScheduler::default();
         let mut fetcher = FakeFetcher {
             responses: VecDeque::from([Ok(
-                "mode: rule\nproxy-groups:\n  - name: 狗狗加速.com\n    type: select\n    proxies: [DIRECT]\nrules:\n  - DOMAIN-SUFFIX,fresh.example,狗狗加速.com\n  - MATCH,狗狗加速.com\n".into(),
+                "mode: rule\nproxy-groups:\n  - name: 示例代理.example\n    type: select\n    proxies: [DIRECT]\nrules:\n  - DOMAIN-SUFFIX,fresh.example,示例代理.example\n  - MATCH,示例代理.example\n".into(),
             )]),
         };
         ProfileUpdateCoordinator::new(
@@ -4129,7 +4129,7 @@ mod tests {
         assert_eq!(after_update["rules"][0].as_str(), Some(rule.as_str()));
         assert_eq!(
             after_update["rules"][1].as_str(),
-            Some("DOMAIN-SUFFIX,fresh.example,狗狗加速.com")
+            Some("DOMAIN-SUFFIX,fresh.example,示例代理.example")
         );
 
         // Re-pinning the same CIDR to built-in DIRECT updates the active profile's Profile Merge
@@ -4139,15 +4139,15 @@ mod tests {
                 .pin_connection_rule(
                     &crate::domain::PinRuleRequest {
                         match_kind: crate::domain::PinMatchKind::IpCidr,
-                        pattern: "220.197.30.67/32".into(),
+                        pattern: "203.0.113.67/32".into(),
                         target: "DIRECT".into(),
                     },
                     2_200,
                 )
                 .unwrap();
-        assert_eq!(direct_rule, "IP-CIDR,220.197.30.67/32,DIRECT,no-resolve");
+        assert_eq!(direct_rule, "IP-CIDR,203.0.113.67/32,DIRECT,no-resolve");
         assert!(!script_note);
-        assert!(!store.merge_yaml().unwrap().contains("220.197.30.67"));
+        assert!(!store.merge_yaml().unwrap().contains("203.0.113.67"));
         let active_after_direct: serde_yaml::Value =
             serde_yaml::from_str(&store.merged_yaml(&active_id).unwrap()).unwrap();
         assert_eq!(
@@ -4158,7 +4158,7 @@ mod tests {
             !store
                 .profile_merge_yaml(&active_id)
                 .unwrap()
-                .contains("狗狗加速.com"),
+                .contains("示例代理.example"),
             "same-identity rule should be deduplicated inside Profile Merge"
         );
         let inactive_after_direct: serde_yaml::Value =
@@ -4185,7 +4185,7 @@ mod tests {
                     None,
                 )
                 .unwrap(),
-                "mode: rule\nproxy-groups:\n  - name: 狗狗加速.com\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,狗狗加速.com\n",
+                "mode: rule\nproxy-groups:\n  - name: 示例代理.example\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,示例代理.example\n",
             )
             .unwrap();
         store.select(&active_id).unwrap();
@@ -4207,7 +4207,7 @@ mod tests {
                     request: crate::domain::PinRuleRequest {
                         match_kind: crate::domain::PinMatchKind::Domain,
                         pattern: "pinned.example.com".into(),
-                        target: "狗狗加速.com".into(),
+                        target: "示例代理.example".into(),
                     },
                 },
                 3_000,
@@ -4216,7 +4216,7 @@ mod tests {
         assert_eq!(
             result.output,
             AppCommandOutput::PinnedRule {
-                rule: "DOMAIN,pinned.example.com,狗狗加速.com".into(),
+                rule: "DOMAIN,pinned.example.com,示例代理.example".into(),
                 profile_id: Some(active_id.clone()),
                 enabled: Some(true),
             }
@@ -4239,7 +4239,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             pre_script["rules"][0].as_str(),
-            Some("DOMAIN,pinned.example.com,狗狗加速.com")
+            Some("DOMAIN,pinned.example.com,示例代理.example")
         );
         // Final compiled YAML has script rule at index 0, pinned rule at index 1.
         let compiled: serde_yaml::Value =
@@ -4250,7 +4250,7 @@ mod tests {
         );
         assert_eq!(
             compiled["rules"][1].as_str(),
-            Some("DOMAIN,pinned.example.com,狗狗加速.com")
+            Some("DOMAIN,pinned.example.com,示例代理.example")
         );
     }
 

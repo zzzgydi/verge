@@ -2001,6 +2001,7 @@ fn render_canvas_footnote(
                 Button::new("mitm-routing-fix-enable-sysproxy")
                     .debug_selector(|| "mitm-routing-fix-enable-sysproxy".into())
                     .outline()
+                    .cursor_pointer()
                     .xsmall()
                     .label(tr(lang, "mitm.routing.action_enable_sysproxy"))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2022,6 +2023,7 @@ fn render_canvas_footnote(
                 Button::new("mitm-routing-fix-rule-mode")
                     .debug_selector(|| "mitm-routing-fix-rule-mode".into())
                     .outline()
+                    .cursor_pointer()
                     .xsmall()
                     .label(tr(lang, "mitm.routing.action_switch_rule_mode"))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2043,6 +2045,7 @@ fn render_canvas_footnote(
                 Button::new("mitm-routing-fix-direct-rule-mode")
                     .debug_selector(|| "mitm-routing-fix-direct-rule-mode".into())
                     .outline()
+                    .cursor_pointer()
                     .xsmall()
                     .label(tr(lang, "mitm.routing.action_switch_rule_mode"))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2110,6 +2113,7 @@ fn render_upstream_quick_toggle(
                 .border_1()
                 .border_color(transparent_black())
                 .disabled(disabled)
+                .when(!disabled, |btn| btn.cursor_pointer())
                 .selected(active)
                 .label(tr(lang, label_key))
                 .when(!active, |btn| btn.text_color(cx.theme().muted_foreground))
@@ -2174,6 +2178,7 @@ fn render_capture_rules_section(
                         .h(px(QUICK_ADD_CONTROL_HEIGHT))
                         .px_3()
                         .disabled(busy)
+                        .when(!busy, |btn| btn.cursor_pointer())
                         .icon(IconName::Plus)
                         .label(tr(lang, "mitm.routing.add_domain"))
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -2433,6 +2438,7 @@ fn render_clean_rules_table(
                                 .h(px(22.))
                                 .w(px(22.))
                                 .disabled(busy)
+                                .when(!busy, |btn| btn.cursor_pointer())
                                 .icon(IconName::Close)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     remove_target_and_dispatch(this, kind, &entry, window, cx);
@@ -2527,7 +2533,7 @@ mod tests {
             commit_seq: id,
             method: "GET".to_owned(),
             scheme: "https".to_owned(),
-            host: "fxg.jinritemai.com".to_owned(),
+            host: "shop.example.com".to_owned(),
             path: "/api/order".to_owned(),
             status: 200,
             protocol: "HTTP/2".to_owned(),
@@ -2592,7 +2598,7 @@ mod tests {
         let config = TapCaptureConfig {
             scope_mode: TapScopeMode::Targeted,
             upstream_mode: TapUpstreamMode::Direct,
-            domains: vec!["fxg.jinritemai.com".into(), "*.example.com".into()],
+            domains: vec!["shop.example.com".into(), "*.example.net".into()],
             processes: vec!["curl".into()],
             bypass_hosts: Vec::new(),
             block_quic: true,
@@ -2605,8 +2611,8 @@ mod tests {
             lines,
             vec![
                 "UDP :443  ->  REJECT",
-                "DOMAIN fxg.jinritemai.com  ->  Verge Tap",
-                "DOMAIN-SUFFIX example.com  ->  Verge Tap",
+                "DOMAIN shop.example.com  ->  Verge Tap",
+                "DOMAIN-SUFFIX example.net  ->  Verge Tap",
                 "PROCESS curl  ->  Verge Tap",
             ]
         );

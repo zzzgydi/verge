@@ -4429,7 +4429,7 @@ rules:
                     None,
                 )
                 .unwrap(),
-                "mode: rule\nproxy-groups:\n  - name: 狗狗加速.com\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,狗狗加速.com\n",
+                "mode: rule\nproxy-groups:\n  - name: 示例代理.example\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,示例代理.example\n",
             )
             .unwrap();
         store
@@ -4448,7 +4448,7 @@ rules:
             .unwrap();
         store.select(&active_id).unwrap();
 
-        let pinned_rule = "IP-CIDR,220.197.30.67/32,狗狗加速.com,no-resolve";
+        let pinned_rule = "IP-CIDR,203.0.113.67/32,示例代理.example,no-resolve";
         let pinned_yaml =
             upsert_pinned_rule(&store.profile_merge_yaml(&active_id).unwrap(), pinned_rule)
                 .unwrap();
@@ -4465,13 +4465,13 @@ rules:
         let other_doc: serde_yaml::Value =
             serde_yaml::from_str(&store.merged_yaml(&other_id).unwrap()).unwrap();
         assert_eq!(other_doc["rules"][0].as_str(), Some("MATCH,LOCAL_ONLY"));
-        assert!(!store.merge_yaml().unwrap().contains("220.197.30.67"));
+        assert!(!store.merge_yaml().unwrap().contains("203.0.113.67"));
 
         // Remote subscription refresh replaces raw YAML without losing Profile Merge rules.
         store
             .replace_yaml(
                 &active_id,
-                "mode: rule\nproxy-groups:\n  - name: 狗狗加速.com\n    type: select\n    proxies: [DIRECT]\nrules:\n  - DOMAIN-SUFFIX,refreshed.example,狗狗加速.com\n  - MATCH,狗狗加速.com\n",
+                "mode: rule\nproxy-groups:\n  - name: 示例代理.example\n    type: select\n    proxies: [DIRECT]\nrules:\n  - DOMAIN-SUFFIX,refreshed.example,示例代理.example\n  - MATCH,示例代理.example\n",
                 200,
             )
             .unwrap();
@@ -4480,13 +4480,13 @@ rules:
         assert_eq!(after_refresh["rules"][0].as_str(), Some(pinned_rule));
         assert_eq!(
             after_refresh["rules"][1].as_str(),
-            Some("DOMAIN-SUFFIX,refreshed.example,狗狗加速.com")
+            Some("DOMAIN-SUFFIX,refreshed.example,示例代理.example")
         );
 
         // Removing the same identity cleans up the profile-merges file cleanly.
         let cleared = remove_pinned_rule_identity(
             &store.profile_merge_yaml(&active_id).unwrap(),
-            "IP-CIDR,220.197.30.67/32,DIRECT,no-resolve",
+            "IP-CIDR,203.0.113.67/32,DIRECT,no-resolve",
         )
         .unwrap();
         store.set_profile_merge_yaml(&active_id, &cleared).unwrap();
@@ -5029,13 +5029,13 @@ nameserver:
     #[test]
     fn parse_merge_yaml_supports_clash_rules_prepend_ahead_of_subscription() {
         let source = source_value("rules:\n  - DOMAIN-SUFFIX,example.com,PROXY\n  - MATCH,PROXY\n");
-        let merge = parse_merge_yaml("rules:\n  - DOMAIN,ecop.com,DIRECT\n").unwrap();
+        let merge = parse_merge_yaml("rules:\n  - DOMAIN,shop.example.net,DIRECT\n").unwrap();
         assert_eq!(
             merge.rules,
             vec![MergeRule {
                 key: "rules".into(),
                 op: MergeOp::Prepend {
-                    items: vec![serde_yaml::Value::String("DOMAIN,ecop.com,DIRECT".into())],
+                    items: vec![serde_yaml::Value::String("DOMAIN,shop.example.net,DIRECT".into())],
                 },
             }]
         );
@@ -5049,7 +5049,7 @@ nameserver:
         assert_eq!(
             rules,
             vec![
-                "DOMAIN,ecop.com,DIRECT",
+                "DOMAIN,shop.example.net,DIRECT",
                 "DOMAIN-SUFFIX,example.com,PROXY",
                 "MATCH,PROXY",
             ]
@@ -5223,13 +5223,13 @@ proxies:
         // Safe allowlisted keys in Format B pass agent validation.
         store
             .validate_agent_merge_update(
-                "tcp-concurrent: true\nrules:\n  - DOMAIN,ecop.com,DIRECT\n",
+                "tcp-concurrent: true\nrules:\n  - DOMAIN,shop.example.net,DIRECT\n",
             )
             .unwrap();
         store
             .validate_agent_profile_merge_update(
                 &id,
-                "prepend-rules:\n  - DOMAIN,ecop.com,DIRECT\n",
+                "prepend-rules:\n  - DOMAIN,shop.example.net,DIRECT\n",
                 "test",
             )
             .unwrap();
@@ -5239,7 +5239,7 @@ proxies:
     fn parse_merge_yaml_rejects_mixed_rules_and_preserves_structured_format() {
         let mixed_single_key = r#"
 rules:
-  - DOMAIN,ecop.com,DIRECT
+  - DOMAIN,shop.example.net,DIRECT
   - key: mode
     op: override
     value: global
@@ -5312,7 +5312,7 @@ proxy-providers:
 authentication:
   - "alice:CLASH_AUTH_PASS_888"
 rules:
-  - DOMAIN,ecop.com,DIRECT
+  - DOMAIN,shop.example.net,DIRECT
 "#;
         let redacted =
             redact_merge_yaml_str(clash_yaml, "RUNTIME_SECRET_000", &[], 65_536).unwrap();
@@ -5330,7 +5330,7 @@ rules:
             );
         }
         assert!(redacted.contains("[REDACTED]"));
-        assert!(redacted.contains("DOMAIN,ecop.com,DIRECT"));
+        assert!(redacted.contains("DOMAIN,shop.example.net,DIRECT"));
         assert_eq!(
             redact_merge_yaml_str("# comment only\n", "", &[], 65_536).unwrap(),
             ""
@@ -5343,7 +5343,7 @@ rules:
         let clash_yaml = r#"
 tcp-concurrent: true
 rules:
-  - DOMAIN,ecop.com,DIRECT
+  - DOMAIN,shop.example.net,DIRECT
 "#;
         let after_pin = upsert_pinned_rule(clash_yaml, "DOMAIN,api.github.com,PROXY").unwrap();
         let parsed = parse_merge_yaml(&after_pin).unwrap();
@@ -5359,13 +5359,13 @@ rules:
             rules,
             vec![
                 "DOMAIN,api.github.com,PROXY",
-                "DOMAIN,ecop.com,DIRECT",
+                "DOMAIN,shop.example.net,DIRECT",
                 "MATCH,PROXY",
             ]
         );
 
         // Re-pinning an existing Clash rule replaces its target and moves it to index 0.
-        let replaced = upsert_pinned_rule(&after_pin, "DOMAIN,ecop.com,PROXY").unwrap();
+        let replaced = upsert_pinned_rule(&after_pin, "DOMAIN,shop.example.net,PROXY").unwrap();
         let replaced_applied = apply_merge(&source, &parse_merge_yaml(&replaced).unwrap()).unwrap();
         let replaced_rules: Vec<&str> = replaced_applied["rules"]
             .as_sequence()
@@ -5376,7 +5376,7 @@ rules:
         assert_eq!(
             replaced_rules,
             vec![
-                "DOMAIN,ecop.com,PROXY",
+                "DOMAIN,shop.example.net,PROXY",
                 "DOMAIN,api.github.com,PROXY",
                 "MATCH,PROXY",
             ]
@@ -5384,7 +5384,7 @@ rules:
 
         // Removing a pinned rule directly from Format B YAML preserves other Clash overrides.
         let after_remove =
-            remove_pinned_rule_identity(clash_yaml, "DOMAIN,ecop.com,PROXY").unwrap();
+            remove_pinned_rule_identity(clash_yaml, "DOMAIN,shop.example.net,PROXY").unwrap();
         let removed_parsed = parse_merge_yaml(&after_remove).unwrap();
         let removed_applied = apply_merge(&source, &removed_parsed).unwrap();
         assert_eq!(removed_applied["tcp-concurrent"], true);

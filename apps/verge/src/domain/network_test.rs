@@ -1500,7 +1500,7 @@ mod tests {
                 chains: vec![
                     "🇸🇬 15 新加坡-专线".into(),
                     "自动选择".into(),
-                    "狗狗加速.com".into(),
+                    "示例代理.example".into(),
                 ],
                 ..Connection::default()
             },
@@ -1514,7 +1514,7 @@ mod tests {
         );
         assert_eq!(
             dynamic_result.deterministic_chain(),
-            Some("狗狗加速.com → 自动选择 → 🇸🇬 15 新加坡-专线")
+            Some("示例代理.example → 自动选择 → 🇸🇬 15 新加坡-专线")
         );
 
         let mut static_result = RouteProbeResult {

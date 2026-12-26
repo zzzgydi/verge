@@ -1496,7 +1496,7 @@
   "mitm.routing.step_outbound_sub": "Follows original rules",
   "mitm.routing.step_direct_sub": "Direct egress",
   "mitm.routing.targets_title": "Capture Targets",
-  "mitm.routing.quick_add_placeholder": "Quick-add a domain, e.g. fxg.jinritemai.com or *.example.com",
+  "mitm.routing.quick_add_placeholder": "Quick-add a domain, e.g. api.example.com or *.example.net",
   "mitm.routing.add_domain": "Add",
   "mitm.routing.all_http_hint": "All HTTP/HTTPS capture is enabled. Bypassed hosts listed below skip TLS decryption.",
   "mitm.routing.target_added": "Added capture target: {target}",

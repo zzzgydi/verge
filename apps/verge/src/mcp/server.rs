@@ -525,7 +525,7 @@ struct TapSearchFlowsArgs {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct TapUpdateScopeArgs {
-    /// Domains or wildcard suffixes (e.g. `fxg.jinritemai.com`, `*.example.com`) to add incrementally.
+    /// Domains or wildcard suffixes (e.g. `api.example.com`, `*.example.net`) to add incrementally.
     add_domains: Option<Vec<String>>,
     /// Domains to remove incrementally from the capture scope.
     remove_domains: Option<Vec<String>>,

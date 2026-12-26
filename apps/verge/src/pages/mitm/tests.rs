@@ -252,7 +252,7 @@ fn format_tap_dsl_rules_targeted_loopback_and_direct() {
         scope_mode: TapScopeMode::Targeted,
         upstream_mode: TapUpstreamMode::MihomoLoopback,
         domains: vec![
-            "fxg.jinritemai.com".into(),
+            "api.example.net".into(),
             "*.example.com".into(),
             ".internal.dev".into(),
         ],
@@ -270,7 +270,7 @@ fn format_tap_dsl_rules_targeted_loopback_and_direct() {
         lines,
         vec![
             "UDP :443  ->  REJECT  [QUIC fallback]",
-            "DOMAIN fxg.jinritemai.com  ->  Verge-Tap  [!IN-NAME(verge-tap-return)]",
+            "DOMAIN api.example.net  ->  Verge-Tap  [!IN-NAME(verge-tap-return)]",
             "DOMAIN-SUFFIX example.com  ->  Verge-Tap  [!IN-NAME(verge-tap-return)]",
             "DOMAIN-SUFFIX internal.dev  ->  Verge-Tap  [!IN-NAME(verge-tap-return)]",
             "PROCESS curl  ->  Verge-Tap  [!IN-NAME(verge-tap-return)]",
@@ -290,7 +290,7 @@ fn format_tap_dsl_rules_targeted_loopback_and_direct() {
         direct_lines,
         vec![
             "IN-NAME verge-tap-return  ->  DIRECT  [loop-safe direct]",
-            "DOMAIN fxg.jinritemai.com  ->  Verge-Tap  [!IN-NAME(verge-tap-return)]",
+            "DOMAIN api.example.net  ->  Verge-Tap  [!IN-NAME(verge-tap-return)]",
             "DOMAIN-SUFFIX example.com  ->  Verge-Tap  [!IN-NAME(verge-tap-return)]",
             "DOMAIN-SUFFIX internal.dev  ->  Verge-Tap  [!IN-NAME(verge-tap-return)]",
             "PROCESS curl  ->  Verge-Tap  [!IN-NAME(verge-tap-return)]",
@@ -344,13 +344,13 @@ fn find_overridden_rule_detects_domain_keyword_and_process_conflicts() {
     let existing_rules = vec![
         RuleEntry {
             kind: "AND".into(),
-            payload: "((NOT,((IN-NAME,verge-tap-return))),(DOMAIN,fxg.jinritemai.com))".into(),
+            payload: "((NOT,((IN-NAME,verge-tap-return))),(DOMAIN,shop.example.com))".into(),
             proxy: TAP_PROXY_NAME.into(),
             size: 0,
         },
         RuleEntry {
             kind: "DOMAIN-SUFFIX".into(),
-            payload: "jinritemai.com".into(),
+            payload: "example.com".into(),
             proxy: "内网处理".into(),
             size: 0,
         },
@@ -377,7 +377,7 @@ fn find_overridden_rule_detects_domain_keyword_and_process_conflicts() {
     let config = TapCaptureConfig {
         scope_mode: TapScopeMode::Targeted,
         domains: vec![
-            "fxg.jinritemai.com".into(),
+            "shop.example.com".into(),
             "api.openai.com".into(),
             "unmatched.example.org".into(),
         ],
@@ -392,7 +392,7 @@ fn find_overridden_rule_detects_domain_keyword_and_process_conflicts() {
         find_overridden_rule(&rules[0], &existing_rules)
             .unwrap()
             .display_summary(),
-        "DOMAIN-SUFFIX jinritemai.com -> 内网处理"
+        "DOMAIN-SUFFIX example.com -> 内网处理"
     );
     assert_eq!(
         find_overridden_rule(&rules[1], &existing_rules)
@@ -421,24 +421,24 @@ fn append_and_remove_target_helpers_validate_dedup_and_clean() {
     assert_eq!(append_target_domain(&base, "api.openai.com").unwrap(), None);
     assert!(append_target_domain(&base, "bad,domain").is_err());
 
-    let added = append_target_domain(&base, "  fxg.jinritemai.com  ")
+    let added = append_target_domain(&base, "  shop.example.com  ")
         .unwrap()
         .unwrap();
     assert_eq!(
         added.domains,
-        vec!["api.openai.com".to_owned(), "fxg.jinritemai.com".to_owned()]
+        vec!["api.openai.com".to_owned(), "shop.example.com".to_owned()]
     );
 
     let after_domain_rm = remove_target_entry(&added, TapDslRuleKind::Domain, "api.openai.com");
     assert_eq!(
         after_domain_rm.domains,
-        vec!["fxg.jinritemai.com".to_owned()]
+        vec!["shop.example.com".to_owned()]
     );
     assert_eq!(after_domain_rm.processes, vec!["curl".to_owned()]);
 
     let after_proc_rm = remove_target_entry(&after_domain_rm, TapDslRuleKind::Process, "curl");
     assert!(after_proc_rm.processes.is_empty());
-    assert_eq!(after_proc_rm.domains, vec!["fxg.jinritemai.com".to_owned()]);
+    assert_eq!(after_proc_rm.domains, vec!["shop.example.com".to_owned()]);
 }
 
 #[gpui_kit::test]
@@ -1089,38 +1089,38 @@ fn flows_sort_by_started_at_orders_chronologically_with_id_tie_breaker() {
 fn system_proxy_and_tap_bypass_conflict_matching_handles_exact_wildcards_and_non_matches() {
     // Exact host match (case-insensitive, ignores trailing dot).
     assert!(bypass_pattern_matches_domain(
-        "data.bytedance.net",
-        "data.bytedance.net"
+        "data.example.net",
+        "data.example.net"
     ));
     assert!(bypass_pattern_matches_domain(
-        "DATA.ByteDance.NET.",
-        "data.bytedance.net"
+        "DATA.Example.NET.",
+        "data.example.net"
     ));
     assert!(!bypass_pattern_matches_domain(
-        "sub.data.bytedance.net",
-        "data.bytedance.net"
+        "sub.data.example.net",
+        "data.example.net"
     ));
 
-    // Leading wildcard `*.bytedance.net` matches subdomains and same wildcard target, not suffix collisions.
+    // Leading wildcard `*.example.net` matches subdomains and same wildcard target, not suffix collisions.
     assert!(bypass_pattern_matches_domain(
-        "data.bytedance.net",
-        "*.bytedance.net"
+        "data.example.net",
+        "*.example.net"
     ));
     assert!(bypass_pattern_matches_domain(
-        "a.b.bytedance.net",
-        "*.bytedance.net"
+        "a.b.example.net",
+        "*.example.net"
     ));
     assert!(bypass_pattern_matches_domain(
-        "*.bytedance.net",
-        "*.bytedance.net"
+        "*.example.net",
+        "*.example.net"
     ));
     assert!(!bypass_pattern_matches_domain(
-        "notbytedance.net",
-        "*.bytedance.net"
+        "notexample.net",
+        "*.example.net"
     ));
     assert!(!bypass_pattern_matches_domain(
-        "bytedance.net",
-        "*.bytedance.net"
+        "example.net",
+        "*.example.net"
     ));
 
     // Leading dot `.example.com` matches both apex and subdomains, not unrelated suffix.
@@ -1140,8 +1140,8 @@ fn system_proxy_and_tap_bypass_conflict_matching_handles_exact_wildcards_and_non
 
     // General wildcard suffix / prefix globs.
     assert!(bypass_pattern_matches_domain(
-        "data.bytedance.net",
-        "*bytedance.net"
+        "data.example.net",
+        "*example.net"
     ));
     assert!(bypass_pattern_matches_domain(
         "api-v2.example.com",
@@ -1154,33 +1154,33 @@ fn system_proxy_and_tap_bypass_conflict_matching_handles_exact_wildcards_and_non
 
     // Non-domain bypass entries (<local>, CIDR) never false-match domains.
     assert!(!bypass_pattern_matches_domain(
-        "data.bytedance.net",
+        "data.example.net",
         "<local>"
     ));
     assert!(!bypass_pattern_matches_domain(
-        "data.bytedance.net",
+        "data.example.net",
         "192.168.0.0/16"
     ));
 
     // Combined System Proxy bypass + Tap bypass conflict detection.
     let sysproxy_bypass = vec![
         "localhost".to_owned(),
-        "*.bytedance.net".to_owned(),
+        "*.example.net".to_owned(),
         ".internal.corp".to_owned(),
     ];
-    let tap_bypass = vec!["data.bytedance.net".to_owned(), "*.apple.com".to_owned()];
+    let tap_bypass = vec!["data.example.net".to_owned(), "*.apple.com".to_owned()];
 
-    let both = find_domain_bypass_conflicts("data.bytedance.net", &sysproxy_bypass, &tap_bypass);
+    let both = find_domain_bypass_conflicts("data.example.net", &sysproxy_bypass, &tap_bypass);
     assert_eq!(
         both,
         vec![
             BypassConflict {
                 kind: BypassConflictKind::SystemProxy,
-                pattern: "*.bytedance.net".to_owned(),
+                pattern: "*.example.net".to_owned(),
             },
             BypassConflict {
                 kind: BypassConflictKind::TapBypass,
-                pattern: "data.bytedance.net".to_owned(),
+                pattern: "data.example.net".to_owned(),
             },
         ]
     );

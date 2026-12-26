@@ -2326,7 +2326,7 @@ mod tap_sanitize_tests {
                 commit_seq: 19,
                 method: "POST".into(),
                 scheme: "https".into(),
-                host: "fxg.jinritemai.com:443".into(),
+                host: "shop.example.com:443".into(),
                 path:
                     "/api/order?page=1&token=tok_123&api_key=sk_live&sig=deadbeef&filter=open#frag"
                         .into(),
@@ -2424,7 +2424,7 @@ mod tap_sanitize_tests {
         );
         assert_eq!(
             inspected.url,
-            "https://fxg.jinritemai.com/api/order?page=1&token=[REDACTED]&api_key=[REDACTED]&sig=[REDACTED]&filter=open"
+            "https://shop.example.com/api/order?page=1&token=[REDACTED]&api_key=[REDACTED]&sig=[REDACTED]&filter=open"
         );
         assert_eq!(
             inspected.request_headers.get("Authorization").unwrap(),

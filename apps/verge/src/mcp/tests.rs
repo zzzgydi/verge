@@ -1443,11 +1443,11 @@ impl McpBackend for MockBackend {
                 changes_summary: vec!["domains updated".into()],
                 reloaded: true,
                 overridden_rules: vec![McpTapOverriddenRule {
-                    target: "fxg.jinritemai.com".into(),
+                    target: "shop.example.com".into(),
                     rule_kind: "DOMAIN-SUFFIX".into(),
-                    rule_payload: "jinritemai.com".into(),
+                    rule_payload: "example.com".into(),
                     rule_proxy: "内网处理".into(),
-                    rule: "DOMAIN-SUFFIX,jinritemai.com,内网处理".into(),
+                    rule: "DOMAIN-SUFFIX,example.com,内网处理".into(),
                 }],
                 config: McpTapConfigOutput {
                     running: true,
@@ -2060,7 +2060,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
         (
             134,
             "tap_update_scope",
-            json!({ "add_domains": ["fxg.jinritemai.com"] }),
+            json!({ "add_domains": ["shop.example.com"] }),
         ),
         (135, "tap_control", json!({ "action": "pause" })),
         (
@@ -2071,7 +2071,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
                     "id": "g1",
                     "name": "Debug",
                     "enabled": true,
-                    "source": "fxg.jinritemai.com resHeaders://x-secret=topsecret"
+                    "source": "shop.example.com resHeaders://x-secret=topsecret"
                 }]
             }),
         ),
@@ -2079,7 +2079,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
             137,
             "tap_compose",
             json!({
-                "url": "https://fxg.jinritemai.com/api?token=supersecret",
+                "url": "https://shop.example.com/api?token=supersecret",
                 "method": "POST",
                 "headers": { "Authorization": ["Bearer live-secret"] },
                 "body": "{\"password\":\"p1\"}",
@@ -2264,7 +2264,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     assert!(
         !tap_compose_entry.summary.contains("supersecret")
             && !tap_compose_entry.summary.contains("live-secret")
-            && !tap_compose_entry.summary.contains("jinritemai"),
+            && !tap_compose_entry.summary.contains("shop.example.com"),
         "tap_compose audit summary must not log raw URL, headers, or body: {}",
         tap_compose_entry.summary
     );

@@ -583,7 +583,7 @@ rules:
             config: TapCaptureConfig {
                 scope_mode: TapScopeMode::Targeted,
                 upstream_mode: TapUpstreamMode::Direct,
-                domains: vec!["fxg.jinritemai.com".into(), "*.example.com".into()],
+                domains: vec!["api.example.net".into(), "*.example.com".into()],
                 processes: vec!["curl".into()],
                 bypass_hosts: vec![],
                 block_quic: true,
@@ -622,10 +622,10 @@ rules:
             rules,
             vec![
                 "IN-NAME,verge-tap-return,DIRECT",
-                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,udp),(DST-PORT,443),(DOMAIN,fxg.jinritemai.com)),REJECT",
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,udp),(DST-PORT,443),(DOMAIN,api.example.net)),REJECT",
                 "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,udp),(DST-PORT,443),(DOMAIN-SUFFIX,example.com)),REJECT",
                 "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,udp),(DST-PORT,443),(PROCESS-NAME,curl)),REJECT",
-                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,tcp),(NOT,((IP-CIDR,127.0.0.0/8,no-resolve))),(NOT,((IP-CIDR6,::1/128,no-resolve))),(DOMAIN,fxg.jinritemai.com)),Verge-Tap",
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,tcp),(NOT,((IP-CIDR,127.0.0.0/8,no-resolve))),(NOT,((IP-CIDR6,::1/128,no-resolve))),(DOMAIN,api.example.net)),Verge-Tap",
                 "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,tcp),(NOT,((IP-CIDR,127.0.0.0/8,no-resolve))),(NOT,((IP-CIDR6,::1/128,no-resolve))),(DOMAIN-SUFFIX,example.com)),Verge-Tap",
                 "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,tcp),(NOT,((IP-CIDR,127.0.0.0/8,no-resolve))),(NOT,((IP-CIDR6,::1/128,no-resolve))),(PROCESS-NAME,curl)),Verge-Tap",
                 "MATCH,Auto",

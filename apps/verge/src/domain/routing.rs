@@ -489,25 +489,25 @@ mod tests {
             assert!(is_builtin_rule_target(builtin));
             let req = PinRuleRequest {
                 match_kind: PinMatchKind::IpCidr,
-                pattern: "220.197.30.67/32".into(),
+                pattern: "203.0.113.67/32".into(),
                 target: builtin.into(),
             };
             assert_eq!(
                 req.build_rule().unwrap(),
-                format!("IP-CIDR,220.197.30.67/32,{},no-resolve", builtin.trim())
+                format!("IP-CIDR,203.0.113.67/32,{},no-resolve", builtin.trim())
             );
         }
 
-        for group in ["PROXY", "狗狗加速.com", "内网处理", "🔥ChatGPT"] {
+        for group in ["PROXY", "示例代理.example", "内网处理", "🔥ChatGPT"] {
             assert!(!is_builtin_rule_target(group));
             let req = PinRuleRequest {
                 match_kind: PinMatchKind::IpCidr,
-                pattern: "220.197.30.67/32".into(),
+                pattern: "203.0.113.67/32".into(),
                 target: group.into(),
             };
             assert_eq!(
                 req.build_rule().unwrap(),
-                format!("IP-CIDR,220.197.30.67/32,{group},no-resolve")
+                format!("IP-CIDR,203.0.113.67/32,{group},no-resolve")
             );
         }
     }
