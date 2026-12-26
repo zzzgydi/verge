@@ -5,6 +5,9 @@ use std::{
 };
 
 use super::*;
+mod diagnosis;
+use crate::mcp::state::AuthContext;
+use crate::tap::TapDiagnosisStatus;
 use crate::{
     application::{CoreControl as _, RuntimeControl as _},
     tap::{
@@ -20,9 +23,14 @@ use crate::{
         },
     },
 };
+use diagnosis::Diagnosis;
+use std::time::Instant;
 
 #[derive(Default)]
 pub(crate) struct TapManager {
+    instance_id: Option<String>,
+    diagnosis: Option<Diagnosis>,
+    retry_route_cleanup: Option<Instant>,
     process: Option<TapdProcess>,
     paused: bool,
     retained_logs: Vec<TapLogEntry>,
@@ -60,6 +68,8 @@ impl TapManager {
                 exited.stop();
                 self.retained_logs = exited.logs();
             }
+            self.instance_id = None;
+            self.diagnosis = None;
             self.paused = false;
             self.last_error = Some("verge-tapd exited unexpectedly".into());
             return true;
@@ -139,6 +149,8 @@ impl TapManager {
         if let Some(process) = &self.process {
             let ready = process.ready();
             TapSessionStatus {
+                instance_id: self.instance_id.clone(),
+                diagnosis: self.diagnosis_status(),
                 running: true,
                 paused: self.paused,
                 binary_available: true,
@@ -156,9 +168,12 @@ impl TapManager {
                 pid: Some(ready.pid),
                 last_error: self.last_error.clone(),
                 config: config.clone(),
+                temporary_config: None,
             }
         } else {
             TapSessionStatus {
+                instance_id: None,
+                diagnosis: None,
                 running: false,
                 paused: false,
                 binary_available: binary.is_some(),
@@ -174,6 +189,7 @@ impl TapManager {
                 pid: None,
                 last_error: self.last_error.clone(),
                 config: config.clone(),
+                temporary_config: None,
             }
         }
     }
@@ -214,6 +230,8 @@ impl TapManager {
     }
 
     fn stop_unlocked(&mut self) {
+        self.instance_id = None;
+        self.diagnosis = None;
         self.paused = false;
         if let Some(mut process) = self.process.take() {
             process.stop();
@@ -269,33 +287,83 @@ impl TapRulesHandle {
 
 impl Backend {
     pub(super) fn reap_tap_if_exited(&mut self) {
-        if self.tap.reap_if_exited() {
-            self.profiles.set_tap_injection(None);
-            if self.engine.is_some()
-                && self.profiles.selected().is_some()
-                && let Err(error) = self.reload_mihomo_for_tap()
+        let expired = self
+            .tap
+            .diagnosis
+            .as_ref()
+            .is_some_and(|d| d.expired(Instant::now()));
+        if expired && let Some(process) = self.tap.process.as_ref() {
+            let ready = process.ready();
+            if let Err(error) =
+                TapClient::new(&ready.api_addr, &ready.ui_token).and_then(|client| {
+                    client.patch_settings(&TapSettingsPatch {
+                        bypass_hosts: None,
+                        paused: Some(true),
+                        storage_mb: None,
+                    })
+                })
             {
                 self.log_app(
                     "warning",
-                    format!(
-                        "Failed to reload Mihomo after unexpected verge-tapd exit: {}",
-                        error.message
-                    ),
+                    format!("Failed to pause expired capture: {}", error.message),
                 );
+                self.tap.stop();
             }
-            self.log_app(
-                "error",
-                "verge-tapd exited unexpectedly; cleared MitM runtime injection",
+        }
+        let exited = self.tap.reap_if_exited()
+            || (!self.tap.is_running_snapshot() && self.profiles.tap_injection().is_some());
+        let retry = self
+            .tap
+            .retry_route_cleanup
+            .is_some_and(|at| Instant::now() >= at);
+        if !expired && !exited && !retry {
+            return;
+        }
+
+        self.profiles.set_tap_injection(None);
+        self.tap.retry_route_cleanup = None;
+        if self.engine.is_some()
+            && self.profiles.selected().is_some()
+            && let Err(error) = self.reload_mihomo_for_tap()
+        {
+            // The running engine can still have the old rule even though the
+            // in-memory injection has gone. Retry against the latest profile.
+            self.tap.retry_route_cleanup = Some(Instant::now() + Duration::from_secs(5));
+            let message = format!(
+                "Failed to remove MitM routing, retrying in 5s: {}",
+                error.message
             );
+            self.tap.set_last_error(Some(message.clone()));
+            if !retry {
+                self.log_app("warning", message);
+            }
+        }
+        if expired {
+            self.tap.stop();
+            self.log_app("info", "Temporary MitM capture expired");
+        } else if exited {
+            self.log_app("error", "verge-tapd exited unexpectedly");
+        } else if self.tap.retry_route_cleanup.is_none() {
+            self.tap.set_last_error(None);
+            self.log_app("info", "Removed stale MitM routing");
         }
     }
 
     pub(super) fn tap_status(&mut self) -> TapSessionStatus {
         self.reap_tap_if_exited();
         let bundled = bundled_resources_directory();
-        let config = self.settings.get().tap.clone();
-        self.tap
-            .status(&self.config.data_dir, bundled.as_deref(), &config)
+        let mut status = self.tap.status(
+            &self.config.data_dir,
+            bundled.as_deref(),
+            &self.settings.get().tap,
+        );
+        if status.diagnosis.is_some() {
+            status.temporary_config = self
+                .profiles
+                .tap_injection()
+                .map(|runtime| Box::new(runtime.config.clone()));
+        }
+        status
     }
 
     pub(super) fn shutdown_tap(&mut self) {
@@ -307,7 +375,24 @@ impl Backend {
         &mut self,
         command: TapCommand,
     ) -> Result<TapCommandOutput, AppError> {
+        let stop_instance = matches!(command, TapCommand::StopInstance { .. });
         match command {
+            TapCommand::TakeOver { instance_id } | TapCommand::StopInstance { instance_id } => {
+                self.reap_tap_if_exited();
+                if self.tap.instance_id.as_ref() != Some(&instance_id) {
+                    return Err(AppError::new(
+                        ErrorCode::Conflict,
+                        "MitM capture instance changed",
+                    ));
+                }
+                if stop_instance {
+                    return self
+                        .stop_tap()
+                        .map(|status| TapCommandOutput::Status(Box::new(status)));
+                }
+                self.tap.take_over()?;
+                Ok(TapCommandOutput::Status(Box::new(self.tap_status())))
+            }
             TapCommand::GetStatus => Ok(TapCommandOutput::Status(Box::new(self.tap_status()))),
             TapCommand::GetLogs => {
                 self.reap_tap_if_exited();
@@ -366,8 +451,18 @@ impl Backend {
         config: TapCaptureConfig,
         allow_clear_on_start: bool,
     ) -> Result<TapSessionStatus, AppError> {
-        let config = self.persist_tap_config(&config)?;
         self.reap_tap_if_exited();
+        self.tap.require_regular()?;
+        let config = self.persist_tap_config(&config)?;
+        self.launch_tap(config, allow_clear_on_start, None)
+    }
+    fn launch_tap(
+        &mut self,
+        config: TapCaptureConfig,
+        allow_clear_on_start: bool,
+        diagnosis: Option<Diagnosis>,
+    ) -> Result<TapSessionStatus, AppError> {
+        let temporary = diagnosis.is_some();
         if self.tap.is_running() {
             if self
                 .profiles
@@ -411,7 +506,12 @@ impl Backend {
         let mut live_creds = rules_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let mut process = TapdProcess::spawn(&binary, &data_dir, return_port, &config)?;
+        let instance_id = generate_secret()?;
+        let mut process = if temporary {
+            TapdProcess::spawn_with_mode(&binary, &data_dir, return_port, &config, true)?
+        } else {
+            TapdProcess::spawn(&binary, &data_dir, return_port, &config)?
+        };
 
         let client = {
             let ready = process.ready();
@@ -425,6 +525,22 @@ impl Backend {
                 return Err(error);
             }
         };
+        if temporary
+            && let Err(error) = client.status().and_then(|status| {
+                if status.temporary_capture && status.diagnostics && status.capture_count == 0 {
+                    Ok(())
+                } else {
+                    Err(AppError::new(
+                        ErrorCode::CoreUnavailable,
+                        "A diagnostics-enabled isolated verge-tapd is required",
+                    ))
+                }
+            })
+        {
+            process.stop();
+            self.tap.set_last_error(Some(error.message.clone()));
+            return Err(error);
+        }
         let should_clear_on_start = allow_clear_on_start && config.clear_on_start;
         if let Err(error) = client.patch_settings(&TapSettingsPatch {
             bypass_hosts: Some(config.bypass_hosts.clone()),
@@ -437,6 +553,7 @@ impl Backend {
         }
 
         let injection = TapRuntimeInjection {
+            diagnostic_intersection: temporary,
             tap_proxy_port: process.proxy_port(),
             return_port,
             config: config.clone(),
@@ -477,6 +594,13 @@ impl Backend {
 
         let proxy_addr = process.ready().proxy_addr.clone();
         self.tap.set_process_locked(&mut live_creds, process);
+        self.tap.retry_route_cleanup = None;
+        self.tap.instance_id = Some(instance_id);
+        self.tap.diagnosis = diagnosis.map(|lease| lease.activated(Instant::now()));
+        if temporary {
+            // Keep normal rules edits on disk, separate from the temporary rules store.
+            *live_creds = None;
+        }
         drop(live_creds);
         self.log_app(
             "info",
@@ -498,6 +622,7 @@ impl Backend {
             return Err(error);
         }
         self.tap.stop();
+        self.tap.retry_route_cleanup = None;
         self.tap.set_last_error(None);
         self.log_app("info", "Stopped MitM capture sidecar");
         Ok(self.tap_status())
@@ -507,6 +632,12 @@ impl Backend {
         &mut self,
         config: TapCaptureConfig,
     ) -> Result<TapSessionStatus, AppError> {
+        self.reap_tap_if_exited();
+        if self.tap.diagnosis.is_some() {
+            // Preferences belong to the next regular capture. Do not change the live scope.
+            self.persist_tap_config(&config)?;
+            return Ok(self.tap_status());
+        }
         let previous_config = self.settings.get().tap.clone();
         let config = self.persist_tap_config(&config)?;
         self.reap_tap_if_exited();
@@ -527,6 +658,7 @@ impl Backend {
         };
         let previous_injection = self.profiles.tap_injection().cloned();
         let next_injection = TapRuntimeInjection {
+            diagnostic_intersection: false,
             tap_proxy_port,
             return_port,
             config: config.clone(),
@@ -630,6 +762,7 @@ impl Backend {
 
     pub(super) fn update_tap_core(&mut self) -> Result<TapCoreUpdateResult, AppError> {
         self.reap_tap_if_exited();
+        self.tap.require_regular()?;
         let current_status = self.tap_status();
         match prepare_tap_core_update(&self.config.data_dir, current_status.version.as_deref())? {
             TapCoreDownloadOutcome::NoReleasePublished => Ok(TapCoreUpdateResult {

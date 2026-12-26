@@ -1432,6 +1432,18 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
         let revision = FlowsRevision::from_state(page);
         page.flows_ui
             .sync_filtered_indices(&page.flows, revision, page.flow_kind, &query);
+        if let Some(target_id) = page.pending_scroll_flow_id
+            && let Some(pos) = page
+                .flows_ui
+                .cached_indices
+                .iter()
+                .position(|&ix| page.flows[ix].id == target_id)
+        {
+            page.flows_ui
+                .flow_list_scroll
+                .scroll_to_item(pos, ScrollStrategy::Center);
+            page.pending_scroll_flow_id = None;
+        }
 
         if let Some(detail) = page.selected_detail.as_ref() {
             match page.inspector_tab {
@@ -2413,6 +2425,7 @@ struct VisibleFlowRow {
     first_rule_group: Option<String>,
     matched_rule_count: usize,
     duration_ms: i64,
+    capture_active: bool,
     res_size: i64,
     is_sse: bool,
     sse_count: i64,
@@ -2701,6 +2714,7 @@ fn render_flow_list(
                                     },
                                     matched_rule_count: flow.matched_rules.len(),
                                     duration_ms: flow.duration_ms,
+                                    capture_active: flow.diagnostics.capture_active == Some(true),
                                     res_size: flow.res_size,
                                     is_sse: flow.is_sse || flow.sse_event_count > 0,
                                     sse_count: flow.sse_event_count,
@@ -2944,7 +2958,11 @@ fn render_flow_list(
                                             )
                                         })
                                         .when(columns.duration, |r| {
-                                            let duration_text = format_duration_ms(row.duration_ms);
+                                            let duration_text = if row.capture_active {
+                                                tr(lang, "mitm.overview.streaming").to_owned()
+                                            } else {
+                                                format_duration_ms(row.duration_ms)
+                                            };
                                             r.child(
                                                 div()
                                                     .w(col_width(FlowColumn::Duration))
@@ -3023,10 +3041,48 @@ fn render_inspector(
     let state = view.mitm_page.read(cx);
     let selected_summary = state
         .selected_flow_id
-        .and_then(|id| state.flows.iter().find(|flow| flow.id == id))
+        .and_then(|id| {
+            state.flows.iter().find(|flow| flow.id == id).or_else(|| {
+                state
+                    .selected_detail
+                    .as_ref()
+                    .filter(|detail| detail.summary.id == id)
+                    .map(|detail| &detail.summary)
+            })
+        })
         .cloned();
 
     let Some(summary) = selected_summary else {
+        if state.selected_flow_id.is_some() {
+            if state.detail_loading {
+                return div()
+                    .id("mitm-inspector-loading")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px_6()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(tr(lang, "mitm.inspector.loading")),
+                    )
+                    .into_any_element();
+            }
+            if let Some(err) = state.detail_error.clone() {
+                return div()
+                    .id("mitm-inspector-error")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .p(px(14.))
+                    .child(Alert::error("mitm-located-flow-error", err))
+                    .into_any_element();
+            }
+        }
         return div()
             .id("mitm-inspector-empty")
             .flex_1()
@@ -3245,12 +3301,25 @@ fn render_inspector(
                                             "—".to_owned()
                                         }),
                                 )
-                                .child(format!(
-                                    "{} · {} · {}",
-                                    summary.protocol,
-                                    format_duration_ms(summary.duration_ms),
-                                    crate::format::bytes(summary.res_size.max(0) as u64)
-                                )),
+                                .child({
+                                    let header_duration = if detail
+                                        .as_ref()
+                                        .map_or(summary.diagnostics.capture_active, |d| {
+                                            d.summary.diagnostics.capture_active
+                                        })
+                                        == Some(true)
+                                    {
+                                        tr(lang, "mitm.overview.streaming").to_owned()
+                                    } else {
+                                        format_duration_ms(summary.duration_ms)
+                                    };
+                                    format!(
+                                        "{} · {} · {}",
+                                        summary.protocol,
+                                        header_duration,
+                                        crate::format::bytes(summary.res_size.max(0) as u64)
+                                    )
+                                }),
                         )
                         .child(
                             h_flex()

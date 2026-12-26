@@ -887,6 +887,10 @@ pub struct McpUpdateGeoDataOutput {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct McpTapStatusOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnosis: Option<crate::tap::TapDiagnosisStatus>,
     pub running: bool,
     pub paused: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -996,6 +1000,10 @@ pub struct McpTapUpdateScopeOutput {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct McpTapControlOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnosis: Option<crate::tap::TapDiagnosisStatus>,
     pub applied: bool,
     pub needs_confirmation: bool,
     pub risk: String,
@@ -1048,6 +1056,9 @@ pub struct McpTapSanitizedWsFrame {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TapInspectFlowArgs {
+    /// Required for temporary captures. Obtain via tap_status.
+    #[serde(skip_serializing)]
+    pub instance_id: Option<String>,
     pub id: i64,
     #[serde(default)]
     pub include_path: bool,
@@ -1252,6 +1263,9 @@ pub struct McpTapComposeOutput {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TapWaitArgs {
+    /// Required for temporary captures. Obtain via tap_status.
+    #[serde(skip_serializing)]
+    pub instance_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flow_id: Option<i64>,
     pub after_seq: Option<i64>,
@@ -1270,6 +1284,45 @@ pub struct TapWaitOutput {
     pub timed_out: bool,
     pub reset_required: bool,
     pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TapControlArgs {
+    /// start, renew, stop, pause, resume, clear_flows.
+    pub action: String,
+    pub confirmed: Option<bool>,
+    /// Temporary start or renewal window from now. Maximum 900 seconds per request, 3600 total.
+    pub ttl_secs: Option<u64>,
+    /// Explicit capture targets. When both are supplied, both must match.
+    pub domains: Option<Vec<String>>,
+    pub processes: Option<Vec<String>>,
+    /// From tap_status. Required to change a temporary session.
+    pub instance_id: Option<String>,
+}
+impl TapControlArgs {
+    pub fn temporary(&self) -> bool {
+        self.action == "start"
+            && (self.ttl_secs.is_some() || self.domains.is_some() || self.processes.is_some())
+    }
+    pub fn validate(&self) -> Result<(), AppError> {
+        let targets = self.domains.is_some() || self.processes.is_some();
+        if self.domains.as_ref().is_some_and(Vec::is_empty)
+            || self.processes.as_ref().is_some_and(Vec::is_empty)
+            || targets && self.action != "start"
+            || self.ttl_secs.is_some() && !matches!(self.action.as_str(), "start" | "renew")
+            || self.action == "start" && self.instance_id.is_some()
+            || self.temporary() && !targets
+            || (self.temporary() || self.action == "renew")
+                && !matches!(self.ttl_secs, Some(1..=900))
+        {
+            return Err(AppError::new(
+                crate::domain::ErrorCode::InvalidInput,
+                "Use start with explicit targets and ttl_secs (1..900), or renew with ttl_secs",
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub trait McpBackend: Send + Sync + 'static {
@@ -1448,9 +1501,16 @@ pub trait McpBackend: Send + Sync + 'static {
         kind: String,
         confirmed: bool,
     ) -> BoxFutureResult<McpUpdateGeoDataOutput>;
+    fn tap_read_instance(
+        &self,
+        auth: AuthContext,
+        expected: Option<String>,
+    ) -> BoxFutureResult<String>;
     fn tap_status(&self) -> BoxFutureResult<McpTapStatusOutput> {
         Box::pin(async {
             Ok(McpTapStatusOutput {
+                instance_id: None,
+                diagnosis: None,
                 running: false,
                 paused: false,
                 proxy_addr: None,
@@ -1535,8 +1595,7 @@ pub trait McpBackend: Send + Sync + 'static {
     fn tap_control(
         &self,
         _auth: AuthContext,
-        _action: String,
-        _confirmed: bool,
+        _args: TapControlArgs,
     ) -> BoxFutureResult<McpTapControlOutput> {
         Box::pin(async {
             Err(AppError::new(

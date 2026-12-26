@@ -6768,6 +6768,10 @@ fn settings_mcp_s1_rail_search_controls_and_actions(cx: &mut TestAppContext) {
     assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
     assert!(cx.debug_bounds("mcp-audit-entry-11").is_some());
     assert!(cx.debug_bounds("mcp-audit-entry-10").is_some());
+    assert_eq!(
+        rx.try_recv().expect("refresh capture identity on audit open").request,
+        UiRequest::Tap(crate::tap::TapCommand::GetStatus)
+    );
     let clear_btn = cx.debug_bounds("mcp-clear-audit").unwrap();
     cx.simulate_click(clear_btn.center(), Modifiers::default());
     cx.run_until_parked();

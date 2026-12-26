@@ -1,3 +1,4 @@
+use crate::mcp::backend::TapControlArgs;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, mpsc::Sender},
@@ -266,6 +267,11 @@ pub(super) enum DaemonMcpTask {
         confirmed: bool,
         reply: oneshot::Sender<Result<McpUpdateGeoDataOutput, AppError>>,
     },
+    TapReadInstance {
+        auth: AuthContext,
+        expected: Option<String>,
+        reply: oneshot::Sender<Result<String, AppError>>,
+    },
     TapStatus(oneshot::Sender<Result<McpTapStatusOutput, AppError>>),
     TapListFlows {
         limit: usize,
@@ -293,8 +299,7 @@ pub(super) enum DaemonMcpTask {
     },
     TapControl {
         auth: AuthContext,
-        action: String,
-        confirmed: bool,
+        args: TapControlArgs,
         reply: oneshot::Sender<Result<McpTapControlOutput, AppError>>,
     },
     TapInspectFlow {
@@ -825,6 +830,17 @@ impl McpBackend for DaemonMcpBackend {
         })
     }
 
+    fn tap_read_instance(
+        &self,
+        auth: AuthContext,
+        expected: Option<String>,
+    ) -> BoxFutureResult<String> {
+        self.dispatch(|reply| DaemonMcpTask::TapReadInstance {
+            auth,
+            expected,
+            reply,
+        })
+    }
     fn tap_status(&self) -> BoxFutureResult<McpTapStatusOutput> {
         self.dispatch(DaemonMcpTask::TapStatus)
     }
@@ -888,15 +904,9 @@ impl McpBackend for DaemonMcpBackend {
     fn tap_control(
         &self,
         auth: AuthContext,
-        action: String,
-        confirmed: bool,
+        args: TapControlArgs,
     ) -> BoxFutureResult<McpTapControlOutput> {
-        self.dispatch(|reply| DaemonMcpTask::TapControl {
-            auth,
-            action,
-            confirmed,
-            reply,
-        })
+        self.dispatch(|reply| DaemonMcpTask::TapControl { auth, args, reply })
     }
 
     fn tap_inspect_flow(
@@ -2750,6 +2760,16 @@ pub(super) fn handle_task(
                 );
                 return;
             }
+            if matches!(
+                &entry.payload,
+                McpUndoPayload::TapRuleset { .. } | McpUndoPayload::TapCaptureConfig { .. }
+            ) {
+                backend.reap_tap_if_exited();
+                if let Err(error) = backend.tap.require_regular() {
+                    let _ = reply.send(Err(error));
+                    return;
+                }
+            }
             if let McpUndoPayload::TapRuleset { previous_ruleset } = entry.payload.clone() {
                 let rules = backend.tap_rules_handle();
                 let shared_state = backend.mcp.shared_state();
@@ -2958,9 +2978,29 @@ pub(super) fn handle_task(
                 )));
             });
         }
+        DaemonMcpTask::TapReadInstance {
+            auth,
+            expected,
+            reply,
+        } => {
+            backend.reap_tap_if_exited();
+            let result = backend
+                .mcp
+                .shared_state()
+                .revalidate_read(&auth)
+                .and_then(|()| backend.tap.authorize_instance(&auth, expected.as_deref()));
+            let _ = reply.send(result);
+        }
         DaemonMcpTask::TapStatus(reply) => {
             backend.reap_tap_if_exited();
-            let scope_mode = match backend.settings.get().tap.scope_mode {
+            let diagnosis = backend.tap.diagnosis_status();
+            let instance_id = backend.tap.instance();
+            let scope_mode = match backend
+                .profiles
+                .tap_injection()
+                .map_or(backend.settings.get().tap.scope_mode, |runtime| {
+                    runtime.config.scope_mode
+                }) {
                 crate::tap::TapScopeMode::Targeted => "targeted".to_owned(),
                 crate::tap::TapScopeMode::AllHttp => "all_http".to_owned(),
             };
@@ -2968,6 +3008,8 @@ pub(super) fn handle_task(
             let ca_trusted = crate::tap::cert::check_ca_trusted(&ca_path);
             let Some((api_addr, ui_token)) = backend.tap.api_credentials() else {
                 let _ = reply.send(Ok(McpTapStatusOutput {
+                    instance_id,
+                    diagnosis,
                     running: false,
                     paused: false,
                     proxy_addr: None,
@@ -2982,6 +3024,8 @@ pub(super) fn handle_task(
                 let result = crate::tap::client::TapClient::new(api_addr, ui_token)
                     .and_then(|client| client.status())
                     .map(|status| McpTapStatusOutput {
+                        instance_id,
+                        diagnosis,
                         running: status.running,
                         paused: status.paused,
                         proxy_addr: (!status.proxy_addr.is_empty()).then_some(status.proxy_addr),
@@ -3126,16 +3170,17 @@ pub(super) fn handle_task(
             });
         }
         DaemonMcpTask::TapUpdateScope { auth, input, reply } => {
+            backend.reap_tap_if_exited();
+            if let Err(error) = backend.tap.require_regular() {
+                let _ = reply.send(Err(error));
+                return;
+            }
+
             let result = handle_tap_update_scope(backend, tray_state, &auth, input);
             let _ = reply.send(result);
         }
-        DaemonMcpTask::TapControl {
-            auth,
-            action,
-            confirmed,
-            reply,
-        } => {
-            handle_tap_control_task(backend, tray_state, &auth, action, confirmed, reply);
+        DaemonMcpTask::TapControl { auth, args, reply } => {
+            handle_tap_control_task(backend, tray_state, &auth, args, reply);
         }
         DaemonMcpTask::TapInspectFlow { args, reply } => {
             backend.reap_tap_if_exited();
@@ -3151,6 +3196,11 @@ pub(super) fn handle_task(
             });
         }
         DaemonMcpTask::TapGetRules(reply) => {
+            backend.reap_tap_if_exited();
+            if let Err(error) = backend.tap.require_regular() {
+                let _ = reply.send(Err(error));
+                return;
+            }
             let rules = backend.tap_rules_handle();
             thread::spawn(move || {
                 let result = rules
@@ -3161,6 +3211,12 @@ pub(super) fn handle_task(
             });
         }
         DaemonMcpTask::TapUpdateRules { auth, input, reply } => {
+            backend.reap_tap_if_exited();
+            if let Err(error) = backend.tap.require_regular() {
+                let _ = reply.send(Err(error));
+                return;
+            }
+
             if let Err(err) = backend.mcp.shared_state().revalidate_write(&auth) {
                 let _ = reply.send(Err(err));
                 return;
@@ -3231,6 +3287,12 @@ pub(super) fn handle_task(
             });
         }
         DaemonMcpTask::TapCompose { auth, input, reply } => {
+            backend.reap_tap_if_exited();
+            if let Err(error) = backend.tap.require_regular() {
+                let _ = reply.send(Err(error));
+                return;
+            }
+
             if let Err(err) = backend.mcp.shared_state().revalidate_write(&auth) {
                 let _ = reply.send(Err(err));
                 return;
@@ -3383,7 +3445,10 @@ fn build_mcp_tap_config_output(backend: &mut Backend) -> McpTapConfigOutput {
         })
         .unwrap_or("unknown")
         .to_owned();
-    let loop_guard = crate::config::tap_loop_guard_clause(status.config.upstream_mode);
+    let config = status
+        .temporary_config
+        .map_or(status.config, |config| *config);
+    let loop_guard = crate::config::tap_loop_guard_clause(config.upstream_mode);
     McpTapConfigOutput {
         running: status.running,
         paused: status.paused,
@@ -3391,13 +3456,13 @@ fn build_mcp_tap_config_output(backend: &mut Backend) -> McpTapConfigOutput {
         proxy_addr: status.proxy_addr,
         return_port: status.return_port,
         ca_trusted: status.ca_trusted,
-        scope_mode: format_tap_scope_mode(status.config.scope_mode).to_owned(),
-        upstream_mode: format_tap_upstream_mode(status.config.upstream_mode).to_owned(),
-        domains: status.config.domains,
-        processes: status.config.processes,
-        bypass_hosts: status.config.bypass_hosts,
-        block_quic: status.config.block_quic,
-        storage_mb: status.config.storage_mb,
+        scope_mode: format_tap_scope_mode(config.scope_mode).to_owned(),
+        upstream_mode: format_tap_upstream_mode(config.upstream_mode).to_owned(),
+        domains: config.domains,
+        processes: config.processes,
+        bypass_hosts: config.bypass_hosts,
+        block_quic: config.block_quic,
+        storage_mb: config.storage_mb,
         loop_guard,
         run_mode,
     }
@@ -3737,8 +3802,7 @@ fn handle_tap_control_task(
     backend: &mut Backend,
     tray_state: &mut tray::TrayState,
     auth: &AuthContext,
-    action: String,
-    confirmed: bool,
+    args: TapControlArgs,
     reply: oneshot::Sender<Result<McpTapControlOutput, AppError>>,
 ) {
     if let Err(err) = backend.mcp.shared_state().revalidate_write(auth) {
@@ -3746,7 +3810,42 @@ fn handle_tap_control_task(
         return;
     }
     backend.reap_tap_if_exited();
+    if let Err(e) = args.validate() {
+        let _ = reply.send(Err(e));
+        return;
+    }
+    let action = args.action.clone();
+    let confirmed = args.confirmed.unwrap_or(false);
+    if action != "start"
+        && (backend.tap.diagnosis_status().is_some() || args.instance_id.is_some())
+        && let Err(e) = backend
+            .tap
+            .authorize_instance(auth, args.instance_id.as_deref())
+    {
+        let _ = reply.send(Err(e));
+        return;
+    }
     match action.as_str() {
+        "renew" => {
+            let result = backend.tap.renew_diagnosis(auth, args.ttl_secs).map(|()| {
+                let current = backend.tap_status();
+                McpTapControlOutput {
+                    applied: true,
+                    needs_confirmation: false,
+                    risk: "low".into(),
+                    action,
+                    impact_warning: None,
+                    running: current.running,
+                    paused: current.paused,
+                    proxy_addr: current.proxy_addr,
+                    return_port: current.return_port,
+                    summary: "Extended temporary MitM capture".into(),
+                    instance_id: current.instance_id,
+                    diagnosis: current.diagnosis,
+                }
+            });
+            let _ = reply.send(result);
+        }
         "start" | "stop" => {
             let current = backend.tap_status();
             if !confirmed {
@@ -3756,6 +3855,8 @@ fn handle_tap_control_task(
                     "停止 MitM 抓包会关闭 verge-tapd 并重载 Mihomo 内核以移除抓包转发规则，活跃连接可能短暂中断。请向用户确认后传入 confirmed: true 重新调用。"
                 };
                 let _ = reply.send(Ok(McpTapControlOutput {
+                    instance_id: current.instance_id,
+                    diagnosis: current.diagnosis,
                     applied: false,
                     needs_confirmation: true,
                     risk: "high".into(),
@@ -3769,7 +3870,9 @@ fn handle_tap_control_task(
                 }));
                 return;
             }
-            let outcome = if action == "start" {
+            let outcome = if args.temporary() {
+                backend.start_diagnosis(auth, &args)
+            } else if action == "start" {
                 let config = backend.settings.get().tap.clone();
                 backend.start_tap(config)
             } else {
@@ -3784,6 +3887,8 @@ fn handle_tap_control_task(
                         "Stopped MitM capture session".into()
                     };
                     let _ = reply.send(Ok(McpTapControlOutput {
+                        instance_id: status.instance_id,
+                        diagnosis: status.diagnosis,
                         applied: true,
                         needs_confirmation: false,
                         risk: "high".into(),
@@ -3807,6 +3912,8 @@ fn handle_tap_control_task(
                 .map(|status| {
                     tray_state.invalidate();
                     McpTapControlOutput {
+                        instance_id: status.instance_id,
+                        diagnosis: status.diagnosis,
                         applied: true,
                         needs_confirmation: false,
                         risk: "low".into(),
@@ -3840,6 +3947,8 @@ fn handle_tap_control_task(
                     let client = crate::tap::client::TapClient::new(api_addr, ui_token)?;
                     client.clear_flows()?;
                     Ok(McpTapControlOutput {
+                        instance_id: current.instance_id,
+                        diagnosis: current.diagnosis,
                         applied: true,
                         needs_confirmation: false,
                         risk: "low".into(),

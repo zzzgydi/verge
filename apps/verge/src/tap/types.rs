@@ -158,6 +158,8 @@ fn validate_host_entry(raw: &str, kind: &str) -> Result<(), AppError> {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TapRuntimeInjection {
+    /// Temporary captures require a match in every requested dimension.
+    pub diagnostic_intersection: bool,
     pub tap_proxy_port: u16,
     pub return_port: u16,
     pub config: TapCaptureConfig,
@@ -173,6 +175,11 @@ pub struct TapLogEntry {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TapSessionStatus {
+    /// Editors always use config. Live views can show an isolated scope without saving it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporary_config: Option<Box<TapCaptureConfig>>,
+    pub instance_id: Option<String>,
+    pub diagnosis: Option<TapDiagnosisStatus>,
     pub running: bool,
     pub paused: bool,
     pub binary_available: bool,
@@ -188,6 +195,12 @@ pub struct TapSessionStatus {
     pub pid: Option<u32>,
     pub last_error: Option<String>,
     pub config: TapCaptureConfig,
+}
+
+impl TapSessionStatus {
+    pub fn active_config(&self) -> &TapCaptureConfig {
+        self.temporary_config.as_deref().unwrap_or(&self.config)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -212,6 +225,8 @@ pub struct TapCoreUpdateResult {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum TapCommand {
+    TakeOver { instance_id: String },
+    StopInstance { instance_id: String },
     GetStatus,
     GetLogs,
     ClearLogs,
@@ -253,6 +268,7 @@ pub struct TapReadyMessage {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TapStatusResponse {
+    pub temporary_capture: bool,
     pub diagnostics: bool,
     pub running: bool,
     pub paused: bool,
@@ -634,4 +650,12 @@ where
 {
     let opt = Option::deserialize(deserializer)?;
     Ok(opt.unwrap_or_default())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TapDiagnosisStatus {
+    pub owner: String,
+    pub remaining_secs: u64,
+    pub max_remaining_secs: u64,
+    pub taken_over: bool,
 }

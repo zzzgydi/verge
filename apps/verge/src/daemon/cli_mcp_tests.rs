@@ -4920,8 +4920,10 @@ fn mcp_tap_scope_control_overrides_and_undo_roundtrip() {
             &event_tx,
             super::mcp::DaemonMcpTask::TapControl {
                 auth: auth_rw.clone(),
-                action: action.into(),
-                confirmed: false,
+                args: crate::mcp::backend::TapControlArgs {
+                    action: action.into(),
+                    ..Default::default()
+                },
                 reply: tx,
             },
         );

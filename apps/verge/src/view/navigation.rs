@@ -728,6 +728,17 @@ impl MainView {
                         )
                     })
                     .when(page == Page::Mitm && self.state.tap_status.running, |row| {
+                        let dot_color = if self
+                            .state
+                            .tap_status
+                            .diagnosis
+                            .as_ref()
+                            .is_some_and(|d| !d.taken_over)
+                        {
+                            cx.theme().warning
+                        } else {
+                            cx.theme().success
+                        };
                         row.child(
                             div()
                                 .debug_selector(|| "nav-mitm-live-dot".into())
@@ -736,7 +747,7 @@ impl MainView {
                                 .top(px(if collapsed { 8. } else { 15. }))
                                 .size(px(6.))
                                 .rounded_full()
-                                .bg(cx.theme().success),
+                                .bg(dot_color),
                         )
                     }),
             );

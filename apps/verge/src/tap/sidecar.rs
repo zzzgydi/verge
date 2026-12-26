@@ -42,7 +42,8 @@ const TAP_RELEASE_ALLOWED_HOSTS: [&str; 4] = [
 ];
 
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
-const STOP_TIMEOUT: Duration = Duration::from_secs(3);
+// tapd drains WebSockets (2s) before shutting down its API (6s) and store.
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_STDERR_BYTES: usize = 16 * 1024;
 const MAX_TAP_LOG_LINES: usize = 1000;
@@ -571,12 +572,12 @@ fn extract_zip_archive(archive: &Path, destination: &Path) -> Result<(), AppErro
             .creation_flags(CREATE_NO_WINDOW)
             .status()
     }
-        .map_err(|error| {
-            AppError::new(
-                ErrorCode::PlatformFailed,
-                format!("failed to invoke tar to extract zip archive: {error}"),
-            )
-        })?;
+    .map_err(|error| {
+        AppError::new(
+            ErrorCode::PlatformFailed,
+            format!("failed to invoke tar to extract zip archive: {error}"),
+        )
+    })?;
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     return Err(AppError::new(
         ErrorCode::PlatformFailed,
@@ -1066,6 +1067,16 @@ impl TapdProcess {
         return_port: u16,
         config: &TapCaptureConfig,
     ) -> Result<Self, AppError> {
+        Self::spawn_with_mode(binary, data_dir, return_port, config, false)
+    }
+
+    pub(crate) fn spawn_with_mode(
+        binary: &Path,
+        data_dir: &Path,
+        return_port: u16,
+        config: &TapCaptureConfig,
+        temporary: bool,
+    ) -> Result<Self, AppError> {
         config.validate()?;
         let normalized = config.normalized();
 
@@ -1111,6 +1122,9 @@ impl TapdProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        if temporary {
+            command.arg("--temporary-capture");
+        }
         if !normalized.bypass_hosts.is_empty() {
             command
                 .arg("--bypass")

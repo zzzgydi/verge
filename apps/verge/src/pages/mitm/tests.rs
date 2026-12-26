@@ -1715,3 +1715,167 @@ fn mitm_rules_save_disabled_on_failed_initial_load_and_legacy_daemon_guards_ipc(
         "Save button must become enabled and dispatch UpdateRules once rules load succeeds"
     );
 }
+
+#[test]
+fn diagnosis_helpers_format_duration_instance_id_and_scope_summary() {
+    use super::{format_diagnosis_scope_summary, format_lease_duration, short_instance_id};
+    use crate::i18n::Lang;
+
+    assert_eq!(format_lease_duration(0), "0s");
+    assert_eq!(format_lease_duration(45), "45s");
+    assert_eq!(format_lease_duration(60), "1m");
+    assert_eq!(format_lease_duration(125), "2m 05s");
+    assert_eq!(format_lease_duration(3600), "1h");
+    assert_eq!(format_lease_duration(3660), "1h 1m");
+
+    assert_eq!(short_instance_id("0123456789abcdef"), "01234567");
+    assert_eq!(short_instance_id("abcd"), "abcd");
+
+    let intersection = TapCaptureConfig {
+        scope_mode: TapScopeMode::Targeted,
+        domains: vec!["api.example.com".into()],
+        processes: vec!["curl".into()],
+        ..TapCaptureConfig::default()
+    };
+    assert_eq!(
+        format_diagnosis_scope_summary(Lang::En, &intersection, true),
+        "api.example.com ∩ curl"
+    );
+
+    let union = intersection;
+    assert_eq!(
+        format_diagnosis_scope_summary(Lang::En, &union, false),
+        "api.example.com · curl"
+    );
+
+    let many_domains = TapCaptureConfig {
+        scope_mode: TapScopeMode::Targeted,
+        domains: vec![
+            "a.dev".into(),
+            "b.dev".into(),
+            "c.dev".into(),
+            "d.dev".into(),
+        ],
+        ..TapCaptureConfig::default()
+    };
+    assert_eq!(
+        format_diagnosis_scope_summary(Lang::En, &many_domains, false),
+        "a.dev, b.dev, c.dev +1"
+    );
+
+    let all_http = TapCaptureConfig {
+        scope_mode: TapScopeMode::AllHttp,
+        ..TapCaptureConfig::default()
+    };
+    assert_eq!(
+        format_diagnosis_scope_summary(Lang::En, &all_http, false),
+        "All HTTP"
+    );
+}
+
+#[gpui_kit::test]
+fn mitm_diagnosis_banner_supports_take_over_and_stop_and_hides_take_over_after_takeover(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use std::{cell::RefCell, rc::Rc, sync::mpsc};
+
+    use gpui_kit::{AppContext as _, Modifiers, component::Root, px, size};
+
+    use crate::{
+        tap::{TapCommand, TapDiagnosisStatus, TapSessionStatus},
+        ui::{Page, UiRequest},
+        view::MainView,
+    };
+
+    cx.update(gpui_kit::init);
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder = Rc::new(RefCell::new(None));
+    let copy = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *copy.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1100.), px(720.)));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Mitm;
+            v.state.tap_status = TapSessionStatus {
+                running: true,
+                instance_id: Some("a1b2c3d4deadbeef".into()),
+                diagnosis: Some(TapDiagnosisStatus {
+                    owner: "Claude Code".into(),
+                    remaining_secs: 300,
+                    max_remaining_secs: 3600,
+                    taken_over: false,
+                }),
+                config: TapCaptureConfig {
+                    scope_mode: TapScopeMode::Targeted,
+                    domains: vec!["api.example.com".into()],
+                    processes: vec!["curl".into()],
+                    ..TapCaptureConfig::default()
+                },
+                ..TapSessionStatus::default()
+            };
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("mitm-diagnosis-banner").is_some());
+    assert!(cx.debug_bounds("mitm-diagnosis-badge").is_some());
+    let take_over_btn = cx
+        .debug_bounds("mitm-diagnosis-take-over")
+        .expect("take-over button must render during active diagnosis");
+    assert!(cx.debug_bounds("mitm-diagnosis-stop").is_some());
+
+    cx.simulate_click(take_over_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    let mut sent_take_over = false;
+    while let Ok(env) = rx.try_recv() {
+        if matches!(env.request, UiRequest::Tap(TapCommand::TakeOver { instance_id }) if instance_id == "a1b2c3d4deadbeef")
+        {
+            sent_take_over = true;
+        }
+    }
+    assert!(
+        sent_take_over,
+        "clicking Take Over must dispatch TapCommand::TakeOver"
+    );
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.tap_busy = false;
+            v.state.tap_status.diagnosis = Some(TapDiagnosisStatus {
+                owner: "Claude Code".into(),
+                remaining_secs: 0,
+                max_remaining_secs: 0,
+                taken_over: true,
+            });
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("mitm-diagnosis-banner").is_some());
+    assert!(
+        cx.debug_bounds("mitm-diagnosis-take-over").is_none(),
+        "take-over button must disappear once session is taken over"
+    );
+    let stop_btn = cx
+        .debug_bounds("mitm-diagnosis-stop")
+        .expect("stop button must remain available after take-over");
+    cx.simulate_click(stop_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    let mut sent_stop = false;
+    while let Ok(env) = rx.try_recv() {
+        if matches!(env.request, UiRequest::Tap(TapCommand::StopInstance { instance_id }) if instance_id == "a1b2c3d4deadbeef")
+        {
+            sent_stop = true;
+        }
+    }
+    assert!(sent_stop, "clicking Stop must dispatch TapCommand::Stop");
+}

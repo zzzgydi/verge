@@ -944,7 +944,7 @@ pub(crate) fn configure_windows_window_chrome(window: &Window, dark: bool) {
     {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         use windows_sys::Win32::Graphics::Dwm::{
-            DWMWCP_ROUND, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+            DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
             DwmSetWindowAttribute,
         };
 
@@ -1307,6 +1307,12 @@ fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
                     Some(Notification::info(tr(lang, "toast.tap_core_no_release")))
                 }
             },
+            Ok(TapCommandOutput::Status(_)) if matches!(request, TapCommand::TakeOver { .. }) => {
+                Some(Notification::success(tr(
+                    lang,
+                    "mitm.diagnosis.taken_over_toast",
+                )))
+            }
             Ok(_) => None,
             Err(error)
                 if !matches!(

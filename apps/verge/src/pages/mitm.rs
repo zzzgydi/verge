@@ -113,6 +113,7 @@ enum StreamMessage {
 pub struct MitmPageState {
     pub active_tab: MitmTab,
     active_session: Option<(String, String)>,
+    active_instance_id: Option<String>,
     session_gen: u64,
     stream_stop: Option<Arc<AtomicBool>>,
     stream_task: Option<Task<()>>,
@@ -128,6 +129,8 @@ pub struct MitmPageState {
     pub flow_kind: FlowKindFilter,
     pub flow_search: Entity<InputState>,
     pub selected_flow_id: Option<i64>,
+    pending_locate_flow_id: Option<i64>,
+    pub(super) pending_scroll_flow_id: Option<i64>,
     pub inspector_tab: InspectorTab,
     pub selected_detail: Option<TapFlowDetail>,
     pub detail_loading: bool,
@@ -296,6 +299,7 @@ impl MitmPageState {
         Self {
             active_tab: MitmTab::Flows,
             active_session: None,
+            active_instance_id: None,
             session_gen: 0,
             stream_stop: None,
             stream_task: None,
@@ -311,6 +315,8 @@ impl MitmPageState {
             flow_kind: FlowKindFilter::All,
             flow_search,
             selected_flow_id: None,
+            pending_locate_flow_id: None,
+            pending_scroll_flow_id: None,
             inspector_tab: InspectorTab::Overview,
             selected_detail: None,
             detail_loading: false,
@@ -473,7 +479,9 @@ impl MitmPageState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.sync_scope_form(&status.config, window, cx);
+        if status.diagnosis.is_none() {
+            self.sync_scope_form(&status.config, window, cx);
+        }
 
         if let Some(path) = exported_path
             && self.last_notified_export.as_deref() != Some(path)
@@ -495,13 +503,18 @@ impl MitmPageState {
         } else {
             None
         };
+        let next_instance = next_session
+            .as_ref()
+            .and_then(|_| status.instance_id.clone());
 
-        let session_changed = self.active_session != next_session;
+        let session_changed =
+            self.active_session != next_session || self.active_instance_id != next_instance;
         if session_changed {
             match next_session {
                 Some((api_addr, ui_token)) => {
                     self.paused_override = Some(status.paused);
                     self.start_stream(api_addr, ui_token, cx);
+                    self.active_instance_id = next_instance;
                 }
                 None => {
                     self.stop_stream(cx);
@@ -622,6 +635,8 @@ impl MitmPageState {
         self.capture_count = 0;
         self.flows.clear();
         self.selected_flow_id = None;
+        self.pending_locate_flow_id = None;
+        self.pending_scroll_flow_id = None;
         self.selected_detail = None;
         self.detail_loading = false;
         self.detail_error = None;
@@ -645,6 +660,7 @@ impl MitmPageState {
         }
         self.stream_task = None;
         self.active_session = None;
+        self.active_instance_id = None;
         self.stream_connected = false;
         self.stream_error = None;
         self.reset_session_state();
@@ -805,7 +821,9 @@ impl MitmPageState {
                 self.flows.clear();
                 tap::merge_flows(&mut self.flows, flows, MAX_FLOWS);
                 if let Some(id) = self.selected_flow_id {
-                    if self.flows.iter().any(|row| row.id == id) {
+                    if self.flows.iter().any(|row| row.id == id)
+                        || self.pending_locate_flow_id == Some(id)
+                    {
                         self.fetch_flow_detail(id, cx);
                     } else {
                         self.selected_flow_id = None;
@@ -949,6 +967,22 @@ impl MitmPageState {
         self.flows_ui.reset_body_caches();
     }
 
+    pub fn locate_flow(&mut self, flow_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if flow_id <= 0 {
+            return;
+        }
+        self.active_tab = MitmTab::Flows;
+        self.flow_kind = FlowKindFilter::All;
+        self.flows_ui.reset_filters_and_sort();
+        if !self.flow_search.read(cx).value().is_empty() {
+            self.flow_search
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.pending_locate_flow_id = Some(flow_id);
+        self.pending_scroll_flow_id = Some(flow_id);
+        self.select_flow(flow_id, cx);
+    }
+
     pub fn select_flow(&mut self, flow_id: i64, cx: &mut Context<Self>) {
         if self.selected_flow_id == Some(flow_id) && self.selected_detail.is_some() {
             return;
@@ -1010,7 +1044,9 @@ impl MitmPageState {
                     } else {
                         None
                     };
-                    let ws_page = if is_ws {
+                    let load_ws =
+                        is_ws || detail.summary.is_websocket || detail.summary.ws_frame_count > 0;
+                    let ws_page = if load_ws {
                         Some(client.get_ws_frames(flow_id, 0, WS_FRAMES_PAGE_LIMIT)?)
                     } else {
                         None
@@ -1022,6 +1058,9 @@ impl MitmPageState {
             let _ = this.update(cx, |state, cx| {
                 if state.detail_gen != expected_gen || state.selected_flow_id != Some(flow_id) {
                     return;
+                }
+                if state.pending_locate_flow_id == Some(flow_id) {
+                    state.pending_locate_flow_id = None;
                 }
                 state.detail_loading = false;
                 state.req_body_loading = false;
@@ -1610,6 +1649,10 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
         .min_h_0()
         .overflow_hidden()
         .child(render_topbar(view, hairline, cx))
+        .when_some(
+            render_diagnosis_banner(view, hairline, cx),
+            |col, banner| col.child(banner),
+        )
         .child(
             div()
                 .flex_1()
@@ -1806,12 +1849,248 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
         .into_any_element()
 }
 
+pub(crate) fn format_lease_duration(secs: u64) -> String {
+    if secs >= 3600 {
+        let hours = secs / 3600;
+        let minutes = (secs % 3600) / 60;
+        if minutes == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h {minutes}m")
+        }
+    } else if secs >= 60 {
+        let minutes = secs / 60;
+        let seconds = secs % 60;
+        if seconds == 0 {
+            format!("{minutes}m")
+        } else {
+            format!("{minutes}m {seconds:02}s")
+        }
+    } else {
+        format!("{secs}s")
+    }
+}
+
+pub(crate) fn short_instance_id(instance_id: &str) -> &str {
+    let end = instance_id
+        .char_indices()
+        .nth(8)
+        .map_or(instance_id.len(), |(idx, _)| idx);
+    &instance_id[..end]
+}
+
+fn format_target_list(entries: &[String]) -> String {
+    const MAX_SHOWN: usize = 3;
+    let shown: Vec<&str> = entries.iter().take(MAX_SHOWN).map(String::as_str).collect();
+    if entries.len() > MAX_SHOWN {
+        format!("{} +{}", shown.join(", "), entries.len() - MAX_SHOWN)
+    } else {
+        shown.join(", ")
+    }
+}
+
+pub(crate) fn format_diagnosis_scope_summary(
+    lang: Lang,
+    config: &TapCaptureConfig,
+    temporary: bool,
+) -> String {
+    match config.scope_mode {
+        TapScopeMode::AllHttp => tr(lang, "mitm.diagnosis.scope_all").to_owned(),
+        TapScopeMode::Targeted => {
+            let has_domains = !config.domains.is_empty();
+            let has_processes = !config.processes.is_empty();
+            match (has_domains, has_processes) {
+                (true, true) => {
+                    let domains = format_target_list(&config.domains);
+                    let processes = format_target_list(&config.processes);
+                    if temporary {
+                        i18n::fmt(
+                            lang,
+                            "mitm.diagnosis.scope_intersection",
+                            &[("domains", &domains), ("processes", &processes)],
+                        )
+                    } else {
+                        format!("{domains} · {processes}")
+                    }
+                }
+                (true, false) => format_target_list(&config.domains),
+                (false, true) => format_target_list(&config.processes),
+                (false, false) => tr(lang, "mitm.idle.scope_empty").to_owned(),
+            }
+        }
+    }
+}
+
+fn render_diagnosis_banner(
+    view: &MainView,
+    hairline: Hsla,
+    cx: &mut Context<MainView>,
+) -> Option<AnyElement> {
+    let tap_status = &view.state.tap_status;
+    if !tap_status.running {
+        return None;
+    }
+    let diagnosis = tap_status.diagnosis.as_ref()?;
+    let instance_id = tap_status.instance_id.clone()?;
+    let takeover_id = instance_id.clone();
+    let lang = view.lang();
+    let dark = cx.theme().is_dark();
+    let busy = view.state.tap_busy;
+    let mono = cx.theme().mono_font_family.clone();
+
+    let owner = if diagnosis.owner.trim().is_empty() {
+        tr(lang, "common.unknown")
+    } else {
+        diagnosis.owner.as_str()
+    };
+    let accent = if diagnosis.taken_over {
+        cx.theme().chart_2
+    } else {
+        cx.theme().warning
+    };
+    let badge_label = tr(
+        lang,
+        if diagnosis.taken_over {
+            "mitm.diagnosis.taken_over_badge"
+        } else {
+            "mitm.diagnosis.badge"
+        },
+    );
+    let meta_text = if diagnosis.taken_over {
+        i18n::fmt(lang, "mitm.diagnosis.taken_over_meta", &[("owner", owner)])
+    } else {
+        let remaining = format_lease_duration(diagnosis.remaining_secs);
+        let max_remaining = format_lease_duration(diagnosis.max_remaining_secs);
+        i18n::fmt(
+            lang,
+            "mitm.diagnosis.active_meta",
+            &[
+                ("owner", owner),
+                ("remaining", &remaining),
+                ("max", &max_remaining),
+            ],
+        )
+    };
+    let scope_summary = format_diagnosis_scope_summary(
+        lang,
+        tap_status.active_config(),
+        tap_status.diagnosis.is_some(),
+    );
+    let instance_tag = tap_status
+        .instance_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("[{}]", short_instance_id(id)));
+
+    Some(
+        h_flex()
+            .id("mitm-diagnosis-banner")
+            .debug_selector(|| "mitm-diagnosis-banner".into())
+            .w_full()
+            .flex_shrink_0()
+            .px(px(metrics::PAGE_INSET))
+            .py(px(8.))
+            .gap_3()
+            .items_center()
+            .justify_between()
+            .bg(accent.opacity(if dark { 0.12 } else { 0.08 }))
+            .border_b_1()
+            .border_color(hairline)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        semantic_pill(badge_label, accent, cx)
+                            .debug_selector(|| "mitm-diagnosis-badge".into()),
+                    )
+                    .when_some(instance_tag, |row, tag| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(cx.theme().muted)
+                                .border_1()
+                                .border_color(cx.theme().border.opacity(0.7))
+                                .font_family(mono.clone())
+                                .text_size(px(10.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(tag),
+                        )
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(cx.theme().foreground)
+                            .child(meta_text),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(cx.theme().muted)
+                            .border_1()
+                            .border_color(cx.theme().border.opacity(0.6))
+                            .font_family(mono)
+                            .text_size(px(10.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(scope_summary),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1p5()
+                    .when(!diagnosis.taken_over, |actions| {
+                        actions.child(
+                            Button::new("mitm-diagnosis-take-over")
+                                .debug_selector(|| "mitm-diagnosis-take-over".into())
+                                .xsmall()
+                                .outline()
+                                .disabled(busy)
+                                .when(!busy, |btn| btn.cursor_pointer())
+                                .label(tr(lang, "mitm.diagnosis.take_over"))
+                                .tooltip(tr(lang, "mitm.diagnosis.take_over_tooltip"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.dispatch(UiAction::TakeOverTap(takeover_id.clone()), cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("mitm-diagnosis-stop")
+                            .debug_selector(|| "mitm-diagnosis-stop".into())
+                            .xsmall()
+                            .danger()
+                            .disabled(busy)
+                            .when(!busy, |btn| btn.cursor_pointer())
+                            .icon(IconName::Square)
+                            .label(tr(lang, "mitm.action.stop_short"))
+                            .tooltip(tr(lang, "mitm.action.stop"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.dispatch(UiAction::StopTapInstance(instance_id.clone()), cx);
+                            })),
+                    ),
+            )
+            .into_any_element(),
+    )
+}
+
 fn render_stopped_flows(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     let lang = view.lang();
     let dark = cx.theme().is_dark();
     let tap_status = &view.state.tap_status;
     let busy = view.state.tap_busy;
-    let config = &tap_status.config;
+    let config = tap_status.active_config();
 
     let scope_summary = match config.scope_mode {
         TapScopeMode::Targeted => {

@@ -768,6 +768,14 @@ impl McpSharedState {
     }
 
     pub fn revalidate_write(&self, auth: &AuthContext) -> Result<(), AppError> {
+        self.revalidate_scope(auth, MCP_SCOPE_WRITE)
+    }
+
+    pub fn revalidate_read(&self, auth: &AuthContext) -> Result<(), AppError> {
+        self.revalidate_scope(auth, MCP_SCOPE_READ)
+    }
+
+    fn revalidate_scope(&self, auth: &AuthContext, required_scope: &str) -> Result<(), AppError> {
         let now = Self::now_unix();
         let inner = self.inner.lock().unwrap();
         let settings = inner.store.settings();
@@ -777,10 +785,10 @@ impl McpSharedState {
         {
             return Err(AppError::new(
                 ErrorCode::PermissionDenied,
-                "MCP server was disabled, stopped, or restarted since this write request began",
+                "MCP server was disabled, stopped, or restarted since this request began",
             ));
         }
-        if settings.access_mode != McpAccessMode::ReadWrite {
+        if required_scope == MCP_SCOPE_WRITE && settings.access_mode != McpAccessMode::ReadWrite {
             return Err(AppError::new(
                 ErrorCode::PermissionDenied,
                 "Verge MCP is currently in read-only mode; enable ReadWrite access in Verge Settings to run write tools.",
@@ -817,10 +825,12 @@ impl McpSharedState {
                         "OAuth authorization is no longer valid",
                     ));
                 }
-                if !stored.scopes.iter().any(|scope| scope == MCP_SCOPE_WRITE) {
+                if !stored.scopes.iter().any(|scope| scope == required_scope) {
                     return Err(AppError::new(
                         ErrorCode::PermissionDenied,
-                        "Insufficient OAuth scope: verge:write is required for this tool.",
+                        format!(
+                            "Insufficient OAuth scope: {required_scope} is required for this tool."
+                        ),
                     ));
                 }
             }

@@ -32,6 +32,15 @@ pub(super) fn inject(root: &mut Mapping, injection: &TapRuntimeInjection) -> Res
     }
 
     let config = injection.config.normalized();
+    if injection.diagnostic_intersection
+        && (config.scope_mode != TapScopeMode::Targeted
+            || (config.domains.is_empty() && config.processes.is_empty()))
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "Temporary capture requires a non-empty targeted scope",
+        ));
+    }
 
     for key in ["proxies", "proxy-groups"] {
         if let Some(items) = root.get_mut(key).and_then(Value::as_sequence_mut) {
@@ -112,59 +121,93 @@ pub(super) fn inject(root: &mut Mapping, injection: &TapRuntimeInjection) -> Res
         )));
     }
 
-    match config.scope_mode {
-        TapScopeMode::Targeted => {
-            if config.block_quic {
+    if injection.diagnostic_intersection {
+        let domain_clauses: Vec<String> = config
+            .domains
+            .iter()
+            .map(|domain| domain_clause(domain))
+            .collect();
+        let process_clauses: Vec<String> = config
+            .processes
+            .iter()
+            .map(|process| process_clause(process))
+            .collect();
+
+        let mut target_clauses = Vec::with_capacity(3);
+        if let Some(domains_clause) = build_any_clause(&domain_clauses) {
+            target_clauses.push(domains_clause);
+        }
+        if let Some(processes_clause) = build_any_clause(&process_clauses) {
+            target_clauses.push(processes_clause);
+        }
+        if let Some(bypass) = build_bypass_not(&config.bypass_hosts) {
+            target_clauses.push(bypass);
+        }
+
+        let targets = target_clauses.join(",");
+        if config.block_quic {
+            rules.push(Value::String(format!(
+                "AND,({not_return},(NETWORK,udp),(DST-PORT,443),{not_loopback},{targets}),REJECT"
+            )));
+        }
+        rules.push(Value::String(format!(
+            "AND,({not_return},(NETWORK,tcp),{not_loopback},{targets}),{TAP_PROXY_NAME}"
+        )));
+    } else {
+        match config.scope_mode {
+            TapScopeMode::Targeted => {
+                if config.block_quic {
+                    for domain in &config.domains {
+                        let clause = domain_clause(domain);
+                        rules.push(Value::String(format!(
+                            "AND,({not_return},(NETWORK,udp),(DST-PORT,443),{clause}),REJECT"
+                        )));
+                    }
+                    for process in &config.processes {
+                        rules.push(Value::String(format!(
+                            "AND,({not_return},(NETWORK,udp),(DST-PORT,443),(PROCESS-NAME,{process})),REJECT"
+                        )));
+                    }
+                }
                 for domain in &config.domains {
                     let clause = domain_clause(domain);
                     rules.push(Value::String(format!(
-                        "AND,({not_return},(NETWORK,udp),(DST-PORT,443),{clause}),REJECT"
+                        "AND,({not_return},(NETWORK,tcp),{not_loopback},{clause}),{TAP_PROXY_NAME}"
                     )));
                 }
                 for process in &config.processes {
                     rules.push(Value::String(format!(
-                        "AND,({not_return},(NETWORK,udp),(DST-PORT,443),(PROCESS-NAME,{process})),REJECT"
+                        "AND,({not_return},(NETWORK,tcp),{not_loopback},(PROCESS-NAME,{process})),{TAP_PROXY_NAME}"
                     )));
                 }
             }
-            for domain in &config.domains {
-                let clause = domain_clause(domain);
-                rules.push(Value::String(format!(
-                    "AND,({not_return},(NETWORK,tcp),{not_loopback},{clause}),{TAP_PROXY_NAME}"
-                )));
-            }
-            for process in &config.processes {
-                rules.push(Value::String(format!(
-                    "AND,({not_return},(NETWORK,tcp),{not_loopback},(PROCESS-NAME,{process})),{TAP_PROXY_NAME}"
-                )));
-            }
-        }
-        TapScopeMode::AllHttp => {
-            let bypass_not = build_bypass_not(&config.bypass_hosts);
-            if config.block_quic {
-                let quic_rule = match bypass_not.as_deref() {
+            TapScopeMode::AllHttp => {
+                let bypass_not = build_bypass_not(&config.bypass_hosts);
+                if config.block_quic {
+                    let quic_rule = match bypass_not.as_deref() {
+                        Some(bypass) => format!(
+                            "AND,({not_return},(NETWORK,udp),(DST-PORT,443),{not_loopback},{bypass}),REJECT"
+                        ),
+                        None => format!(
+                            "AND,({not_return},(NETWORK,udp),(DST-PORT,443),{not_loopback}),REJECT"
+                        ),
+                    };
+                    rules.push(Value::String(quic_rule));
+                }
+                // Restrict AllHttp Mihomo capture to TLS ports (443, 8443): Mihomo dials
+                // `type: http` outbounds via `CONNECT`, and `verge-tapd`'s CONNECT handler expects
+                // an immediate TLS handshake (plaintext HTTP on 80/8080 inside CONNECT fails TLS).
+                let ports = wrap_or(&["(DST-PORT,443)".to_owned(), "(DST-PORT,8443)".to_owned()]);
+                let capture_rule = match bypass_not.as_deref() {
                     Some(bypass) => format!(
-                        "AND,({not_return},(NETWORK,udp),(DST-PORT,443),{not_loopback},{bypass}),REJECT"
+                        "AND,({not_return},(NETWORK,tcp),{ports},{not_loopback},{bypass}),{TAP_PROXY_NAME}"
                     ),
                     None => format!(
-                        "AND,({not_return},(NETWORK,udp),(DST-PORT,443),{not_loopback}),REJECT"
+                        "AND,({not_return},(NETWORK,tcp),{ports},{not_loopback}),{TAP_PROXY_NAME}"
                     ),
                 };
-                rules.push(Value::String(quic_rule));
+                rules.push(Value::String(capture_rule));
             }
-            // Restrict AllHttp Mihomo capture to TLS ports (443, 8443): Mihomo dials
-            // `type: http` outbounds via `CONNECT`, and `verge-tapd`'s CONNECT handler expects
-            // an immediate TLS handshake (plaintext HTTP on 80/8080 inside CONNECT fails TLS).
-            let ports = wrap_or(&["(DST-PORT,443)".to_owned(), "(DST-PORT,8443)".to_owned()]);
-            let capture_rule = match bypass_not.as_deref() {
-                Some(bypass) => format!(
-                    "AND,({not_return},(NETWORK,tcp),{ports},{not_loopback},{bypass}),{TAP_PROXY_NAME}"
-                ),
-                None => format!(
-                    "AND,({not_return},(NETWORK,tcp),{ports},{not_loopback}),{TAP_PROXY_NAME}"
-                ),
-            };
-            rules.push(Value::String(capture_rule));
         }
     }
 
@@ -194,6 +237,10 @@ fn domain_clause(pattern: &str) -> String {
     }
 }
 
+fn process_clause(process: &str) -> String {
+    format!("(PROCESS-NAME,{process})")
+}
+
 fn wrap_not(clause: &str) -> String {
     format!("(NOT,({clause}))")
 }
@@ -202,15 +249,20 @@ fn wrap_or(clauses: &[String]) -> String {
     format!("(OR,({}))", clauses.join(","))
 }
 
-fn build_bypass_not(bypass_hosts: &[String]) -> Option<String> {
-    match bypass_hosts {
+fn build_any_clause(clauses: &[String]) -> Option<String> {
+    match clauses {
         [] => None,
-        [single] => Some(wrap_not(&domain_clause(single))),
-        many => {
-            let clauses: Vec<String> = many.iter().map(|host| domain_clause(host)).collect();
-            Some(wrap_not(&wrap_or(&clauses)))
-        }
+        [single] => Some(single.clone()),
+        many => Some(wrap_or(many)),
     }
+}
+
+fn build_bypass_not(bypass_hosts: &[String]) -> Option<String> {
+    let clauses: Vec<String> = bypass_hosts
+        .iter()
+        .map(|host| domain_clause(host))
+        .collect();
+    build_any_clause(&clauses).map(|clause| wrap_not(&clause))
 }
 
 fn sequence<'a>(root: &'a mut Mapping, key: &str) -> Result<&'a mut Vec<Value>, AppError> {
@@ -273,6 +325,7 @@ rules:
     fn targeted_mode_injects_listener_proxy_exclusions_and_quic_rules() {
         let mut root = base_root();
         let injection = TapRuntimeInjection {
+            diagnostic_intersection: false,
             tap_proxy_port: 18787,
             return_port: 18788,
             config: TapCaptureConfig {
@@ -362,6 +415,7 @@ rules:
         inject(
             &mut no_bypass,
             &TapRuntimeInjection {
+                diagnostic_intersection: false,
                 tap_proxy_port: 19001,
                 return_port: 19002,
                 config: TapCaptureConfig {
@@ -385,6 +439,7 @@ rules:
         inject(
             &mut single_bypass,
             &TapRuntimeInjection {
+                diagnostic_intersection: false,
                 tap_proxy_port: 19001,
                 return_port: 19002,
                 config: TapCaptureConfig {
@@ -409,6 +464,7 @@ rules:
         inject(
             &mut multi_bypass,
             &TapRuntimeInjection {
+                diagnostic_intersection: false,
                 tap_proxy_port: 19001,
                 return_port: 19002,
                 config: TapCaptureConfig {
@@ -433,6 +489,7 @@ rules:
     #[test]
     fn detects_proxy_group_and_listener_name_conflicts() {
         let injection = TapRuntimeInjection {
+            diagnostic_intersection: false,
             tap_proxy_port: 18001,
             return_port: 18002,
             config: TapCaptureConfig::default(),
@@ -506,6 +563,7 @@ listeners:
             let err = inject(
                 &mut root,
                 &TapRuntimeInjection {
+                    diagnostic_intersection: false,
                     tap_proxy_port: 18001,
                     return_port: 18002,
                     config: TapCaptureConfig {
@@ -552,6 +610,7 @@ rules:
         inject(
             &mut root,
             &TapRuntimeInjection {
+                diagnostic_intersection: false,
                 tap_proxy_port: 18001,
                 return_port: 18002,
                 config: TapCaptureConfig::default(),
@@ -578,6 +637,7 @@ rules:
     fn direct_upstream_mode_keeps_return_listener_and_prepends_in_name_direct_rule() {
         let mut root = base_root();
         let injection = TapRuntimeInjection {
+            diagnostic_intersection: false,
             tap_proxy_port: 18787,
             return_port: 18788,
             config: TapCaptureConfig {
@@ -636,6 +696,7 @@ rules:
         inject(
             &mut all_http_root,
             &TapRuntimeInjection {
+                diagnostic_intersection: false,
                 tap_proxy_port: 18787,
                 return_port: 18788,
                 config: TapCaptureConfig {
@@ -665,6 +726,7 @@ rules:
         let err = inject(
             &mut root,
             &TapRuntimeInjection {
+                diagnostic_intersection: false,
                 tap_proxy_port: 18787,
                 return_port: 0,
                 config: TapCaptureConfig::default(),
@@ -676,6 +738,7 @@ rules:
         let err = inject(
             &mut root,
             &TapRuntimeInjection {
+                diagnostic_intersection: false,
                 tap_proxy_port: 18787,
                 return_port: 18787,
                 config: TapCaptureConfig {
@@ -686,5 +749,210 @@ rules:
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn diagnostic_intersection_routes_single_and_multi_domain_process_intersection() {
+        let mut single = base_root();
+        inject(
+            &mut single,
+            &TapRuntimeInjection {
+                diagnostic_intersection: true,
+                tap_proxy_port: 18787,
+                return_port: 18788,
+                config: TapCaptureConfig {
+                    scope_mode: TapScopeMode::Targeted,
+                    upstream_mode: TapUpstreamMode::MihomoLoopback,
+                    domains: vec!["api.openai.com".into()],
+                    processes: vec!["curl".into()],
+                    block_quic: true,
+                    ..TapCaptureConfig::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rule_strings(&single),
+            vec![
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,udp),(DST-PORT,443),(NOT,((IP-CIDR,127.0.0.0/8,no-resolve))),(NOT,((IP-CIDR6,::1/128,no-resolve))),(DOMAIN,api.openai.com),(PROCESS-NAME,curl)),REJECT",
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,tcp),(NOT,((IP-CIDR,127.0.0.0/8,no-resolve))),(NOT,((IP-CIDR6,::1/128,no-resolve))),(DOMAIN,api.openai.com),(PROCESS-NAME,curl)),Verge-Tap",
+                "MATCH,Auto",
+            ]
+        );
+
+        let mut multi = base_root();
+        inject(
+            &mut multi,
+            &TapRuntimeInjection {
+                diagnostic_intersection: true,
+                tap_proxy_port: 18787,
+                return_port: 18788,
+                config: TapCaptureConfig {
+                    scope_mode: TapScopeMode::Targeted,
+                    upstream_mode: TapUpstreamMode::Direct,
+                    domains: vec![
+                        "  *.example.com  ".into(),
+                        ".internal.dev".into(),
+                        "api.openai.com".into(),
+                        "api.openai.com".into(),
+                        "   ".into(),
+                    ],
+                    processes: vec!["curl".into(), "Google Chrome".into(), "curl".into()],
+                    bypass_hosts: vec!["bank.example.com".into(), "*.apple.com".into()],
+                    block_quic: true,
+                    ..TapCaptureConfig::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rule_strings(&multi),
+            vec![
+                "IN-NAME,verge-tap-return,DIRECT",
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,udp),(DST-PORT,443),(NOT,((IP-CIDR,127.0.0.0/8,no-resolve))),(NOT,((IP-CIDR6,::1/128,no-resolve))),(OR,((DOMAIN-SUFFIX,example.com),(DOMAIN-SUFFIX,internal.dev),(DOMAIN,api.openai.com))),(OR,((PROCESS-NAME,curl),(PROCESS-NAME,Google Chrome))),(NOT,((OR,((DOMAIN,bank.example.com),(DOMAIN-SUFFIX,apple.com)))))),REJECT",
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,tcp),(NOT,((IP-CIDR,127.0.0.0/8,no-resolve))),(NOT,((IP-CIDR6,::1/128,no-resolve))),(OR,((DOMAIN-SUFFIX,example.com),(DOMAIN-SUFFIX,internal.dev),(DOMAIN,api.openai.com))),(OR,((PROCESS-NAME,curl),(PROCESS-NAME,Google Chrome))),(NOT,((OR,((DOMAIN,bank.example.com),(DOMAIN-SUFFIX,apple.com)))))),Verge-Tap",
+                "MATCH,Auto",
+            ]
+        );
+    }
+
+    #[test]
+    fn diagnostic_intersection_supports_single_dimension_domain_or_process_only() {
+        let mut domain_only = base_root();
+        inject(
+            &mut domain_only,
+            &TapRuntimeInjection {
+                diagnostic_intersection: true,
+                tap_proxy_port: 18787,
+                return_port: 18788,
+                config: TapCaptureConfig {
+                    scope_mode: TapScopeMode::Targeted,
+                    domains: vec!["*.example.com".into()],
+                    processes: vec![],
+                    block_quic: false,
+                    ..TapCaptureConfig::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rule_strings(&domain_only),
+            vec![
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,tcp),(NOT,((IP-CIDR,127.0.0.0/8,no-resolve))),(NOT,((IP-CIDR6,::1/128,no-resolve))),(DOMAIN-SUFFIX,example.com)),Verge-Tap",
+                "MATCH,Auto",
+            ]
+        );
+
+        let mut process_only = base_root();
+        inject(
+            &mut process_only,
+            &TapRuntimeInjection {
+                diagnostic_intersection: true,
+                tap_proxy_port: 18787,
+                return_port: 18788,
+                config: TapCaptureConfig {
+                    scope_mode: TapScopeMode::Targeted,
+                    domains: vec![],
+                    processes: vec!["curl".into(), "node".into()],
+                    block_quic: true,
+                    ..TapCaptureConfig::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rule_strings(&process_only),
+            vec![
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,udp),(DST-PORT,443),(NOT,((IP-CIDR,127.0.0.0/8,no-resolve))),(NOT,((IP-CIDR6,::1/128,no-resolve))),(OR,((PROCESS-NAME,curl),(PROCESS-NAME,node)))),REJECT",
+                "AND,((NOT,((IN-NAME,verge-tap-return))),(NETWORK,tcp),(NOT,((IP-CIDR,127.0.0.0/8,no-resolve))),(NOT,((IP-CIDR6,::1/128,no-resolve))),(OR,((PROCESS-NAME,curl),(PROCESS-NAME,node)))),Verge-Tap",
+                "MATCH,Auto",
+            ]
+        );
+    }
+
+    #[test]
+    fn diagnostic_intersection_rejects_broadening_or_empty_configs_without_mutating() {
+        for bad_config in [
+            TapCaptureConfig {
+                scope_mode: TapScopeMode::AllHttp,
+                domains: vec!["api.example.com".into()],
+                processes: vec!["curl".into()],
+                ..TapCaptureConfig::default()
+            },
+            TapCaptureConfig {
+                scope_mode: TapScopeMode::Targeted,
+                domains: vec![],
+                processes: vec![],
+                ..TapCaptureConfig::default()
+            },
+            TapCaptureConfig {
+                scope_mode: TapScopeMode::Targeted,
+                domains: vec!["   ".into()],
+                processes: vec!["\t".into()],
+                ..TapCaptureConfig::default()
+            },
+        ] {
+            let mut root = base_root();
+            let before = root.clone();
+            let err = inject(
+                &mut root,
+                &TapRuntimeInjection {
+                    diagnostic_intersection: true,
+                    tap_proxy_port: 18787,
+                    return_port: 18788,
+                    config: bad_config,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput);
+            assert_eq!(root, before);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires VERGE_TEST_MIHOMO_PATH"]
+    fn live_tap_diagnostic_rules_parse_in_mihomo() {
+        let binary = std::env::var_os("VERGE_TEST_MIHOMO_PATH").unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "verge-tap-parse-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let mut root: Mapping =
+            serde_yaml::from_str("mode: rule\nrules: ['MATCH,DIRECT']\n").unwrap();
+        inject(
+            &mut root,
+            &TapRuntimeInjection {
+                diagnostic_intersection: true,
+                tap_proxy_port: 18787,
+                return_port: 18788,
+                config: TapCaptureConfig {
+                    domains: vec!["api.example.com".into(), "*.example.net".into()],
+                    processes: vec!["curl".into(), "test-client".into()],
+                    bypass_hosts: vec![".private.example.net".into()],
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+        let yaml = dir.join("config.yaml");
+        std::fs::write(&yaml, serde_yaml::to_string(&root).unwrap()).unwrap();
+        let result = std::process::Command::new(binary)
+            .arg("-t")
+            .arg("-d")
+            .arg(&dir)
+            .arg("-f")
+            .arg(&yaml)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(
+            result.status.success(),
+            "Mihomo rejected the generated rules: {result:?}"
+        );
     }
 }

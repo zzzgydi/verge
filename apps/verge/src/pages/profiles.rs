@@ -2397,7 +2397,7 @@ pub(crate) fn format_tailscale_inject_dsl(
 }
 
 pub(crate) fn format_tap_inject_dsl(status: &TapSessionStatus) -> Vec<SystemInjectDslLine> {
-    let config = status.config.normalized();
+    let config = status.active_config().normalized();
     let mut lines = Vec::new();
     let proxy_endpoint = status
         .proxy_addr
@@ -2448,7 +2448,7 @@ fn render_inline_system_inject(
 
     let tap_status = &view.state.tap_status;
     let tap_running = tap_status.running;
-    let tap_config = tap_status.config.normalized();
+    let tap_config = tap_status.active_config().normalized();
     let tap_configured = tap_config.scope_mode == TapScopeMode::AllHttp
         || !tap_config.domains.is_empty()
         || !tap_config.processes.is_empty();

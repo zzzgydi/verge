@@ -491,6 +491,8 @@ const MAX_TAP_FLOWS_LIMIT: usize = 100;
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct TapListFlowsArgs {
+    /// From tap_status. Required for temporary captures.
+    instance_id: Option<String>,
     /// Maximum number of flows to return (default 50, range 1..=100).
     limit: Option<usize>,
     /// Pagination cursor from a previous `next_cursor`.
@@ -504,6 +506,8 @@ struct TapListFlowsArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct TapGetFlowArgs {
+    /// From tap_status. Required for temporary captures.
+    instance_id: Option<String>,
     /// Flow ID returned by `tap_list_flows` or `tap_search_flows`.
     id: i64,
 }
@@ -511,6 +515,8 @@ struct TapGetFlowArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct TapSearchFlowsArgs {
+    /// From tap_status. Required for temporary captures.
+    instance_id: Option<String>,
     /// Non-empty host substring to match against captured flows.
     host: String,
     /// Maximum number of flows to return (default 50, range 1..=100).
@@ -546,14 +552,7 @@ struct TapUpdateScopeArgs {
     confirmed: Option<bool>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct TapControlArgs {
-    /// Lifecycle or session action: `"start"`, `"stop"`, `"pause"`, `"resume"`, or `"clear_flows"`.
-    action: String,
-    /// Must be `true` for `"start"` or `"stop"` actions.
-    confirmed: Option<bool>,
-}
+use super::backend::TapControlArgs;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -966,7 +965,7 @@ fn build_tools() -> Vec<Tool> {
         .annotate(write_annotations("MitM Update Scope", false, true, false)),
         Tool::new(
             "tap_control",
-            "Control MitM capture session (`action`: \"start\" | \"stop\" | \"pause\" | \"resume\" | \"clear_flows\"). `\"start\"` and `\"stop\"` reload Mihomo and require `confirmed: true`; `\"pause\"`, `\"resume\"`, and `\"clear_flows\"` execute directly.",
+            "For an isolated temporary capture, start with explicit domains and/or processes and ttl_secs (1..900). Use the returned instance_id for reads and controls. Renew with a new window from now (up to 900s, one hour total). Control MitM capture session (`action`: \"start\" | \"renew\" | \"stop\" | \"pause\" | \"resume\" | \"clear_flows\"). `\"start\"` and `\"stop\"` reload Mihomo and require `confirmed: true`; `\"pause\"`, `\"resume\"`, and `\"clear_flows\"` execute directly.",
             schema_for_type::<TapControlArgs>(),
         )
         .with_output_schema::<McpTapControlOutput>()
@@ -1485,6 +1484,25 @@ impl ServerHandler for VergeMcpHandler {
 }
 
 impl VergeMcpHandler {
+    // Bind reads to the process on both sides of the await. Expiry, a restart
+    // or user takeover during a long wait must invalidate its result.
+    async fn scoped_tap_read<T>(
+        &self,
+        auth: &AuthContext,
+        expected: Option<String>,
+        read: impl FnOnce() -> super::backend::BoxFutureResult<T>,
+    ) -> Result<(T, String), AppError> {
+        let instance = self
+            .backend
+            .tap_read_instance(auth.clone(), expected)
+            .await?;
+        let result = read().await?;
+        self.backend
+            .tap_read_instance(auth.clone(), Some(instance.clone()))
+            .await?;
+        Ok((result, instance))
+    }
+
     async fn execute_tool(
         &self,
         name: &str,
@@ -2038,10 +2056,13 @@ impl VergeMcpHandler {
                     .filter(|value| !value.is_empty());
                 let kind = validate_tap_kind(parsed.kind)?;
                 let has_filter = host.is_some() || kind.is_some();
-                let out = self
-                    .backend
-                    .tap_list_flows(limit, parsed.cursor, host, kind)
+                let (out, _) = self
+                    .scoped_tap_read(auth, parsed.instance_id.clone(), || {
+                        self.backend
+                            .tap_list_flows(limit, parsed.cursor, host, kind)
+                    })
                     .await?;
+
                 let count = out.flows.len();
                 let summary = if has_filter {
                     format!("Listed {count} MitM flows (filtered)")
@@ -2056,7 +2077,12 @@ impl VergeMcpHandler {
                     .flow_id
                     .map(|id| format!(" #{id}"))
                     .unwrap_or_default();
-                let out = self.backend.tap_wait_events(parsed).await?;
+                let (out, _) = self
+                    .scoped_tap_read(auth, parsed.instance_id.clone(), || {
+                        self.backend.tap_wait_events(parsed)
+                    })
+                    .await?;
+
                 Ok((
                     to_json_value(out)?,
                     format!("Waited for MitM progress{target}"),
@@ -2070,8 +2096,13 @@ impl VergeMcpHandler {
                         "flow id must be a positive integer",
                     ));
                 }
-                let out = self.backend.tap_get_flow(parsed.id).await?;
-                let summary = format!("Loaded MitM flow #{}", out.id);
+                let (out, instance) = self
+                    .scoped_tap_read(auth, parsed.instance_id.clone(), || {
+                        self.backend.tap_get_flow(parsed.id)
+                    })
+                    .await?;
+
+                let summary = format!("MitM[{instance}] flow #{} metadata", out.id);
                 Ok((to_json_value(out)?, summary))
             }
             "tap_search_flows" => {
@@ -2085,10 +2116,12 @@ impl VergeMcpHandler {
                 }
                 let limit = validate_tap_limit(parsed.limit)?;
                 validate_tap_cursor(parsed.cursor)?;
-                let out = self
-                    .backend
-                    .tap_search_flows(host, limit, parsed.cursor)
+                let (out, _) = self
+                    .scoped_tap_read(auth, parsed.instance_id.clone(), || {
+                        self.backend.tap_search_flows(host, limit, parsed.cursor)
+                    })
                     .await?;
+
                 let count = out.flows.len();
                 Ok((
                     to_json_value(out)?,
@@ -2124,28 +2157,30 @@ impl VergeMcpHandler {
                 Ok((to_json_value(out)?, summary))
             }
             "tap_control" => {
-                let parsed: TapControlArgs = parse_args(args)?;
-                let action = validate_tap_control_action(&parsed.action)?;
-                let confirmed = parsed.confirmed.unwrap_or(false);
-                let out = self
-                    .backend
-                    .tap_control(auth.clone(), action, confirmed)
-                    .await?;
+                let mut parsed: TapControlArgs = parse_args(args)?;
+                parsed.action = validate_tap_control_action(&parsed.action)?;
+                parsed.validate()?;
+                let out = self.backend.tap_control(auth.clone(), parsed).await?;
                 let summary = out.summary.clone();
                 Ok((to_json_value(out)?, summary))
             }
             "tap_inspect_flow" => {
                 let mut parsed: super::backend::TapInspectFlowArgs = parse_args(args)?;
                 parsed.normalize()?;
-                let summary = format!(
-                    "Inspected MitM flow #{} ({})",
-                    parsed.id,
-                    parsed.parts().join(", ")
-                );
-                let out = self.backend.tap_inspect_flow(parsed).await?;
+                let summary = format!("({})", parsed.parts().join(", "));
+                let (out, instance) = self
+                    .scoped_tap_read(auth, parsed.instance_id.clone(), || {
+                        self.backend.tap_inspect_flow(parsed)
+                    })
+                    .await?;
+
                 let payload = to_json_value(out)?;
                 let bytes = payload.to_string().len();
-                Ok((payload, format!("{summary}, {bytes} bytes")))
+                let audit = format!(
+                    "MitM[{instance}] flow #{} {summary}, {bytes} bytes",
+                    payload["id"]
+                );
+                Ok((payload, audit))
             }
             "tap_get_rules" => {
                 let options: TapGetRulesArgs = parse_args(args)?;
@@ -2253,10 +2288,10 @@ fn validate_tap_kind(kind: Option<String>) -> Result<Option<String>, AppError> {
 fn validate_tap_control_action(raw: &str) -> Result<String, AppError> {
     let normalized = raw.trim().to_ascii_lowercase();
     match normalized.as_str() {
-        "start" | "stop" | "pause" | "resume" | "clear_flows" => Ok(normalized),
+        "start" | "renew" | "stop" | "pause" | "resume" | "clear_flows" => Ok(normalized),
         _ => Err(AppError::new(
             ErrorCode::InvalidInput,
-            "action must be one of: start, stop, pause, resume, clear_flows",
+            "action must be one of: start, renew, stop, pause, resume, clear_flows",
         )),
     }
 }

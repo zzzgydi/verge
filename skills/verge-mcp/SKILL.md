@@ -198,11 +198,19 @@ Verge exposes 12 MitM MCP tools backed by the local `verge-tapd` sidecar and Mih
 | `tap_inspect_flow` | Read-only | Required `id`. Defaults to metadata. Select `include_path`, `include_query`, `include_request_headers`, `include_response_headers`, `include_request_body`, `include_response_body`, `include_sse` or `include_ws`. Body budget defaults to 16 KiB, maximum 64 KiB. |
 | `tap_get_rules` | Read-only | Group and breakpoint metadata. Set `include_operations` or `include_value_names` for a masked preview. Never submit that preview as replacement rules. |
 | `tap_update_scope` | Write (undo) | Incrementally `add_domains`/`remove_domains`, `add_processes`/`remove_processes`, `add_bypass_hosts`/`remove_bypass_hosts`, or update `scope_mode`, `upstream_mode` (`"mihomo_loopback"` vs `"direct"`), `block_quic`, `storage_mb`. Hot-reloads Mihomo when running, reports overridden live Mihomo rules, and records an undo snapshot. Switching to `"all_http"` requires `confirmed: true`. |
-| `tap_control` | Write | `action`: `"start"` / `"stop"` (require `confirmed: true`) or `"pause"` / `"resume"` / `"clear_flows"` (direct). |
+| `tap_control` | Write | `action`: `"start"` / `"stop"` (require `confirmed: true`) or `"renew"` / `"pause"` / `"resume"` / `"clear_flows"` (direct). |
 | `tap_update_rules` | Write (undo) | Replace Whistle-style rule `groups` (plus optional `values` and `breakpoints`) on running `verge-tapd` or offline `<tap_data_dir>/rules.json`; records an undo snapshot for `verge_revert_last_change`. |
 | `tap_compose` | Write (`confirmed: true`) | Send a custom `http://` or `https://` request through the MitM capture proxy and return `{ flow_id }`. |
 
-### End-to-End MitM Debugging Recipe
+### Temporary diagnosis
+
+1. Start with `tap_status` and `tap_get_config`. Leave existing captures alone. An isolated session needs a trusted MitM CA, a selected profile, Mihomo Rule mode, and a compatible sidecar. Report a failed prerequisite. Never broaden the capture automatically.
+2. After confirming the start, call `tap_control(action="start", domains=["api.example.com"], processes=["curl"], ttl_secs=120, confirmed=true)`. Specify domains, processes, or both. With both, a request must match both. Keep the returned `instance_id`.
+3. Pass that ID to every flow read and control. Use `tap_list_flows(instance_id=...)` and `tap_wait_events(instance_id=..., flow_id=42, until="first_sse_event")` for metadata. Select only the required sections, for example `tap_inspect_flow(instance_id=..., id=42, include_request_body=true)`. Continue reads without additional prompts. Never reuse IDs or cursors across instances.
+4. Check `diagnosis.remaining_secs` and `diagnosis.max_remaining_secs` in `tap_status`. If needed, `tap_control(action="renew", instance_id=..., ttl_secs=120)` requests 120 seconds from now. Each window is at most 900 seconds and the total is at most one hour. Stop on takeover, credential change or expiry. A shared static token identifies one owner.
+5. Let the lease expire or confirm an explicit stop. The user can inspect matching audit entries, take over, or stop from Verge. Scope edits, rule tools and compose are unavailable through MCP during isolated capture.
+
+### Regular MitM debugging with persistent settings
 1. **Check current state**: call `tap_get_config` to inspect `running`, `run_mode` (must be `"rule"` for targeted/all-HTTP capture rules to match), `ca_trusted`, `upstream_mode`, and existing `domains`.
 2. **Target the domain incrementally**: call `tap_update_scope(add_domains=["api.example.com"])` — existing targets stay intact, Mihomo hot-reloads automatically if capture is running, and `overridden_rules` shows which live Mihomo rule the top-priority capture rule now precedes. (Use `upstream_mode: "direct"` if you want decrypted traffic returning on `verge-tap-return` to exit directly via the top-priority `IN-NAME,verge-tap-return,DIRECT` rule, loop-safe in both System Proxy and TUN modes.)
 3. **Start capture if stopped**: call `tap_control(action="start")` (confirm with the user first, then re-call with `confirmed: true`).

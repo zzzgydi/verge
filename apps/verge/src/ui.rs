@@ -451,6 +451,8 @@ pub enum UiAction {
         config: TapCaptureConfig,
     },
     StopTap,
+    TakeOverTap(String),
+    StopTapInstance(String),
     SetTapPaused {
         paused: bool,
     },
@@ -798,6 +800,12 @@ impl UiAction {
             }
             Self::StartTap { config } => vec![UiRequest::Tap(TapCommand::Start { config })],
             Self::StopTap => vec![UiRequest::Tap(TapCommand::Stop)],
+            Self::TakeOverTap(id) => vec![UiRequest::Tap(TapCommand::TakeOver {
+                instance_id: id.clone(),
+            })],
+            Self::StopTapInstance(id) => vec![UiRequest::Tap(TapCommand::StopInstance {
+                instance_id: id.clone(),
+            })],
             Self::SetTapPaused { paused } => vec![UiRequest::Tap(TapCommand::SetPaused { paused })],
             Self::UpdateTapConfig { config } => {
                 vec![UiRequest::Tap(TapCommand::UpdateConfig { config })]
@@ -1041,6 +1049,8 @@ impl UiState {
             UiRequest::Tap(
                 TapCommand::Start { .. }
                     | TapCommand::Stop
+                    | TapCommand::TakeOver { .. }
+                    | TapCommand::StopInstance { .. }
                     | TapCommand::SetPaused { .. }
                     | TapCommand::UpdateConfig { .. }
                     | TapCommand::InstallCaCert
@@ -3517,5 +3527,58 @@ mod tests {
         // Explicit clear wipes GUI buffer cleanly.
         state.clear_mihomo_logs();
         assert!(state.logs.is_empty());
+    }
+
+    #[test]
+    fn take_over_tap_tracks_busy_state_and_applies_taken_over_status() {
+        let requests = UiAction::TakeOverTap("a1b2c3d4".into()).requests();
+        assert_eq!(
+            requests,
+            vec![UiRequest::Tap(TapCommand::TakeOver {
+                instance_id: "a1b2c3d4".into()
+            })]
+        );
+
+        let mut state = UiState::default();
+        let envelope = UiRequestEnvelope {
+            request_id: 7,
+            operation_id: 7,
+            operation_index: 0,
+            operation_len: 1,
+            context: CommandContext {
+                actor: crate::domain::CommandActor::UserInterface,
+                approval: None,
+            },
+            request: UiRequest::Tap(TapCommand::TakeOver {
+                instance_id: "a1b2c3d4".into(),
+            }),
+        };
+        state.begin_envelope(&envelope);
+        assert!(state.tap_busy);
+        assert!(state.pending.contains("tap_write"));
+
+        let next_status = TapSessionStatus {
+            running: true,
+            instance_id: Some("a1b2c3d4".into()),
+            diagnosis: Some(crate::tap::TapDiagnosisStatus {
+                owner: "Claude Code".into(),
+                remaining_secs: 0,
+                max_remaining_secs: 0,
+                taken_over: true,
+            }),
+            ..TapSessionStatus::default()
+        };
+        state.apply_response_envelope(UiResponseEnvelope::for_request(
+            &envelope,
+            UiResponse::Tap {
+                request: TapCommand::TakeOver {
+                    instance_id: "a1b2c3d4".into(),
+                },
+                result: Ok(TapCommandOutput::Status(Box::new(next_status.clone()))),
+            },
+        ));
+        assert!(!state.tap_busy);
+        assert!(!state.pending.contains("tap_write"));
+        assert_eq!(state.tap_status, next_status);
     }
 }

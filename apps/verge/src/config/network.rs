@@ -739,6 +739,7 @@ rules:
         *settings.tailscale = TailscaleSettings::from_inputs("office", "", "").unwrap();
         store.set_network_override(Some(settings)).unwrap();
         store.set_tap_injection(Some(TapRuntimeInjection {
+            diagnostic_intersection: false,
             tap_proxy_port: 18787,
             return_port: 18788,
             config: TapCaptureConfig {
@@ -858,6 +859,7 @@ rules:
         *settings.tailscale = TailscaleSettings::from_inputs("office", "", "").unwrap();
         store.set_network_override(Some(settings)).unwrap();
         store.set_tap_injection(Some(TapRuntimeInjection {
+            diagnostic_intersection: false,
             tap_proxy_port: 18787,
             return_port: 18788,
             config: TapCaptureConfig::default(),

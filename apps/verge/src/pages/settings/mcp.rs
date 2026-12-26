@@ -5,10 +5,16 @@ use crate::{
     appearance::{self, metrics},
     domain::{
         DEFAULT_MCP_PORT, MAX_MCP_PORT, MCP_SCOPE_WRITE, MIN_MCP_PORT, McpAccessMode,
-        McpAuditEntry, McpAuthKind, McpSettings, McpSnapshot, PendingMcpAuthRequest,
+        McpAuditEntry, McpAuthKind, McpCallKind, McpSettings, McpSnapshot, PendingMcpAuthRequest,
+        TapSessionStatus,
     },
     i18n::{self, Lang, tr},
-    pages::components::{status_pill, tag_pill},
+    pages::{
+        components::{status_pill, tag_pill},
+        mitm::{
+            format_diagnosis_scope_summary, format_lease_duration, semantic_pill, short_instance_id,
+        },
+    },
     ui::UiAction,
     view::MainView,
 };
@@ -290,6 +296,135 @@ pub(crate) fn format_mcp_activity_toast(lang: Lang, entry: &McpAuditEntry) -> St
     i18n::fmt_mcp_activity_toast(lang, &client, summary)
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct AuditFlowLocator {
+    pub instance_id: String,
+    pub flow_id: i64,
+    pub read_scope: Option<String>,
+}
+
+pub(crate) fn is_valid_tap_instance_id(raw: &str) -> bool {
+    !raw.is_empty() && raw.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub(crate) fn matches_current_tap_instance(status: &TapSessionStatus, instance_id: &str) -> bool {
+    status.running
+        && is_valid_tap_instance_id(instance_id)
+        && status.instance_id.as_deref() == Some(instance_id)
+}
+
+fn extract_read_scope(target: &str, after_prefix: &str) -> Option<String> {
+    let trimmed = after_prefix.trim();
+    if target == "tap_get_flow" {
+        if let Some(start) = trimmed.find('(')
+            && let Some(end) = trimmed[start + 1..].find(')')
+        {
+            let inside = trimmed[start + 1..start + 1 + end].trim();
+            if !inside.is_empty() {
+                return Some(inside.to_owned());
+            }
+        }
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("metadata")
+            || trimmed.eq_ignore_ascii_case("summary")
+            || trimmed.eq_ignore_ascii_case("loaded")
+        {
+            return Some("metadata".to_owned());
+        }
+        return Some(trimmed.to_owned());
+    }
+
+    if let Some(start) = trimmed.find('(')
+        && let Some(end) = trimmed[start + 1..].find(')')
+    {
+        let inside = trimmed[start + 1..start + 1 + end].trim();
+        let is_byte_count = inside.to_ascii_lowercase().ends_with(" bytes");
+        if !inside.is_empty() && !is_byte_count {
+            return Some(inside.to_owned());
+        }
+        if is_byte_count {
+            let before = trimmed[..start].trim().trim_end_matches(',');
+            if !before.is_empty() {
+                return Some(before.to_owned());
+            }
+        }
+    }
+
+    let without_bytes = trimmed
+        .rsplit_once(", ")
+        .and_then(|(head, tail)| {
+            tail.strip_suffix(" bytes")
+                .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+                .map(|_| head.trim())
+        })
+        .unwrap_or(trimmed);
+    let cleaned = without_bytes
+        .strip_prefix("Inspected ")
+        .or_else(|| without_bytes.strip_prefix("inspected "))
+        .unwrap_or(without_bytes)
+        .trim();
+    if cleaned.is_empty() {
+        Some("metadata".to_owned())
+    } else {
+        Some(cleaned.to_owned())
+    }
+}
+
+/// Strictly parses the fixed audit summary prefix `'MitM[<instance_id>] flow #<id> '`
+/// only for successful `tap_inspect_flow` / `tap_get_flow` tool calls.
+pub(crate) fn parse_tap_flow_audit(entry: &McpAuditEntry) -> Option<AuditFlowLocator> {
+    if !entry.ok
+        || entry.kind != McpCallKind::Tool
+        || !matches!(entry.target.as_str(), "tap_inspect_flow" | "tap_get_flow")
+    {
+        return None;
+    }
+    let rest = entry.summary.strip_prefix("MitM[")?;
+    let (instance_id, rest) = rest.split_once("] flow #")?;
+    if !is_valid_tap_instance_id(instance_id) {
+        return None;
+    }
+    let (id_str, after_prefix) = rest.split_once(' ')?;
+    if id_str.is_empty()
+        || id_str.starts_with('0')
+        || !id_str.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let flow_id = id_str.parse::<i64>().ok().filter(|&id| id > 0)?;
+    let read_scope = extract_read_scope(&entry.target, after_prefix);
+    Some(AuditFlowLocator {
+        instance_id: instance_id.to_owned(),
+        flow_id,
+        read_scope,
+    })
+}
+
+pub(crate) fn audit_read_scope_display(
+    lang: Lang,
+    entry: &McpAuditEntry,
+    locator: Option<&AuditFlowLocator>,
+) -> Option<String> {
+    if !entry.ok || entry.kind != McpCallKind::Tool {
+        return None;
+    }
+    if let Some(loc) = locator {
+        let scope = loc.read_scope.as_deref().unwrap_or("metadata");
+        return if scope.eq_ignore_ascii_case("metadata") {
+            Some(tr(lang, "mcp.audit.scope_metadata").to_owned())
+        } else {
+            Some(scope.to_owned())
+        };
+    }
+    if matches!(
+        entry.target.as_str(),
+        "tap_list_flows" | "tap_search_flows" | "tap_wait_events"
+    ) {
+        return Some(tr(lang, "mcp.audit.scope_metadata").to_owned());
+    }
+    None
+}
+
 fn format_grant_time(timestamp: i64) -> String {
     chrono::DateTime::from_timestamp(timestamp, 0)
         .map(|dt| {
@@ -569,29 +704,29 @@ impl MainView {
             let secondary = secondary_text_color(cx);
             let border = cx.theme().border.opacity(0.6);
 
-            let body: AnyElement = if active_clients.is_empty() {
-                div()
-                    .debug_selector(|| "mcp-clients-empty".into())
-                    .w_full()
-                    .py_6()
-                    .px_2()
-                    .text_xs()
-                    .line_height(px(18.))
-                    .text_color(secondary)
-                    .text_center()
-                    .child(tr(lang, "mcp.clients.empty"))
-                    .into_any_element()
-            } else {
-                let total = active_clients.len();
-                div()
-                    .id("mcp-clients-dialog-scroll")
-                    .debug_selector(|| "mcp-clients-dialog-scroll".into())
-                    .w_full()
-                    .max_h(px(400.))
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .child(
-                        v_flex().w_full().children(
+            let body: AnyElement =
+                if active_clients.is_empty() {
+                    div()
+                        .debug_selector(|| "mcp-clients-empty".into())
+                        .w_full()
+                        .py_6()
+                        .px_2()
+                        .text_xs()
+                        .line_height(px(18.))
+                        .text_color(secondary)
+                        .text_center()
+                        .child(tr(lang, "mcp.clients.empty"))
+                        .into_any_element()
+                } else {
+                    let total = active_clients.len();
+                    div()
+                        .id("mcp-clients-dialog-scroll")
+                        .debug_selector(|| "mcp-clients-dialog-scroll".into())
+                        .w_full()
+                        .max_h(px(400.))
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .child(v_flex().w_full().children(
                             active_clients.into_iter().enumerate().map(|(ix, client)| {
                                 let has_write =
                                     client.scopes.iter().any(|scope| scope == MCP_SCOPE_WRITE);
@@ -678,10 +813,9 @@ impl MainView {
                                             ),
                                     )
                             }),
-                        ),
-                    )
-                    .into_any_element()
-            };
+                        ))
+                        .into_any_element()
+                };
 
             dialog
                 .title(tr(lang, "mcp.clients.row_label"))
@@ -701,26 +835,194 @@ impl MainView {
     }
 
     pub(crate) fn open_mcp_audit_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch(UiAction::RefreshTapStatus, cx);
         let owner = cx.entity();
         window.open_dialog(cx, move |dialog, _, cx| {
-            let (lang, busy, recent_calls) = {
+            let (lang, busy, tap_busy, tap_status, recent_calls) = {
                 let view = owner.read(cx);
                 let lang = view.lang();
                 let busy = view.is_pending(&["mcp_write"]);
+                let tap_busy = view.state.tap_busy;
+                let tap_status = view.state.tap_status.clone();
                 let calls = view
                     .state
                     .mcp_snapshot
                     .as_ref()
                     .map(|snapshot| snapshot.recent_calls.clone())
                     .unwrap_or_default();
-                (lang, busy, calls)
+                (lang, busy, tap_busy, tap_status, calls)
             };
             let total_calls = recent_calls.len();
             let mono = cx.theme().mono_font_family.clone();
             let secondary = secondary_text_color(cx);
             let border = cx.theme().border.opacity(0.6);
+            let dark = cx.theme().is_dark();
 
-            let body: AnyElement = if recent_calls.is_empty() {
+            let active_instance = tap_status
+                .running
+                .then(|| tap_status.instance_id.clone())
+                .flatten()
+                .filter(|id| is_valid_tap_instance_id(id));
+
+            let session_banner: Option<AnyElement> = active_instance.map(|instance_id| {
+                let diagnosis = tap_status.diagnosis.as_ref();
+                let is_active_diagnosis = diagnosis.is_some_and(|d| !d.taken_over);
+                let accent = if is_active_diagnosis {
+                    cx.theme().warning
+                } else if diagnosis.is_some() {
+                    cx.theme().chart_2
+                } else {
+                    cx.theme().success
+                };
+                let badge_label = match diagnosis {
+                    Some(d) if !d.taken_over => tr(lang, "mitm.diagnosis.badge"),
+                    Some(_) => tr(lang, "mitm.diagnosis.taken_over_badge"),
+                    None => tr(lang, "mcp.audit.active_session_regular"),
+                };
+                let meta_line = match diagnosis {
+                    Some(d) => {
+                        let owner_name = if d.owner.trim().is_empty() {
+                            tr(lang, "common.unknown")
+                        } else {
+                            d.owner.as_str()
+                        };
+                        if d.taken_over {
+                            i18n::fmt(
+                                lang,
+                                "mitm.diagnosis.taken_over_meta",
+                                &[("owner", owner_name)],
+                            )
+                        } else {
+                            let rem = format_lease_duration(d.remaining_secs);
+                            let max = format_lease_duration(d.max_remaining_secs);
+                            i18n::fmt(
+                                lang,
+                                "mitm.diagnosis.active_meta",
+                                &[("owner", owner_name), ("remaining", &rem), ("max", &max)],
+                            )
+                        }
+                    }
+                    None => format_diagnosis_scope_summary(
+                        lang,
+                        tap_status.active_config(),
+                        tap_status.diagnosis.is_some(),
+                    ),
+                };
+                let scope_chip = diagnosis.map(|_| {
+                    format_diagnosis_scope_summary(
+                        lang,
+                        tap_status.active_config(),
+                        tap_status.diagnosis.is_some(),
+                    )
+                });
+                let short_id = format!("[{}]", short_instance_id(&instance_id));
+                let take_over_instance_id = instance_id.clone();
+                let take_over_owner = owner.clone();
+                let stop_owner = owner.clone();
+                let stop_instance_id = instance_id.clone();
+
+                h_flex()
+                    .debug_selector(|| "mcp-audit-tap-session".into())
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .rounded(px(8.))
+                    .bg(accent.opacity(if dark { 0.12 } else { 0.08 }))
+                    .border_1()
+                    .border_color(accent.opacity(if dark { 0.35 } else { 0.25 }))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(3.))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .child(semantic_pill(badge_label, accent, cx))
+                                    .child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_size(px(10.5))
+                                            .text_color(secondary)
+                                            .child(short_id),
+                                    )
+                                    .when_some(scope_chip, |row, chip| {
+                                        row.child(
+                                            div()
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(cx.theme().muted)
+                                                .font_family(mono.clone())
+                                                .text_size(px(10.5))
+                                                .text_color(secondary)
+                                                .child(chip),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .child(meta_line),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1p5()
+                            .when(is_active_diagnosis, |actions| {
+                                actions.child(
+                                    Button::new("mcp-audit-take-over")
+                                        .debug_selector(|| "mcp-audit-take-over".into())
+                                        .xsmall()
+                                        .outline()
+                                        .disabled(tap_busy)
+                                        .when(!tap_busy, |b| b.cursor_pointer())
+                                        .label(tr(lang, "mitm.diagnosis.take_over"))
+                                        .tooltip(tr(lang, "mitm.diagnosis.take_over_tooltip"))
+                                        .on_click(move |_, _, cx| {
+                                            take_over_owner.update(cx, |this, cx| {
+                                                this.dispatch(
+                                                    UiAction::TakeOverTap(
+                                                        take_over_instance_id.clone(),
+                                                    ),
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                )
+                            })
+                            .child(
+                                Button::new("mcp-audit-stop-tap")
+                                    .debug_selector(|| "mcp-audit-stop-tap".into())
+                                    .xsmall()
+                                    .danger()
+                                    .disabled(tap_busy)
+                                    .when(!tap_busy, |b| b.cursor_pointer())
+                                    .label(tr(lang, "mcp.audit.stop_session"))
+                                    .tooltip(tr(lang, "mcp.audit.stop_session_tooltip"))
+                                    .on_click(move |_, window, cx| {
+                                        stop_owner.update(cx, |this, cx| {
+                                            this.stop_mitm_for_instance(
+                                                &stop_instance_id,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            ),
+                    )
+                    .into_any_element()
+            });
+
+            let calls_body: AnyElement = if recent_calls.is_empty() {
                 div()
                     .debug_selector(|| "mcp-audit-empty".into())
                     .w_full()
@@ -736,16 +1038,9 @@ impl MainView {
                 let visible_count = total_calls.min(MAX_VISIBLE_AUDIT_ENTRIES);
                 let mut container = v_flex().w_full().gap_2();
                 if total_calls > MAX_VISIBLE_AUDIT_ENTRIES {
-                    container = container.child(
-                        div()
-                            .text_xs()
-                            .text_color(secondary)
-                            .child(i18n::fmt_mcp_audit_showing(
-                                lang,
-                                MAX_VISIBLE_AUDIT_ENTRIES,
-                                total_calls,
-                            )),
-                    );
+                    container = container.child(div().text_xs().text_color(secondary).child(
+                        i18n::fmt_mcp_audit_showing(lang, MAX_VISIBLE_AUDIT_ENTRIES, total_calls),
+                    ));
                 }
                 container = container.child(
                     div()
@@ -780,6 +1075,90 @@ impl MainView {
                                         let time_text = format_audit_time(entry.timestamp);
                                         let mono_time = mono.clone();
                                         let row_debug = format!("mcp-audit-entry-{}", entry.id);
+                                        let locator = parse_tap_flow_audit(entry);
+                                        let scope_text =
+                                            audit_read_scope_display(lang, entry, locator.as_ref())
+                                                .map(|scope| {
+                                                    i18n::fmt(
+                                                        lang,
+                                                        "mcp.audit.scope_label",
+                                                        &[("scope", &scope)],
+                                                    )
+                                                });
+                                        let scope_debug = format!("mcp-audit-scope-{}", entry.id);
+                                        let locate_action: Option<AnyElement> =
+                                            locator.map(|loc| {
+                                                if matches_current_tap_instance(
+                                                    &tap_status,
+                                                    &loc.instance_id,
+                                                ) {
+                                                    let btn_id: SharedString =
+                                                        format!("mcp-audit-locate-{}", entry.id)
+                                                            .into();
+                                                    let btn_debug = btn_id.clone();
+                                                    let locate_owner = owner.clone();
+                                                    let expected_instance = loc.instance_id;
+                                                    let flow_id = loc.flow_id;
+                                                    let label = i18n::fmt(
+                                                        lang,
+                                                        "mcp.audit.locate_flow",
+                                                        &[("id", &flow_id.to_string())],
+                                                    );
+                                                    Button::new(btn_id)
+                                                        .debug_selector(move || {
+                                                            btn_debug.to_string()
+                                                        })
+                                                        .xsmall()
+                                                        .outline()
+                                                        .cursor_pointer()
+                                                        .label(label)
+                                                        .tooltip(tr(
+                                                            lang,
+                                                            "mcp.audit.locate_tooltip",
+                                                        ))
+                                                        .on_click(move |_, window, cx| {
+                                                            let located = locate_owner.update(
+                                                                cx,
+                                                                |this, cx| {
+                                                                    this.locate_mitm_flow(
+                                                                        &expected_instance,
+                                                                        flow_id,
+                                                                        window,
+                                                                        cx,
+                                                                    )
+                                                                },
+                                                            );
+                                                            if located {
+                                                                window.close_dialog(cx);
+                                                            }
+                                                        })
+                                                        .into_any_element()
+                                                } else {
+                                                    let pill_debug = format!(
+                                                        "mcp-audit-other-instance-{}",
+                                                        entry.id
+                                                    );
+                                                    let label = tr(
+                                                        lang,
+                                                        if tap_status.running {
+                                                            "mcp.audit.other_instance"
+                                                        } else {
+                                                            "mcp.audit.session_ended"
+                                                        },
+                                                    );
+                                                    div()
+                                                        .debug_selector(move || pill_debug.clone())
+                                                        .flex_shrink_0()
+                                                        .px(px(6.))
+                                                        .py(px(1.))
+                                                        .rounded(px(5.))
+                                                        .bg(cx.theme().muted)
+                                                        .text_size(px(10.5))
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(label)
+                                                        .into_any_element()
+                                                }
+                                            });
                                         h_flex()
                                             .debug_selector(move || row_debug.clone())
                                             .w_full()
@@ -809,13 +1188,28 @@ impl MainView {
                                                             .line_height(px(17.))
                                                             .text_color(secondary)
                                                             .child(entry.summary.clone()),
-                                                    ),
+                                                    )
+                                                    .when_some(scope_text, |col, scope| {
+                                                        col.child(
+                                                            div()
+                                                                .debug_selector(move || {
+                                                                    scope_debug.clone()
+                                                                })
+                                                                .text_size(px(11.))
+                                                                .line_height(px(16.))
+                                                                .text_color(cx.theme().primary)
+                                                                .child(scope),
+                                                        )
+                                                    }),
                                             )
                                             .child(
                                                 h_flex()
                                                     .flex_shrink_0()
                                                     .items_center()
                                                     .gap_2()
+                                                    .when_some(locate_action, |row, action| {
+                                                        row.child(action)
+                                                    })
                                                     .when(entry.write_action, |row| {
                                                         row.child(tag_pill(
                                                             tr(lang, "mcp.audit.write"),
@@ -858,11 +1252,17 @@ impl MainView {
                 container.into_any_element()
             };
 
+            let body = v_flex()
+                .w_full()
+                .gap_3()
+                .when_some(session_banner, |col, banner| col.child(banner))
+                .child(calls_body);
+
             let clear_owner = owner.clone();
             let can_clear = total_calls > 0 && !busy;
             dialog
                 .title(tr(lang, "mcp.audit.summary_label"))
-                .width(px(560.))
+                .width(px(620.))
                 .child(body)
                 .footer(
                     h_flex()
@@ -1461,7 +1861,11 @@ pub(super) fn render(
                         tr(lang, "mcp.clients.row_empty").to_owned()
                     } else {
                         let count_str = active_count.to_string();
-                        i18n::fmt(lang, "mcp.clients.row_count", &[("count", count_str.as_str())])
+                        i18n::fmt(
+                            lang,
+                            "mcp.clients.row_count",
+                            &[("count", count_str.as_str())],
+                        )
                     }
                 })
                 .keywords(&[
@@ -1666,11 +2070,15 @@ pub(super) fn render(
 #[cfg(test)]
 mod tests {
     use super::{
-        MCP_CLIENTS, McpClientSnippetKind, build_client_snippet, format_mcp_activity_toast,
-        mask_static_token,
+        AuditFlowLocator, MCP_CLIENTS, McpClientSnippetKind, audit_read_scope_display,
+        build_client_snippet, format_mcp_activity_toast, mask_static_token,
+        matches_current_tap_instance, parse_tap_flow_audit,
     };
     use crate::{
-        domain::{McpAuditEntry, McpAuthKind, McpCallKind},
+        domain::{
+            McpAuditEntry, McpAuthKind, McpCallKind, McpSnapshot, TapCaptureConfig, TapCommand,
+            TapScopeMode, TapSessionStatus,
+        },
         i18n::Lang,
     };
 
@@ -1859,5 +2267,274 @@ mod tests {
             format_mcp_activity_toast(Lang::ZhCn, &static_entry),
             "AI（静态令牌）已执行：verge_select_proxy"
         );
+    }
+
+    fn audit_entry(target: &str, ok: bool, summary: &str) -> McpAuditEntry {
+        McpAuditEntry {
+            id: 1,
+            timestamp: 1_700_000_000,
+            client_name: "Claude Code".into(),
+            auth_kind: McpAuthKind::OAuth,
+            kind: McpCallKind::Tool,
+            target: target.into(),
+            write_action: false,
+            ok,
+            summary: summary.into(),
+        }
+    }
+
+    #[test]
+    fn parse_tap_flow_audit_strictly_parses_only_successful_flow_tools() {
+        let get_ok = audit_entry("tap_get_flow", true, "MitM[a1b2c3d4] flow #42 metadata");
+        assert_eq!(
+            parse_tap_flow_audit(&get_ok),
+            Some(AuditFlowLocator {
+                instance_id: "a1b2c3d4".into(),
+                flow_id: 42,
+                read_scope: Some("metadata".into()),
+            })
+        );
+
+        let inspect_ok = audit_entry(
+            "tap_inspect_flow",
+            true,
+            "MitM[0123456789ABCDEF] flow #7 (metadata, response body), 1234 bytes",
+        );
+        assert_eq!(
+            parse_tap_flow_audit(&inspect_ok),
+            Some(AuditFlowLocator {
+                instance_id: "0123456789ABCDEF".into(),
+                flow_id: 7,
+                read_scope: Some("metadata, response body".into()),
+            })
+        );
+
+        // Must reject failures, non-tool entries, and other tool names.
+        assert_eq!(
+            parse_tap_flow_audit(&audit_entry(
+                "tap_inspect_flow",
+                false,
+                "MitM[a1b2c3d4] flow #7 (metadata), 100 bytes",
+            )),
+            None
+        );
+        let mut resource_entry = get_ok.clone();
+        resource_entry.kind = McpCallKind::Resource;
+        assert_eq!(parse_tap_flow_audit(&resource_entry), None);
+        assert_eq!(
+            parse_tap_flow_audit(&audit_entry(
+                "tap_list_flows",
+                true,
+                "MitM[a1b2c3d4] flow #7 metadata",
+            )),
+            None
+        );
+
+        // Must reject malformed prefixes, non-hex instance IDs, non-positive IDs, and missing trailing space.
+        for bad_summary in [
+            "MitM[] flow #42 metadata",
+            "MitM[xyz123] flow #42 metadata",
+            "MitM[ab-cd] flow #42 metadata",
+            "MitM[ab cd] flow #42 metadata",
+            "MitM[abcd] flow #0 metadata",
+            "MitM[abcd] flow #-1 metadata",
+            "MitM[abcd] flow #07 metadata",
+            "MitM[abcd] flow #4a metadata",
+            "MitM[abcd] flow #42",
+            "Loaded MitM[abcd] flow #42 metadata",
+            " MitM[abcd] flow #42 metadata",
+        ] {
+            assert_eq!(
+                parse_tap_flow_audit(&audit_entry("tap_get_flow", true, bad_summary)),
+                None,
+                "must reject malformed summary: {bad_summary:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn matches_current_tap_instance_and_read_scope_display_enforce_boundaries() {
+        let running = TapSessionStatus {
+            running: true,
+            instance_id: Some("a1b2c3d4".into()),
+            ..TapSessionStatus::default()
+        };
+        assert!(matches_current_tap_instance(&running, "a1b2c3d4"));
+        assert!(!matches_current_tap_instance(&running, "deadbeef"));
+        assert!(!matches_current_tap_instance(&running, ""));
+        assert!(!matches_current_tap_instance(&running, "not-hex"));
+
+        let stopped = TapSessionStatus {
+            running: false,
+            instance_id: Some("a1b2c3d4".into()),
+            ..TapSessionStatus::default()
+        };
+        assert!(!matches_current_tap_instance(&stopped, "a1b2c3d4"));
+
+        let get_ok = audit_entry("tap_get_flow", true, "MitM[a1b2c3d4] flow #42 metadata");
+        let get_loc = parse_tap_flow_audit(&get_ok);
+        assert_eq!(
+            audit_read_scope_display(Lang::En, &get_ok, get_loc.as_ref()).as_deref(),
+            Some("metadata only")
+        );
+        assert_eq!(
+            audit_read_scope_display(Lang::ZhCn, &get_ok, get_loc.as_ref()).as_deref(),
+            Some("仅元数据")
+        );
+
+        let inspect_ok = audit_entry(
+            "tap_inspect_flow",
+            true,
+            "MitM[a1b2c3d4] flow #7 (metadata, request body, SSE), 999 bytes",
+        );
+        let inspect_loc = parse_tap_flow_audit(&inspect_ok);
+        assert_eq!(
+            audit_read_scope_display(Lang::En, &inspect_ok, inspect_loc.as_ref()).as_deref(),
+            Some("metadata, request body, SSE")
+        );
+
+        let list_ok = audit_entry("tap_list_flows", true, "Listed 5 MitM flows");
+        assert_eq!(
+            audit_read_scope_display(Lang::En, &list_ok, None).as_deref(),
+            Some("metadata only")
+        );
+        let list_err = audit_entry("tap_list_flows", false, "failed");
+        assert_eq!(audit_read_scope_display(Lang::En, &list_err, None), None);
+    }
+
+    #[gpui_kit::test]
+    fn audit_dialog_locate_and_stop_enforce_same_instance_matching(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::{cell::RefCell, rc::Rc, sync::mpsc};
+
+        use gpui_kit::{AppContext as _, component::Root, px, size};
+
+        use crate::{
+            pages::mitm::MitmTab,
+            tap::TapDiagnosisStatus,
+            ui::{Page, UiRequest},
+            view::MainView,
+        };
+
+        cx.update(gpui_kit::init);
+        let (tx, rx) = mpsc::sync_channel(64);
+        let holder = Rc::new(RefCell::new(None));
+        let copy = holder.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| MainView::new(tx, window, cx));
+            *copy.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = holder.borrow().clone().unwrap();
+        cx.simulate_resize(size(px(1100.), px(720.)));
+
+        let mut e1 = audit_entry(
+            "tap_inspect_flow",
+            true,
+            "MitM[aaaa1111] flow #42 (metadata, response body), 512 bytes",
+        );
+        e1.id = 1;
+        let mut e2 = audit_entry("tap_get_flow", true, "MitM[bbbb2222] flow #42 metadata");
+        e2.id = 2;
+        let mut e3 = audit_entry(
+            "tap_inspect_flow",
+            false,
+            "MitM[aaaa1111] flow #99 (metadata), 64 bytes",
+        );
+        e3.id = 3;
+
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.state.page = Page::Settings;
+                v.state.tap_status = TapSessionStatus {
+                    running: true,
+                    instance_id: Some("aaaa1111".into()),
+                    diagnosis: Some(TapDiagnosisStatus {
+                        owner: "Claude Code".into(),
+                        remaining_secs: 180,
+                        max_remaining_secs: 3600,
+                        taken_over: false,
+                    }),
+                    config: TapCaptureConfig {
+                        scope_mode: TapScopeMode::Targeted,
+                        domains: vec!["api.example.com".into()],
+                        ..TapCaptureConfig::default()
+                    },
+                    ..TapSessionStatus::default()
+                };
+                v.state.mcp_snapshot = Some(McpSnapshot {
+                    recent_calls: vec![e1, e2, e3],
+                    ..McpSnapshot::default()
+                });
+                v.open_mcp_audit_dialog(window, cx);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("mcp-audit-tap-session").is_some());
+        assert!(cx.debug_bounds("mcp-audit-take-over").is_some());
+        assert!(cx.debug_bounds("mcp-audit-stop-tap").is_some());
+        assert!(cx.debug_bounds("mcp-audit-scope-1").is_some());
+        assert!(cx.debug_bounds("mcp-audit-locate-1").is_some());
+        assert!(cx.debug_bounds("mcp-audit-other-instance-2").is_some());
+        assert!(cx.debug_bounds("mcp-audit-locate-2").is_none());
+        assert!(cx.debug_bounds("mcp-audit-locate-3").is_none());
+
+        // Drain initial RefreshTapStatus sent by opening the dialog.
+        while rx.try_recv().is_ok() {}
+
+        // Cross-instance locate and stop MUST be rejected even if called directly.
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                assert!(!v.locate_mitm_flow("bbbb2222", 42, window, cx));
+                assert_eq!(v.state.page, Page::Settings);
+                assert_eq!(v.mitm_page.read(cx).selected_flow_id, None);
+                assert!(!v.stop_mitm_for_instance("bbbb2222", window, cx));
+            });
+        });
+        cx.run_until_parked();
+        while let Ok(env) = rx.try_recv() {
+            assert!(
+                !matches!(env.request, UiRequest::Tap(TapCommand::StopInstance { .. })),
+                "mismatched instance must never dispatch TapCommand::Stop"
+            );
+        }
+
+        // Same-instance locate navigates to MitM → Flows and selects flow #42.
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                assert!(v.locate_mitm_flow("aaaa1111", 42, window, cx));
+                assert_eq!(v.state.page, Page::Mitm);
+                assert_eq!(v.mitm_page.read(cx).active_tab, MitmTab::Flows);
+                assert_eq!(v.mitm_page.read(cx).selected_flow_id, Some(42));
+                assert!(v.stop_mitm_for_instance("aaaa1111", window, cx));
+            });
+        });
+        cx.run_until_parked();
+
+        let mut sent_stop = false;
+        while let Ok(env) = rx.try_recv() {
+            if matches!(env.request, UiRequest::Tap(TapCommand::StopInstance { .. })) {
+                sent_stop = true;
+            }
+        }
+        assert!(
+            sent_stop,
+            "same-instance stop must dispatch TapCommand::Stop"
+        );
+
+        // Once instance changes or stops, re-verification blocks locate and stop.
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.state.tap_status.instance_id = Some("cccc3333".into());
+                assert!(!v.locate_mitm_flow("aaaa1111", 42, window, cx));
+                assert!(!v.stop_mitm_for_instance("aaaa1111", window, cx));
+                v.state.tap_status.running = false;
+                assert!(!v.locate_mitm_flow("cccc3333", 42, window, cx));
+                assert!(!v.stop_mitm_for_instance("cccc3333", window, cx));
+            });
+        });
     }
 }

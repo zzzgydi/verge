@@ -139,6 +139,7 @@ pub struct MainView {
     pub log_drawer: pages::logs::LogDrawerState,
     pub log_source: pages::logs::LogSource,
     tap_logs_poll_task: Option<Task<()>>,
+    tap_diagnosis_poll_task: Option<Task<()>>,
     pub proxy_page: Entity<pages::proxies::ProxyPage>,
     pub test_page: Entity<pages::test::TestPageState>,
     pub mitm_page: Entity<pages::mitm::MitmPageState>,
@@ -198,8 +199,10 @@ impl MainView {
             if active {
                 view.resume_tailscale_login(cx);
                 view.sync_tap_logs_polling(window, cx);
+                view.sync_tap_diagnosis_polling(window, cx);
             } else {
                 view.tap_logs_poll_task = None;
+                view.tap_diagnosis_poll_task = None;
                 let mut dismissed = view.home_overlay.dismiss_all();
                 if view.proxy_page.read(cx).has_active_overlay() {
                     dismissed |= view.proxy_page.update(cx, |page, _| page.dismiss_overlay());
@@ -440,6 +443,7 @@ impl MainView {
             log_drawer: pages::logs::LogDrawerState::default(),
             log_source: pages::logs::LogSource::Mihomo,
             tap_logs_poll_task: None,
+            tap_diagnosis_poll_task: None,
             proxy_page,
             test_page,
             mitm_page,
@@ -993,6 +997,7 @@ impl MainView {
         self.connections_inspector.settle_to_target();
         self.log_drawer.reset_closed();
         self.tap_logs_poll_task = None;
+        self.tap_diagnosis_poll_task = None;
         self.mitm_page.update(cx, |page, cx| {
             page.cancel_pending_rules_request();
             page.stop_stream(cx);
@@ -1062,6 +1067,7 @@ impl MainView {
         let mut reconnecting = false;
         let mut mcp_toasts = Vec::new();
         let mut pending_mcp_auths = Vec::new();
+        let mut refresh_tap_status = false;
         let lang = self.lang();
         for event in events {
             redraw |= match &event {
@@ -1081,6 +1087,9 @@ impl MainView {
                     if entry.write_action && entry.ok {
                         mcp_toasts
                             .push(pages::settings::mcp::format_mcp_activity_toast(lang, entry));
+                        if entry.target.starts_with("tap_") {
+                            refresh_tap_status = true;
+                        }
                     }
                     true
                 }
@@ -1116,6 +1125,9 @@ impl MainView {
         }
         if reconnecting || recovered {
             self.sync_proxies(cx);
+        }
+        if refresh_tap_status {
+            self.dispatch(UiAction::RefreshTapStatus, cx);
         }
         if redraw {
             cx.notify();
@@ -1440,6 +1452,9 @@ impl MainView {
             self.log_drawer.reset_closed();
             self.tap_logs_poll_task = None;
         }
+        if !matches!(page, Page::Mitm | Page::Settings) {
+            self.tap_diagnosis_poll_task = None;
+        }
         self.optimization_overlay.close(cx.reduce_motion());
         self.pipeline_beam.update(cx, |beam, cx| {
             beam.set_on_home(page == Page::Home, cx);
@@ -1507,6 +1522,67 @@ impl MainView {
         self.navigate_to_settings_category(pages::settings::SettingsCategory::Mitm, cx);
     }
 
+    /// 复核当前 MitM 实例 ID 一致后跳转到指定流量，禁止跨实例/跨库定位。
+    pub(crate) fn locate_mitm_flow(
+        &mut self,
+        expected_instance_id: &str,
+        flow_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if flow_id <= 0
+            || !pages::settings::mcp::matches_current_tap_instance(
+                &self.state.tap_status,
+                expected_instance_id,
+            )
+        {
+            gpui_kit::component::WindowExt::push_notification(
+                window,
+                gpui_kit::component::notification::Notification::warning(tr(
+                    self.lang(),
+                    "mcp.audit.instance_mismatch",
+                )),
+                cx,
+            );
+            return false;
+        }
+        self.navigate(Page::Mitm, cx);
+        self.sync_mitm_page(window, cx);
+        self.mitm_page.update(cx, |page, cx| {
+            page.locate_flow(flow_id, window, cx);
+        });
+        cx.notify();
+        true
+    }
+
+    /// 复核当前 MitM 实例 ID 一致后停止抓包会话，避免误停已切换的新实例。
+    pub(crate) fn stop_mitm_for_instance(
+        &mut self,
+        expected_instance_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !pages::settings::mcp::matches_current_tap_instance(
+            &self.state.tap_status,
+            expected_instance_id,
+        ) {
+            gpui_kit::component::WindowExt::push_notification(
+                window,
+                gpui_kit::component::notification::Notification::warning(tr(
+                    self.lang(),
+                    "mcp.audit.instance_mismatch",
+                )),
+                cx,
+            );
+            return false;
+        }
+        self.dispatch(
+            UiAction::StopTapInstance(expected_instance_id.to_owned()),
+            cx,
+        );
+        true
+    }
+
     pub(crate) fn restore_root_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle.focus(window, cx);
     }
@@ -1553,6 +1629,53 @@ impl MainView {
         self.tap_logs_poll_task.is_some()
     }
 
+    fn sync_tap_diagnosis_polling(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let should_poll = matches!(self.state.page, Page::Mitm | Page::Settings)
+            && self.state.tap_status.running
+            && self
+                .state
+                .tap_status
+                .diagnosis
+                .as_ref()
+                .is_some_and(|d| !d.taken_over)
+            && window.is_window_active();
+        if !should_poll {
+            self.tap_diagnosis_poll_task = None;
+            return;
+        }
+        if self.tap_diagnosis_poll_task.is_some() {
+            return;
+        }
+        self.tap_diagnosis_poll_task = Some(cx.spawn(async move |view, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(5))
+                    .await;
+                let keep_going = view
+                    .update(cx, |this, cx| {
+                        let active = matches!(this.state.page, Page::Mitm | Page::Settings)
+                            && this.state.tap_status.running
+                            && this
+                                .state
+                                .tap_status
+                                .diagnosis
+                                .as_ref()
+                                .is_some_and(|d| !d.taken_over);
+                        if active {
+                            this.dispatch(UiAction::RefreshTapStatus, cx);
+                        } else {
+                            this.tap_diagnosis_poll_task = None;
+                        }
+                        active
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
+    }
+
     /// 刷新当前页；连接与日志内容走实时推送，日志页另刷新最低日志等级。
     pub(crate) fn refresh_current_page(&mut self, cx: &mut Context<Self>) {
         match self.state.page {
@@ -1562,7 +1685,11 @@ impl MainView {
             Page::Rules => self.dispatch(UiAction::RefreshRules, cx),
             Page::Settings => {
                 self.dispatch(UiAction::RefreshSettings, cx);
-                if self.settings_category == pages::settings::SettingsCategory::Mitm {
+                if matches!(
+                    self.settings_category,
+                    pages::settings::SettingsCategory::Mitm
+                        | pages::settings::SettingsCategory::Mcp
+                ) {
                     self.dispatch(UiAction::RefreshTapStatus, cx);
                 }
             }
@@ -1653,6 +1780,7 @@ impl Render for MainView {
             self.log_drawer.begin_frame(window, cx);
         }
         self.sync_tap_logs_polling(window, cx);
+        self.sync_tap_diagnosis_polling(window, cx);
         if page != Page::Settings || self.pending_clear_settings_search {
             self.clear_settings_search(window, cx);
         }
@@ -1788,21 +1916,16 @@ impl Render for MainView {
                                 .bg(cx.theme().background)
                                 .shadow(crate::appearance::panel_shadows(cx))
                                 .child(
-                                    Alert::error(
-                                        "global-operation-error",
-                                        error.message.clone(),
-                                    )
-                                    .title(i18n::fmt_alert_title(
-                                        self.lang(),
-                                        &format!("{:?}", error.code),
-                                    ))
-                                    .on_close(
-                                        cx.listener(|this, _, _, cx| {
+                                    Alert::error("global-operation-error", error.message.clone())
+                                        .title(i18n::fmt_alert_title(
+                                            self.lang(),
+                                            &format!("{:?}", error.code),
+                                        ))
+                                        .on_close(cx.listener(|this, _, _, cx| {
                                             this.state.clear_error();
                                             this.suppressed_error_overlay = None;
                                             cx.notify();
-                                        }),
-                                    ),
+                                        })),
                                 ),
                         )
                     })

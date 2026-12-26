@@ -1283,9 +1283,18 @@ impl McpBackend for MockBackend {
         })
     }
 
+    fn tap_read_instance(
+        &self,
+        _auth: AuthContext,
+        _expected: Option<String>,
+    ) -> BoxFutureResult<String> {
+        Box::pin(async { Ok("abcd".into()) })
+    }
     fn tap_status(&self) -> BoxFutureResult<McpTapStatusOutput> {
         Box::pin(async {
             Ok(McpTapStatusOutput {
+                instance_id: None,
+                diagnosis: None,
                 running: true,
                 paused: false,
                 proxy_addr: Some("127.0.0.1:8889".into()),
@@ -1496,12 +1505,15 @@ impl McpBackend for MockBackend {
     fn tap_control(
         &self,
         _auth: AuthContext,
-        action: String,
-        confirmed: bool,
+        args: super::backend::TapControlArgs,
     ) -> BoxFutureResult<McpTapControlOutput> {
+        let action = args.action;
+        let confirmed = args.confirmed.unwrap_or(false);
         Box::pin(async move {
             if matches!(action.as_str(), "start" | "stop") && !confirmed {
                 return Ok(McpTapControlOutput {
+                    instance_id: None,
+                    diagnosis: None,
                     applied: false,
                     needs_confirmation: true,
                     risk: "high".into(),
@@ -1515,6 +1527,8 @@ impl McpBackend for MockBackend {
                 });
             }
             Ok(McpTapControlOutput {
+                instance_id: None,
+                diagnosis: None,
                 applied: true,
                 needs_confirmation: false,
                 risk: if matches!(action.as_str(), "start" | "stop") {
@@ -1832,6 +1846,19 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
             .iter()
             .find(|tool| tool["name"] == tap_tool)
             .unwrap_or_else(|| panic!("missing read-only MitM tool {tap_tool}"));
+        if matches!(
+            tap_tool,
+            "tap_list_flows"
+                | "tap_get_flow"
+                | "tap_search_flows"
+                | "tap_wait_events"
+                | "tap_inspect_flow"
+        ) {
+            assert!(
+                found["inputSchema"]["properties"]["instance_id"].is_object(),
+                "missing instance_id for {tap_tool}"
+            );
+        }
         assert_eq!(
             found["annotations"]["readOnlyHint"], true,
             "{tap_tool} must carry readOnlyHint=true"
