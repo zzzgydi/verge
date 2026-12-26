@@ -253,6 +253,7 @@ pub struct TapReadyMessage {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TapStatusResponse {
+    pub diagnostics: bool,
     pub running: bool,
     pub paused: bool,
     pub capture_count: i64,
@@ -275,9 +276,65 @@ pub struct TapRuleHit {
     pub line: Option<i64>,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct TapTiming {
+    pub transport_mode: Option<String>,
+    pub proxy_scheme: Option<String>,
+    pub connection_reused: Option<bool>,
+    pub proxy_connect_used: Option<bool>,
+    pub proxy_connect_status: Option<i64>,
+    pub local_mock: Option<bool>,
+    pub local_response_edited: Option<bool>,
+    pub response_body_replaced: Option<bool>,
+    pub response_body_preread: Option<bool>,
+    pub dns_ms: Option<i64>,
+    pub tcp_ms: Option<i64>,
+    pub proxy_dns_ms: Option<i64>,
+    pub proxy_tcp_ms: Option<i64>,
+    pub proxy_tls_ms: Option<i64>,
+    pub proxy_connect_ms: Option<i64>,
+    pub tls_ms: Option<i64>,
+    pub request_rules_ms: Option<i64>,
+    pub response_rules_ms: Option<i64>,
+    pub rule_delay_ms: Option<i64>,
+    pub conn_ready_at_ms: Option<i64>,
+    pub request_sent_at_ms: Option<i64>,
+    pub first_response_byte_at_ms: Option<i64>,
+    pub upstream_headers_at_ms: Option<i64>,
+    pub first_body_byte_ms: Option<i64>,
+    pub first_downstream_write_at_ms: Option<i64>,
+    pub first_downstream_flush_at_ms: Option<i64>,
+    pub body_end_ms: Option<i64>,
+    pub end_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct TapStreamProgress {
+    pub last_activity_ms: Option<i64>,
+    pub sse_comment_count: i64,
+    pub first_sse_comment_ms: Option<i64>,
+    pub last_sse_comment_ms: Option<i64>,
+    pub first_sse_event_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct TapDiagnostics {
+    pub timing: Option<Box<TapTiming>>,
+    pub stream_progress: Option<TapStreamProgress>,
+    pub capture_active: Option<bool>,
+    pub headers_ms: Option<i64>,
+    pub sse_truncated: bool,
+    pub ws_truncated: bool,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TapFlowSummary {
+    #[serde(flatten)]
+    pub diagnostics: TapDiagnostics,
     pub id: i64,
     pub commit_seq: i64,
     pub method: String,
@@ -339,11 +396,7 @@ pub struct TapFlowDetail {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub response_trailers: BTreeMap<String, Vec<String>>,
     pub upstream_protocol: Option<String>,
-    pub headers_ms: i64,
     pub error: Option<String>,
-    pub sse_truncated: bool,
-    pub ws_truncated: bool,
-    pub capture_active: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub sse_events: Vec<TapSseEvent>,
     pub request_body: TapBodyRef,
@@ -499,6 +552,9 @@ pub struct TapFlowFilter {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TapLiveUpdate {
+    pub timing: Option<Box<TapTiming>>,
+    pub stream_progress: Option<TapStreamProgress>,
+    pub res_size: Option<i64>,
     pub commit_seq: i64,
     pub flow_id: i64,
     pub count: i64,
@@ -517,6 +573,33 @@ pub enum TapStreamEvent {
     Cursor { commit_seq: i64 },
     Reset { commit_seq: i64 },
     Breakpoints { pending_count: usize },
+}
+
+impl TapFlowSummary {
+    pub fn apply_live_update(&mut self, update: &TapLiveUpdate, websocket: bool) {
+        if update.commit_seq <= self.commit_seq {
+            return;
+        }
+        if websocket {
+            self.is_websocket = true;
+            self.ws_frame_count = update.total;
+            self.diagnostics.ws_truncated |= update.truncated;
+        } else {
+            self.is_sse = true;
+            self.sse_event_count = update.total;
+            self.diagnostics.sse_truncated |= update.truncated;
+        }
+        self.commit_seq = update.commit_seq;
+        if let Some(size) = update.res_size {
+            self.res_size = size;
+        }
+        if let Some(timing) = &update.timing {
+            self.diagnostics.timing = Some(timing.clone());
+        }
+        if let Some(progress) = &update.stream_progress {
+            self.diagnostics.stream_progress = Some(progress.clone());
+        }
+    }
 }
 
 pub fn merge_flows(

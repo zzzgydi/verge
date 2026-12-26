@@ -2529,6 +2529,7 @@ mod tests {
 
     fn sample_flow(id: i64, created_at: &str) -> TapFlowSummary {
         TapFlowSummary {
+            diagnostics: Default::default(),
             id,
             commit_seq: id,
             method: "GET".to_owned(),

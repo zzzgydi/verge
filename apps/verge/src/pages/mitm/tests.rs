@@ -35,6 +35,7 @@ fn sample_flow(
     content_type: &str,
 ) -> TapFlowSummary {
     TapFlowSummary {
+        diagnostics: Default::default(),
         id,
         commit_seq: id,
         method: method.to_owned(),
@@ -430,10 +431,7 @@ fn append_and_remove_target_helpers_validate_dedup_and_clean() {
     );
 
     let after_domain_rm = remove_target_entry(&added, TapDslRuleKind::Domain, "api.openai.com");
-    assert_eq!(
-        after_domain_rm.domains,
-        vec!["shop.example.com".to_owned()]
-    );
+    assert_eq!(after_domain_rm.domains, vec!["shop.example.com".to_owned()]);
     assert_eq!(after_domain_rm.processes, vec!["curl".to_owned()]);
 
     let after_proc_rm = remove_target_entry(&after_domain_rm, TapDslRuleKind::Process, "curl");

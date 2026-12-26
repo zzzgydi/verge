@@ -31,7 +31,7 @@ The GUI communicates exclusively through typed IPC requests over `<data_dir>/dae
 
 | Path | Responsibility |
 | --- | --- |
-| `apps/verge` | Main application crate: GPUI UI (9 pages), daemon, IPC, local CLI & MCP server (54 tools), 6-stage config pipeline, Mihomo & `verge-tapd` controllers, network testing, and platform integration |
+| `apps/verge` | Main application crate: GPUI UI (9 pages), daemon, IPC, local CLI & MCP server (55 tools), 6-stage config pipeline, Mihomo & `verge-tapd` controllers, network testing, and platform integration |
 | `apps/verge-helper` | Narrowly scoped privileged helper for TUN lifecycle (protocol v2, lease-isolated) |
 | `crates/verge-helper-protocol` | Versioned shared protocol between `verge` and `verge-helper` |
 | `crates/gpui-fast-stubs` | Workspace `[patch.crates-io]` compile-guarded stubs resolving optional dependency version conflicts (zero compiled runtime code) |

@@ -487,9 +487,6 @@ struct UpdateGeoDataArgs {
 
 const DEFAULT_TAP_FLOWS_LIMIT: usize = 50;
 const MAX_TAP_FLOWS_LIMIT: usize = 100;
-const DEFAULT_TAP_INSPECT_BODY_BYTES: usize = 16_384;
-const MIN_TAP_INSPECT_BODY_BYTES: usize = 1;
-const MAX_TAP_INSPECT_BODY_BYTES: usize = 65_536;
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -560,19 +557,13 @@ struct TapControlArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct TapInspectFlowArgs {
-    /// Flow ID returned by `tap_list_flows` or `tap_search_flows`.
-    id: i64,
-    /// Whether to include the sanitized request body (default `true`).
-    include_request_body: Option<bool>,
-    /// Whether to include the sanitized response body (default `true`).
-    include_response_body: Option<bool>,
-    /// Maximum UTF-8 bytes per returned text/JSON body (default 16384, clamped to 1..=65536).
-    max_body_bytes: Option<usize>,
-    /// Whether to include up to 50 sanitized SSE events (default `true`).
-    include_sse: Option<bool>,
-    /// Whether to include up to 50 sanitized WebSocket frames (default `true`).
-    include_ws: Option<bool>,
+struct TapGetRulesArgs {
+    /// Include rule operators with all arguments removed.
+    #[serde(default)]
+    include_operations: bool,
+    /// Include variable names only. All values stay masked.
+    #[serde(default)]
+    include_value_names: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -939,6 +930,13 @@ fn build_tools() -> Vec<Tool> {
         .with_output_schema::<McpTapFlowsOutput>()
         .annotate(read_annotations("MitM List Flows", false)),
         Tool::new(
+            "tap_wait_events",
+            "Wait up to 15 seconds for redacted flow updates. Supply after_seq to resume, flow_id and until (any, first_body_byte, first_sse_event, completed) to follow one flow.",
+            schema_for_type::<super::backend::TapWaitArgs>(),
+        )
+        .with_output_schema::<super::backend::TapWaitOutput>()
+        .annotate(read_annotations("MitM Wait for Events", false)),
+        Tool::new(
             "tap_get_flow",
             "Get sanitized metadata and safe public media type for a single MitM captured flow by ID (no raw cookies, headers, query parameters, or bodies).",
             schema_for_type::<TapGetFlowArgs>(),
@@ -975,15 +973,15 @@ fn build_tools() -> Vec<Tool> {
         .annotate(write_annotations("MitM Control", true, false, false)),
         Tool::new(
             "tap_inspect_flow",
-            "Inspect a single MitM captured flow with strictly sanitized URL query parameters, headers, text/JSON request & response bodies (binary bodies omitted), SSE events, and WebSocket frames. Sensitive keys/headers/tokens are redacted to `[REDACTED]` before returning.",
-            schema_for_type::<TapInspectFlowArgs>(),
+            "Read one flow. Defaults to metadata. Select only needed sections with include_*; use sanitized offsets returned by each section for subsequent pages. No additional confirmation for reads.",
+            schema_for_type::<super::backend::TapInspectFlowArgs>(),
         )
         .with_output_schema::<McpTapInspectFlowOutput>()
         .annotate(read_annotations("MitM Inspect Flow", false)),
         Tool::new(
             "tap_get_rules",
-            "Read current Whistle rule groups, values, and breakpoint rules (live from `verge-tapd` when running, or from persisted rules when stopped).",
-            schema_for_type::<EmptyArgs>(),
+            "Read rule group and breakpoint metadata. Optionally list operations or variable names. Arguments and values stay masked. Never write this preview back as rules.",
+            schema_for_type::<TapGetRulesArgs>(),
         )
         .with_output_schema::<McpTapRulesetOutput>()
         .annotate(read_annotations("MitM Get Rules", false)),
@@ -1173,7 +1171,12 @@ impl ServerHandler for VergeMcpHandler {
             return Ok(tool_error_result(&err).into());
         }
 
-        let execution = self.execute_tool(&name, &args, &auth).await;
+        let execution = tokio::select! {
+            result = self.execute_tool(&name, &args, &auth) => result,
+            _ = context.ct.cancelled(), if name == "tap_wait_events" => {
+                Err(AppError::new(ErrorCode::Conflict, "MitM wait cancelled"))
+            }
+        };
         match execution {
             Ok((payload, summary)) => {
                 let awaiting_confirmation = payload
@@ -2047,6 +2050,18 @@ impl VergeMcpHandler {
                 };
                 Ok((to_json_value(out)?, summary))
             }
+            "tap_wait_events" => {
+                let parsed: super::backend::TapWaitArgs = parse_args(args)?;
+                let target = parsed
+                    .flow_id
+                    .map(|id| format!(" #{id}"))
+                    .unwrap_or_default();
+                let out = self.backend.tap_wait_events(parsed).await?;
+                Ok((
+                    to_json_value(out)?,
+                    format!("Waited for MitM progress{target}"),
+                ))
+            }
             "tap_get_flow" => {
                 let parsed: TapGetFlowArgs = parse_args(args)?;
                 if parsed.id <= 0 {
@@ -2120,38 +2135,22 @@ impl VergeMcpHandler {
                 Ok((to_json_value(out)?, summary))
             }
             "tap_inspect_flow" => {
-                let parsed: TapInspectFlowArgs = parse_args(args)?;
-                if parsed.id <= 0 {
-                    return Err(AppError::new(
-                        ErrorCode::InvalidInput,
-                        "flow id must be a positive integer",
-                    ));
-                }
-                let include_request_body = parsed.include_request_body.unwrap_or(true);
-                let include_response_body = parsed.include_response_body.unwrap_or(true);
-                let max_body_bytes = parsed
-                    .max_body_bytes
-                    .unwrap_or(DEFAULT_TAP_INSPECT_BODY_BYTES)
-                    .clamp(MIN_TAP_INSPECT_BODY_BYTES, MAX_TAP_INSPECT_BODY_BYTES);
-                let include_sse = parsed.include_sse.unwrap_or(true);
-                let include_ws = parsed.include_ws.unwrap_or(true);
-                let out = self
-                    .backend
-                    .tap_inspect_flow(
-                        parsed.id,
-                        include_request_body,
-                        include_response_body,
-                        max_body_bytes,
-                        include_sse,
-                        include_ws,
-                    )
-                    .await?;
-                let summary = format!("Inspected MitM flow #{}", out.id);
-                Ok((to_json_value(out)?, summary))
+                let mut parsed: super::backend::TapInspectFlowArgs = parse_args(args)?;
+                parsed.normalize()?;
+                let summary = format!(
+                    "Inspected MitM flow #{} ({})",
+                    parsed.id,
+                    parsed.parts().join(", ")
+                );
+                let out = self.backend.tap_inspect_flow(parsed).await?;
+                let payload = to_json_value(out)?;
+                let bytes = payload.to_string().len();
+                Ok((payload, format!("{summary}, {bytes} bytes")))
             }
             "tap_get_rules" => {
-                let _: EmptyArgs = parse_args(args)?;
-                let out = self.backend.tap_get_rules().await?;
+                let options: TapGetRulesArgs = parse_args(args)?;
+                let mut out = self.backend.tap_get_rules().await?;
+                redact_tap_rules(&mut out, options);
                 let summary = format!(
                     "Read MitM rules ({} groups, {} breakpoints)",
                     out.groups.len(),
@@ -2177,7 +2176,14 @@ impl VergeMcpHandler {
                     values: parsed.values,
                     breakpoints: parsed.breakpoints,
                 };
-                let out = self.backend.tap_update_rules(auth.clone(), input).await?;
+                let mut out = self.backend.tap_update_rules(auth.clone(), input).await?;
+                redact_tap_rules(
+                    &mut out.ruleset,
+                    TapGetRulesArgs {
+                        include_operations: false,
+                        include_value_names: false,
+                    },
+                );
                 let summary = out.summary.clone();
                 Ok((to_json_value(out)?, summary))
             }
@@ -2346,4 +2352,48 @@ fn tool_error_result(error: &AppError) -> CallToolResult {
     let mut result = CallToolResult::structured_error(payload);
     result.content = vec![ContentBlock::text(text)];
     result
+}
+
+fn redact_tap_rules(out: &mut McpTapRulesetOutput, options: TapGetRulesArgs) {
+    for group in &mut out.groups {
+        group.source = if options.include_operations {
+            group
+                .source
+                .lines()
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .flat_map(|line| line.split_whitespace().skip(1))
+                .filter_map(|word| word.split_once("://"))
+                .map(|(op, _)| op.to_ascii_lowercase())
+                .filter(|op| {
+                    matches!(
+                        op.as_str(),
+                        "reqheaders"
+                            | "resheaders"
+                            | "resbody"
+                            | "resdelay"
+                            | "statuscode"
+                            | "http"
+                            | "https"
+                            | "file"
+                            | "proxy"
+                            | "break"
+                    )
+                })
+                .take(256)
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            String::new()
+        };
+    }
+    for bp in &mut out.breakpoints {
+        bp.pattern.clear();
+    }
+    if options.include_value_names {
+        for value in out.values.values_mut() {
+            *value = "[REDACTED]".into();
+        }
+    } else {
+        out.values.clear();
+    }
 }

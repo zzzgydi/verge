@@ -25,7 +25,7 @@ Built with Rust, GPUI, and Mihomo — with Light & Dark themes and English & Sim
 - **Live Visibility & Network Test** — Track live traffic, proxy latencies, rules, connections, and logs, plus a dedicated Test page for Direct vs. Proxy IPv4/IPv6 checks, site probes, and Route Probe.
 - **MitM Capture & Rewrite** — Integrate the optional `verge-tapd` capture engine to inspect live HTTP/HTTPS, SSE, and WebSocket traffic, write Whistle-style rewrite/breakpoint rules, and install CA certificates on LAN devices via QR code.
 - **Tailscale & Automation** — Connect to your Tailscale network directly through Mihomo (MagicDNS, subnet routing, exit node, and TailRemote), alongside local Network Diagnostics, Smart Failover, and Wi-Fi scenes.
-- **Built-in Local MCP Server** — Loopback-only OAuth 2.1 server (54 tools across proxy management and MitM debugging) with setup presets for 10 AI clients. Disabled by default, Read-only until opted in, with automatic redaction of profile credentials and inspected HTTP flows plus undo for up to 5 recent reversible changes.
+- **Built-in Local MCP Server** — Loopback-only OAuth 2.1 server (55 tools across proxy management and MitM debugging) with setup presets for 10 AI clients. Disabled by default, Read-only until opted in, with automatic redaction of profile credentials and inspected HTTP flows plus undo for up to 5 recent reversible changes.
 
 ---
 
@@ -60,7 +60,7 @@ Portable `x86_64` archives (`Verge-linux-x86_64.tar.gz` and `Verge-windows-x86_6
 | --- | --- |
 | [Architecture & Runtime](docs/architecture.md) | Dual-process model, 6-stage config pipeline, TUN helper, optional MitM engine, Tailscale details, shortcuts & data paths |
 | [Development & Building](docs/development.md) | Prerequisites, `make dev`, environment overrides, release packaging, signing & self-update verification, tests |
-| [Local CLI & MCP Server](docs/cli-and-mcp.md) | All 54 MCP tools, OAuth 2.1 / Bearer token setup for 10 AI clients, local CLI reference |
+| [Local CLI & MCP Server](docs/cli-and-mcp.md) | All 55 MCP tools, OAuth 2.1 / Bearer token setup for 10 AI clients, local CLI reference |
 | [Profile Scripts](docs/profile-scripts.md) | Sandboxed Boa JavaScript transforms, examples, and runtime limits |
 | [Intelligent Optimization](docs/intelligent-optimization.md) | Network Diagnostics (Doctor), confirmed failover, and Wi-Fi scenes |
 | [Design & UI](DESIGN.md) | Visual specification ([GPUI Kit](docs/gpui-kit.md) · [UI Guidelines](docs/ui-guidelines.md)) |

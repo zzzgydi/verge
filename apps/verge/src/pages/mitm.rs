@@ -131,6 +131,7 @@ pub struct MitmPageState {
     pub inspector_tab: InspectorTab,
     pub selected_detail: Option<TapFlowDetail>,
     pub detail_loading: bool,
+    detail_dirty: bool,
     pub detail_error: Option<String>,
     detail_gen: u64,
     detail_task: Option<Task<()>>,
@@ -313,6 +314,7 @@ impl MitmPageState {
             inspector_tab: InspectorTab::Overview,
             selected_detail: None,
             detail_loading: false,
+            detail_dirty: false,
             detail_error: None,
             detail_gen: 0,
             detail_task: None,
@@ -678,65 +680,87 @@ impl MitmPageState {
                     limit: Some(200),
                     ..TapFlowFilter::default()
                 };
-                let status = client.status().ok();
-                let (flows, mut after_seq) = match client.list_flows(&initial_filter) {
-                    Ok(page) => (page.flows, page.commit_seq),
-                    Err(_) => (Vec::new(), 0),
-                };
-                let breakpoints = client.list_pending_breakpoints().unwrap_or_default();
-                let rules = client.get_rules().ok();
-                let cert = client.get_certificate().ok();
-                if sender
-                    .unbounded_send(StreamMessage::Bootstrap {
-                        status,
-                        flows,
-                        commit_seq: after_seq,
-                        breakpoints,
-                        rules,
-                        cert,
-                    })
-                    .is_err()
-                {
-                    return;
-                }
-
-                let stream_filter = TapFlowFilter::default();
-                while !thread_stop.load(Ordering::Relaxed) {
-                    let _ = sender.unbounded_send(StreamMessage::Connected);
-                    let result = client.stream_events(
-                        after_seq,
-                        &stream_filter,
-                        true,
-                        Arc::clone(&thread_stop),
-                        |event| {
-                            match &event {
-                                TapStreamEvent::Flow(flow) => {
-                                    after_seq = after_seq.max(flow.commit_seq);
-                                }
-                                TapStreamEvent::Sse(update) | TapStreamEvent::Ws(update) => {
-                                    after_seq = after_seq.max(update.commit_seq);
-                                }
-                                TapStreamEvent::Cursor { commit_seq }
-                                | TapStreamEvent::Reset { commit_seq } => {
-                                    after_seq = *commit_seq;
-                                }
-                                TapStreamEvent::Breakpoints { .. } => {}
-                            }
-                            sender.unbounded_send(StreamMessage::Event(event)).is_ok()
-                                && !thread_stop.load(Ordering::Relaxed)
-                        },
-                    );
-                    if thread_stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    if let Err(error) = result {
-                        let _ = sender.unbounded_send(StreamMessage::Disconnected(error.message));
-                    }
+                let backoff = || {
                     for _ in 0..8 {
                         if thread_stop.load(Ordering::Relaxed) {
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(100));
+                    }
+                };
+                'snapshot: while !thread_stop.load(Ordering::Relaxed) {
+                    let status = client.status().ok();
+                    let (flows, mut after_seq) = match client.list_flows(&initial_filter) {
+                        Ok(page) => (page.flows, page.commit_seq),
+                        Err(error) => {
+                            if sender
+                                .unbounded_send(StreamMessage::Disconnected(error.message))
+                                .is_err()
+                            {
+                                return;
+                            }
+                            backoff();
+                            continue;
+                        }
+                    };
+                    let breakpoints = client.list_pending_breakpoints().unwrap_or_default();
+                    let rules = client.get_rules().ok();
+                    let cert = client.get_certificate().ok();
+                    if sender
+                        .unbounded_send(StreamMessage::Bootstrap {
+                            status,
+                            flows,
+                            commit_seq: after_seq,
+                            breakpoints,
+                            rules,
+                            cert,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+
+                    let stream_filter = TapFlowFilter::default();
+                    while !thread_stop.load(Ordering::Relaxed) {
+                        let _ = sender.unbounded_send(StreamMessage::Connected);
+                        let mut reset = false;
+                        let result = client.stream_events(
+                            after_seq,
+                            &stream_filter,
+                            true,
+                            Arc::clone(&thread_stop),
+                            |event| {
+                                match &event {
+                                    TapStreamEvent::Flow(flow) => {
+                                        after_seq = after_seq.max(flow.commit_seq);
+                                    }
+                                    TapStreamEvent::Sse(update) | TapStreamEvent::Ws(update) => {
+                                        after_seq = after_seq.max(update.commit_seq);
+                                    }
+                                    TapStreamEvent::Reset { .. } => {
+                                        reset = true;
+                                        return false;
+                                    }
+                                    TapStreamEvent::Cursor { commit_seq } => {
+                                        after_seq = *commit_seq;
+                                    }
+                                    TapStreamEvent::Breakpoints { .. } => {}
+                                }
+                                sender.unbounded_send(StreamMessage::Event(event)).is_ok()
+                                    && !thread_stop.load(Ordering::Relaxed)
+                            },
+                        );
+                        if thread_stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if let Err(error) = result {
+                            let _ =
+                                sender.unbounded_send(StreamMessage::Disconnected(error.message));
+                        }
+                        backoff();
+                        if reset {
+                            continue 'snapshot;
+                        }
                     }
                 }
             });
@@ -780,6 +804,18 @@ impl MitmPageState {
                 }
                 self.flows.clear();
                 tap::merge_flows(&mut self.flows, flows, MAX_FLOWS);
+                if let Some(id) = self.selected_flow_id {
+                    if self.flows.iter().any(|row| row.id == id) {
+                        self.fetch_flow_detail(id, cx);
+                    } else {
+                        self.selected_flow_id = None;
+                        self.selected_detail = None;
+                        self.ws_frames.clear();
+                        self.ws_next_after_seq = None;
+                        self.reset_body_buffers();
+                        self.flows_ui.reset_for_clear();
+                    }
+                }
                 self.pending_bp_count = breakpoints.len();
                 self.pending_breakpoints = breakpoints;
                 if let Some(ruleset) = rules
@@ -813,12 +849,24 @@ impl MitmPageState {
         match event {
             TapStreamEvent::Flow(summary) => {
                 let flow_id = summary.id;
+                if self
+                    .flows
+                    .iter()
+                    .any(|row| row.id == flow_id && row.commit_seq >= summary.commit_seq)
+                {
+                    return;
+                }
+                let active = summary.diagnostics.capture_active == Some(true);
                 self.last_commit_seq = self.last_commit_seq.max(summary.commit_seq);
                 self.flow_activity_seq = self.flow_activity_seq.wrapping_add(1);
                 tap::merge_flows(&mut self.flows, std::iter::once(summary), MAX_FLOWS);
                 self.capture_count = self.capture_count.max(self.flows.len() as i64);
-                if self.selected_flow_id == Some(flow_id) && !self.detail_loading {
-                    self.fetch_flow_detail(flow_id, false, cx);
+                if self.selected_flow_id == Some(flow_id) {
+                    if self.detail_loading {
+                        self.detail_dirty = true;
+                    } else if !active || self.selected_detail.is_none() {
+                        self.fetch_flow_detail(flow_id, cx);
+                    }
                 }
                 cx.notify();
             }
@@ -826,19 +874,22 @@ impl MitmPageState {
                 self.last_commit_seq = self.last_commit_seq.max(update.commit_seq);
                 self.flow_activity_seq = self.flow_activity_seq.wrapping_add(1);
                 if let Some(flow) = self.flows.iter_mut().find(|flow| flow.id == update.flow_id) {
-                    flow.is_sse = true;
-                    flow.sse_event_count = update.total;
+                    flow.apply_live_update(&update, false);
+                }
+                if self.selected_flow_id == Some(update.flow_id) && self.detail_loading {
+                    self.detail_dirty = true;
                 }
                 if self.selected_flow_id == Some(update.flow_id)
                     && let Some(detail) = self.selected_detail.as_mut()
+                    && detail.summary.commit_seq < update.commit_seq
                 {
-                    detail.sse_truncated |= update.truncated;
+                    detail.summary.apply_live_update(&update, false);
                     if !update.events.is_empty() {
                         detail.sse_events.extend(update.events);
                         if detail.sse_events.len() > MAX_LIVE_SSE_EVENTS {
                             let drop_count = detail.sse_events.len() - MAX_LIVE_SSE_EVENTS;
                             detail.sse_events.drain(..drop_count);
-                            detail.sse_truncated = true;
+                            detail.summary.diagnostics.sse_truncated = true;
                         }
                     }
                 }
@@ -848,8 +899,13 @@ impl MitmPageState {
                 self.last_commit_seq = self.last_commit_seq.max(update.commit_seq);
                 self.flow_activity_seq = self.flow_activity_seq.wrapping_add(1);
                 if let Some(flow) = self.flows.iter_mut().find(|flow| flow.id == update.flow_id) {
-                    flow.is_websocket = true;
-                    flow.ws_frame_count = update.total;
+                    flow.apply_live_update(&update, true);
+                }
+                if self.selected_flow_id == Some(update.flow_id) {
+                    self.detail_dirty |= self.detail_loading;
+                    if let Some(detail) = self.selected_detail.as_mut() {
+                        detail.summary.apply_live_update(&update, true);
+                    }
                 }
                 if self.selected_flow_id == Some(update.flow_id)
                     && self.inspector_tab == InspectorTab::Ws
@@ -862,19 +918,8 @@ impl MitmPageState {
             TapStreamEvent::Cursor { commit_seq } => {
                 self.last_commit_seq = self.last_commit_seq.max(commit_seq);
             }
-            TapStreamEvent::Reset { commit_seq } => {
-                self.last_commit_seq = commit_seq;
-                self.flow_activity_seq = 0;
-                self.flows.clear();
-                self.capture_count = 0;
-                self.selected_flow_id = None;
-                self.selected_detail = None;
-                self.ws_frames.clear();
-                self.ws_next_after_seq = None;
-                self.reset_body_buffers();
-                self.flows_ui.reset_for_clear();
-                cx.notify();
-            }
+            // Handled in the SSE worker by reloading the snapshot on the same thread.
+            TapStreamEvent::Reset { .. } => {}
             TapStreamEvent::Breakpoints { pending_count } => {
                 self.pending_bp_count = pending_count;
                 if pending_count == 0 {
@@ -929,11 +974,11 @@ impl MitmPageState {
         self.ws_frames.clear();
         self.ws_next_after_seq = None;
         self.reset_body_buffers();
-        self.fetch_flow_detail(flow_id, true, cx);
+        self.fetch_flow_detail(flow_id, cx);
         cx.notify();
     }
 
-    fn fetch_flow_detail(&mut self, flow_id: i64, fetch_bodies: bool, cx: &mut Context<Self>) {
+    fn fetch_flow_detail(&mut self, flow_id: i64, cx: &mut Context<Self>) {
         let Some(Ok(client)) = self.current_client() else {
             return;
         };
@@ -945,35 +990,28 @@ impl MitmPageState {
         self.detail_gen = self.detail_gen.wrapping_add(1);
         let expected_gen = self.detail_gen;
         self.detail_loading = true;
-        if fetch_bodies {
-            self.req_body_loading = true;
-            self.res_body_loading = true;
-        }
-        if is_ws && fetch_bodies {
-            self.ws_loading = true;
-        }
+        self.detail_dirty = false;
+        self.req_body_loading = true;
+        self.res_body_loading = true;
+        self.ws_loading = is_ws;
 
         self.detail_task = Some(cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
                     let detail = client.get_flow(flow_id)?;
-                    let req_chunk = if fetch_bodies && detail.request_body.captured_size > 0 {
-                        client
-                            .get_body(flow_id, "request", 0, BODY_CHUNK_LIMIT, true)
-                            .ok()
+                    let req_chunk = if detail.request_body.captured_size > 0 {
+                        Some(client.get_body(flow_id, "request", 0, BODY_CHUNK_LIMIT, true)?)
                     } else {
                         None
                     };
-                    let res_chunk = if fetch_bodies && detail.response_body.captured_size > 0 {
-                        client
-                            .get_body(flow_id, "response", 0, BODY_CHUNK_LIMIT, true)
-                            .ok()
+                    let res_chunk = if detail.response_body.captured_size > 0 {
+                        Some(client.get_body(flow_id, "response", 0, BODY_CHUNK_LIMIT, true)?)
                     } else {
                         None
                     };
-                    let ws_page = if is_ws && fetch_bodies {
-                        client.get_ws_frames(flow_id, 0, WS_FRAMES_PAGE_LIMIT).ok()
+                    let ws_page = if is_ws {
+                        Some(client.get_ws_frames(flow_id, 0, WS_FRAMES_PAGE_LIMIT)?)
                     } else {
                         None
                     };
@@ -1007,6 +1045,9 @@ impl MitmPageState {
                     Err(error) => {
                         state.detail_error = Some(error.message);
                     }
+                }
+                if state.detail_dirty {
+                    state.fetch_flow_detail(flow_id, cx);
                 }
                 cx.notify();
             });
@@ -1076,8 +1117,9 @@ impl MitmPageState {
                 } else {
                     state.res_body_loading = false;
                 }
-                if let Ok(chunk) = result {
-                    state.apply_body_chunk(side, chunk, false);
+                match result {
+                    Ok(chunk) => state.apply_body_chunk(side, chunk, false),
+                    Err(error) => state.detail_error = Some(error.message),
                 }
                 cx.notify();
             });
@@ -1114,17 +1156,20 @@ impl MitmPageState {
                     return;
                 }
                 state.ws_loading = false;
-                if let Ok(page) = result {
-                    for frame in page.frames {
-                        if state
-                            .ws_frames
-                            .last()
-                            .is_none_or(|last| frame.seq > last.seq)
-                        {
-                            state.ws_frames.push(frame);
+                match result {
+                    Err(error) => state.detail_error = Some(error.message),
+                    Ok(page) => {
+                        for frame in page.frames {
+                            if state
+                                .ws_frames
+                                .last()
+                                .is_none_or(|last| frame.seq > last.seq)
+                            {
+                                state.ws_frames.push(frame);
+                            }
                         }
+                        state.ws_next_after_seq = page.next_after_seq;
                     }
-                    state.ws_next_after_seq = page.next_after_seq;
                 }
                 cx.notify();
             });

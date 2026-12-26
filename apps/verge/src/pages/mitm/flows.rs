@@ -3158,7 +3158,9 @@ fn render_inspector(
                 &ws_frames,
                 ws_has_more,
                 ws_loading,
-                detail.as_ref().is_some_and(|d| d.ws_truncated),
+                detail
+                    .as_ref()
+                    .is_some_and(|d| d.summary.diagnostics.ws_truncated),
                 lang,
                 cx,
             ),
@@ -3411,23 +3413,77 @@ fn render_overview_tab(
             summary.protocol.clone(),
         ),
     ];
-    if let Some(detail) = detail {
-        if let Some(upstream) = detail.upstream_protocol.as_deref()
-            && !upstream.is_empty()
-        {
-            rows.push((
-                tr(lang, "mitm.overview.upstream_protocol").to_owned(),
-                upstream.to_owned(),
-            ));
-        }
+    if let Some(detail) = detail
+        && let Some(upstream) = detail.upstream_protocol.as_deref()
+        && !upstream.is_empty()
+    {
         rows.push((
-            tr(lang, "mitm.overview.headers_timing").to_owned(),
-            format_duration_ms(detail.headers_ms),
+            tr(lang, "mitm.overview.upstream_protocol").to_owned(),
+            upstream.to_owned(),
+        ));
+    }
+    let diagnostics = detail
+        .filter(|d| {
+            d.summary.commit_seq >= summary.commit_seq
+                || summary.diagnostics.capture_active.is_none()
+        })
+        .map_or(&summary.diagnostics, |d| &d.summary.diagnostics);
+    let timing = diagnostics.timing.as_ref();
+    let progress = diagnostics.stream_progress.as_ref();
+    for (key, time) in [
+        (
+            "mitm.overview.upstream_headers",
+            timing.and_then(|t| t.upstream_headers_at_ms),
+        ),
+        ("mitm.overview.headers_timing", diagnostics.headers_ms),
+        (
+            "mitm.overview.first_byte",
+            timing.and_then(|t| t.first_body_byte_ms),
+        ),
+        (
+            "mitm.overview.rule_delay",
+            timing.and_then(|t| t.rule_delay_ms),
+        ),
+        (
+            "mitm.overview.first_write",
+            timing.and_then(|t| t.first_downstream_write_at_ms),
+        ),
+        (
+            "mitm.overview.first_flush",
+            timing.and_then(|t| t.first_downstream_flush_at_ms),
+        ),
+        (
+            "mitm.overview.first_comment",
+            progress.and_then(|p| p.first_sse_comment_ms),
+        ),
+        (
+            "mitm.overview.first_event",
+            progress.and_then(|p| p.first_sse_event_ms),
+        ),
+        (
+            "mitm.overview.last_activity",
+            progress.and_then(|p| p.last_activity_ms),
+        ),
+    ] {
+        if let Some(ms) = time {
+            rows.push((tr(lang, key).to_owned(), format_duration_ms(ms)));
+        }
+    }
+    if let Some(progress) = progress
+        && summary.is_sse
+    {
+        rows.push((
+            tr(lang, "mitm.overview.comments").to_owned(),
+            progress.sse_comment_count.to_string(),
         ));
     }
     rows.push((
         tr(lang, "mitm.overview.total_duration").to_owned(),
-        format_duration_ms(summary.duration_ms),
+        if diagnostics.capture_active == Some(true) {
+            tr(lang, "mitm.overview.streaming").to_owned()
+        } else {
+            format_duration_ms(summary.duration_ms)
+        },
     ));
     rows.push((
         tr(lang, "mitm.overview.content_type").to_owned(),
@@ -3993,9 +4049,7 @@ fn render_body_tab(
                                 .outline()
                                 .xsmall()
                                 .disabled(current_page + 1 >= page_count)
-                                .when(current_page + 1 < page_count, |btn| {
-                                    btn.cursor_pointer()
-                                })
+                                .when(current_page + 1 < page_count, |btn| btn.cursor_pointer())
                                 .icon(IconName::ChevronRight)
                                 .label(tr(lang, "mitm.inspector.page_next"))
                                 .on_click(cx.listener(
@@ -4100,7 +4154,7 @@ fn render_sse_tab(detail: Option<&TapFlowDetail>, lang: Lang, cx: &App) -> AnyEl
         .w_full()
         .p(px(14.))
         .gap_2()
-        .when(detail.sse_truncated, |col| {
+        .when(detail.summary.diagnostics.sse_truncated, |col| {
             col.child(Alert::info(
                 "mitm-sse-truncated",
                 tr(lang, "mitm.sse.truncated_notice"),

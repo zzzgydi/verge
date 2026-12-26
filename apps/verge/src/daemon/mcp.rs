@@ -274,6 +274,7 @@ pub(super) enum DaemonMcpTask {
         kind: Option<String>,
         reply: oneshot::Sender<Result<McpTapFlowsOutput, AppError>>,
     },
+    TapWaitEndpoint(oneshot::Sender<Result<(String, String), AppError>>),
     TapGetFlow {
         id: i64,
         reply: oneshot::Sender<Result<McpTapFlowSummary, AppError>>,
@@ -297,12 +298,7 @@ pub(super) enum DaemonMcpTask {
         reply: oneshot::Sender<Result<McpTapControlOutput, AppError>>,
     },
     TapInspectFlow {
-        id: i64,
-        include_request_body: bool,
-        include_response_body: bool,
-        max_body_bytes: usize,
-        include_sse: bool,
-        include_ws: bool,
+        args: crate::mcp::backend::TapInspectFlowArgs,
         reply: oneshot::Sender<Result<McpTapInspectFlowOutput, AppError>>,
     },
     TapGetRules(oneshot::Sender<Result<McpTapRulesetOutput, AppError>>),
@@ -849,6 +845,16 @@ impl McpBackend for DaemonMcpBackend {
         })
     }
 
+    fn tap_wait_events(
+        &self,
+        args: crate::mcp::backend::TapWaitArgs,
+    ) -> BoxFutureResult<crate::mcp::backend::TapWaitOutput> {
+        let endpoint = self.dispatch(DaemonMcpTask::TapWaitEndpoint);
+        Box::pin(async move {
+            let (addr, token) = endpoint.await?;
+            wait_tap_events(&addr, &token, &args).await
+        })
+    }
     fn tap_get_flow(&self, id: i64) -> BoxFutureResult<McpTapFlowSummary> {
         self.dispatch(|reply| DaemonMcpTask::TapGetFlow { id, reply })
     }
@@ -895,22 +901,9 @@ impl McpBackend for DaemonMcpBackend {
 
     fn tap_inspect_flow(
         &self,
-        id: i64,
-        include_request_body: bool,
-        include_response_body: bool,
-        max_body_bytes: usize,
-        include_sse: bool,
-        include_ws: bool,
+        args: crate::mcp::backend::TapInspectFlowArgs,
     ) -> BoxFutureResult<McpTapInspectFlowOutput> {
-        self.dispatch(|reply| DaemonMcpTask::TapInspectFlow {
-            id,
-            include_request_body,
-            include_response_body,
-            max_body_bytes,
-            include_sse,
-            include_ws,
-            reply,
-        })
+        self.dispatch(|reply| DaemonMcpTask::TapInspectFlow { args, reply })
     }
 
     fn tap_get_rules(&self) -> BoxFutureResult<McpTapRulesetOutput> {
@@ -3025,7 +3018,7 @@ pub(super) fn handle_task(
                     cursor,
                 };
                 let result = crate::tap::client::TapClient::new(api_addr, ui_token)
-                    .and_then(|client| client.list_flows(&filter))
+                    .and_then(|client| client.list_flow_metadata(&filter))
                     .map(|page| McpTapFlowsOutput {
                         flows: page.flows.iter().map(sanitize_tap_flow_summary).collect(),
                         next_cursor: page.next_cursor,
@@ -3035,6 +3028,15 @@ pub(super) fn handle_task(
                 let _ = reply.send(result);
             });
         }
+        DaemonMcpTask::TapWaitEndpoint(reply) => {
+            backend.reap_tap_if_exited();
+            let _ = reply.send(
+                backend
+                    .tap
+                    .api_credentials()
+                    .ok_or_else(tap_not_running_error),
+            );
+        }
         DaemonMcpTask::TapGetFlow { id, reply } => {
             backend.reap_tap_if_exited();
             let Some((api_addr, ui_token)) = backend.tap.api_credentials() else {
@@ -3043,8 +3045,32 @@ pub(super) fn handle_task(
             };
             thread::spawn(move || {
                 let result = crate::tap::client::TapClient::new(api_addr, ui_token)
-                    .and_then(|client| client.get_flow(id))
-                    .map(|detail| sanitize_tap_flow_summary(&detail.summary))
+                    .and_then(|client| {
+                        if client.status()?.diagnostics {
+                            let summary: McpTapFlowSummary = client.get_flow_metadata(id)?;
+                            if summary.id != id {
+                                return Err(AppError::new(
+                                    ErrorCode::CoreUnavailable,
+                                    "Mismatched flow",
+                                ));
+                            }
+                            return Ok(summary);
+                        }
+                        let detail = client.get_flow(id)?;
+                        if detail.summary.id != id {
+                            return Err(AppError::new(
+                                ErrorCode::CoreUnavailable,
+                                "Mismatched flow",
+                            ));
+                        }
+                        let mut summary = sanitize_tap_flow_summary(&detail.summary);
+                        summary.upstream_protocol = detail.upstream_protocol;
+                        summary.error = detail
+                            .error
+                            .filter(|v| !v.is_empty())
+                            .map(|_| "request failed".into());
+                        Ok(summary)
+                    })
                     .map_err(sanitize_tap_mcp_error);
                 let _ = reply.send(result);
             });
@@ -3072,7 +3098,7 @@ pub(super) fn handle_task(
                     cursor,
                 };
                 let result = crate::tap::client::TapClient::new(api_addr, ui_token)
-                    .and_then(|client| client.list_flows(&filter))
+                    .and_then(|client| client.list_flow_metadata(&filter))
                     .map(|page| McpTapFlowsOutput {
                         flows: page.flows.iter().map(sanitize_tap_flow_summary).collect(),
                         next_cursor: page.next_cursor,
@@ -3083,19 +3109,20 @@ pub(super) fn handle_task(
             });
         }
         DaemonMcpTask::TapGetConfig(reply) => {
-            let base = build_mcp_tap_config_output(backend, false);
+            let base = build_mcp_tap_config_output(backend);
             let Some((api_addr, ui_token)) = backend.tap.api_credentials() else {
                 let _ = reply.send(Ok(base));
                 return;
             };
             thread::spawn(move || {
-                let mut out = base;
-                if let Ok(client) = crate::tap::client::TapClient::new(api_addr, ui_token)
-                    && let Ok(status) = client.status()
-                {
-                    out.paused = status.paused;
-                }
-                let _ = reply.send(Ok(out));
+                let result = crate::tap::client::TapClient::new(api_addr, ui_token)
+                    .and_then(|client| client.status())
+                    .map(|status| McpTapConfigOutput {
+                        paused: status.paused,
+                        ..base
+                    })
+                    .map_err(sanitize_tap_mcp_error);
+                let _ = reply.send(result);
             });
         }
         DaemonMcpTask::TapUpdateScope { auth, input, reply } => {
@@ -3110,56 +3137,16 @@ pub(super) fn handle_task(
         } => {
             handle_tap_control_task(backend, tray_state, &auth, action, confirmed, reply);
         }
-        DaemonMcpTask::TapInspectFlow {
-            id,
-            include_request_body,
-            include_response_body,
-            max_body_bytes,
-            include_sse,
-            include_ws,
-            reply,
-        } => {
+        DaemonMcpTask::TapInspectFlow { args, reply } => {
             backend.reap_tap_if_exited();
             let Some((api_addr, ui_token)) = backend.tap.api_credentials() else {
                 let _ = reply.send(Err(tap_not_running_error()));
                 return;
             };
             thread::spawn(move || {
-                let result = (|| {
-                    let client = crate::tap::client::TapClient::new(api_addr, ui_token)?;
-                    let detail = client.get_flow(id)?;
-                    let fetch_limit = max_body_bytes.max(65_536);
-                    let request_chunk =
-                        if include_request_body && detail.request_body.captured_size > 0 {
-                            client.get_body(id, "request", 0, fetch_limit, true).ok()
-                        } else {
-                            None
-                        };
-                    let response_chunk =
-                        if include_response_body && detail.response_body.captured_size > 0 {
-                            client.get_body(id, "response", 0, fetch_limit, true).ok()
-                        } else {
-                            None
-                        };
-                    let ws_frames = if include_ws && detail.summary.is_websocket {
-                        client
-                            .get_ws_frames(id, 0, 100)
-                            .ok()
-                            .map(|page| page.frames)
-                    } else {
-                        None
-                    };
-                    Ok(sanitize_tap_flow_inspection(
-                        &detail,
-                        request_chunk.as_ref(),
-                        response_chunk.as_ref(),
-                        ws_frames.as_deref(),
-                        max_body_bytes,
-                        include_sse,
-                        include_ws,
-                    ))
-                })()
-                .map_err(sanitize_tap_mcp_error);
+                let result = crate::tap::client::TapClient::new(api_addr, ui_token)
+                    .and_then(|client| inspect_tap_flow(&client, &args))
+                    .map_err(sanitize_tap_mcp_error);
                 let _ = reply.send(result);
             });
         }
@@ -3311,7 +3298,7 @@ pub(crate) fn sanitize_tap_mcp_error(error: AppError) -> AppError {
         ErrorCode::PermissionDenied => "MitM sidecar authorization failed",
         ErrorCode::Conflict => "MitM capture is not running",
         ErrorCode::RequestTimeout => "MitM sidecar request timed out",
-        ErrorCode::StorageFailed => "Failed to access persisted MitM rules",
+        ErrorCode::StorageFailed => "Failed to read or write MitM data",
         _ => "MitM sidecar is unavailable",
     };
     AppError::new(error.code, message)
@@ -3383,7 +3370,7 @@ fn compute_tap_capture_config_fingerprint(backend: &Backend) -> Result<String, A
     sha256_json("tap_capture_config:v1", &backend.settings.get().tap)
 }
 
-fn build_mcp_tap_config_output(backend: &mut Backend, paused: bool) -> McpTapConfigOutput {
+fn build_mcp_tap_config_output(backend: &mut Backend) -> McpTapConfigOutput {
     let status = backend.tap_status();
     let run_mode = backend
         .engine
@@ -3399,7 +3386,7 @@ fn build_mcp_tap_config_output(backend: &mut Backend, paused: bool) -> McpTapCon
     let loop_guard = crate::config::tap_loop_guard_clause(status.config.upstream_mode);
     McpTapConfigOutput {
         running: status.running,
-        paused,
+        paused: status.paused,
         binary_available: status.binary_available,
         proxy_addr: status.proxy_addr,
         return_port: status.return_port,
@@ -3668,7 +3655,7 @@ fn handle_tap_update_scope(
         && previous_config.scope_mode != crate::tap::TapScopeMode::AllHttp;
     let confirmed = input.confirmed.unwrap_or(false);
     if switching_to_all_http && !confirmed {
-        let current_config = build_mcp_tap_config_output(backend, false);
+        let current_config = build_mcp_tap_config_output(backend);
         return Ok(McpTapUpdateScopeOutput {
             applied: false,
             needs_confirmation: true,
@@ -3687,7 +3674,7 @@ fn handle_tap_update_scope(
     }
 
     if changes_summary.is_empty() {
-        let current_config = build_mcp_tap_config_output(backend, false);
+        let current_config = build_mcp_tap_config_output(backend);
         return Ok(McpTapUpdateScopeOutput {
             applied: true,
             needs_confirmation: false,
@@ -3724,7 +3711,7 @@ fn handle_tap_update_scope(
         .unwrap_or_default();
     let overridden_rules =
         find_tap_overridden_rules(&newly_added_domains, &newly_added_processes, &live_rules);
-    let updated_config = build_mcp_tap_config_output(backend, false);
+    let updated_config = build_mcp_tap_config_output(backend);
     let risk = if switching_to_all_http { "high" } else { "low" };
     Ok(McpTapUpdateScopeOutput {
         applied: true,
@@ -3814,49 +3801,44 @@ fn handle_tap_control_task(
                 }
             }
         }
-        "pause" | "resume" | "clear_flows" => {
+        "pause" | "resume" => {
+            let result = backend
+                .set_tap_paused(action == "pause")
+                .map(|status| {
+                    tray_state.invalidate();
+                    McpTapControlOutput {
+                        applied: true,
+                        needs_confirmation: false,
+                        risk: "low".into(),
+                        action,
+                        impact_warning: None,
+                        running: status.running,
+                        paused: status.paused,
+                        proxy_addr: status.proxy_addr,
+                        return_port: status.return_port,
+                        summary: if status.paused {
+                            "Paused MitM capture".into()
+                        } else {
+                            "Resumed MitM capture".into()
+                        },
+                    }
+                })
+                .map_err(sanitize_tap_mcp_error);
+            let _ = reply.send(result);
+        }
+        "clear_flows" => {
             let Some((api_addr, ui_token)) = backend.tap.api_credentials() else {
                 let _ = reply.send(Err(tap_not_running_error()));
                 return;
             };
             let current = backend.tap_status();
-            let shared_state = backend.mcp.shared_state();
-            let auth_clone = auth.clone();
+            let state = backend.mcp.shared_state();
+            let auth = auth.clone();
             thread::spawn(move || {
                 let result = (|| {
-                    shared_state.revalidate_write(&auth_clone)?;
-                    let client = crate::tap::client::TapClient::new(api_addr, ui_token)
-                        .map_err(sanitize_tap_mcp_error)?;
-                    let paused = match action.as_str() {
-                        "pause" => {
-                            client
-                                .patch_settings(&crate::tap::TapSettingsPatch {
-                                    paused: Some(true),
-                                    ..crate::tap::TapSettingsPatch::default()
-                                })
-                                .map_err(sanitize_tap_mcp_error)?;
-                            true
-                        }
-                        "resume" => {
-                            client
-                                .patch_settings(&crate::tap::TapSettingsPatch {
-                                    paused: Some(false),
-                                    ..crate::tap::TapSettingsPatch::default()
-                                })
-                                .map_err(sanitize_tap_mcp_error)?;
-                            false
-                        }
-                        "clear_flows" => {
-                            client.clear_flows().map_err(sanitize_tap_mcp_error)?;
-                            client.status().map(|status| status.paused).unwrap_or(false)
-                        }
-                        _ => unreachable!(),
-                    };
-                    let summary = match action.as_str() {
-                        "pause" => "Paused MitM capture",
-                        "resume" => "Resumed MitM capture",
-                        _ => "Cleared captured MitM flows",
-                    };
+                    state.revalidate_write(&auth)?;
+                    let client = crate::tap::client::TapClient::new(api_addr, ui_token)?;
+                    client.clear_flows()?;
                     Ok(McpTapControlOutput {
                         applied: true,
                         needs_confirmation: false,
@@ -3864,12 +3846,13 @@ fn handle_tap_control_task(
                         action,
                         impact_warning: None,
                         running: true,
-                        paused,
+                        paused: current.paused,
                         proxy_addr: current.proxy_addr,
                         return_port: current.return_port,
-                        summary: summary.into(),
+                        summary: "Cleared captured MitM flows".into(),
                     })
-                })();
+                })()
+                .map_err(sanitize_tap_mcp_error);
                 let _ = reply.send(result);
             });
         }
@@ -7377,3 +7360,253 @@ pub(crate) fn build_mcp_connections_output(
         closed_connections,
     }
 }
+
+// New cores sanitize before pagination. Keep the existing flat MCP schema so
+// clients can use the same body and event fields across sidecar upgrades.
+fn inspect_tap_flow(
+    client: &crate::tap::client::TapClient,
+    args: &crate::mcp::backend::TapInspectFlowArgs,
+) -> Result<McpTapInspectFlowOutput, AppError> {
+    let id = args.id;
+    if client.status()?.diagnostics {
+        let mut wire: serde_json::Value = client.inspect_flow(args)?;
+        let invalid =
+            || AppError::new(ErrorCode::CoreUnavailable, "Invalid MitM inspection result");
+        let mut data = wire["flow"].take();
+        if data["id"].as_i64() != Some(id) {
+            return Err(invalid());
+        }
+        data["available"] = wire["available"].take();
+        data["upstream_protocol"] = wire["upstream_protocol"].take();
+        data["error"] = wire["error"].take();
+        for (selected, key, field, dest) in [
+            (args.include_path, "path", "value", "path"),
+            (args.include_query, "query", "value", "query"),
+            (
+                args.include_request_headers,
+                "request_headers",
+                "headers",
+                "request_headers",
+            ),
+            (
+                args.include_response_headers,
+                "response_headers",
+                "headers",
+                "response_headers",
+            ),
+            (
+                args.include_request_body,
+                "request_body",
+                "",
+                "request_body",
+            ),
+            (
+                args.include_response_body,
+                "response_body",
+                "",
+                "response_body",
+            ),
+            (args.include_sse, "sse", "events", "sse_events"),
+            (args.include_ws, "ws", "frames", "ws_frames"),
+        ] {
+            if !selected {
+                continue;
+            }
+            let mut section = wire[key].take();
+            if matches!(key, "request_headers" | "response_headers")
+                && let Some(trailers) = section.get_mut("trailers")
+            {
+                data[if key == "request_headers" {
+                    "request_trailers"
+                } else {
+                    "response_trailers"
+                }] = trailers.take();
+            }
+            let status: crate::mcp::backend::TapSectionStatus =
+                serde_json::from_value(section.clone()).map_err(|_| invalid())?;
+            data["sections"][key] = serde_json::to_value(status).map_err(|_| invalid())?;
+            if field.is_empty() {
+                data[dest] = section;
+            } else if let Some(value) = section.get_mut(field) {
+                data[dest] = value.take();
+            }
+        }
+        return serde_json::from_value(data).map_err(|_| invalid());
+    }
+    if args.request_body_offset != 0
+        || args.response_body_offset != 0
+        || args.ws_after_seq != 0
+        || args.sse_offset != 0
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "Update verge-tapd to page through sanitized content",
+        ));
+    }
+    let detail = client.get_flow(id)?;
+    if detail.summary.id != id {
+        return Err(AppError::new(ErrorCode::CoreUnavailable, "Mismatched flow"));
+    }
+    let body = |enabled: bool, side: &str, size: i64| -> Result<_, AppError> {
+        if !enabled || size == 0 {
+            return Ok(None);
+        }
+        let chunk = client.get_body(id, side, 0, 65536, true)?;
+        if chunk.decode_error.is_some() {
+            return Err(AppError::new(
+                ErrorCode::StorageFailed,
+                "MitM body could not be decoded",
+            ));
+        }
+        Ok(Some(chunk))
+    };
+    let request = body(
+        args.include_request_body,
+        "request",
+        detail.request_body.captured_size,
+    )?;
+    let response = body(
+        args.include_response_body,
+        "response",
+        detail.response_body.captured_size,
+    )?;
+    let frames = if args.include_ws && detail.summary.is_websocket {
+        Some(client.get_ws_frames(id, 0, 50)?.frames)
+    } else {
+        None
+    };
+    let mut out = sanitize_tap_flow_inspection(
+        &detail,
+        request.as_ref(),
+        response.as_ref(),
+        frames.as_deref(),
+        args.max_body_bytes,
+        args.include_sse,
+        args.include_ws,
+    );
+    if let Some((path, query)) = out.path.split_once('?') {
+        if args.include_query {
+            out.query = Some(query.to_owned());
+        }
+        out.path = path.to_owned();
+    }
+    out.url.clear();
+    out.error = out.error.map(|_| "request failed".into());
+    if !args.include_path {
+        out.path.clear();
+    }
+    if !args.include_request_headers {
+        out.request_headers.clear();
+        out.request_trailers.clear();
+    }
+    if !args.include_response_headers {
+        out.response_headers.clear();
+        out.response_trailers.clear();
+    }
+    if args.max_events > 0 {
+        out.diagnostics.sse_truncated |= out.sse_events.len() > args.max_events;
+        out.sse_events.truncate(args.max_events);
+    }
+    if args.max_frames > 0 {
+        out.diagnostics.ws_truncated |= out.ws_frames.len() > args.max_frames;
+        out.ws_frames.truncate(args.max_frames);
+    }
+    Ok(out)
+}
+
+async fn wait_tap_events(
+    addr: &str,
+    token: &str,
+    args: &crate::mcp::backend::TapWaitArgs,
+) -> Result<crate::mcp::backend::TapWaitOutput, AppError> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(17))
+        .build()
+        .map_err(|_| tap_not_running_error())?;
+    let body = serde_json::to_vec(args)
+        .map_err(|_| AppError::new(ErrorCode::InvalidInput, "invalid wait parameters"))?;
+    let response = client
+        .post(format!("http://{addr}/api/wait"))
+        .header("X-Tap-Token", token)
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|_| tap_not_running_error())?;
+    match response.status().as_u16() {
+        200 => {}
+        400 => {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "invalid wait parameters",
+            ));
+        }
+        409 => {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                "too many concurrent waits",
+            ));
+        }
+        401 | 403 => {
+            return Err(AppError::new(
+                ErrorCode::PermissionDenied,
+                "MitM sidecar authorization failed",
+            ));
+        }
+        404 => {
+            // Older cores have no wait endpoint. Distinguish them from an expired flow.
+            let status = client
+                .get(format!("http://{addr}/api/status"))
+                .header("X-Tap-Token", token)
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|_| tap_not_running_error())?
+                .bytes()
+                .await
+                .map_err(|_| tap_not_running_error())?;
+            let status: crate::tap::TapStatusResponse =
+                serde_json::from_slice(&status).map_err(|_| tap_not_running_error())?;
+            if !status.diagnostics {
+                return Err(AppError::new(
+                    ErrorCode::CoreUnavailable,
+                    "Update verge-tapd to wait for flow events",
+                ));
+            }
+            return Err(AppError::new(
+                ErrorCode::NotFound,
+                "MitM captured flow not found",
+            ));
+        }
+        _ => {
+            return Err(AppError::new(
+                ErrorCode::CoreUnavailable,
+                "MitM wait failed",
+            ));
+        }
+    }
+    let data = response
+        .bytes()
+        .await
+        .map_err(|_| tap_not_running_error())?;
+    let out: crate::mcp::backend::TapWaitOutput = serde_json::from_slice(&data)
+        .map_err(|_| AppError::new(ErrorCode::CoreUnavailable, "invalid MitM wait response"))?;
+    if let Some(id) = args.flow_id
+        && out
+            .events
+            .iter()
+            .chain(out.flow_snapshot.iter())
+            .any(|item| item.id != id)
+    {
+        return Err(AppError::new(
+            ErrorCode::CoreUnavailable,
+            "Mismatched flow in wait response",
+        ));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod diagnosis_tests;

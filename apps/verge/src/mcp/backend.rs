@@ -900,6 +900,12 @@ pub struct McpTapStatusOutput {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct McpTapFlowSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_protocol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(flatten)]
+    pub diagnostics: crate::tap::TapDiagnostics,
     pub id: i64,
     pub commit_seq: i64,
     pub method: String,
@@ -1007,8 +1013,10 @@ pub struct McpTapControlOutput {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct McpTapSanitizedBody {
+    #[serde(default)]
     pub binary: bool,
     pub captured_size: i64,
+    #[serde(default)]
     pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
@@ -1037,14 +1045,119 @@ pub struct McpTapSanitizedWsFrame {
     pub truncated: bool,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TapInspectFlowArgs {
+    pub id: i64,
+    #[serde(default)]
+    pub include_path: bool,
+    #[serde(default)]
+    pub include_query: bool,
+    #[serde(default)]
+    pub include_request_headers: bool,
+    #[serde(default)]
+    pub include_response_headers: bool,
+    #[serde(default)]
+    pub include_request_body: bool,
+    #[serde(default)]
+    pub include_response_body: bool,
+    #[serde(default)]
+    pub include_sse: bool,
+    #[serde(default)]
+    pub include_ws: bool,
+    #[serde(default)]
+    pub max_body_bytes: usize,
+    #[serde(default)]
+    pub request_body_offset: usize,
+    #[serde(default)]
+    pub response_body_offset: usize,
+    #[serde(default)]
+    pub sse_offset: usize,
+    #[serde(default)]
+    pub max_events: usize,
+    #[serde(default)]
+    pub ws_after_seq: usize,
+    #[serde(default)]
+    pub max_frames: usize,
+}
+impl TapInspectFlowArgs {
+    pub fn normalize(&mut self) -> Result<(), AppError> {
+        if self.id <= 0
+            || self.max_body_bytes > 65536
+            || self.max_events > 50
+            || self.max_frames > 50
+        {
+            return Err(AppError::new(
+                crate::domain::ErrorCode::InvalidInput,
+                "Invalid flow ID or inspection budget",
+            ));
+        }
+        if self.max_body_bytes == 0 {
+            self.max_body_bytes = 16384;
+        }
+        Ok(())
+    }
+    pub fn parts(&self) -> Vec<&'static str> {
+        let mut names = vec!["metadata"];
+        for (selected, name) in [
+            (self.include_path, "path"),
+            (self.include_query, "query"),
+            (self.include_request_headers, "request headers"),
+            (self.include_response_headers, "response headers"),
+            (self.include_request_body, "request body"),
+            (self.include_response_body, "response body"),
+            (self.include_sse, "SSE"),
+            (self.include_ws, "WS"),
+        ] {
+            if selected {
+                names.push(name);
+            }
+        }
+        names
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TapSectionStatus {
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_sse_offset: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_ws_after_seq: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub budget_exhausted: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct McpTapInspectFlowOutput {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub request_trailers: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub response_trailers: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available: Option<BTreeMap<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sections: BTreeMap<String, TapSectionStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(flatten)]
+    pub diagnostics: crate::tap::TapDiagnostics,
     pub id: i64,
     pub commit_seq: i64,
     pub method: String,
     pub scheme: String,
     pub host: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub url: String,
     pub status: i32,
     pub protocol: String,
@@ -1052,13 +1165,14 @@ pub struct McpTapInspectFlowOutput {
     pub req_size: i64,
     pub res_size: i64,
     pub duration_ms: i64,
-    pub headers_ms: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upstream_protocol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub request_headers: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub response_headers: BTreeMap<String, Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_body: Option<McpTapSanitizedBody>,
@@ -1066,11 +1180,11 @@ pub struct McpTapInspectFlowOutput {
     pub response_body: Option<McpTapSanitizedBody>,
     pub is_sse: bool,
     pub sse_event_count: i64,
-    pub sse_truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sse_events: Vec<McpTapSanitizedSseEvent>,
     pub is_websocket: bool,
     pub ws_frame_count: i64,
-    pub ws_truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ws_frames: Vec<McpTapSanitizedWsFrame>,
 }
 
@@ -1079,6 +1193,7 @@ pub struct McpTapRuleGroup {
     pub id: String,
     pub name: String,
     pub enabled: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub source: String,
 }
 
@@ -1132,6 +1247,29 @@ pub struct McpTapComposeOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flow_id: Option<i64>,
     pub summary: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TapWaitArgs {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flow_id: Option<i64>,
+    pub after_seq: Option<i64>,
+    pub host: Option<String>,
+    pub kind: Option<String>,
+    pub until: Option<String>,
+    pub timeout_ms: Option<u32>,
+    pub max_events: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct TapWaitOutput {
+    pub events: Vec<McpTapFlowSummary>,
+    pub flow_snapshot: Option<McpTapFlowSummary>,
+    pub next_after_seq: i64,
+    pub timed_out: bool,
+    pub reset_required: bool,
+    pub truncated: bool,
 }
 
 pub trait McpBackend: Send + Sync + 'static {
@@ -1337,6 +1475,7 @@ pub trait McpBackend: Send + Sync + 'static {
             ))
         })
     }
+    fn tap_wait_events(&self, args: TapWaitArgs) -> BoxFutureResult<TapWaitOutput>;
     fn tap_get_flow(&self, _id: i64) -> BoxFutureResult<McpTapFlowSummary> {
         Box::pin(async {
             Err(AppError::new(
@@ -1408,12 +1547,7 @@ pub trait McpBackend: Send + Sync + 'static {
     }
     fn tap_inspect_flow(
         &self,
-        _id: i64,
-        _include_request_body: bool,
-        _include_response_body: bool,
-        _max_body_bytes: usize,
-        _include_sse: bool,
-        _include_ws: bool,
+        _args: TapInspectFlowArgs,
     ) -> BoxFutureResult<McpTapInspectFlowOutput> {
         Box::pin(async {
             Err(AppError::new(
@@ -1465,6 +1599,9 @@ pub fn sanitize_tap_content_type(raw: &str) -> String {
         .to_ascii_lowercase();
     match main.as_str() {
         "application/json"
+        | "application/x-ndjson"
+        | "application/ndjson"
+        | "application/jsonl"
         | "application/xml"
         | "application/octet-stream"
         | "application/x-www-form-urlencoded"
@@ -1523,6 +1660,9 @@ fn sanitize_tap_scheme(raw: &str) -> String {
 
 pub fn sanitize_tap_flow_summary(flow: &crate::tap::TapFlowSummary) -> McpTapFlowSummary {
     McpTapFlowSummary {
+        upstream_protocol: None,
+        error: None,
+        diagnostics: flow.diagnostics.clone(),
         id: flow.id,
         commit_seq: flow.commit_seq,
         method: sanitize_tap_method(&flow.method),
@@ -1852,7 +1992,7 @@ pub fn sanitize_tap_path_and_query(raw_path: &str) -> String {
                 if is_sensitive_query_key(&decoded_key) || is_sensitive_query_key(raw_key) {
                     sanitized_pairs.push(format!("{raw_key}={REDACTED_MARKER}"));
                 } else {
-                    sanitized_pairs.push(format!("{raw_key}={raw_val}"));
+                    sanitized_pairs.push(format!("{raw_key}={}", scrub_inline_secrets(raw_val)));
                 }
             }
             None => {
@@ -1884,7 +2024,13 @@ pub fn sanitize_tap_headers(
                         .collect(),
                 )
             } else {
-                (name.clone(), values.clone())
+                (
+                    name.clone(),
+                    values
+                        .iter()
+                        .map(|value| scrub_inline_secrets(value))
+                        .collect(),
+                )
             }
         })
         .collect()
@@ -1986,7 +2132,12 @@ pub fn sanitize_tap_body(
             text: None,
         };
     }
-    let (text, trimmed) = sanitize_text_payload(&chunk.data, max_body_bytes);
+    let (text, trimmed) =
+        if (chunk.truncated || chunk.has_more) && chunk.data.trim_start().starts_with(['{', '[']) {
+            (REDACTED_MARKER.into(), true)
+        } else {
+            sanitize_text_payload(&chunk.data, max_body_bytes)
+        };
     McpTapSanitizedBody {
         binary: false,
         captured_size,
@@ -2041,11 +2192,15 @@ pub fn sanitize_tap_flow_inspection(
             .iter()
             .take(MAX_TAP_INSPECT_SSE_EVENTS)
             .map(|event| {
-                let (data, trimmed) = sanitize_text_payload(&event.data, event_budget);
+                let (data, trimmed) = if event.truncated {
+                    (REDACTED_MARKER.into(), true)
+                } else {
+                    sanitize_text_payload(&event.data, event_budget)
+                };
                 McpTapSanitizedSseEvent {
                     offset_ms: event.offset_ms,
-                    event: event.event.clone(),
-                    id: event.id.clone(),
+                    event: scrub_inline_secrets(&event.event),
+                    id: event.id.as_deref().map(scrub_inline_secrets),
                     data,
                     truncated: event.truncated || trimmed,
                 }
@@ -2054,7 +2209,7 @@ pub fn sanitize_tap_flow_inspection(
     } else {
         Vec::new()
     };
-    let sse_truncated = detail.sse_truncated
+    let sse_truncated = detail.summary.diagnostics.sse_truncated
         || (include_sse && detail.sse_events.len() > MAX_TAP_INSPECT_SSE_EVENTS);
 
     let sanitized_ws_frames = if include_ws {
@@ -2064,7 +2219,8 @@ pub fn sanitize_tap_flow_inspection(
             .take(MAX_TAP_INSPECT_WS_FRAMES)
             .map(|frame| {
                 let is_binary = frame.opcode.eq_ignore_ascii_case("binary")
-                    || !frame.encoding.eq_ignore_ascii_case("utf-8")
+                    || !(frame.encoding.eq_ignore_ascii_case("utf-8")
+                        || frame.encoding.eq_ignore_ascii_case("utf8"))
                     || frame.payload_preview.contains('\0');
                 if is_binary {
                     McpTapSanitizedWsFrame {
@@ -2078,8 +2234,11 @@ pub fn sanitize_tap_flow_inspection(
                         truncated: frame.truncated,
                     }
                 } else {
-                    let (preview, trimmed) =
-                        sanitize_text_payload(&frame.payload_preview, event_budget);
+                    let (preview, trimmed) = if frame.truncated {
+                        (REDACTED_MARKER.into(), true)
+                    } else {
+                        sanitize_text_payload(&frame.payload_preview, event_budget)
+                    };
                     McpTapSanitizedWsFrame {
                         seq: frame.seq,
                         direction: frame.direction.clone(),
@@ -2096,10 +2255,15 @@ pub fn sanitize_tap_flow_inspection(
     } else {
         Vec::new()
     };
-    let ws_truncated = detail.ws_truncated
+    let ws_truncated = detail.summary.diagnostics.ws_truncated
         || (include_ws && ws_frames.is_some_and(|frames| frames.len() > MAX_TAP_INSPECT_WS_FRAMES));
 
     McpTapInspectFlowOutput {
+        request_trailers: sanitize_tap_headers(&detail.request_trailers),
+        response_trailers: sanitize_tap_headers(&detail.response_trailers),
+        available: None,
+        sections: Default::default(),
+        query: None,
         id: detail.summary.id,
         commit_seq: detail.summary.commit_seq,
         method: sanitize_tap_method(&detail.summary.method),
@@ -2113,7 +2277,11 @@ pub fn sanitize_tap_flow_inspection(
         req_size: detail.summary.req_size,
         res_size: detail.summary.res_size,
         duration_ms: detail.summary.duration_ms,
-        headers_ms: detail.headers_ms,
+        diagnostics: crate::tap::TapDiagnostics {
+            sse_truncated,
+            ws_truncated,
+            ..detail.summary.diagnostics.clone()
+        },
         upstream_protocol: detail.upstream_protocol.clone(),
         error: detail
             .error
@@ -2127,11 +2295,9 @@ pub fn sanitize_tap_flow_inspection(
         response_body,
         is_sse: detail.summary.is_sse,
         sse_event_count: detail.summary.sse_event_count,
-        sse_truncated,
         sse_events,
         is_websocket: detail.summary.is_websocket,
         ws_frame_count: detail.summary.ws_frame_count,
-        ws_truncated,
         ws_frames: sanitized_ws_frames,
     }
 }
@@ -2268,6 +2434,7 @@ mod tap_sanitize_tests {
     #[test]
     fn sanitize_tap_flow_strips_secrets_and_parameters() {
         let raw = TapFlowSummary {
+            diagnostics: Default::default(),
             id: 42,
             commit_seq: 99,
             method: "post".into(),
@@ -2322,6 +2489,7 @@ mod tap_sanitize_tests {
 
         let detail = TapFlowDetail {
             summary: TapFlowSummary {
+                diagnostics: Default::default(),
                 id: 7,
                 commit_seq: 19,
                 method: "POST".into(),
@@ -2393,7 +2561,7 @@ mod tap_sanitize_tests {
                 size: 48,
                 offset_ms: 5,
                 payload_preview: r#"{"refresh_token":"ws-tok","msg":"ping"}"#.into(),
-                encoding: "utf-8".into(),
+                encoding: "utf8".into(),
                 truncated: false,
             },
             TapWsFrame {
@@ -2525,7 +2693,8 @@ mod tap_sanitize_tests {
 
         let detail = TapFlowDetail {
             summary: TapFlowSummary {
-                id: 8,
+                diagnostics: Default::default(),
+ id: 8,
                 commit_seq: 20,
                 method: "POST".into(),
                 scheme: "https".into(),
@@ -2663,7 +2832,7 @@ mod tap_sanitize_tests {
                 .text
                 .as_deref()
                 .unwrap()
-                .contains("\"access_token\":\"[REDACTED]")
+                .contains("[REDACTED]")
         );
         assert!(
             inspected

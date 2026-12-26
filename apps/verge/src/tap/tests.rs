@@ -36,6 +36,7 @@ fn temp_test_dir(label: &str) -> PathBuf {
 
 fn sample_flow(id: i64, commit_seq: i64, status: i32) -> TapFlowSummary {
     TapFlowSummary {
+        diagnostics: Default::default(),
         id,
         commit_seq,
         method: "GET".into(),
@@ -1037,4 +1038,22 @@ fn validate_ruleset_rejects_unsupported_operators_and_invalid_numeric_ranges() {
             .expect_err(&format!("case '{label}' must fail offline validation"));
         assert_eq!(err.code, ErrorCode::InvalidInput, "case '{label}'");
     }
+}
+
+#[test]
+fn live_progress_ignores_stale_updates_and_preserves_observed_zero() {
+    let mut row = TapFlowSummary::default();
+    let TapStreamEvent::Ws(mut update)=parse_sse_frame("ws",r#"{"flow_id":1,"commit_seq":10,"total":4,"count":1,"res_size":300,"truncated":true,"timing":{"first_body_byte_ms":0}}"#).unwrap() else {panic!("expected ws")};
+    row.apply_live_update(&update, true);
+    update.commit_seq = 9;
+    update.total = 3;
+    update.res_size = Some(11);
+    row.apply_live_update(&update, true);
+    assert_eq!(
+        (row.commit_seq, row.ws_frame_count, row.res_size),
+        (10, 4, 300)
+    );
+    assert!(row.diagnostics.ws_truncated);
+    assert_eq!(row.diagnostics.timing.unwrap().first_body_byte_ms, Some(0));
+    assert_eq!(row.diagnostics.headers_ms, None);
 }

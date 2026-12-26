@@ -1307,6 +1307,9 @@ impl McpBackend for MockBackend {
         Box::pin(async {
             Ok(McpTapFlowsOutput {
                 flows: vec![McpTapFlowSummary {
+                    upstream_protocol: None,
+                    error: None,
+                    diagnostics: Default::default(),
                     id: 1,
                     commit_seq: 1,
                     method: "GET".into(),
@@ -1330,9 +1333,27 @@ impl McpBackend for MockBackend {
         })
     }
 
+    fn tap_wait_events(
+        &self,
+        args: super::backend::TapWaitArgs,
+    ) -> BoxFutureResult<super::backend::TapWaitOutput> {
+        Box::pin(async move {
+            Ok(super::backend::TapWaitOutput {
+                events: vec![],
+                flow_snapshot: None,
+                next_after_seq: args.after_seq.unwrap_or(0),
+                timed_out: true,
+                reset_required: false,
+                truncated: false,
+            })
+        })
+    }
     fn tap_get_flow(&self, id: i64) -> BoxFutureResult<McpTapFlowSummary> {
         Box::pin(async move {
             Ok(McpTapFlowSummary {
+                upstream_protocol: None,
+                error: None,
+                diagnostics: Default::default(),
                 id,
                 commit_seq: 1,
                 method: "GET".into(),
@@ -1515,47 +1536,62 @@ impl McpBackend for MockBackend {
 
     fn tap_inspect_flow(
         &self,
-        id: i64,
-        _include_request_body: bool,
-        _include_response_body: bool,
-        _max_body_bytes: usize,
-        _include_sse: bool,
-        _include_ws: bool,
+        args: super::backend::TapInspectFlowArgs,
     ) -> BoxFutureResult<McpTapInspectFlowOutput> {
         Box::pin(async move {
             Ok(McpTapInspectFlowOutput {
-                id,
+                request_trailers: Default::default(),
+                response_trailers: Default::default(),
+                available: None,
+                sections: Default::default(),
+                query: None,
+                id: args.id,
                 commit_seq: 1,
                 method: "POST".into(),
                 scheme: "https".into(),
                 host: "api.github.com".into(),
-                path: "/v1/items?token=[REDACTED]".into(),
-                url: "https://api.github.com/v1/items?token=[REDACTED]".into(),
+                path: if args.include_path {
+                    "/v1/items".into()
+                } else {
+                    String::new()
+                },
+                url: String::new(),
                 status: 200,
                 protocol: "HTTP/2".into(),
                 content_type: "application/json".into(),
                 req_size: 64,
                 res_size: 128,
                 duration_ms: 35,
-                headers_ms: 12,
+                diagnostics: crate::tap::TapDiagnostics {
+                    headers_ms: Some(12),
+                    ..Default::default()
+                },
                 upstream_protocol: Some("HTTP/2".into()),
                 error: None,
                 created_at: "2026-12-25T00:00:00Z".into(),
-                request_headers: std::collections::BTreeMap::from([(
-                    "Authorization".into(),
-                    vec!["[REDACTED]".into()],
-                )]),
-                response_headers: std::collections::BTreeMap::from([(
-                    "Content-Type".into(),
-                    vec!["application/json".into()],
-                )]),
-                request_body: Some(McpTapSanitizedBody {
+                request_headers: if !args.include_request_headers {
+                    Default::default()
+                } else {
+                    std::collections::BTreeMap::from([(
+                        "Authorization".into(),
+                        vec!["[REDACTED]".into()],
+                    )])
+                },
+                response_headers: if !args.include_response_headers {
+                    Default::default()
+                } else {
+                    std::collections::BTreeMap::from([(
+                        "Content-Type".into(),
+                        vec!["application/json".into()],
+                    )])
+                },
+                request_body: args.include_request_body.then_some(McpTapSanitizedBody {
                     binary: false,
                     captured_size: 32,
                     truncated: false,
                     text: Some(r#"{"token":"[REDACTED]"}"#.into()),
                 }),
-                response_body: Some(McpTapSanitizedBody {
+                response_body: args.include_response_body.then_some(McpTapSanitizedBody {
                     binary: false,
                     captured_size: 32,
                     truncated: false,
@@ -1563,11 +1599,9 @@ impl McpBackend for MockBackend {
                 }),
                 is_sse: false,
                 sse_event_count: 0,
-                sse_truncated: false,
                 sse_events: vec![],
                 is_websocket: false,
                 ws_frame_count: 0,
-                ws_truncated: false,
                 ws_frames: vec![],
             })
         })
@@ -1773,7 +1807,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     assert!(instructions.contains("verge_set_profile_script"));
     assert!(instructions.contains("verge_revert_last_change"));
 
-    // 2. tools/list: all 54 tools with inputSchema, outputSchema, and annotations
+    // 2. tools/list: all 55 tools with inputSchema, outputSchema, and annotations
     let tools_resp = post_mcp(
         &client,
         port,
@@ -1783,13 +1817,14 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     assert_eq!(tools_resp.status(), 200);
     let tools_json = resp_json(tools_resp);
     let tools = tools_json["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 54);
+    assert_eq!(tools.len(), 55);
     for tap_tool in [
         "tap_status",
         "tap_list_flows",
         "tap_get_flow",
         "tap_search_flows",
         "tap_get_config",
+        "tap_wait_events",
         "tap_inspect_flow",
         "tap_get_rules",
     ] {
@@ -1945,6 +1980,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
         (108, "tap_get_config", json!({})),
         (109, "tap_inspect_flow", json!({ "id": 1 })),
         (110, "tap_get_rules", json!({})),
+        (111, "tap_wait_events", json!({"flow_id":1,"timeout_ms":5})),
     ] {
         let resp = post_mcp(
             &client,
@@ -1964,6 +2000,24 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
             "tool {name} returned error: {body}"
         );
         assert!(body["result"]["structuredContent"].is_object());
+        let value = &body["result"]["structuredContent"];
+        if name == "tap_inspect_flow" {
+            for key in [
+                "url",
+                "path",
+                "request_body",
+                "response_body",
+                "request_headers",
+                "response_headers",
+                "sse_events",
+                "ws_frames",
+            ] {
+                assert!(value.get(key).is_none(), "{key}");
+            }
+        }
+        if name == "tap_get_rules" {
+            assert!(value["groups"][0].get("source").is_none());
+        }
     }
 
     // 4. Call all 8 write tools & verify McpActivity broadcast
@@ -2108,7 +2162,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     // All read + write tool calls are broadcast in real time; 26 of them are successful writes.
     {
         let recorded = activities.lock().unwrap();
-        assert_eq!(recorded.len(), 54);
+        assert_eq!(recorded.len(), 55);
         assert_eq!(
             recorded
                 .iter()
@@ -2405,8 +2459,8 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
             entry.summary
         );
     }
-    // 54 tools + 1 failed write + 4 resources + 6 prompts + 7 MitM guard calls = 72 McpActivity events.
-    assert_eq!(activities.lock().unwrap().len(), 72);
+    // 55 tools + 1 failed write + 4 resources + 6 prompts + 7 MitM guard calls = 73 McpActivity events.
+    assert_eq!(activities.lock().unwrap().len(), 73);
     let cleared = handle.clear_audit_log();
     assert!(cleared.recent_calls.is_empty());
 

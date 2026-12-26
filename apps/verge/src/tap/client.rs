@@ -97,10 +97,38 @@ impl TapClient {
         self.get_json(&url)
     }
 
+    pub fn list_flow_metadata(&self, filter: &TapFlowFilter) -> Result<TapFlowsPage, AppError> {
+        let mut url = self.endpoint("/api/flows")?;
+        append_filter_query(&mut url, filter, true);
+        url.query_pairs_mut().append_pair("view", "metadata");
+        self.get_json(&url)
+    }
+
+    pub fn get_flow_metadata<T: DeserializeOwned>(&self, id: i64) -> Result<T, AppError> {
+        validate_flow_id(id)?;
+        let mut url = self.endpoint(&format!("/api/flows/{id}"))?;
+        url.query_pairs_mut().append_pair("view", "metadata");
+        self.get_json(&url)
+    }
+
     pub fn get_flow(&self, id: i64) -> Result<TapFlowDetail, AppError> {
         validate_flow_id(id)?;
         let url = self.endpoint(&format!("/api/flows/{id}"))?;
         self.get_json(&url)
+    }
+
+    pub fn inspect_flow<T: DeserializeOwned>(
+        &self,
+        selection: &impl Serialize,
+    ) -> Result<T, AppError> {
+        let url = self.endpoint("/api/inspect")?;
+        let response = self.send(
+            self.http
+                .post(url)
+                .header("Content-Type", "application/json")
+                .body(serialize_json(selection)?),
+        )?;
+        parse_json_response(response)
     }
 
     pub fn get_body(

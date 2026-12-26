@@ -25,7 +25,7 @@
 - **实时观测与网络测试** — 内置实时流量概览、节点测速、规则检索、连接管理与分离日志，以及独立测试页，支持直连 / 代理 IPv4 & IPv6 检测、站点测速与路由探测。
 - **MitM 抓包与改写** — 集成可选的 `verge-tapd` 抓包内核，实时查看 HTTP / HTTPS、SSE 与 WebSocket 流量，支持 Whistle 风格改写 / 断点规则与局域网扫码安装 CA 证书。
 - **Tailscale 与自动化** — 原生接入 Mihomo Tailscale 组网（MagicDNS、子网分流、出口节点、TailRemote），配套本地网络诊断、智能故障转移与 Wi-Fi 场景自动切换。
-- **内置本地 MCP Server** — 仅监听回环地址的 OAuth 2.1 服务（54 个工具，覆盖代理管理与 MitM 抓包调试），内置 10 款 AI 客户端配置预设；默认关闭、启用后默认只读，自动脱敏配置凭据与抓包流量，并支持撤销最近 5 次可回滚的配置变更。
+- **内置本地 MCP Server** — 仅监听回环地址的 OAuth 2.1 服务（55 个工具，覆盖代理管理与 MitM 抓包调试），内置 10 款 AI 客户端配置预设；默认关闭、启用后默认只读，自动脱敏配置凭据与抓包流量，并支持撤销最近 5 次可回滚的配置变更。
 
 ---
 
@@ -60,7 +60,7 @@ xattr -cr /Applications/Verge.app
 | --- | --- |
 | [架构与运行时详解](docs/architecture.md) | 双进程模型、六段配置编译管线、TUN Helper、可选 MitM 内核、Tailscale 细节、快捷键与数据目录 |
 | [开发与构建指南](docs/development.md) | 开发环境要求、`make dev`、环境变量、多平台发布打包、签名与自更新校验、测试命令 |
-| [本地 CLI 与 MCP Server](docs/cli-and-mcp.md) | 54 个 MCP 工具说明、10 款 AI 客户端 OAuth / Bearer 接入方式与 CLI 用法 |
+| [本地 CLI 与 MCP Server](docs/cli-and-mcp.md) | 55 个 MCP 工具说明、10 款 AI 客户端 OAuth / Bearer 接入方式与 CLI 用法 |
 | [Profile 处理脚本](docs/profile-scripts.md) | Boa 沙箱 JavaScript 配置改写语法、示例与安全限制 |
 | [智能优化与网络诊断](docs/intelligent-optimization.md) | Network Doctor、确认式故障转移与 Wi-Fi 自动化场景 |
 | [设计与界面规范](DESIGN.md) | 视觉规范与布局约定（[GPUI Kit](docs/gpui-kit.md) · [UI Guidelines](docs/ui-guidelines.md)） |
