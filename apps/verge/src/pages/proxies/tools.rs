@@ -230,11 +230,12 @@ impl ProxyPage {
     }
 }
 
-fn trailing_action_width(lang: Lang, window: &Window) -> Pixels {
+pub(super) fn trailing_action_width(lang: Lang, window: &Window) -> Pixels {
     let rem = window.rem_size();
     let font_size = rems(0.875).to_pixels(rem);
     let font = window.text_style().font();
     let max_label_width = [
+        tr(lang, "proxies.test_all_groups"),
         tr(lang, "proxies.test_group"),
         tr(lang, "proxies.stop_testing"),
     ]

@@ -1489,7 +1489,8 @@ fn inline_script_toolbar_groups_actions_and_shows_dirty_hint_only_when_modified(
     cx.run_until_parked();
     assert!(cx.debug_bounds("profiles-list-header").is_some());
 
-    // Open Global Script (disabled, clean): no disable button, no dirty hint.
+    // Open Global Script (disabled, clean): independent enable switch present, no legacy
+    // disable / save-and-enable buttons, no dirty hint.
     cx.update(|window, cx| view.update(cx, |v, cx| v.open_inline_script(None, window, cx)));
     let script_req = rx.try_recv().unwrap();
     cx.update(|window, cx| {
@@ -1511,12 +1512,22 @@ fn inline_script_toolbar_groups_actions_and_shows_dirty_hint_only_when_modified(
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("script-help-tip").is_some());
+    let initial_switch = cx.debug_bounds("script-enable-switch").unwrap();
     assert!(cx.debug_bounds("disable-script").is_none());
+    assert!(cx.debug_bounds("enable-script").is_none());
     assert!(cx.debug_bounds("script-dirty-hint").is_none());
 
-    // Enable script: preview target + preview result grouped left of disable, left of save + enable.
-    cx.update(|_, cx| view.update(cx, |v, cx| v.submit_script("enable", cx)));
+    // Toggling the independent Enable Switch immediately dispatches SetProfileScript(Some(_)).
+    cx.simulate_click(initial_switch.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
     let enable_req = rx.try_recv().unwrap();
+    assert!(matches!(
+        enable_req.request,
+        UiRequest::Profile(AppCommand::SetProfileScript {
+            id: None,
+            source: Some(_),
+        })
+    ));
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
             v.script_response(
@@ -1535,24 +1546,29 @@ fn inline_script_toolbar_groups_actions_and_shows_dirty_hint_only_when_modified(
         });
     });
     cx.run_until_parked();
+    assert!(cx.debug_bounds("disable-script").is_none());
+    assert!(cx.debug_bounds("enable-script").is_none());
     let toolbar = cx.debug_bounds("profiles-script-toolbar").unwrap();
     let help_tip = cx.debug_bounds("script-help-tip").unwrap();
     let target_btn = cx.debug_bounds("script-preview-profile").unwrap();
+    let enable_switch = cx.debug_bounds("script-enable-switch").unwrap();
     let preview_btn = cx.debug_bounds("preview-script").unwrap();
-    let disable_btn = cx.debug_bounds("disable-script").unwrap();
     let save_btn = cx.debug_bounds("save-script-draft").unwrap();
-    let enable_btn = cx.debug_bounds("enable-script").unwrap();
-    assert!(target_btn.right() <= preview_btn.left());
-    assert!(preview_btn.right() <= disable_btn.left());
-    assert!(disable_btn.right() <= save_btn.left());
-    assert!(save_btn.right() <= enable_btn.left());
+    assert!(help_tip.right() <= target_btn.left());
+    assert!(target_btn.right() <= enable_switch.left());
+    assert!(enable_switch.right() <= preview_btn.left());
+    assert!(preview_btn.right() <= save_btn.left());
     assert!(
-        (help_tip.center().y - enable_btn.center().y).abs() <= gpui_kit::px(4.),
-        "wide script toolbar must keep identity and actions on one single row"
+        (help_tip.center().y - save_btn.center().y).abs() <= gpui_kit::px(4.),
+        "wide script toolbar must keep identity, preview, switch, and save on one single row"
     );
     assert!(
-        (toolbar.right() - enable_btn.right() - gpui_kit::px(16.)).abs() <= gpui_kit::px(1.),
-        "script primary action must flush-align to the right edge of the toolbar"
+        (preview_btn.center().y - save_btn.center().y).abs() <= gpui_kit::px(4.),
+        "preview button must sit in the top right header row next to save"
+    );
+    assert!(
+        (toolbar.right() - save_btn.right() - gpui_kit::px(16.)).abs() <= gpui_kit::px(1.),
+        "script save action must flush-align to the right edge of the toolbar"
     );
     assert_eq!(
         crate::i18n::tr(crate::i18n::Lang::ZhCn, "script.save"),
@@ -1564,31 +1580,33 @@ fn inline_script_toolbar_groups_actions_and_shows_dirty_hint_only_when_modified(
     );
     assert!(cx.debug_bounds("script-dirty-hint").is_none());
 
-    // Narrow split pane switches to a balanced two-row toolbar: actions stay right-aligned on row 1,
-    // preview controls sit together on row 2.
+    // Narrow split pane (980px, ~510px detail width) in zh-CN keeps Enable Switch, Preview, and
+    // Save together on row 1, moving only the Global Script preview target selector to row 2.
     cx.simulate_resize(gpui_kit::size(gpui_kit::px(980.), gpui_kit::px(760.)));
     cx.run_until_parked();
     let narrow_toolbar = cx.debug_bounds("profiles-script-toolbar").unwrap();
     let narrow_help = cx.debug_bounds("script-help-tip").unwrap();
     let narrow_target = cx.debug_bounds("script-preview-profile").unwrap();
+    let narrow_switch = cx.debug_bounds("script-enable-switch").unwrap();
     let narrow_preview = cx.debug_bounds("preview-script").unwrap();
-    let narrow_disable = cx.debug_bounds("disable-script").unwrap();
     let narrow_save = cx.debug_bounds("save-script-draft").unwrap();
-    let narrow_enable = cx.debug_bounds("enable-script").unwrap();
     assert!(
-        (narrow_help.center().y - narrow_enable.center().y).abs() <= gpui_kit::px(4.),
-        "narrow row 1 must keep identity on the left and save actions on the right"
+        (narrow_help.center().y - narrow_save.center().y).abs() <= gpui_kit::px(4.),
+        "narrow row 1 must keep identity on the left and switch + preview + save on the right"
     );
-    assert!(narrow_help.right() <= narrow_disable.left());
-    assert!(narrow_disable.right() <= narrow_save.left());
-    assert!(narrow_save.right() <= narrow_enable.left());
     assert!(
-        (narrow_toolbar.right() - narrow_enable.right() - gpui_kit::px(16.)).abs()
+        (narrow_preview.center().y - narrow_save.center().y).abs() <= gpui_kit::px(4.),
+        "preview button must not be orphaned below row 1"
+    );
+    assert!(narrow_help.right() <= narrow_switch.left());
+    assert!(narrow_switch.right() <= narrow_preview.left());
+    assert!(narrow_preview.right() <= narrow_save.left());
+    assert!(
+        (narrow_toolbar.right() - narrow_save.right() - gpui_kit::px(16.)).abs()
             <= gpui_kit::px(1.),
         "narrow row 1 actions must remain flush-aligned to the right edge"
     );
-    assert!(narrow_target.top() > narrow_enable.bottom());
-    assert!(narrow_target.right() <= narrow_preview.left());
+    assert!(narrow_target.top() > narrow_save.bottom());
 
     // Modifying editor source reveals the concise dirty hint.
     cx.update(|window, cx| {
@@ -1621,19 +1639,21 @@ fn inline_script_toolbar_groups_actions_and_shows_dirty_hint_only_when_modified(
     let en_global_toolbar = cx.debug_bounds("profiles-script-toolbar").unwrap();
     let en_global_help = cx.debug_bounds("script-help-tip").unwrap();
     let en_global_target = cx.debug_bounds("script-preview-profile").unwrap();
-    let en_global_preview = cx.debug_bounds("preview-script").unwrap();
-    let en_global_disable = cx.debug_bounds("disable-script").unwrap();
+    let en_global_switch = cx.debug_bounds("script-enable-switch").unwrap();
     let en_global_discard = cx.debug_bounds("profiles-discard-draft").unwrap();
+    let en_global_preview = cx.debug_bounds("preview-script").unwrap();
     let en_global_save = cx.debug_bounds("save-script-draft").unwrap();
-    let en_global_enable = cx.debug_bounds("enable-script").unwrap();
-    assert!(en_global_target.top() > en_global_help.bottom());
-    assert!(en_global_target.right() <= en_global_preview.left());
-    assert!(en_global_disable.top() > en_global_preview.bottom());
-    assert!(en_global_disable.right() <= en_global_discard.left());
-    assert!(en_global_discard.right() <= en_global_save.left());
-    assert!(en_global_save.right() <= en_global_enable.left());
+    assert!(en_global_help.right() <= en_global_target.left());
     assert!(
-        (en_global_toolbar.right() - en_global_enable.right() - gpui_kit::px(16.)).abs()
+        (en_global_help.center().y - en_global_target.center().y).abs() <= gpui_kit::px(4.),
+        "narrow English global script row 1 keeps title and preview target aligned"
+    );
+    assert!(en_global_switch.top() > en_global_help.bottom());
+    assert!(en_global_switch.right() <= en_global_discard.left());
+    assert!(en_global_discard.right() <= en_global_preview.left());
+    assert!(en_global_preview.right() <= en_global_save.left());
+    assert!(
+        (en_global_toolbar.right() - en_global_save.right() - gpui_kit::px(16.)).abs()
             <= gpui_kit::px(1.),
         "narrow English global script actions must stay flush-right without overlapping"
     );
@@ -1674,27 +1694,161 @@ fn inline_script_toolbar_groups_actions_and_shows_dirty_hint_only_when_modified(
     let en_prof_toolbar = cx.debug_bounds("profiles-script-toolbar").unwrap();
     let en_prof_back = cx.debug_bounds("profiles-back-overview").unwrap();
     let en_prof_help = cx.debug_bounds("script-help-tip").unwrap();
-    let en_prof_preview = cx.debug_bounds("preview-script").unwrap();
-    let en_prof_disable = cx.debug_bounds("disable-script").unwrap();
+    let en_prof_switch = cx.debug_bounds("script-enable-switch").unwrap();
     let en_prof_discard = cx.debug_bounds("profiles-discard-draft").unwrap();
+    let en_prof_preview = cx.debug_bounds("preview-script").unwrap();
     let en_prof_save = cx.debug_bounds("save-script-draft").unwrap();
-    let en_prof_enable = cx.debug_bounds("enable-script").unwrap();
     assert!(en_prof_back.right() <= en_prof_help.left());
     assert!(en_prof_help.right() <= en_prof_toolbar.right() - gpui_kit::px(16.) + gpui_kit::px(1.));
-    assert!(en_prof_preview.top() > en_prof_help.bottom());
-    assert!(en_prof_disable.right() <= en_prof_discard.left());
-    assert!(en_prof_discard.right() <= en_prof_save.left());
-    assert!(en_prof_save.right() <= en_prof_enable.left());
+    assert!(en_prof_switch.top() > en_prof_help.bottom());
+    assert!(en_prof_switch.right() <= en_prof_discard.left());
+    assert!(en_prof_discard.right() <= en_prof_preview.left());
+    assert!(en_prof_preview.right() <= en_prof_save.left());
     assert!(
-        en_prof_preview.right() <= en_prof_disable.left()
-            || en_prof_disable.top() > en_prof_preview.bottom(),
-        "narrow English profile script preview and actions must not overlap"
-    );
-    assert!(
-        (en_prof_toolbar.right() - en_prof_enable.right() - gpui_kit::px(16.)).abs()
+        (en_prof_toolbar.right() - en_prof_save.right() - gpui_kit::px(16.)).abs()
             <= gpui_kit::px(1.),
         "narrow English profile script actions must stay flush-right without overlapping"
     );
+
+    // At normal desktop width (1200px) in zh-CN, Profile Script fits identity, Enable Switch,
+    // Discard, Preview, and Save all on ONE single row.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.application_settings = Some(crate::domain::ApplicationSettingsSnapshot {
+                settings: crate::domain::ApplicationSettings {
+                    language: "zh-CN".into(),
+                    ..crate::domain::ApplicationSettings::default()
+                },
+                data_directory: "/tmp/verge-data".into(),
+                app_version: Some("0.1.0".into()),
+                network_scene_status: Default::default(),
+            });
+            cx.notify();
+        });
+    });
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(760.)));
+    cx.run_until_parked();
+    let zh_prof_help = cx.debug_bounds("script-help-tip").unwrap();
+    let zh_prof_switch = cx.debug_bounds("script-enable-switch").unwrap();
+    let zh_prof_preview = cx.debug_bounds("preview-script").unwrap();
+    let zh_prof_save = cx.debug_bounds("save-script-draft").unwrap();
+    assert!(zh_prof_help.right() <= zh_prof_switch.left());
+    assert!(zh_prof_switch.right() <= zh_prof_preview.left());
+    assert!(zh_prof_preview.right() <= zh_prof_save.left());
+    assert!(
+        (zh_prof_help.center().y - zh_prof_preview.center().y).abs() <= gpui_kit::px(4.)
+            && (zh_prof_preview.center().y - zh_prof_save.center().y).abs() <= gpui_kit::px(4.),
+        "desktop Profile Script toolbar must keep preview and actions on a single header row"
+    );
+
+    // Dismiss any prior toast notification so it does not occlude top-right toolbar clicks.
+    cx.update(|window, cx| window.clear_notifications(cx));
+    cx.run_until_parked();
+
+    // Saving while enabled applies the edited source immediately via SetProfileScript(Some(_)).
+    cx.simulate_click(zh_prof_save.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let save_enabled_req = rx.try_recv().unwrap();
+    assert!(matches!(
+        &save_enabled_req.request,
+        UiRequest::Profile(AppCommand::SetProfileScript {
+            id: Some(id),
+            source: Some(src),
+        }) if id == &main_id && src == "function main(c){c.port=7891;return c;}"
+    ));
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.script_response(
+                &response(
+                    &save_enabled_req,
+                    Ok(AppCommandOutput::ProfileScript(
+                        crate::script::ProfileScript {
+                            draft: "function main(c){c.port=7891;return c;}".into(),
+                            active: Some("function main(c){c.port=7891;return c;}".into()),
+                        },
+                    )),
+                ),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    cx.update(|window, cx| window.clear_notifications(cx));
+    cx.run_until_parked();
+
+    // Toggling the Enable Switch OFF dispatches SetProfileScript(None).
+    let zh_prof_switch = cx.debug_bounds("script-enable-switch").unwrap();
+    cx.simulate_click(zh_prof_switch.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let disable_req = rx.try_recv().unwrap();
+    assert!(matches!(
+        &disable_req.request,
+        UiRequest::Profile(AppCommand::SetProfileScript {
+            id: Some(id),
+            source: None,
+        }) if id == &main_id
+    ));
+}
+
+#[gpui_kit::test]
+fn profile_action_band_renders_single_four_column_row_and_falls_back_when_narrow(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (view, _rx, cx) = setup(cx);
+    let main_id = ProfileId::parse("main").unwrap();
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(760.)));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state
+                .daemon_capabilities
+                .push(crate::script::CAPABILITY.into());
+            v.state.page = crate::ui::Page::Profiles;
+            v.state.selected_profile = Some(main_id.clone());
+            v.state.profiles = vec![
+                Profile::new(
+                    main_id.clone(),
+                    "Main",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    0,
+                    None,
+                )
+                .unwrap(),
+            ];
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let yaml = cx.debug_bounds("profile-action-yaml").unwrap();
+    let merge = cx.debug_bounds("profile-action-merge").unwrap();
+    let script = cx.debug_bounds("profile-action-script").unwrap();
+    let merged = cx.debug_bounds("profile-action-merged").unwrap();
+    assert!(
+        (yaml.center().y - merge.center().y).abs() <= gpui_kit::px(1.)
+            && (merge.center().y - script.center().y).abs() <= gpui_kit::px(1.)
+            && (script.center().y - merged.center().y).abs() <= gpui_kit::px(1.),
+        "desktop profile action tiles must sit on one single horizontal row"
+    );
+    assert!(yaml.right() < merge.left());
+    assert!(merge.right() < script.left());
+    assert!(script.right() < merged.left());
+
+    // Very narrow window (< 480px detail width) falls back cleanly to a 2x2 grid.
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(640.), gpui_kit::px(760.)));
+    cx.run_until_parked();
+    let narrow_yaml = cx.debug_bounds("profile-action-yaml").unwrap();
+    let narrow_merge = cx.debug_bounds("profile-action-merge").unwrap();
+    let narrow_script = cx.debug_bounds("profile-action-script").unwrap();
+    let narrow_merged = cx.debug_bounds("profile-action-merged").unwrap();
+    assert!((narrow_yaml.center().y - narrow_merge.center().y).abs() <= gpui_kit::px(1.));
+    assert!((narrow_script.center().y - narrow_merged.center().y).abs() <= gpui_kit::px(1.));
+    assert!(narrow_yaml.right() < narrow_merge.left());
+    assert!(narrow_script.right() < narrow_merged.left());
+    assert!(narrow_script.top() > narrow_yaml.bottom());
 }
 
 #[gpui_kit::test]

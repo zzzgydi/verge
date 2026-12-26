@@ -1245,6 +1245,19 @@ impl Render for ProxyPage {
     }
 }
 
+#[derive(IntoElement)]
+struct SharedBatchActionButton {
+    lang: Lang,
+    build: Box<dyn FnOnce(Pixels) -> AnyElement>,
+}
+
+impl RenderOnce for SharedBatchActionButton {
+    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let width = tools::trailing_action_width(self.lang, window);
+        (self.build)(width)
+    }
+}
+
 pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     let lang = view.lang();
     let hairline = cx.theme().border;
@@ -1269,69 +1282,102 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
     let batch_action = show_batch_btn.then(|| {
         if let Some((done, total)) = batch_progress {
             if queued_total > 0 {
-                crate::kubai_icons::attach_kubai_button_icon(
-                    Button::new("stop-all-tests")
-                        .debug_selector(|| "stop-all-tests".into())
-                        .small()
-                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                        .rounded(px(TOOLBAR_CONTROL_RADIUS))
-                        .danger()
-                        .on_click(cx.listener(|this, _, _, cx| this.cancel_all_node_tests(cx))),
-                    view.kubai_icons.clone(),
-                    test_all_slot,
-                    crate::kubai_icons::KubaiLineIcon::CircleStop,
-                    px(TOOLBAR_ICON_SIZE),
-                    Some(
-                        fmt(
-                            lang,
-                            "proxies.testing_progress",
-                            &[("done", &done.to_string()), ("total", &total.to_string())],
-                        )
-                        .into(),
-                    ),
-                    false,
-                    false,
+                let icons = view.kubai_icons.clone();
+                let on_click =
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_all_node_tests(cx));
+                let label: SharedString = fmt(
+                    lang,
+                    "proxies.testing_progress",
+                    &[("done", &done.to_string()), ("total", &total.to_string())],
                 )
+                .into();
+                SharedBatchActionButton {
+                    lang,
+                    build: Box::new(move |width| {
+                        crate::kubai_icons::attach_kubai_button_icon(
+                            Button::new("stop-all-tests")
+                                .debug_selector(|| "stop-all-tests".into())
+                                .small()
+                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                .min_w(width)
+                                .justify_center()
+                                .flex_shrink_0()
+                                .rounded(px(TOOLBAR_CONTROL_RADIUS))
+                                .danger()
+                                .on_click(on_click),
+                            icons,
+                            test_all_slot,
+                            crate::kubai_icons::KubaiLineIcon::CircleStop,
+                            px(TOOLBAR_ICON_SIZE),
+                            Some(label),
+                            false,
+                            false,
+                        )
+                        .into_any_element()
+                    }),
+                }
                 .into_any_element()
             } else {
-                crate::kubai_icons::attach_kubai_button_icon(
-                    Button::new("batch-finishing")
-                        .debug_selector(|| "batch-finishing".into())
-                        .small()
-                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                        .rounded(px(TOOLBAR_CONTROL_RADIUS))
-                        .outline(),
-                    view.kubai_icons.clone(),
-                    test_all_slot,
-                    crate::kubai_icons::KubaiLineIcon::Gauge,
-                    px(TOOLBAR_ICON_SIZE),
-                    Some(format!("{done}/{total}").into()),
-                    true,
-                    false,
-                )
+                let icons = view.kubai_icons.clone();
+                let label: SharedString = format!("{done}/{total}").into();
+                SharedBatchActionButton {
+                    lang,
+                    build: Box::new(move |width| {
+                        crate::kubai_icons::attach_kubai_button_icon(
+                            Button::new("batch-finishing")
+                                .debug_selector(|| "batch-finishing".into())
+                                .small()
+                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                                .min_w(width)
+                                .justify_center()
+                                .flex_shrink_0()
+                                .rounded(px(TOOLBAR_CONTROL_RADIUS))
+                                .outline(),
+                            icons,
+                            test_all_slot,
+                            crate::kubai_icons::KubaiLineIcon::Gauge,
+                            px(TOOLBAR_ICON_SIZE),
+                            Some(label),
+                            true,
+                            false,
+                        )
+                        .into_any_element()
+                    }),
+                }
                 .into_any_element()
             }
         } else {
-            crate::kubai_icons::attach_kubai_button_icon(
-                Button::new("test-all-groups")
-                    .debug_selector(|| "test-all-groups".into())
-                    .small()
-                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                    .rounded(px(TOOLBAR_CONTROL_RADIUS))
-                    .outline()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.proxy_page
-                            .update(cx, |page, cx| page.test_all_visible_groups(cx));
-                        cx.notify();
-                    })),
-                view.kubai_icons.clone(),
-                test_all_slot,
-                crate::kubai_icons::KubaiLineIcon::Gauge,
-                px(TOOLBAR_ICON_SIZE),
-                Some(tr(lang, "proxies.test_all_groups").into()),
-                tests_blocked,
-                false,
-            )
+            let icons = view.kubai_icons.clone();
+            let on_click = cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.proxy_page
+                    .update(cx, |page, cx| page.test_all_visible_groups(cx));
+                cx.notify();
+            });
+            SharedBatchActionButton {
+                lang,
+                build: Box::new(move |width| {
+                    crate::kubai_icons::attach_kubai_button_icon(
+                        Button::new("test-all-groups")
+                            .debug_selector(|| "test-all-groups".into())
+                            .small()
+                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .w(width)
+                            .justify_center()
+                            .flex_shrink_0()
+                            .rounded(px(TOOLBAR_CONTROL_RADIUS))
+                            .outline()
+                            .on_click(on_click),
+                        icons,
+                        test_all_slot,
+                        crate::kubai_icons::KubaiLineIcon::Gauge,
+                        px(TOOLBAR_ICON_SIZE),
+                        Some(tr(lang, "proxies.test_all_groups").into()),
+                        tests_blocked,
+                        false,
+                    )
+                    .into_any_element()
+                }),
+            }
             .into_any_element()
         }
     });

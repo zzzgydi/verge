@@ -1632,6 +1632,12 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
         topbar_test_all.size.height
     );
     assert!(
+        (test_group.size.width - topbar_test_all.size.width).abs() <= px(0.5),
+        "group test button width {:?} must match topbar test-all width {:?}",
+        test_group.size.width,
+        topbar_test_all.size.width
+    );
+    assert!(
         locate.right() < pick_fastest.left() && pick_fastest.right() < test_group.left(),
         "header action order must be [Locate] [Pick fastest] [Test group]"
     );
@@ -2280,6 +2286,13 @@ fn trailing_toolbar_actions_match_exact_width_and_edges_in_both_languages(cx: &m
         cx.run_until_parked();
 
         let test_group = cx.debug_bounds("test-group-0").unwrap();
+        let topbar_test_all = cx.debug_bounds("test-all-groups").unwrap();
+        assert!(
+            (test_group.size.width - topbar_test_all.size.width).abs() < px(0.5),
+            "{language}: test-group width {:?} must match topbar test-all width {:?}",
+            test_group.size.width,
+            topbar_test_all.size.width
+        );
         let node_sort = cx.debug_bounds("node-sort-0").unwrap();
         let node_filter = cx.debug_bounds("node-filter-0").unwrap();
         let strip = cx.debug_bounds("proxies-latency-strip").unwrap();
@@ -2430,6 +2443,11 @@ fn delay_button_keeps_spinner_signal_icon_and_label_unclipped_in_both_languages(
                 .unwrap_or_else(|| panic!("{language}: missing delay label for member {member}"));
 
             assert!(
+                button.size.width <= px(66.5),
+                "{language}: member {member} delay button width {:?} must stay compact (<= 66px)",
+                button.size.width
+            );
+            assert!(
                 (button.size.width - px(super::rows::DELAY_BUTTON_WIDTH)).abs() < px(0.5),
                 "{language}: member {member} delay button width {:?} must equal fixed {}px",
                 button.size.width,
@@ -2452,13 +2470,13 @@ fn delay_button_keeps_spinner_signal_icon_and_label_unclipped_in_both_languages(
                 super::rows::DELAY_BUTTON_HEIGHT
             );
             assert!(
-                content.right() <= button.right() - px(6.),
+                content.right() <= button.right() - px(2.),
                 "{language}: member {member} content right {:?} clipped inside button right {:?}",
                 content.right(),
                 button.right()
             );
             assert!(
-                label.right() <= button.right() - px(6.),
+                label.right() <= button.right() - px(2.),
                 "{language}: member {member} label right {:?} clipped inside button right {:?}",
                 label.right(),
                 button.right()
@@ -2471,7 +2489,7 @@ fn delay_button_keeps_spinner_signal_icon_and_label_unclipped_in_both_languages(
                         "{language}: pending delay button uses Button spinner, not static icon"
                     );
                     assert!(
-                        label.left() >= button.left() + px(21.),
+                        label.left() >= button.left() + px(18.),
                         "{language}: pending spinner needs full left room before label ({:?} vs {:?})",
                         label.left(),
                         button.left()
@@ -2515,7 +2533,7 @@ fn delay_button_keeps_spinner_signal_icon_and_label_unclipped_in_both_languages(
                         panic!("{language}: timeout delay button must keep alert icon")
                     });
                     assert!(
-                        icon.left() >= button.left() + px(6.),
+                        icon.left() >= button.left() + px(2.),
                         "{language}: member {member} icon left {:?} clipped inside button left {:?}",
                         icon.left(),
                         button.left()

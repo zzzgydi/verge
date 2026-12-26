@@ -37,6 +37,7 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 
 const MASTER_PANE_WIDTH: f32 = 256.;
 const NARROW_BREAKPOINT: f32 = 760.;
+const ACTION_BAND_SINGLE_ROW_MIN_WIDTH: f32 = 480.;
 
 #[derive(Default)]
 pub(crate) struct ImportDialogState {
@@ -1161,9 +1162,14 @@ fn render_detail_pane(
                 .find(|(_, profile)| &profile.id == id)
             {
                 match subview {
-                    ProfileDetailSubview::Overview => {
-                        render_profile_overview(view, profile_index, profile, hairline, cx)
-                    }
+                    ProfileDetailSubview::Overview => render_profile_overview(
+                        view,
+                        profile_index,
+                        profile,
+                        detail_width,
+                        hairline,
+                        cx,
+                    ),
                     ProfileDetailSubview::Yaml => {
                         sheets::render_inline_yaml(view, id, hairline, cx)
                     }
@@ -1230,6 +1236,7 @@ fn render_profile_overview(
     view: &MainView,
     profile_index: usize,
     profile: &Profile,
+    detail_width: f32,
     hairline: Hsla,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
@@ -1485,68 +1492,94 @@ fn render_profile_overview(
     let on_open_merged = cx.listener(move |this, _, window, cx| {
         this.open_inline_merged(merged_id.clone(), window, cx);
     });
-    let action_band = v_flex()
-        .debug_selector(|| "profiles-action-band".into())
-        .w_full()
-        .flex_shrink_0()
-        .border_b_1()
-        .border_color(hairline)
-        .child(
-            h_flex()
-                .w_full()
-                .items_stretch()
-                .border_b_1()
-                .border_color(hairline)
-                .child(action_cell(
-                    "profile-action-yaml",
-                    IconName::FileText,
-                    tr(lang, "profiles.action.yaml_title"),
-                    tr(lang, "profiles.action.yaml_desc").to_owned(),
-                    cx.theme().muted_foreground,
-                    true,
-                    hairline,
-                    on_open_yaml,
-                    cx,
-                ))
-                .child(action_cell(
-                    "profile-action-merge",
-                    IconName::Settings2,
-                    tr(lang, "profiles.action.merge_title"),
-                    profile_merge_desc,
-                    profile_merge_desc_color,
-                    false,
-                    hairline,
-                    on_open_profile_merge,
-                    cx,
-                )),
-        )
-        .child(
-            h_flex()
-                .w_full()
-                .items_stretch()
-                .child(action_cell(
-                    "profile-action-script",
-                    IconName::SquareTerminal,
-                    tr(lang, "profiles.action.script_title"),
-                    script_desc,
-                    script_desc_color,
-                    true,
-                    hairline,
-                    on_open_script,
-                    cx,
-                ))
-                .child(action_cell(
-                    "profile-action-merged",
-                    IconName::Eye,
-                    tr(lang, "profiles.action.merged_title"),
-                    tr(lang, "profiles.action.merged_desc").to_owned(),
-                    cx.theme().muted_foreground,
-                    false,
-                    hairline,
-                    on_open_merged,
-                    cx,
-                )),
-        );
+    let yaml_tile = action_cell(
+        "profile-action-yaml",
+        IconName::FileText,
+        tr(lang, "profiles.action.yaml_title"),
+        tr(lang, "profiles.action.yaml_desc").to_owned(),
+        cx.theme().muted_foreground,
+        hairline,
+        on_open_yaml,
+        cx,
+    );
+    let merge_tile = action_cell(
+        "profile-action-merge",
+        IconName::Settings2,
+        tr(lang, "profiles.action.merge_title"),
+        profile_merge_desc,
+        profile_merge_desc_color,
+        hairline,
+        on_open_profile_merge,
+        cx,
+    );
+    let script_tile = action_cell(
+        "profile-action-script",
+        IconName::SquareTerminal,
+        tr(lang, "profiles.action.script_title"),
+        script_desc,
+        script_desc_color,
+        hairline,
+        on_open_script,
+        cx,
+    );
+    let merged_tile = action_cell(
+        "profile-action-merged",
+        IconName::Eye,
+        tr(lang, "profiles.action.merged_title"),
+        tr(lang, "profiles.action.merged_desc").to_owned(),
+        cx.theme().muted_foreground,
+        hairline,
+        on_open_merged,
+        cx,
+    );
+    let action_band = if detail_width >= ACTION_BAND_SINGLE_ROW_MIN_WIDTH {
+        div()
+            .debug_selector(|| "profiles-action-band".into())
+            .w_full()
+            .flex_shrink_0()
+            .px(px(20.))
+            .py(px(12.))
+            .border_b_1()
+            .border_color(hairline)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_stretch()
+                    .gap_2()
+                    .child(yaml_tile)
+                    .child(merge_tile)
+                    .child(script_tile)
+                    .child(merged_tile),
+            )
+            .into_any_element()
+    } else {
+        v_flex()
+            .debug_selector(|| "profiles-action-band".into())
+            .w_full()
+            .flex_shrink_0()
+            .px(px(20.))
+            .py(px(12.))
+            .gap_2()
+            .border_b_1()
+            .border_color(hairline)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_stretch()
+                    .gap_2()
+                    .child(yaml_tile)
+                    .child(merge_tile),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_stretch()
+                    .gap_2()
+                    .child(script_tile)
+                    .child(merged_tile),
+            )
+            .into_any_element()
+    };
 
     let (source_element, source_action) = match &profile.source {
         ProfileSource::Remote { url } => {
@@ -1827,7 +1860,6 @@ fn action_cell(
     title: &'static str,
     subtitle: String,
     subtitle_color: Hsla,
-    right_border: bool,
     hairline: Hsla,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
@@ -1837,11 +1869,11 @@ fn action_cell(
         .debug_selector(move || id.into())
         .flex_1()
         .min_w_0()
-        .px(px(16.))
-        .py(px(14.))
-        .when(right_border, |cell| {
-            cell.border_r_1().border_color(hairline)
-        })
+        .px(px(10.))
+        .py(px(10.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(hairline)
         .cursor_pointer()
         .hover(|style| style.bg(cx.theme().list_hover))
         .on_click(on_click)
@@ -1849,37 +1881,48 @@ fn action_cell(
             v_flex()
                 .w_full()
                 .min_w_0()
-                .gap_1()
+                .gap(px(3.))
                 .child(
                     h_flex()
                         .w_full()
                         .min_w_0()
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_1()
                         .child(
                             h_flex()
+                                .flex_1()
                                 .min_w_0()
                                 .items_center()
                                 .gap_1p5()
                                 .child(
                                     Icon::new(icon)
-                                        .size(px(14.))
+                                        .size(px(13.))
                                         .flex_shrink_0()
                                         .text_color(cx.theme().primary),
                                 )
-                                .child(div().text_sm().font_medium().truncate().child(title)),
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(12.5))
+                                        .line_height(px(17.))
+                                        .font_medium()
+                                        .truncate()
+                                        .child(title),
+                                ),
                         )
                         .child(
                             Icon::new(IconName::ChevronRight)
-                                .size(px(13.))
+                                .size(px(12.))
                                 .flex_shrink_0()
                                 .text_color(cx.theme().muted_foreground),
                         ),
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(11.))
+                        .line_height(px(15.))
                         .truncate()
                         .text_color(subtitle_color)
                         .child(subtitle),
