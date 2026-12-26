@@ -5,8 +5,8 @@
 //! 订阅、窗口激活、重复实例）与批量实时事件转发。
 
 use crate::domain::{
-    ApplicationSettingsSnapshot, ClosedConnectionEntry, Profile, ProfileId, RealtimeEvent,
-    RuntimeSettings, TrafficEvent,
+    ApplicationSettingsSnapshot, ClosedConnectionEntry, LogEvent, Profile, ProfileId,
+    RealtimeEvent, RuntimeSettings, TrafficEvent,
 };
 use crate::ui::{UiRequestEnvelope, UiResponseEnvelope};
 use serde::{Deserialize, Serialize};
@@ -106,6 +106,8 @@ pub struct InitialSnapshot {
     pub traffic_total_down: u64,
     #[serde(default)]
     pub closed_connections: Vec<ClosedConnectionEntry>,
+    #[serde(default)]
+    pub recent_logs: Vec<LogEvent>,
 }
 
 impl Default for InitialSnapshot {
@@ -131,6 +133,7 @@ impl Default for InitialSnapshot {
             traffic_total_up: 0,
             traffic_total_down: 0,
             closed_connections: Vec::new(),
+            recent_logs: Vec::new(),
         }
     }
 }
@@ -141,5 +144,50 @@ impl InitialSnapshot {
         self.profiles.is_empty()
             && self.selected_profile.is_none()
             && self.runtime_settings.is_none()
+    }
+}
+
+#[cfg(test)]
+mod recent_logs_compat_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn initial_snapshot_deserializes_without_recent_logs_and_preserves_when_present() {
+        let legacy = json!({
+            "capabilities": [],
+            "profiles": [],
+            "selected_profile": null,
+            "application_settings": {
+                "settings": {},
+                "data_directory": "/tmp/verge"
+            },
+            "runtime_settings": null
+        });
+        let decoded_legacy: InitialSnapshot = serde_json::from_value(legacy).unwrap();
+        assert!(decoded_legacy.recent_logs.is_empty());
+
+        let with_logs = json!({
+            "capabilities": [],
+            "profiles": [],
+            "selected_profile": null,
+            "application_settings": {
+                "settings": {},
+                "data_directory": "/tmp/verge"
+            },
+            "runtime_settings": null,
+            "recent_logs": [
+                { "type": "info", "payload": "[TCP] example.com --> HK-01" },
+                { "type": "warning", "payload": "slow dns lookup" }
+            ]
+        });
+        let decoded: InitialSnapshot = serde_json::from_value(with_logs).unwrap();
+        assert_eq!(decoded.recent_logs.len(), 2);
+        assert_eq!(decoded.recent_logs[0].level, "info");
+        assert_eq!(
+            decoded.recent_logs[0].payload,
+            "[TCP] example.com --> HK-01"
+        );
+        assert_eq!(decoded.recent_logs[1].level, "warning");
     }
 }

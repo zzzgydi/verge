@@ -30,7 +30,8 @@ pub const RADAR_GROUP_HEIGHT: f32 = 62.;
 pub const STREAM_GROUP_HEIGHT: f32 = 46.;
 pub const GROUP_CHILD_HEIGHT: f32 = 54.;
 pub const GROUP_CHILD_INDENT: f32 = 32.;
-pub const GROUP_SHARE_WIDTH: f32 = 70.;
+pub const GROUP_SHARE_WIDTH: f32 = 54.;
+pub const GROUP_SHARE_PIE_SIZE: f32 = 15.;
 
 #[derive(Clone, Debug)]
 pub enum CardListItem {
@@ -64,11 +65,31 @@ pub fn outbound_kind(
 }
 
 pub fn outbound_color(kind: ConnectionOutboundKind, cx: &App) -> Hsla {
-    match kind {
-        ConnectionOutboundKind::Proxy => cx.theme().primary,
-        ConnectionOutboundKind::Direct => cx.theme().chart_2,
-        ConnectionOutboundKind::Tailscale => cx.theme().success,
-    }
+    let dark = cx.theme().is_dark();
+    let hex = match kind {
+        ConnectionOutboundKind::Proxy => {
+            if dark {
+                0xa78bfa
+            } else {
+                0x7c3aed
+            }
+        }
+        ConnectionOutboundKind::Direct => {
+            if dark {
+                0x4ade80
+            } else {
+                0x16a34a
+            }
+        }
+        ConnectionOutboundKind::Tailscale => {
+            if dark {
+                0x38bdf8
+            } else {
+                0x0284c7
+            }
+        }
+    };
+    Hsla::from(rgb(hex))
 }
 
 pub fn outbound_label(lang: Lang, kind: ConnectionOutboundKind) -> &'static str {
@@ -123,6 +144,114 @@ pub fn bandwidth_share_bar(
                     .bg(fill_color),
             )
         })
+}
+
+pub fn bandwidth_share_pie(
+    share_ratio: f32,
+    fill_color: Hsla,
+    debug_id: Option<String>,
+    cx: &App,
+) -> Div {
+    let dark = cx.theme().is_dark();
+    let ratio = share_ratio.clamp(0.0, 1.0);
+    let track_fill = fill_color.opacity(if dark { 0.14 } else { 0.10 });
+    let track_ring = fill_color.opacity(if dark { 0.36 } else { 0.30 });
+
+    let mut container = div().size(px(GROUP_SHARE_PIE_SIZE)).flex_shrink_0();
+    if let Some(id) = debug_id {
+        container = container.debug_selector(move || id.clone());
+    }
+    container.child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                const CIRCLE_STEPS: usize = 32;
+                let cx_pt = f32::from(bounds.left()) + f32::from(bounds.size.width) * 0.5;
+                let cy_pt = f32::from(bounds.top()) + f32::from(bounds.size.height) * 0.5;
+                let radius =
+                    (f32::from(bounds.size.width).min(f32::from(bounds.size.height)) * 0.5 - 0.75)
+                        .max(1.0);
+
+                let mut track = PathBuilder::fill();
+                for step in 0..CIRCLE_STEPS {
+                    let angle = -std::f32::consts::FRAC_PI_2
+                        + std::f32::consts::TAU * (step as f32 / CIRCLE_STEPS as f32);
+                    let pt = point(
+                        px(cx_pt + radius * angle.cos()),
+                        px(cy_pt + radius * angle.sin()),
+                    );
+                    if step == 0 {
+                        track.move_to(pt);
+                    } else {
+                        track.line_to(pt);
+                    }
+                }
+                track.close();
+                if let Ok(path) = track.build() {
+                    window.paint_path(path, track_fill);
+                }
+
+                let mut ring = PathBuilder::stroke(px(1.0));
+                for step in 0..=CIRCLE_STEPS {
+                    let angle = -std::f32::consts::FRAC_PI_2
+                        + std::f32::consts::TAU
+                            * ((step % CIRCLE_STEPS) as f32 / CIRCLE_STEPS as f32);
+                    let pt = point(
+                        px(cx_pt + radius * angle.cos()),
+                        px(cy_pt + radius * angle.sin()),
+                    );
+                    if step == 0 {
+                        ring.move_to(pt);
+                    } else {
+                        ring.line_to(pt);
+                    }
+                }
+                if let Ok(path) = ring.build() {
+                    window.paint_path(path, track_ring);
+                }
+
+                if ratio >= 0.995 {
+                    let mut full = PathBuilder::fill();
+                    for step in 0..CIRCLE_STEPS {
+                        let angle = -std::f32::consts::FRAC_PI_2
+                            + std::f32::consts::TAU * (step as f32 / CIRCLE_STEPS as f32);
+                        let pt = point(
+                            px(cx_pt + radius * angle.cos()),
+                            px(cy_pt + radius * angle.sin()),
+                        );
+                        if step == 0 {
+                            full.move_to(pt);
+                        } else {
+                            full.line_to(pt);
+                        }
+                    }
+                    full.close();
+                    if let Ok(path) = full.build() {
+                        window.paint_path(path, fill_color);
+                    }
+                } else if ratio > 0.005 {
+                    let sweep = std::f32::consts::TAU * ratio;
+                    let steps =
+                        ((ratio * CIRCLE_STEPS as f32).ceil() as usize).clamp(4, CIRCLE_STEPS);
+                    let mut slice = PathBuilder::fill();
+                    slice.move_to(point(px(cx_pt), px(cy_pt)));
+                    for step in 0..=steps {
+                        let angle =
+                            -std::f32::consts::FRAC_PI_2 + sweep * (step as f32 / steps as f32);
+                        slice.line_to(point(
+                            px(cx_pt + radius * angle.cos()),
+                            px(cy_pt + radius * angle.sin()),
+                        ));
+                    }
+                    slice.close();
+                    if let Ok(path) = slice.build() {
+                        window.paint_path(path, fill_color);
+                    }
+                }
+            },
+        )
+        .size_full(),
+    )
 }
 
 pub fn connection_host_port(connection: &Connection) -> String {
@@ -812,25 +941,28 @@ fn render_group_header(
                 .when(radar, |el| {
                     let pct = (group.share_ratio * 100.0).round() as u32;
                     el.child(
-                        v_flex()
+                        h_flex()
                             .debug_selector(move || format!("connection-group-share-{group_ix}"))
                             .w(px(GROUP_SHARE_WIDTH))
                             .flex_shrink_0()
-                            .gap_1()
-                            .items_end()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(5.))
+                            .child(bandwidth_share_pie(
+                                group.share_ratio,
+                                accent,
+                                Some(format!("connection-group-share-pie-{group_ix}")),
+                                cx,
+                            ))
                             .child(
                                 div()
+                                    .whitespace_nowrap()
                                     .text_size(px(11.))
+                                    .font_medium()
                                     .font_features(appearance::tabular_nums())
                                     .text_color(cx.theme().muted_foreground)
                                     .child(format!("{pct}%")),
-                            )
-                            .child(bandwidth_share_bar(
-                                group.share_ratio,
-                                accent,
-                                Some(GROUP_SHARE_WIDTH),
-                                cx,
-                            )),
+                            ),
                     )
                 })
                 .when(can_pin, |el| {
@@ -939,8 +1071,7 @@ pub fn chain_pill(
     cx: &App,
 ) -> Stateful<Div> {
     let dark = cx.theme().is_dark();
-    let tailscale = outbound == ConnectionOutboundKind::Tailscale;
-    let direct = outbound == ConnectionOutboundKind::Direct;
+    let color = outbound_color(outbound, cx);
     let tip = label.clone();
     div()
         .id(id)
@@ -954,25 +1085,9 @@ pub fn chain_pill(
         .line_height(px(16.))
         .font_medium()
         .border_1()
-        .when(tailscale, |el| {
-            el.bg(cx.theme().success.opacity(if dark { 0.16 } else { 0.09 }))
-                .border_color(cx.theme().success.opacity(if dark { 0.34 } else { 0.24 }))
-                .text_color(cx.theme().success)
-        })
-        .when(!tailscale && direct, |el| {
-            el.bg(cx.theme().chart_2.opacity(if dark { 0.16 } else { 0.09 }))
-                .border_color(cx.theme().chart_2.opacity(if dark { 0.34 } else { 0.24 }))
-                .text_color(cx.theme().chart_2)
-        })
-        .when(!tailscale && !direct, |el| {
-            el.bg(cx.theme().accent)
-                .border_color(
-                    cx.theme()
-                        .list_active_border
-                        .opacity(if dark { 0.55 } else { 0.75 }),
-                )
-                .text_color(cx.theme().accent_foreground)
-        })
+        .bg(color.opacity(if dark { 0.16 } else { 0.09 }))
+        .border_color(color.opacity(if dark { 0.34 } else { 0.24 }))
+        .text_color(color)
         .child(label)
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
 }

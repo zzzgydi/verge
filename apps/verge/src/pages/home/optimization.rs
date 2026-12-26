@@ -3,7 +3,7 @@ mod sections;
 #[cfg(test)]
 mod tests;
 use crate::{
-    appearance,
+    appearance::{self, metrics},
     i18n::{self, Lang, tr},
     optimization::{Command, Phase, Plan, Report, Severity, Snapshot},
     ui::{Page, UiAction},
@@ -34,6 +34,10 @@ const OVERLAY_MARGIN_PX: f32 = 16.0;
 const OVERLAY_MAX_WIDTH_PX: f32 = 440.0;
 const OVERLAY_RADIUS_PX: f32 = 14.0;
 const OVERLAY_INNER_RADIUS_PX: f32 = OVERLAY_RADIUS_PX - 1.0;
+/// Aligns `optimization-topbar`'s bottom hairline flush with `home-topbar`'s bottom hairline
+/// behind it (`WINDOW_INSET + 1 + FULL_BLEED_HEADER_HEIGHT` == `OVERLAY_MARGIN_PX + 1 + OVERLAY_TOPBAR_HEIGHT_PX`).
+const OVERLAY_TOPBAR_HEIGHT_PX: f32 =
+    metrics::FULL_BLEED_HEADER_HEIGHT - (OVERLAY_MARGIN_PX - metrics::WINDOW_INSET);
 const CARD_SHELL_RADIUS_PX: f32 = 10.0;
 const CARD_SHELL_INNER_RADIUS_PX: f32 = CARD_SHELL_RADIUS_PX - 1.0;
 
@@ -823,14 +827,14 @@ impl Panel {
             .debug_selector(|| "optimization-topbar".into())
             .w_full()
             .flex_shrink_0()
-            .h(px(50.))
+            .h(px(OVERLAY_TOPBAR_HEIGHT_PX))
             .items_center()
             .justify_between()
             .gap_2()
             .px_4()
             .rounded_t(px(OVERLAY_INNER_RADIUS_PX))
             .border_b_1()
-            .border_color(cx.theme().border.opacity(if dark { 0.85 } else { 0.75 }));
+            .border_color(cx.theme().border.opacity(if dark { 0.85 } else { 0.9 }));
 
         let close_button = self.view.is_some().then(|| {
             Button::new("optimization-close")
@@ -1199,7 +1203,7 @@ impl Panel {
                             .debug_selector(|| "health-open-compare".into())
                             .label(tr(lang, "health.compare"))
                             .small()
-                            .ghost()
+                            .outline()
                             .disabled(self.disabled())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.optimize = true;
@@ -1242,7 +1246,7 @@ impl Panel {
                         Button::new("health-run")
                             .label(tr(lang, "health.check_again"))
                             .small()
-                            .ghost()
+                            .outline()
                             .disabled(self.disabled())
                             .on_click(cx.listener(|this, _, _, cx| this.request_check(cx))),
                     );
@@ -1287,7 +1291,7 @@ impl Panel {
                         Button::new("health-run")
                             .label(tr(lang, "health.check_again"))
                             .small()
-                            .ghost()
+                            .outline()
                             .disabled(self.disabled())
                             .on_click(cx.listener(|this, _, _, cx| this.request_check(cx))),
                     );

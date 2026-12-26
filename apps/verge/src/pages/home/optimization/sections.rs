@@ -200,7 +200,7 @@ impl Panel {
                             .debug_selector(|| "health-discard-plan".into())
                             .label(tr(lang, "health.discard_plan"))
                             .small()
-                            .ghost()
+                            .outline()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.dismissed_plan = Some(dismiss_id.clone());
                                 this.optimize = false;
@@ -251,7 +251,7 @@ impl Panel {
                             Button::new("health-run")
                                 .label(tr(lang, "health.check_again"))
                                 .small()
-                                .ghost()
+                                .outline()
                                 .disabled(self.disabled())
                                 .on_click(cx.listener(|this, _, _, cx| this.request_check(cx))),
                         ),
@@ -280,7 +280,7 @@ impl Panel {
                             Button::new("health-run")
                                 .label(tr(lang, "health.check_again"))
                                 .small()
-                                .ghost()
+                                .outline()
                                 .disabled(self.disabled())
                                 .on_click(cx.listener(|this, _, _, cx| this.request_check(cx))),
                         ),
@@ -366,7 +366,7 @@ impl Panel {
                         Button::new("health-run")
                             .label(tr(lang, "health.check_again"))
                             .small()
-                            .ghost()
+                            .outline()
                             .disabled(self.disabled())
                             .on_click(cx.listener(|this, _, _, cx| this.request_check(cx))),
                     ),

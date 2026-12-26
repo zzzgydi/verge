@@ -41,7 +41,7 @@ mod pin;
 
 use cards::{
     CardListItem, card_sizes, chain_pill, connection_chain_label, connection_rule,
-    connection_target, outbound_kind, render_cards,
+    connection_target, outbound_color, outbound_kind, render_cards,
 };
 pub use inspector::InspectorPanelState;
 
@@ -1944,21 +1944,21 @@ fn render_summary_strip(
                         .font_features(appearance::tabular_nums())
                         .child(outbound_split_chip(
                             "connections-summary-outbound-proxy",
-                            cx.theme().primary,
+                            outbound_color(ConnectionOutboundKind::Proxy, cx),
                             tr(lang, "connections.outbound.proxy"),
                             proxy_count,
                             cx,
                         ))
                         .child(outbound_split_chip(
                             "connections-summary-outbound-direct",
-                            cx.theme().chart_2,
+                            outbound_color(ConnectionOutboundKind::Direct, cx),
                             tr(lang, "connections.outbound.direct"),
                             direct_count,
                             cx,
                         ))
                         .child(outbound_split_chip(
                             "connections-summary-outbound-tailscale",
-                            cx.theme().success,
+                            outbound_color(ConnectionOutboundKind::Tailscale, cx),
                             tr(lang, "connections.outbound.tailscale"),
                             tailscale_count,
                             cx,
@@ -2116,17 +2116,17 @@ fn outbound_filter_pills(
                 ConnectionOutboundFilter::Proxy => (
                     "connections-outbound-proxy",
                     "connections.outbound.proxy",
-                    Some(cx.theme().primary),
+                    Some(outbound_color(ConnectionOutboundKind::Proxy, cx)),
                 ),
                 ConnectionOutboundFilter::Direct => (
                     "connections-outbound-direct",
                     "connections.outbound.direct",
-                    Some(cx.theme().chart_2),
+                    Some(outbound_color(ConnectionOutboundKind::Direct, cx)),
                 ),
                 ConnectionOutboundFilter::Tailscale => (
                     "connections-outbound-tailscale",
                     "connections.outbound.tailscale",
-                    Some(cx.theme().success),
+                    Some(outbound_color(ConnectionOutboundKind::Tailscale, cx)),
                 ),
             };
             Button::new(id)

@@ -371,6 +371,15 @@ fn floating_card_margins_dismiss_paths_and_motion_settle_cleanly(cx: &mut TestAp
     assert!(topbar.top() >= card.top() + px(0.5));
     assert!(topbar.left() >= card.left() + px(0.5));
     assert!(topbar.right() <= card.right() - px(0.5));
+    let home_topbar = cx
+        .debug_bounds("home-topbar")
+        .expect("home topbar must be mounted behind floating card");
+    assert!(
+        (topbar.bottom() - home_topbar.bottom()).abs() < px(1.),
+        "Network Doctor topbar bottom hairline ({:?}) must align flush with Home topbar bottom hairline ({:?})",
+        topbar.bottom(),
+        home_topbar.bottom(),
+    );
     let scroll = cx
         .debug_bounds("optimization-scroll-viewport")
         .expect("floating card scroll viewport must be mounted");
@@ -908,5 +917,77 @@ fn inline_compare_open_proxies_cta_places_trailing_arrow_right_of_label(cx: &mut
     assert!(
         label.right() <= icon.left(),
         "inline compare Open Proxies CTA must place arrow icon to the right of label"
+    );
+}
+
+#[gpui_kit::test]
+fn diagnostic_result_recheck_and_compare_buttons_share_height_and_alignment(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder = Rc::new(RefCell::new(None));
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        view.update(cx, |v, _| {
+            v.state.optimization = Snapshot {
+                active_probes: true,
+                report: Some(Report {
+                    id: 14,
+                    captured_at: crate::optimization::now(),
+                    groups: vec!["Proxy".into()],
+                    findings: vec![Finding {
+                        code: "profile".into(),
+                        severity: Severity::Pass,
+                        detail: "Main".into(),
+                    }],
+                    measurements: vec![
+                        crate::optimization::Measurement {
+                            node: "HK-01".into(),
+                            target: 0,
+                            delay_ms: Some(45),
+                            captured_at: crate::optimization::now(),
+                        },
+                        crate::optimization::Measurement {
+                            node: "HK-01".into(),
+                            target: 1,
+                            delay_ms: Some(52),
+                            captured_at: crate::optimization::now(),
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+        });
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(960.), px(640.)));
+    cx.run_until_parked();
+
+    cx.update(|window, app| {
+        view.update(app, |v, cx| v.open_optimization(false, window, cx));
+    });
+    cx.run_until_parked();
+
+    let recheck = cx
+        .debug_bounds("health-primary")
+        .expect("recheck button must render in healthy result card");
+    let compare = cx
+        .debug_bounds("health-open-compare")
+        .expect("compare button must render beside recheck button");
+    assert!(
+        (recheck.size.height - compare.size.height).abs() < px(0.5),
+        "recheck ({recheck:?}) and compare ({compare:?}) buttons must share identical height"
+    );
+    assert!(
+        (recheck.center().y - compare.center().y).abs() < px(1.),
+        "recheck ({recheck:?}) and compare ({compare:?}) buttons must align on one row"
     );
 }

@@ -1845,6 +1845,18 @@ fn grouped_child_dividers_group_header_metric_order_and_no_filter_clear_button(
             (share.size.width - px(cards::GROUP_SHARE_WIDTH)).abs() <= px(1.),
             "group share column width must match GROUP_SHARE_WIDTH in {mode:?}: {share:?}"
         );
+        let pie = cx
+            .debug_bounds("connection-group-share-pie-0")
+            .expect("group header mini pie chart must render");
+        assert!(
+            (pie.size.width - px(cards::GROUP_SHARE_PIE_SIZE)).abs() <= px(0.5)
+                && (pie.size.height - px(cards::GROUP_SHARE_PIE_SIZE)).abs() <= px(0.5),
+            "mini pie chart must be a compact square in {mode:?}: {pie:?}"
+        );
+        assert!(
+            pie.left() >= share.left() - px(0.5) && pie.right() <= share.right() + px(0.5),
+            "mini pie chart must sit inside group share slot in {mode:?}: {pie:?} vs {share:?}"
+        );
 
         for (child_selector, divider_selector) in [
             ("connection-child-c1", "connection-child-divider-c1"),
@@ -2569,4 +2581,39 @@ fn error_toast_suppresses_duplicate_global_error_overlay_and_keeps_fallback(
         cx.debug_bounds("global-operation-error-overlay").is_some(),
         "errors without a notification toast must still surface in global-operation-error-overlay"
     );
+}
+
+#[gpui_kit::test]
+fn outbound_category_colors_have_high_hue_separation_in_light_and_dark_themes(
+    cx: &mut TestAppContext,
+) {
+    fn circular_hue_distance(a: f32, b: f32) -> f32 {
+        let diff = (a - b).abs();
+        diff.min(1.0 - diff)
+    }
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        for mode in [
+            gpui_kit::component::theme::ThemeMode::Light,
+            gpui_kit::component::theme::ThemeMode::Dark,
+        ] {
+            crate::appearance::apply(mode, cx);
+            let proxy = cards::outbound_color(ConnectionOutboundKind::Proxy, cx);
+            let direct = cards::outbound_color(ConnectionOutboundKind::Direct, cx);
+            let tailscale = cards::outbound_color(ConnectionOutboundKind::Tailscale, cx);
+
+            for (label, lhs, rhs) in [
+                ("proxy vs direct", proxy, direct),
+                ("proxy vs tailscale", proxy, tailscale),
+                ("direct vs tailscale", direct, tailscale),
+            ] {
+                let dist = circular_hue_distance(lhs.h, rhs.h);
+                assert!(
+                    dist >= 0.15,
+                    "{mode:?} {label} hue separation must be >= 54° (0.15 turns), got {dist:.3} ({lhs:?} vs {rhs:?})"
+                );
+            }
+        }
+    });
 }

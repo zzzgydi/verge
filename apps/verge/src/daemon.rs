@@ -51,6 +51,7 @@ use crate::ui::{UiRequest, UiRequestEnvelope, UiResponse, UiResponseEnvelope};
 
 const TRAFFIC_HISTORY_CAP: usize = 60;
 const CLOSED_CONNECTIONS_CAP: usize = 150;
+const DAEMON_LOG_WINDOW_CAPACITY: usize = 500;
 
 fn profile_worker_fetcher() -> Result<ReqwestProfileFetcher, AppError> {
     ReqwestProfileFetcher::new(Duration::from_secs(20), 8 * 1024 * 1024)
@@ -448,7 +449,7 @@ impl Backend {
             network_test_cache: None,
             hotkey_sync: None,
             app_log_buffer: std::collections::VecDeque::new(),
-            recent_logs: std::collections::VecDeque::new(),
+            recent_logs: std::collections::VecDeque::with_capacity(DAEMON_LOG_WINDOW_CAPACITY),
             supervisor_log_cursor: 0,
             last_supervisor_generation: 0,
             realtime_logs_for_generation: false,
@@ -833,10 +834,35 @@ impl Backend {
                         )),
                     };
                 }
+                if matches!(request, RuntimeCommand::StopRealtime) {
+                    // Keep the daemon's single background Mihomo realtime hub running
+                    // so traffic, closed-connection, and log sliding windows survive
+                    // client disconnects or page changes; per-connection forwarding is
+                    // cleared in `handle_request`.
+                    let result = if self.engine.is_some() {
+                        Ok(crate::domain::RuntimeCommandResult {
+                            output: RuntimeCommandOutput::None,
+                            summary: "Realtime subscriptions stopped".into(),
+                        })
+                    } else {
+                        Err(self.runtime_unavailable())
+                    };
+                    return UiResponse::Runtime { request, result };
+                }
                 let unavailable = self.runtime_unavailable();
+                let engine_request = match &request {
+                    RuntimeCommand::StartRealtime { topics }
+                        if !topics.contains(&crate::mihomo::RealtimeTopic::Logs) =>
+                    {
+                        let mut with_logs = topics.clone();
+                        with_logs.push(crate::mihomo::RealtimeTopic::Logs);
+                        RuntimeCommand::StartRealtime { topics: with_logs }
+                    }
+                    _ => request.clone(),
+                };
                 let result = match &mut self.engine {
                     Some(engine) => {
-                        RuntimeCommandHandler::new(&mut engine.runtime).execute(request.clone())
+                        RuntimeCommandHandler::new(&mut engine.runtime).execute(engine_request)
                     }
                     None => Err(unavailable),
                 };
@@ -2379,9 +2405,8 @@ impl Backend {
     }
 
     fn push_recent_log(&mut self, event: LogEvent) {
-        const RECENT_LOG_CAP: usize = 500;
         self.recent_logs.push_back(event);
-        while self.recent_logs.len() > RECENT_LOG_CAP {
+        while self.recent_logs.len() > DAEMON_LOG_WINDOW_CAPACITY {
             self.recent_logs.pop_front();
         }
     }
@@ -2509,7 +2534,7 @@ impl Backend {
         level: Option<&str>,
         limit: usize,
     ) -> Result<Vec<LogEvent>, AppError> {
-        const MAX_LOG_LIMIT: usize = 500;
+        const MAX_LOG_LIMIT: usize = DAEMON_LOG_WINDOW_CAPACITY;
         if limit == 0 || limit > MAX_LOG_LIMIT {
             return Err(AppError::new(
                 ErrorCode::InvalidInput,
@@ -2641,6 +2666,7 @@ impl Backend {
             traffic_total_up: self.traffic_total_up,
             traffic_total_down: self.traffic_total_down,
             closed_connections: self.closed_connections.iter().cloned().collect(),
+            recent_logs: self.recent_logs.iter().cloned().collect(),
         };
         if self.config.channel.is_dev() {
             snapshot.capabilities.push("dev_instance_v1".into());
@@ -3615,6 +3641,7 @@ fn handle_daemon_connected(
         server.close(conn_id);
         return;
     }
+    backend.sync_supervisor_logs();
     let initial = backend.initial_snapshot();
     let _ = server.send(
         conn_id,
@@ -4265,9 +4292,6 @@ fn handle_daemon_request(
                 result: Ok(_),
             } = &response
             {
-                if !topics.contains(&crate::mihomo::RealtimeTopic::Logs) {
-                    backend.realtime_logs_for_generation = false;
-                }
                 server.set_subscriptions(conn_id, topics.clone());
             }
             if let UiResponse::Runtime {
@@ -4275,7 +4299,6 @@ fn handle_daemon_request(
                 result: Ok(_),
             } = &response
             {
-                backend.realtime_logs_for_generation = false;
                 server.clear_subscriptions(conn_id);
             }
             response
@@ -6541,6 +6564,40 @@ mod tests {
         assert_eq!(
             reloaded.output,
             AppCommandOutput::NetworkTestCache(Some(Box::new(snapshot)))
+        );
+
+        let _ = fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn daemon_log_sliding_window_evicts_oldest_at_capacity_and_populates_initial_snapshot() {
+        let (mut backend, data_dir) = test_backend("log-sliding-window");
+        backend.recent_logs.clear();
+
+        let total = DAEMON_LOG_WINDOW_CAPACITY + 75;
+        for i in 0..total {
+            backend.push_recent_log(LogEvent {
+                level: if i % 2 == 0 { "info" } else { "warning" }.into(),
+                payload: format!("log-entry-{i}"),
+            });
+        }
+
+        assert_eq!(backend.recent_logs.len(), DAEMON_LOG_WINDOW_CAPACITY);
+        assert_eq!(backend.recent_logs.front().unwrap().payload, "log-entry-75");
+        assert_eq!(
+            backend.recent_logs.back().unwrap().payload,
+            format!("log-entry-{}", total - 1)
+        );
+
+        let snapshot = backend.initial_snapshot();
+        assert_eq!(snapshot.recent_logs.len(), DAEMON_LOG_WINDOW_CAPACITY);
+        assert_eq!(
+            snapshot.recent_logs.first().unwrap().payload,
+            "log-entry-75"
+        );
+        assert_eq!(
+            snapshot.recent_logs.last().unwrap().payload,
+            format!("log-entry-{}", total - 1)
         );
 
         let _ = fs::remove_dir_all(data_dir);

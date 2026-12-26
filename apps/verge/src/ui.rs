@@ -1519,6 +1519,60 @@ impl UiState {
         }
     }
 
+    fn push_log(&mut self, mut log: LogEvent) {
+        if self
+            .core_network_settings
+            .as_ref()
+            .is_some_and(|settings| !log_meets_level(&log.level, &settings.log_level))
+        {
+            return;
+        }
+        let limit = self
+            .application_settings
+            .as_ref()
+            .map_or(500, |snapshot| usize::from(snapshot.settings.log_limit));
+        // Both limits matter: a single noisy message may contain a large body.
+        const MAX_LOG_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_LINE_BYTES: usize = 16 * 1024;
+        if log.payload.len() > MAX_LINE_BYTES {
+            let mut end = MAX_LINE_BYTES;
+            while !log.payload.is_char_boundary(end) {
+                end -= 1;
+            }
+            log.payload.truncate(end);
+            log.payload.push_str(" …");
+            log.payload.shrink_to_fit();
+        }
+        let bytes = log.level.len() + log.payload.len();
+        while self.logs.len() >= limit || self.log_bytes + bytes > MAX_LOG_BYTES {
+            let Some(old) = self.logs.pop_front() else {
+                break;
+            };
+            self.log_bytes -= old.level.len() + old.payload.len();
+        }
+        self.log_bytes += bytes;
+        self.logs.push_back(log);
+        self.log_revision += 1;
+    }
+
+    /// Hydrates `logs` from the daemon's sliding-window snapshot on GUI startup / reconnect.
+    pub fn seed_recent_logs(&mut self, logs: Vec<LogEvent>) {
+        if logs.is_empty() {
+            return;
+        }
+        let had_logs = !self.logs.is_empty();
+        self.logs.clear();
+        self.log_bytes = 0;
+        self.log_layout_epoch = self.log_layout_epoch.wrapping_add(1);
+        let rev_before = self.log_revision;
+        for log in logs {
+            self.push_log(log);
+        }
+        if had_logs && self.log_revision == rev_before {
+            self.log_revision += 1;
+        }
+    }
+
     pub fn clear_tap_logs(&mut self) {
         if !self.tap_logs.is_empty() {
             self.tap_logs.clear();
@@ -1537,41 +1591,7 @@ impl UiState {
             RealtimeEvent::Connections(connections) => {
                 self.connections = Some(Arc::new(connections))
             }
-            RealtimeEvent::Log(mut log) => {
-                if self
-                    .core_network_settings
-                    .as_ref()
-                    .is_some_and(|settings| !log_meets_level(&log.level, &settings.log_level))
-                {
-                    return;
-                }
-                let limit = self
-                    .application_settings
-                    .as_ref()
-                    .map_or(500, |snapshot| usize::from(snapshot.settings.log_limit));
-                // Both limits matter: a single noisy message may contain a large body.
-                const MAX_LOG_BYTES: usize = 4 * 1024 * 1024;
-                const MAX_LINE_BYTES: usize = 16 * 1024;
-                if log.payload.len() > MAX_LINE_BYTES {
-                    let mut end = MAX_LINE_BYTES;
-                    while !log.payload.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    log.payload.truncate(end);
-                    log.payload.push_str(" …");
-                    log.payload.shrink_to_fit();
-                }
-                let bytes = log.level.len() + log.payload.len();
-                while self.logs.len() >= limit || self.log_bytes + bytes > MAX_LOG_BYTES {
-                    let Some(old) = self.logs.pop_front() else {
-                        break;
-                    };
-                    self.log_bytes -= old.level.len() + old.payload.len();
-                }
-                self.log_bytes += bytes;
-                self.logs.push_back(log);
-                self.log_revision += 1;
-            }
+            RealtimeEvent::Log(log) => self.push_log(log),
             RealtimeEvent::Reconnecting { .. } => self.core_status = CoreStatus::Offline,
             RealtimeEvent::McpActivity(entry) => {
                 self.latest_mcp_activity = Some(entry.clone());
@@ -3268,5 +3288,31 @@ mod tests {
         assert_eq!(err_state.network_test_cache, Some(None));
         assert_eq!(err_state.network_test_cache_revision, 1);
         assert_eq!(err_state.last_error, None);
+    }
+
+    #[test]
+    fn seed_recent_logs_hydrates_sliding_window_and_survives_page_navigation() {
+        let mut state = UiState::default();
+        let initial_logs: Vec<LogEvent> = (0..520)
+            .map(|i| LogEvent {
+                level: "info".into(),
+                payload: format!("line-{i}"),
+            })
+            .collect();
+        state.seed_recent_logs(initial_logs);
+        assert_eq!(state.logs.len(), 500);
+        assert_eq!(state.logs.front().unwrap().payload, "line-20");
+        assert_eq!(state.logs.back().unwrap().payload, "line-519");
+        assert_eq!(state.log_layout_epoch, 1);
+
+        // Navigating away from Logs and back preserves retained logs.
+        state.page = Page::Logs;
+        state.page = Page::Connections;
+        state.page = Page::Logs;
+        assert_eq!(state.logs.len(), 500);
+
+        // Explicit clear wipes GUI buffer cleanly.
+        state.clear_mihomo_logs();
+        assert!(state.logs.is_empty());
     }
 }
