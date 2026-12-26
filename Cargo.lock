@@ -4033,6 +4033,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ksni"
+version = "0.3.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a8d7f1e0780c380123b30566c46f273a42612eb54b607724ed99a6f7dedb332"
+dependencies = [
+ "arc-swap",
+ "crossbeam-queue",
+ "futures-util",
+ "pastey 0.2.3",
+ "serde",
+ "tokio",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "kurbo"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8237,6 +8252,7 @@ dependencies = [
  "hyper-util",
  "image",
  "ipnet",
+ "ksni",
  "libc",
  "markdown",
  "muda",
@@ -8245,6 +8261,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "percent-encoding",
+ "raw-window-handle",
  "reqwest 0.13.5",
  "rmcp",
  "schemars",
@@ -8262,6 +8279,7 @@ dependencies = [
  "url",
  "verge-helper",
  "verge-helper-protocol",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8269,11 +8287,14 @@ name = "verge-helper"
 version = "0.1.0"
 dependencies = [
  "core-foundation 0.10.1",
+ "hex",
  "libc",
  "serde",
  "serde_json",
+ "sha2",
  "system-configuration-sys",
  "verge-helper-protocol",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9584,6 +9605,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_repr",
+ "tokio",
  "tracing",
  "uds_windows",
  "uuid",

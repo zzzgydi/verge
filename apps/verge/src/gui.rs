@@ -123,16 +123,14 @@ pub(crate) fn open_external_url(url: &str) {
         command
     };
     #[cfg(target_os = "windows")]
-    let mut command = {
-        let mut command = std::process::Command::new("cmd");
-        command.args(["/C", "start", "", url]);
-        command
-    };
+    {
+        windows_shell_open(url);
+    }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = url;
-        return;
     }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if let Ok(mut child) = command.spawn() {
         std::thread::spawn(move || {
             let _ = child.wait();
@@ -484,11 +482,14 @@ pub fn run() {
         configure_notification_layer(cx);
         sync_system_reduce_motion(cx);
         set_app_menus(Lang::En, cx);
+        #[cfg(target_os = "macos")]
         cx.bind_keys([
             KeyBinding::new("cmd-q", QuitVerge, None),
             KeyBinding::new("cmd-h", HideVerge, None),
             KeyBinding::new("cmd-alt-h", HideOtherApps, None),
         ]);
+        #[cfg(not(target_os = "macos"))]
+        cx.bind_keys([KeyBinding::new("ctrl-q", QuitVerge, None)]);
         cx.on_action(|_: &HideVerge, cx| cx.hide());
         cx.on_action(|_: &HideOtherApps, cx| cx.hide_other_apps());
         cx.on_action(|_: &ShowAllApps, cx| cx.unhide_other_apps());
@@ -528,18 +529,24 @@ pub fn run() {
             window_bounds: Some(WindowBounds::centered(None, size(px(1100.), px(720.)), cx)),
             window_min_size: Some(size(px(960.), px(640.))),
             titlebar: Some(TitlebarOptions {
-                title: None,
+                title: Some(crate::identity::AppChannel::current().name().into()),
                 appears_transparent: true,
                 traffic_light_position: Some(point(
                     px(crate::appearance::metrics::MACOS_TRAFFIC_LIGHT_OFFSET),
                     px(crate::appearance::metrics::MACOS_TRAFFIC_LIGHT_OFFSET),
                 )),
             }),
+            #[cfg(target_os = "linux")]
+            window_decorations: Some(WindowDecorations::Client),
             app_owns_titlebar_drag: true,
             ..Default::default()
         };
         let open_window = gpui_kit::open_window(window_options, cx, |window, cx| {
             window.set_window_title(crate::identity::AppChannel::current().name());
+            configure_windows_window_chrome(
+                window,
+                gpui_kit::component::theme::ThemeMode::from(window.appearance()).is_dark(),
+            );
             let view = cx.new(|cx| MainView::new(request_tx, window, cx));
             view.update(cx, |view, cx| {
                 // 启动时先按系统外观设置一次主题。
@@ -766,10 +773,16 @@ pub fn run() {
 }
 
 pub(crate) fn bind_window_actions(cx: &mut App) {
+    #[cfg(target_os = "macos")]
     cx.bind_keys([
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-m", MinimizeWindow, None),
         KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
+    ]);
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        KeyBinding::new("ctrl-w", CloseWindow, None),
+        KeyBinding::new("f11", ToggleFullScreen, None),
     ]);
     cx.on_action(|_: &AboutVerge, cx| {
         if with_main_view(cx, true, |view, window, cx| {
@@ -919,8 +932,104 @@ pub(crate) fn bind_window_actions(cx: &mut App) {
 pub(crate) fn foreground_window(window: &mut Window, cx: &mut App) {
     #[cfg(not(test))]
     crate::platform::restore_gui_windows();
+    restore_windows_hwnd(window);
     cx.activate(true);
     window.activate_window();
+}
+
+/// Apply Windows 11 native DWM rounded corners (`DWMWCP_ROUND`) and immersive
+/// dark-mode frame tint to a frameless GPUI window. No-op on Windows 10 and non-Windows.
+pub(crate) fn configure_windows_window_chrome(window: &Window, dark: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::Graphics::Dwm::{
+            DWMWCP_ROUND, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+            DwmSetWindowAttribute,
+        };
+
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return;
+        };
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = win32.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+        let corner_preference: u32 = DWMWCP_ROUND as u32;
+        let dark_mode: u32 = if dark { 1 } else { 0 };
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&raw const corner_preference).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                (&raw const dark_mode).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, dark);
+    }
+}
+
+fn restore_windows_hwnd(window: &Window) {
+    #[cfg(target_os = "windows")]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+        };
+
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return;
+        };
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = win32.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            SetForegroundWindow(hwnd);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_shell_open(target: &str) {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let verb: Vec<u16> = std::ffi::OsStr::new("open")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let file: Vec<u16> = std::ffi::OsStr::new(target)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
 }
 
 /// 连接守护进程；未运行时拉起并等待就绪。

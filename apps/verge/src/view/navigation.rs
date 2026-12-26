@@ -607,6 +607,8 @@ impl MainView {
         let dark = cx.theme().is_dark();
         let top_safe_height = if cfg!(target_os = "macos") && !window.is_fullscreen() {
             metrics::MACOS_TRAFFIC_LIGHT_SAFE_HEIGHT
+        } else if crate::view::uses_desktop_titlebar(window) {
+            0.
         } else {
             metrics::WINDOW_INSET
         };

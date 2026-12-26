@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u32 = 2;
 pub const MAX_REQUEST_BYTES: u64 = 16 * 1024;
+pub const WINDOWS_HELPER_PIPE_NAME: &str = r"\\.\pipe\verge-helper-v2";
+pub const WINDOWS_HELPER_SERVICE_NAME: &str = "VergeHelper";
 
 /// Errors returned when validating a newline-delimited IPC request frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -120,6 +122,14 @@ pub enum HelperRequest {
     ApplySystemProxy {
         services: Vec<SystemProxyServicePatch>,
     },
+    /// Start an elevated Mihomo core with Wintun TUN on Windows, bound to this pipe lease.
+    StartCore {
+        binary: String,
+        working_dir: String,
+        config_path: String,
+    },
+    /// Stop the helper-managed elevated Mihomo core on Windows.
+    StopCore,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -135,6 +145,10 @@ pub enum HelperResponse {
         tun_fd_lease: bool,
         #[serde(default)]
         system_proxy: bool,
+        #[serde(default)]
+        managed_core_tun: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        managed_core_sha256: Option<String>,
     },
     /// TUN 已就绪，返回实际设备名（如 `utun4`）。
     TunEnabled {
@@ -142,6 +156,10 @@ pub enum HelperResponse {
     },
     TunDisabled,
     SystemProxyApplied,
+    CoreStarted {
+        pid: u32,
+    },
+    CoreStopped,
     Error {
         code: String,
         message: String,
@@ -227,6 +245,46 @@ mod tests {
         assert_eq!(config.netmask, "255.255.0.0");
         assert!(config.mtu > 0);
         assert_eq!(config.routes, ["198.18.0.0/16"]);
+    }
+
+    #[test]
+    fn managed_core_requests_and_legacy_capabilities_round_trip() {
+        let legacy = br#"{"type":"capabilities","protocol_version":2,"tun_lifecycle":true,"tun_fd_lease":true,"system_proxy":true}"#;
+        let parsed: HelperResponse = serde_json::from_slice(legacy).unwrap();
+        assert_eq!(
+            parsed,
+            HelperResponse::Capabilities {
+                protocol_version: 2,
+                tun_lifecycle: true,
+                tun_fd_lease: true,
+                system_proxy: true,
+                managed_core_tun: false,
+                managed_core_sha256: None,
+            }
+        );
+        let req = HelperRequest::StartCore {
+            binary: r"C:\Program Files\Verge\sidecar\verge-mihomo.exe".into(),
+            working_dir: r"C:\Users\demo\Verge\mihomo".into(),
+            config_path: r"C:\Users\demo\Verge\profiles\runtime-config.yaml".into(),
+        };
+        let encoded = serde_json::to_vec(&req).unwrap();
+        assert_eq!(serde_json::from_slice::<HelperRequest>(&encoded).unwrap(), req);
+        let stop = serde_json::to_vec(&HelperRequest::StopCore).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<HelperRequest>(&stop).unwrap(),
+            HelperRequest::StopCore
+        );
+        let started = HelperResponse::CoreStarted { pid: 4242 };
+        let encoded = serde_json::to_vec(&started).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<HelperResponse>(&encoded).unwrap(),
+            started
+        );
+        let stopped = serde_json::to_vec(&HelperResponse::CoreStopped).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<HelperResponse>(&stopped).unwrap(),
+            HelperResponse::CoreStopped
+        );
     }
 
     #[test]

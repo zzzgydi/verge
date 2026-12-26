@@ -10,11 +10,18 @@ use std::{
 pub use super::rotating_log::StderrLog;
 
 #[cfg(not(unix))]
-pub struct StderrLog;
+pub struct StderrLog {
+    #[cfg(windows)]
+    _file: Option<std::fs::File>,
+}
 
 #[cfg(not(unix))]
 impl StderrLog {
     pub fn flush(&self, _timeout: std::time::Duration) -> io::Result<()> {
+        #[cfg(windows)]
+        if let Some(file) = &self._file {
+            let _ = file.sync_data();
+        }
         Ok(())
     }
 }
@@ -40,14 +47,54 @@ pub fn redirect_stderr(path: &Path) -> io::Result<StderrLog> {
     {
         super::rotating_log::redirect(path)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        redirect_stderr_windows(path)
+    }
+    #[cfg(all(not(unix), not(windows)))]
     {
         let _ = path;
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "stderr redirection is only supported on unix platforms",
+            "stderr redirection is not supported on this platform",
         ))
     }
+}
+
+#[cfg(windows)]
+fn redirect_stderr_windows(path: &Path) -> io::Result<StderrLog> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, SetStdHandle};
+
+    const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+    const BACKUPS: usize = 3;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if std::fs::metadata(path).is_ok_and(|meta| meta.len() >= MAX_LOG_BYTES) {
+        for index in (1..=BACKUPS).rev() {
+            let dst = path.with_extension(format!("log.{index}"));
+            let src = if index == 1 {
+                path.to_path_buf()
+            } else {
+                path.with_extension(format!("log.{}", index - 1))
+            };
+            if src.exists() {
+                let _ = std::fs::remove_file(&dst);
+                let _ = std::fs::rename(&src, &dst);
+            }
+        }
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    let ok = unsafe { SetStdHandle(STD_ERROR_HANDLE, file.as_raw_handle() as _) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(StderrLog { _file: Some(file) })
 }
 
 /// 拉起守护进程：以 `--daemon` 参数重新执行当前可执行文件，并使其

@@ -46,7 +46,9 @@ $env:VERGE_BUILD_CHANNEL = 'stable'
     --release `
     --locked `
     -p verge `
-    --bin verge-gpui
+    --bin verge-gpui `
+    -p verge-helper `
+    --bin verge-helper
 if ($LASTEXITCODE -ne 0) {
     throw "cargo build failed with exit code $LASTEXITCODE"
 }
@@ -59,6 +61,10 @@ $TargetDir = ($MetadataJson | ConvertFrom-Json).target_directory
 $BinaryPath = Join-Path $TargetDir "$Target\release\verge-gpui.exe"
 if (-not (Test-Path -LiteralPath $BinaryPath -PathType Leaf)) {
     throw "Built binary not found: $BinaryPath"
+}
+$HelperBinaryPath = Join-Path $TargetDir "$Target\release\verge-helper.exe"
+if (-not (Test-Path -LiteralPath $HelperBinaryPath -PathType Leaf)) {
+    throw "Built helper binary not found: $HelperBinaryPath"
 }
 
 New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
@@ -75,6 +81,13 @@ $SidecarDir = Join-Path $StageDir 'sidecar'
 New-Item -ItemType Directory -Path $SidecarDir -Force | Out-Null
 
 Copy-Item -LiteralPath $BinaryPath -Destination (Join-Path $StageDir 'verge-gpui.exe')
+$HelperDir = Join-Path $StageDir 'helper'
+New-Item -ItemType Directory -Path $HelperDir -Force | Out-Null
+$StagedHelper = Join-Path $HelperDir 'verge-helper.exe'
+Copy-Item -LiteralPath $HelperBinaryPath -Destination $StagedHelper
+$HelperHash = (Get-FileHash -LiteralPath $StagedHelper -Algorithm SHA256).Hash.ToLowerInvariant()
+$HelperUtf8 = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText((Join-Path $HelperDir 'verge-helper.sha256'), "$HelperHash`n", $HelperUtf8)
 Copy-Item -LiteralPath $MihomoBin -Destination (Join-Path $SidecarDir 'verge-mihomo.exe')
 Copy-Item -LiteralPath (Join-Path $RepoDir 'assets\mihomo\manifest.json') -Destination (Join-Path $SidecarDir 'manifest.json')
 if ($TapdBin) {

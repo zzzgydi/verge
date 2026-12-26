@@ -38,20 +38,28 @@ VERGE_BUILD_CHANNEL=stable cargo build \
     --release \
     --locked \
     -p verge \
-    --bin verge-gpui
+    --bin verge-gpui \
+    -p verge-helper \
+    --bin verge-helper
 
 target_dir="$(
     cargo metadata --manifest-path "$repo_dir/Cargo.toml" --no-deps --format-version 1 \
         | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])'
 )"
 binary_path="$target_dir/release/verge-gpui"
+helper_path="$target_dir/release/verge-helper"
 test -f "$binary_path"
+test -f "$helper_path"
 
 mkdir -p "$dist_dir"
 rm -rf "$stage_dir" "$archive_path" "$checksum_path"
 mkdir -p "$stage_dir/sidecar"
 
 cp "$binary_path" "$stage_dir/verge-gpui"
+mkdir -p "$stage_dir/helper"
+cp "$helper_path" "$stage_dir/helper/verge-helper"
+chmod 755 "$stage_dir/helper/verge-helper"
+sha256_write "$stage_dir/helper/verge-helper" | awk '{print $1}' > "$stage_dir/helper/verge-helper.sha256"
 cp "$mihomo_bin" "$stage_dir/sidecar/verge-mihomo"
 cp "$repo_dir/assets/mihomo/manifest.json" "$stage_dir/sidecar/manifest.json"
 cp "$repo_dir/LICENSE" "$stage_dir/LICENSE"

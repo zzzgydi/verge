@@ -3,6 +3,7 @@
 //! Ported from Kubai Icons (`packages/core/src/line-motion.js` and
 //! `packages/swift/Sources/KubaiIcons/LineMotion.swift`), MIT License.
 
+#![cfg_attr(all(target_os = "linux", not(test)), allow(dead_code))]
 use std::f64::consts::{PI, TAU};
 
 use super::schema::{FromSpec, FxKind, FxSpec, FxTarget, KeysSpec, KubaiLineVariant, LineIconDef};

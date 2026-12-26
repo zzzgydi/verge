@@ -304,7 +304,12 @@ impl<T: ControllerTransport> MihomoClient<T> {
     pub(crate) fn verify_tun(&mut self, device: &str) -> Result<(), AppError> {
         let response: serde_json::Value = self.json("GET", "/configs", None)?;
         let tun = &response["tun"];
-        if tun["enable"] == true && tun["device"] == device && tun["file-descriptor"] == 3 {
+        let fd_ok = if cfg!(windows) {
+            true
+        } else {
+            tun["file-descriptor"] == 3
+        };
+        if tun["enable"] == true && tun["device"] == device && fd_ok {
             Ok(())
         } else {
             Err(controller_error(

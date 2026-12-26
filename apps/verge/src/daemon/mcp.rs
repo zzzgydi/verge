@@ -5495,7 +5495,7 @@ fn probe_helper_status(socket: &std::path::Path) -> HelperStatus {
             match client.capabilities() {
                 Ok(c)
                     if c.protocol_version == verge_helper_protocol::PROTOCOL_VERSION
-                        && c.tun_fd_lease =>
+                        && c.supports_platform_tun() =>
                 {
                     status
                 }

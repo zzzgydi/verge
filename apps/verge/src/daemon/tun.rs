@@ -165,9 +165,10 @@ impl Backend {
         }
         let path = self.config.data_dir.join("profiles/runtime-config.yaml");
         let previous = self.profiles.runtime_bytes()?;
+        let probe_device = if cfg!(windows) { "Verge" } else { "utun0" };
         // Compile and validate all constraints before asking the helper for a device.
         self.profiles
-            .set_tun_device(Some(("utun0".into(), settings.ipv6_enabled)));
+            .set_tun_device(Some((probe_device.into(), settings.ipv6_enabled)));
         let candidate = self.profiles.yaml(&selected).and_then(|yaml| {
             self.profiles.prepare_runtime_candidate(
                 &selected,
@@ -183,10 +184,60 @@ impl Backend {
             .unwrap()
             .supervisor
             .validate_candidate(candidate.path())?;
-        let mut lease =
-            crate::platform::TunLease::prepare(&self.config.helper_socket, settings.ipv6_enabled)?;
+
+        #[cfg(windows)]
+        let (lease, applied) = {
+            let helper_pipe = self.config.helper_socket.clone();
+            let lease = crate::platform::TunLease::managed_marker("Verge");
+            self.profiles
+                .set_tun_device(Some((lease.device.clone(), settings.ipv6_enabled)));
+            baseline.network.tun_enabled = true;
+            let applied = (|| {
+                let candidate = self.profiles.materialize_runtime(
+                    &selected,
+                    self.config.controller,
+                    &self.config.secret,
+                )?;
+                let engine = self.engine.as_mut().unwrap();
+                engine.supervisor.set_managed_helper_pipe(Some(helper_pipe));
+                let mut core =
+                    SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(8));
+                core.validate_candidate(&candidate)?;
+                core.apply_config(&candidate)?;
+                let deadline = Instant::now() + Duration::from_secs(8);
+                loop {
+                    if !matches!(
+                        engine.supervisor.state(),
+                        crate::mihomo::SupervisorState::Running { .. }
+                    ) {
+                        return Err(AppError::new(
+                            ErrorCode::CoreUnavailable,
+                            "Elevated Mihomo core exited before becoming healthy",
+                        ));
+                    }
+                    if engine.runtime.version().is_ok() {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(AppError::new(
+                            ErrorCode::Timeout,
+                            "Timed out waiting for elevated Mihomo TUN core",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                restore_selections(engine, &baseline)?;
+                engine.runtime.verify_tun(&lease.device)
+            })();
+            (lease, applied)
+        };
+
         #[cfg(unix)]
-        {
+        let (lease, applied) = {
+            let mut lease = crate::platform::TunLease::prepare(
+                &self.config.helper_socket,
+                settings.ipv6_enabled,
+            )?;
             let fd = lease.fd.try_clone().map_err(|_| {
                 AppError::new(ErrorCode::PlatformFailed, "Cannot inherit TUN descriptor")
             })?;
@@ -195,32 +246,36 @@ impl Backend {
                 .unwrap()
                 .supervisor
                 .set_tun_fd(Some(fd));
-        }
-        self.profiles
-            .set_tun_device(Some((lease.device.clone(), settings.ipv6_enabled)));
-        baseline.network.tun_enabled = true;
-        let applied = (|| {
-            let candidate = self.profiles.materialize_runtime(
-                &selected,
-                self.config.controller,
-                &self.config.secret,
-            )?;
-            let engine = self.engine.as_mut().unwrap();
-            let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
-            core.validate_candidate(&candidate)?;
-            core.apply_config(&candidate)?;
-            core.health()?;
-            restore_selections(engine, &baseline)?;
-            // A controller can be healthy even when the TUN listener failed.
-            engine.runtime.verify_tun(&lease.device)?;
-            lease.activate()
-        })();
+            self.profiles
+                .set_tun_device(Some((lease.device.clone(), settings.ipv6_enabled)));
+            baseline.network.tun_enabled = true;
+            let applied = (|| {
+                let candidate = self.profiles.materialize_runtime(
+                    &selected,
+                    self.config.controller,
+                    &self.config.secret,
+                )?;
+                let engine = self.engine.as_mut().unwrap();
+                let mut core =
+                    SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
+                core.validate_candidate(&candidate)?;
+                core.apply_config(&candidate)?;
+                core.health()?;
+                restore_selections(engine, &baseline)?;
+                // A controller can be healthy even when the TUN listener failed.
+                engine.runtime.verify_tun(&lease.device)?;
+                lease.activate()
+            })();
+            (lease, applied)
+        };
         if let Err(cause) = applied {
             self.profiles.set_tun_device(None);
             let engine = self.engine.as_mut().unwrap();
             let stopped = engine.supervisor.stop();
             #[cfg(unix)]
             engine.supervisor.set_tun_fd(None);
+            #[cfg(windows)]
+            engine.supervisor.set_managed_helper_pipe(None);
             let released = lease.release();
             baseline.network.tun_enabled = false;
             let restored = (|| {
@@ -259,6 +314,8 @@ impl Backend {
                 let result = engine.supervisor.stop();
                 #[cfg(unix)]
                 engine.supervisor.set_tun_fd(None);
+                #[cfg(windows)]
+                engine.supervisor.set_managed_helper_pipe(None);
                 result
             })
             .transpose();

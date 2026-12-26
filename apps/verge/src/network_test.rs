@@ -1891,17 +1891,150 @@ fn read_scutil_dns_raw_macos() -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
-fn read_resolv_conf_dns_servers() -> Vec<String> {
+fn read_resolv_conf_dns_servers(primary_interface: Option<&str>) -> Vec<String> {
     #[cfg(unix)]
     {
+        let _ = primary_interface;
         std::fs::read_to_string("/etc/resolv.conf")
             .map(|content| parse_resolv_conf_nameservers(&content))
             .unwrap_or_default()
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
+        read_windows_dns_servers(primary_interface)
+    }
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        let _ = primary_interface;
         Vec::new()
     }
+}
+
+
+#[cfg(windows)]
+fn read_windows_dns_servers(primary_interface: Option<&str>) -> Vec<String> {
+    use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_INCLUDE_GATEWAYS, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
+    };
+
+    const IF_OPER_STATUS_UP: i32 = 1;
+    const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+
+    let mut size: u32 = 16 * 1024;
+    let mut buffer = vec![0u8; size as usize];
+    let mut rc = unsafe {
+        GetAdaptersAddresses(
+            u32::from(AF_UNSPEC),
+            GAA_FLAG_INCLUDE_GATEWAYS,
+            std::ptr::null(),
+            buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+            &raw mut size,
+        )
+    };
+    if rc == ERROR_BUFFER_OVERFLOW && size > 0 && size <= 4 * 1024 * 1024 {
+        buffer.resize(size as usize, 0);
+        rc = unsafe {
+            GetAdaptersAddresses(
+                u32::from(AF_UNSPEC),
+                GAA_FLAG_INCLUDE_GATEWAYS,
+                std::ptr::null(),
+                buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                &raw mut size,
+            )
+        };
+    }
+    if rc != 0 {
+        return Vec::new();
+    }
+
+    // Prefer the explicitly resolved primary interface when provided; otherwise pick the
+    // active non-loopback adapter with a default gateway and lowest metric so virtual/VPN
+    // adapters do not pollute the primary interface's DNS list.
+    let mut best_adapter: Option<(bool, bool, u32, *const IP_ADAPTER_ADDRESSES_LH)> = None;
+    let mut scan = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    while !scan.is_null() {
+        let adapter = unsafe { &*scan };
+        let current = scan;
+        scan = adapter.Next;
+        if adapter.OperStatus != IF_OPER_STATUS_UP
+            || adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK
+            || adapter.FirstDnsServerAddress.is_null()
+        {
+            continue;
+        }
+        let matches_primary = primary_interface.is_some_and(|expected| {
+            !adapter.FriendlyName.is_null() && {
+                let mut len = 0usize;
+                unsafe {
+                    while *adapter.FriendlyName.add(len) != 0 && len < 512 {
+                        len += 1;
+                    }
+                    String::from_utf16_lossy(std::slice::from_raw_parts(adapter.FriendlyName, len))
+                        .eq_ignore_ascii_case(expected)
+                }
+            }
+        });
+        let has_gateway = !adapter.FirstGatewayAddress.is_null();
+        let metric = adapter.Ipv4Metric.min(adapter.Ipv6Metric);
+        let better = match best_adapter {
+            None => true,
+            Some((prev_match, prev_gw, prev_metric, _)) => {
+                (matches_primary && !prev_match)
+                    || (matches_primary == prev_match
+                        && ((has_gateway && !prev_gw)
+                            || (has_gateway == prev_gw && metric < prev_metric)))
+            }
+        };
+        if better {
+            best_adapter = Some((matches_primary, has_gateway, metric, current));
+        }
+    }
+
+    let mut servers = Vec::new();
+    let Some((_, _, _, chosen)) = best_adapter else {
+        return servers;
+    };
+    {
+        let adapter = unsafe { &*chosen };
+        let mut dns = adapter.FirstDnsServerAddress;
+        while !dns.is_null() {
+            let entry = unsafe { &*dns };
+            dns = entry.Next;
+            let sockaddr = entry.Address.lpSockaddr;
+            if sockaddr.is_null() {
+                continue;
+            }
+            let family = unsafe { (*sockaddr).sa_family };
+            let ip_str = if family == AF_INET {
+                let sin = unsafe { &*(sockaddr.cast::<SOCKADDR_IN>()) };
+                let octets = unsafe { sin.sin_addr.S_un.S_addr }.to_ne_bytes();
+                Some(Ipv4Addr::from(octets).to_string())
+            } else if family == AF_INET6 {
+                let sin6 = unsafe { &*(sockaddr.cast::<SOCKADDR_IN6>()) };
+                let octets = unsafe { sin6.sin6_addr.u.Byte };
+                let addr = Ipv6Addr::from(octets);
+                // Ignore Windows legacy site-local placeholder DNS fec0:0:0:ffff::*
+                let segments = addr.segments();
+                if segments[0] == 0xfec0 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0xffff {
+                    None
+                } else {
+                    Some(addr.to_string())
+                }
+            } else {
+                None
+            };
+            if let Some(ip) = ip_str
+                && !servers.contains(&ip)
+            {
+                servers.push(ip);
+            }
+        }
+    }
+    servers
 }
 
 pub fn collect_local_network_info() -> LocalNetworkSnapshot {
@@ -1919,7 +2052,7 @@ pub fn collect_local_network_info() -> LocalNetworkSnapshot {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let raw_interfaces: Vec<(String, Option<Ipv4Addr>, Option<Ipv6Addr>)> = Vec::new();
 
-    let resolv_dns = read_resolv_conf_dns_servers();
+    let resolv_dns = read_resolv_conf_dns_servers(primary_interface.as_deref());
     let fallback_v4 = detect_local_ipv4();
     let fallback_v6 = detect_local_ipv6();
 

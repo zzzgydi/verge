@@ -19,8 +19,14 @@ use sha2::{Digest, Sha256};
 use super::{CommandRunner, OSASCRIPT};
 
 pub const HELPER_LABEL: &str = "com.zzzgydi.verge.helper";
+#[cfg(unix)]
 pub const HELPER_SOCKET_PATH: &str = "/var/run/verge-helper.sock";
+#[cfg(windows)]
+pub const HELPER_SOCKET_PATH: &str = verge_helper_protocol::WINDOWS_HELPER_PIPE_NAME;
+#[cfg(not(windows))]
 const HELPER_BINARY_NAME: &str = "verge-helper";
+#[cfg(windows)]
+const HELPER_BINARY_NAME: &str = "verge-helper.exe";
 const HELPER_READY_TIMEOUT: Duration = Duration::from_secs(3);
 const HELPER_READY_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const HELPER_READY_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -36,9 +42,38 @@ pub struct HelperInstallLayout {
 
 impl HelperInstallLayout {
     pub fn system() -> Self {
-        Self {
-            install_dir: PathBuf::from("/Library/PrivilegedHelperTools"),
-            daemons_dir: PathBuf::from("/Library/LaunchDaemons"),
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                install_dir: PathBuf::from("/Library/PrivilegedHelperTools"),
+                daemons_dir: PathBuf::from("/Library/LaunchDaemons"),
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Self {
+                install_dir: PathBuf::from("/usr/local/libexec"),
+                daemons_dir: PathBuf::from("/etc/systemd/system"),
+            }
+        }
+        #[cfg(windows)]
+        {
+            let base = std::env::var_os("ProgramData")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+            let dir = base.join("Verge").join("helper");
+            Self {
+                install_dir: dir.clone(),
+                daemons_dir: dir,
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        {
+            Self {
+                install_dir: PathBuf::from("/usr/local/libexec"),
+                daemons_dir: PathBuf::from("/etc/systemd/system"),
+            }
         }
     }
 
@@ -61,10 +96,21 @@ pub struct HelperBundle {
 /// 当前进程若位于 `.app` 内，返回其 Resources 目录；否则 None。
 pub fn bundled_resources_directory() -> Option<PathBuf> {
     let executable = std::env::current_exe().ok()?;
-    let macos = executable.parent()?;
-    let contents = macos.parent()?;
-    (macos.file_name()? == "MacOS" && contents.file_name()? == "Contents")
-        .then(|| contents.join("Resources"))
+    let parent = executable.parent()?;
+    #[cfg(target_os = "macos")]
+    {
+        let contents = parent.parent()?;
+        (parent.file_name()? == "MacOS" && contents.file_name()? == "Contents")
+            .then(|| contents.join("Resources"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        parent
+            .join("helper")
+            .join(HELPER_BINARY_NAME)
+            .is_file()
+            .then(|| parent.to_path_buf())
+    }
 }
 
 /// 在 `.app` Resources 下定位 helper 二进制与构建期摘要文件
@@ -114,12 +160,16 @@ pub fn current_uid() -> u32 {
 
 /// 安装器：全部特权动作经注入的 runner 执行（osascript 提权）。
 pub struct MacHelperInstaller<R> {
+    #[cfg_attr(windows, allow(dead_code))]
     runner: R,
     layout: HelperInstallLayout,
+    #[cfg_attr(windows, allow(dead_code))]
     uid: u32,
     socket_path: Option<PathBuf>,
     ready_timeout: Duration,
     poll_interval: Duration,
+    #[cfg(windows)]
+    windows_core: Option<(PathBuf, String, PathBuf)>,
 }
 
 impl<R: CommandRunner> MacHelperInstaller<R> {
@@ -144,7 +194,19 @@ impl<R: CommandRunner> MacHelperInstaller<R> {
             socket_path,
             ready_timeout: HELPER_READY_TIMEOUT,
             poll_interval: HELPER_READY_POLL_INTERVAL,
+            #[cfg(windows)]
+            windows_core: None,
         })
+    }
+
+    #[cfg(windows)]
+    pub fn set_windows_core_target(
+        &mut self,
+        core_source: PathBuf,
+        core_sha256: String,
+        data_dir: PathBuf,
+    ) {
+        self.windows_core = Some((core_source, core_sha256, data_dir));
     }
 
     /// 安装/修复：校验来源摘要 → 单次提权原子脚本（清残留 + 拷二进制与 plist +
@@ -152,44 +214,116 @@ impl<R: CommandRunner> MacHelperInstaller<R> {
     /// 失败时在同一特权会话内回滚）→ 有界轮询等待 socket 就绪。
     pub fn install(&mut self, bundle: &HelperBundle) -> Result<(), AppError> {
         let expected_sha256 = verify_bundle_source(bundle)?;
-        let install = install_script(&self.layout, &bundle.binary, &expected_sha256, self.uid)?;
-        if let Err(cause) = self.run_privileged(&install) {
-            if is_user_canceled(&cause) {
+        #[cfg(windows)]
+        {
+            let (core_source, core_sha256, data_dir) =
+                self.windows_core.as_ref().ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::PlatformFailed,
+                        "Windows helper installation requires a verified Mihomo core binary and data directory",
+                    )
+                })?;
+            install_windows_helper(
+                &bundle.binary,
+                &expected_sha256,
+                core_source,
+                core_sha256,
+                data_dir,
+            )?;
+            if let Some(socket) = &self.socket_path {
+                let timeout = self.ready_timeout.max(Duration::from_secs(10));
+                wait_for_helper_ready(socket, timeout, self.poll_interval)?;
+            }
+            Ok(())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let script =
+                linux_install_script(&self.layout, &bundle.binary, &expected_sha256, self.uid)?;
+            if let Err(cause) = run_pkexec_script(&mut self.runner, &script) {
+                if is_user_canceled(&cause) {
+                    return Err(AppError::new(
+                        ErrorCode::PermissionDenied,
+                        format!("helper install canceled by user: {cause}"),
+                    ));
+                }
                 return Err(AppError::new(
-                    ErrorCode::PermissionDenied,
-                    format!("helper install canceled by user: {cause}"),
+                    ErrorCode::PlatformFailed,
+                    format!("helper install failed: {cause}"),
                 ));
             }
-            return Err(AppError::new(
-                ErrorCode::PlatformFailed,
-                format!("helper install failed: {cause}"),
-            ));
+            if let Some(socket) = &self.socket_path {
+                wait_for_helper_ready(socket, self.ready_timeout, self.poll_interval)?;
+            }
+            Ok(())
         }
-        if let Some(socket) = &self.socket_path {
-            wait_for_helper_ready(socket, self.ready_timeout, self.poll_interval)?;
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let install =
+                install_script(&self.layout, &bundle.binary, &expected_sha256, self.uid)?;
+            if let Err(cause) = self.run_privileged(&install) {
+                if is_user_canceled(&cause) {
+                    return Err(AppError::new(
+                        ErrorCode::PermissionDenied,
+                        format!("helper install canceled by user: {cause}"),
+                    ));
+                }
+                return Err(AppError::new(
+                    ErrorCode::PlatformFailed,
+                    format!("helper install failed: {cause}"),
+                ));
+            }
+            if let Some(socket) = &self.socket_path {
+                wait_for_helper_ready(socket, self.ready_timeout, self.poll_interval)?;
+            }
+            Ok(())
         }
-        Ok(())
     }
 
-    /// 卸载：bootout LaunchDaemon、删除 plist、二进制与 socket（同一条提权路径）。
+    /// 卸载：停止并移除系统服务、配置、二进制与通信端点（同一条提权路径）。
     pub fn uninstall(&mut self) -> Result<(), AppError> {
-        let script = uninstall_script(&self.layout)?;
-        if let Err(cause) = self.run_privileged(&script) {
-            if is_user_canceled(&cause) {
+        #[cfg(windows)]
+        {
+            uninstall_windows_helper(&self.layout)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let script = linux_uninstall_script(&self.layout)?;
+            if let Err(cause) = run_pkexec_script(&mut self.runner, &script) {
+                if is_user_canceled(&cause) {
+                    return Err(AppError::new(
+                        ErrorCode::PermissionDenied,
+                        format!("helper uninstall canceled by user: {cause}"),
+                    ));
+                }
                 return Err(AppError::new(
-                    ErrorCode::PermissionDenied,
-                    format!("helper uninstall canceled by user: {cause}"),
+                    ErrorCode::PlatformFailed,
+                    format!("helper uninstall failed: {cause}"),
                 ));
             }
-            return Err(AppError::new(
-                ErrorCode::PlatformFailed,
-                format!("helper uninstall failed: {cause}"),
-            ));
+            Ok(())
         }
-        Ok(())
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let script = uninstall_script(&self.layout)?;
+            if let Err(cause) = self.run_privileged(&script) {
+                if is_user_canceled(&cause) {
+                    return Err(AppError::new(
+                        ErrorCode::PermissionDenied,
+                        format!("helper uninstall canceled by user: {cause}"),
+                    ));
+                }
+                return Err(AppError::new(
+                    ErrorCode::PlatformFailed,
+                    format!("helper uninstall failed: {cause}"),
+                ));
+            }
+            Ok(())
+        }
     }
 
     /// 单条提权执行：委托给自由函数，保持与 helper 安装同一条提权路径。
+    #[cfg(not(any(windows, target_os = "linux")))]
     fn run_privileged(&mut self, script: &str) -> Result<(), AppError> {
         run_privileged_script(&mut self.runner, script)
     }
@@ -275,6 +409,7 @@ fn verify_bundle_source(bundle: &HelperBundle) -> Result<String, AppError> {
 }
 
 /// 在单条提权脚本内用安全单引号字面量直接写出 LaunchDaemon plist，不经过用户可写暂存目录。
+#[cfg(target_os = "macos")]
 fn plist_write_command(
     helper: &Path,
     target_shell_expr: &str,
@@ -307,6 +442,7 @@ fn plist_write_command(
     ))
 }
 
+#[cfg(target_os = "macos")]
 fn validate_directory_command(quoted_dir: &str, check_root_owner: bool) -> String {
     let mut checks = vec![
         format!("[ ! -L {quoted_dir} ]"),
@@ -330,6 +466,7 @@ fn validate_directory_command(quoted_dir: &str, check_root_owner: bool) -> Strin
 /// 新建普通文件（拒绝 symlink、不继承源 ACL/xattr）、设置 root:wheel 0755 并清除 ACL/xattr、
 /// 先在暂存目录内执行 `/usr/bin/shasum -a 256` 复核摘要（不通过立即退出，不破坏已有生产文件）、
 /// 在暂存目录内联写出 0644 plist，最后通过原子 `mv -f` 发布并执行 launchctl 重载。
+#[cfg(target_os = "macos")]
 fn install_script(
     layout: &HelperInstallLayout,
     source: &Path,
@@ -339,6 +476,7 @@ fn install_script(
     build_install_script(layout, source, expected_sha256, uid, true)
 }
 
+#[cfg(target_os = "macos")]
 fn build_install_script(
     layout: &HelperInstallLayout,
     source: &Path,
@@ -412,6 +550,7 @@ fn build_install_script(
     ))
 }
 
+#[cfg(not(windows))]
 fn is_user_canceled(error: &AppError) -> bool {
     let lower = error.message.to_ascii_lowercase();
     lower.contains("user canceled") || lower.contains("user cancelled") || lower.contains("-128")
@@ -495,6 +634,7 @@ fn wait_for_helper_ready(
 }
 
 /// 卸载/清理脚本：bootout 容忍“未加载”，文件删除幂等。
+#[cfg(target_os = "macos")]
 fn uninstall_script(layout: &HelperInstallLayout) -> Result<String, AppError> {
     Ok(format!(
         "/bin/launchctl bootout system/{HELPER_LABEL} || true; /bin/rm -f {} && /bin/rm -f {} && /bin/rm -f {}",
@@ -506,6 +646,7 @@ fn uninstall_script(layout: &HelperInstallLayout) -> Result<String, AppError> {
 
 /// LaunchDaemon plist：固定模板；label/socket/二进制路径来自常量与已校验路径，
 /// UID 为数值，均不接受用户输入。
+#[cfg(target_os = "macos")]
 fn daemon_plist(helper: &Path, socket: &Path, uid: u32) -> Result<String, AppError> {
     if socket != Path::new(HELPER_SOCKET_PATH) {
         return Err(AppError::new(
@@ -545,6 +686,7 @@ fn daemon_plist(helper: &Path, socket: &Path, uid: u32) -> Result<String, AppErr
 }
 
 /// plist 字符串值的防御性校验（路径不含 XML 特殊字符与控制字符）。
+#[cfg(target_os = "macos")]
 fn plist_value(path: &Path) -> Result<String, AppError> {
     let value = path
         .to_str()
@@ -578,6 +720,295 @@ pub fn shell_quote(path: &Path) -> Result<String, AppError> {
         ));
     }
     Ok(format!("'{value}'"))
+}
+
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+const LINUX_SYSTEMD_UNIT_NAME: &str = "verge-helper.service";
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn linux_systemd_unit(helper: &Path, socket: &Path, uid: u32) -> Result<String, AppError> {
+    if socket != Path::new("/var/run/verge-helper.sock") {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "helper socket must be fixed trusted path /var/run/verge-helper.sock",
+        ));
+    }
+    let helper_str = helper
+        .to_str()
+        .ok_or_else(|| AppError::new(ErrorCode::InvalidInput, "helper path is not valid UTF-8"))?;
+    if !helper.is_absolute()
+        || helper_str
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\'' | '"' | '\\' | '\n' | '\r'))
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!("helper path '{helper_str}' is not safe for systemd unit"),
+        ));
+    }
+    Ok(format!(
+        "[Unit]\n\
+         Description=Verge Privileged Helper\n\
+         After=network.target\n\n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={helper_str} --socket /var/run/verge-helper.sock --uid {uid}\n\
+         Restart=on-failure\n\
+         RestartSec=2\n\n\
+         [Install]\n\
+         WantedBy=multi-user.target\n"
+    ))
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn linux_install_script(
+    layout: &HelperInstallLayout,
+    source: &Path,
+    expected_sha256: &str,
+    uid: u32,
+) -> Result<String, AppError> {
+    let expected = normalize_sha256_hex(expected_sha256)?;
+    let target_bin = layout.helper_binary();
+    let unit_path = layout.daemons_dir.join(LINUX_SYSTEMD_UNIT_NAME);
+    let unit_body = linux_systemd_unit(&target_bin, Path::new("/var/run/verge-helper.sock"), uid)?;
+    let escaped_unit = unit_body.replace('\n', "\\n");
+    let src_q = shell_quote(source)?;
+    let dst_dir_q = shell_quote(&layout.install_dir)?;
+    let daemons_dir_q = shell_quote(&layout.daemons_dir)?;
+    let dst_bin_q = shell_quote(&target_bin)?;
+    let unit_q = shell_quote(&unit_path)?;
+    // Stage & verify SHA-256 in a root-only 0700 directory BEFORE touching any
+    // running service or existing binary; back up prior files and restore on failure.
+    Ok(format!(
+        "umask 077 && \
+         [ -f {src_q} ] && [ ! -L {src_q} ] && \
+         mkdir -p {dst_dir_q} {daemons_dir_q} && \
+         [ ! -L {dst_dir_q} ] && [ ! -L {daemons_dir_q} ] && \
+         STAGE=$(mktemp -d {dst_dir_q}/.verge-helper-stage.XXXXXX) && \
+         trap 'rm -rf \"$STAGE\"' EXIT && \
+         install -o 0 -g 0 -m 755 {src_q} \"$STAGE/verge-helper\" && \
+         printf '%s  %s\\n' '{expected}' \"$STAGE/verge-helper\" | sha256sum -c - >/dev/null && \
+         printf '{escaped_unit}' > \"$STAGE/unit\" && chmod 644 \"$STAGE/unit\" && \
+         if [ -f {dst_bin_q} ]; then cp -p {dst_bin_q} \"$STAGE/prev-bin\"; fi && \
+         if [ -f {unit_q} ]; then cp -p {unit_q} \"$STAGE/prev-unit\"; fi && \
+         if ! ( \
+           systemctl stop {LINUX_SYSTEMD_UNIT_NAME} >/dev/null 2>&1 || true; \
+           rm -f /var/run/verge-helper.sock && \
+           mv -f \"$STAGE/verge-helper\" {dst_bin_q} && \
+           mv -f \"$STAGE/unit\" {unit_q} && \
+           systemctl daemon-reload && \
+           systemctl enable --now {LINUX_SYSTEMD_UNIT_NAME} && \
+           ( i=0; while [ $i -lt 50 ]; do if systemctl is-active --quiet {LINUX_SYSTEMD_UNIT_NAME} && [ -S /var/run/verge-helper.sock ]; then exit 0; fi; sleep 0.1; i=$((i+1)); done; exit 1 ) \
+         ); then \
+           if [ -f \"$STAGE/prev-bin\" ]; then mv -f \"$STAGE/prev-bin\" {dst_bin_q}; else rm -f {dst_bin_q}; fi; \
+           if [ -f \"$STAGE/prev-unit\" ]; then mv -f \"$STAGE/prev-unit\" {unit_q}; systemctl daemon-reload >/dev/null 2>&1 || true; systemctl restart {LINUX_SYSTEMD_UNIT_NAME} >/dev/null 2>&1 || true; else systemctl disable --now {LINUX_SYSTEMD_UNIT_NAME} >/dev/null 2>&1 || true; rm -f {unit_q} /var/run/verge-helper.sock; systemctl daemon-reload >/dev/null 2>&1 || true; fi; \
+           exit 1; \
+         fi"
+    ))
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn linux_uninstall_script(layout: &HelperInstallLayout) -> Result<String, AppError> {
+    let target_bin = layout.helper_binary();
+    let unit_path = layout.daemons_dir.join(LINUX_SYSTEMD_UNIT_NAME);
+    Ok(format!(
+        "( ! systemctl is-active --quiet {LINUX_SYSTEMD_UNIT_NAME} && ! systemctl is-enabled --quiet {LINUX_SYSTEMD_UNIT_NAME} || systemctl disable --now {LINUX_SYSTEMD_UNIT_NAME} ) && \
+         rm -f {} {} /var/run/verge-helper.sock && \
+         systemctl daemon-reload",
+        shell_quote(&unit_path)?,
+        shell_quote(&target_bin)?,
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn run_pkexec_script<R: CommandRunner>(runner: &mut R, script: &str) -> Result<(), AppError> {
+    if script.contains('\n') || script.contains('\r') {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "privileged helper script must be a single line",
+        ));
+    }
+    runner
+        .run("pkexec", &["/bin/sh".into(), "-c".into(), script.to_owned()])
+        .map(|_| ())
+}
+
+#[cfg(windows)]
+fn current_windows_user_sid() -> Result<String, AppError> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) == 0 {
+            return Err(AppError::new(
+                ErrorCode::PlatformFailed,
+                format!("OpenProcessToken failed: {}", std::io::Error::last_os_error()),
+            ));
+        }
+        let mut needed: u32 = 0;
+        let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &raw mut needed);
+        if needed == 0 {
+            CloseHandle(token);
+            return Err(AppError::new(
+                ErrorCode::PlatformFailed,
+                "failed to query token user size",
+            ));
+        }
+        let mut buffer = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            needed,
+            &raw mut needed,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            return Err(AppError::new(
+                ErrorCode::PlatformFailed,
+                format!("GetTokenInformation failed: {}", std::io::Error::last_os_error()),
+            ));
+        }
+        let user = &*(buffer.as_ptr() as *const TOKEN_USER);
+        let mut sid_ptr: windows_sys::core::PWSTR = std::ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &raw mut sid_ptr) == 0 || sid_ptr.is_null() {
+            return Err(AppError::new(
+                ErrorCode::PlatformFailed,
+                format!(
+                    "ConvertSidToStringSidW failed: {}",
+                    std::io::Error::last_os_error()
+                ),
+            ));
+        }
+        let mut len = 0usize;
+        while *sid_ptr.add(len) != 0 {
+            len += 1;
+        }
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_ptr, len));
+        LocalFree(sid_ptr.cast());
+        Ok(sid)
+    }
+}
+
+#[cfg(windows)]
+fn run_elevated_windows_helper(executable: &Path, args: &str) -> Result<(), AppError> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, INFINITE, WaitForSingleObject,
+    };
+    use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    let verb: Vec<u16> = std::ffi::OsStr::new("runas")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let file: Vec<u16> = executable
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let params: Vec<u16> = std::ffi::OsStr::new(args)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = params.as_ptr();
+    info.nShow = SW_HIDE;
+
+    let launched = unsafe { ShellExecuteExW(&raw mut info) };
+    if launched == 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+            return Err(AppError::new(
+                ErrorCode::PermissionDenied,
+                "UAC elevation canceled by user",
+            ));
+        }
+        return Err(AppError::new(
+            ErrorCode::PlatformFailed,
+            format!("failed to request UAC elevation: {err}"),
+        ));
+    }
+    if info.hProcess.is_null() {
+        return Err(AppError::new(
+            ErrorCode::PlatformFailed,
+            "elevated helper process did not return a process handle",
+        ));
+    }
+    let exit_code = unsafe {
+        WaitForSingleObject(info.hProcess, INFINITE);
+        let mut code: u32 = 1;
+        let _ = GetExitCodeProcess(info.hProcess, &raw mut code);
+        CloseHandle(info.hProcess);
+        code
+    };
+    if exit_code != 0 {
+        return Err(AppError::new(
+            ErrorCode::PlatformFailed,
+            format!("elevated helper exited with code {exit_code}"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn install_windows_helper(
+    source: &Path,
+    expected_sha256: &str,
+    core_source: &Path,
+    core_sha256: &str,
+    data_dir: &Path,
+) -> Result<(), AppError> {
+    let core_expected = normalize_sha256_hex(core_sha256)?;
+    let _ = verify_bundle_source(&HelperBundle {
+        binary: core_source.to_path_buf(),
+        expected_sha256: core_expected.clone(),
+    })?;
+    for path in [source, core_source, data_dir] {
+        let text = path.to_string_lossy();
+        if !path.is_absolute() || text.chars().any(|c| c.is_control() || c == '"') {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!("helper install path '{text}' contains unsupported characters"),
+            ));
+        }
+    }
+    let sid = current_windows_user_sid()?;
+    let params = format!(
+        "install --source \"{}\" --sha256 {} --core-source \"{}\" --core-sha256 {} --sid {} --data-dir \"{}\"",
+        source.display(),
+        expected_sha256,
+        core_source.display(),
+        core_expected,
+        sid,
+        data_dir.display(),
+    );
+    run_elevated_windows_helper(source, &params)
+}
+
+#[cfg(windows)]
+fn uninstall_windows_helper(layout: &HelperInstallLayout) -> Result<(), AppError> {
+    let installed = layout.helper_binary();
+    if installed.is_file() {
+        run_elevated_windows_helper(&installed, "uninstall")
+    } else if let Some(res) = bundled_resources_directory()
+        && let Ok(bundle) = discover_bundled_helper(&res)
+    {
+        run_elevated_windows_helper(&bundle.binary, "uninstall")
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -677,14 +1108,24 @@ mod tests {
             .calls
             .iter()
             .map(|call| {
-                assert_eq!(call[0], OSASCRIPT);
-                assert_eq!(call[1], "-e");
-                call[2].clone()
+                if cfg!(target_os = "macos") {
+                    assert_eq!(call[0], OSASCRIPT);
+                    assert_eq!(call[1], "-e");
+                    call[2].clone()
+                } else if cfg!(target_os = "linux") {
+                    assert_eq!(call[0], "pkexec");
+                    assert_eq!(call[1], "/bin/sh");
+                    assert_eq!(call[2], "-c");
+                    call[3].clone()
+                } else {
+                    call.join(" ")
+                }
             })
             .collect()
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn install_runs_cleanup_and_install_in_single_privileged_call() {
         let dir = TestDir::new();
         let bundle = bundle_in(&dir, b"verge-helper-binary");
@@ -958,6 +1399,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn canceled_install_does_not_prompt_second_time() {
         let dir = TestDir::new();
         let bundle = bundle_in(&dir, b"verge-helper-binary");
@@ -1016,6 +1458,8 @@ mod tests {
                         tun_lifecycle: true,
                         tun_fd_lease: true,
                         system_proxy: true,
+                        managed_core_tun: false,
+                        managed_core_sha256: None,
                     },
                     HelperRequest::Ping { protocol_version } => {
                         HelperResponse::Pong { protocol_version }
@@ -1112,6 +1556,8 @@ mod tests {
                                 tun_lifecycle: true,
                                 tun_fd_lease: false,
                                 system_proxy: true,
+                                managed_core_tun: false,
+                                managed_core_sha256: None,
                             };
                             let _ = serde_json::to_writer(&mut stream, &response);
                             let _ = stream.write_all(b"\n");
@@ -1138,6 +1584,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn uninstall_boots_out_the_daemon_and_removes_both_files() {
         let dir = TestDir::new();
         let mut installer = make_installer(FakeRunner::default(), &dir);
@@ -1154,6 +1601,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn canceled_uninstall_returns_permission_denied_without_second_prompt() {
         let dir = TestDir::new();
         let mut runner = FakeRunner::default();
@@ -1221,6 +1669,29 @@ mod tests {
 
         let missing = discover_bundled_helper(&dir.0.join("empty")).unwrap_err();
         assert_eq!(missing.code, ErrorCode::PlatformFailed);
+    }
+
+    #[test]
+    fn linux_systemd_install_and_uninstall_scripts_are_single_line_and_verify_sha256() {
+        let layout = HelperInstallLayout {
+            install_dir: PathBuf::from("/usr/local/libexec"),
+            daemons_dir: PathBuf::from("/etc/systemd/system"),
+        };
+        let digest = "a".repeat(64);
+        let script = linux_install_script(
+            &layout,
+            Path::new("/opt/verge/helper/verge-helper"),
+            &digest,
+            1000,
+        )
+        .unwrap();
+        assert!(!script.contains('\n') && !script.contains('\r'));
+        assert!(script.contains("sha256sum -c -"));
+        assert!(script.contains("systemctl enable --now verge-helper.service"));
+        assert!(script.contains("--uid 1000"));
+        let uninstall = linux_uninstall_script(&layout).unwrap();
+        assert!(!uninstall.contains('\n'));
+        assert!(uninstall.contains("systemctl disable --now verge-helper.service"));
     }
 
     #[test]

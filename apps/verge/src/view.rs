@@ -9,7 +9,7 @@ use crate::domain::{
 };
 use crate::ui::{Page, UiAction, UiRequestEnvelope, UiState};
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, StyledExt as _, VirtualListScrollHandle,
+    ActiveTheme as _, Sizable as _, StyledExt as _, TitleBar, VirtualListScrollHandle,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -1606,6 +1606,7 @@ impl MainView {
             self.applied_theme = Some(mode);
             Theme::change(mode, Some(window), cx);
             crate::appearance::apply(mode, cx);
+            crate::gui::configure_windows_window_chrome(window, mode.is_dark());
             self.kubai_icons.update(cx, |icons, _| icons.clear_cache());
         }
     }
@@ -1732,14 +1733,86 @@ impl Render for MainView {
             }
         };
         let window_inset = crate::appearance::metrics::WINDOW_INSET;
+        let desktop_titlebar = uses_desktop_titlebar(window);
+        #[cfg(target_os = "linux")]
+        let corner_radii = gpui_kit::component::window_corner_radii(window, cx);
         let sidebar = self.sidebar(window, cx);
-        let top_drag = pages::components::window_drag_region("window-top-drag", window, cx)
-            .debug_selector(|| "window-top-drag".into())
-            .w_full()
-            .h(px(window_inset))
-            .flex_shrink_0();
+        let top_drag = (!desktop_titlebar).then(|| {
+            pages::components::window_drag_region("window-top-drag", window, cx)
+                .debug_selector(|| "window-top-drag".into())
+                .w_full()
+                .h(px(window_inset))
+                .flex_shrink_0()
+        });
+        let content_column = v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .pr(px(window_inset))
+            .pb(px(window_inset))
+            .when_some(top_drag, |this, drag| this.child(drag))
+            .child(
+                v_flex()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .debug_selector(|| "content-pane".into())
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(px(crate::appearance::metrics::CONTENT_RADIUS))
+                    .shadow(crate::appearance::content_pane_shadows(cx))
+                    .overflow_hidden()
+                    .when_some(self.state.connection_notice.clone(), |this, message| {
+                        this.child(
+                            div()
+                                .px(px(16.))
+                                .py(px(8.))
+                                .border_b_1()
+                                .border_color(cx.theme().border)
+                                .child(Alert::warning("daemon-connection", message)),
+                        )
+                    })
+                    .child(content_area)
+                    .when_some(error, |this, error| {
+                        this.child(
+                            div()
+                                .debug_selector(|| "global-operation-error-overlay".into())
+                                .absolute()
+                                .bottom(px(16.))
+                                .right(px(16.))
+                                .w(px(420.))
+                                .max_w(px(420.))
+                                .rounded(px(crate::appearance::metrics::PANEL_RADIUS))
+                                .bg(cx.theme().background)
+                                .shadow(crate::appearance::panel_shadows(cx))
+                                .child(
+                                    Alert::error(
+                                        "global-operation-error",
+                                        error.message.clone(),
+                                    )
+                                    .title(i18n::fmt_alert_title(
+                                        self.lang(),
+                                        &format!("{:?}", error.code),
+                                    ))
+                                    .on_close(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.state.clear_error();
+                                            this.suppressed_error_overlay = None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                                ),
+                        )
+                    })
+                    .child(pages::components::content_pane_corner_mask(
+                        cx.theme().sidebar,
+                        px(crate::appearance::metrics::CONTENT_RADIUS),
+                    )),
+            );
 
-        h_flex()
+        v_flex()
             .id("verge-root")
             .relative()
             .key_context("Verge")
@@ -1777,80 +1850,79 @@ impl Render for MainView {
             }))
             .size_full()
             .bg(cx.theme().sidebar)
+            .when(cfg!(target_os = "linux"), |this| {
+                #[cfg(target_os = "linux")]
+                {
+                    this.rounded_tl(corner_radii.top_left)
+                        .rounded_tr(corner_radii.top_right)
+                        .rounded_bl(corner_radii.bottom_left)
+                        .rounded_br(corner_radii.bottom_right)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    this
+                }
+            })
             .text_size(px(crate::appearance::metrics::BODY))
             .text_color(cx.theme().foreground)
-            .child(sidebar)
+            .when(desktop_titlebar, |this| {
+                this.child(
+                    div()
+                        .debug_selector(|| "desktop-window-titlebar".into())
+                        .w_full()
+                        .flex_shrink_0()
+                        .child(
+                            TitleBar::new()
+                                .h(px(crate::appearance::metrics::DESKTOP_TITLEBAR_HEIGHT))
+                                .bg(cx.theme().sidebar)
+                                .border_b_0(),
+                        ),
+                )
+            })
             .child(
-                v_flex()
+                h_flex()
                     .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .pr(px(window_inset))
-                    .pb(px(window_inset))
-                    .child(top_drag)
-                    .child(
-                        v_flex()
-                            .relative()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .debug_selector(|| "content-pane".into())
-                            .bg(cx.theme().background)
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .rounded(px(crate::appearance::metrics::CONTENT_RADIUS))
-                            .shadow(crate::appearance::content_pane_shadows(cx))
-                            .overflow_hidden()
-                            .when_some(self.state.connection_notice.clone(), |this, message| {
-                                this.child(
-                                    div()
-                                        .px(px(16.))
-                                        .py(px(8.))
-                                        .border_b_1()
-                                        .border_color(cx.theme().border)
-                                        .child(Alert::warning("daemon-connection", message)),
-                                )
-                            })
-                            .child(content_area)
-                            .when_some(error, |this, error| {
-                                this.child(
-                                    div()
-                                        .debug_selector(|| "global-operation-error-overlay".into())
-                                        .absolute()
-                                        .bottom(px(16.))
-                                        .right(px(16.))
-                                        .w(px(420.))
-                                        .max_w(px(420.))
-                                        .rounded(px(crate::appearance::metrics::PANEL_RADIUS))
-                                        .bg(cx.theme().background)
-                                        .shadow(crate::appearance::panel_shadows(cx))
-                                        .child(
-                                            Alert::error(
-                                                "global-operation-error",
-                                                error.message.clone(),
-                                            )
-                                            .title(i18n::fmt_alert_title(
-                                                self.lang(),
-                                                &format!("{:?}", error.code),
-                                            ))
-                                            .on_close(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.state.clear_error();
-                                                    this.suppressed_error_overlay = None;
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                        ),
-                                )
-                            })
-                            .child(pages::components::content_pane_corner_mask(
-                                cx.theme().sidebar,
-                                px(crate::appearance::metrics::CONTENT_RADIUS),
-                            )),
-                    ),
+                    .min_h_0()
+                    .w_full()
+                    .child(sidebar)
+                    .child(content_column),
             )
             .when(self.optimization_overlay.is_mounted(), |root| {
                 root.child(pages::home::optimization::render_overlay(self, window, cx))
             })
+    }
+}
+
+/// Whether the window renders Verge's seamless top desktop title bar with
+/// platform minimize/maximize/close controls (Windows always; Linux under
+/// client-side decorations; never macOS or server-decorated Linux windows).
+pub(crate) fn uses_desktop_titlebar(window: &Window) -> bool {
+    uses_desktop_titlebar_for(std::env::consts::OS, window.window_decorations())
+}
+
+fn uses_desktop_titlebar_for(os: &str, decorations: Decorations) -> bool {
+    match os {
+        "windows" => true,
+        "linux" => matches!(decorations, Decorations::Client { .. }),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod desktop_titlebar_tests {
+    use super::uses_desktop_titlebar_for;
+    use gpui_kit::{Decorations, Tiling};
+
+    #[test]
+    fn desktop_titlebar_matches_platform_and_linux_csd_state() {
+        let client = Decorations::Client {
+            tiling: Tiling::default(),
+        };
+        assert!(uses_desktop_titlebar_for("windows", Decorations::Server));
+        assert!(uses_desktop_titlebar_for("windows", client));
+        assert!(uses_desktop_titlebar_for("linux", client));
+        assert!(!uses_desktop_titlebar_for("linux", Decorations::Server));
+        assert!(!uses_desktop_titlebar_for("macos", Decorations::Server));
+        assert!(!uses_desktop_titlebar_for("macos", client));
     }
 }

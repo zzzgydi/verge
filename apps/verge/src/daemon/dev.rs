@@ -17,6 +17,7 @@ impl Backend {
                     | AppCommand::UpdateApplication
                     | AppCommand::UpdateSystemProxySettings { .. }
             ),
+            UiRequest::Tap(crate::tap::TapCommand::InstallCaCert) => true,
             _ => false,
         };
         if blocked {

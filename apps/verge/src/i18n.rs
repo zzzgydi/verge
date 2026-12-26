@@ -357,4 +357,42 @@ mod tests {
             "Delete \"{id}\"?"
         );
     }
+
+    #[test]
+    fn desktop_tray_keys_exist_in_all_locales() {
+        const TRAY_KEYS: &[&str] = &[
+            "tray.show",
+            "tray.system_proxy",
+            "tray.copy_env",
+            "tray.outbound_mode",
+            "tray.mode.rule",
+            "tray.mode.global",
+            "tray.mode.direct",
+            "tray.profiles",
+            "tray.update_profile",
+            "tray.proxies",
+            "tray.mitm",
+            "tray.mitm.start",
+            "tray.mitm.stop",
+            "tray.mitm.pause",
+            "tray.mitm.resume",
+            "tray.mitm.open",
+            "tray.open_directory",
+            "tray.directory.data",
+            "tray.directory.profiles",
+            "tray.directory.logs",
+            "tray.restart_core",
+            "tray.restart_app",
+            "tray.quit",
+        ];
+        for locale in LOCALES {
+            for &key in TRAY_KEYS {
+                assert!(
+                    lookup(locale, key).is_some(),
+                    "missing tray i18n key {key:?} in locale {}",
+                    locale.code
+                );
+            }
+        }
+    }
 }

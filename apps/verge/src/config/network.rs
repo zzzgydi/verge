@@ -268,7 +268,7 @@ impl FileProfileStore {
                 tun.insert(Value::String("enable".into()), Value::Bool(enabled));
             }
         }
-        if self.internal_socket.is_some() || self.dev_mode {
+        if self.internal_socket.is_some() || self.dev_mode || cfg!(windows) {
             let mapping = value.as_mapping_mut().expect("validated runtime mapping");
             if let Some((_, ipv6)) = self.tun_device.as_ref().filter(|_| !self.dev_mode) {
                 // Validate the final compiler result on every profile/script/Merge reload.
@@ -335,8 +335,7 @@ impl FileProfileStore {
                     // App-owned lease invariants: never overridable by profiles, scripts, or settings.
                     ("enable", Value::Bool(true)),
                     ("device", Value::String(device.clone())),
-                    ("file-descriptor", Value::Number(3.into())),
-                    ("auto-route", Value::Bool(false)),
+                    ("auto-route", Value::Bool(cfg!(windows))),
                     ("auto-redirect", Value::Bool(false)),
                     (
                         "inet6-address",
@@ -344,6 +343,12 @@ impl FileProfileStore {
                     ),
                 ] {
                     tun.insert(Value::String(key.into()), value);
+                }
+                if cfg!(unix) {
+                    tun.insert(
+                        Value::String("file-descriptor".into()),
+                        Value::Number(3.into()),
+                    );
                 }
             } else {
                 tun.insert(Value::String("enable".into()), Value::Bool(false));
@@ -424,9 +429,14 @@ mod tests {
         store.set_script(None, &script).unwrap();
         let value = read(&store);
         assert_eq!(value["tun"]["enable"], true);
-        assert_eq!(value["tun"]["file-descriptor"], 3);
         assert_eq!(value["tun"]["device"], "utun9");
-        assert_eq!(value["tun"]["auto-route"], false);
+        if cfg!(windows) {
+            assert!(value["tun"].get("file-descriptor").is_none());
+            assert_eq!(value["tun"]["auto-route"], true);
+        } else {
+            assert_eq!(value["tun"]["file-descriptor"], 3);
+            assert_eq!(value["tun"]["auto-route"], false);
+        }
         assert_eq!(value["tun"]["auto-detect-interface"], true);
         assert_eq!(store.yaml(&id).unwrap(), source);
         for mutation in [
@@ -991,8 +1001,13 @@ rules:
         // App-owned lease invariants remain locked.
         assert_eq!(tun["enable"], true);
         assert_eq!(tun["device"], "utun7");
-        assert_eq!(tun["file-descriptor"], 3);
-        assert_eq!(tun["auto-route"], false);
+        if cfg!(windows) {
+            assert!(tun.get("file-descriptor").is_none());
+            assert_eq!(tun["auto-route"], true);
+        } else {
+            assert_eq!(tun["file-descriptor"], 3);
+            assert_eq!(tun["auto-route"], false);
+        }
         assert_eq!(tun["auto-redirect"], false);
         assert_eq!(
             tun["inet6-address"],

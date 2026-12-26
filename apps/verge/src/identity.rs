@@ -86,19 +86,106 @@ fn resolve_path(path: &Path) -> Result<PathBuf, AppError> {
         }
         match std::fs::symlink_metadata(&resolved) {
             Ok(_) => {
-                resolved = resolved
+                let canonical = resolved
                     .canonicalize()
-                    .map_err(|e| AppError::new(ErrorCode::StorageFailed, e.to_string()))?
+                    .map_err(|e| AppError::new(ErrorCode::StorageFailed, e.to_string()))?;
+                resolved = clean_windows_path(canonical);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(AppError::new(ErrorCode::StorageFailed, e.to_string())),
         }
     }
-    Ok(resolved)
+    Ok(clean_windows_path(resolved))
 }
+
+/// Strip Windows verbatim path prefixes produced by `std::fs::canonicalize()`.
+/// Go runtimes (Mihomo bbolt `cache.db`) and Windows shell launchers reject
+/// `\\?\` prefixes on ordinary drive paths.
+pub(crate) fn clean_windows_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(raw) = path.to_str() {
+            let cleaned = strip_windows_verbatim_prefix(raw);
+            if cleaned.len() != raw.len() {
+                return PathBuf::from(cleaned);
+            }
+        }
+    }
+    path
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    // Keep verbatim prefix for paths that require it under Win32 (MAX_PATH /
+    // trailing space or dot in any path component).
+    let needs_verbatim = |candidate: &str| -> bool {
+        candidate.len() >= 248
+            || candidate
+                .split(['\\', '/'])
+                .any(|seg| seg.ends_with(' ') || (seg.ends_with('.') && seg != "." && seg != ".."))
+    };
+    if raw
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\?\UNC\"))
+    {
+        let candidate = format!(r"\\{}", &raw[8..]);
+        if !needs_verbatim(&candidate) {
+            return candidate;
+        }
+        return raw.to_owned();
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && !needs_verbatim(rest)
+        {
+            return rest.to_owned();
+        }
+    }
+    raw.to_owned()
+}
+
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn windows_verbatim_prefix_is_stripped_for_drive_and_unc_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Users\demo\Verge"),
+            r"C:\Users\demo\Verge"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\Verge"),
+            r"\\server\share\Verge"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\Unc\server\share\Verge"),
+            r"\\server\share\Verge"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\Volume{1234}\Verge"),
+            r"\\?\Volume{1234}\Verge"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"C:\Users\demo\Verge"),
+            r"C:\Users\demo\Verge"
+        );
+        let long_path = format!(r"\\?\C:\{}", "a".repeat(260));
+        assert_eq!(strip_windows_verbatim_prefix(&long_path), long_path);
+        let trailing_dot = r"\\?\C:\Users\demo.\Verge";
+        assert_eq!(strip_windows_verbatim_prefix(trailing_dot), trailing_dot);
+        // UTF-8 multibyte character starting at byte 7 must never panic on prefix check.
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\软件\Verge"),
+            r"C:\软件\Verge"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\服务器\共享\软件"),
+            r"\\服务器\共享\软件"
+        );
+    }
     use super::*;
     #[test]
     fn channels_have_separate_data_and_credentials() {

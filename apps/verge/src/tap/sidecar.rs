@@ -560,12 +560,17 @@ fn extract_zip_archive(archive: &Path, destination: &Path) -> Result<(), AppErro
             )
         })?;
     #[cfg(target_os = "windows")]
-    let status = Command::new("tar")
-        .arg("-xf")
-        .arg(archive)
-        .arg("-C")
-        .arg(destination)
-        .status()
+    let status = {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("tar")
+            .arg("-xf")
+            .arg(archive)
+            .arg("-C")
+            .arg(destination)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+    }
         .map_err(|error| {
             AppError::new(
                 ErrorCode::PlatformFailed,

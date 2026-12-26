@@ -107,25 +107,128 @@ fn read_response(stream: &mut UnixStream) -> Result<HelperResponse, AppError> {
 #[cfg(not(unix))]
 use super::{AppError, Path, platform_error};
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(crate) struct TunLease {
+    pipe: Option<std::fs::File>,
+    pub device: String,
+    pub pid: u32,
+}
+
+#[cfg(windows)]
+impl TunLease {
+    /// Lightweight marker held by `Backend` while `CoreSupervisor` owns the
+    /// active Windows helper pipe lease (so `self.tun_lease.is_some()` tracks
+    /// TUN state uniformly across platforms without duplicating the pipe handle).
+    pub fn managed_marker(device: impl Into<String>) -> Self {
+        Self {
+            pipe: None,
+            device: device.into(),
+            pid: 0,
+        }
+    }
+
+    pub fn start_managed_core(
+        pipe_path: &Path,
+        binary: &Path,
+        working_dir: &Path,
+        config_path: &Path,
+    ) -> Result<Self, AppError> {
+        use std::io::Write as _;
+        use super::{
+            HelperRequest, HelperResponse, MacHelperClient, PROTOCOL_VERSION, helper_call_error,
+            open_windows_helper_pipe, platform_io_error, read_windows_pipe_line,
+        };
+
+        let capabilities = MacHelperClient::new(pipe_path).capabilities()?;
+        if capabilities.protocol_version != PROTOCOL_VERSION || !capabilities.managed_core_tun {
+            return Err(platform_error(
+                "Install or repair the Windows privileged helper to enable TUN mode",
+            ));
+        }
+        let mut pipe = open_windows_helper_pipe(pipe_path, std::time::Duration::from_secs(5))
+            .map_err(platform_io_error)?;
+        let req = HelperRequest::StartCore {
+            binary: binary.display().to_string(),
+            working_dir: working_dir.display().to_string(),
+            config_path: config_path.display().to_string(),
+        };
+        let mut payload = serde_json::to_vec(&req)
+            .map_err(|_| platform_error("Cannot serialize StartCore request"))?;
+        payload.push(b'\n');
+        pipe.write_all(&payload).map_err(platform_io_error)?;
+
+        let response = read_windows_pipe_line(&mut pipe, std::time::Duration::from_secs(10))
+            .map_err(platform_io_error)?;
+        match serde_json::from_str::<HelperResponse>(&response)
+            .map_err(|_| platform_error("Invalid Windows helper StartCore response"))?
+        {
+            HelperResponse::CoreStarted { pid } => Ok(Self {
+                pipe: Some(pipe),
+                device: "Verge".into(),
+                pid,
+            }),
+            HelperResponse::Error { code, message } => Err(helper_call_error(&code, &message)),
+            _ => Err(platform_error(
+                "Unexpected Windows helper StartCore response",
+            )),
+        }
+    }
+
+    pub fn release(mut self) -> Result<(), AppError> {
+        use std::io::Write as _;
+        use super::{HelperResponse, helper_call_error, platform_io_error, read_windows_pipe_line};
+
+        let Some(mut pipe) = self.pipe.take() else {
+            return Ok(());
+        };
+        pipe.write_all(b"Q").map_err(platform_io_error)?;
+        let response = read_windows_pipe_line(&mut pipe, std::time::Duration::from_secs(5))
+            .map_err(platform_io_error)?;
+        drop(pipe);
+        match serde_json::from_str::<HelperResponse>(&response)
+            .map_err(|_| platform_error("Invalid Windows helper StopCore response"))?
+        {
+            HelperResponse::CoreStopped => Ok(()),
+            HelperResponse::Error { code, message } => Err(helper_call_error(&code, &message)),
+            _ => Err(platform_error(
+                "Unexpected Windows helper StopCore response",
+            )),
+        }
+    }
+
+    pub fn connected(&self) -> bool {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+        let Some(pipe) = &self.pipe else {
+            // Marker lease delegates live connection checking to `CoreSupervisor`.
+            return true;
+        };
+        let mut avail: u32 = 0;
+        let ok = unsafe {
+            PeekNamedPipe(
+                pipe.as_raw_handle() as HANDLE,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &raw mut avail,
+                std::ptr::null_mut(),
+            )
+        };
+        // During an active lease the helper stays silent until the managed core exits
+        // and emits `CoreStopped\n`; readable bytes mean the core has already stopped.
+        ok != 0 && avail == 0
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
 pub(crate) struct TunLease {
     pub device: String,
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(windows)))]
 impl TunLease {
-    pub fn prepare(_socket: &Path, _ipv6: bool) -> Result<Self, AppError> {
-        Err(platform_error(
-            "TUN descriptor leases are only supported on macOS",
-        ))
-    }
-
-    pub fn activate(&mut self) -> Result<(), AppError> {
-        Err(platform_error(
-            "TUN descriptor leases are only supported on macOS",
-        ))
-    }
-
     pub fn release(self) -> Result<(), AppError> {
         Ok(())
     }

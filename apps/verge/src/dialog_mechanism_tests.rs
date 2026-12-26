@@ -663,10 +663,15 @@ fn all_pages_render_at_minimum_window_size(cx: &mut TestAppContext) {
         assert_eq!(header.size.height, gpui_kit::px(32.), "{page:?}");
         assert!(header.right() <= gpui_kit::px(960.), "{page:?}");
         let pane = cx.debug_bounds("content-pane").unwrap();
+        let expected_top = if cfg!(target_os = "windows") {
+            gpui_kit::px(crate::appearance::metrics::DESKTOP_TITLEBAR_HEIGHT)
+        } else {
+            gpui_kit::px(8.)
+        };
         assert_eq!(
             pane.top(),
-            gpui_kit::px(8.),
-            "no redundant global TitleBar above content-pane on {page:?}"
+            expected_top,
+            "content-pane top must align cleanly with platform window chrome on {page:?}"
         );
         assert_eq!(
             pane.bottom(),
@@ -1186,7 +1191,12 @@ fn overview_fits_single_screen_without_scroll_at_standard_desktop_size(cx: &mut 
                 "{language} at {width}x{height}: home-view-routes must place ChevronRight after label (label={routes_label:?}, icon={routes_icon:?})"
             );
 
-            assert_eq!(pane.top(), px(8.));
+            let expected_top = if cfg!(target_os = "windows") {
+                px(crate::appearance::metrics::DESKTOP_TITLEBAR_HEIGHT)
+            } else {
+                px(8.)
+            };
+            assert_eq!(pane.top(), expected_top);
             assert_eq!(
                 topbar.top(),
                 pane.top() + px(1.),
@@ -4135,7 +4145,12 @@ fn sidebar_theme_toggle_and_traffic_light_safe_area_hold_in_both_states(cx: &mut
         let pane = cx.debug_bounds("content-pane").unwrap();
 
         assert_eq!(sidebar.size.width, px(expected_width));
-        assert_eq!(pane.top(), px(8.));
+        let expected_top = if cfg!(target_os = "windows") {
+            px(crate::appearance::metrics::DESKTOP_TITLEBAR_HEIGHT)
+        } else {
+            px(8.)
+        };
+        assert_eq!(pane.top(), expected_top);
         assert!(
             pane.left() >= px(68.),
             "content-pane left {:?} must clear macOS traffic lights (~68px) when collapsed={collapsed}",
@@ -4315,7 +4330,8 @@ fn cmd_w_closes_main_window_with_focused_input(cx: &mut TestAppContext) {
         view.update(cx, |view, cx| view.open_import_dialog(window, cx));
     });
     visual.run_until_parked();
-    visual.simulate_keystrokes("cmd-w");
+    let close_key = if cfg!(target_os = "macos") { "cmd-w" } else { "ctrl-w" };
+    visual.simulate_keystrokes(close_key);
     assert!(
         cx.windows().is_empty(),
         "Cmd+W closes the window even with a dialog/input focused"
@@ -4327,7 +4343,8 @@ fn cmd_w_closes_window_from_main_view(cx: &mut TestAppContext) {
     let (_, _, visual) = setup(cx);
     visual.update(|_, cx| super::bind_window_actions(cx));
     visual.run_until_parked();
-    visual.simulate_keystrokes("cmd-w");
+    let close_key = if cfg!(target_os = "macos") { "cmd-w" } else { "ctrl-w" };
+    visual.simulate_keystrokes(close_key);
     assert!(cx.windows().is_empty());
 }
 

@@ -140,11 +140,18 @@ fn run_process(
     input: Vec<u8>,
     timeout: Duration,
 ) -> Result<WorkerResponse, AppError> {
-    let mut child = Command::new(executable)
+    let mut command = Command::new(executable);
+    command
         .arg("--script-worker")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = command
         .spawn()
         .map_err(|e| error(format!("Cannot start script worker: {e}")))?;
     let mut stdin = child.stdin.take().expect("piped stdin");

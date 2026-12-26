@@ -2,6 +2,8 @@ mod tun;
 pub(crate) use tun::TunLease;
 mod network_context;
 mod pac;
+#[cfg(any(not(target_os = "macos"), test))]
+mod desktop_proxy;
 #[cfg(target_os = "macos")]
 mod proxy_snapshot;
 pub use network_context::{MacNetworkContextProvider, NetworkContextProvider};
@@ -53,17 +55,31 @@ pub use tray::{
     TrayCommand, TrayDirectory, TrayIndicator, TrayMenuState, TrayService, TraySnapshot,
     TrayUpdateSender,
 };
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+mod tray_windows;
+#[cfg(target_os = "windows")]
+pub use tray_windows::{
+    TrayCommand, TrayDirectory, TrayIndicator, TrayMenuState, TrayService, TraySnapshot,
+    TrayUpdateSender,
+};
+#[cfg(target_os = "linux")]
+mod tray_linux;
+#[cfg(target_os = "linux")]
+pub use tray_linux::{
+    TrayCommand, TrayDirectory, TrayIndicator, TrayMenuState, TrayService, TraySnapshot,
+    TrayUpdateSender,
+};
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 mod tray_stub;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub use tray_stub::{
     TrayCommand, TrayDirectory, TrayIndicator, TrayMenuState, TrayService, TraySnapshot,
     TrayUpdateSender,
 };
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod hotkey;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub use hotkey::{GlobalHotKeyBackend, HotkeyBackend, HotkeyRegistration, spawn_hotkey_listener};
 
 mod daemon;
@@ -72,9 +88,9 @@ pub use daemon::{
     run_accessory_appkit_loop, spawn_daemon,
 };
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod login_item;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub use login_item::AutoLaunchLoginItem;
 
 /// 登录启动（launch at login）能力抽象，实现可注入、可 fake 测试。
@@ -87,20 +103,20 @@ pub trait LoginItemService {
 
 /// 当前平台的默认登录启动实现。
 pub fn default_login_item_service() -> Box<dyn LoginItemService + Send> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     {
         Box::new(AutoLaunchLoginItem::new())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         Box::new(UnsupportedLoginItem)
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 struct UnsupportedLoginItem;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 impl LoginItemService for UnsupportedLoginItem {
     fn status(&mut self) -> Result<bool, AppError> {
         Err(platform_error(
@@ -187,11 +203,15 @@ impl MacHelperClient {
                 tun_lifecycle,
                 tun_fd_lease,
                 system_proxy,
+                managed_core_tun,
+                managed_core_sha256,
             }) => Ok(HelperCapabilities {
                 protocol_version,
                 tun_lifecycle,
                 tun_fd_lease,
                 system_proxy,
+                managed_core_tun,
+                managed_core_sha256,
             }),
             Ok(HelperResponse::Error { code, message }) => Err(helper_call_error(&code, &message)),
             Ok(response) => Err(platform_error(format!(
@@ -201,8 +221,9 @@ impl MacHelperClient {
         }
     }
 
-    /// 单次探测 helper 是否在线且支持当前协议版本的 TUN fd 租约。
+    /// 单次探测 helper 是否在线且支持当前平台协议版本的 TUN 能力。
     pub fn tun_lease_readiness(&self) -> HelperTunReadiness {
+        #[cfg(unix)]
         if matches!(
             fs::symlink_metadata(&self.socket),
             Err(error) if error.kind() == io::ErrorKind::NotFound
@@ -212,9 +233,15 @@ impl MacHelperClient {
         match self.exchange(&HelperRequest::GetCapabilities) {
             Ok(HelperResponse::Capabilities {
                 protocol_version,
-                tun_fd_lease: true,
+                tun_fd_lease,
+                managed_core_tun,
                 ..
-            }) if protocol_version == PROTOCOL_VERSION => HelperTunReadiness::Ready,
+            }) if protocol_version == PROTOCOL_VERSION
+                && ((cfg!(windows) && managed_core_tun)
+                    || (!cfg!(windows) && tun_fd_lease)) =>
+            {
+                HelperTunReadiness::Ready
+            }
             Ok(_) => HelperTunReadiness::Incompatible,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 HelperTunReadiness::NotInstalled
@@ -279,29 +306,158 @@ impl MacHelperClient {
                 .read_line(&mut response)?;
             serde_json::from_str(&response).map_err(io::Error::other)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            exchange_windows_pipe(&self.socket, request, self.timeout)
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             let _ = (request, self.timeout);
-            if !self.socket.exists() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "privileged helper is only supported on macOS",
-                ));
-            }
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "privileged helper is only supported on macOS",
+                "privileged helper is not supported on this platform",
             ))
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HelperCapabilities {
     pub protocol_version: u32,
     pub tun_lifecycle: bool,
     pub tun_fd_lease: bool,
     pub system_proxy: bool,
+    pub managed_core_tun: bool,
+    pub managed_core_sha256: Option<String>,
+}
+
+impl HelperCapabilities {
+    pub fn supports_platform_tun(&self) -> bool {
+        if cfg!(windows) {
+            self.managed_core_tun
+        } else {
+            self.tun_fd_lease
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn open_windows_helper_pipe(
+    pipe: &Path,
+    timeout: std::time::Duration,
+) -> io::Result<fs::File> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+
+    // Match the server's least-privilege SDDL (FILE_GENERIC_READ | FILE_GENERIC_WRITE
+    // minus FILE_CREATE_PIPE_INSTANCE = 0x0012019b) so standard users never get ACCESS_DENIED.
+    const PIPE_CLIENT_ACCESS: u32 = 0x0012_019b;
+
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match fs::OpenOptions::new()
+            .access_mode(PIPE_CLIENT_ACCESS)
+            .open(pipe)
+        {
+            Ok(file) => return Ok(file),
+            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out waiting for Windows helper pipe",
+                    ));
+                }
+                let wide: Vec<u16> = pipe
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let wait_ms = remaining.as_millis().clamp(1, 500) as u32;
+                unsafe {
+                    let _ = WaitNamedPipeW(wide.as_ptr(), wait_ms);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn read_windows_pipe_line(
+    file: &mut fs::File,
+    timeout: std::time::Duration,
+) -> io::Result<String> {
+    use std::io::Read as _;
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+    let deadline = std::time::Instant::now() + timeout;
+    let handle = file.as_raw_handle() as HANDLE;
+    let mut bytes = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for Windows helper pipe response",
+            ));
+        }
+        let mut avail: u32 = 0;
+        let ok = unsafe {
+            PeekNamedPipe(
+                handle,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &raw mut avail,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            if !bytes.is_empty() {
+                break;
+            }
+            return Err(io::Error::last_os_error());
+        }
+        if avail == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            continue;
+        }
+        match file.read(&mut byte)? {
+            0 => break,
+            _ => {
+                bytes.push(byte[0]);
+                if bytes.len() as u64 > verge_helper_protocol::MAX_REQUEST_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Windows helper response exceeded maximum frame size",
+                    ));
+                }
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+        }
+    }
+    String::from_utf8(bytes).map_err(io::Error::other)
+}
+
+#[cfg(windows)]
+fn exchange_windows_pipe(
+    pipe: &Path,
+    request: &HelperRequest,
+    timeout: std::time::Duration,
+) -> io::Result<HelperResponse> {
+    let mut file = open_windows_helper_pipe(pipe, timeout)?;
+    let mut payload = serde_json::to_vec(request).map_err(io::Error::other)?;
+    payload.push(b'\n');
+    file.write_all(&payload)?;
+    let response = read_windows_pipe_line(&mut file, timeout)?;
+    serde_json::from_str(&response).map_err(io::Error::other)
 }
 
 /// 应用层面对的 helper 抽象：状态、能力、TUN 生命周期。
@@ -563,7 +719,7 @@ fn atomic_replace_file(source: &Path, destination: &Path) -> io::Result<()> {
     }
 }
 
-#[cfg(all(not(target_os = "macos"), not(windows)))]
+#[cfg(all(any(not(target_os = "macos"), test), not(windows)))]
 fn atomic_replace_file(source: &Path, destination: &Path) -> io::Result<()> {
     fs::rename(source, destination)
 }
@@ -639,10 +795,37 @@ impl<R: CommandRunner> MacNotifier<R> {
     pub fn notify(&mut self, title: &str, body: &str) -> Result<(), AppError> {
         validate_argument("notification title", title)?;
         validate_argument("notification body", body)?;
-        const SCRIPT: &str = "on run argv\n display notification (item 2 of argv) with title (item 1 of argv)\nend run";
-        self.runner
-            .run(OSASCRIPT, &strings(&["-e", SCRIPT, "--", title, body]))?;
-        Ok(())
+        #[cfg(target_os = "macos")]
+        {
+            const SCRIPT: &str = "on run argv\n display notification (item 2 of argv) with title (item 1 of argv)\nend run";
+            self.runner
+                .run(OSASCRIPT, &strings(&["-e", SCRIPT, "--", title, body]))?;
+            Ok(())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.runner
+                .run("notify-send", &strings(&["--app-name", "Verge", "--", title, body]))?;
+            Ok(())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = &mut self.runner;
+            if tray_windows::show_windows_tray_balloon(title, body)
+                || tray_windows::show_windows_standalone_balloon(title, body)
+            {
+                Ok(())
+            } else {
+                Err(platform_error(
+                    "failed to display Windows desktop notification",
+                ))
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            let _ = &mut self.runner;
+            Ok(())
+        }
     }
 }
 
@@ -1439,8 +1622,7 @@ impl<R: sysproxy::macos::CommandRunner> SystemProxyPlatform for MacSystemProxy<R
 #[cfg(not(target_os = "macos"))]
 pub struct MacSystemProxy<R> {
     _runner: R,
-    read_only: bool,
-    recovery_path: PathBuf,
+    inner: desktop_proxy::DesktopSystemProxy<desktop_proxy::NativeDesktopProxyBackend>,
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1448,8 +1630,10 @@ impl MacSystemProxy<SystemProxyRunner> {
     pub fn system(recovery_path: impl Into<PathBuf>) -> Self {
         Self {
             _runner: SystemProxyRunner,
-            read_only: false,
-            recovery_path: recovery_path.into(),
+            inner: desktop_proxy::DesktopSystemProxy::new(
+                desktop_proxy::NativeDesktopProxyBackend,
+                recovery_path,
+            ),
         }
     }
 
@@ -1457,92 +1641,54 @@ impl MacSystemProxy<SystemProxyRunner> {
         recovery_path: impl Into<PathBuf>,
         _helper_socket: impl Into<PathBuf>,
     ) -> Self {
-        Self {
-            _runner: SystemProxyRunner,
-            read_only: false,
-            recovery_path: recovery_path.into(),
-        }
+        Self::system(recovery_path)
     }
 
     pub fn set_read_only(&mut self) {
-        self.read_only = true;
+        self.inner.set_read_only();
     }
 
     pub fn active_network_services(&mut self) -> Result<Vec<String>, AppError> {
-        self.list_network_services()
+        self.inner.active_network_services()
     }
 
     pub fn state(&mut self, services: &[String]) -> Result<SystemProxyState, AppError> {
-        let services = services
-            .iter()
-            .map(|service| crate::domain::SystemProxyServiceState {
-                service: service.clone(),
-                web: crate::domain::ProxyProtocolState::default(),
-                secure_web: crate::domain::ProxyProtocolState::default(),
-                socks: crate::domain::ProxyProtocolState::default(),
-                auto_proxy: crate::domain::AutoProxyState::default(),
-                bypass: Vec::new(),
-            })
-            .collect();
-        Ok(SystemProxyState {
-            services,
-            recovery_pending: self.recovery_pending(),
-        })
+        self.inner.state(services)
     }
 
     pub fn recovery_pending(&self) -> bool {
-        !self.read_only && self.recovery_path.is_file()
+        self.inner.recovery_pending()
     }
 
     pub fn list_network_services(&mut self) -> Result<Vec<String>, AppError> {
-        Ok(vec!["Default".into()])
+        self.inner.list_network_services()
     }
 
     pub fn remap_endpoints(
         &mut self,
-        _services: &[String],
-        _old_http: &ProxyEndpoint,
-        _old_socks: Option<&ProxyEndpoint>,
-        _new: &ProxyEndpoint,
+        services: &[String],
+        old_http: &ProxyEndpoint,
+        old_socks: Option<&ProxyEndpoint>,
+        new: &ProxyEndpoint,
     ) -> Result<(), AppError> {
-        Ok(())
+        self.inner
+            .remap_endpoints(services, old_http, old_socks, new)
     }
 
     pub fn configure(
         &mut self,
-        _services: &[String],
-        _target: &SystemProxyTarget,
+        services: &[String],
+        target: &SystemProxyTarget,
     ) -> Result<SystemProxyState, AppError> {
-        if self.read_only {
-            return Err(crate::identity::dev_restriction());
-        }
-        Err(platform_error(
-            "system proxy is not supported on this platform",
-        ))
+        self.inner.configure(services, target)
     }
 
-    pub fn disable(&mut self, _services: &[String]) -> Result<SystemProxyState, AppError> {
-        if self.read_only {
-            return Err(crate::identity::dev_restriction());
-        }
-        Err(platform_error(
-            "system proxy is not supported on this platform",
-        ))
+    pub fn disable(&mut self, services: &[String]) -> Result<SystemProxyState, AppError> {
+        self.inner.disable(services)
     }
 
     pub fn recover_pending(&mut self) -> Result<SystemProxyState, AppError> {
-        if self.read_only {
-            return Err(crate::identity::dev_restriction());
-        }
-        if !self.recovery_path.is_file() {
-            return Err(AppError::new(
-                ErrorCode::NotFound,
-                "no pending system proxy recovery record",
-            ));
-        }
-        Err(platform_error(
-            "system proxy is not supported on this platform",
-        ))
+        self.inner.recover_pending()
     }
 }
 
@@ -1553,37 +1699,42 @@ impl SystemProxyPlatform for MacSystemProxy<SystemProxyRunner> {
         services: &[String],
         target: &SystemProxyTarget,
     ) -> Result<SystemProxyState, AppError> {
-        MacSystemProxy::configure(self, services, target)
+        self.inner.configure(services, target)
     }
 
-    fn restore_snapshot(&mut self, _state: &SystemProxyState) -> Result<(), AppError> {
-        Err(platform_error(
-            "system proxy is not supported on this platform",
-        ))
+    fn configure_with_snapshot(
+        &mut self,
+        services: &[String],
+        target: &SystemProxyTarget,
+    ) -> Result<(SystemProxyState, SystemProxyState), AppError> {
+        self.inner.configure_with_snapshot(services, target)
+    }
+
+    fn restore_snapshot(&mut self, state: &SystemProxyState) -> Result<(), AppError> {
+        self.inner.restore_snapshot(state)
     }
 
     fn state(&mut self, services: &[String]) -> Result<SystemProxyState, AppError> {
-        MacSystemProxy::state(self, services)
+        self.inner.state(services)
     }
 
     fn recovery_pending(&self) -> bool {
-        MacSystemProxy::recovery_pending(self)
+        self.inner.recovery_pending()
     }
 
     fn list_network_services(&mut self) -> Result<Vec<String>, AppError> {
-        MacSystemProxy::list_network_services(self)
+        self.inner.list_network_services()
     }
 
     fn disable(&mut self, services: &[String]) -> Result<SystemProxyState, AppError> {
-        MacSystemProxy::disable(self, services)
+        self.inner.disable(services)
     }
 
     fn recover_pending(&mut self) -> Result<SystemProxyState, AppError> {
-        MacSystemProxy::recover_pending(self)
+        self.inner.recover_pending()
     }
 }
 
-#[cfg(target_os = "macos")]
 fn validate_services(services: &[String]) -> Result<(), AppError> {
     if services.is_empty()
         || services
@@ -1610,7 +1761,14 @@ fn write_recovery(path: &Path, state: &SystemProxyState) -> Result<(), AppError>
         serde_json::to_vec_pretty(state).map_err(storage_error)?,
     )
     .map_err(storage_error)?;
-    fs::rename(temporary, path).map_err(storage_error)
+    #[cfg(windows)]
+    {
+        atomic_replace_file(&temporary, path).map_err(storage_error)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(temporary, path).map_err(storage_error)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1706,7 +1864,6 @@ fn try_helper_apply(helper_socket: Option<&Path>, patches: &[SystemProxyServiceP
         .is_ok()
 }
 
-#[cfg(target_os = "macos")]
 fn remove_recovery(path: &Path) -> Result<(), AppError> {
     fs::remove_file(path).map_err(storage_error)
 }
@@ -1719,7 +1876,6 @@ fn platform_error(error: impl std::fmt::Display) -> AppError {
     AppError::new(ErrorCode::PlatformFailed, error.to_string())
 }
 
-#[cfg(target_os = "macos")]
 fn storage_error(error: impl std::fmt::Display) -> AppError {
     AppError::new(ErrorCode::StorageFailed, error.to_string())
 }
@@ -2044,10 +2200,20 @@ mod tests {
         let mut runner = FakeRunner::default();
         runner.outputs.push_back(Ok(String::new()));
         let mut notifier = MacNotifier::new(runner);
-        notifier.notify("Verge", "Diagnostics exported").unwrap();
-        let call = &notifier.runner.calls[0];
-        assert_eq!(call[0], OSASCRIPT);
-        assert_eq!(&call[4..], ["Verge", "Diagnostics exported"]);
+        #[cfg(target_os = "macos")]
+        {
+            notifier.notify("Verge", "Diagnostics exported").unwrap();
+            let call = &notifier.runner.calls[0];
+            assert_eq!(call[0], OSASCRIPT);
+            assert_eq!(&call[4..], ["Verge", "Diagnostics exported"]);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            notifier.notify("Verge", "Diagnostics exported").unwrap();
+            let call = &notifier.runner.calls[0];
+            assert_eq!(call[0], "notify-send");
+            assert_eq!(&call[4..], ["Verge", "Diagnostics exported"]);
+        }
         assert_eq!(
             notifier.notify("Verge", "bad\nbody").unwrap_err().code,
             ErrorCode::InvalidInput

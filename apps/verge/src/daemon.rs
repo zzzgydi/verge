@@ -9,9 +9,11 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(target_os = "macos")]
+use crate::application::app_update::APP_EXECUTABLE_NAME;
 use crate::application::app_update::{
-    APP_EXECUTABLE_NAME, BundleArchiver, DittoArchiver, MacCodesign, StagedAppUpdate,
-    check_app_update, install_staged_application_update, stage_application_update,
+    BundleArchiver, DittoArchiver, MacCodesign, StagedAppUpdate, check_app_update,
+    install_staged_application_update, stage_application_update,
 };
 use crate::application::{
     ApplicationLifecycle, CommandBus, ConfigCommandHandler, MihomoRuntime, PlatformSystemProxy,
@@ -2236,14 +2238,39 @@ impl Backend {
                 match client.capabilities() {
                     Ok(c)
                         if c.protocol_version == verge_helper_protocol::PROTOCOL_VERSION
-                            && c.tun_fd_lease =>
+                            && c.supports_platform_tun() =>
                     {
+                        #[cfg(windows)]
+                        {
+                            let expected_core_sha = SidecarManifest::load(&self.config.manifest)
+                                .ok()
+                                .and_then(|manifest| {
+                                    sidecar_target()
+                                        .ok()
+                                        .and_then(|id| manifest.target(id).ok())
+                                        .map(|entry| entry.executable_sha256.to_ascii_lowercase())
+                                });
+                            if let Some(expected) = expected_core_sha {
+                                let installed = c
+                                    .managed_core_sha256
+                                    .as_deref()
+                                    .map(str::to_ascii_lowercase);
+                                if installed.as_deref() != Some(expected.as_str()) {
+                                    return crate::domain::HelperStatus::Incompatible {
+                                        message: "Repair the Windows privileged helper service to update its pinned Mihomo core".into(),
+                                    };
+                                }
+                            }
+                        }
                         status
                     }
                     _ => crate::domain::HelperStatus::Incompatible {
-                        message:
+                        message: if cfg!(windows) {
+                            "Repair the Windows privileged helper service to enable TUN mode".into()
+                        } else {
                             "Repair the helper to upgrade protocol and enable TUN descriptor leases"
-                                .into(),
+                                .into()
+                        },
                     },
                 }
             }
@@ -2271,12 +2298,28 @@ impl Backend {
         let resources = platform_bundled_resources().ok_or_else(|| {
             AppError::new(
                 ErrorCode::PlatformFailed,
-                "helper installation requires a packaged Verge.app; run apps/verge/scripts/build-macos-app.sh first",
+                if cfg!(target_os = "macos") {
+                    "helper installation requires a packaged Verge.app; run apps/verge/scripts/build-macos-app.sh first"
+                } else if cfg!(windows) {
+                    "helper installation requires a packaged Verge Windows release with helper\\verge-helper.exe"
+                } else {
+                    "helper installation requires a packaged Verge Linux release with helper/verge-helper"
+                },
             )
         })?;
         let bundle = discover_bundled_helper(&resources)?;
         let mut installer =
             MacHelperInstaller::new(ProcessRunner, HelperInstallLayout::system(), current_uid())?;
+        #[cfg(windows)]
+        {
+            let manifest = SidecarManifest::load(&self.config.manifest)?;
+            let target = manifest.target(sidecar_target()?)?;
+            installer.set_windows_core_target(
+                self.config.binary.clone(),
+                target.executable_sha256.clone(),
+                self.config.data_dir.clone(),
+            );
+        }
         installer.install(&bundle)?;
         match self.helper_status() {
             status @ crate::domain::HelperStatus::Ready { .. } => Ok(status),
@@ -2683,18 +2726,36 @@ impl Backend {
     /// 校验重启目标并标记退出。事件循环清理内核与 IPC 后再启动 GUI，
     /// 避免新进程连接旧守护、被判定为重复实例后退出。
     fn request_restart(&mut self) -> Result<(), AppError> {
-        let bundle = current_app_bundle().ok_or_else(|| {
-            AppError::new(
-                ErrorCode::PlatformFailed,
-                "application restart requires a packaged Verge.app",
-            )
-        })?;
-        let executable = bundle.join("Contents/MacOS").join(APP_EXECUTABLE_NAME);
-        if !executable.is_file() {
-            return Err(AppError::new(
-                ErrorCode::PlatformFailed,
-                format!("bundle executable is missing: {}", executable.display()),
-            ));
+        #[cfg(target_os = "macos")]
+        {
+            let bundle = current_app_bundle().ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::PlatformFailed,
+                    "application restart requires a packaged Verge.app",
+                )
+            })?;
+            let executable = bundle.join("Contents/MacOS").join(APP_EXECUTABLE_NAME);
+            if !executable.is_file() {
+                return Err(AppError::new(
+                    ErrorCode::PlatformFailed,
+                    format!("bundle executable is missing: {}", executable.display()),
+                ));
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let executable = std::env::current_exe().map_err(|error| {
+                AppError::new(
+                    ErrorCode::PlatformFailed,
+                    format!("cannot resolve Verge executable for restart: {error}"),
+                )
+            })?;
+            if !executable.is_file() {
+                return Err(AppError::new(
+                    ErrorCode::PlatformFailed,
+                    format!("Verge executable is missing: {}", executable.display()),
+                ));
+            }
         }
         self.log_app("info", "准备重启，先清理旧实例再拉起新窗口");
         self.restart_requested = true;
@@ -3266,7 +3327,7 @@ fn run_daemon_backend(
     tray_state.publish(&backend, |snapshot| tray_updates.send(snapshot));
 
     // 全局快捷键按下事件转发线程（global-hotkey 全局 channel 的消费端）。
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     {
         let hotkey_tx = event_tx.clone();
         crate::platform::spawn_hotkey_listener(move || {
@@ -3740,7 +3801,7 @@ fn run_daemon_backend(
             DaemonEvent::Tray(TrayCommand::ShowMainWindow) => {
                 show_main_window(&server);
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             DaemonEvent::HotkeyPressed => {
                 show_main_window(&server);
             }
@@ -4833,8 +4894,85 @@ fn run_daemon_appkit(
     app.run();
 }
 
-/// 非 macOS 无托盘型守护：阻塞等待退出信号，确保后台事件循环正常运行。
-#[cfg(not(target_os = "macos"))]
+/// Windows 守护主线程：驱动 Win32 系统托盘消息循环与全局快捷键注册。
+#[cfg(target_os = "windows")]
+fn run_daemon_appkit(
+    tray: Arc<TrayService>,
+    hotkey_sync: Receiver<Option<String>>,
+    shutdown: Receiver<()>,
+) {
+    tray.run_event_loop(hotkey_sync, shutdown);
+}
+
+/// Linux 守护主线程：驱动全局快捷键同步（X11 可用，Wayland 自动降级），阻塞等待退出信号。
+#[cfg(target_os = "linux")]
+fn run_daemon_appkit(
+    _tray: Arc<TrayService>,
+    hotkey_sync: Receiver<Option<String>>,
+    shutdown: Receiver<()>,
+) {
+    use crate::platform::{GlobalHotKeyBackend, HotkeyRegistration, MacNotifier};
+
+    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    match GlobalHotKeyBackend::new() {
+        Ok(backend) if !is_wayland => {
+            std::thread::spawn(move || {
+                let mut registration = HotkeyRegistration::new(backend);
+                let mut notifier = MacNotifier::new(ProcessRunner);
+                while let Ok(desired) = hotkey_sync.recv() {
+                    if let Err(error) = registration.sync(desired.as_deref()) {
+                        eprintln!("[verge] [error] global hotkey sync failed: {}", error.message);
+                        let _ = notifier.notify(
+                            crate::identity::AppChannel::current().name(),
+                            &error.message,
+                        );
+                    }
+                }
+            });
+        }
+        Ok(_) => {
+            eprintln!("[verge] global hotkey unavailable on Linux Wayland session (X11 required)");
+            std::thread::spawn(move || {
+                let mut notifier = MacNotifier::new(ProcessRunner);
+                let mut notified = false;
+                while let Ok(desired) = hotkey_sync.recv() {
+                    if desired.is_some() && !notified {
+                        notified = true;
+                        let _ = notifier.notify(
+                            crate::identity::AppChannel::current().name(),
+                            "Global hotkeys are unavailable on Linux Wayland sessions (X11 session required).",
+                        );
+                    }
+                }
+            });
+        }
+        Err(error) => {
+            eprintln!("[verge] global hotkey unavailable on Linux: {}", error.message);
+            let reason = error.message;
+            std::thread::spawn(move || {
+                let mut notifier = MacNotifier::new(ProcessRunner);
+                let mut notified = false;
+                while let Ok(desired) = hotkey_sync.recv() {
+                    if desired.is_some() && !notified {
+                        notified = true;
+                        let msg = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                            "Global hotkeys are unavailable on Linux Wayland sessions (X11/XWayland required)."
+                        } else {
+                            reason.as_str()
+                        };
+                        let _ = notifier.notify(
+                            crate::identity::AppChannel::current().name(),
+                            msg,
+                        );
+                    }
+                }
+            });
+        }
+    }
+    let _ = shutdown.recv();
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 fn run_daemon_appkit(
     _tray: Arc<TrayService>,
     _hotkey_sync: Receiver<Option<String>>,
@@ -4846,7 +4984,13 @@ fn run_daemon_appkit(
 /// 拉起 GUI 进程（不带 `--daemon` 参数）。GUI 进程会连接本守护的 socket。
 fn spawn_gui_process() -> std::io::Result<()> {
     let executable = std::env::current_exe()?;
-    std::process::Command::new(executable).spawn()?;
+    let mut cmd = std::process::Command::new(executable);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.spawn()?;
     Ok(())
 }
 
@@ -4940,7 +5084,7 @@ enum DaemonEvent {
     McpAuthPending(crate::domain::PendingMcpAuthRequest),
     McpClientsUpdated(Vec<crate::domain::McpClientGrant>),
     /// 全局快捷键按下（守护进程持有注册，GUI 不在跑时也能呼出主窗口）。
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     HotkeyPressed,
     RealtimeTick,
     PollTick,
@@ -5972,13 +6116,24 @@ mod tests {
             .execute_profile(AppCommand::UpdateApplication)
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::PlatformFailed);
-        assert!(error.message.contains("packaged Verge.app"));
+        if cfg!(target_os = "macos") {
+            assert!(error.message.contains("packaged Verge.app"));
+        } else {
+            assert!(error.message.contains("packaged Verge"));
+        }
 
-        let error = backend
-            .execute_profile(AppCommand::RestartApplication)
-            .unwrap_err();
-        assert_eq!(error.code, ErrorCode::PlatformFailed);
-        assert!(!backend.restart_requested);
+        if cfg!(target_os = "macos") {
+            let error = backend
+                .execute_profile(AppCommand::RestartApplication)
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::PlatformFailed);
+            assert!(!backend.restart_requested);
+        } else {
+            backend
+                .execute_profile(AppCommand::RestartApplication)
+                .unwrap();
+            assert!(backend.restart_requested);
+        }
         let _ = fs::remove_dir_all(data_dir);
     }
 
@@ -6124,7 +6279,14 @@ mod tests {
             .execute_profile(AppCommand::InstallHelper)
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::PlatformFailed);
-        assert!(error.message.contains("packaged Verge.app"));
+        let expected_hint = if cfg!(target_os = "macos") {
+            "packaged Verge.app"
+        } else if cfg!(windows) {
+            "packaged Verge Windows"
+        } else {
+            "packaged Verge Linux"
+        };
+        assert!(error.message.contains(expected_hint), "got: {}", error.message);
 
         // 状态查询走配置的 helper socket（不存在 → NotInstalled），不触达真实系统。
         let status = backend
@@ -6173,7 +6335,14 @@ mod tests {
             .execute_profile(AppCommand::InstallHelper)
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::PlatformFailed);
-        assert!(error.message.contains("packaged Verge.app"));
+        let expected_hint = if cfg!(target_os = "macos") {
+            "packaged Verge.app"
+        } else if cfg!(windows) {
+            "packaged Verge Windows"
+        } else {
+            "packaged Verge Linux"
+        };
+        assert!(error.message.contains(expected_hint), "got: {}", error.message);
 
         server.join().unwrap();
         let _ = fs::remove_file(&socket);

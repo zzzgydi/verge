@@ -106,11 +106,11 @@ jobs:
           python3 -m unittest scripts/test_tap_release.py
 
       - name: Run Clippy on Linux
-        run: cargo clippy -p verge -p verge-helper-protocol --all-targets --locked -- -D warnings
+        run: cargo clippy -p verge -p verge-helper -p verge-helper-protocol --all-targets --locked -- -D warnings
 
       - name: Run unit tests on Linux
         run: |
-          cargo test -p verge-helper-protocol --locked
+          cargo test -p verge-helper-protocol -p verge-helper --locked
           cargo test -p verge --lib --locked -- --test-threads=4
 
       - name: Build Linux release package
@@ -161,12 +161,12 @@ jobs:
 
       - name: Run Clippy on Windows
         shell: pwsh
-        run: cargo clippy -p verge -p verge-helper-protocol --all-targets --locked -- -D warnings
+        run: cargo clippy -p verge -p verge-helper -p verge-helper-protocol --all-targets --locked -- -D warnings
 
       - name: Run unit tests on Windows
         shell: pwsh
         run: |
-          cargo test -p verge-helper-protocol --locked
+          cargo test -p verge-helper-protocol -p verge-helper --locked
           cargo test -p verge --lib --locked -- --test-threads=4
 
       - name: Build Windows release package

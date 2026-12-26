@@ -134,6 +134,12 @@ fn validate_config_file_with_timeout(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     let mut child = command.spawn().map_err(core_io_error)?;
     let mut stderr = child.stderr.take().expect("piped validation stderr");
     let reader = thread::spawn(move || {
@@ -347,6 +353,10 @@ pub struct CoreSupervisor {
     lifeline: Option<std::os::unix::net::UnixStream>,
     #[cfg(unix)]
     leased_child: bool,
+    #[cfg(windows)]
+    managed_helper_pipe: Option<PathBuf>,
+    #[cfg(windows)]
+    managed_lease: Option<crate::platform::TunLease>,
     state: SupervisorState,
     restart_attempts: u32,
     generation: u64,
@@ -377,6 +387,10 @@ impl CoreSupervisor {
             lifeline: None,
             #[cfg(unix)]
             leased_child: false,
+            #[cfg(windows)]
+            managed_helper_pipe: None,
+            #[cfg(windows)]
+            managed_lease: None,
             state: SupervisorState::Stopped,
             restart_attempts: 0,
             generation: 0,
@@ -396,6 +410,11 @@ impl CoreSupervisor {
     #[cfg(unix)]
     pub(crate) fn set_tun_fd(&mut self, fd: Option<std::os::fd::OwnedFd>) {
         self.tun_fd = fd;
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn set_managed_helper_pipe(&mut self, pipe: Option<PathBuf>) {
+        self.managed_helper_pipe = pipe;
     }
 
     pub fn state(&self) -> &SupervisorState {
@@ -497,11 +516,35 @@ impl CoreSupervisor {
     }
 
     pub fn start(&mut self) -> Result<(), AppError> {
-        if self.child.is_some() {
+        #[cfg(windows)]
+        let managed_running = self.managed_lease.is_some();
+        #[cfg(not(windows))]
+        let managed_running = false;
+        if self.child.is_some() || managed_running {
             return Err(AppError::new(
                 ErrorCode::Conflict,
                 "Mihomo is already running",
             ));
+        }
+        #[cfg(windows)]
+        if let Some(pipe) = self.managed_helper_pipe.clone() {
+            self.logs
+                .lines
+                .lock()
+                .expect("core log buffer mutex poisoned")
+                .auth = Default::default();
+            let lease = crate::platform::TunLease::start_managed_core(
+                &pipe,
+                &self.config.binary,
+                &self.config.working_dir,
+                &self.config_path,
+            )?;
+            let pid = lease.pid;
+            self.managed_lease = Some(lease);
+            self.generation = self.generation.saturating_add(1);
+            self.state = SupervisorState::Running { pid };
+            self.events.push_back(SupervisorEvent::Started { pid });
+            return Ok(());
         }
         self.logs
             .lines
@@ -518,7 +561,16 @@ impl CoreSupervisor {
             Command::new(&self.config.binary)
         };
         #[cfg(not(unix))]
-        let mut command = Command::new(&self.config.binary);
+        let mut command = {
+            let mut command = Command::new(&self.config.binary);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt as _;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                command.creation_flags(CREATE_NO_WINDOW);
+            }
+            command
+        };
         add_mihomo_paths(&mut command, &self.config.working_dir, &self.config_path);
         let mut child = command
             .stdin(Stdio::null())
@@ -553,6 +605,17 @@ impl CoreSupervisor {
             self.start()?;
             return Ok(());
         }
+        #[cfg(windows)]
+        if let Some(lease) = &self.managed_lease {
+            if lease.connected() {
+                return Ok(());
+            }
+            if let Some(dead) = self.managed_lease.take() {
+                let _ = dead.release();
+            }
+            self.handle_managed_exit(now);
+            return Ok(());
+        }
         let Some(child) = self.child.as_mut() else {
             return Ok(());
         };
@@ -578,6 +641,12 @@ impl CoreSupervisor {
     }
 
     pub fn stop(&mut self) -> Result<(), AppError> {
+        #[cfg(windows)]
+        if let Some(lease) = self.managed_lease.take() {
+            let result = lease.release();
+            self.finish_stop();
+            return result;
+        }
         #[cfg(unix)]
         {
             self.lifeline = None;
@@ -640,6 +709,24 @@ impl CoreSupervisor {
     fn finish_log_readers(&mut self) {
         for reader in self.log_readers.drain(..) {
             let _ = reader.join();
+        }
+    }
+
+    #[cfg(windows)]
+    fn handle_managed_exit(&mut self, now: Instant) {
+        self.events.push_back(SupervisorEvent::Exited { code: None });
+        self.restart_attempts += 1;
+        if self.restart_attempts > self.config.max_restarts {
+            self.state = SupervisorState::Failed {
+                attempts: self.restart_attempts,
+                last_code: None,
+            };
+        } else {
+            let delay = self.backoff_delay(self.restart_attempts);
+            self.state = SupervisorState::Backoff {
+                attempt: self.restart_attempts,
+                retry_at: now + delay,
+            };
         }
     }
 

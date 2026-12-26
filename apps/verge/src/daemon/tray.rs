@@ -182,7 +182,7 @@ impl TrayState {
                         .runtime_settings_snapshot()
                         .is_some_and(|settings| settings.supports_system_proxy()),
                 proxy_env_command: proxy_env_command_for_backend(backend),
-                can_restart_application: current_app_bundle().is_some(),
+                can_restart_application: cfg!(not(target_os = "macos")) || current_app_bundle().is_some(),
                 mode: self.mode,
                 profiles: backend
                     .profiles

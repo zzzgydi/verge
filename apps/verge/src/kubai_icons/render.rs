@@ -1,5 +1,6 @@
 //! Faithful Kubai Line SVG frame synthesis, path geometry helpers, and bounded GPU raster cache.
 
+#![cfg_attr(all(target_os = "linux", not(test)), allow(dead_code))]
 use std::collections::{HashMap, VecDeque};
 use std::f64::consts::{PI, TAU};
 use std::fmt::Write as _;

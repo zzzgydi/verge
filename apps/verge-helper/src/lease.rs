@@ -159,11 +159,79 @@ pub(super) fn deactivate(device: &str) -> Result<(), HelperFailure> {
     // removes interface-owned routes after the daemon/core close their copies.
     run_fixed("/sbin/ifconfig", &[device.into(), "down".into()])
 }
-#[cfg(not(target_os = "macos"))]
-pub(super) fn activate(_: &str, _: bool, _: &mut Vec<(String, bool)>) -> Result<(), HelperFailure> {
-    Err(HelperFailure::new("tun_unsupported", "macOS only"))
+#[cfg(target_os = "linux")]
+pub(super) fn activate(
+    device: &str,
+    ipv6: bool,
+    owned: &mut Vec<(String, bool)>,
+) -> Result<(), HelperFailure> {
+    let batch_deadline = Instant::now() + OPERATION_DEADLINE;
+    if ipv6 {
+        run_fixed_until(
+            "ip",
+            &[
+                "-6".into(),
+                "addr".into(),
+                "replace".into(),
+                "fdfe:dcba:9876::1/126".into(),
+                "dev".into(),
+                device.into(),
+            ],
+            batch_deadline,
+        )?;
+    }
+    for (route, v6) in [
+        ("0.0.0.0/1", false),
+        ("128.0.0.0/1", false),
+        ("::/1", true),
+        ("8000::/1", true),
+    ] {
+        if v6 && !ipv6 {
+            continue;
+        }
+        let mut args = Vec::with_capacity(6);
+        if v6 {
+            args.push("-6".into());
+        }
+        args.extend([
+            "route".into(),
+            "add".into(),
+            route.into(),
+            "dev".into(),
+            device.into(),
+        ]);
+        if let Err(error) = run_fixed_until("ip", &args, batch_deadline) {
+            for (prev_route, prev_v6) in owned.drain(..) {
+                let mut del_args = Vec::with_capacity(6);
+                if prev_v6 {
+                    del_args.push("-6".into());
+                }
+                del_args.extend([
+                    "route".into(),
+                    "del".into(),
+                    prev_route,
+                    "dev".into(),
+                    device.into(),
+                ]);
+                let _ = run_fixed("ip", &del_args);
+            }
+            return Err(error);
+        }
+        owned.push((route.into(), v6));
+    }
+    Ok(())
 }
-#[cfg(not(target_os = "macos"))]
+
+#[cfg(target_os = "linux")]
+pub(super) fn deactivate(device: &str) -> Result<(), HelperFailure> {
+    run_fixed("ip", &["link".into(), "set".into(), "dev".into(), device.into(), "down".into()])
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(super) fn activate(_: &str, _: bool, _: &mut Vec<(String, bool)>) -> Result<(), HelperFailure> {
+    Err(HelperFailure::new("tun_unsupported", "unsupported platform"))
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(super) fn deactivate(_: &str) -> Result<(), HelperFailure> {
     Ok(())
 }

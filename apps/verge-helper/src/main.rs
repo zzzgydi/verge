@@ -31,15 +31,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     prepare_socket_path(&socket)?;
     let listener = UnixListener::bind(&socket)?;
     restrict_socket(&socket)?;
-    // The daemon runs as the configured user. Retain 0600 access and authenticate
-    // each connection by peer UID instead of exposing the socket to all users.
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let path = CString::new(socket.as_os_str().as_bytes())?;
     // SAFETY: path is NUL-terminated; chown does not retain the pointer.
     if unsafe { libc::chown(path.as_ptr(), allowed_uid, u32::MAX) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    // Active leases hold their connection open and release the device on disconnect.
     let tun = shared_tun_backend(MacTun::default());
     let limiter = ConnectionLimiter::new(MAX_CONCURRENT_CONNECTIONS);
     for stream in listener.incoming() {
@@ -69,8 +66,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    verge_helper::windows_service::run_cli()
+}
+
+#[cfg(not(any(unix, windows)))]
 fn main() {
-    eprintln!("verge-helper is only supported on macOS");
+    eprintln!("verge-helper is not supported on this platform");
     std::process::exit(1);
 }

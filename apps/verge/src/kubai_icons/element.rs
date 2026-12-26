@@ -1,6 +1,8 @@
 //! Window-scoped GPUI state registry and element renderer for Kubai Line micro-motion icons.
 
+#![cfg_attr(all(target_os = "linux", not(test)), allow(dead_code))]
 use std::collections::HashMap;
+#[cfg(not(all(target_os = "linux", not(test))))]
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -8,10 +10,10 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::theme::ThemeMode;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _};
 use gpui_kit::{
-    App, Bounds, Context, Corners, Element, ElementId, Entity, GlobalElementId, Hsla,
+    App, Bounds, Context, Element, ElementId, Entity, GlobalElementId, Hsla,
     InspectorElementId, InteractiveElement as _, IntoElement, LayoutId, Length, ParentElement as _,
-    Pixels, Position, RenderImage, SharedString, Size, Stateful, StatefulInteractiveElement as _,
-    Style, Styled as _, WeakEntity, Window, div, px,
+    Pixels, Position, SharedString, Size, Stateful, StatefulInteractiveElement as _,
+    Style, Styled as _, Window, div, px,
 };
 
 use crate::pages::settings::SettingsCategory;
@@ -19,9 +21,10 @@ use crate::ui::Page;
 
 use super::data::KubaiLineIcon;
 use super::motion::{LineMotion, LinePlayback};
+use super::render::{DEFAULT_CACHE_CAPACITY, KubaiRasterCache, RgbColor};
+#[cfg(not(all(target_os = "linux", not(test))))]
 use super::render::{
-    DEFAULT_CACHE_CAPACITY, FrameCacheKey, KubaiRasterCache, LinePalette, RgbColor,
-    build_frame_svg, quantize_frame_time, rasterize_frame_svg,
+    FrameCacheKey, LinePalette, build_frame_svg, quantize_frame_time, rasterize_frame_svg,
 };
 use super::schema::{DEFAULT_STROKE_WIDTH, KubaiLineVariant};
 
@@ -109,6 +112,7 @@ pub struct KubaiIcons {
     last_theme_signature: Option<ThemeSignature>,
     last_scale_milli: Option<u32>,
     window_active: bool,
+    #[cfg(not(all(target_os = "linux", not(test))))]
     cleanup_scheduled: bool,
     #[cfg(test)]
     test_time_offset_ms: f64,
@@ -127,6 +131,7 @@ impl KubaiIcons {
             last_theme_signature: None,
             last_scale_milli: None,
             window_active,
+            #[cfg(not(all(target_os = "linux", not(test))))]
             cleanup_scheduled: false,
             #[cfg(test)]
             test_time_offset_ms: 0.0,
@@ -363,6 +368,7 @@ impl KubaiIcons {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(not(all(target_os = "linux", not(test))))]
     fn resolve_frame(
         &mut self,
         slot: KubaiIconSlot,
@@ -374,7 +380,7 @@ impl KubaiIcons {
         window_active: bool,
         interactive: bool,
         cx: &App,
-    ) -> (Option<Arc<RenderImage>>, bool) {
+    ) -> (Option<Arc<gpui_kit::RenderImage>>, bool) {
         let now_ms = self.now_ms();
         let reduce_motion = cx.reduce_motion();
         let motion = LineMotion::new(icon.def(), variant);
@@ -450,7 +456,7 @@ impl KubaiIcons {
     }
 
     #[cfg(test)]
-    pub(crate) fn cached_images(&self) -> Vec<Arc<RenderImage>> {
+    pub(crate) fn cached_images(&self) -> Vec<Arc<gpui_kit::RenderImage>> {
         self.cache.cached_images()
     }
 
@@ -460,7 +466,8 @@ impl KubaiIcons {
     }
 }
 
-fn schedule_deferred_drop_flush(weak_icons: WeakEntity<KubaiIcons>, window: &mut Window) {
+#[cfg(not(all(target_os = "linux", not(test))))]
+fn schedule_deferred_drop_flush(weak_icons: gpui_kit::WeakEntity<KubaiIcons>, window: &mut Window) {
     window.on_next_frame(move |window, cx| {
         let needs_one_more = weak_icons
             .update(cx, |state, _| {
@@ -478,7 +485,9 @@ fn schedule_deferred_drop_flush(weak_icons: WeakEntity<KubaiIcons>, window: &mut
 
 /// GPUI element painting a crisp HiDPI Kubai Line icon via `window.paint_image`.
 pub struct KubaiIconElement {
+    #[cfg_attr(all(target_os = "linux", not(test)), allow(dead_code))]
     icons: Entity<KubaiIcons>,
+    #[cfg_attr(all(target_os = "linux", not(test)), allow(dead_code))]
     slot: KubaiIconSlot,
     icon: KubaiLineIcon,
     size: Pixels,
@@ -791,50 +800,129 @@ impl Element for KubaiIconElement {
         if bounds.size.width <= px(0.0) || bounds.size.height <= px(0.0) {
             return;
         }
-        let scale_factor = window.scale_factor();
-        let device_px = (f32::from(bounds.size.width) * scale_factor)
-            .ceil()
-            .clamp(1.0, 1024.0) as u16;
         let foreground = self.color.unwrap_or_else(|| window.text_style().color);
-        let bg = self.background.unwrap_or_else(|| cx.theme().sidebar);
-        let palette = LinePalette::derived(foreground, bg);
-        let icons_handle = self.icons.clone();
-        let window_active = window.is_window_active();
 
-        let (image, is_animating, schedule_cleanup) = self.icons.update(cx, |state, cx| {
-            let (image, is_animating) = state.resolve_frame(
-                self.slot,
+        // On Linux (wgpu / Vulkan, especially Mesa llvmpipe), GPUI's PolychromeSprite
+        // atlas path can sample tile (0, 0) across distinct RenderImage tiles. Rendering
+        // Kubai Line icons through GPUI's MonochromeSprite `paint_svg` pipeline preserves
+        // stroke weights, mask knockouts, 8-bit alpha shading, and GPU foreground tinting
+        // at 2x supersampling without hitting PolychromeSprite.
+        #[cfg(all(target_os = "linux", not(test)))]
+        {
+            paint_kubai_monochrome_svg(
+                bounds,
                 self.icon,
                 self.variant,
                 self.stroke_width,
-                device_px,
-                palette,
-                window_active,
-                self.interactive,
+                foreground,
+                window,
                 cx,
             );
-            let schedule_cleanup =
-                !is_animating && state.cache.has_pending_drops() && !state.cleanup_scheduled;
-            if schedule_cleanup {
-                state.cleanup_scheduled = true;
-            }
-            (image, is_animating, schedule_cleanup)
-        });
-
-        if let Some(image) = image {
-            let _ = window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
         }
 
-        if is_animating {
-            window.request_animation_frame();
-        } else if schedule_cleanup {
-            schedule_deferred_drop_flush(icons_handle.downgrade(), window);
+        #[cfg(not(all(target_os = "linux", not(test))))]
+        {
+            let scale_factor = window.scale_factor();
+            let device_px = (f32::from(bounds.size.width) * scale_factor)
+                .ceil()
+                .clamp(1.0, 1024.0) as u16;
+            let bg = self.background.unwrap_or_else(|| cx.theme().sidebar);
+            let palette = LinePalette::derived(foreground, bg);
+            let icons_handle = self.icons.clone();
+            let window_active = window.is_window_active();
+
+            let (image, is_animating, schedule_cleanup) = self.icons.update(cx, |state, cx| {
+                let (image, is_animating) = state.resolve_frame(
+                    self.slot,
+                    self.icon,
+                    self.variant,
+                    self.stroke_width,
+                    device_px,
+                    palette,
+                    window_active,
+                    self.interactive,
+                    cx,
+                );
+                let schedule_cleanup =
+                    !is_animating && state.cache.has_pending_drops() && !state.cleanup_scheduled;
+                if schedule_cleanup {
+                    state.cleanup_scheduled = true;
+                }
+                (image, is_animating, schedule_cleanup)
+            });
+
+            if let Some(image) = image {
+                let _ = window.paint_image(bounds, bounds, gpui_kit::Corners::default(), image, 0, false);
+            }
+
+            if is_animating {
+                window.request_animation_frame();
+            } else if schedule_cleanup {
+                schedule_deferred_drop_flush(icons_handle.downgrade(), window);
+            }
         }
     }
 }
 
+#[cfg(all(target_os = "linux", not(test)))]
+fn paint_kubai_monochrome_svg(
+    bounds: Bounds<Pixels>,
+    icon: KubaiLineIcon,
+    variant: KubaiLineVariant,
+    stroke_width: f64,
+    foreground: Hsla,
+    window: &mut Window,
+    cx: &App,
+) {
+    let key = kubai_monochrome_svg_key(icon, variant, stroke_width);
+    let svg = super::render::build_static_svg(icon.def(), variant, stroke_width);
+    let _ = window.paint_svg(
+        bounds,
+        key,
+        Some(svg.as_bytes()),
+        gpui_kit::TransformationMatrix::unit(),
+        foreground,
+        cx,
+    );
+}
+
+#[cfg(any(all(target_os = "linux", not(test)), test))]
+fn kubai_monochrome_svg_key(
+    icon: KubaiLineIcon,
+    variant: KubaiLineVariant,
+    stroke_width: f64,
+) -> SharedString {
+    let stroke_milli = (super::schema::normalize_stroke_width(stroke_width) * 1000.0)
+        .round()
+        .clamp(1.0, f64::from(u16::MAX)) as u16;
+    let variant_tag = match variant {
+        KubaiLineVariant::Outline => "outline",
+        KubaiLineVariant::Fill => "fill",
+        KubaiLineVariant::LineDuo => "duo",
+        KubaiLineVariant::SolidTint => "tint",
+    };
+    SharedString::from(format!(
+        "kubai-mono://{}/{variant_tag}/{stroke_milli}",
+        icon.def().name
+    ))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn linux_monochrome_svg_keys_are_distinct_across_all_icons() {
+        let mut keys = std::collections::HashSet::new();
+        for &icon in KubaiLineIcon::ALL {
+            let key = kubai_monochrome_svg_key(icon, KubaiLineVariant::Outline, DEFAULT_STROKE_WIDTH);
+            assert!(keys.insert(key), "duplicate monochrome SVG key for {:?}", icon);
+            let svg = super::super::render::build_static_svg(
+                icon.def(),
+                KubaiLineVariant::Outline,
+                DEFAULT_STROKE_WIDTH,
+            );
+            assert!(svg.contains("<svg"), "static svg missing root for {:?}", icon);
+        }
+    }
     use std::cell::RefCell;
     use std::collections::HashSet;
     use std::rc::Rc;
@@ -1152,7 +1240,7 @@ mod tests {
         let initial_images = cx.read_entity(&icons, |state, _| state.cached_images());
         let mut seen_images: HashSet<gpui_kit::ImageId> =
             initial_images.iter().map(|img| img.id).collect();
-        let mut early_animated_images: Vec<Arc<RenderImage>> = Vec::new();
+        let mut early_animated_images: Vec<Arc<gpui_kit::RenderImage>> = Vec::new();
 
         // Drive > DEFAULT_CACHE_CAPACITY distinct quantized frames across multiple icons to trigger real LRU eviction.
         for (selector, step_count) in [
