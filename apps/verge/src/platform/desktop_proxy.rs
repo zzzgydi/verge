@@ -233,15 +233,26 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
             return Err(crate::identity::dev_restriction());
         }
         validate_services(services)?;
-        if let SystemProxyTarget::Manual { endpoint, bypass } = target {
-            ProxyEndpoint::new(&endpoint.host, endpoint.port)?;
-            for domain in bypass {
-                validate_argument("proxy bypass domain", domain)?;
+        let effective_target = match target {
+            SystemProxyTarget::Manual { endpoint, bypass } => {
+                ProxyEndpoint::new(&endpoint.host, endpoint.port)?;
+                for domain in bypass {
+                    validate_argument("proxy bypass domain", domain)?;
+                }
+                #[cfg(target_os = "windows")]
+                let bypass = crate::domain::translate_windows_bypass_entries(bypass)?;
+                #[cfg(not(target_os = "windows"))]
+                let bypass = bypass.clone();
+                SystemProxyTarget::Manual {
+                    endpoint: endpoint.clone(),
+                    bypass,
+                }
             }
-        }
-        if let SystemProxyTarget::Pac { url } = target {
-            validate_argument("PAC URL", url)?;
-        }
+            SystemProxyTarget::Pac { url } => {
+                validate_argument("PAC URL", url)?;
+                SystemProxyTarget::Pac { url: url.clone() }
+            }
+        };
 
         let previous = self.read_record(services, None)?;
         let created_record = !self.recovery_path.exists();
@@ -255,7 +266,7 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
             .unwrap_or_else(|| DEFAULT_DESKTOP_SERVICE.into());
         let prev_service = previous.state.services.first();
 
-        let desired_service = match target {
+        let desired_service = match &effective_target {
             SystemProxyTarget::Manual { endpoint, bypass } => {
                 let protocol = ProxyProtocolState {
                     enabled: true,
@@ -305,7 +316,7 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
         let apply_result = (|| -> Result<SystemProxyState, AppError> {
             self.backend.write_service(&desired_snapshot)?;
             let updated = self.state(services)?;
-            if !target.matches(&updated) {
+            if !effective_target.matches(&updated) {
                 return Err(platform_error(
                     "system proxy did not match the requested configuration after applying it",
                 ));
@@ -960,7 +971,8 @@ mod windows_native {
             &state.secure_web.endpoint,
             &state.socks.endpoint,
         );
-        let bypass_str = format_bypass(&state.bypass, ';');
+        let normalized_bypass = crate::domain::translate_windows_bypass_entries(&state.bypass)?;
+        let bypass_str = format_bypass(&normalized_bypass, ';');
         let auto_url_str = state.auto_proxy.url.as_deref().unwrap_or("");
 
         let mut server_w = wide_null(&server_str);
@@ -992,7 +1004,7 @@ mod windows_native {
             },
         ];
 
-        let list = INTERNET_PER_CONN_OPTION_LISTW {
+        let mut list = INTERNET_PER_CONN_OPTION_LISTW {
             dwSize: size_of::<INTERNET_PER_CONN_OPTION_LISTW>() as u32,
             pszConnection: std::ptr::null_mut(),
             dwOptionCount: options.len() as u32,
@@ -1004,12 +1016,13 @@ mod windows_native {
             if InternetSetOptionW(
                 std::ptr::null(),
                 INTERNET_OPTION_PER_CONNECTION_OPTION,
-                (&raw const list).cast::<c_void>(),
+                (&raw mut list).cast::<c_void>(),
                 size_of::<INTERNET_PER_CONN_OPTION_LISTW>() as u32,
             ) == 0
             {
                 return Err(platform_error(format!(
-                    "InternetSetOptionW(PER_CONNECTION_OPTION) failed: {}",
+                    "InternetSetOptionW(PER_CONNECTION_OPTION) failed (dwOptionError={}): {}",
+                    list.dwOptionError,
                     std::io::Error::last_os_error()
                 )));
             }
@@ -1678,6 +1691,22 @@ mod tests {
 
         assert!(parse_windows_proxy_server("http=127.0.0.1:8080;ftp=127.0.0.1:2121").is_err());
         assert!(parse_windows_proxy_server("::1:7897").is_err());
+
+        let win_bypass = crate::domain::translate_windows_bypass_entries(&[
+            "localhost".into(),
+            "127.0.0.1".into(),
+            "::1".into(),
+            "192.168.0.0/16".into(),
+            "10.0.0.0/8".into(),
+            "172.16.0.0/12".into(),
+            "*.local".into(),
+            "<local>".into(),
+        ])
+        .unwrap();
+        let formatted = format_bypass(&win_bypass, ';');
+        assert!(!formatted.contains('/'));
+        assert!(formatted.contains("[::1]"));
+        assert_eq!(parse_bypass(&formatted, ';'), win_bypass);
     }
 
     #[test]

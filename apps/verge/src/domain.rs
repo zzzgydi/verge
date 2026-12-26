@@ -1,5 +1,7 @@
 mod system_proxy;
 pub use system_proxy::{DEFAULT_PROXY_BYPASS, SystemProxySettings, SystemProxyTarget};
+#[cfg(any(target_os = "windows", test))]
+pub(crate) use system_proxy::translate_windows_bypass_entries;
 mod tailscale;
 pub use tailscale::{
     LoginUrl, TAILSCALE_PROXY, TailRemoteTarget, TailscaleOutboundMode, TailscaleSettings,

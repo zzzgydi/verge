@@ -1,7 +1,8 @@
 use super::{AppError, ErrorCode, ProxyEndpoint, SystemProxyState};
 use serde::{Deserialize, Serialize};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
+#[cfg(not(target_os = "windows"))]
 pub const DEFAULT_PROXY_BYPASS: &[&str] = &[
     "localhost",
     "127.0.0.1",
@@ -9,6 +10,33 @@ pub const DEFAULT_PROXY_BYPASS: &[&str] = &[
     "192.168.0.0/16",
     "10.0.0.0/8",
     "172.16.0.0/12",
+    "*.local",
+    "<local>",
+];
+
+#[cfg(target_os = "windows")]
+pub const DEFAULT_PROXY_BYPASS: &[&str] = &[
+    "localhost",
+    "127.0.0.1",
+    "[::1]",
+    "192.168.*",
+    "10.*",
+    "172.16.*",
+    "172.17.*",
+    "172.18.*",
+    "172.19.*",
+    "172.20.*",
+    "172.21.*",
+    "172.22.*",
+    "172.23.*",
+    "172.24.*",
+    "172.25.*",
+    "172.26.*",
+    "172.27.*",
+    "172.28.*",
+    "172.29.*",
+    "172.30.*",
+    "172.31.*",
     "*.local",
     "<local>",
 ];
@@ -94,6 +122,26 @@ impl SystemProxySettings {
             values.extend(DEFAULT_PROXY_BYPASS.iter().map(|v| (*v).to_owned()));
         }
         for value in &self.bypass {
+            #[cfg(target_os = "windows")]
+            {
+                match translate_windows_bypass_entry(value) {
+                    Ok(translated) => {
+                        for entry in translated {
+                            if !values.contains(&entry) {
+                                values.push(entry);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        // Preserve unrepresentable custom entries so Windows proxy
+                        // validation rejects them explicitly instead of silently dropping them.
+                        if !values.contains(value) {
+                            values.push(value.clone());
+                        }
+                    }
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
             if !values.contains(value) {
                 values.push(value.clone());
             }
@@ -128,6 +176,13 @@ fn valid_bypass(value: &str) -> bool {
     if value == "<local>" || value == "*" || valid_host(value) {
         return true;
     }
+    if value
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .is_some_and(|ip| ip.parse::<Ipv6Addr>().is_ok())
+    {
+        return true;
+    }
     if let Some((ip, bits)) = value.split_once('/') {
         return ip
             .parse::<IpAddr>()
@@ -136,6 +191,98 @@ fn valid_bypass(value: &str) -> bool {
             .is_some_and(|(ip, bits)| bits <= if ip.is_ipv4() { 32 } else { 128 });
     }
     value.contains('*') && valid_host(&value.replace('*', "x"))
+}
+
+/// Translate portable bypass entries into WinINet `INTERNET_PER_CONN_PROXY_BYPASS` syntax.
+/// WinINet rejects bare IPv6 literals (`::1`) and CIDR slash masks (`192.168.0.0/16`)
+/// with `ERROR_INVALID_PARAMETER` (os error 87), accepting bracketed IPv6 (`[::1]`)
+/// and wildcard prefixes (`192.168.*`, `10.*`, `172.16.*`..`172.31.*`).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn translate_windows_bypass_entry(entry: &str) -> Result<Vec<String>, AppError> {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.parse::<Ipv6Addr>().is_ok() {
+        return Ok(vec![format!("[{trimmed}]")]);
+    }
+    if let Some((raw_ip, raw_bits)) = trimmed.split_once('/') {
+        let unsupported = || {
+            AppError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "Windows system proxy bypass does not support CIDR '{trimmed}'; use wildcard patterns such as 192.168.* or [::1]"
+                ),
+            )
+        };
+        let Ok(ip) = raw_ip.parse::<IpAddr>() else {
+            return Err(unsupported());
+        };
+        let Ok(bits) = raw_bits.parse::<u8>() else {
+            return Err(unsupported());
+        };
+        return match ip {
+            IpAddr::V6(v6) if bits == 128 => Ok(vec![format!("[{v6}]")]),
+            IpAddr::V6(_) => Err(unsupported()),
+            IpAddr::V4(v4) => {
+                if bits > 32 {
+                    return Err(unsupported());
+                }
+                let mask = if bits == 0 {
+                    0
+                } else {
+                    !0u32 << (32 - bits)
+                };
+                let net = (u32::from(v4) & mask).to_be_bytes();
+                match bits {
+                    32 => Ok(vec![v4.to_string()]),
+                    24 => Ok(vec![format!("{}.{}.{}.*", net[0], net[1], net[2])]),
+                    16 => Ok(vec![format!("{}.{}.*", net[0], net[1])]),
+                    8 => Ok(vec![format!("{}.*", net[0])]),
+                    9..=15 => {
+                        let count = 1u32 << (16 - bits);
+                        if count > 32 {
+                            return Err(unsupported());
+                        }
+                        Ok((0..count)
+                            .map(|offset| format!("{}.{}.*", net[0], u32::from(net[1]) + offset))
+                            .collect())
+                    }
+                    17..=23 => {
+                        let count = 1u32 << (24 - bits);
+                        if count > 32 {
+                            return Err(unsupported());
+                        }
+                        Ok((0..count)
+                            .map(|offset| {
+                                format!(
+                                    "{}.{}.{}.*",
+                                    net[0],
+                                    net[1],
+                                    u32::from(net[2]) + offset
+                                )
+                            })
+                            .collect())
+                    }
+                    _ => Err(unsupported()),
+                }
+            }
+        };
+    }
+    Ok(vec![trimmed.to_owned()])
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn translate_windows_bypass_entries(domains: &[String]) -> Result<Vec<String>, AppError> {
+    let mut out = Vec::new();
+    for domain in domains {
+        for translated in translate_windows_bypass_entry(domain)? {
+            if !out.contains(&translated) {
+                out.push(translated);
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -219,6 +366,46 @@ mod tests {
         assert!(settings.validate().is_err());
         settings.host = "https://localhost".into();
         assert!(settings.validate().is_err());
+        settings.host = "127.0.0.1".into();
+        settings.validate_bypass = true;
+        settings.bypass = vec!["[::1]".into(), "192.168.*".into()];
+        settings.validate().unwrap();
+    }
+
+    #[test]
+    fn windows_bypass_translation_converts_ipv6_and_cidrs_and_rejects_unrepresentable_masks() {
+        let translated = translate_windows_bypass_entries(&[
+            "localhost".into(),
+            "127.0.0.1".into(),
+            "::1".into(),
+            "::1/128".into(),
+            "192.168.0.0/16".into(),
+            "10.0.0.0/8".into(),
+            "172.16.0.0/12".into(),
+            "192.168.1.0/24".into(),
+            "10.0.0.1/32".into(),
+            "*.local".into(),
+            "<local>".into(),
+        ])
+        .unwrap();
+        assert!(translated.contains(&"[::1]".into()));
+        assert_eq!(
+            translated.iter().filter(|e| *e == "[::1]").count(),
+            1,
+            "duplicate [::1] should be deduplicated"
+        );
+        assert!(translated.contains(&"192.168.*".into()));
+        assert!(translated.contains(&"10.*".into()));
+        assert!(translated.contains(&"172.16.*".into()));
+        assert!(translated.contains(&"172.31.*".into()));
+        assert!(translated.contains(&"192.168.1.*".into()));
+        assert!(translated.contains(&"10.0.0.1".into()));
+        assert!(translated.iter().all(|e| !e.contains('/')));
+
+        for bad in ["fe80::/10", "10.0.0.0/25", "0.0.0.0/0", "not-an-ip/16"] {
+            let err = translate_windows_bypass_entries(&[bad.into()]).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput, "expected error for {bad}");
+        }
     }
     #[test]
     fn unified_indicator_rejects_partial_or_mixed_services() {
