@@ -49,7 +49,7 @@
   "connections.group.process": "By process",
   "connections.inspector.active_count": "{count} active connections",
   "connections.inspector.close_group_all": "Close all {count} in group",
-  "connections.inspector.close_one": "Close connection",
+  "connections.inspector.close_one": "Disconnect",
   "connections.inspector.closed_count": "{count} closed connections",
   "connections.inspector.connection_eyebrow": "Connection",
   "connections.inspector.empty_desc": "Select any connection or group on the left to inspect live routing and traffic.",
@@ -1643,5 +1643,8 @@
   "toast.profile_merge_saved": "Profile merge config saved",
   "toast.rule_pinned_script_note": "Pinned to active profile merge (note: enabled script prepended other rules ahead)",
   "sheet.profile_merge.conflict_title": "Profile Merge changed externally — overwrite?",
-  "sheet.profile_merge.conflict_desc": "This profile's merge config changed after you opened the editor (for example via Pin Route or Undo). Saving now will overwrite the latest version; consider discarding the draft to reload."
+  "sheet.profile_merge.conflict_desc": "This profile's merge config changed after you opened the editor (for example via Pin Route or Undo). Saving now will overwrite the latest version; consider discarding the draft to reload.",
+  "connections.inspector.add_route": "Add Route",
+  "connections.inspector.close_group": "Disconnect Group",
+  "connections.inspector.live_speed": "Live Speed"
 }

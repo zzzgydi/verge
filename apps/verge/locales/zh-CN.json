@@ -49,7 +49,7 @@
   "connections.group.process": "按进程",
   "connections.inspector.active_count": "{count} 条活跃连接",
   "connections.inspector.close_group_all": "断开此分组全部 {count} 条连接",
-  "connections.inspector.close_one": "断开此连接",
+  "connections.inspector.close_one": "断开连接",
   "connections.inspector.closed_count": "{count} 条已关闭连接",
   "connections.inspector.connection_eyebrow": "单条连接",
   "connections.inspector.empty_desc": "点击左侧任意连接或分组，即可查看实时路由与流量详情。",
@@ -1643,5 +1643,8 @@
   "toast.profile_merge_saved": "配置覆写已保存",
   "toast.rule_pinned_script_note": "已写入当前配置覆写（注意：已启用的脚本在规则顶部追加了其它规则）",
   "sheet.profile_merge.conflict_title": "配置覆写已被外部更新，确认覆盖？",
-  "sheet.profile_merge.conflict_desc": "此配置的覆写在当前编辑器打开后已发生变化（例如固定分流规则或撤销操作）。继续保存将覆盖最新内容，建议先放弃草稿重新加载。"
+  "sheet.profile_merge.conflict_desc": "此配置的覆写在当前编辑器打开后已发生变化（例如固定分流规则或撤销操作）。继续保存将覆盖最新内容，建议先放弃草稿重新加载。",
+  "connections.inspector.add_route": "添加此路由",
+  "connections.inspector.close_group": "断开分组连接",
+  "connections.inspector.live_speed": "实时速率"
 }

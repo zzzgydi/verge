@@ -11,7 +11,7 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use crate::{
-    appearance,
+    appearance::{self, metrics},
     domain::{Connection, ConnectionPinCandidates, ProxySnapshot},
     format,
     i18n::{Lang, tr},
@@ -29,8 +29,9 @@ pub const STREAM_ROW_HEIGHT: f32 = 60.;
 pub const RADAR_GROUP_HEIGHT: f32 = 62.;
 pub const STREAM_GROUP_HEIGHT: f32 = 46.;
 pub const GROUP_CHILD_HEIGHT: f32 = 54.;
-pub const GROUP_CHILD_INDENT: f32 = 32.;
-pub const GROUP_SHARE_WIDTH: f32 = 54.;
+pub const GROUP_HEADER_LEFT_INSET: f32 = metrics::PAGE_INSET - 2.;
+pub const GROUP_CHILD_INDENT: f32 = 38.;
+pub const GROUP_SHARE_WIDTH: f32 = 40.;
 pub const GROUP_SHARE_PIE_SIZE: f32 = 15.;
 
 #[derive(Clone, Debug)]
@@ -566,8 +567,12 @@ fn render_connection_row(
         .w_full()
         .justify_center()
         .gap_1()
-        .pl(px(if nested { GROUP_CHILD_INDENT } else { 16. }))
-        .pr(px(16.))
+        .pl(px(if nested {
+            GROUP_CHILD_INDENT
+        } else {
+            metrics::PAGE_INSET
+        }))
+        .pr(px(metrics::PAGE_INSET))
         .when(selected, |el| el.bg(cx.theme().list_active))
         .when(!selected && nested, |el| {
             el.bg(appearance::well_background(cx).opacity(0.4))
@@ -821,8 +826,8 @@ fn render_group_header(
         .debug_selector(move || format!("connection-group-{group_ix}"))
         .h(height)
         .w_full()
-        .pl(px(14.))
-        .pr(px(16.))
+        .pl(px(GROUP_HEADER_LEFT_INSET))
+        .pr(px(metrics::PAGE_INSET))
         .gap_2p5()
         .items_center()
         .justify_between()
@@ -941,13 +946,13 @@ fn render_group_header(
                 .when(radar, |el| {
                     let pct = (group.share_ratio * 100.0).round() as u32;
                     el.child(
-                        h_flex()
+                        v_flex()
                             .debug_selector(move || format!("connection-group-share-{group_ix}"))
                             .w(px(GROUP_SHARE_WIDTH))
                             .flex_shrink_0()
                             .items_center()
-                            .justify_end()
-                            .gap(px(5.))
+                            .justify_center()
+                            .gap(px(2.))
                             .child(bandwidth_share_pie(
                                 group.share_ratio,
                                 accent,
@@ -956,8 +961,14 @@ fn render_group_header(
                             ))
                             .child(
                                 div()
+                                    .debug_selector(move || {
+                                        format!("connection-group-share-pct-{group_ix}")
+                                    })
                                     .whitespace_nowrap()
-                                    .text_size(px(11.))
+                                    .text_center()
+                                    .text_size(px(10.))
+                                    .line_height(px(12.))
+                                    .font_family(cx.theme().mono_font_family.clone())
                                     .font_medium()
                                     .font_features(appearance::tabular_nums())
                                     .text_color(cx.theme().muted_foreground)

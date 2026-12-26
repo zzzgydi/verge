@@ -1721,7 +1721,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
         div()
             .flex_1()
             .min_h_0()
-            .p(px(20.))
+            .p(px(metrics::PAGE_INSET))
             .child(super::skeleton_rows(6))
             .into_any_element()
     } else if filtered_count == 0 && view.filters.active(Page::Connections) {
@@ -1817,6 +1817,9 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
 const SUMMARY_STRIP_HEIGHT: f32 = 68.;
 const SUMMARY_LABEL_ROW_HEIGHT: f32 = 22.;
 const SUMMARY_VALUE_ROW_MIN_HEIGHT: f32 = 22.;
+/// Optical left inset for the segmented filter bar: compensates for the outer pill frame's
+/// 1px border + 2px padding so the first pill edge aligns with the 20px PAGE_INSET spine.
+const FILTER_BAR_LEFT_INSET: f32 = metrics::PAGE_INSET - 3.;
 
 fn render_summary_strip(
     paused: bool,
@@ -1853,7 +1856,7 @@ fn render_summary_strip(
                 .h_full()
                 .justify_center()
                 .gap_1()
-                .px(px(16.))
+                .px(px(metrics::PAGE_INSET))
                 .py(px(9.))
                 .border_r_1()
                 .border_color(hairline)
@@ -1918,7 +1921,7 @@ fn render_summary_strip(
                 .h_full()
                 .justify_center()
                 .gap_1()
-                .px(px(16.))
+                .px(px(metrics::PAGE_INSET))
                 .py(px(9.))
                 .child(
                     h_flex()
@@ -2024,7 +2027,8 @@ fn render_secondary_toolbar(
         .w_full()
         .h(px(40.))
         .flex_shrink_0()
-        .px(px(16.))
+        .pl(px(FILTER_BAR_LEFT_INSET))
+        .pr(px(metrics::PAGE_INSET))
         .gap_2()
         .items_center()
         .justify_between()

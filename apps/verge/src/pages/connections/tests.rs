@@ -1857,6 +1857,18 @@ fn grouped_child_dividers_group_header_metric_order_and_no_filter_clear_button(
             pie.left() >= share.left() - px(0.5) && pie.right() <= share.right() + px(0.5),
             "mini pie chart must sit inside group share slot in {mode:?}: {pie:?} vs {share:?}"
         );
+        let pct = cx
+            .debug_bounds("connection-group-share-pct-0")
+            .expect("group header share percentage must render below mini pie");
+        assert!(
+            pie.bottom() <= pct.top() + px(0.5),
+            "mini pie chart must stack vertically above percentage label in {mode:?}: {pie:?} vs {pct:?}"
+        );
+        assert!(
+            (pie.center().x - share.center().x).abs() <= px(1.)
+                && (pct.center().x - share.center().x).abs() <= px(1.),
+            "mini pie and percentage label must center horizontally in fixed-width share slot in {mode:?}: {share:?}, {pie:?}, {pct:?}"
+        );
 
         for (child_selector, divider_selector) in [
             ("connection-child-c1", "connection-child-divider-c1"),
@@ -2616,4 +2628,487 @@ fn outbound_category_colors_have_high_hue_separation_in_light_and_dark_themes(
             }
         }
     });
+}
+
+#[gpui_kit::test]
+fn group_share_column_keeps_fixed_width_and_vertical_stack_across_digit_counts(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::Root;
+    use std::{cell::RefCell, rc::Rc};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder: Rc<RefCell<Option<Entity<MainView>>>> = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1280.), px(800.)));
+
+    let snap = Arc::new(ConnectionSnapshot {
+        connections: vec![
+            Connection {
+                id: "share-91".into(),
+                host: "dominant.example".into(),
+                destination: "1.1.1.1:443".into(),
+                network: "tcp".into(),
+                process: "Safari".into(),
+                chains: vec!["HK-01".into(), "Proxy".into()],
+                upload: 0,
+                download: 91_000,
+                ..Default::default()
+            },
+            Connection {
+                id: "share-7".into(),
+                host: "small.example".into(),
+                destination: "8.8.8.8:443".into(),
+                network: "tcp".into(),
+                process: "curl".into(),
+                chains: vec!["DIRECT".into()],
+                upload: 0,
+                download: 7_000,
+                ..Default::default()
+            },
+            Connection {
+                id: "share-2".into(),
+                host: "tiny.example".into(),
+                destination: "9.9.9.9:443".into(),
+                network: "tcp".into(),
+                process: "curl".into(),
+                chains: vec!["DIRECT".into()],
+                upload: 0,
+                download: 2_000,
+                ..Default::default()
+            },
+        ],
+        connection_count: 3,
+        upload_total: 0,
+        download_total: 100_000,
+    });
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Connections;
+            v.state.connections = Some(snap.clone());
+            v.sync_connections(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let mut widths = Vec::new();
+    for (ix, (share_id, pie_id, pct_id)) in [
+        (
+            "connection-group-share-0",
+            "connection-group-share-pie-0",
+            "connection-group-share-pct-0",
+        ),
+        (
+            "connection-group-share-1",
+            "connection-group-share-pie-1",
+            "connection-group-share-pct-1",
+        ),
+        (
+            "connection-group-share-2",
+            "connection-group-share-pie-2",
+            "connection-group-share-pct-2",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let share = cx
+            .debug_bounds(share_id)
+            .unwrap_or_else(|| panic!("share slot {ix} must render"));
+        let pie = cx
+            .debug_bounds(pie_id)
+            .unwrap_or_else(|| panic!("share pie {ix} must render"));
+        let pct = cx
+            .debug_bounds(pct_id)
+            .unwrap_or_else(|| panic!("share pct {ix} must render"));
+        assert!(
+            (share.size.width - px(cards::GROUP_SHARE_WIDTH)).abs() <= px(1.),
+            "group {ix} share width {:?} must match GROUP_SHARE_WIDTH ({})",
+            share.size.width,
+            cards::GROUP_SHARE_WIDTH
+        );
+        assert!(
+            pie.bottom() <= pct.top() + px(0.5),
+            "group {ix} mini pie must sit above percentage label: {pie:?} vs {pct:?}"
+        );
+        assert!(
+            (pie.center().x - share.center().x).abs() <= px(1.)
+                && (pct.center().x - share.center().x).abs() <= px(1.),
+            "group {ix} pie and pct must center horizontally inside fixed share column"
+        );
+        widths.push(share.size.width);
+    }
+
+    // Filter down to Proxy only so the single remaining group renders a 3-digit "100%" share.
+    let proxy_pill = cx.debug_bounds("connections-outbound-proxy").unwrap();
+    cx.simulate_click(proxy_pill.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    let share_100 = cx
+        .debug_bounds("connection-group-share-0")
+        .expect("100% share slot must render");
+    let pie_100 = cx
+        .debug_bounds("connection-group-share-pie-0")
+        .expect("100% share pie must render");
+    let pct_100 = cx
+        .debug_bounds("connection-group-share-pct-0")
+        .expect("100% share pct must render");
+    assert!(
+        (share_100.size.width - px(cards::GROUP_SHARE_WIDTH)).abs() <= px(1.),
+        "3-digit 100% share width {:?} must match GROUP_SHARE_WIDTH ({})",
+        share_100.size.width,
+        cards::GROUP_SHARE_WIDTH
+    );
+    assert!(
+        pie_100.bottom() <= pct_100.top() + px(0.5),
+        "100% mini pie must sit above percentage label: {pie_100:?} vs {pct_100:?}"
+    );
+    for width in widths {
+        assert!(
+            (share_100.size.width - width).abs() <= px(0.5),
+            "share column width must not shift between 1-digit, 2-digit, and 3-digit percentages: {width:?} vs {:?}",
+            share_100.size.width
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn inspector_compact_metrics_metadata_layout_and_single_row_actions(cx: &mut TestAppContext) {
+    use gpui_kit::component::Root;
+    use std::{cell::RefCell, rc::Rc};
+
+    // Verify simplified inspector action & metric locale keys.
+    assert_eq!(
+        tr(Lang::ZhCn, "connections.inspector.live_speed"),
+        "实时速率"
+    );
+    assert_eq!(
+        tr(Lang::En, "connections.inspector.live_speed"),
+        "Live Speed"
+    );
+    assert_eq!(
+        tr(Lang::ZhCn, "connections.inspector.add_route"),
+        "添加此路由"
+    );
+    assert_eq!(tr(Lang::En, "connections.inspector.add_route"), "Add Route");
+    assert_eq!(
+        tr(Lang::ZhCn, "connections.inspector.close_group"),
+        "断开分组连接"
+    );
+    assert_eq!(
+        tr(Lang::En, "connections.inspector.close_group"),
+        "Disconnect Group"
+    );
+    assert_eq!(
+        tr(Lang::ZhCn, "connections.inspector.close_one"),
+        "断开连接"
+    );
+    assert_eq!(
+        tr(Lang::En, "connections.inspector.close_one"),
+        "Disconnect"
+    );
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder: Rc<RefCell<Option<Entity<MainView>>>> = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1280.), px(800.)));
+
+    let snap = Arc::new(ConnectionSnapshot {
+        connections: vec![
+            Connection {
+                id: "insp-c1".into(),
+                host: "api.github.com".into(),
+                destination: "140.82.121.6:443".into(),
+                source: "127.0.0.1:51000".into(),
+                network: "tcp".into(),
+                process: "Safari".into(),
+                rule: "DOMAIN-SUFFIX".into(),
+                rule_payload: "github.com".into(),
+                chains: vec!["HK-01".into(), "Proxy".into()],
+                upload: 24_000,
+                download: 96_000,
+                start: "2026-12-26T00:00:00Z".into(),
+            },
+            Connection {
+                id: "insp-c2".into(),
+                host: "api.github.com".into(),
+                destination: "140.82.121.6:443".into(),
+                source: "127.0.0.1:51001".into(),
+                network: "tcp".into(),
+                process: "curl".into(),
+                rule: "DOMAIN-SUFFIX".into(),
+                rule_payload: "github.com".into(),
+                chains: vec!["HK-01".into(), "Proxy".into()],
+                upload: 12_000,
+                download: 48_000,
+                start: "2026-12-26T00:00:05Z".into(),
+            },
+        ],
+        connection_count: 2,
+        upload_total: 36_000,
+        download_total: 144_000,
+    });
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Connections;
+            v.state.connections = Some(snap.clone());
+            v.sync_connections(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // 1) Group inspector: compact header (no redundant active count line), compact stacked metric rows,
+    //    horizontal left-right outbounds/processes, vertical representative rule, single-row actions.
+    let group_header = cx
+        .debug_bounds("connections-inspector-group-header")
+        .expect("group inspector header must render");
+    assert!(
+        group_header.size.height <= px(78.),
+        "group header without redundant active-count subtitle should stay compact: {group_header:?}"
+    );
+
+    let metrics_box = cx
+        .debug_bounds("connections-inspector-metrics")
+        .expect("group inspector metrics block must render");
+    assert!(
+        metrics_box.size.height <= px(100.),
+        "compact stacked metrics rows should save vertical space: {metrics_box:?}"
+    );
+    let live_speed = cx
+        .debug_bounds("connections-inspector-live-speed")
+        .expect("merged live speed row must render");
+    let total_traffic = cx
+        .debug_bounds("connections-inspector-total-traffic")
+        .expect("total traffic row must render");
+    let share_row = cx
+        .debug_bounds("connections-inspector-share")
+        .expect("bandwidth share row must render");
+    assert!(
+        live_speed.bottom() <= total_traffic.top() + px(1.)
+            && total_traffic.bottom() <= share_row.top() + px(1.),
+        "group metrics rows must stack vertically: {live_speed:?}, {total_traffic:?}, {share_row:?}"
+    );
+
+    for (meta_id, label_id, value_id) in [
+        (
+            "connections-inspector-outbounds",
+            "connections-inspector-outbounds-label",
+            "connections-inspector-outbounds-value",
+        ),
+        (
+            "connections-inspector-processes",
+            "connections-inspector-processes-label",
+            "connections-inspector-processes-value",
+        ),
+    ] {
+        let label = cx
+            .debug_bounds(label_id)
+            .unwrap_or_else(|| panic!("{meta_id}-label must render"));
+        let value = cx
+            .debug_bounds(value_id)
+            .unwrap_or_else(|| panic!("{meta_id}-value must render"));
+        assert!(
+            label.right() <= value.left() + px(1.),
+            "{meta_id} must render label left of value: {label:?} vs {value:?}"
+        );
+        assert!(
+            (label.center().y - value.center().y).abs() <= px(4.),
+            "{meta_id} label and value must sit on one horizontal row: {label:?} vs {value:?}"
+        );
+    }
+
+    let rules_label = cx
+        .debug_bounds("connections-inspector-rules-label")
+        .expect("group rules label must render");
+    let rules_value = cx
+        .debug_bounds("connections-inspector-rules-value")
+        .expect("group rules value must render");
+    assert!(
+        rules_label.bottom() <= rules_value.top() + px(1.),
+        "representative rules must keep vertical top-to-bottom layout: {rules_label:?} vs {rules_value:?}"
+    );
+
+    let pin_btn = cx
+        .debug_bounds("connections-inspector-pin")
+        .expect("group add-route button must render");
+    let close_group_btn = cx
+        .debug_bounds("connections-inspector-close-group")
+        .expect("group disconnect button must render");
+    assert!(
+        pin_btn.right() <= close_group_btn.left(),
+        "inspector bottom buttons must sit side-by-side on one row: {pin_btn:?} vs {close_group_btn:?}"
+    );
+    assert!(
+        (pin_btn.top() - close_group_btn.top()).abs() <= px(1.)
+            && (pin_btn.bottom() - close_group_btn.bottom()).abs() <= px(1.),
+        "inspector bottom buttons must align vertically on one row: {pin_btn:?} vs {close_group_btn:?}"
+    );
+    assert!(
+        (pin_btn.size.width - close_group_btn.size.width).abs() <= px(2.),
+        "inspector bottom buttons must share flex_1 width: {pin_btn:?} vs {close_group_btn:?}"
+    );
+    assert!(
+        (pin_btn.size.height - px(metrics::CONTROL)).abs() <= px(1.)
+            && (close_group_btn.size.height - px(metrics::CONTROL)).abs() <= px(1.),
+        "inspector bottom buttons must match metrics::CONTROL height: {pin_btn:?} vs {close_group_btn:?}"
+    );
+
+    // 2) Single connection inspector: expand group, click child connection, and verify matching layout.
+    let group_row = cx.debug_bounds("connection-group-0").unwrap();
+    cx.simulate_click(group_row.center(), Modifiers::default());
+    cx.run_until_parked();
+    let child_row = cx.debug_bounds("connection-child-insp-c1").unwrap();
+    cx.simulate_click(child_row.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("connections-inspector-connection")
+            .is_some(),
+        "clicking child connection must open single connection inspector"
+    );
+    let conn_live = cx
+        .debug_bounds("connections-inspector-live-speed")
+        .expect("single connection live speed row must render");
+    let conn_total = cx
+        .debug_bounds("connections-inspector-total-traffic")
+        .expect("single connection total traffic row must render");
+    let conn_duration = cx
+        .debug_bounds("connections-inspector-duration")
+        .expect("single connection duration row must render");
+    assert!(
+        conn_live.bottom() <= conn_total.top() + px(1.)
+            && conn_total.bottom() <= conn_duration.top() + px(1.),
+        "single connection metrics rows must stack vertically: {conn_live:?}, {conn_total:?}, {conn_duration:?}"
+    );
+
+    for (meta_id, label_id, value_id) in [
+        (
+            "connections-inspector-route",
+            "connections-inspector-route-label",
+            "connections-inspector-route-value",
+        ),
+        (
+            "connections-inspector-process",
+            "connections-inspector-process-label",
+            "connections-inspector-process-value",
+        ),
+    ] {
+        let label = cx
+            .debug_bounds(label_id)
+            .unwrap_or_else(|| panic!("{meta_id}-label must render"));
+        let value = cx
+            .debug_bounds(value_id)
+            .unwrap_or_else(|| panic!("{meta_id}-value must render"));
+        assert!(
+            label.right() <= value.left() + px(1.)
+                && (label.center().y - value.center().y).abs() <= px(4.),
+            "{meta_id} must render as a horizontal left-right row: {label:?} vs {value:?}"
+        );
+    }
+    let conn_rule_label = cx
+        .debug_bounds("connections-inspector-rules-label")
+        .expect("single connection rule label must render");
+    let conn_rule_value = cx
+        .debug_bounds("connections-inspector-rules-value")
+        .expect("single connection rule value must render");
+    assert!(
+        conn_rule_label.bottom() <= conn_rule_value.top() + px(1.),
+        "single connection rule must stay vertical top-to-bottom: {conn_rule_label:?} vs {conn_rule_value:?}"
+    );
+
+    let conn_pin = cx
+        .debug_bounds("connections-inspector-pin")
+        .expect("single connection add-route button must render");
+    let conn_close = cx
+        .debug_bounds("connections-inspector-close")
+        .expect("single connection disconnect button must render");
+    assert!(
+        conn_pin.right() <= conn_close.left()
+            && (conn_pin.top() - conn_close.top()).abs() <= px(1.)
+            && (conn_pin.size.width - conn_close.size.width).abs() <= px(2.)
+            && (conn_pin.size.height - px(metrics::CONTROL)).abs() <= px(1.),
+        "single connection bottom buttons must sit side-by-side with equal flex_1 widths and CONTROL height: {conn_pin:?} vs {conn_close:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn connections_page_left_optical_spine_aligns_with_page_inset(cx: &mut TestAppContext) {
+    use gpui_kit::component::Root;
+    use std::{cell::RefCell, rc::Rc};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, _rx) = mpsc::sync_channel(32);
+    let holder: Rc<RefCell<Option<Entity<MainView>>>> = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1280.), px(800.)));
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Connections;
+            v.state.connections = Some(snapshot((10_000, 90_000), (5_000, 20_000)));
+            v.sync_connections(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let topbar = cx.debug_bounds("connections-topbar").unwrap();
+    let page_header = cx.debug_bounds("page-header").unwrap();
+    let summary_label = cx.debug_bounds("connections-summary-total-label").unwrap();
+    let summary_value = cx.debug_bounds("connections-summary-total-value").unwrap();
+    let filters_bar = cx.debug_bounds("connections-filters").unwrap();
+    let outbound_frame = cx.debug_bounds("connections-outbound-filter").unwrap();
+    let outbound_all = cx.debug_bounds("connections-outbound-all").unwrap();
+
+    let spine_x = topbar.left() + px(metrics::PAGE_INSET);
+    assert!(
+        (page_header.left() - spine_x).abs() <= px(1.),
+        "topbar page header must start at 20px PAGE_INSET spine: {page_header:?} vs spine {spine_x:?}"
+    );
+    assert!(
+        (summary_label.left() - spine_x).abs() <= px(1.)
+            && (summary_value.left() - spine_x).abs() <= px(1.),
+        "summary strip total label and value must align with 20px PAGE_INSET spine: {summary_label:?}, {summary_value:?} vs {spine_x:?}"
+    );
+    assert!(
+        (outbound_frame.left() - (filters_bar.left() + px(FILTER_BAR_LEFT_INSET))).abs() <= px(1.),
+        "segmented filter frame must offset left by FILTER_BAR_LEFT_INSET: {outbound_frame:?} vs {filters_bar:?}"
+    );
+    assert!(
+        (outbound_all.left() - spine_x).abs() <= px(1.5),
+        "first segmented pill ('All') visual left edge must align optically with 20px PAGE_INSET spine: {outbound_all:?} vs {spine_x:?}"
+    );
 }
