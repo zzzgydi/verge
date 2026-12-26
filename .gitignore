@@ -21,7 +21,11 @@ logs
 *.pem
 *.key
 
+# Python
+__pycache__/
+*.py[cod]
+
+# Build artifacts & caches
 target/
 dist/
-
 .cache/
