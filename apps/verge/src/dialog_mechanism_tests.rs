@@ -24,7 +24,7 @@ fn sheet_content_is_visible(window: &gpui_kit::Window) -> bool {
 }
 
 #[gpui_kit::test]
-fn system_proxy_switch_shows_pending_without_claiming_success(cx: &mut TestAppContext) {
+fn system_proxy_switch_stays_in_place_and_waits_for_confirmation(cx: &mut TestAppContext) {
     use crate::{
         domain::*,
         ui::{Page, UiRequest, UiResponse, UiResponseEnvelope},
@@ -106,19 +106,11 @@ fn system_proxy_switch_shows_pending_without_claiming_success(cx: &mut TestAppCo
         });
         assert_eq!(
             toggle, initial_bounds,
-            "pending text must not move the switch"
+            "switch moved while waiting for confirmation"
         );
         if page == Page::Home {
-            let pending = cx.debug_bounds("home-proxy-switching").unwrap();
             let controls = cx.debug_bounds("home-controls").unwrap();
-            assert!(
-                pending.right() <= toggle.left(),
-                "pending text sits cleanly to the left of the right-aligned switch: pending={pending:?}, toggle={toggle:?}"
-            );
-            assert!(
-                pending.left() >= controls.left(),
-                "pending text stays within home-controls: pending={pending:?}, controls={controls:?}"
-            );
+            assert!((controls.right() - toggle.right()).abs() <= px(1.));
         }
         cx.simulate_click(toggle.center(), Modifiers::default());
         cx.run_until_parked();
@@ -159,7 +151,7 @@ fn system_proxy_switch_shows_pending_without_claiming_success(cx: &mut TestAppCo
         });
         assert_eq!(
             restored, initial_bounds,
-            "removing pending text must not move the switch"
+            "switch moved after a failed request"
         );
     }
 }

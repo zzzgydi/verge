@@ -1015,6 +1015,7 @@ fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
                         .debug_selector(|| "home-system-proxy-row".into())
                         .w_full()
                         .items_center()
+                        .justify_between()
                         .gap_2()
                         .min_w_0()
                         .child(
@@ -1024,26 +1025,6 @@ fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
                                 .line_height(px(20.))
                                 .font_semibold()
                                 .child(tr(lang, "home.system_proxy")),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .h(px(18.))
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .when(view.state.system_proxy_switching(), |slot| {
-                                    slot.child(
-                                        div()
-                                            .id("home-proxy-switching")
-                                            .debug_selector(|| "home-proxy-switching".into())
-                                            .text_xs()
-                                            .truncate()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(tr(lang, "proxy.switching")),
-                                    )
-                                }),
                         )
                         .child(
                             div().flex_shrink_0().child(

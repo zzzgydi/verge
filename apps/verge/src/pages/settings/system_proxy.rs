@@ -97,9 +97,6 @@ fn status_banner_from_state(
     if is_dev {
         return (tr(lang, "dev.system_read_only").into(), None);
     }
-    if switching {
-        return (tr(lang, "proxy.switching").into(), None);
-    }
     let Some(state) = state else {
         return (tr(lang, "settings.proxy.not_loaded").into(), None);
     };
@@ -119,7 +116,7 @@ fn status_banner_from_state(
                 Some(url) => format!("PAC · {url}"),
                 None => "PAC".into(),
             };
-            (text, pac_url)
+            (text, pac_url.filter(|_| !switching))
         } else {
             let endpoint =
                 format_proxy_endpoint(&service.web.endpoint.host, service.web.endpoint.port);
@@ -127,7 +124,7 @@ fn status_banner_from_state(
                 Some(address) => format!("{} · {address}", tr(lang, "proxy.enabled")),
                 None => tr(lang, "proxy.enabled").into(),
             };
-            (text, endpoint)
+            (text, endpoint.filter(|_| !switching))
         }
     } else if state
         .services
@@ -591,12 +588,13 @@ mod tests {
         let (_, copy) = status_banner_from_state(false, false, None, Lang::En);
         assert_eq!(copy, None);
 
-        let (_, copy) = status_banner_from_state(
+        let (text, copy) = status_banner_from_state(
             false,
             true,
             Some(&enabled_manual_state("127.0.0.1", 7897)),
             Lang::En,
         );
+        assert_eq!(text, "Enabled · 127.0.0.1:7897");
         assert_eq!(copy, None);
 
         let empty_pac = enabled_pac_state(Some("   "));
