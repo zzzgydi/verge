@@ -91,6 +91,7 @@ pub struct TestPageState {
     pub in_flight_multi_sources: HashSet<String>,
     pub batch_sites_probing: bool,
     pub in_flight_sites: HashSet<String>,
+    pub hovered_multi_source: Option<String>,
     pub hovered_site_id: Option<String>,
     pub probe_input: Entity<InputState>,
     pub route_probe_result: Option<RouteProbeResult>,
@@ -161,6 +162,7 @@ impl TestPageState {
             in_flight_multi_sources: HashSet::new(),
             batch_sites_probing: false,
             in_flight_sites: HashSet::new(),
+            hovered_multi_source: None,
             hovered_site_id: None,
             probe_input,
             route_probe_result: None,
@@ -1212,6 +1214,7 @@ impl MainView {
     pub(crate) fn open_route_probe_page(&mut self, cx: &mut Context<Self>) {
         self.test_page.update(cx, |page, cx| {
             page.active_tab = TestTab::RouteProbe;
+            page.hovered_multi_source = None;
             page.hovered_site_id = None;
             cx.notify();
         });
@@ -1234,6 +1237,7 @@ impl MainView {
         });
         self.test_page.update(cx, |page, cx| {
             page.active_tab = TestTab::RouteProbe;
+            page.hovered_multi_source = None;
             page.hovered_site_id = None;
             page.route_gen = page.route_gen.wrapping_add(1);
             page.route_probing = false;
@@ -3430,6 +3434,34 @@ fn render_ipv6_row(
     row
 }
 
+fn card_refresh_button(
+    id: SharedString,
+    selector: String,
+    probing: bool,
+    tooltip: &'static str,
+    accessibility_label: Option<String>,
+    cx: &App,
+) -> Button {
+    Button::new(id)
+        .debug_selector(move || selector.clone())
+        .xsmall()
+        .ghost()
+        .h(px(20.))
+        .w(px(20.))
+        .p_0()
+        .flex_shrink_0()
+        .rounded(px(5.))
+        .icon(Icon::new(IconName::RotateCw).size(px(11.5)))
+        .text_color(cx.theme().muted_foreground)
+        .loading(probing)
+        .disabled(probing)
+        .when(!probing, |btn| btn.cursor_pointer())
+        .tooltip(tooltip)
+        .when_some(accessibility_label, |btn, label| {
+            btn.accessibility_label(label)
+        })
+}
+
 fn render_multi_source_strip(
     view: &MainView,
     narrow: bool,
@@ -3450,7 +3482,7 @@ fn render_multi_source_strip(
     } else {
         tr(lang, "test.dns.profile_dns")
     };
-    let (multi_probing, in_flight_multi, sources) = {
+    let (multi_probing, in_flight_multi, hovered_multi_source, sources) = {
         let state = view.test_page.read(cx);
         let existing_by_name: HashMap<&str, &MultiSourceProbe> = state
             .multi_sources
@@ -3473,6 +3505,7 @@ fn render_multi_source_strip(
         (
             state.multi_probing,
             state.in_flight_multi_sources.clone(),
+            state.hovered_multi_source.clone(),
             sources,
         )
     };
@@ -3542,28 +3575,25 @@ fn render_multi_source_strip(
                     .child("—"),
             };
 
+            let is_hovered = hovered_multi_source.as_deref() == Some(source.name.as_str());
+            let show_refresh = is_hovered || source_probing;
+            let source_name_for_hover = source.name.clone();
             let source_name_for_click = source.name.clone();
             let refresh_selector = format!("test-multi-source-refresh-{index}");
             let refresh_id = SharedString::from(refresh_selector.clone());
-            let refresh_btn = Button::new(refresh_id)
-                .debug_selector(move || refresh_selector.clone())
-                .xsmall()
-                .ghost()
-                .h(px(20.))
-                .w(px(20.))
-                .p_0()
-                .flex_shrink_0()
-                .rounded(px(5.))
-                .icon(Icon::new(IconName::RotateCw).size(px(11.5)))
-                .text_color(cx.theme().muted_foreground)
-                .loading(source_probing)
-                .disabled(source_probing)
-                .when(!source_probing, |btn| btn.cursor_pointer())
-                .tooltip(tr(lang, "common.refresh"))
-                .accessibility_label(format!("{} {}", tr(lang, "common.refresh"), source.name))
+            let refresh_btn = show_refresh.then(|| {
+                card_refresh_button(
+                    refresh_id,
+                    refresh_selector,
+                    source_probing,
+                    tr(lang, "common.refresh"),
+                    Some(format!("{} {}", tr(lang, "common.refresh"), source.name)),
+                    cx,
+                )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.trigger_test_page_single_multi_source(source_name_for_click.clone(), cx);
-                }));
+                }))
+            });
 
             let pad_left = if narrow {
                 if index % 2 == 0 {
@@ -3588,7 +3618,9 @@ fn render_multi_source_strip(
                 px(16.)
             };
 
+            let cell_id = SharedString::from(format!("test-multi-source-cell-{index}"));
             v_flex()
+                .id(cell_id)
                 .debug_selector(move || format!("test-multi-source-cell-{index}"))
                 .flex_1()
                 .min_w_0()
@@ -3604,6 +3636,20 @@ fn render_multi_source_strip(
                 .when(narrow && index % 2 == 0, |el| {
                     el.border_r_1().border_color(soft_border)
                 })
+                .on_hover(cx.listener(move |this, hovered, _, cx| {
+                    let name = source_name_for_hover.clone();
+                    this.test_page.update(cx, |page, cx| {
+                        if *hovered {
+                            if page.hovered_multi_source.as_deref() != Some(name.as_str()) {
+                                page.hovered_multi_source = Some(name);
+                                cx.notify();
+                            }
+                        } else if page.hovered_multi_source.as_deref() == Some(name.as_str()) {
+                            page.hovered_multi_source = None;
+                            cx.notify();
+                        }
+                    });
+                }))
                 .child(
                     h_flex()
                         .w_full()
@@ -3633,7 +3679,7 @@ fn render_multi_source_strip(
                                     ))
                                 }),
                         )
-                        .child(refresh_btn),
+                        .when_some(refresh_btn, |row, btn| row.child(btn)),
                 )
                 .child(
                     h_flex()
@@ -4061,33 +4107,37 @@ fn render_site_cell(
 
     let mut actions = h_flex().flex_shrink_0().items_center().gap(px(3.));
     if show_actions {
-        let retest_id = SharedString::from(format!("test-site-retest-{}", site.id));
+        let retest_selector = format!("test-site-retest-{}", site.id);
+        let retest_id = SharedString::from(retest_selector.clone());
         actions = actions.child(
-            Button::new(retest_id)
-                .xsmall()
-                .outline()
-                .w(px(22.))
-                .h(px(22.))
-                .icon(IconName::RotateCw)
-                .loading(probing)
-                .disabled(probing)
-                .when(!probing, |btn| btn.cursor_pointer())
-                .tooltip(tr(lang, "test.sites.retest"))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.trigger_test_page_single_site(site_for_retest.clone(), cx);
-                })),
+            card_refresh_button(
+                retest_id,
+                retest_selector,
+                probing,
+                tr(lang, "test.sites.retest"),
+                None,
+                cx,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.trigger_test_page_single_site(site_for_retest.clone(), cx);
+            })),
         );
         if site.custom {
-            let del_id = SharedString::from(format!("test-site-del-{}", site.id));
+            let del_selector = format!("test-site-del-{}", site.id);
+            let del_id = SharedString::from(del_selector.clone());
             actions = actions.child(
                 Button::new(del_id)
+                    .debug_selector(move || del_selector.clone())
                     .xsmall()
-                    .outline()
-                    .w(px(22.))
-                    .h(px(22.))
+                    .ghost()
+                    .h(px(20.))
+                    .w(px(20.))
+                    .p_0()
+                    .flex_shrink_0()
+                    .rounded(px(5.))
                     .cursor_pointer()
-                    .icon(IconName::Close)
+                    .icon(Icon::new(IconName::Close).size(px(11.5)))
                     .text_color(cx.theme().danger)
                     .tooltip(tr(lang, "test.sites.remove"))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -4790,15 +4840,32 @@ mod tests {
             ("test-multi-source-cell-2", "test-multi-source-refresh-2"),
             ("test-multi-source-cell-3", "test-multi-source-refresh-3"),
         ] {
+            let cell = cx
+                .debug_bounds(cell_id)
+                .unwrap_or_else(|| panic!("missing multi-source cell {cell_id}"));
             assert!(
-                cx.debug_bounds(cell_id).is_some(),
-                "missing multi-source cell {cell_id}"
+                cx.debug_bounds(refresh_id).is_none(),
+                "per-card refresh button {refresh_id} should stay hidden until hovered"
             );
-            assert!(
-                cx.debug_bounds(refresh_id).is_some(),
-                "missing per-card refresh button {refresh_id}"
-            );
+            cx.simulate_mouse_move(cell.center(), None, Modifiers::default());
+            cx.run_until_parked();
+            let refresh_bounds = cx
+                .debug_bounds(refresh_id)
+                .unwrap_or_else(|| panic!("missing per-card refresh button {refresh_id} on hover"));
+            assert!((refresh_bounds.size.width - px(20.)).abs() < px(0.5));
+            assert!((refresh_bounds.size.height - px(20.)).abs() < px(0.5));
         }
+        // Hovering a site connectivity card reveals a retest button with the same 20x20 size.
+        let site_cell = cx
+            .debug_bounds("test-site-cell-builtin-github")
+            .expect("GitHub site card must mount");
+        cx.simulate_mouse_move(site_cell.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        let site_retest = cx
+            .debug_bounds("test-site-retest-builtin-github")
+            .expect("GitHub site retest button must mount on hover");
+        assert!((site_retest.size.width - px(20.)).abs() < px(0.5));
+        assert!((site_retest.size.height - px(20.)).abs() < px(0.5));
         let filter_group = cx
             .debug_bounds("test-site-filter-group")
             .expect("site filter segmented control group must mount");
@@ -5596,10 +5663,16 @@ mod tests {
         });
         cx.run_until_parked();
 
-        // Clicking refresh on card 2 (ip.sb) runs only that single source (offline error when core stopped).
+        // Hovering card 2 (ip.sb) reveals its refresh button, then clicking runs only that single source.
+        assert!(cx.debug_bounds("test-multi-source-refresh-2").is_none());
+        let ipsb_cell = cx
+            .debug_bounds("test-multi-source-cell-2")
+            .expect("ip.sb card must mount");
+        cx.simulate_mouse_move(ipsb_cell.center(), None, Modifiers::default());
+        cx.run_until_parked();
         let refresh_ipsb = cx
             .debug_bounds("test-multi-source-refresh-2")
-            .expect("ip.sb per-card refresh button must mount");
+            .expect("ip.sb per-card refresh button must mount on hover");
         cx.simulate_click(refresh_ipsb.center(), Modifiers::default());
         cx.run_until_parked();
 
