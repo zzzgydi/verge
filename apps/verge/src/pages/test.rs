@@ -35,8 +35,8 @@ use crate::domain::{
 use crate::i18n::{self, Lang, tr};
 use crate::kubai_icons::{KubaiIconSlot, KubaiLineIcon, ToolbarIconSlot, attach_kubai_button_icon};
 use crate::network_test::{
-    ERROR_CONNECT_FAILED, ERROR_PROXY_UNAVAILABLE, ERROR_TIMEOUT, LocalNetworkSnapshot,
-    SingleSiteProbeSample, resolve_local_proxy_url,
+    ERROR_CONNECT_FAILED, ERROR_PROXY_UNAVAILABLE, ERROR_TIMEOUT, LocalNetworkInterface,
+    LocalNetworkSnapshot, MULTI_SOURCE_NAMES, SingleSiteProbeSample, resolve_local_proxy_url,
 };
 use crate::ui::{CoreStatus, Page, UiAction};
 use crate::view::MainView;
@@ -80,6 +80,7 @@ pub struct TestPageState {
     pub custom_sites: Vec<NetworkTestSite>,
     pub site_results: HashMap<String, SiteProbeResult>,
     pub local_network: Option<LocalNetworkSnapshot>,
+    pub selected_local_interface: Option<String>,
     pub local_network_loading: bool,
     pub direct_outbound: Option<OutboundIpPair>,
     pub proxy_outbound: Option<OutboundIpPair>,
@@ -87,6 +88,7 @@ pub struct TestPageState {
     pub direct_probing: bool,
     pub proxy_probing: bool,
     pub multi_probing: bool,
+    pub in_flight_multi_sources: HashSet<String>,
     pub batch_sites_probing: bool,
     pub in_flight_sites: HashSet<String>,
     pub hovered_site_id: Option<String>,
@@ -103,6 +105,7 @@ pub struct TestPageState {
     local_network_gen: u64,
     bulk_gen: u64,
     ip_probe_gen: u64,
+    multi_source_gen: HashMap<String, u64>,
     site_gen: HashMap<String, u64>,
     route_gen: u64,
     synced_profile: Option<ProfileId>,
@@ -119,6 +122,7 @@ pub struct TestPageState {
     local_network_task: Option<Task<()>>,
     probe_tasks: Vec<Task<()>>,
     ip_probe_tasks: Vec<Task<()>>,
+    single_multi_source_tasks: HashMap<String, Task<()>>,
     single_site_tasks: HashMap<String, Task<()>>,
     route_probe_task: Option<Task<()>>,
 }
@@ -146,6 +150,7 @@ impl TestPageState {
             custom_sites,
             site_results: HashMap::new(),
             local_network: None,
+            selected_local_interface: None,
             local_network_loading: false,
             direct_outbound: None,
             proxy_outbound: None,
@@ -153,6 +158,7 @@ impl TestPageState {
             direct_probing: false,
             proxy_probing: false,
             multi_probing: false,
+            in_flight_multi_sources: HashSet::new(),
             batch_sites_probing: false,
             in_flight_sites: HashSet::new(),
             hovered_site_id: None,
@@ -169,6 +175,7 @@ impl TestPageState {
             local_network_gen: 0,
             bulk_gen: 0,
             ip_probe_gen: 0,
+            multi_source_gen: HashMap::new(),
             site_gen: HashMap::new(),
             route_gen: 0,
             synced_profile: None,
@@ -185,6 +192,7 @@ impl TestPageState {
             local_network_task: None,
             probe_tasks: Vec::new(),
             ip_probe_tasks: Vec::new(),
+            single_multi_source_tasks: HashMap::new(),
             single_site_tasks: HashMap::new(),
             route_probe_task: None,
         };
@@ -205,6 +213,15 @@ impl TestPageState {
             let _ = this.update(cx, |state, cx| {
                 if state.local_network_gen != expected_gen {
                     return;
+                }
+                if let Some(selected) = state.selected_local_interface.as_deref()
+                    && !snapshot.interfaces.is_empty()
+                    && !snapshot
+                        .interfaces
+                        .iter()
+                        .any(|iface| iface.name == selected)
+                {
+                    state.selected_local_interface = None;
                 }
                 state.local_network = Some(snapshot);
                 state.local_network_loading = false;
@@ -369,6 +386,47 @@ impl TestPageState {
         merged_network_test_sites(&self.custom_sites)
     }
 
+    pub(crate) fn next_multi_source_gen(&mut self, source_name: &str) -> u64 {
+        let entry = self
+            .multi_source_gen
+            .entry(source_name.to_owned())
+            .or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    }
+
+    pub(crate) fn apply_multi_source_if_current(
+        &mut self,
+        probe: MultiSourceProbe,
+        expected_gen: u64,
+    ) -> bool {
+        if self.multi_source_gen.get(&probe.name).copied() != Some(expected_gen) {
+            return false;
+        }
+        self.in_flight_multi_sources.remove(&probe.name);
+        let mut by_name: HashMap<String, MultiSourceProbe> = self
+            .multi_sources
+            .drain(..)
+            .map(|item| (item.name.clone(), item))
+            .collect();
+        by_name.insert(probe.name.clone(), probe);
+        let mut ordered = Vec::with_capacity(MULTI_SOURCE_NAMES.len());
+        for &name in &MULTI_SOURCE_NAMES {
+            if let Some(item) = by_name.remove(name) {
+                ordered.push(item);
+            } else {
+                ordered.push(MultiSourceProbe {
+                    name: name.into(),
+                    route_tag: String::new(),
+                    ..MultiSourceProbe::default()
+                });
+            }
+        }
+        ordered.extend(by_name.into_values());
+        self.multi_sources = ordered;
+        true
+    }
+
     pub(crate) fn next_site_gen(&mut self, site_id: &str) -> u64 {
         let entry = self.site_gen.entry(site_id.to_owned()).or_insert(0);
         *entry = entry.wrapping_add(1);
@@ -425,13 +483,24 @@ impl TestPageState {
         for id in ids {
             self.next_site_gen(&id);
         }
+        let mut multi_names: HashSet<String> = MULTI_SOURCE_NAMES
+            .iter()
+            .map(|&name| name.to_owned())
+            .collect();
+        multi_names.extend(self.multi_source_gen.keys().cloned());
+        multi_names.extend(self.in_flight_multi_sources.iter().cloned());
+        for name in multi_names {
+            self.next_multi_source_gen(&name);
+        }
         self.probe_tasks.clear();
         self.ip_probe_tasks.clear();
+        self.single_multi_source_tasks.clear();
         self.single_site_tasks.clear();
         self.route_probe_task = None;
         self.direct_probing = false;
         self.proxy_probing = false;
         self.multi_probing = false;
+        self.in_flight_multi_sources.clear();
         self.batch_sites_probing = false;
         self.route_probing = false;
         self.revalidating_in_background = false;
@@ -458,6 +527,7 @@ impl TestPageState {
             let target = match source.name.as_str() {
                 "Cloudflare" => "www.cloudflare.com",
                 "IPinfo.io" => "ipinfo.io",
+                "ip.sb" => "api.ip.sb",
                 "DNS" => "cloudflare-dns.com",
                 _ => continue,
             };
@@ -618,8 +688,19 @@ impl TestPageState {
         self.ip_probe_gen = self.ip_probe_gen.wrapping_add(1);
         let ip_gen = self.ip_probe_gen;
         let provider = self.ip_provider.clone();
+        let mut multi_names: HashSet<String> = MULTI_SOURCE_NAMES
+            .iter()
+            .map(|&name| name.to_owned())
+            .collect();
+        multi_names.extend(self.multi_source_gen.keys().cloned());
+        multi_names.extend(self.in_flight_multi_sources.iter().cloned());
+        for name in multi_names {
+            self.next_multi_source_gen(&name);
+        }
         self.probe_tasks.clear();
         self.ip_probe_tasks.clear();
+        self.single_multi_source_tasks.clear();
+        self.in_flight_multi_sources.clear();
         self.single_site_tasks.clear();
         self.in_flight_sites.clear();
         self.start_local_network_probe(cx);
@@ -821,6 +902,52 @@ impl TestPageState {
         });
 
         self.ip_probe_tasks = vec![direct_task, proxy_task];
+    }
+
+    pub fn start_single_multi_source_probe(
+        &mut self,
+        source_name: String,
+        probe_ctx: TestProbeContext,
+        cx: &mut Context<Self>,
+    ) {
+        if self.multi_probing || self.in_flight_multi_sources.contains(&source_name) {
+            return;
+        }
+        let TestProbeContext {
+            proxy_url,
+            core_running,
+            rules,
+            proxies,
+            mode,
+        } = probe_ctx;
+        let expected_gen = self.next_multi_source_gen(&source_name);
+        self.in_flight_multi_sources.insert(source_name.clone());
+        let name_for_task = source_name.clone();
+        let name_for_cleanup = source_name.clone();
+        cx.notify();
+
+        let task = cx.spawn(async move |this, cx| {
+            let probe = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::network_test::probe_single_multi_source(
+                        &name_for_task,
+                        proxy_url.as_deref(),
+                        core_running,
+                        &rules,
+                        &proxies,
+                        mode,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.apply_multi_source_if_current(probe, expected_gen) {
+                    state.single_multi_source_tasks.remove(&name_for_cleanup);
+                    cx.notify();
+                }
+            });
+        });
+        self.single_multi_source_tasks.insert(source_name, task);
     }
 
     pub fn start_single_site_probe(
@@ -1287,6 +1414,7 @@ impl MainView {
                         .xsmall()
                         .outline()
                         .selected(format == item_format)
+                        .cursor_pointer()
                         .label(tr(lang, key))
                         .on_click(move |_, _, cx| {
                             draft_ref.update(cx, |item, cx| {
@@ -1433,6 +1561,7 @@ impl MainView {
                                 .debug_selector(|| "test-ip-provider-cancel".into())
                                 .small()
                                 .outline()
+                                .cursor_pointer()
                                 .label(tr(lang, "common.cancel"))
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
@@ -1441,6 +1570,7 @@ impl MainView {
                                 .debug_selector(|| "test-ip-provider-save".into())
                                 .small()
                                 .primary()
+                                .cursor_pointer()
                                 .label(tr(lang, "test.ip_provider.modal.save_retest"))
                                 .on_click(move |_, window, cx| {
                                     if save_click(window, cx) {
@@ -1456,6 +1586,18 @@ impl MainView {
                         .show_cancel(true),
                 )
                 .on_ok(move |_, window, cx| save(window, cx))
+        });
+    }
+
+    pub(crate) fn trigger_test_page_single_multi_source(
+        &mut self,
+        source_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_test_page(cx);
+        let probe_ctx = self.test_probe_context();
+        self.test_page.update(cx, |page, cx| {
+            page.start_single_multi_source_probe(source_name, probe_ctx, cx);
         });
     }
 
@@ -1628,6 +1770,7 @@ impl MainView {
                                 .debug_selector(|| "test-add-site-cancel".into())
                                 .small()
                                 .outline()
+                                .cursor_pointer()
                                 .label(tr(lang, "common.cancel"))
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
@@ -1636,6 +1779,7 @@ impl MainView {
                                 .debug_selector(|| "test-add-site-confirm".into())
                                 .small()
                                 .primary()
+                                .cursor_pointer()
                                 .label(tr(lang, "test.modal.confirm"))
                                 .on_click(move |_, window, cx| {
                                     if save_click(window, cx) {
@@ -1723,6 +1867,7 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
                 .border_1()
                 .border_color(transparent_black())
                 .selected(active)
+                .cursor_pointer()
                 .when(!active, |button| {
                     button.text_color(cx.theme().muted_foreground)
                 })
@@ -1773,6 +1918,7 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
             .max_w(px(230.))
             .outline()
             .dropdown_caret(true)
+            .cursor_pointer()
             .tooltip(provider_label)
             .accessibility_label(format!("{provider_label}: {active_provider_text}"))
             .child(
@@ -1813,7 +1959,8 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
             )
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                 menu = menu
-                    .min_w(px(216.))
+                    .min_w(px(148.))
+                    .max_w(px(176.))
                     .item(
                         PopupMenuItem::element(move |_, cx| {
                             v_flex()
@@ -1879,6 +2026,7 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
                         .outline()
                         .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                         .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                        .cursor_pointer()
                         .icon(IconName::Settings2)
                         .tooltip(tr(lang, "test.ip_provider.configure"))
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1908,6 +2056,7 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
                 .px_2p5()
                 .text_size(px(12.))
                 .primary()
+                .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.force_test_page_full_probe(cx);
                 })),
@@ -2139,16 +2288,15 @@ fn render_ip_outbound_section(
         .into_any_element()
 }
 
-fn format_local_network_interface(snapshot: &LocalNetworkSnapshot) -> Option<String> {
+fn format_interface_label(
+    wifi_ssid: Option<&str>,
+    interface_name: Option<&str>,
+) -> Option<String> {
     match (
-        snapshot
-            .wifi_ssid
-            .as_deref()
+        wifi_ssid
             .map(str::trim)
             .filter(|value| !value.is_empty()),
-        snapshot
-            .interface_name
-            .as_deref()
+        interface_name
             .map(str::trim)
             .filter(|value| !value.is_empty()),
     ) {
@@ -2158,6 +2306,36 @@ fn format_local_network_interface(snapshot: &LocalNetworkSnapshot) -> Option<Str
         (Some(ssid), _) => Some(ssid.to_owned()),
         (None, Some(iface)) => Some(iface.to_owned()),
         (None, None) => None,
+    }
+}
+
+#[cfg(test)]
+fn format_local_network_interface(snapshot: &LocalNetworkSnapshot) -> Option<String> {
+    format_interface_label(
+        snapshot.wifi_ssid.as_deref(),
+        snapshot.interface_name.as_deref(),
+    )
+}
+
+fn format_local_interface_menu_label(iface: &LocalNetworkInterface) -> String {
+    let base = format_interface_label(iface.wifi_ssid.as_deref(), Some(&iface.name))
+        .unwrap_or_else(|| iface.name.clone());
+    if iface
+        .wifi_ssid
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty())
+    {
+        base
+    } else if let Some(ip) = iface
+        .lan_ipv4
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        format!("{base} · {ip}")
+    } else {
+        base
     }
 }
 
@@ -2176,11 +2354,15 @@ fn render_local_network_section(
     cx: &mut Context<MainView>,
 ) -> AnyElement {
     let lang = view.lang();
+    let test_page = view.test_page.clone();
     let state = view.test_page.read(cx);
     let local_network = state.local_network.clone();
+    let selected_interface = state.selected_local_interface.clone();
     let local_network_loading = state.local_network_loading;
     render_local_network_card(
         local_network.as_ref(),
+        selected_interface.as_deref(),
+        test_page,
         local_network_loading,
         narrow,
         lang,
@@ -2191,6 +2373,8 @@ fn render_local_network_section(
 
 fn render_local_network_card(
     snapshot: Option<&LocalNetworkSnapshot>,
+    selected_interface: Option<&str>,
+    test_page: Entity<TestPageState>,
     loading: bool,
     narrow: bool,
     lang: Lang,
@@ -2201,43 +2385,104 @@ fn render_local_network_card(
     let soft_border = cx.theme().border.opacity(if dark { 0.5 } else { 0.65 });
     let mono = cx.theme().mono_font_family.clone();
 
-    let iface_badge = snapshot.and_then(format_local_network_interface);
+    let active_iface = snapshot.and_then(|snap| snap.resolve_interface(selected_interface));
+    let interfaces: Vec<LocalNetworkInterface> = snapshot
+        .map(|snap| snap.interfaces.clone())
+        .unwrap_or_default();
+    let active_iface_name = active_iface
+        .as_ref()
+        .map(|iface| iface.name.clone())
+        .filter(|name| !name.is_empty());
+    let iface_badge = active_iface.as_ref().and_then(|iface| {
+        format_interface_label(iface.wifi_ssid.as_deref(), Some(&iface.name))
+    });
+
+    let right_control: Option<AnyElement> = if interfaces.len() > 1 {
+        let badge_text = iface_badge
+            .clone()
+            .or_else(|| active_iface_name.clone())
+            .unwrap_or_else(|| interfaces[0].name.clone());
+        let menu_interfaces = interfaces;
+        let selected_name = active_iface_name.clone();
+        let switch_label = tr(lang, "test.local_net.switch_interface");
+        Some(
+            Button::new("test-local-network-iface-selector")
+                .debug_selector(|| "test-local-network-iface-selector".into())
+                .xsmall()
+                .outline()
+                .h(px(22.))
+                .px_2()
+                .max_w(px(220.))
+                .rounded(px(5.))
+                .bg(cx.theme().group_box)
+                .border_color(cx.theme().border.opacity(0.85))
+                .dropdown_caret(true)
+                .cursor_pointer()
+                .tooltip(switch_label)
+                .accessibility_label(format!("{switch_label}: {badge_text}"))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .whitespace_nowrap()
+                        .text_size(px(10.5))
+                        .line_height(px(16.))
+                        .font_medium()
+                        .text_color(cx.theme().foreground)
+                        .child(badge_text),
+                )
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                    menu = menu.min_w(px(164.)).max_w(px(260.));
+                    for iface in &menu_interfaces {
+                        let is_selected = selected_name.as_deref() == Some(iface.name.as_str());
+                        let target = test_page.clone();
+                        let iface_name = iface.name.clone();
+                        let item_label = format_local_interface_menu_label(iface);
+                        menu = menu.item(
+                            PopupMenuItem::new(item_label)
+                                .checked(is_selected)
+                                .on_click(move |_, _, cx| {
+                                    target.update(cx, |page, cx| {
+                                        if page.selected_local_interface.as_deref()
+                                            != Some(iface_name.as_str())
+                                        {
+                                            page.selected_local_interface =
+                                                Some(iface_name.clone());
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                        );
+                    }
+                    menu
+                })
+                .into_any_element(),
+        )
+    } else {
+        iface_badge.map(|badge| {
+            neutral_pill(badge, cx)
+                .min_w_0()
+                .whitespace_nowrap()
+                .text_color(cx.theme().foreground)
+                .into_any_element()
+        })
+    };
+
     let header_bar = section_bar(cx)
         .debug_selector(|| "test-local-network-header-bar".into())
         .h(px(OUTBOUND_BAR_HEIGHT))
         .py(px(0.))
         .overflow_hidden()
         .child(
-            h_flex()
+            div()
+                .debug_selector(|| "test-local-network-label".into())
                 .flex_shrink_0()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .debug_selector(|| "test-local-network-accent".into())
-                        .flex_shrink_0()
-                        .w(px(3.))
-                        .h(px(14.))
-                        .rounded_full()
-                        .bg(cx.theme().primary),
-                )
-                .child(
-                    div()
-                        .debug_selector(|| "test-local-network-label".into())
-                        .whitespace_nowrap()
-                        .font_semibold()
-                        .text_color(cx.theme().foreground)
-                        .child(tr(lang, "test.local_net.label")),
-                ),
+                .whitespace_nowrap()
+                .font_semibold()
+                .text_color(cx.theme().foreground)
+                .child(tr(lang, "test.local_net.label")),
         )
-        .when_some(iface_badge, |bar, badge| {
-            bar.child(
-                neutral_pill(badge, cx)
-                    .min_w_0()
-                    .whitespace_nowrap()
-                    .text_color(cx.theme().foreground),
-            )
-        });
+        .when_some(right_control, |bar, control| bar.child(control));
 
     let col_label = |text: &'static str| {
         div()
@@ -2250,13 +2495,14 @@ fn render_local_network_card(
             .child(text)
     };
 
-    let wifi_ssid = snapshot
-        .and_then(|s| s.wifi_ssid.as_deref())
+    let wifi_ssid = active_iface
+        .as_ref()
+        .and_then(|iface| iface.wifi_ssid.as_deref())
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let iface_name = snapshot
-        .and_then(|s| s.interface_name.as_deref())
-        .map(str::trim)
+    let iface_name = active_iface
+        .as_ref()
+        .map(|iface| iface.name.as_str().trim())
         .filter(|value| !value.is_empty());
 
     let interface_value: AnyElement = match (wifi_ssid, iface_name) {
@@ -2331,7 +2577,9 @@ fn render_local_network_card(
         )
         .child(interface_value);
 
-    let ipv4_opt = snapshot.and_then(|s| s.lan_ipv4.as_deref());
+    let ipv4_opt = active_iface
+        .as_ref()
+        .and_then(|iface| iface.lan_ipv4.as_deref());
     let ipv4_copy_btn = ipv4_opt.map(|ip| {
         let ip_copy = ip.to_owned();
         Button::new("test-local-net-copy-v4")
@@ -2343,6 +2591,7 @@ fn render_local_network_card(
             .p_0()
             .flex_shrink_0()
             .rounded(px(5.))
+            .cursor_pointer()
             .icon(Icon::new(IconName::Copy).size(px(11.5)))
             .text_color(cx.theme().muted_foreground)
             .tooltip(tr(lang, "common.copy"))
@@ -2395,7 +2644,9 @@ fn render_local_network_card(
         )
         .child(ipv4_value);
 
-    let ipv6_opt = snapshot.and_then(|s| s.local_ipv6.as_deref());
+    let ipv6_opt = active_iface
+        .as_ref()
+        .and_then(|iface| iface.local_ipv6.as_deref());
     let ipv6_copy_btn = ipv6_opt.map(|ip| {
         let ip_copy = ip.to_owned();
         Button::new("test-local-net-copy-v6")
@@ -2407,6 +2658,7 @@ fn render_local_network_card(
             .p_0()
             .flex_shrink_0()
             .rounded(px(5.))
+            .cursor_pointer()
             .icon(Icon::new(IconName::Copy).size(px(11.5)))
             .text_color(cx.theme().muted_foreground)
             .tooltip(tr(lang, "common.copy"))
@@ -2472,8 +2724,9 @@ fn render_local_network_card(
         )
         .child(ipv6_value);
 
-    let dns_servers = snapshot
-        .map(|snap| normalize_local_dns_servers(&snap.dns_servers))
+    let dns_servers = active_iface
+        .as_ref()
+        .map(|iface| normalize_local_dns_servers(&iface.dns_servers))
         .unwrap_or_default();
     let dns_value = v_flex()
         .id("test-local-net-dns-value")
@@ -2896,6 +3149,7 @@ fn render_ipv4_row(
                             .xsmall()
                             .ghost()
                             .flex_shrink_0()
+                            .cursor_pointer()
                             .label(tr(lang, "common.copy"))
                             .text_color(cx.theme().muted_foreground)
                             .on_click(move |_, window, cx| {
@@ -3146,6 +3400,7 @@ fn render_ipv6_row(
                             .xsmall()
                             .ghost()
                             .flex_shrink_0()
+                            .cursor_pointer()
                             .label(tr(lang, "common.copy"))
                             .text_color(cx.theme().muted_foreground)
                             .on_click(move |_, window, cx| {
@@ -3185,8 +3440,6 @@ fn render_multi_source_strip(
     let hairline = cx.theme().border;
     let soft_border = cx.theme().border.opacity(if dark { 0.5 } else { 0.65 });
     let mono = cx.theme().mono_font_family.clone();
-    let state = view.test_page.read(cx);
-    let probing = state.multi_probing;
     let dns_override = view
         .state
         .core_network_settings
@@ -3197,18 +3450,31 @@ fn render_multi_source_strip(
     } else {
         tr(lang, "test.dns.profile_dns")
     };
-
-    let sources: Vec<MultiSourceProbe> = if state.multi_sources.is_empty() {
-        ["Cloudflare", "IPinfo.io", "DNS"]
-            .into_iter()
-            .map(|name| MultiSourceProbe {
-                name: name.into(),
-                route_tag: String::new(),
-                ..MultiSourceProbe::default()
+    let (multi_probing, in_flight_multi, sources) = {
+        let state = view.test_page.read(cx);
+        let existing_by_name: HashMap<&str, &MultiSourceProbe> = state
+            .multi_sources
+            .iter()
+            .map(|item| (item.name.as_str(), item))
+            .collect();
+        let sources: Vec<MultiSourceProbe> = MULTI_SOURCE_NAMES
+            .iter()
+            .map(|&name| {
+                existing_by_name
+                    .get(name)
+                    .map(|probe| (*probe).clone())
+                    .unwrap_or_else(|| MultiSourceProbe {
+                        name: name.into(),
+                        route_tag: String::new(),
+                        ..MultiSourceProbe::default()
+                    })
             })
-            .collect()
-    } else {
-        state.multi_sources.clone()
+            .collect();
+        (
+            state.multi_probing,
+            state.in_flight_multi_sources.clone(),
+            sources,
+        )
     };
     let total = sources.len();
 
@@ -3217,6 +3483,7 @@ fn render_multi_source_strip(
         .enumerate()
         .map(|(index, source)| {
             let is_last = index + 1 == total;
+            let source_probing = multi_probing || in_flight_multi.contains(&source.name);
             let route_pill = source.deterministic_route_tag().map(|tag| {
                 let color = match tag {
                     "PROXY" => cx.theme().primary,
@@ -3226,7 +3493,7 @@ fn render_multi_source_strip(
                 (tag.to_owned(), color)
             });
             let value_text = if source.name == "DNS" {
-                if probing && source.colo.is_none() && source.error.is_none() {
+                if source_probing && source.colo.is_none() && source.error.is_none() {
                     format!("{dns_status} · {}", tr(lang, "test.verify.probing"))
                 } else if let Some(colo) = source.colo.as_deref() {
                     format!("{dns_status} · Edge {colo}")
@@ -3238,7 +3505,7 @@ fn render_multi_source_strip(
                 } else {
                     dns_status.to_owned()
                 }
-            } else if probing && source.ip.is_none() && source.error.is_none() {
+            } else if source_probing && source.ip.is_none() && source.error.is_none() {
                 tr(lang, "test.verify.probing").to_owned()
             } else if let Some(ip) = source.ip.as_deref() {
                 match source.location.as_deref() {
@@ -3275,30 +3542,80 @@ fn render_multi_source_strip(
                     .child("—"),
             };
 
-            h_flex()
+            let source_name_for_click = source.name.clone();
+            let refresh_selector = format!("test-multi-source-refresh-{index}");
+            let refresh_id = SharedString::from(refresh_selector.clone());
+            let refresh_btn = Button::new(refresh_id)
+                .debug_selector(move || refresh_selector.clone())
+                .xsmall()
+                .ghost()
+                .h(px(20.))
+                .w(px(20.))
+                .p_0()
+                .flex_shrink_0()
+                .rounded(px(5.))
+                .icon(Icon::new(IconName::RotateCw).size(px(11.5)))
+                .text_color(cx.theme().muted_foreground)
+                .loading(source_probing)
+                .disabled(source_probing)
+                .when(!source_probing, |btn| btn.cursor_pointer())
+                .tooltip(tr(lang, "common.refresh"))
+                .accessibility_label(format!("{} {}", tr(lang, "common.refresh"), source.name))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.trigger_test_page_single_multi_source(source_name_for_click.clone(), cx);
+                }));
+
+            let pad_left = if narrow {
+                if index % 2 == 0 {
+                    px(metrics::PAGE_INSET)
+                } else {
+                    px(16.)
+                }
+            } else if index == 0 {
+                px(metrics::PAGE_INSET)
+            } else {
+                px(16.)
+            };
+            let pad_right = if narrow {
+                if index % 2 == 1 {
+                    px(metrics::PAGE_INSET)
+                } else {
+                    px(16.)
+                }
+            } else if is_last {
+                px(metrics::PAGE_INSET)
+            } else {
+                px(16.)
+            };
+
+            v_flex()
                 .debug_selector(move || format!("test-multi-source-cell-{index}"))
-                .when(!narrow, |el| el.flex_1().min_w_0())
-                .when(narrow, |el| el.w_full().flex_shrink_0())
+                .flex_1()
+                .min_w_0()
                 .h(px(MULTI_SOURCE_CELL_HEIGHT))
-                .px(px(metrics::PAGE_INSET))
+                .pl(pad_left)
+                .pr(pad_right)
+                .justify_center()
+                .gap(px(3.))
                 .overflow_hidden()
-                .items_center()
-                .justify_between()
-                .gap_2()
                 .when(!narrow && !is_last, |el| {
                     el.border_r_1().border_color(soft_border)
                 })
-                .when(narrow && !is_last, |el| {
-                    el.border_b_1().border_color(soft_border)
+                .when(narrow && index % 2 == 0, |el| {
+                    el.border_r_1().border_color(soft_border)
                 })
                 .child(
-                    v_flex()
-                        .flex_1()
+                    h_flex()
+                        .w_full()
+                        .h(px(20.))
                         .min_w_0()
-                        .gap(px(2.))
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
                         .child(
                             h_flex()
-                                .h(px(18.))
+                                .min_w_0()
+                                .flex_1()
                                 .items_center()
                                 .gap_1p5()
                                 .child(
@@ -3316,9 +3633,19 @@ fn render_multi_source_strip(
                                     ))
                                 }),
                         )
+                        .child(refresh_btn),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .h(px(16.))
+                        .min_w_0()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
                         .child(
                             div()
-                                .h(px(16.))
+                                .flex_1()
                                 .min_w_0()
                                 .truncate()
                                 .whitespace_nowrap()
@@ -3328,21 +3655,36 @@ fn render_multi_source_strip(
                                 .line_height(px(16.))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(value_text),
-                        ),
+                        )
+                        .child(latency_el),
                 )
-                .child(latency_el)
                 .into_any_element()
         })
         .collect();
 
     let strip = if narrow {
-        v_flex()
+        let mut rows = v_flex()
             .debug_selector(|| "test-multi-source-strip".into())
             .w_full()
             .border_b_1()
             .border_color(hairline)
-            .bg(cx.theme().background)
-            .children(cells)
+            .bg(cx.theme().background);
+        let row_count = cells.len().div_ceil(2);
+        let mut iter = cells.into_iter();
+        for row_ix in 0..row_count {
+            let mut row = h_flex().w_full().items_stretch();
+            if row_ix + 1 < row_count {
+                row = row.border_b_1().border_color(soft_border);
+            }
+            if let Some(left) = iter.next() {
+                row = row.child(left);
+            }
+            if let Some(right) = iter.next() {
+                row = row.child(right);
+            }
+            rows = rows.child(row);
+        }
+        rows
     } else {
         h_flex()
             .debug_selector(|| "test-multi-source-strip".into())
@@ -3475,39 +3817,48 @@ fn render_sites_section(view: &MainView, narrow: bool, cx: &mut Context<MainView
     let in_flight = state.in_flight_sites.clone();
     let hovered_id = state.hovered_site_id.clone();
 
-    let filter_pills =
-        h_flex()
-            .items_center()
-            .gap_1()
-            .children(FILTERS.map(|(filter, id, key)| {
-                let active = active_filter == filter;
-                Button::new(id)
-                    .debug_selector(move || id.into())
-                    .xsmall()
-                    .ghost()
-                    .label(tr(lang, key))
-                    .h(px(22.))
-                    .px_2()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(transparent_black())
-                    .selected(active)
-                    .when(!active, |btn| btn.text_color(cx.theme().muted_foreground))
-                    .when(active, |btn| {
-                        btn.bg(cx.theme().group_box)
-                            .border_color(cx.theme().list_active_border.opacity(0.8))
-                            .text_color(cx.theme().accent_foreground)
-                            .font_semibold()
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.test_page.update(cx, |page, cx| {
-                            if page.site_filter != filter {
-                                page.site_filter = filter;
-                                cx.notify();
-                            }
-                        });
-                    }))
-            }));
+    let filter_pills = h_flex()
+        .id("test-site-filter-group")
+        .debug_selector(|| "test-site-filter-group".into())
+        .flex_shrink_0()
+        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded(px(8.))
+        .bg(cx.theme().background)
+        .border_1()
+        .border_color(cx.theme().border)
+        .children(FILTERS.map(|(filter, id, key)| {
+            let active = active_filter == filter;
+            Button::new(id)
+                .debug_selector(move || id.into())
+                .ghost()
+                .xsmall()
+                .h_full()
+                .px_2p5()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(transparent_black())
+                .selected(active)
+                .cursor_pointer()
+                .label(tr(lang, key))
+                .when(!active, |btn| btn.text_color(cx.theme().muted_foreground))
+                .when(active, |btn| {
+                    btn.bg(cx.theme().group_box)
+                        .text_color(cx.theme().accent_foreground)
+                        .border_color(cx.theme().list_active_border.opacity(0.75))
+                        .shadow(appearance::elevated_pill_shadows(cx))
+                        .font_medium()
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.test_page.update(cx, |page, cx| {
+                        if page.site_filter != filter {
+                            page.site_filter = filter;
+                            cx.notify();
+                        }
+                    });
+                }))
+        }));
 
     let add_site_btn = attach_kubai_button_icon(
         Button::new("test-add-site")
@@ -3515,6 +3866,7 @@ fn render_sites_section(view: &MainView, narrow: bool, cx: &mut Context<MainView
             .small()
             .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
             .outline()
+            .cursor_pointer()
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_add_test_site_dialog(window, cx);
             })),
@@ -3719,6 +4071,7 @@ fn render_site_cell(
                 .icon(IconName::RotateCw)
                 .loading(probing)
                 .disabled(probing)
+                .when(!probing, |btn| btn.cursor_pointer())
                 .tooltip(tr(lang, "test.sites.retest"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
@@ -3733,6 +4086,7 @@ fn render_site_cell(
                     .outline()
                     .w(px(22.))
                     .h(px(22.))
+                    .cursor_pointer()
                     .icon(IconName::Close)
                     .text_color(cx.theme().danger)
                     .tooltip(tr(lang, "test.sites.remove"))
@@ -3943,6 +4297,7 @@ fn render_route_probe_tab(view: &MainView, cx: &mut Context<MainView>) -> AnyEle
                 .h(px(ROUTE_PROBE_CONTROL_HEIGHT))
                 .px_3()
                 .primary()
+                .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.run_test_page_route_probe(cx);
                 })),
@@ -4368,6 +4723,15 @@ mod tests {
                         error: None,
                     },
                     MultiSourceProbe {
+                        name: "ip.sb".into(),
+                        ip: Some("198.51.100.7".into()),
+                        location: Some("SG".into()),
+                        colo: None,
+                        route_tag: "DIRECT".into(),
+                        latency_ms: Some(64),
+                        error: None,
+                    },
+                    MultiSourceProbe {
                         name: "DNS".into(),
                         ip: None,
                         location: None,
@@ -4418,7 +4782,29 @@ mod tests {
         assert!(cx.debug_bounds("test-site-node-builtin-google").is_none());
         assert!(cx.debug_bounds("test-multi-route-badge-0").is_none());
         assert!(cx.debug_bounds("test-multi-route-badge-1").is_some());
-        assert!(cx.debug_bounds("test-multi-route-badge-2").is_none());
+        assert!(cx.debug_bounds("test-multi-route-badge-2").is_some());
+        assert!(cx.debug_bounds("test-multi-route-badge-3").is_none());
+        for (cell_id, refresh_id) in [
+            ("test-multi-source-cell-0", "test-multi-source-refresh-0"),
+            ("test-multi-source-cell-1", "test-multi-source-refresh-1"),
+            ("test-multi-source-cell-2", "test-multi-source-refresh-2"),
+            ("test-multi-source-cell-3", "test-multi-source-refresh-3"),
+        ] {
+            assert!(
+                cx.debug_bounds(cell_id).is_some(),
+                "missing multi-source cell {cell_id}"
+            );
+            assert!(
+                cx.debug_bounds(refresh_id).is_some(),
+                "missing per-card refresh button {refresh_id}"
+            );
+        }
+        let filter_group = cx
+            .debug_bounds("test-site-filter-group")
+            .expect("site filter segmented control group must mount");
+        assert!(
+            (filter_group.size.height - px(metrics::TOOLBAR_CONTROL_HEIGHT)).abs() < px(0.5)
+        );
 
         // 4-column site grid alignment: row 0 (4 cards) and row 1 (4 cards) form a full 2x4 grid.
         let grid = cx.debug_bounds("test-sites-grid").unwrap();
@@ -4528,7 +4914,7 @@ mod tests {
                         chains: vec![
                             "🇸🇬 15 新加坡-专线".into(),
                             "自动选择".into(),
-                            "狗狗加速.com".into(),
+                            "示例代理.example".into(),
                         ],
                         ..Connection::default()
                     }],
@@ -4966,6 +5352,7 @@ mod tests {
                     lan_ipv4: Some("192.168.1.24".into()),
                     local_ipv6: None,
                     dns_servers: vec!["fe80::1%en0".into(), "192.168.1.1".into(), "1.1.1.1".into()],
+                    ..LocalNetworkSnapshot::default()
                 });
                 cx.notify();
             });
@@ -4987,7 +5374,14 @@ mod tests {
         );
         assert!((local_section.top() - topbar.bottom()).abs() < px(1.0));
         assert!(local_section.bottom() <= direct_bar.top() + px(0.5));
-        assert!(cx.debug_bounds("test-local-network-accent").is_some());
+        assert!(
+            cx.debug_bounds("test-local-network-accent").is_none(),
+            "left vertical accent bar must be removed from Local Network header"
+        );
+        assert!(
+            cx.debug_bounds("test-local-network-iface-selector").is_none(),
+            "single interface must not render dropdown selector"
+        );
 
         let col_iface = cx.debug_bounds("test-local-net-interface").unwrap();
         let col_v4 = cx.debug_bounds("test-local-net-v4").unwrap();
@@ -5031,6 +5425,58 @@ mod tests {
             );
         });
 
+        // Multi-NIC snapshot shows interface selector and switching updates displayed IP/DNS.
+        cx.update(|_, cx| {
+            test_page.update(cx, |page, cx| {
+                page.local_network = Some(LocalNetworkSnapshot {
+                    interface_name: Some("en0".into()),
+                    wifi_ssid: Some("Office-5G".into()),
+                    lan_ipv4: Some("192.168.1.24".into()),
+                    local_ipv6: None,
+                    dns_servers: vec!["192.168.1.1".into()],
+                    interfaces: vec![
+                        LocalNetworkInterface {
+                            name: "en0".into(),
+                            wifi_ssid: Some("Office-5G".into()),
+                            lan_ipv4: Some("192.168.1.24".into()),
+                            local_ipv6: None,
+                            dns_servers: vec!["192.168.1.1".into()],
+                            is_primary: true,
+                        },
+                        LocalNetworkInterface {
+                            name: "en1".into(),
+                            wifi_ssid: None,
+                            lan_ipv4: Some("10.0.0.42".into()),
+                            local_ipv6: Some("fd00::42".into()),
+                            dns_servers: vec!["1.1.1.1".into()],
+                            is_primary: false,
+                        },
+                    ],
+                });
+                page.selected_local_interface = Some("en1".into());
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("test-local-network-iface-selector").is_some(),
+            "multi-NIC snapshot must mount interface dropdown selector"
+        );
+        let copy_v4_en1 = cx.debug_bounds("test-local-net-copy-v4").unwrap();
+        cx.simulate_click(copy_v4_en1.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some("10.0.0.42")
+            );
+        });
+
+        // Auto preset label must not include "(默认)" / "(Default)".
+        assert_eq!(ip_provider_preset_label(IpProviderKind::Auto, Lang::ZhCn), "自动");
+        assert_eq!(ip_provider_preset_label(IpProviderKind::Auto, Lang::En), "Auto");
+
         cx.update(|_, cx| {
             view.update(cx, |v, cx| {
                 v.navigate(Page::Rules, cx);
@@ -5043,5 +5489,130 @@ mod tests {
             assert_eq!(test_page.read(cx).active_tab, TestTab::RouteProbe);
         });
         assert!(cx.debug_bounds("test-ip-provider-selector").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn single_multi_source_refresh_updates_only_target_card_and_ignores_stale_generation(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::component::Root;
+        use std::{cell::RefCell, rc::Rc, sync::mpsc};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (tx, _rx) = mpsc::sync_channel(32);
+        let holder = Rc::new(RefCell::new(None));
+        let copy = holder.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| MainView::new(tx, window, cx));
+            *copy.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = holder.borrow().clone().unwrap();
+        let test_page = cx.update(|_, cx| view.read(cx).test_page.clone());
+        cx.simulate_resize(size(px(1200.), px(800.)));
+
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate(Page::Test, cx);
+                cx.notify();
+            });
+            test_page.update(cx, |page, cx| {
+                page.multi_sources = vec![
+                    MultiSourceProbe {
+                        name: "Cloudflare".into(),
+                        ip: Some("1.1.1.1".into()),
+                        location: Some("SG".into()),
+                        colo: Some("SIN".into()),
+                        route_tag: "PROXY".into(),
+                        latency_ms: Some(80),
+                        error: None,
+                    },
+                    MultiSourceProbe {
+                        name: "IPinfo.io".into(),
+                        ip: Some("2.2.2.2".into()),
+                        location: Some("JP".into()),
+                        colo: None,
+                        route_tag: "PROXY".into(),
+                        latency_ms: Some(95),
+                        error: None,
+                    },
+                    MultiSourceProbe {
+                        name: "ip.sb".into(),
+                        ip: Some("3.3.3.3".into()),
+                        location: Some("US".into()),
+                        colo: None,
+                        route_tag: "DIRECT".into(),
+                        latency_ms: Some(60),
+                        error: None,
+                    },
+                    MultiSourceProbe {
+                        name: "DNS".into(),
+                        ip: None,
+                        location: None,
+                        colo: Some("NRT".into()),
+                        route_tag: "PROXY".into(),
+                        latency_ms: Some(70),
+                        error: None,
+                    },
+                ];
+                let gen_1 = page.next_multi_source_gen("ip.sb");
+                let gen_2 = page.next_multi_source_gen("ip.sb");
+                assert!(
+                    !page.apply_multi_source_if_current(
+                        MultiSourceProbe {
+                            name: "ip.sb".into(),
+                            ip: Some("9.9.9.9".into()),
+                            route_tag: "DIRECT".into(),
+                            latency_ms: Some(12),
+                            ..MultiSourceProbe::default()
+                        },
+                        gen_1,
+                    ),
+                    "stale generation must be rejected"
+                );
+                assert!(page.apply_multi_source_if_current(
+                    MultiSourceProbe {
+                        name: "ip.sb".into(),
+                        ip: Some("4.4.4.4".into()),
+                        location: Some("HK".into()),
+                        route_tag: "PROXY".into(),
+                        latency_ms: Some(42),
+                        ..MultiSourceProbe::default()
+                    },
+                    gen_2,
+                ));
+                assert_eq!(page.multi_sources.len(), 4);
+                assert_eq!(page.multi_sources[0].ip.as_deref(), Some("1.1.1.1"));
+                assert_eq!(page.multi_sources[1].ip.as_deref(), Some("2.2.2.2"));
+                assert_eq!(page.multi_sources[2].name, "ip.sb");
+                assert_eq!(page.multi_sources[2].ip.as_deref(), Some("4.4.4.4"));
+                assert_eq!(page.multi_sources[2].location.as_deref(), Some("HK"));
+                assert_eq!(page.multi_sources[3].colo.as_deref(), Some("NRT"));
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+
+        // Clicking refresh on card 2 (ip.sb) runs only that single source (offline error when core stopped).
+        let refresh_ipsb = cx
+            .debug_bounds("test-multi-source-refresh-2")
+            .expect("ip.sb per-card refresh button must mount");
+        cx.simulate_click(refresh_ipsb.center(), Modifiers::default());
+        cx.run_until_parked();
+
+        cx.read_entity(&test_page, |page, _| {
+            assert_eq!(page.multi_sources.len(), 4);
+            assert_eq!(page.multi_sources[0].ip.as_deref(), Some("1.1.1.1"));
+            assert_eq!(page.multi_sources[1].ip.as_deref(), Some("2.2.2.2"));
+            assert_eq!(page.multi_sources[2].name, "ip.sb");
+            assert_eq!(
+                page.multi_sources[2].error.as_deref(),
+                Some(ERROR_PROXY_UNAVAILABLE)
+            );
+            assert_eq!(page.multi_sources[3].colo.as_deref(), Some("NRT"));
+        });
     }
 }

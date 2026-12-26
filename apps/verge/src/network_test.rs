@@ -32,12 +32,57 @@ pub struct CloudflareTrace {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LocalNetworkInterface {
+    pub name: String,
+    pub wifi_ssid: Option<String>,
+    pub lan_ipv4: Option<String>,
+    pub local_ipv6: Option<String>,
+    pub dns_servers: Vec<String>,
+    pub is_primary: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LocalNetworkSnapshot {
     pub interface_name: Option<String>,
     pub wifi_ssid: Option<String>,
     pub lan_ipv4: Option<String>,
     pub local_ipv6: Option<String>,
     pub dns_servers: Vec<String>,
+    pub interfaces: Vec<LocalNetworkInterface>,
+}
+
+impl LocalNetworkSnapshot {
+    pub fn resolve_interface(&self, selected: Option<&str>) -> Option<LocalNetworkInterface> {
+        if !self.interfaces.is_empty() {
+            if let Some(name) = selected.map(str::trim).filter(|value| !value.is_empty())
+                && let Some(found) = self.interfaces.iter().find(|iface| iface.name == name)
+            {
+                return Some(found.clone());
+            }
+            return self
+                .interfaces
+                .iter()
+                .find(|iface| iface.is_primary)
+                .or_else(|| self.interfaces.first())
+                .cloned();
+        }
+        if self.interface_name.is_some()
+            || self.wifi_ssid.is_some()
+            || self.lan_ipv4.is_some()
+            || self.local_ipv6.is_some()
+            || !self.dns_servers.is_empty()
+        {
+            return Some(LocalNetworkInterface {
+                name: self.interface_name.clone().unwrap_or_default(),
+                wifi_ssid: self.wifi_ssid.clone(),
+                lan_ipv4: self.lan_ipv4.clone(),
+                local_ipv6: self.local_ipv6.clone(),
+                dns_servers: self.dns_servers.clone(),
+                is_primary: true,
+            });
+        }
+        None
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -896,20 +941,20 @@ fn client_for_verge_proxy(
     build_proxy_client(proxy_url, PROBE_TIMEOUT)
 }
 
-pub fn probe_multi_source(
+pub const MULTI_SOURCE_NAMES: [&str; 4] = ["Cloudflare", "IPinfo.io", "ip.sb", "DNS"];
+
+pub fn probe_single_multi_source(
+    source_name: &str,
     proxy_url: Option<&str>,
     core_running: bool,
     rules: &[RuleEntry],
     proxies: &ProxySnapshot,
     mode: Option<RunMode>,
-) -> Vec<MultiSourceProbe> {
-    let cf_route = classify_route(rules, proxies, mode, "www.cloudflare.com");
-    let ipinfo_route = classify_route(rules, proxies, mode, "ipinfo.io");
-    let dns_route = classify_route(rules, proxies, mode, "cloudflare-dns.com");
-
-    std::thread::scope(|scope| {
-        let cf_handle = scope.spawn(|| {
-            let route_tag = route_tag_for(cf_route.route_kind);
+) -> MultiSourceProbe {
+    match source_name {
+        "Cloudflare" => {
+            let route = classify_route(rules, proxies, mode, "www.cloudflare.com");
+            let route_tag = route_tag_for(route.route_kind);
             let client = match client_for_verge_proxy(proxy_url, core_running) {
                 Ok(client) => client,
                 Err(error) => {
@@ -941,10 +986,10 @@ pub fn probe_multi_source(
                     ..MultiSourceProbe::default()
                 },
             }
-        });
-
-        let ipinfo_handle = scope.spawn(|| {
-            let route_tag = route_tag_for(ipinfo_route.route_kind);
+        }
+        "IPinfo.io" => {
+            let route = classify_route(rules, proxies, mode, "ipinfo.io");
+            let route_tag = route_tag_for(route.route_kind);
             let client = match client_for_verge_proxy(proxy_url, core_running) {
                 Ok(client) => client,
                 Err(error) => {
@@ -981,10 +1026,50 @@ pub fn probe_multi_source(
                     ..MultiSourceProbe::default()
                 },
             }
-        });
-
-        let dns_handle = scope.spawn(|| {
-            let route_tag = route_tag_for(dns_route.route_kind);
+        }
+        "ip.sb" => {
+            let route = classify_route(rules, proxies, mode, "api.ip.sb");
+            let route_tag = route_tag_for(route.route_kind);
+            let client = match client_for_verge_proxy(proxy_url, core_running) {
+                Ok(client) => client,
+                Err(error) => {
+                    return MultiSourceProbe {
+                        name: "ip.sb".into(),
+                        route_tag,
+                        error: Some(error),
+                        ..MultiSourceProbe::default()
+                    };
+                }
+            };
+            match fetch_text(&client, "https://api.ip.sb/geoip") {
+                Ok((body, rtt)) => match parse_ipsb_json(&body) {
+                    Ok(info) => MultiSourceProbe {
+                        name: "ip.sb".into(),
+                        ip: Some(info.ip),
+                        location: info.country_code,
+                        colo: None,
+                        route_tag,
+                        latency_ms: Some(rtt),
+                        error: None,
+                    },
+                    Err(error) => MultiSourceProbe {
+                        name: "ip.sb".into(),
+                        route_tag,
+                        error: Some(error),
+                        ..MultiSourceProbe::default()
+                    },
+                },
+                Err(error) => MultiSourceProbe {
+                    name: "ip.sb".into(),
+                    route_tag,
+                    error: Some(error),
+                    ..MultiSourceProbe::default()
+                },
+            }
+        }
+        "DNS" => {
+            let route = classify_route(rules, proxies, mode, "cloudflare-dns.com");
+            let route_tag = route_tag_for(route.route_kind);
             let client = match client_for_verge_proxy(proxy_url, core_running) {
                 Ok(client) => client,
                 Err(error) => {
@@ -1016,28 +1101,45 @@ pub fn probe_multi_source(
                     ..MultiSourceProbe::default()
                 },
             }
-        });
+        }
+        other => MultiSourceProbe {
+            name: other.to_owned(),
+            route_tag: "RULE".into(),
+            error: Some("Unknown source".into()),
+            ..MultiSourceProbe::default()
+        },
+    }
+}
 
-        vec![
-            cf_handle.join().unwrap_or_else(|_| MultiSourceProbe {
-                name: "Cloudflare".into(),
-                route_tag: "RULE".into(),
-                error: Some("Probe failed".into()),
-                ..MultiSourceProbe::default()
-            }),
-            ipinfo_handle.join().unwrap_or_else(|_| MultiSourceProbe {
-                name: "IPinfo.io".into(),
-                route_tag: "RULE".into(),
-                error: Some("Probe failed".into()),
-                ..MultiSourceProbe::default()
-            }),
-            dns_handle.join().unwrap_or_else(|_| MultiSourceProbe {
-                name: "DNS".into(),
-                route_tag: "RULE".into(),
-                error: Some("Probe failed".into()),
-                ..MultiSourceProbe::default()
-            }),
-        ]
+pub fn probe_multi_source(
+    proxy_url: Option<&str>,
+    core_running: bool,
+    rules: &[RuleEntry],
+    proxies: &ProxySnapshot,
+    mode: Option<RunMode>,
+) -> Vec<MultiSourceProbe> {
+    std::thread::scope(|scope| {
+        let handles: Vec<(&'static str, _)> = MULTI_SOURCE_NAMES
+            .iter()
+            .map(|&name| {
+                let handle = scope.spawn(move || {
+                    probe_single_multi_source(name, proxy_url, core_running, rules, proxies, mode)
+                });
+                (name, handle)
+            })
+            .collect();
+
+        handles
+            .into_iter()
+            .map(|(name, handle)| {
+                handle.join().unwrap_or_else(|_| MultiSourceProbe {
+                    name: name.into(),
+                    route_tag: "RULE".into(),
+                    error: Some("Probe failed".into()),
+                    ..MultiSourceProbe::default()
+                })
+            })
+            .collect()
     })
 }
 
@@ -1456,26 +1558,186 @@ pub fn parse_ifconfig_interface_ips(output: &str) -> (Option<Ipv4Addr>, Option<I
     )
 }
 
-#[cfg(target_os = "macos")]
-fn detect_interface_ips_macos(interface: &str) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
-    if interface.is_empty()
-        || interface.starts_with('-')
-        || !interface
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-    {
-        return (None, None);
+fn flush_ifconfig_interface(
+    name: Option<String>,
+    flags_raw: &str,
+    body: &str,
+    out: &mut Vec<(String, Option<Ipv4Addr>, Option<Ipv6Addr>)>,
+) {
+    let Some(name) = name else {
+        return;
+    };
+    if name.is_empty() || name == "lo" || name == "lo0" {
+        return;
     }
-    let Ok(output) = std::process::Command::new("/sbin/ifconfig")
-        .arg(interface)
-        .output()
-    else {
-        return (None, None);
+    let flags: Vec<&str> = flags_raw.split(',').map(str::trim).collect();
+    let is_up = flags.iter().any(|flag| flag.eq_ignore_ascii_case("UP"));
+    let is_loopback = flags
+        .iter()
+        .any(|flag| flag.eq_ignore_ascii_case("LOOPBACK"));
+    if !is_up || is_loopback {
+        return;
+    }
+    let is_inactive = body
+        .lines()
+        .any(|line| line.trim().eq_ignore_ascii_case("status: inactive"));
+    if is_inactive {
+        return;
+    }
+    let (v4, v6) = parse_ifconfig_interface_ips(body);
+    if v4.is_some() || v6.is_some() {
+        out.push((name, v4, v6));
+    }
+}
+
+pub fn parse_ifconfig_all_interfaces(
+    output: &str,
+) -> Vec<(String, Option<Ipv4Addr>, Option<Ipv6Addr>)> {
+    let mut interfaces = Vec::new();
+    let mut current_name: Option<String> = None;
+    let mut current_flags = String::new();
+    let mut current_body = String::new();
+
+    for raw_line in output.lines() {
+        if !raw_line.starts_with(char::is_whitespace)
+            && let Some((name, rest)) = raw_line.split_once(':')
+            && !name.trim().is_empty()
+        {
+            flush_ifconfig_interface(
+                current_name.take(),
+                &current_flags,
+                &current_body,
+                &mut interfaces,
+            );
+            current_name = Some(name.trim().to_owned());
+            current_flags = rest
+                .split_once('<')
+                .and_then(|(_, after)| after.split_once('>'))
+                .map(|(inside, _)| inside.to_owned())
+                .unwrap_or_default();
+            current_body.clear();
+            continue;
+        }
+        if current_name.is_some() {
+            current_body.push_str(raw_line);
+            current_body.push('\n');
+        }
+    }
+    flush_ifconfig_interface(
+        current_name.take(),
+        &current_flags,
+        &current_body,
+        &mut interfaces,
+    );
+    interfaces
+}
+
+pub fn parse_linux_ip_addr_output(
+    output: &str,
+) -> Vec<(String, Option<Ipv4Addr>, Option<Ipv6Addr>)> {
+    struct Acc {
+        name: String,
+        ipv4_private: Option<Ipv4Addr>,
+        ipv4_fallback: Option<Ipv4Addr>,
+        ipv6_preferred: Option<Ipv6Addr>,
+        ipv6_deprecated: Option<Ipv6Addr>,
+    }
+
+    let mut entries: Vec<Acc> = Vec::new();
+    for raw_line in output.lines() {
+        let mut tokens = raw_line.split_whitespace();
+        let Some(_index) = tokens.next() else {
+            continue;
+        };
+        let Some(raw_name) = tokens.next() else {
+            continue;
+        };
+        let name = raw_name.split('@').next().unwrap_or(raw_name).trim();
+        if name.is_empty() || name == "lo" {
+            continue;
+        }
+        let Some(family) = tokens.next() else {
+            continue;
+        };
+        let Some(cidr) = tokens.next() else {
+            continue;
+        };
+        let addr_part = cidr.split('/').next().unwrap_or("");
+        let pos = match entries.iter().position(|entry| entry.name == name) {
+            Some(index) => index,
+            None => {
+                entries.push(Acc {
+                    name: name.to_owned(),
+                    ipv4_private: None,
+                    ipv4_fallback: None,
+                    ipv6_preferred: None,
+                    ipv6_deprecated: None,
+                });
+                entries.len() - 1
+            }
+        };
+        let acc = &mut entries[pos];
+        match family {
+            "inet" => {
+                if let Ok(ip) = addr_part.parse::<Ipv4Addr>()
+                    && is_usable_local_ipv4(ip)
+                {
+                    if ip.is_private() && acc.ipv4_private.is_none() {
+                        acc.ipv4_private = Some(ip);
+                    } else if acc.ipv4_fallback.is_none() {
+                        acc.ipv4_fallback = Some(ip);
+                    }
+                }
+            }
+            "inet6" => {
+                if let Ok(ip) = addr_part.parse::<Ipv6Addr>()
+                    && is_usable_local_ipv6(ip)
+                {
+                    let is_deprecated = tokens.any(|tok| tok.eq_ignore_ascii_case("deprecated"));
+                    if !is_deprecated && acc.ipv6_preferred.is_none() {
+                        acc.ipv6_preferred = Some(ip);
+                    } else if acc.ipv6_deprecated.is_none() {
+                        acc.ipv6_deprecated = Some(ip);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    entries
+        .into_iter()
+        .filter_map(|acc| {
+            let v4 = acc.ipv4_private.or(acc.ipv4_fallback);
+            let v6 = acc.ipv6_preferred.or(acc.ipv6_deprecated);
+            (v4.is_some() || v6.is_some()).then_some((acc.name, v4, v6))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn detect_all_interfaces_macos() -> Vec<(String, Option<Ipv4Addr>, Option<Ipv6Addr>)> {
+    let Ok(output) = std::process::Command::new("/sbin/ifconfig").output() else {
+        return Vec::new();
     };
     if !output.status.success() {
-        return (None, None);
+        return Vec::new();
     }
-    parse_ifconfig_interface_ips(&String::from_utf8_lossy(&output.stdout))
+    parse_ifconfig_all_interfaces(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(target_os = "linux")]
+fn detect_all_interfaces_linux() -> Vec<(String, Option<Ipv4Addr>, Option<Ipv6Addr>)> {
+    let Ok(output) = std::process::Command::new("ip")
+        .args(["-o", "addr", "show", "up"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    parse_linux_ip_addr_output(&String::from_utf8_lossy(&output.stdout))
 }
 
 #[derive(Default)]
@@ -1498,7 +1760,7 @@ fn push_unique_nameserver(servers: &mut Vec<String>, raw_addr: &str) {
     }
 }
 
-pub fn parse_scutil_dns_nameservers(output: &str, primary_interface: Option<&str>) -> Vec<String> {
+fn parse_scutil_resolver_blocks(output: &str) -> Vec<ScutilResolverBlock> {
     let mut blocks: Vec<ScutilResolverBlock> = Vec::new();
     let mut in_scoped_section = false;
     let mut current: Option<ScutilResolverBlock> = None;
@@ -1551,20 +1813,41 @@ pub fn parse_scutil_dns_nameservers(output: &str, primary_interface: Option<&str
     if let Some(block) = current {
         blocks.push(block);
     }
+    blocks
+}
 
-    if let Some(iface) = primary_interface.map(str::trim).filter(|s| !s.is_empty()) {
-        // Prefer a default (non-domain-specific) resolver matching the active physical interface:
-        // check the scoped section first (accurate even when TUN hijacks resolver #1), then main.
-        for scoped_first in [true, false] {
-            if let Some(block) = blocks.iter().find(|b| {
-                b.scoped_section == scoped_first
-                    && !b.has_domain
-                    && !b.nameservers.is_empty()
-                    && b.interface.as_deref() == Some(iface)
-            }) {
-                return block.nameservers.clone();
-            }
+fn find_scutil_dns_for_interface(blocks: &[ScutilResolverBlock], iface: &str) -> Option<Vec<String>> {
+    // Prefer a default (non-domain-specific) resolver matching the interface:
+    // check the scoped section first (accurate even when TUN hijacks resolver #1), then main.
+    for scoped_first in [true, false] {
+        if let Some(block) = blocks.iter().find(|b| {
+            b.scoped_section == scoped_first
+                && !b.has_domain
+                && !b.nameservers.is_empty()
+                && b.interface.as_deref() == Some(iface)
+        }) {
+            return Some(block.nameservers.clone());
         }
+    }
+    None
+}
+
+pub fn parse_scutil_dns_for_interface(output: &str, interface: &str) -> Vec<String> {
+    let iface = interface.trim();
+    if iface.is_empty() {
+        return Vec::new();
+    }
+    let blocks = parse_scutil_resolver_blocks(output);
+    find_scutil_dns_for_interface(&blocks, iface).unwrap_or_default()
+}
+
+pub fn parse_scutil_dns_nameservers(output: &str, primary_interface: Option<&str>) -> Vec<String> {
+    let blocks = parse_scutil_resolver_blocks(output);
+
+    if let Some(iface) = primary_interface.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(servers) = find_scutil_dns_for_interface(&blocks, iface)
+    {
+        return servers;
     }
 
     // Otherwise prefer the first default (non-domain) resolver block in the main section,
@@ -1595,30 +1878,20 @@ pub fn parse_scutil_dns_nameservers(output: &str, primary_interface: Option<&str
 }
 
 #[cfg(target_os = "macos")]
-fn read_scutil_dns_servers_macos(primary_interface: Option<&str>) -> Vec<String> {
+fn read_scutil_dns_raw_macos() -> String {
     let Ok(output) = std::process::Command::new("/usr/sbin/scutil")
         .arg("--dns")
         .output()
     else {
-        return Vec::new();
+        return String::new();
     };
     if !output.status.success() {
-        return Vec::new();
+        return String::new();
     }
-    parse_scutil_dns_nameservers(&String::from_utf8_lossy(&output.stdout), primary_interface)
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
-fn read_system_dns_servers(primary_interface: Option<&str>) -> Vec<String> {
-    #[cfg(target_os = "macos")]
-    {
-        let scutil_servers = read_scutil_dns_servers_macos(primary_interface);
-        if !scutil_servers.is_empty() {
-            return scutil_servers;
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = primary_interface;
-
+fn read_resolv_conf_dns_servers() -> Vec<String> {
     #[cfg(unix)]
     {
         std::fs::read_to_string("/etc/resolv.conf")
@@ -1636,31 +1909,169 @@ pub fn collect_local_network_info() -> LocalNetworkSnapshot {
 
     let context = MacNetworkContextProvider.current();
     let primary_interface = context.primary_interface.clone();
-    let interface_name = context.primary_interface.or(context.primary_service);
-    let wifi_ssid = context.wifi_ssid;
+    let fallback_service = context.primary_service.clone();
+    let wifi_ssid = context.wifi_ssid.clone();
 
     #[cfg(target_os = "macos")]
-    let (iface_ipv4, iface_ipv6) = primary_interface
-        .as_deref()
-        .map(detect_interface_ips_macos)
-        .unwrap_or((None, None));
-    #[cfg(not(target_os = "macos"))]
-    let (iface_ipv4, iface_ipv6): (Option<Ipv4Addr>, Option<Ipv6Addr>) = (None, None);
+    let (raw_interfaces, scutil_raw) = (detect_all_interfaces_macos(), read_scutil_dns_raw_macos());
+    #[cfg(target_os = "linux")]
+    let raw_interfaces = detect_all_interfaces_linux();
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let raw_interfaces: Vec<(String, Option<Ipv4Addr>, Option<Ipv6Addr>)> = Vec::new();
 
-    let lan_ipv4 = iface_ipv4
-        .or_else(detect_local_ipv4)
-        .map(|ip| ip.to_string());
-    let local_ipv6 = iface_ipv6
-        .or_else(detect_local_ipv6)
-        .map(|ip| ip.to_string());
-    let dns_servers = read_system_dns_servers(primary_interface.as_deref());
+    let resolv_dns = read_resolv_conf_dns_servers();
+    let fallback_v4 = detect_local_ipv4();
+    let fallback_v6 = detect_local_ipv6();
+
+    let mut interfaces: Vec<LocalNetworkInterface> = raw_interfaces
+        .into_iter()
+        .map(|(name, v4, v6)| {
+            let is_primary = primary_interface.as_deref() == Some(name.as_str());
+            #[cfg(target_os = "macos")]
+            let dns_servers = if is_primary {
+                let servers = parse_scutil_dns_nameservers(&scutil_raw, Some(&name));
+                if servers.is_empty() {
+                    resolv_dns.clone()
+                } else {
+                    servers
+                }
+            } else {
+                parse_scutil_dns_for_interface(&scutil_raw, &name)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let dns_servers = if is_primary {
+                resolv_dns.clone()
+            } else {
+                Vec::new()
+            };
+            LocalNetworkInterface {
+                name,
+                wifi_ssid: if is_primary { wifi_ssid.clone() } else { None },
+                lan_ipv4: v4.map(|ip| ip.to_string()),
+                local_ipv6: v6.map(|ip| ip.to_string()),
+                dns_servers,
+                is_primary,
+            }
+        })
+        .collect();
+
+    if let Some(primary_pos) = interfaces.iter().position(|iface| iface.is_primary) {
+        if primary_pos != 0 {
+            let primary = interfaces.remove(primary_pos);
+            interfaces.insert(0, primary);
+        }
+    } else if let Some(primary_name) = primary_interface.clone() {
+        #[cfg(target_os = "macos")]
+        let primary_dns = {
+            let servers = parse_scutil_dns_nameservers(&scutil_raw, Some(&primary_name));
+            if servers.is_empty() {
+                resolv_dns.clone()
+            } else {
+                servers
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let primary_dns = resolv_dns.clone();
+
+        interfaces.insert(
+            0,
+            LocalNetworkInterface {
+                name: primary_name,
+                wifi_ssid: wifi_ssid.clone(),
+                lan_ipv4: fallback_v4.map(|ip| ip.to_string()),
+                local_ipv6: fallback_v6.map(|ip| ip.to_string()),
+                dns_servers: primary_dns,
+                is_primary: true,
+            },
+        );
+    } else if !interfaces.is_empty() {
+        let fallback_v4_str = fallback_v4.map(|ip| ip.to_string());
+        let fallback_v6_str = fallback_v6.map(|ip| ip.to_string());
+        let best_pos = interfaces
+            .iter()
+            .position(|iface| {
+                (fallback_v4_str.is_some() && iface.lan_ipv4 == fallback_v4_str)
+                    || (fallback_v6_str.is_some() && iface.local_ipv6 == fallback_v6_str)
+            })
+            .unwrap_or(0);
+        let mut primary = interfaces.remove(best_pos);
+        primary.is_primary = true;
+        if primary.wifi_ssid.is_none() {
+            primary.wifi_ssid = wifi_ssid.clone();
+        }
+        if primary.dns_servers.is_empty() {
+            #[cfg(target_os = "macos")]
+            {
+                let servers = parse_scutil_dns_nameservers(&scutil_raw, Some(&primary.name));
+                primary.dns_servers = if servers.is_empty() {
+                    resolv_dns.clone()
+                } else {
+                    servers
+                };
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                primary.dns_servers = resolv_dns.clone();
+            }
+        }
+        interfaces.insert(0, primary);
+    } else {
+        #[cfg(target_os = "macos")]
+        let default_dns = {
+            let servers = parse_scutil_dns_nameservers(&scutil_raw, None);
+            if servers.is_empty() {
+                resolv_dns
+            } else {
+                servers
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let default_dns = resolv_dns;
+
+        let name = fallback_service.clone().unwrap_or_default();
+        if !name.is_empty()
+            || wifi_ssid.is_some()
+            || fallback_v4.is_some()
+            || fallback_v6.is_some()
+            || !default_dns.is_empty()
+        {
+            interfaces.push(LocalNetworkInterface {
+                name,
+                wifi_ssid: wifi_ssid.clone(),
+                lan_ipv4: fallback_v4.map(|ip| ip.to_string()),
+                local_ipv6: fallback_v6.map(|ip| ip.to_string()),
+                dns_servers: default_dns,
+                is_primary: true,
+            });
+        }
+    }
+
+    let primary = interfaces.first();
+    let interface_name = primary
+        .map(|iface| iface.name.clone())
+        .filter(|name| !name.is_empty())
+        .or(primary_interface)
+        .or(fallback_service);
+    let top_wifi_ssid = primary
+        .and_then(|iface| iface.wifi_ssid.clone())
+        .or(wifi_ssid);
+    let lan_ipv4 = primary
+        .and_then(|iface| iface.lan_ipv4.clone())
+        .or_else(|| fallback_v4.map(|ip| ip.to_string()));
+    let local_ipv6 = primary
+        .and_then(|iface| iface.local_ipv6.clone())
+        .or_else(|| fallback_v6.map(|ip| ip.to_string()));
+    let dns_servers = primary
+        .map(|iface| iface.dns_servers.clone())
+        .unwrap_or_default();
 
     LocalNetworkSnapshot {
         interface_name,
-        wifi_ssid,
+        wifi_ssid: top_wifi_ssid,
         lan_ipv4,
         local_ipv6,
         dns_servers,
+        interfaces,
     }
 }
 
@@ -2203,5 +2614,130 @@ resolver #1
             parse_scutil_dns_nameservers("No DNS configuration available\n", Some("en0"))
                 .is_empty()
         );
+        assert_eq!(
+            parse_scutil_dns_for_interface(sample, "en0"),
+            vec![
+                "192.168.1.1".to_owned(),
+                "1.1.1.1".to_owned(),
+                "2606:4700:4700::1111".to_owned(),
+            ]
+        );
+        assert!(parse_scutil_dns_for_interface(sample, "en5").is_empty());
+    }
+
+    #[test]
+    fn parses_multi_interface_ifconfig_and_linux_ip_addr_outputs() {
+        let mac_sample = r#"
+lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+	inet 127.0.0.1 netmask 0xff000000
+en6: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	inet 192.168.99.10 netmask 0xffffff00
+	status: inactive
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	inet 192.168.1.24 netmask 0xffffff00 broadcast 192.168.1.255
+	inet6 fe80::1%en0 prefixlen 64
+	inet6 240e:390::1 prefixlen 64 autoconf secured
+	status: active
+en1: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	inet 192.168.1.92 netmask 0xffffff00 broadcast 192.168.1.255
+	status: active
+awdl0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	inet6 fe80::40e4:5aff:fe40:f4d3%awdl0 prefixlen 64
+	status: active
+utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380
+	inet 100.64.0.12 --> 100.64.0.12 netmask 0xffffffff
+utun5: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
+	inet 198.18.0.1 --> 198.18.0.1 netmask 0xffff0000
+"#;
+        let parsed = parse_ifconfig_all_interfaces(mac_sample);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].0, "en0");
+        assert_eq!(parsed[0].1, Some(Ipv4Addr::new(192, 168, 1, 24)));
+        assert_eq!(parsed[0].2, Some("240e:390::1".parse::<Ipv6Addr>().unwrap()));
+        assert_eq!(parsed[1].0, "en1");
+        assert_eq!(parsed[1].1, Some(Ipv4Addr::new(192, 168, 1, 92)));
+        assert_eq!(parsed[1].2, None);
+        assert_eq!(parsed[2].0, "utun4");
+        assert_eq!(parsed[2].1, Some(Ipv4Addr::new(100, 64, 0, 12)));
+
+        let linux_sample = r#"
+1: lo    inet 127.0.0.1/8 scope host lo
+2: eth0    inet 192.168.10.5/24 brd 192.168.10.255 scope global dynamic eth0
+2: eth0    inet6 2001:db8::5/64 scope global dynamic
+3: wlan0    inet 10.0.0.8/24 brd 10.0.0.255 scope global wlan0
+4: tun0    inet 198.18.0.1/16 scope global tun0
+"#;
+        let linux_parsed = parse_linux_ip_addr_output(linux_sample);
+        assert_eq!(linux_parsed.len(), 2);
+        assert_eq!(linux_parsed[0].0, "eth0");
+        assert_eq!(linux_parsed[0].1, Some(Ipv4Addr::new(192, 168, 10, 5)));
+        assert_eq!(
+            linux_parsed[0].2,
+            Some("2001:db8::5".parse::<Ipv6Addr>().unwrap())
+        );
+        assert_eq!(linux_parsed[1].0, "wlan0");
+        assert_eq!(linux_parsed[1].1, Some(Ipv4Addr::new(10, 0, 0, 8)));
+
+        let snapshot = LocalNetworkSnapshot {
+            interface_name: Some("en0".into()),
+            lan_ipv4: Some("192.168.1.24".into()),
+            interfaces: vec![
+                LocalNetworkInterface {
+                    name: "en0".into(),
+                    wifi_ssid: Some("Office-5G".into()),
+                    lan_ipv4: Some("192.168.1.24".into()),
+                    local_ipv6: None,
+                    dns_servers: vec!["192.168.1.1".into()],
+                    is_primary: true,
+                },
+                LocalNetworkInterface {
+                    name: "en1".into(),
+                    wifi_ssid: None,
+                    lan_ipv4: Some("192.168.1.92".into()),
+                    local_ipv6: None,
+                    dns_servers: vec!["1.1.1.1".into()],
+                    is_primary: false,
+                },
+            ],
+            ..LocalNetworkSnapshot::default()
+        };
+        assert_eq!(snapshot.resolve_interface(None).unwrap().name, "en0");
+        assert_eq!(snapshot.resolve_interface(Some("en1")).unwrap().name, "en1");
+        assert_eq!(
+            snapshot.resolve_interface(Some("missing")).unwrap().name,
+            "en0"
+        );
+    }
+
+    #[test]
+    fn multi_source_probes_include_four_canonical_sources_and_support_single_source_offline() {
+        let rules = vec![RuleEntry {
+            kind: "DOMAIN-SUFFIX".into(),
+            payload: "ip.sb".into(),
+            proxy: "DIRECT".into(),
+            size: -1,
+        }];
+        let proxies = ProxySnapshot::default();
+        let all = probe_multi_source(None, false, &rules, &proxies, Some(RunMode::Rule));
+        assert_eq!(all.len(), 4);
+        assert_eq!(
+            all.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(),
+            MULTI_SOURCE_NAMES.to_vec()
+        );
+        assert_eq!(all[2].name, "ip.sb");
+        assert_eq!(all[2].route_tag, "DIRECT");
+        assert_eq!(all[2].error.as_deref(), Some(ERROR_PROXY_UNAVAILABLE));
+
+        let single = probe_single_multi_source(
+            "ip.sb",
+            None,
+            false,
+            &rules,
+            &proxies,
+            Some(RunMode::Rule),
+        );
+        assert_eq!(single.name, "ip.sb");
+        assert_eq!(single.route_tag, "DIRECT");
+        assert_eq!(single.error.as_deref(), Some(ERROR_PROXY_UNAVAILABLE));
     }
 }
