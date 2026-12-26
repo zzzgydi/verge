@@ -42,8 +42,6 @@ use crate::ui::{CoreStatus, Page, UiAction};
 use crate::view::MainView;
 
 const TEST_NARROW_BREAKPOINT: f32 = 820.0;
-const IP_PROVIDER_BAR_HEIGHT: f32 = 34.0;
-const LOCAL_NETWORK_BAR_HEIGHT: f32 = 34.0;
 const OUTBOUND_BAR_HEIGHT: f32 = 36.0;
 const IPV4_ROW_HEIGHT: f32 = 96.0;
 const IPV6_ROW_HEIGHT: f32 = 68.0;
@@ -1084,6 +1082,15 @@ impl MainView {
         });
     }
 
+    pub(crate) fn open_route_probe_page(&mut self, cx: &mut Context<Self>) {
+        self.test_page.update(cx, |page, cx| {
+            page.active_tab = TestTab::RouteProbe;
+            page.hovered_site_id = None;
+            cx.notify();
+        });
+        self.navigate(Page::Test, cx);
+    }
+
     pub(crate) fn jump_to_route_probe_for_site(
         &mut self,
         raw_target: &str,
@@ -1685,6 +1692,9 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
     let snapshot = view.test_page.read(cx);
     let current_tab = snapshot.active_tab;
     let probing = snapshot.is_probing_all();
+    let provider_settings = snapshot.ip_provider.clone();
+    let active_provider_kind = provider_settings.active;
+    let active_provider_text = active_ip_provider_label(&provider_settings, lang);
 
     let tabs = h_flex()
         .id("test-tab-group")
@@ -1751,11 +1761,140 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
         None
     };
 
+    let ip_provider_controls = (current_tab == TestTab::Overview).then(|| {
+        let view_for_menu = cx.entity();
+        let provider_label = tr(lang, "test.ip_provider.label");
+        let provider_subtitle = tr(lang, "test.ip_provider.menu.subtitle");
+        let provider_selector = Button::new("test-ip-provider-selector")
+            .debug_selector(|| "test-ip-provider-selector".into())
+            .small()
+            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+            .px_2p5()
+            .max_w(px(230.))
+            .outline()
+            .dropdown_caret(true)
+            .tooltip(provider_label)
+            .accessibility_label(format!("{provider_label}: {active_provider_text}"))
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(
+                        Icon::new(IconName::Globe)
+                            .size(px(13.))
+                            .flex_shrink_0()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(tr(lang, "test.ip_provider.short_label")),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(1.))
+                            .h(px(10.))
+                            .bg(cx.theme().border),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .whitespace_nowrap()
+                            .font_medium()
+                            .text_color(cx.theme().foreground)
+                            .child(active_provider_text),
+                    ),
+            )
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                menu = menu
+                    .min_w(px(216.))
+                    .item(
+                        PopupMenuItem::element(move |_, cx| {
+                            v_flex()
+                                .debug_selector(|| "test-ip-provider-menu-header".into())
+                                .w_full()
+                                .min_w_0()
+                                .py(px(3.))
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .line_height(px(15.))
+                                        .font_semibold()
+                                        .text_color(cx.theme().foreground)
+                                        .child(provider_label),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .line_height(px(14.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(provider_subtitle),
+                                )
+                        })
+                        .accessibility_label(provider_label)
+                        .disabled(true),
+                    )
+                    .separator();
+                for kind in BUILTIN_IP_PROVIDERS {
+                    let checked = active_provider_kind == kind;
+                    let owner = view_for_menu.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(ip_provider_preset_label(kind, lang))
+                            .checked(checked)
+                            .on_click(move |_, window, cx| {
+                                owner.update(cx, |this, cx| {
+                                    this.select_ip_provider_preset(kind, window, cx);
+                                });
+                            }),
+                    );
+                }
+                let custom_owner = view_for_menu.clone();
+                menu.separator().item(
+                    PopupMenuItem::new(tr(lang, "test.ip_provider.menu.custom"))
+                        .checked(active_provider_kind == IpProviderKind::Custom)
+                        .on_click(move |_, window, cx| {
+                            custom_owner.update(cx, |this, cx| {
+                                this.open_custom_ip_provider_dialog(window, cx);
+                            });
+                        }),
+                )
+            });
+
+        h_flex()
+            .items_center()
+            .gap_1p5()
+            .child(provider_selector)
+            .when(active_provider_kind == IpProviderKind::Custom, |row| {
+                row.child(
+                    Button::new("test-ip-provider-configure")
+                        .debug_selector(|| "test-ip-provider-configure".into())
+                        .small()
+                        .outline()
+                        .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                        .icon(IconName::Settings2)
+                        .tooltip(tr(lang, "test.ip_provider.configure"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_custom_ip_provider_dialog(window, cx);
+                        })),
+                )
+            })
+    });
+
     let retest_btn = if probing {
         Button::new("test-retest-all")
             .debug_selector(|| "test-retest-all".into())
             .small()
             .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+            .px_2p5()
+            .text_size(px(12.))
             .primary()
             .loading(true)
             .label(tr(lang, "test.retesting"))
@@ -1766,6 +1905,8 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
                 .debug_selector(|| "test-retest-all".into())
                 .small()
                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                .px_2p5()
+                .text_size(px(12.))
                 .primary()
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.force_test_page_full_probe(cx);
@@ -1784,6 +1925,9 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
     let header = PageHeader::new(tr(lang, "test.title"))
         .title_suffix(tabs)
         .when_some(cache_pill, |header, pill| header.child(pill))
+        .when_some(ip_provider_controls, |header, controls| {
+            header.child(controls)
+        })
         .child(retest_btn);
 
     full_bleed_topbar("test-topbar", hairline)
@@ -1794,6 +1938,7 @@ fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) ->
 fn render_overview_tab(view: &MainView, narrow: bool, cx: &mut Context<MainView>) -> AnyElement {
     v_flex()
         .w_full()
+        .child(render_local_network_section(view, narrow, cx))
         .child(render_ip_outbound_section(view, narrow, cx))
         .child(render_multi_source_strip(view, narrow, cx))
         .child(render_sites_section(view, narrow, cx))
@@ -1855,15 +2000,10 @@ fn render_ip_outbound_section(
     let lang = view.lang();
     let hairline = cx.theme().border;
     let state = view.test_page.read(cx);
-    let local_network = state.local_network.clone();
-    let local_network_loading = state.local_network_loading;
     let direct = state.direct_outbound.clone();
     let proxy = state.proxy_outbound.clone();
     let direct_probing = state.direct_probing;
     let proxy_probing = state.proxy_probing;
-    let provider_settings = state.ip_provider.clone();
-    let active_provider_kind = provider_settings.active;
-    let active_provider_text = active_ip_provider_label(&provider_settings, lang);
     let active_node = active_proxy_node_label(&view.state.proxies, view.state.mode);
     let tun_enabled = view
         .state
@@ -1975,86 +2115,6 @@ fn render_ip_outbound_section(
             cx,
         ));
 
-    let view_for_menu = cx.entity();
-    let provider_selector = Button::new("test-ip-provider-selector")
-        .debug_selector(|| "test-ip-provider-selector".into())
-        .xsmall()
-        .h(px(22.))
-        .max_w(px(220.))
-        .outline()
-        .dropdown_caret(true)
-        .label(active_provider_text)
-        .dropdown_menu(move |mut menu, _, _| {
-            for kind in BUILTIN_IP_PROVIDERS {
-                let checked = active_provider_kind == kind;
-                let owner = view_for_menu.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(ip_provider_preset_label(kind, lang))
-                        .checked(checked)
-                        .on_click(move |_, window, cx| {
-                            owner.update(cx, |this, cx| {
-                                this.select_ip_provider_preset(kind, window, cx);
-                            });
-                        }),
-                );
-            }
-            let custom_owner = view_for_menu.clone();
-            menu.separator().item(
-                PopupMenuItem::new(tr(lang, "test.ip_provider.menu.custom"))
-                    .checked(active_provider_kind == IpProviderKind::Custom)
-                    .on_click(move |_, window, cx| {
-                        custom_owner.update(cx, |this, cx| {
-                            this.open_custom_ip_provider_dialog(window, cx);
-                        });
-                    }),
-            )
-        });
-
-    let provider_bar = h_flex()
-        .debug_selector(|| "test-ip-provider-bar".into())
-        .w_full()
-        .h(px(IP_PROVIDER_BAR_HEIGHT))
-        .px(px(metrics::PAGE_INSET))
-        .bg(cx.theme().background)
-        .border_b_1()
-        .border_color(hairline)
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .overflow_hidden()
-        .child(
-            div()
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .text_size(px(11.5))
-                .line_height(px(16.))
-                .font_medium()
-                .text_color(cx.theme().muted_foreground)
-                .child(tr(lang, "test.ip_provider.label")),
-        )
-        .child(
-            h_flex()
-                .min_w_0()
-                .items_center()
-                .gap_1p5()
-                .child(provider_selector)
-                .when(active_provider_kind == IpProviderKind::Custom, |row| {
-                    row.child(
-                        Button::new("test-ip-provider-configure")
-                            .debug_selector(|| "test-ip-provider-configure".into())
-                            .xsmall()
-                            .outline()
-                            .w(px(22.))
-                            .h(px(22.))
-                            .icon(IconName::Settings2)
-                            .tooltip(tr(lang, "test.ip_provider.configure"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_custom_ip_provider_dialog(window, cx);
-                            })),
-                    )
-                }),
-        );
-
     let columns: AnyElement = if narrow {
         v_flex()
             .w_full()
@@ -2070,21 +2130,11 @@ fn render_ip_outbound_section(
             .into_any_element()
     };
 
-    let local_network_strip = render_local_network_strip(
-        local_network.as_ref(),
-        local_network_loading,
-        narrow,
-        lang,
-        cx,
-    );
-
     v_flex()
         .debug_selector(|| "test-outbound-section".into())
         .w_full()
         .border_b_1()
         .border_color(hairline)
-        .child(provider_bar)
-        .child(local_network_strip)
         .child(columns)
         .into_any_element()
 }
@@ -2111,19 +2161,35 @@ fn format_local_network_interface(snapshot: &LocalNetworkSnapshot) -> Option<Str
     }
 }
 
-fn format_local_dns_summary(servers: &[String]) -> (String, Option<String>) {
-    if servers.is_empty() {
-        return ("—".to_owned(), None);
-    }
-    if servers.len() <= 2 {
-        return (servers.join(", "), None);
-    }
-    let shown = servers[..2].join(", ");
-    let extra = servers.len() - 2;
-    (format!("{shown} (+{extra})"), Some(servers.join(", ")))
+fn normalize_local_dns_servers(servers: &[String]) -> Vec<String> {
+    servers
+        .iter()
+        .map(|server| server.trim())
+        .filter(|server| !server.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
 }
 
-fn render_local_network_strip(
+fn render_local_network_section(
+    view: &MainView,
+    narrow: bool,
+    cx: &mut Context<MainView>,
+) -> AnyElement {
+    let lang = view.lang();
+    let state = view.test_page.read(cx);
+    let local_network = state.local_network.clone();
+    let local_network_loading = state.local_network_loading;
+    render_local_network_card(
+        local_network.as_ref(),
+        local_network_loading,
+        narrow,
+        lang,
+        cx,
+    )
+    .into_any_element()
+}
+
+fn render_local_network_card(
     snapshot: Option<&LocalNetworkSnapshot>,
     loading: bool,
     narrow: bool,
@@ -2132,109 +2198,117 @@ fn render_local_network_strip(
 ) -> Div {
     let dark = cx.theme().is_dark();
     let hairline = cx.theme().border;
+    let soft_border = cx.theme().border.opacity(if dark { 0.5 } else { 0.65 });
     let mono = cx.theme().mono_font_family.clone();
 
-    let label = div()
-        .debug_selector(|| "test-local-network-label".into())
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .text_size(px(11.5))
-        .line_height(px(16.))
-        .font_medium()
-        .text_color(cx.theme().muted_foreground)
-        .child(tr(lang, "test.local_net.label"));
+    let iface_badge = snapshot.and_then(format_local_network_interface);
+    let header_bar = section_bar(cx)
+        .debug_selector(|| "test-local-network-header-bar".into())
+        .h(px(OUTBOUND_BAR_HEIGHT))
+        .py(px(0.))
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .debug_selector(|| "test-local-network-accent".into())
+                        .flex_shrink_0()
+                        .w(px(3.))
+                        .h(px(14.))
+                        .rounded_full()
+                        .bg(cx.theme().primary),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "test-local-network-label".into())
+                        .whitespace_nowrap()
+                        .font_semibold()
+                        .text_color(cx.theme().foreground)
+                        .child(tr(lang, "test.local_net.label")),
+                ),
+        )
+        .when_some(iface_badge, |bar, badge| {
+            bar.child(
+                neutral_pill(badge, cx)
+                    .min_w_0()
+                    .whitespace_nowrap()
+                    .text_color(cx.theme().foreground),
+            )
+        });
 
-    let item_key = |text: &'static str| {
+    let col_label = |text: &'static str| {
         div()
             .flex_shrink_0()
             .whitespace_nowrap()
             .text_size(px(11.))
             .line_height(px(16.))
+            .font_semibold()
             .text_color(cx.theme().muted_foreground)
             .child(text)
     };
-    let divider = || {
-        div()
-            .flex_shrink_0()
-            .w(px(1.))
-            .h(px(12.))
-            .bg(cx.theme().border.opacity(if dark { 0.7 } else { 0.85 }))
-    };
 
-    let mut items = h_flex()
-        .min_w_0()
-        .items_center()
-        .when(!narrow, |row| row.gap(px(10.)).overflow_hidden())
-        .when(narrow, |row| row.flex_wrap().gap_x(px(12.)).gap_y(px(4.)));
+    let wifi_ssid = snapshot
+        .and_then(|s| s.wifi_ssid.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let iface_name = snapshot
+        .and_then(|s| s.interface_name.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
 
-    let mut has_prev = false;
-    if let Some(iface_label) = snapshot.and_then(format_local_network_interface) {
-        items = items.child(
-            h_flex()
-                .debug_selector(|| "test-local-net-interface".into())
-                .flex_shrink_0()
-                .items_center()
-                .gap_1p5()
-                .child(item_key(tr(lang, "test.local_net.interface")))
-                .child(
-                    neutral_pill(iface_label, cx)
-                        .max_w(px(170.))
-                        .text_color(cx.theme().foreground),
-                ),
-        );
-        has_prev = true;
-    }
-
-    if has_prev && !narrow {
-        items = items.child(divider());
-    }
-    let ipv4_value: AnyElement = match snapshot.and_then(|s| s.lan_ipv4.as_deref()) {
-        Some(ip) => {
-            let ip_display = ip.to_owned();
-            let ip_copy = ip.to_owned();
-            Button::new("test-local-net-copy-v4")
-                .debug_selector(|| "test-local-net-copy-v4".into())
-                .xsmall()
-                .ghost()
-                .h(px(22.))
-                .px(px(5.))
-                .rounded(px(5.))
-                .tooltip(tr(lang, "common.copy"))
-                .accessibility_label(format!("{} {ip}", tr(lang, "common.copy")))
-                .on_click(move |_, window, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(ip_copy.clone()));
-                    window.push_notification(Notification::success(tr(lang, "common.copied")), cx);
-                })
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .whitespace_nowrap()
-                                .font_family(mono.clone())
-                                .font_features(appearance::tabular_nums())
-                                .text_size(px(11.5))
-                                .line_height(px(16.))
-                                .font_medium()
-                                .text_color(cx.theme().foreground)
-                                .child(ip_display),
-                        )
-                        .child(
-                            Icon::new(IconName::Copy)
-                                .size(px(11.))
-                                .flex_shrink_0()
-                                .text_color(cx.theme().muted_foreground.opacity(0.75)),
-                        ),
-                )
-                .into_any_element()
-        }
-        None => div()
-            .debug_selector(|| "test-local-net-v4-empty".into())
-            .whitespace_nowrap()
+    let interface_value: AnyElement = match (wifi_ssid, iface_name) {
+        (Some(ssid), Some(iface)) if !ssid.eq_ignore_ascii_case(iface) => v_flex()
+            .w_full()
+            .min_w_0()
+            .gap(px(2.))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(px(13.))
+                    .line_height(px(18.))
+                    .font_semibold()
+                    .text_color(cx.theme().foreground)
+                    .child(ssid.to_owned()),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .font_family(mono.clone())
+                    .text_size(px(11.5))
+                    .line_height(px(16.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(iface.to_owned()),
+            )
+            .into_any_element(),
+        (Some(ssid), _) => div()
+            .w_full()
+            .min_w_0()
+            .whitespace_normal()
+            .text_size(px(13.))
+            .line_height(px(18.))
+            .font_semibold()
+            .text_color(cx.theme().foreground)
+            .child(ssid.to_owned())
+            .into_any_element(),
+        (None, Some(iface)) => div()
+            .w_full()
+            .min_w_0()
             .font_family(mono.clone())
-            .text_size(px(11.5))
-            .line_height(px(16.))
+            .text_size(px(13.))
+            .line_height(px(18.))
+            .font_semibold()
+            .text_color(cx.theme().foreground)
+            .child(iface.to_owned())
+            .into_any_element(),
+        (None, None) => div()
+            .text_size(px(12.5))
+            .line_height(px(18.))
             .text_color(cx.theme().muted_foreground.opacity(0.75))
             .child(if loading && snapshot.is_none() {
                 tr(lang, "test.ip.probing")
@@ -2243,159 +2317,311 @@ fn render_local_network_strip(
             })
             .into_any_element(),
     };
-    items = items.child(
-        h_flex()
-            .debug_selector(|| "test-local-net-v4".into())
-            .flex_shrink_0()
-            .items_center()
-            .gap_1()
-            .child(item_key(tr(lang, "test.local_net.lan_ipv4")))
-            .child(ipv4_value),
-    );
 
-    if !narrow {
-        items = items.child(divider());
-    }
-    let ipv6_value: AnyElement = match snapshot.and_then(|s| s.local_ipv6.as_deref()) {
-        Some(ip) => {
-            let ip_display = ip.to_owned();
-            let ip_copy = ip.to_owned();
-            let ip_tip = format!("{} · {ip}", tr(lang, "common.copy"));
-            Button::new("test-local-net-copy-v6")
-                .debug_selector(|| "test-local-net-copy-v6".into())
-                .xsmall()
-                .ghost()
-                .h(px(22.))
-                .px(px(5.))
-                .rounded(px(5.))
-                .tooltip(ip_tip)
-                .accessibility_label(format!("{} {ip}", tr(lang, "common.copy")))
-                .on_click(move |_, window, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(ip_copy.clone()));
-                    window.push_notification(Notification::success(tr(lang, "common.copied")), cx);
-                })
-                .child(
-                    h_flex()
-                        .min_w_0()
-                        .max_w(px(185.))
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .whitespace_nowrap()
-                                .font_family(mono.clone())
-                                .font_features(appearance::tabular_nums())
-                                .text_size(px(11.5))
-                                .line_height(px(16.))
-                                .font_medium()
-                                .text_color(cx.theme().foreground)
-                                .child(ip_display),
-                        )
-                        .child(
-                            Icon::new(IconName::Copy)
-                                .size(px(11.))
-                                .flex_shrink_0()
-                                .text_color(cx.theme().muted_foreground.opacity(0.75)),
-                        ),
-                )
-                .into_any_element()
-        }
+    let col_interface = v_flex()
+        .debug_selector(|| "test-local-net-interface".into())
+        .min_w_0()
+        .gap(px(5.))
+        .child(
+            h_flex()
+                .w_full()
+                .h(px(20.))
+                .items_center()
+                .child(col_label(tr(lang, "test.local_net.interface"))),
+        )
+        .child(interface_value);
+
+    let ipv4_opt = snapshot.and_then(|s| s.lan_ipv4.as_deref());
+    let ipv4_copy_btn = ipv4_opt.map(|ip| {
+        let ip_copy = ip.to_owned();
+        Button::new("test-local-net-copy-v4")
+            .debug_selector(|| "test-local-net-copy-v4".into())
+            .xsmall()
+            .ghost()
+            .h(px(20.))
+            .w(px(20.))
+            .p_0()
+            .flex_shrink_0()
+            .rounded(px(5.))
+            .icon(Icon::new(IconName::Copy).size(px(11.5)))
+            .text_color(cx.theme().muted_foreground)
+            .tooltip(tr(lang, "common.copy"))
+            .accessibility_label(format!("{} {ip}", tr(lang, "common.copy")))
+            .on_click(move |_, window, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(ip_copy.clone()));
+                window.push_notification(Notification::success(tr(lang, "common.copied")), cx);
+            })
+    });
+    let ipv4_value: AnyElement = match ipv4_opt {
+        Some(ip) => div()
+            .w_full()
+            .min_w_0()
+            .whitespace_nowrap()
+            .font_family(mono.clone())
+            .font_features(appearance::tabular_nums())
+            .text_size(px(13.))
+            .line_height(px(18.))
+            .font_semibold()
+            .text_color(cx.theme().foreground)
+            .child(ip.to_owned())
+            .into_any_element(),
+        None => div()
+            .debug_selector(|| "test-local-net-v4-empty".into())
+            .whitespace_nowrap()
+            .font_family(mono.clone())
+            .text_size(px(12.5))
+            .line_height(px(18.))
+            .text_color(cx.theme().muted_foreground.opacity(0.75))
+            .child(if loading && snapshot.is_none() {
+                tr(lang, "test.ip.probing")
+            } else {
+                "—"
+            })
+            .into_any_element(),
+    };
+    let col_ipv4 = v_flex()
+        .debug_selector(|| "test-local-net-v4".into())
+        .min_w_0()
+        .gap(px(5.))
+        .child(
+            h_flex()
+                .w_full()
+                .h(px(20.))
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .child(col_label(tr(lang, "test.local_net.lan_ipv4")))
+                .when_some(ipv4_copy_btn, |row, btn| row.child(btn)),
+        )
+        .child(ipv4_value);
+
+    let ipv6_opt = snapshot.and_then(|s| s.local_ipv6.as_deref());
+    let ipv6_copy_btn = ipv6_opt.map(|ip| {
+        let ip_copy = ip.to_owned();
+        Button::new("test-local-net-copy-v6")
+            .debug_selector(|| "test-local-net-copy-v6".into())
+            .xsmall()
+            .ghost()
+            .h(px(20.))
+            .w(px(20.))
+            .p_0()
+            .flex_shrink_0()
+            .rounded(px(5.))
+            .icon(Icon::new(IconName::Copy).size(px(11.5)))
+            .text_color(cx.theme().muted_foreground)
+            .tooltip(tr(lang, "common.copy"))
+            .accessibility_label(format!("{} {ip}", tr(lang, "common.copy")))
+            .on_click(move |_, window, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(ip_copy.clone()));
+                window.push_notification(Notification::success(tr(lang, "common.copied")), cx);
+            })
+    });
+    let ipv6_value: AnyElement = match ipv6_opt {
+        Some(ip) => div()
+            .debug_selector(|| "test-local-net-v6-value".into())
+            .w_full()
+            .min_w_0()
+            .whitespace_normal()
+            .font_family(mono.clone())
+            .font_features(appearance::tabular_nums())
+            .text_size(px(12.5))
+            .line_height(px(18.))
+            .font_semibold()
+            .text_color(cx.theme().foreground)
+            .child(ip.to_owned())
+            .into_any_element(),
         None if loading && snapshot.is_none() => div()
             .whitespace_nowrap()
-            .text_size(px(11.5))
-            .line_height(px(16.))
+            .text_size(px(12.5))
+            .line_height(px(18.))
             .text_color(cx.theme().muted_foreground.opacity(0.75))
             .child("—")
             .into_any_element(),
-        None => div()
-            .debug_selector(|| "test-local-net-ipv6-none".into())
-            .flex_shrink_0()
-            .whitespace_nowrap()
-            .px(px(6.))
-            .py(px(1.))
-            .rounded(px(5.))
-            .bg(cx.theme().muted)
-            .text_size(px(10.5))
-            .line_height(px(15.))
-            .font_medium()
-            .text_color(cx.theme().muted_foreground)
-            .child(tr(lang, "test.local_net.none"))
+        None => h_flex()
+            .items_center()
+            .child(
+                div()
+                    .debug_selector(|| "test-local-net-ipv6-none".into())
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(7.))
+                    .py(px(1.5))
+                    .rounded(px(5.))
+                    .bg(cx.theme().muted)
+                    .text_size(px(11.))
+                    .line_height(px(15.))
+                    .font_medium()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr(lang, "test.local_net.none")),
+            )
             .into_any_element(),
     };
-    items = items.child(
-        h_flex()
-            .debug_selector(|| "test-local-net-v6".into())
-            .min_w_0()
-            .flex_shrink_0()
-            .items_center()
-            .gap_1()
-            .child(item_key(tr(lang, "test.local_net.ipv6")))
-            .child(ipv6_value),
-    );
+    let col_ipv6 = v_flex()
+        .debug_selector(|| "test-local-net-v6".into())
+        .min_w_0()
+        .gap(px(5.))
+        .child(
+            h_flex()
+                .w_full()
+                .h(px(20.))
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .child(col_label(tr(lang, "test.local_net.ipv6")))
+                .when_some(ipv6_copy_btn, |row, btn| row.child(btn)),
+        )
+        .child(ipv6_value);
 
-    if !narrow {
-        items = items.child(divider());
-    }
-    let (dns_text, dns_tip) = match snapshot {
-        Some(snap) => format_local_dns_summary(&snap.dns_servers),
-        None => ("—".to_owned(), None),
-    };
-    let dns_has_values = snapshot.is_some_and(|snap| !snap.dns_servers.is_empty());
-    let dns_el = div()
+    let dns_servers = snapshot
+        .map(|snap| normalize_local_dns_servers(&snap.dns_servers))
+        .unwrap_or_default();
+    let dns_value = v_flex()
         .id("test-local-net-dns-value")
         .debug_selector(|| "test-local-net-dns-value".into())
+        .w_full()
         .min_w_0()
-        .truncate()
-        .whitespace_nowrap()
-        .font_family(mono)
-        .font_features(appearance::tabular_nums())
-        .text_size(px(11.5))
-        .line_height(px(16.))
-        .when(dns_has_values, |el| {
-            el.font_medium().text_color(cx.theme().foreground)
+        .gap(px(2.))
+        .when(!dns_servers.is_empty(), |list| {
+            list.children(dns_servers.iter().map(|server| {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .font_family(mono.clone())
+                    .font_features(appearance::tabular_nums())
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .font_medium()
+                    .text_color(cx.theme().foreground)
+                    .child(server.clone())
+            }))
         })
-        .when(!dns_has_values, |el| {
-            el.text_color(cx.theme().muted_foreground.opacity(0.75))
-        })
-        .when_some(dns_tip, |el, tip| {
-            el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-        })
-        .child(dns_text);
-    items = items.child(
-        h_flex()
-            .debug_selector(|| "test-local-net-dns".into())
-            .min_w_0()
-            .items_center()
-            .gap_1p5()
-            .child(item_key(tr(lang, "test.local_net.dns")))
-            .child(dns_el),
-    );
+        .when(dns_servers.is_empty(), |list| {
+            list.child(
+                div()
+                    .font_family(mono)
+                    .text_size(px(12.5))
+                    .line_height(px(18.))
+                    .text_color(cx.theme().muted_foreground.opacity(0.75))
+                    .child("—"),
+            )
+        });
+    let col_dns = v_flex()
+        .debug_selector(|| "test-local-net-dns".into())
+        .min_w_0()
+        .gap(px(5.))
+        .child(
+            h_flex()
+                .w_full()
+                .h(px(20.))
+                .items_center()
+                .child(col_label(tr(lang, "test.local_net.dns"))),
+        )
+        .child(dns_value);
 
-    h_flex()
+    let grid: AnyElement = if narrow {
+        v_flex()
+            .w_full()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_stretch()
+                    .border_b_1()
+                    .border_color(soft_border)
+                    .child(
+                        col_interface
+                            .flex_1()
+                            .pl(px(metrics::PAGE_INSET))
+                            .pr(px(16.))
+                            .py(px(11.))
+                            .border_r_1()
+                            .border_color(soft_border),
+                    )
+                    .child(
+                        col_ipv4
+                            .flex_1()
+                            .pl(px(16.))
+                            .pr(px(metrics::PAGE_INSET))
+                            .py(px(11.)),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_stretch()
+                    .child(
+                        col_ipv6
+                            .flex_1()
+                            .pl(px(metrics::PAGE_INSET))
+                            .pr(px(16.))
+                            .py(px(11.))
+                            .border_r_1()
+                            .border_color(soft_border),
+                    )
+                    .child(
+                        col_dns
+                            .flex_1()
+                            .pl(px(16.))
+                            .pr(px(metrics::PAGE_INSET))
+                            .py(px(11.)),
+                    ),
+            )
+            .into_any_element()
+    } else {
+        h_flex()
+            .w_full()
+            .items_stretch()
+            .child(
+                col_interface
+                    .flex_basis(px(0.))
+                    .flex_grow(1.0)
+                    .min_w(px(130.))
+                    .pl(px(metrics::PAGE_INSET))
+                    .pr(px(16.))
+                    .py(px(11.))
+                    .border_r_1()
+                    .border_color(soft_border),
+            )
+            .child(
+                col_ipv4
+                    .flex_basis(px(0.))
+                    .flex_grow(1.15)
+                    .min_w(px(155.))
+                    .px(px(16.))
+                    .py(px(11.))
+                    .border_r_1()
+                    .border_color(soft_border),
+            )
+            .child(
+                col_ipv6
+                    .flex_basis(px(0.))
+                    .flex_grow(1.85)
+                    .min_w(px(230.))
+                    .px(px(16.))
+                    .py(px(11.))
+                    .border_r_1()
+                    .border_color(soft_border),
+            )
+            .child(
+                col_dns
+                    .flex_basis(px(0.))
+                    .flex_grow(1.25)
+                    .min_w(px(165.))
+                    .pl(px(16.))
+                    .pr(px(metrics::PAGE_INSET))
+                    .py(px(11.)),
+            )
+            .into_any_element()
+    };
+
+    v_flex()
         .debug_selector(|| "test-local-network-strip".into())
         .w_full()
-        .px(px(metrics::PAGE_INSET))
         .bg(cx.theme().background)
         .border_b_1()
         .border_color(hairline)
-        .items_center()
-        .justify_between()
-        .when(!narrow, |row| {
-            row.h(px(LOCAL_NETWORK_BAR_HEIGHT))
-                .gap_3()
-                .overflow_hidden()
-        })
-        .when(narrow, |row| {
-            row.min_h(px(LOCAL_NETWORK_BAR_HEIGHT))
-                .py(px(6.))
-                .flex_wrap()
-                .gap_x(px(12.))
-                .gap_y(px(6.))
-        })
-        .child(label)
-        .child(items)
+        .child(header_bar)
+        .child(grid)
 }
 
 struct CustomIpProviderDraft {
@@ -4004,11 +4230,18 @@ mod tests {
         });
         cx.run_until_parked();
 
+        let topbar = cx.debug_bounds("test-topbar").unwrap();
+        let provider_selector = cx.debug_bounds("test-ip-provider-selector").unwrap();
+        let retest_btn = cx.debug_bounds("test-retest-all").unwrap();
         let direct_bar = cx.debug_bounds("test-direct-header-bar").unwrap();
         let proxy_bar = cx.debug_bounds("test-proxy-header-bar").unwrap();
-        let provider_bar = cx.debug_bounds("test-ip-provider-bar").unwrap();
-        assert!((provider_bar.size.height - px(IP_PROVIDER_BAR_HEIGHT)).abs() < px(0.5));
-        assert!(cx.debug_bounds("test-ip-provider-selector").is_some());
+        assert!(cx.debug_bounds("test-ip-provider-bar").is_none());
+        assert!(provider_selector.top() >= topbar.top() - px(0.5));
+        assert!(provider_selector.bottom() <= topbar.bottom() + px(0.5));
+        assert!(provider_selector.right() <= retest_btn.left() + px(0.5));
+        assert!(
+            (provider_selector.size.height - px(metrics::TOOLBAR_CONTROL_HEIGHT)).abs() < px(0.5)
+        );
         assert!((direct_bar.top() - proxy_bar.top()).abs() < px(0.5));
         assert!((direct_bar.bottom() - proxy_bar.bottom()).abs() < px(0.5));
         assert!((direct_bar.size.height - px(OUTBOUND_BAR_HEIGHT)).abs() < px(0.5));
@@ -4659,7 +4892,7 @@ mod tests {
     }
 
     #[test]
-    fn local_network_formatting_helpers_cover_interface_and_dns_limits() {
+    fn local_network_formatting_helpers_cover_interface_and_dns_list() {
         let with_both = LocalNetworkSnapshot {
             interface_name: Some("en0".into()),
             wifi_ssid: Some("Office-5G".into()),
@@ -4682,22 +4915,24 @@ mod tests {
         let empty = LocalNetworkSnapshot::default();
         assert_eq!(format_local_network_interface(&empty), None);
 
-        assert_eq!(format_local_dns_summary(&[]), ("—".to_owned(), None));
+        assert!(normalize_local_dns_servers(&[]).is_empty());
         assert_eq!(
-            format_local_dns_summary(&["192.168.1.1".into(), "1.1.1.1".into()]),
-            ("192.168.1.1, 1.1.1.1".to_owned(), None)
-        );
-        assert_eq!(
-            format_local_dns_summary(&["192.168.1.1".into(), "1.1.1.1".into(), "8.8.8.8".into(),]),
-            (
-                "192.168.1.1, 1.1.1.1 (+1)".to_owned(),
-                Some("192.168.1.1, 1.1.1.1, 8.8.8.8".to_owned()),
-            )
+            normalize_local_dns_servers(&[
+                " fe80::1%en0 ".into(),
+                "".into(),
+                "192.168.1.1".into(),
+                "1.1.1.1".into(),
+            ]),
+            vec![
+                "fe80::1%en0".to_owned(),
+                "192.168.1.1".to_owned(),
+                "1.1.1.1".to_owned(),
+            ]
         );
     }
 
     #[gpui_kit::test]
-    fn local_network_strip_aligns_below_provider_bar_copies_ips_and_handles_missing_ipv6(
+    fn local_network_section_sits_at_top_with_topbar_provider_and_copies_ips(
         cx: &mut TestAppContext,
     ) {
         use gpui_kit::component::Root;
@@ -4730,23 +4965,37 @@ mod tests {
                     wifi_ssid: Some("Office-5G".into()),
                     lan_ipv4: Some("192.168.1.24".into()),
                     local_ipv6: None,
-                    dns_servers: vec!["192.168.1.1".into(), "1.1.1.1".into(), "8.8.8.8".into()],
+                    dns_servers: vec!["fe80::1%en0".into(), "192.168.1.1".into(), "1.1.1.1".into()],
                 });
                 cx.notify();
             });
         });
         cx.run_until_parked();
 
-        let provider_bar = cx.debug_bounds("test-ip-provider-bar").unwrap();
-        let local_strip = cx.debug_bounds("test-local-network-strip").unwrap();
+        assert!(cx.debug_bounds("test-ip-provider-bar").is_none());
+        let topbar = cx.debug_bounds("test-topbar").unwrap();
+        let provider_selector = cx.debug_bounds("test-ip-provider-selector").unwrap();
+        let retest_btn = cx.debug_bounds("test-retest-all").unwrap();
+        let local_section = cx.debug_bounds("test-local-network-strip").unwrap();
         let direct_bar = cx.debug_bounds("test-direct-header-bar").unwrap();
-        assert!((local_strip.top() - provider_bar.bottom()).abs() < px(0.5));
-        assert!(local_strip.bottom() <= direct_bar.top() + px(0.5));
-        assert!((local_strip.left() - provider_bar.left()).abs() < px(0.5));
-        assert!((local_strip.right() - provider_bar.right()).abs() < px(0.5));
-        assert!((local_strip.size.height - px(LOCAL_NETWORK_BAR_HEIGHT)).abs() < px(0.5));
 
-        assert!(cx.debug_bounds("test-local-net-interface").is_some());
+        assert!(provider_selector.top() >= topbar.top() - px(0.5));
+        assert!(provider_selector.bottom() <= topbar.bottom() + px(0.5));
+        assert!(provider_selector.right() <= retest_btn.left() + px(0.5));
+        assert!(
+            (provider_selector.size.height - px(metrics::TOOLBAR_CONTROL_HEIGHT)).abs() < px(0.5)
+        );
+        assert!((local_section.top() - topbar.bottom()).abs() < px(1.0));
+        assert!(local_section.bottom() <= direct_bar.top() + px(0.5));
+        assert!(cx.debug_bounds("test-local-network-accent").is_some());
+
+        let col_iface = cx.debug_bounds("test-local-net-interface").unwrap();
+        let col_v4 = cx.debug_bounds("test-local-net-v4").unwrap();
+        let col_v6 = cx.debug_bounds("test-local-net-v6").unwrap();
+        let col_dns = cx.debug_bounds("test-local-net-dns").unwrap();
+        assert!(col_iface.right() <= col_v4.left() + px(0.5));
+        assert!(col_v4.right() <= col_v6.left() + px(0.5));
+        assert!(col_v6.right() <= col_dns.left() + px(0.5));
         assert!(cx.debug_bounds("test-local-net-ipv6-none").is_some());
         assert!(cx.debug_bounds("test-local-net-copy-v6").is_none());
         assert!(cx.debug_bounds("test-local-net-dns-value").is_some());
@@ -4764,21 +5013,35 @@ mod tests {
         cx.update(|_, cx| {
             test_page.update(cx, |page, cx| {
                 page.local_network.as_mut().unwrap().local_ipv6 =
-                    Some("2406:da18:88a:3304::1".into());
+                    Some("2406:da18:88a:3304:abcd:ef01:2345:6789".into());
                 cx.notify();
             });
         });
         cx.run_until_parked();
 
         assert!(cx.debug_bounds("test-local-net-ipv6-none").is_none());
+        assert!(cx.debug_bounds("test-local-net-v6-value").is_some());
         let copy_v6 = cx.debug_bounds("test-local-net-copy-v6").unwrap();
         cx.simulate_click(copy_v6.center(), Modifiers::default());
         cx.run_until_parked();
         cx.update(|_, cx| {
             assert_eq!(
                 cx.read_from_clipboard().unwrap().text().as_deref(),
-                Some("2406:da18:88a:3304::1")
+                Some("2406:da18:88a:3304:abcd:ef01:2345:6789")
             );
         });
+
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate(Page::Rules, cx);
+                v.open_route_probe_page(cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(view.read(cx).state.page, Page::Test);
+            assert_eq!(test_page.read(cx).active_tab, TestTab::RouteProbe);
+        });
+        assert!(cx.debug_bounds("test-ip-provider-selector").is_none());
     }
 }

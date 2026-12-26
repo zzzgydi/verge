@@ -836,10 +836,34 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
                 PageHeader::new(tr(lang, "home.title"))
                     .title_suffix(core_badge)
                     .child(crate::kubai_icons::attach_kubai_button_icon(
+                        Button::new("refresh-home")
+                            .debug_selector(|| "refresh-home".into())
+                            .ghost()
+                            .small()
+                            .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .accessibility_label(tr(lang, "common.refresh"))
+                            .tooltip(tr(lang, "common.refresh"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch(UiAction::RefreshHome, cx)
+                            })),
+                        view.kubai_icons.clone(),
+                        crate::kubai_icons::KubaiIconSlot::Toolbar(
+                            crate::kubai_icons::ToolbarIconSlot::HomeRefresh,
+                        ),
+                        crate::kubai_icons::KubaiLineIcon::RotateCw,
+                        px(14.),
+                        None,
+                        false,
+                        view.is_pending(&["runtime_settings", "mode", "system_proxy"]),
+                    ))
+                    .child(crate::kubai_icons::attach_kubai_button_icon(
                         Button::new("home-health-check")
                             .debug_selector(|| "home-health-check".into())
                             .small()
                             .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                            .px_2p5()
+                            .text_size(px(12.))
                             .primary()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_optimization(false, window, cx);
@@ -874,27 +898,6 @@ pub fn render(view: &MainView, window: &Window, cx: &mut Context<MainView>) -> A
                         Some(tr(lang, "optimization.check").into()),
                         view.state.connection_notice.is_some(),
                         false,
-                    ))
-                    .child(crate::kubai_icons::attach_kubai_button_icon(
-                        Button::new("refresh-home")
-                            .ghost()
-                            .small()
-                            .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .accessibility_label(tr(lang, "common.refresh"))
-                            .tooltip(tr(lang, "common.refresh"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dispatch(UiAction::RefreshHome, cx)
-                            })),
-                        view.kubai_icons.clone(),
-                        crate::kubai_icons::KubaiIconSlot::Toolbar(
-                            crate::kubai_icons::ToolbarIconSlot::HomeRefresh,
-                        ),
-                        crate::kubai_icons::KubaiLineIcon::RotateCw,
-                        px(14.),
-                        None,
-                        false,
-                        view.is_pending(&["runtime_settings", "mode", "system_proxy"]),
                     )),
             ),
         )

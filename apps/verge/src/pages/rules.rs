@@ -7,8 +7,8 @@ use crate::tap::TAP_PROXY_NAME;
 use crate::ui::{Page, UiAction, UiState};
 use crate::view::MainView;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
-    WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
@@ -542,6 +542,19 @@ fn render_topbar(
         refreshing,
     );
 
+    let route_probe_btn = Button::new("rules-route-probe")
+        .debug_selector(|| "rules-route-probe".into())
+        .small()
+        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+        .px_2p5()
+        .text_size(px(12.))
+        .outline()
+        .icon(Icon::new(IconName::Search).size(px(13.)))
+        .label(tr(lang, "rules.route_probe"))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.open_route_probe_page(cx);
+        }));
+
     let mut header = PageHeader::new(tr(lang, "rules.title")).title_suffix(title_suffix);
     if !is_rules_tab {
         let rule_providers = view
@@ -551,12 +564,6 @@ fn render_topbar(
             .filter(|provider| provider.kind == ProviderKind::Rule)
             .count();
         let proxy_providers = total_providers.saturating_sub(rule_providers);
-        let updatable_count = view
-            .state
-            .providers
-            .iter()
-            .filter(|provider| is_provider_updatable(provider))
-            .count();
         let summary = i18n::fmt(
             lang,
             "rules.provider.summary",
@@ -565,9 +572,6 @@ fn render_topbar(
                 ("proxies", &proxy_providers.to_string()),
             ],
         );
-        let core_offline = view.state.core_status != crate::ui::CoreStatus::Running;
-        let updating = view.is_pending(&["provider_write"]) || view.has_pending_provider_updates();
-
         header = header.child(
             div()
                 .text_xs()
@@ -575,31 +579,39 @@ fn render_topbar(
                 .text_color(cx.theme().muted_foreground)
                 .child(summary),
         );
-        if total_providers > 0 {
-            let all_bundled = updatable_count == 0;
-            let update_all_btn = Button::new("update-all-providers")
-                .debug_selector(|| "update-all-providers".into())
-                .small()
-                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                .outline()
-                .label(tr(lang, "rules.update_all"))
-                .loading(updating && !all_bundled)
-                .disabled(
-                    all_bundled
-                        || updating
-                        || view.state.connection_notice.is_some()
-                        || core_offline,
-                )
-                .when(all_bundled, |button| {
-                    button.tooltip(tr(lang, "rules.update_all_bundled_hint"))
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.update_all_providers(cx);
-                }));
-            header = header.child(update_all_btn);
-        }
     }
     header = header.child(refresh_btn);
+    if !is_rules_tab && total_providers > 0 {
+        let updatable_count = view
+            .state
+            .providers
+            .iter()
+            .filter(|provider| is_provider_updatable(provider))
+            .count();
+        let core_offline = view.state.core_status != crate::ui::CoreStatus::Running;
+        let updating = view.is_pending(&["provider_write"]) || view.has_pending_provider_updates();
+        let all_bundled = updatable_count == 0;
+        let update_all_btn = Button::new("update-all-providers")
+            .debug_selector(|| "update-all-providers".into())
+            .small()
+            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+            .px_2p5()
+            .text_size(px(12.))
+            .outline()
+            .label(tr(lang, "rules.update_all"))
+            .loading(updating && !all_bundled)
+            .disabled(
+                all_bundled || updating || view.state.connection_notice.is_some() || core_offline,
+            )
+            .when(all_bundled, |button| {
+                button.tooltip(tr(lang, "rules.update_all_bundled_hint"))
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.update_all_providers(cx);
+            }));
+        header = header.child(update_all_btn);
+    }
+    header = header.child(route_probe_btn);
 
     full_bleed_topbar("rules-topbar", hairline).child(header)
 }

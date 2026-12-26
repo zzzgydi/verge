@@ -1170,7 +1170,7 @@
   "test.local_net.label": "Local Network",
   "test.local_net.interface": "Network",
   "test.local_net.lan_ipv4": "LAN IPv4",
-  "test.local_net.ipv6": "IPv6",
+  "test.local_net.ipv6": "Local IPv6",
   "test.local_net.dns": "System DNS",
   "test.local_net.none": "None",
   "test.ip.location": "Location",
@@ -1650,5 +1650,8 @@
   "connections.inspector.live_speed": "Live Speed",
   "profiles.action.edit": "Edit",
   "profiles.action.update": "Update",
-  "sheet.merge.default_template": "# Standard Clash/Mihomo override example (uncomment to apply)\n# prepend-rules:\n#   - DOMAIN-SUFFIX,example.com,DIRECT\n# append-rules:\n#   - DOMAIN-SUFFIX,local.test,DIRECT\n# tcp-concurrent: true\n"
+  "sheet.merge.default_template": "# Standard Clash/Mihomo override example (uncomment to apply)\n# prepend-rules:\n#   - DOMAIN-SUFFIX,example.com,DIRECT\n# append-rules:\n#   - DOMAIN-SUFFIX,local.test,DIRECT\n# tcp-concurrent: true\n",
+  "rules.route_probe": "Route Probe",
+  "test.ip_provider.menu.subtitle": "Switch exit IP lookup provider",
+  "test.ip_provider.short_label": "IP Source"
 }
