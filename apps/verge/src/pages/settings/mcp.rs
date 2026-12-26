@@ -1,5 +1,5 @@
 use super::components::{
-    SettingsSearch, SettingsSection, field, segmented_group, segmented_option,
+    SettingsSearch, SettingsSection, field, secondary_text_color, segmented_group, segmented_option,
 };
 use crate::{
     appearance::{self, metrics},
@@ -20,6 +20,7 @@ use gpui_kit::component::{
     input::{Input, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
     notification::Notification,
+    scroll::ScrollableElement as _,
     switch::Switch,
     v_flex,
 };
@@ -443,6 +444,7 @@ impl MainView {
                                         cx,
                                     )
                                     .debug_selector(|| "mcp-auth-scope-ro".into())
+                                    .cursor_pointer()
                                     .on_click(
                                         move |_, _, cx| {
                                             draft_ro.update(cx, |value, cx| {
@@ -461,6 +463,7 @@ impl MainView {
                                     )
                                     .debug_selector(|| "mcp-auth-scope-rw".into())
                                     .disabled(!global_read_write)
+                                    .when(global_read_write, |b| b.cursor_pointer())
                                     .on_click(
                                         move |_, _, cx| {
                                             if !global_read_write {
@@ -500,6 +503,7 @@ impl MainView {
                             Button::new("mcp-auth-dialog-deny")
                                 .debug_selector(|| "mcp-auth-dialog-deny".into())
                                 .outline()
+                                .cursor_pointer()
                                 .label(tr(lang, "mcp.auth_dialog.deny"))
                                 .on_click(move |_, window, cx| {
                                     deny_owner.update(cx, |this, cx| {
@@ -519,6 +523,7 @@ impl MainView {
                             Button::new("mcp-auth-dialog-approve")
                                 .debug_selector(|| "mcp-auth-dialog-approve".into())
                                 .primary()
+                                .cursor_pointer()
                                 .label(tr(lang, "mcp.auth_dialog.approve"))
                                 .on_click(move |_, window, cx| {
                                     approve_owner.update(cx, |this, cx| {
@@ -533,6 +538,358 @@ impl MainView {
                                     });
                                     window.close_dialog(cx);
                                 }),
+                        ),
+                )
+        });
+    }
+
+    pub(crate) fn open_mcp_clients_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let owner = cx.entity();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let (lang, busy, active_clients) = {
+                let view = owner.read(cx);
+                let lang = view.lang();
+                let busy = view.is_pending(&["mcp_write"]);
+                let clients: Vec<_> = view
+                    .state
+                    .mcp_snapshot
+                    .as_ref()
+                    .map(|snapshot| {
+                        snapshot
+                            .clients
+                            .iter()
+                            .filter(|client| !client.revoked)
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (lang, busy, clients)
+            };
+            let control_height = px(metrics::TOOLBAR_CONTROL_HEIGHT);
+            let secondary = secondary_text_color(cx);
+            let border = cx.theme().border.opacity(0.6);
+
+            let body: AnyElement = if active_clients.is_empty() {
+                div()
+                    .debug_selector(|| "mcp-clients-empty".into())
+                    .w_full()
+                    .py_6()
+                    .px_2()
+                    .text_xs()
+                    .line_height(px(18.))
+                    .text_color(secondary)
+                    .text_center()
+                    .child(tr(lang, "mcp.clients.empty"))
+                    .into_any_element()
+            } else {
+                let total = active_clients.len();
+                div()
+                    .id("mcp-clients-dialog-scroll")
+                    .debug_selector(|| "mcp-clients-dialog-scroll".into())
+                    .w_full()
+                    .max_h(px(400.))
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .child(
+                        v_flex().w_full().children(
+                            active_clients.into_iter().enumerate().map(|(ix, client)| {
+                                let has_write =
+                                    client.scopes.iter().any(|scope| scope == MCP_SCOPE_WRITE);
+                                let scope_label = tr(
+                                    lang,
+                                    if has_write {
+                                        "mcp.clients.scope_readwrite"
+                                    } else {
+                                        "mcp.clients.scope_readonly"
+                                    },
+                                );
+                                let time_desc = match client.last_used_at {
+                                    Some(ts) => {
+                                        i18n::fmt_mcp_client_last_used(lang, &format_grant_time(ts))
+                                    }
+                                    None => i18n::fmt_mcp_client_authorized(
+                                        lang,
+                                        &format_grant_time(client.created_at),
+                                    ),
+                                };
+                                let client_id = client.client_id.clone();
+                                let selector: SharedString =
+                                    format!("mcp-revoke-client-{client_id}").into();
+                                let debug_selector = selector.clone();
+                                let revoke_owner = owner.clone();
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .py(px(10.))
+                                    .when(ix + 1 < total, |row| {
+                                        row.border_b_1().border_color(border)
+                                    })
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .line_height(px(20.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(client.client_name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .line_height(px(17.))
+                                                    .text_color(secondary)
+                                                    .child(time_desc),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(tag_pill(scope_label, has_write, cx))
+                                            .child(
+                                                Button::new(selector)
+                                                    .debug_selector(move || {
+                                                        debug_selector.to_string()
+                                                    })
+                                                    .small()
+                                                    .h(control_height)
+                                                    .outline()
+                                                    .danger()
+                                                    .disabled(busy)
+                                                    .when(!busy, |b| b.cursor_pointer())
+                                                    .label(tr(lang, "mcp.clients.revoke"))
+                                                    .on_click(move |_, _, cx| {
+                                                        revoke_owner.update(cx, |this, cx| {
+                                                            this.dispatch(
+                                                                UiAction::RevokeMcpClient(
+                                                                    client_id.clone(),
+                                                                ),
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            ),
+                                    )
+                            }),
+                        ),
+                    )
+                    .into_any_element()
+            };
+
+            dialog
+                .title(tr(lang, "mcp.clients.row_label"))
+                .width(px(520.))
+                .child(body)
+                .footer(
+                    h_flex().justify_end().child(
+                        Button::new("mcp-clients-dialog-close")
+                            .debug_selector(|| "mcp-clients-dialog-close".into())
+                            .outline()
+                            .cursor_pointer()
+                            .label(tr(lang, "common.close"))
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+                )
+        });
+    }
+
+    pub(crate) fn open_mcp_audit_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let owner = cx.entity();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let (lang, busy, recent_calls) = {
+                let view = owner.read(cx);
+                let lang = view.lang();
+                let busy = view.is_pending(&["mcp_write"]);
+                let calls = view
+                    .state
+                    .mcp_snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.recent_calls.clone())
+                    .unwrap_or_default();
+                (lang, busy, calls)
+            };
+            let total_calls = recent_calls.len();
+            let mono = cx.theme().mono_font_family.clone();
+            let secondary = secondary_text_color(cx);
+            let border = cx.theme().border.opacity(0.6);
+
+            let body: AnyElement = if recent_calls.is_empty() {
+                div()
+                    .debug_selector(|| "mcp-audit-empty".into())
+                    .w_full()
+                    .py_6()
+                    .px_2()
+                    .text_xs()
+                    .line_height(px(18.))
+                    .text_color(secondary)
+                    .text_center()
+                    .child(tr(lang, "mcp.audit.empty_hint"))
+                    .into_any_element()
+            } else {
+                let visible_count = total_calls.min(MAX_VISIBLE_AUDIT_ENTRIES);
+                let mut container = v_flex().w_full().gap_2();
+                if total_calls > MAX_VISIBLE_AUDIT_ENTRIES {
+                    container = container.child(
+                        div()
+                            .text_xs()
+                            .text_color(secondary)
+                            .child(i18n::fmt_mcp_audit_showing(
+                                lang,
+                                MAX_VISIBLE_AUDIT_ENTRIES,
+                                total_calls,
+                            )),
+                    );
+                }
+                container = container.child(
+                    div()
+                        .id("mcp-audit-dialog-scroll")
+                        .debug_selector(|| "mcp-audit-dialog-scroll".into())
+                        .w_full()
+                        .max_h(px(420.))
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .child(
+                            v_flex().w_full().children(
+                                recent_calls
+                                    .iter()
+                                    .take(MAX_VISIBLE_AUDIT_ENTRIES)
+                                    .enumerate()
+                                    .map(|(ix, entry)| {
+                                        let client_label = display_client_name(lang, entry);
+                                        let title = format!("{client_label} · {}", entry.target);
+                                        let status_color = if entry.ok {
+                                            cx.theme().success
+                                        } else {
+                                            cx.theme().danger
+                                        };
+                                        let status_text = tr(
+                                            lang,
+                                            if entry.ok {
+                                                "mcp.audit.ok"
+                                            } else {
+                                                "mcp.audit.failed"
+                                            },
+                                        );
+                                        let time_text = format_audit_time(entry.timestamp);
+                                        let mono_time = mono.clone();
+                                        let row_debug = format!("mcp-audit-entry-{}", entry.id);
+                                        h_flex()
+                                            .debug_selector(move || row_debug.clone())
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_3()
+                                            .py(px(10.))
+                                            .when(ix + 1 < visible_count, |row| {
+                                                row.border_b_1().border_color(border)
+                                            })
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap(px(2.))
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .line_height(px(20.))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(cx.theme().foreground)
+                                                            .child(title),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .line_height(px(17.))
+                                                            .text_color(secondary)
+                                                            .child(entry.summary.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .flex_shrink_0()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .when(entry.write_action, |row| {
+                                                        row.child(tag_pill(
+                                                            tr(lang, "mcp.audit.write"),
+                                                            true,
+                                                            cx,
+                                                        ))
+                                                    })
+                                                    .child(
+                                                        h_flex()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .child(
+                                                                div()
+                                                                    .size(px(6.))
+                                                                    .rounded_full()
+                                                                    .bg(status_color),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(status_color)
+                                                                    .child(status_text),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family(mono_time)
+                                                            .font_features(
+                                                                appearance::tabular_nums(),
+                                                            )
+                                                            .text_xs()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child(time_text),
+                                                    ),
+                                            )
+                                    }),
+                            ),
+                        ),
+                );
+                container.into_any_element()
+            };
+
+            let clear_owner = owner.clone();
+            let can_clear = total_calls > 0 && !busy;
+            dialog
+                .title(tr(lang, "mcp.audit.summary_label"))
+                .width(px(560.))
+                .child(body)
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            Button::new("mcp-clear-audit")
+                                .debug_selector(|| "mcp-clear-audit".into())
+                                .outline()
+                                .disabled(!can_clear)
+                                .when(can_clear, |b| b.cursor_pointer())
+                                .label(tr(lang, "mcp.audit.clear"))
+                                .on_click(move |_, _, cx| {
+                                    clear_owner.update(cx, |this, cx| {
+                                        this.dispatch(UiAction::ClearMcpAuditLog, cx);
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("mcp-audit-dialog-close")
+                                .debug_selector(|| "mcp-audit-dialog-close".into())
+                                .outline()
+                                .cursor_pointer()
+                                .label(tr(lang, "common.close"))
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
                         ),
                 )
         });
@@ -611,6 +968,7 @@ pub(super) fn render(
                                     .accessibility_label(tr(lang, "mcp.service.label"))
                                     .checked(snapshot.settings.enabled)
                                     .disabled(busy)
+                                    .when(!busy, |s| s.cursor_pointer())
                                     .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                         let mut updated = settings_for_switch.clone();
                                         updated.enabled = *checked;
@@ -668,6 +1026,7 @@ pub(super) fn render(
                                     .w(control_height)
                                     .h(control_height)
                                     .outline()
+                                    .cursor_pointer()
                                     .icon(IconName::Copy)
                                     .accessibility_label(tr(lang, "common.copy"))
                                     .tooltip(tr(lang, "common.copy"))
@@ -716,6 +1075,7 @@ pub(super) fn render(
                                     .h(control_height)
                                     .outline()
                                     .disabled(busy)
+                                    .when(!busy, |b| b.cursor_pointer())
                                     .label(tr(lang, "common.save"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.submit_mcp_port(window, cx);
@@ -769,6 +1129,7 @@ pub(super) fn render(
                                     )
                                     .debug_selector(move || selector.into())
                                     .disabled(busy)
+                                    .when(!busy, |b| b.cursor_pointer())
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
                                             if this.state.mcp_snapshot.as_ref().is_some_and(
@@ -859,6 +1220,7 @@ pub(super) fn render(
                                 .accessibility_label(tr(lang, "mcp.static_token.label"))
                                 .checked(snapshot.settings.static_token_enabled)
                                 .disabled(busy)
+                                .when(!busy, |s| s.cursor_pointer())
                                 .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                     let mut updated = settings_for_token.clone();
                                     updated.static_token_enabled = *checked;
@@ -894,6 +1256,7 @@ pub(super) fn render(
                                 .w(control_height)
                                 .outline()
                                 .disabled(!has_token)
+                                .when(has_token, |b| b.cursor_pointer())
                                 .accessibility_label(tr(
                                     lang,
                                     if revealed {
@@ -920,6 +1283,7 @@ pub(super) fn render(
                                 .h(control_height)
                                 .outline()
                                 .disabled(!has_token)
+                                .when(has_token, |b| b.cursor_pointer())
                                 .label(tr(lang, "mcp.static_token.copy"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if let Some(token) = token_for_copy.as_ref() {
@@ -943,6 +1307,7 @@ pub(super) fn render(
                                 .h(control_height)
                                 .outline()
                                 .disabled(busy)
+                                .when(!busy, |b| b.cursor_pointer())
                                 .label(tr(lang, "mcp.static_token.rotate"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.confirm_rotate_mcp_token(window, cx);
@@ -970,6 +1335,7 @@ pub(super) fn render(
                         .small()
                         .h(control_height)
                         .outline()
+                        .cursor_pointer()
                         .icon(IconName::Copy)
                         .label(tr(lang, "mcp.quick_copy.oauth_url.button"))
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1021,6 +1387,7 @@ pub(super) fn render(
                                 .small()
                                 .h(control_height)
                                 .outline()
+                                .cursor_pointer()
                                 .dropdown_caret(true)
                                 .label(selected_client.display_name())
                                 .tooltip(selected_client.config_hint())
@@ -1048,6 +1415,7 @@ pub(super) fn render(
                                 .small()
                                 .h(control_height)
                                 .primary()
+                                .cursor_pointer()
                                 .icon(IconName::Copy)
                                 .label(tr(lang, "mcp.quick_copy.copy_config"))
                                 .tooltip(selected_client.config_hint())
@@ -1078,188 +1446,92 @@ pub(super) fn render(
                                 })),
                         ),
                 ),
-        );
-
-    let active_clients: Vec<_> = snapshot
-        .clients
-        .iter()
-        .filter(|client| !client.revoked)
-        .cloned()
-        .collect();
-    let mut clients_section = SettingsSection::new()
-        .id("settings-mcp-clients")
-        .category(category_label)
-        .title(tr(lang, "mcp.section.clients"))
-        .subtitle(tr(lang, "mcp.section.clients.desc"));
-    if active_clients.is_empty() {
-        clients_section = clients_section.notice(
-            div()
-                .debug_selector(|| "mcp-clients-empty".into())
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(tr(lang, "mcp.clients.empty")),
-        );
-    } else {
-        clients_section = clients_section.rows(active_clients.into_iter().map(|client| {
-            let has_write = client.scopes.iter().any(|scope| scope == MCP_SCOPE_WRITE);
-            let scope_label = tr(
-                lang,
-                if has_write {
-                    "mcp.clients.scope_readwrite"
-                } else {
-                    "mcp.clients.scope_readonly"
-                },
-            );
-            let time_desc = match client.last_used_at {
-                Some(ts) => i18n::fmt_mcp_client_last_used(lang, &format_grant_time(ts)),
-                None => {
-                    i18n::fmt_mcp_client_authorized(lang, &format_grant_time(client.created_at))
-                }
-            };
-            let client_id = client.client_id.clone();
-            let selector: SharedString = format!("mcp-revoke-client-{client_id}").into();
-            let debug_selector = selector.clone();
+        )
+        .row(
             field()
-                .label(client.client_name)
-                .description(time_desc)
+                .debug_id("settings-mcp-clients-row")
+                .label(tr(lang, "mcp.clients.row_label"))
+                .description({
+                    let active_count = snapshot
+                        .clients
+                        .iter()
+                        .filter(|client| !client.revoked)
+                        .count();
+                    if active_count == 0 {
+                        tr(lang, "mcp.clients.row_empty").to_owned()
+                    } else {
+                        let count_str = active_count.to_string();
+                        i18n::fmt(lang, "mcp.clients.row_count", &[("count", count_str.as_str())])
+                    }
+                })
                 .keywords(&[
                     "mcp",
                     "oauth",
                     "client",
+                    "authorized",
                     "grant",
                     "revoke",
                     "客户端",
+                    "已授权",
+                    "已授权客户端",
                     "授权",
                     "吊销",
                 ])
                 .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(tag_pill(scope_label, has_write, cx))
-                        .child(
-                            Button::new(selector)
-                                .debug_selector(move || debug_selector.to_string())
-                                .small()
-                                .h(control_height)
-                                .outline()
-                                .danger()
-                                .disabled(busy)
-                                .label(tr(lang, "mcp.clients.revoke"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.dispatch(UiAction::RevokeMcpClient(client_id.clone()), cx);
-                                })),
-                        ),
-                )
-        }));
-    }
-
-    let total_calls = snapshot.recent_calls.len();
-    let audit_summary = if total_calls == 0 {
-        tr(lang, "mcp.audit.empty").to_owned()
-    } else if total_calls > MAX_VISIBLE_AUDIT_ENTRIES {
-        i18n::fmt_mcp_audit_showing(lang, MAX_VISIBLE_AUDIT_ENTRIES, total_calls)
-    } else {
-        i18n::fmt_mcp_audit_count(lang, total_calls)
-    };
-
-    let mut audit_section = SettingsSection::new()
-        .id("settings-mcp-audit")
-        .category(category_label)
-        .title(tr(lang, "mcp.section.audit"))
-        .subtitle(tr(lang, "mcp.section.audit.desc"))
-        .row(
-            field()
-                .label(tr(lang, "mcp.audit.summary_label"))
-                .description(audit_summary)
-                .keywords(&[
-                    "mcp", "audit", "log", "history", "clear", "调用", "记录", "审计", "清空",
-                ])
-                .child(
-                    Button::new("mcp-clear-audit")
-                        .debug_selector(|| "mcp-clear-audit".into())
+                    Button::new("mcp-open-clients")
+                        .debug_selector(|| "mcp-open-clients".into())
                         .small()
                         .h(control_height)
                         .outline()
-                        .disabled(total_calls == 0 || busy)
-                        .label(tr(lang, "mcp.audit.clear"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.dispatch(UiAction::ClearMcpAuditLog, cx);
+                        .cursor_pointer()
+                        .label(tr(lang, "mcp.clients.view"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_mcp_clients_dialog(window, cx);
+                        })),
+                ),
+        )
+        .row(
+            field()
+                .debug_id("settings-mcp-audit-row")
+                .label(tr(lang, "mcp.audit.summary_label"))
+                .description({
+                    let total_calls = snapshot.recent_calls.len();
+                    if total_calls == 0 {
+                        tr(lang, "mcp.audit.empty").to_owned()
+                    } else if total_calls > MAX_VISIBLE_AUDIT_ENTRIES {
+                        i18n::fmt_mcp_audit_showing(lang, MAX_VISIBLE_AUDIT_ENTRIES, total_calls)
+                    } else {
+                        i18n::fmt_mcp_audit_count(lang, total_calls)
+                    }
+                })
+                .keywords(&[
+                    "mcp",
+                    "audit",
+                    "log",
+                    "history",
+                    "records",
+                    "clear",
+                    "调用",
+                    "调用记录",
+                    "记录",
+                    "审计",
+                    "清空",
+                ])
+                .child(
+                    Button::new("mcp-open-audit")
+                        .debug_selector(|| "mcp-open-audit".into())
+                        .small()
+                        .h(control_height)
+                        .outline()
+                        .cursor_pointer()
+                        .label(tr(lang, "mcp.audit.view"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_mcp_audit_dialog(window, cx);
                         })),
                 ),
         );
 
-    if snapshot.recent_calls.is_empty() {
-        audit_section = audit_section.notice(
-            div()
-                .debug_selector(|| "mcp-audit-empty".into())
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(tr(lang, "mcp.audit.empty_hint")),
-        );
-    } else {
-        audit_section = audit_section.rows(
-            snapshot
-                .recent_calls
-                .iter()
-                .take(MAX_VISIBLE_AUDIT_ENTRIES)
-                .map(|entry| {
-                    let client_label = display_client_name(lang, entry);
-                    let title = format!("{client_label} · {}", entry.target);
-                    let status_color = if entry.ok {
-                        cx.theme().success
-                    } else {
-                        cx.theme().danger
-                    };
-                    let status_text = tr(
-                        lang,
-                        if entry.ok {
-                            "mcp.audit.ok"
-                        } else {
-                            "mcp.audit.failed"
-                        },
-                    );
-                    let time_text = format_audit_time(entry.timestamp);
-                    let mono_time = mono.clone();
-                    let row_debug = format!("mcp-audit-entry-{}", entry.id);
-                    field()
-                        .label(title)
-                        .description(entry.summary.clone())
-                        .keywords(&["mcp", "audit", "call", "调用", "记录", "审计"])
-                        .child(
-                            h_flex()
-                                .debug_selector(move || row_debug.clone())
-                                .items_center()
-                                .gap_2()
-                                .when(entry.write_action, |row| {
-                                    row.child(tag_pill(tr(lang, "mcp.audit.write"), true, cx))
-                                })
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(div().size(px(6.)).rounded_full().bg(status_color))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(status_color)
-                                                .child(status_text),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(mono_time)
-                                        .font_features(appearance::tabular_nums())
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(time_text),
-                                ),
-                        )
-                }),
-        );
-    }
-
-    let mut sections = Vec::with_capacity(5);
+    let mut sections = Vec::with_capacity(3);
     if !snapshot.pending_auth_requests.is_empty() {
         let global_read_write = snapshot.settings.access_mode == McpAccessMode::ReadWrite;
         let pending_section = SettingsSection::new()
@@ -1310,6 +1582,7 @@ pub(super) fn render(
                                     .h(control_height)
                                     .outline()
                                     .disabled(busy)
+                                    .when(!busy, |b| b.cursor_pointer())
                                     .label(tr(lang, "mcp.pending.review"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.open_mcp_auth_dialog(
@@ -1326,6 +1599,7 @@ pub(super) fn render(
                                     .h(control_height)
                                     .outline()
                                     .disabled(busy)
+                                    .when(!busy, |b| b.cursor_pointer())
                                     .label(tr(lang, "mcp.pending.approve_ro"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.dispatch(
@@ -1346,6 +1620,7 @@ pub(super) fn render(
                                         .h(control_height)
                                         .primary()
                                         .disabled(busy)
+                                        .when(!busy, |b| b.cursor_pointer())
                                         .label(tr(lang, "mcp.pending.approve_rw"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.dispatch(
@@ -1367,6 +1642,7 @@ pub(super) fn render(
                                     .outline()
                                     .danger()
                                     .disabled(busy)
+                                    .when(!busy, |b| b.cursor_pointer())
                                     .label(tr(lang, "mcp.auth_dialog.deny"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.dispatch(
@@ -1383,12 +1659,7 @@ pub(super) fn render(
             }));
         sections.push(pending_section);
     }
-    sections.extend([
-        service_section,
-        connect_section,
-        clients_section,
-        audit_section,
-    ]);
+    sections.extend([service_section, connect_section]);
     sections
 }
 

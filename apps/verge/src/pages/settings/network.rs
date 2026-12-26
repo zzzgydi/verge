@@ -16,7 +16,7 @@ use gpui_kit::component::{
     notification::Notification,
     switch::Switch,
 };
-use gpui_kit::*;
+use gpui_kit::{prelude::FluentBuilder as _, *};
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 
 pub(crate) struct NetworkForm {
@@ -168,6 +168,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                             .tooltip(proxy_env_tooltip)
                             .outline()
                             .disabled(copy_env_disabled)
+                            .when(!copy_env_disabled, |b| b.cursor_pointer())
                             .on_click(move |_, window, cx| {
                                 if let Some(command) = proxy_env.clone() {
                                     cx.write_to_clipboard(ClipboardItem::new_string(command));
@@ -189,6 +190,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                             .label(tr(lang, "common.save"))
                             .outline()
                             .disabled(busy)
+                            .when(!busy, |b| b.cursor_pointer())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let value = this.network_form.port.read(cx).value();
                                 match value.trim().parse::<u16>().ok().filter(|p| *p > 0) {
@@ -264,6 +266,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                     .outline()
                     .loading(helper_busy)
                     .disabled(busy || helper_busy)
+                    .when(!busy && !helper_busy, |b| b.cursor_pointer())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.dispatch(UiAction::InstallHelper, cx);
                     })),
@@ -279,6 +282,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                 .small()
                 .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
                 .disabled(busy)
+                .when(!busy, |b| b.cursor_pointer())
                 .on_click(
                     cx.listener(|this, _, window, cx| this.open_tun_settings_dialog(window, cx)),
                 ),
@@ -290,6 +294,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                         .accessibility_label(tr(lang, "settings.network.tun"))
                         .checked(network.tun_enabled)
                         .disabled(dev || tun_busy)
+                        .when(!dev && !tun_busy, |s| s.cursor_pointer())
                         .on_click(cx.listener(|this, checked: &bool, _, cx| {
                             if let Some(mut settings) = this.state.network_settings.clone() {
                                 settings.tun_enabled = *checked;
@@ -354,6 +359,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                     .w(control_height)
                     .h(control_height)
                     .outline()
+                    .cursor_pointer()
                     .icon(IconName::Copy)
                     .accessibility_label(tr(lang, "common.copy"))
                     .tooltip(tr(lang, "common.copy"))
@@ -371,6 +377,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
             .accessibility_label(tr(lang, "network.lan"))
             .checked(settings.allow_lan)
             .disabled(busy)
+            .when(!busy, |s| s.cursor_pointer())
             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                 if let Some(mut settings) = this.state.core_network_settings.clone() {
                     settings.allow_lan = *checked;
@@ -421,6 +428,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                             })
                             .checked(value)
                             .disabled(busy)
+                            .when(!busy, |s| s.cursor_pointer())
                             .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                 if let Some(mut settings) = this.state.core_network_settings.clone()
                                 {
@@ -458,6 +466,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                             .small()
                             .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
                             .disabled(busy)
+                            .when(!busy, |b| b.cursor_pointer())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_core_network_dialog(true, window, cx)
                             })),
@@ -467,6 +476,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                             .accessibility_label(tr(lang, "network.dns"))
                             .checked(settings.dns_override)
                             .disabled(busy)
+                            .when(!busy, |s| s.cursor_pointer())
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 if let Some(mut settings) = this.state.core_network_settings.clone()
                                 {
@@ -496,6 +506,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                         .dropdown_caret(true)
                         .label(settings.log_level.clone())
                         .disabled(busy)
+                        .when(!busy, |b| b.cursor_pointer())
                         .dropdown_menu(move |menu, _, _| {
                             let mut menu = menu;
                             for level in ["silent", "error", "warning", "info", "debug"] {
@@ -551,6 +562,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                         )
                         .ghost()
                         .disabled(busy)
+                        .when(!busy, |b| b.cursor_pointer())
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_core_network_dialog(false, window, cx)
                         })),
@@ -753,6 +765,7 @@ mod tun_dialog {
                                                 .outline()
                                                 .loading(helper_busy)
                                                 .disabled(dev || helper_busy)
+                                                .when(!dev && !helper_busy, |b| b.cursor_pointer())
                                                 .on_click(move |_, _, cx| {
                                                     install_owner.update(cx, |this, cx| {
                                                         this.dispatch(UiAction::InstallHelper, cx);
@@ -775,6 +788,7 @@ mod tun_dialog {
                                                     .danger()
                                                     .loading(helper_busy)
                                                     .disabled(helper_busy)
+                                                    .when(!helper_busy, |b| b.cursor_pointer())
                                                     .on_click(move |_, window, cx| {
                                                         uninstall_owner.update(cx, |this, cx| {
                                                             this.confirm_uninstall_helper(
@@ -822,6 +836,7 @@ mod tun_dialog {
                             segmented_option(id, tr(lang, label_key), active, cx)
                                 .debug_selector(move || id.into())
                                 .disabled(save_busy)
+                                .when(!save_busy, |b| b.cursor_pointer())
                                 .on_click(move |_, _, cx| {
                                     stack_draft.update(cx, |draft, cx| {
                                         draft.settings.tun.set_stack_name(stack_name);
@@ -894,6 +909,7 @@ mod tun_dialog {
                                             .accessibility_label(tr(lang, label_key))
                                             .checked(checked)
                                             .disabled(save_busy)
+                                            .when(!save_busy, |s| s.cursor_pointer())
                                             .on_click(move |value: &bool, _, cx| {
                                                 toggle_draft.update(cx, |draft, cx| {
                                                     match id {
@@ -1001,6 +1017,7 @@ mod tun_dialog {
                             .child(
                                 Button::new("tun-dialog-cancel")
                                     .label(tr(lang, "common.cancel"))
+                                    .cursor_pointer()
                                     .on_click(move |_, window, cx| {
                                         cancel_owner.update(cx, |this, _| {
                                             this.network_form.pending_dialog = None
@@ -1015,6 +1032,7 @@ mod tun_dialog {
                                     .primary()
                                     .loading(save_busy)
                                     .disabled(save_busy)
+                                    .when(!save_busy, |b| b.cursor_pointer())
                                     .on_click(move |_, window, cx| {
                                         let draft = save.read(cx);
                                         let mut tun = draft.settings.tun.clone();

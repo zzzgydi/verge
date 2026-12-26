@@ -55,6 +55,7 @@ impl MainView {
                                         Switch::new("dialog-dns-enabled")
                                             .accessibility_label(tr(lang, "network.dns"))
                                             .checked(state.settings.dns_override)
+                                            .cursor_pointer()
                                             .on_click(move |checked, _, cx| {
                                                 toggle.update(cx, |draft, cx| {
                                                     draft.settings.dns_override = *checked;
@@ -74,6 +75,7 @@ impl MainView {
                                 Switch::new("dialog-controller-enabled")
                                     .accessibility_label(tr(lang, "network.controller.enable"))
                                     .checked(state.settings.external_controller.enabled)
+                                    .cursor_pointer()
                                     .on_click(move |checked, _, cx| {
                                         toggle.update(cx, |draft, cx| {
                                             draft.settings.external_controller.enabled = *checked;
@@ -124,6 +126,7 @@ impl MainView {
                         .child(
                             Button::new("network-dialog-cancel")
                                 .label(tr(lang, "common.cancel"))
+                                .cursor_pointer()
                                 .on_click(move |_, window, cx| {
                                     cancel_owner.update(cx, |this, _| {
                                         this.network_form.pending_dialog = None
@@ -136,6 +139,7 @@ impl MainView {
                                 .debug_selector(|| "network-dialog-save".into())
                                 .label(tr(lang, "common.save"))
                                 .primary()
+                                .cursor_pointer()
                                 .on_click(move |_, window, cx| {
                                     let draft = save.read(cx);
                                     let mut settings = draft.settings.clone();
@@ -211,6 +215,7 @@ fn copy_input(
                 .icon(IconName::Copy)
                 .ghost()
                 .disabled(disabled)
+                .when(!disabled, |b| b.cursor_pointer())
                 .on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(
                         copy.read(cx).value().to_string(),

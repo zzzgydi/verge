@@ -1,3 +1,5 @@
+use std::{path::PathBuf, sync::OnceLock};
+
 use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -25,6 +27,49 @@ fn format_semver_label(raw: &str) -> String {
     } else {
         trimmed.to_owned()
     }
+}
+
+fn manifest_mihomo_version() -> Option<String> {
+    static VERSION: OnceLock<Option<String>> = OnceLock::new();
+    VERSION
+        .get_or_init(|| {
+            let bundled_resources = std::env::current_exe().ok().and_then(|exe| {
+                let parent = exe.parent()?;
+                if let Some(contents) = parent.parent()
+                    && parent.file_name().is_some_and(|name| name == "MacOS")
+                    && contents.file_name().is_some_and(|name| name == "Contents")
+                {
+                    return Some(contents.join("Resources"));
+                }
+                Some(parent.to_path_buf())
+            });
+            let manifest_path = std::env::var_os("VERGE_MIHOMO_MANIFEST")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    bundled_resources
+                        .as_deref()
+                        .and_then(crate::mihomo::resolve_bundled_manifest)
+                })
+                .unwrap_or_else(|| {
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../assets/mihomo/manifest.json")
+                });
+            crate::mihomo::SidecarManifest::load(&manifest_path)
+                .ok()
+                .map(|manifest| manifest.version)
+                .filter(|version| !version.trim().is_empty())
+        })
+        .clone()
+}
+
+fn mihomo_version_label(view: &MainView) -> Option<String> {
+    view.state
+        .mihomo_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(format_semver_label)
+        .or_else(|| manifest_mihomo_version().map(|version| format_semver_label(&version)))
 }
 
 fn tap_version_label(lang: Lang, view: &MainView) -> String {
@@ -62,6 +107,7 @@ fn github_row(
                 .small()
                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                 .text()
+                .cursor_pointer()
                 .child(
                     h_flex()
                         .items_center()
@@ -103,6 +149,8 @@ fn build_app_update_section(
             .unwrap_or(env!("CARGO_PKG_VERSION")),
     );
     let version_label = muted(version_text, cx);
+    let app_check_loading = view.is_pending(&["app_update"]);
+    let app_write_loading = view.is_pending(&["app_update_write"]);
 
     SettingsSection::new()
         .id("settings-app-update")
@@ -130,7 +178,8 @@ fn build_app_update_section(
                                 .small()
                                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                 .outline()
-                                .loading(view.is_pending(&["app_update"]))
+                                .loading(app_check_loading)
+                                .when(!dev && !app_check_loading, |b| b.cursor_pointer())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.dispatch(UiAction::CheckAppUpdate, cx);
                                 })),
@@ -164,7 +213,8 @@ fn build_app_update_section(
                                 .small()
                                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                 .outline()
-                                .loading(view.is_pending(&["app_update_write"]))
+                                .loading(app_write_loading)
+                                .when(!dev && !app_write_loading, |b| b.cursor_pointer())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.confirm_update_application(window, cx);
                                 })),
@@ -185,7 +235,8 @@ fn build_app_update_section(
                             .small()
                             .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                             .primary()
-                            .loading(view.is_pending(&["app_update_write"]))
+                            .loading(app_write_loading)
+                            .when(!app_write_loading, |b| b.cursor_pointer())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.confirm_restart_application(window, cx);
                             })),
@@ -209,13 +260,8 @@ fn build_mihomo_core_section(
     lang: Lang,
     cx: &mut Context<MainView>,
 ) -> SettingsSection {
-    let mihomo_version_label = view
-        .state
-        .mihomo_version
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(|version| muted(format_semver_label(version), cx));
+    let mihomo_version_label = mihomo_version_label(view).map(|version| muted(version, cx));
+    let mihomo_loading = view.is_pending(&["application_settings_write"]);
 
     SettingsSection::new()
         .id("settings-core")
@@ -237,11 +283,12 @@ fn build_mihomo_core_section(
                         .child(
                             Button::new("update-mihomo")
                                 .debug_selector(|| "update-mihomo".into())
-                                .label(tr(lang, "common.update_now"))
+                                .label(tr(lang, "settings.app.check"))
                                 .small()
                                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                 .outline()
-                                .loading(view.is_pending(&["application_settings_write"]))
+                                .loading(mihomo_loading)
+                                .when(!mihomo_loading, |b| b.cursor_pointer())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.dispatch(UiAction::UpdateMihomo, cx);
                                 })),
@@ -261,16 +308,16 @@ fn build_mihomo_core_section(
                             ("IP DB", crate::domain::GeoDataKind::Country),
                         ]
                         .map(|(label, kind)| {
+                            let geo_disabled = view.state.selected_profile.is_none()
+                                || view.state.connection_notice.is_some()
+                                || mihomo_loading;
                             Button::new(format!("update-{label}"))
                                 .label(label)
                                 .small()
                                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                 .outline()
-                                .disabled(
-                                    view.state.selected_profile.is_none()
-                                        || view.state.connection_notice.is_some()
-                                        || view.is_pending(&["application_settings_write"]),
-                                )
+                                .disabled(geo_disabled)
+                                .when(!geo_disabled, |b| b.cursor_pointer())
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.dispatch(UiAction::UpdateGeoData(kind), cx)
                                 }))
@@ -306,6 +353,7 @@ fn build_tap_core_section(
 ) -> SettingsSection {
     let tap_version = muted(tap_version_label(lang, view), cx);
     let tap_update = view.state.tap_core_update.clone();
+    let tap_loading = view.is_pending(&["tap_core_update"]);
 
     SettingsSection::new()
         .id("settings-tap-update")
@@ -341,7 +389,8 @@ fn build_tap_core_section(
                                 .small()
                                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                 .outline()
-                                .loading(view.is_pending(&["tap_core_update"]))
+                                .loading(tap_loading)
+                                .when(!tap_loading, |b| b.cursor_pointer())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.dispatch(UiAction::UpdateTapCore, cx);
                                 })),
@@ -406,4 +455,23 @@ fn build_tap_core_section(
             ],
             lang,
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_semver_label, manifest_mihomo_version};
+
+    #[test]
+    fn format_semver_label_normalizes_prefix() {
+        assert_eq!(format_semver_label("1.19.36"), "v1.19.36");
+        assert_eq!(format_semver_label("v1.19.36"), "v1.19.36");
+        assert_eq!(format_semver_label("V0.1.0"), "v0.1.0");
+    }
+
+    #[test]
+    fn manifest_mihomo_version_loads_bundled_manifest() {
+        let version = manifest_mihomo_version().expect("bundled mihomo manifest version");
+        assert!(!version.trim().is_empty());
+        assert!(format_semver_label(&version).starts_with('v'));
+    }
 }

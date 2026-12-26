@@ -222,7 +222,7 @@ pub(super) fn render(
         .label(tr(lang, "ts.name"))
         .description(tr(lang, "ts.name_hint"))
         .keywords(&["tailscale", "hostname", "device", "主机名"])
-        .child(div().w(px(176.)).flex_shrink_0().child(gpui_kit::Styled::h(
+        .child(div().w(px(166.)).flex_shrink_0().child(gpui_kit::Styled::h(
             Input::new(&form.name).small().disabled(busy),
             px(metrics::TOOLBAR_CONTROL_HEIGHT),
         )));
@@ -253,6 +253,7 @@ pub(super) fn render(
                                 .accessibility_label(tr(lang, key))
                                 .checked(value)
                                 .disabled(busy)
+                                .when(!busy, |s| s.cursor_pointer())
                                 .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                     if key == "ts.route_ips" {
                                         this.tailscale_form.route_ips = *checked;
@@ -308,6 +309,7 @@ pub(super) fn render(
                             .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                             .outline()
                             .disabled(busy)
+                            .when(!busy, |b| b.cursor_pointer())
                             .label(tr(lang, "common.disable"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(mut settings) = this.state.core_network_settings.clone()
@@ -329,6 +331,7 @@ pub(super) fn render(
                         .primary()
                         .disabled(busy || no_profile)
                         .loading(checking)
+                        .when(!busy && !no_profile, |b| b.cursor_pointer())
                         .label(tr(
                             lang,
                             if ts.enabled {
@@ -352,6 +355,7 @@ pub(super) fn render(
                         .small()
                         .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                         .outline()
+                        .cursor_pointer()
                         .label(tr(lang, "ts.manage"))
                         .on_click(|_, _, cx| {
                             cx.open_url("https://login.tailscale.com/admin/machines")
@@ -368,6 +372,7 @@ pub(super) fn render(
                         .small()
                         .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                         .outline()
+                        .cursor_pointer()
                         .debug_selector(|| "ts-advanced".to_string())
                         .label(tr(
                             lang,
@@ -422,6 +427,7 @@ pub(super) fn render(
                         .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                         .outline()
                         .disabled(remote_busy)
+                        .when(!remote_busy, |b| b.cursor_pointer())
                         .label(tr(lang, "ts.remote.add"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_tailremote_dialog(None, window, cx);
@@ -461,6 +467,7 @@ pub(super) fn render(
                             .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                             .outline()
                             .disabled(!can_open_remote)
+                            .when(can_open_remote, |b| b.cursor_pointer())
                             .label(tr(lang, "ts.remote.open_short"))
                             .on_click(move |_, window, cx| {
                                 match crate::domain::tailremote_url(&open_url) {
@@ -479,6 +486,7 @@ pub(super) fn render(
                             .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                             .ghost()
                             .disabled(remote_busy)
+                            .when(!remote_busy, |b| b.cursor_pointer())
                             .label(tr(lang, "ts.remote.edit"))
                             .on_click(cx.listener(
                                 move |this, _, window, cx| {
@@ -503,6 +511,7 @@ pub(super) fn render(
                             .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                             .ghost()
                             .disabled(remote_busy)
+                            .when(!remote_busy, |b| b.cursor_pointer())
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.dispatch(
@@ -538,6 +547,7 @@ pub(super) fn render(
                             .outline()
                             .label(tr(lang, "ts.remote.open_short"))
                             .disabled(!can_open_remote)
+                            .when(can_open_remote, |b| b.cursor_pointer())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 match crate::domain::tailremote_url(
                                     &this.tailscale_form.target.read(cx).value(),
@@ -669,6 +679,7 @@ impl MainView {
                         .child(
                             Button::new("ts-remote-cancel")
                                 .label(tr(lang, "common.cancel"))
+                                .cursor_pointer()
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
                         .child(
@@ -676,6 +687,7 @@ impl MainView {
                                 .debug_selector(|| "ts-remote-save".to_string())
                                 .label(tr(lang, "common.save"))
                                 .primary()
+                                .cursor_pointer()
                                 .on_click(move |_, window, cx| {
                                     if save_click(window, cx) {
                                         window.close_dialog(cx);

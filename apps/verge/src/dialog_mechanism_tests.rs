@@ -6635,26 +6635,19 @@ fn settings_mcp_s1_rail_search_controls_and_actions(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
 
-    // 2) All 4 MCP sections render, revoked client is hidden, and controls align to 28px.
+    // 2) MCP sections and Clients/Audit setting rows render, and controls align to 28px.
     for section_id in [
         "settings-mcp-service",
         "settings-mcp-connect",
-        "settings-mcp-clients",
-        "settings-mcp-audit",
+        "settings-mcp-clients-row",
+        "settings-mcp-audit-row",
         "settings-mcp-error",
-        "mcp-audit-entry-11",
-        "mcp-audit-entry-10",
     ] {
         assert!(
             cx.debug_bounds(section_id).is_some(),
             "expected MCP element {section_id} to be rendered"
         );
     }
-    assert!(cx.debug_bounds("mcp-revoke-client-cursor-1").is_some());
-    assert!(
-        cx.debug_bounds("mcp-revoke-client-revoked-2").is_none(),
-        "revoked OAuth clients must not be shown"
-    );
     let expected_height = px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT);
     for control_id in [
         "mcp-copy-endpoint",
@@ -6667,8 +6660,8 @@ fn settings_mcp_s1_rail_search_controls_and_actions(cx: &mut TestAppContext) {
         "mcp-copy-oauth-url",
         "mcp-client-select",
         "mcp-copy-client-config",
-        "mcp-revoke-client-cursor-1",
-        "mcp-clear-audit",
+        "mcp-open-clients",
+        "mcp-open-audit",
     ] {
         let bounds = cx
             .debug_bounds(control_id)
@@ -6722,6 +6715,16 @@ fn settings_mcp_s1_rail_search_controls_and_actions(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(cx.read_entity(&view, |v, _| v.mcp_form.reveal_static_token));
 
+    // Open Authorized Clients modal dialog and verify active/revoked filtering + revoke action.
+    let open_clients_btn = cx.debug_bounds("mcp-open-clients").unwrap();
+    cx.simulate_click(open_clients_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert!(cx.debug_bounds("mcp-revoke-client-cursor-1").is_some());
+    assert!(
+        cx.debug_bounds("mcp-revoke-client-revoked-2").is_none(),
+        "revoked OAuth clients must not be shown"
+    );
     let revoke_btn = cx.debug_bounds("mcp-revoke-client-cursor-1").unwrap();
     cx.simulate_click(revoke_btn.center(), Modifiers::default());
     cx.run_until_parked();
@@ -6732,7 +6735,8 @@ fn settings_mcp_s1_rail_search_controls_and_actions(cx: &mut TestAppContext) {
             client_id: "cursor-1".into()
         })
     );
-    cx.update(|_, cx| {
+    cx.update(|window, cx| {
+        window.close_dialog(cx);
         view.update(cx, |v, cx| {
             v.state.pending.clear();
             cx.notify();
@@ -6740,6 +6744,13 @@ fn settings_mcp_s1_rail_search_controls_and_actions(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
 
+    // Open Call Records modal dialog and verify entries + clear action.
+    let open_audit_btn = cx.debug_bounds("mcp-open-audit").unwrap();
+    cx.simulate_click(open_audit_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert!(cx.debug_bounds("mcp-audit-entry-11").is_some());
+    assert!(cx.debug_bounds("mcp-audit-entry-10").is_some());
     let clear_btn = cx.debug_bounds("mcp-clear-audit").unwrap();
     cx.simulate_click(clear_btn.center(), Modifiers::default());
     cx.run_until_parked();
@@ -6748,7 +6759,8 @@ fn settings_mcp_s1_rail_search_controls_and_actions(cx: &mut TestAppContext) {
         clear_req.request,
         UiRequest::Profile(AppCommand::ClearMcpAuditLog)
     );
-    cx.update(|_, cx| {
+    cx.update(|window, cx| {
+        window.close_dialog(cx);
         view.update(cx, |v, cx| {
             v.state.pending.clear();
             cx.notify();

@@ -256,6 +256,7 @@ pub(super) fn render(
                                 ))
                                 .checked(policy.enabled)
                                 .disabled(busy)
+                                .when(!busy, |s| s.cursor_pointer())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.dispatch(
                                         UiAction::Optimization(OptCommand::ConfigureFailover {
@@ -283,6 +284,7 @@ pub(super) fn render(
                         .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                         .outline()
                         .disabled(busy)
+                        .when(!busy, |b| b.cursor_pointer())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.dispatch(
                                 UiAction::Optimization(OptCommand::SetActiveProbes {
@@ -309,6 +311,7 @@ pub(super) fn render(
                             cx,
                         )
                         .disabled(busy)
+                        .when(!busy, |b| b.cursor_pointer())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.dispatch(
                                 UiAction::Optimization(OptCommand::ConfigureFailover {
@@ -337,6 +340,7 @@ pub(super) fn render(
                                 cx,
                             )
                             .disabled(busy)
+                            .when(!busy, |b| b.cursor_pointer())
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.dispatch(
@@ -368,6 +372,7 @@ pub(super) fn render(
                             .tooltip(target_group_tooltip)
                             .label(target_group_label)
                             .disabled(busy)
+                            .when(!busy, |b| b.cursor_pointer())
                             .dropdown_menu(move |menu, _, _| {
                                 let auto_owner = failover_owner.clone();
                                 let mut auto_policy = policy_for_menu.clone();
@@ -460,6 +465,7 @@ pub(super) fn render(
                             .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                             .outline()
                             .disabled(busy)
+                            .when(!busy, |b| b.cursor_pointer())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dispatch(
                                     UiAction::Optimization(OptCommand::ClearFailoverHistory),
@@ -482,6 +488,7 @@ pub(super) fn render(
                             .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                             .outline()
                             .disabled(busy)
+                            .when(!busy, |b| b.cursor_pointer())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.dispatch(
                                     UiAction::Optimization(OptCommand::RevertFailover {
@@ -541,6 +548,7 @@ pub(super) fn render(
                                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                 .outline()
                                 .disabled(scenes_busy)
+                                .when(!scenes_busy, |b| b.cursor_pointer())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_add_scene_dialog(window, cx);
                                 })),
@@ -589,6 +597,7 @@ pub(super) fn render(
                                 .accessibility_label(rule.name.clone())
                                 .checked(rule.enabled)
                                 .disabled(scenes_busy)
+                                .when(!scenes_busy, |s| s.cursor_pointer())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.dispatch(
                                         UiAction::UpdateNetworkScenes(toggled.clone()),
@@ -606,6 +615,7 @@ pub(super) fn render(
                                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                 .ghost()
                                 .disabled(scenes_busy)
+                                .when(!scenes_busy, |b| b.cursor_pointer())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.dispatch(
                                         UiAction::UpdateNetworkScenes(removed.clone()),
@@ -645,6 +655,7 @@ pub(super) fn render(
                                 .accessibility_label(tr(lang, "health.active_probes"))
                                 .checked(active_probes)
                                 .disabled(busy)
+                                .when(!busy, |s| s.cursor_pointer())
                                 .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                     this.dispatch(
                                         UiAction::Optimization(OptCommand::SetActiveProbes {
@@ -675,6 +686,7 @@ pub(super) fn render(
                             .accessibility_label(tr(lang, "health.observation"))
                             .checked(observe)
                             .disabled(busy)
+                            .when(!busy, |s| s.cursor_pointer())
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 this.dispatch(
                                     UiAction::Optimization(OptCommand::Configure {
@@ -822,6 +834,7 @@ impl MainView {
                                                     .label(tr(lang, key))
                                                     .xsmall()
                                                     .outline()
+                                                    .cursor_pointer()
                                                     .selected(kind == item_kind)
                                                     .on_click(move |_, _, cx| {
                                                         draft_ref.update(cx, |s, cx| {
@@ -859,6 +872,7 @@ impl MainView {
                                                     .label(tr(lang, key))
                                                     .xsmall()
                                                     .outline()
+                                                    .cursor_pointer()
                                                     .selected(mode == item_mode)
                                                     .on_click(move |_, _, cx| {
                                                         draft_ref.update(cx, |s, cx| {
@@ -894,6 +908,7 @@ impl MainView {
                                                     .label(tr(lang, key))
                                                     .xsmall()
                                                     .outline()
+                                                    .cursor_pointer()
                                                     .selected(sys_proxy == item_proxy)
                                                     .on_click(move |_, _, cx| {
                                                         draft_ref.update(cx, |s, cx| {
@@ -937,6 +952,7 @@ impl MainView {
                                                             ))
                                                             .xsmall()
                                                             .outline()
+                                                            .cursor_pointer()
                                                             .selected(sel_group.is_none())
                                                             .on_click(move |_, _, cx| {
                                                                 draft_ref.update(cx, |s, cx| {
@@ -956,6 +972,7 @@ impl MainView {
                                                         .label(g.clone())
                                                         .xsmall()
                                                         .outline()
+                                                        .cursor_pointer()
                                                         .selected(
                                                             sel_group.as_deref()
                                                                 == Some(g.as_str()),
@@ -995,6 +1012,7 @@ impl MainView {
                                                                 .label(node)
                                                                 .xsmall()
                                                                 .outline()
+                                                                .cursor_pointer()
                                                                 .selected(
                                                                     sel_node.as_deref()
                                                                         == Some(n.as_str()),
@@ -1029,6 +1047,7 @@ impl MainView {
                                 .label(tr(lang, "common.cancel"))
                                 .small()
                                 .outline()
+                                .cursor_pointer()
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
                         .child(
@@ -1038,6 +1057,7 @@ impl MainView {
                                 .small()
                                 .primary()
                                 .disabled(built.is_none())
+                                .when(built.is_some(), |b| b.cursor_pointer())
                                 .on_click(move |_, window, cx| {
                                     if let Some(rule) = built.clone() {
                                         view.update(cx, |view, cx| {

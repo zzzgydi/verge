@@ -142,6 +142,7 @@ pub(super) fn render(
                                 .small()
                                 .w(control_height)
                                 .h(control_height)
+                                .cursor_pointer()
                                 .icon(IconName::Copy)
                                 .accessibility_label(tr(lang, "mitm.action.copy"))
                                 .tooltip(tr(lang, "mitm.action.copy"))
@@ -191,6 +192,7 @@ pub(super) fn render(
                                 .h(control_height)
                                 .loading(busy)
                                 .disabled(busy || !has_ca_file)
+                                .when(!busy && has_ca_file, |b| b.cursor_pointer())
                                 .icon(IconName::Check)
                                 .label(tr(lang, "mitm.cert.trust_action"))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -219,6 +221,7 @@ pub(super) fn render(
                                 .small()
                                 .h(control_height)
                                 .disabled(busy || !has_ca_file)
+                                .when(!busy && has_ca_file, |b| b.cursor_pointer())
                                 .icon(IconName::ExternalLink)
                                 .label(tr(lang, "mitm.cert.export_action"))
                                 .on_click(cx.listener(|_, _, _, cx| {
@@ -233,6 +236,7 @@ pub(super) fn render(
                                     .small()
                                     .w(control_height)
                                     .h(control_height)
+                                    .cursor_pointer()
                                     .icon(IconName::Copy)
                                     .accessibility_label(tr(lang, "mitm.action.copy"))
                                     .tooltip(tr(lang, "mitm.action.copy"))
@@ -282,6 +286,7 @@ pub(super) fn render(
                             Button::new("mitm-reveal-exported-ca")
                                 .outline()
                                 .xsmall()
+                                .cursor_pointer()
                                 .label(tr(lang, "mitm.cert.reveal"))
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     cx.reveal_path(Path::new(&reveal_path));
@@ -291,6 +296,7 @@ pub(super) fn render(
                             Button::new("mitm-copy-exported-ca")
                                 .ghost()
                                 .xsmall()
+                                .cursor_pointer()
                                 .icon(IconName::Copy)
                                 .accessibility_label(tr(lang, "mitm.action.copy"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -359,6 +365,7 @@ pub(super) fn render(
                             .outline()
                             .small()
                             .h(control_height)
+                            .cursor_pointer()
                             .icon(IconName::LayoutDashboard)
                             .label(tr(lang, "mitm.cert.qr_button"))
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -378,6 +385,7 @@ pub(super) fn render(
                             .small()
                             .w(control_height)
                             .h(control_height)
+                            .cursor_pointer()
                             .icon(IconName::Copy)
                             .accessibility_label(tr(lang, "mitm.action.copy"))
                             .tooltip(tr(lang, "mitm.action.copy"))
@@ -453,6 +461,7 @@ pub(super) fn render(
                         .small()
                         .h(control_height)
                         .disabled(busy)
+                        .when(!busy, |b| b.cursor_pointer())
                         .label(tr(lang, "mitm.scope.rules_configure"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             open_scope_rules_dialog(this, window, cx);
@@ -464,12 +473,15 @@ pub(super) fn render(
                 .debug_id("settings-mitm-block-quic")
                 .label(tr(lang, "mitm.scope.block_quic_label"))
                 .description(tr(lang, "mitm.scope.block_quic_desc"))
-                .keywords(&["mitm", "quic", "udp", "443", "http3", "拦截", "回退"])
+                .keywords(&[
+                    "mitm", "quic", "udp", "443", "http3", "auto", "自动", "拦截", "回退",
+                ])
                 .child(
                     Switch::new("mitm-block-quic-switch")
                         .accessibility_label(tr(lang, "mitm.scope.block_quic_label"))
                         .checked(block_quic)
                         .disabled(busy)
+                        .when(!busy, |s| s.cursor_pointer())
                         .on_click(cx.listener(|this, checked: &bool, window, cx| {
                             let checked = *checked;
                             this.mitm_page.update(cx, |page, cx| {
@@ -488,14 +500,15 @@ pub(super) fn render(
                 .label(tr(lang, "mitm.scope.clear_on_start_label"))
                 .description(tr(lang, "mitm.scope.clear_on_start_desc"))
                 .keywords(&[
-                    "mitm", "clear", "history", "start", "reset", "flows", "清空", "历史", "开启",
-                    "抓包", "重置",
+                    "mitm", "clear", "history", "start", "reset", "flows", "auto", "自动", "清空",
+                    "历史", "开启", "抓包", "重置",
                 ])
                 .child(
                     Switch::new("mitm-clear-on-start-switch")
                         .accessibility_label(tr(lang, "mitm.scope.clear_on_start_label"))
                         .checked(clear_on_start)
                         .disabled(busy)
+                        .when(!busy, |s| s.cursor_pointer())
                         .on_click(cx.listener(|this, checked: &bool, window, cx| {
                             let checked = *checked;
                             this.mitm_page.update(cx, |page, cx| {
@@ -550,6 +563,7 @@ pub(super) fn render(
                                 .h(control_height)
                                 .outline()
                                 .disabled(busy)
+                                .when(!busy, |b| b.cursor_pointer())
                                 .label(tr(lang, "common.save"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     save_storage_limit(this, window, cx);
@@ -581,6 +595,7 @@ fn render_mode_toggle(
             segmented_option(id, tr(lang, label_key), active, cx)
                 .debug_selector(move || id.into())
                 .disabled(disabled)
+                .when(!disabled, |b| b.cursor_pointer())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if this.state.tap_status.config.scope_mode == mode
                         && this.mitm_page.read(cx).scope_mode == mode
@@ -620,6 +635,7 @@ fn render_upstream_toggle(
             segmented_option(id, tr(lang, label_key), active, cx)
                 .debug_selector(move || id.into())
                 .disabled(disabled)
+                .when(!disabled, |b| b.cursor_pointer())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if this.state.tap_status.config.upstream_mode == mode
                         && this.mitm_page.read(cx).scope_upstream_mode == mode
@@ -801,6 +817,7 @@ fn open_scope_rules_dialog(view: &mut MainView, window: &mut Window, cx: &mut Co
                             .debug_selector(|| "mitm-scope-reset".into())
                             .outline()
                             .disabled(busy)
+                            .when(!busy, |b| b.cursor_pointer())
                             .label(tr(lang, "mitm.scope.reset"))
                             .on_click(move |_, window, cx| {
                                 let saved =
@@ -823,6 +840,7 @@ fn open_scope_rules_dialog(view: &mut MainView, window: &mut Window, cx: &mut Co
                             .child(
                                 Button::new("mitm-scope-rules-cancel")
                                     .outline()
+                                    .cursor_pointer()
                                     .label(tr(lang, "common.cancel"))
                                     .on_click(|_, window, cx| {
                                         window.close_dialog(cx);
@@ -834,6 +852,7 @@ fn open_scope_rules_dialog(view: &mut MainView, window: &mut Window, cx: &mut Co
                                     .primary()
                                     .loading(busy)
                                     .disabled(busy)
+                                    .when(!busy, |b| b.cursor_pointer())
                                     .icon(IconName::Check)
                                     .label(tr(lang, "mitm.scope.save_apply"))
                                     .on_click(move |_, window, cx| {
@@ -989,6 +1008,7 @@ fn open_cert_qr_dialog(
                         Button::new("mitm-qr-dialog-copy")
                             .debug_selector(|| "mitm-qr-dialog-copy".into())
                             .outline()
+                            .cursor_pointer()
                             .icon(IconName::Copy)
                             .label(tr(lang, "mitm.action.copy"))
                             .on_click(move |_, window, cx| {
@@ -1003,6 +1023,7 @@ fn open_cert_qr_dialog(
                         Button::new("mitm-qr-dialog-close")
                             .debug_selector(|| "mitm-qr-dialog-close".into())
                             .primary()
+                            .cursor_pointer()
                             .label(tr(lang, "mitm.cert.qr_dialog.close"))
                             .on_click(|_, window, cx| {
                                 window.close_dialog(cx);

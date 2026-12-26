@@ -54,24 +54,26 @@ pub(super) fn render_row(view: &MainView, cx: &mut Context<MainView>) -> Setting
                         .small()
                         .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
                         .disabled(busy)
+                        .when(!busy, |b| b.cursor_pointer())
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_system_proxy_dialog(window, cx)
                         })),
                 )
-                .child(
+                .child({
+                    let toggle_disabled = busy
+                        || (!enabled
+                            && !runtime.as_ref().is_some_and(
+                                crate::domain::RuntimeSettings::supports_system_proxy,
+                            ));
                     Switch::new("settings-system-proxy-toggle")
                         .accessibility_label(tr(lang, "home.system_proxy"))
                         .checked(enabled)
-                        .disabled(
-                            busy || (!enabled
-                                && !runtime.as_ref().is_some_and(
-                                    crate::domain::RuntimeSettings::supports_system_proxy,
-                                )),
-                        )
+                        .disabled(toggle_disabled)
+                        .when(!toggle_disabled, |s| s.cursor_pointer())
                         .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                             this.dispatch(UiAction::SetSystemProxy { enabled: *checked }, cx);
-                        })),
-                ),
+                        }))
+                }),
         )
 }
 fn format_proxy_endpoint(host: &str, port: u16) -> Option<String> {
@@ -214,6 +216,7 @@ impl MainView {
                                     .debug_selector(|| "proxy-copy-status-address".into())
                                     .ghost()
                                     .small()
+                                    .cursor_pointer()
                                     .w(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
                                     .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
                                     .icon(IconName::Copy)
@@ -248,6 +251,7 @@ impl MainView {
                                 Switch::new(id)
                                     .accessibility_label(tr(lang, key))
                                     .checked(value)
+                                    .cursor_pointer()
                                     .on_click(move |checked, _, cx| {
                                         draft.update(cx, |draft, cx| {
                                             if id == "proxy-pac-mode" {
@@ -289,6 +293,7 @@ impl MainView {
                                     Switch::new("proxy-default-bypass")
                                         .accessibility_label(tr(lang, "proxy.default_bypass"))
                                         .checked(state.settings.use_default_bypass)
+                                        .cursor_pointer()
                                         .on_click(move |checked, _, cx| {
                                             default_bypass_draft.update(cx, |draft, cx| {
                                                 draft.settings.use_default_bypass = *checked;
@@ -342,6 +347,7 @@ impl MainView {
                                     Switch::new("proxy-validate-bypass")
                                         .accessibility_label(tr(lang, "proxy.validate_bypass"))
                                         .checked(state.settings.validate_bypass)
+                                        .cursor_pointer()
                                         .on_click(move |checked, _, cx| {
                                             validate_bypass_draft.update(cx, |draft, cx| {
                                                 draft.settings.validate_bypass = *checked;
@@ -404,6 +410,7 @@ impl MainView {
                         .child(
                             Button::new("proxy-dialog-cancel")
                                 .label(tr(lang, "common.cancel"))
+                                .cursor_pointer()
                                 .on_click(move |_, window, cx| {
                                     cancel_owner
                                         .update(cx, |this, _| this.pending_proxy_settings = None);
@@ -415,6 +422,7 @@ impl MainView {
                                 .debug_selector(|| "proxy-dialog-save".into())
                                 .label(tr(lang, "common.save"))
                                 .primary()
+                                .cursor_pointer()
                                 .on_click(move |_, window, cx| {
                                     let draft = save.read(cx);
                                     let mut settings = draft.settings.clone();

@@ -278,6 +278,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
                                     .small()
                                     .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                     .outline()
+                                    .cursor_pointer()
                                     .label(tr(lang, "settings.search.clear"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.clear_settings_search(window, cx);
@@ -363,6 +364,7 @@ fn render_topbar(view: &MainView, narrow: bool, hairline: Hsla, lang: Lang) -> D
                         .small()
                         .w(control_height)
                         .h(control_height)
+                        .cursor_pointer()
                         .tooltip(tr(lang, "settings.github.tooltip"))
                         .on_click(|_, _, _| {
                             crate::gui::open_external_url(crate::gui::VERGE_GITHUB_URL);
@@ -545,6 +547,7 @@ fn render_nav_strip(
                 .ghost()
                 .small()
                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                .cursor_pointer()
                 .px(px(7.))
                 .rounded(px(6.))
                 .border_1()
@@ -666,6 +669,7 @@ fn build_general_section(
                                 settings.theme == theme,
                                 cx,
                             )
+                            .cursor_pointer()
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.dispatch(UiAction::UpdateSettings(updated.clone()), cx);
@@ -690,6 +694,7 @@ fn build_general_section(
                                 settings.language == language,
                                 cx,
                             )
+                            .cursor_pointer()
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.dispatch(UiAction::UpdateSettings(updated.clone()), cx);
@@ -722,11 +727,13 @@ fn build_general_section(
                 .keywords(&["launch", "login", "autostart", "startup", "自启"])
                 .child({
                     let current = settings.clone();
+                    let launch_disabled = dev || view.is_pending(&["application_settings_write"]);
                     h_flex().child(
                         Switch::new("switch-launch-at-login")
                             .accessibility_label(tr(lang, "settings.launch_at_login"))
                             .checked(settings.launch_at_login)
-                            .disabled(dev || view.is_pending(&["application_settings_write"]))
+                            .disabled(launch_disabled)
+                            .when(!launch_disabled, |s| s.cursor_pointer())
                             .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                 let mut updated = current.clone();
                                 updated.launch_at_login = *checked;
@@ -749,14 +756,16 @@ fn build_general_section(
                             Input::new(&view.global_hotkey).small(),
                             px(metrics::TOOLBAR_CONTROL_HEIGHT),
                         ))
-                        .child(
+                        .child({
+                            let hotkey_loading = view.is_pending(&["application_settings_write"]);
                             Button::new("save-global-hotkey")
                                 .disabled(dev)
                                 .label(tr(lang, "common.save"))
                                 .small()
                                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                 .outline()
-                                .loading(view.is_pending(&["application_settings_write"]))
+                                .loading(hotkey_loading)
+                                .when(!dev && !hotkey_loading, |b| b.cursor_pointer())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let value =
                                         this.global_hotkey.read(cx).value().trim().to_string();
@@ -768,8 +777,8 @@ fn build_general_section(
                                     updated.global_hotkey =
                                         if value.is_empty() { None } else { Some(value) };
                                     this.dispatch(UiAction::UpdateSettings(updated), cx);
-                                })),
-                        ),
+                                }))
+                        }),
                 ),
         )
 }
@@ -785,6 +794,8 @@ fn build_system_section(
 ) -> SettingsSection {
     let helper = helper_label(lang, view);
     let helper_busy = view.is_pending(&["helper_write"]);
+    let settings_writing = view.is_pending(&["application_settings_write"]);
+    let import_preview_loading = view.is_pending(&["settings_import_preview"]);
     let helper_installable = matches!(
         view.state.helper_status,
         Some(HelperStatus::NotInstalled | HelperStatus::Incompatible { .. })
@@ -821,6 +832,7 @@ fn build_system_section(
                                 .small()
                                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                 .outline()
+                                .cursor_pointer()
                                 .on_click(move |_, window, cx| {
                                     open_path_in_finder(
                                         &data_directory_open,
@@ -841,6 +853,7 @@ fn build_system_section(
                                 .accessibility_label(tr(lang, "settings.system.copy_path"))
                                 .tooltip(tr(lang, "settings.system.copy_path"))
                                 .outline()
+                                .cursor_pointer()
                                 .on_click(move |_, window, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         data_directory_copy.clone(),
@@ -885,6 +898,7 @@ fn build_system_section(
                                     .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                     .outline()
                                     .loading(helper_busy)
+                                    .when(!dev && !helper_busy, |b| b.cursor_pointer())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.dispatch(UiAction::InstallHelper, cx);
                                     })),
@@ -901,6 +915,7 @@ fn build_system_section(
                                     .outline()
                                     .danger()
                                     .loading(helper_busy)
+                                    .when(!helper_busy, |b| b.cursor_pointer())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.confirm_uninstall_helper(window, cx);
                                     })),
@@ -921,7 +936,8 @@ fn build_system_section(
                             .small()
                             .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                             .outline()
-                            .loading(view.is_pending(&["application_settings_write"]))
+                            .loading(settings_writing)
+                            .when(!settings_writing, |b| b.cursor_pointer())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.dispatch(
                                     UiAction::ExportDiagnostics {
@@ -946,7 +962,8 @@ fn build_system_section(
                             .small()
                             .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                             .outline()
-                            .loading(view.is_pending(&["application_settings_write"]))
+                            .loading(settings_writing)
+                            .when(!settings_writing, |b| b.cursor_pointer())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.dispatch(
                                     UiAction::ExportApplicationSettings {
@@ -971,7 +988,8 @@ fn build_system_section(
                             .small()
                             .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                             .outline()
-                            .loading(view.is_pending(&["settings_import_preview"]))
+                            .loading(import_preview_loading)
+                            .when(!import_preview_loading, |b| b.cursor_pointer())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let lang = this.lang();
                                 let receiver = cx.prompt_for_paths(PathPromptOptions {
@@ -1041,6 +1059,7 @@ fn build_system_section(
                                 .small()
                                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                 .outline()
+                                .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.confirm_reset_scope(scope, window, cx);
                                 }))
@@ -1082,6 +1101,7 @@ fn build_system_section(
                                 .small()
                                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
                                 .outline()
+                                .cursor_pointer()
                                 .on_click(move |_, window, cx| {
                                     open_path_in_finder(&reveal_path, true, lang, window, cx);
                                 }),
@@ -1096,6 +1116,7 @@ fn build_system_section(
                                 .accessibility_label(tr(lang, "settings.system.copy_path"))
                                 .tooltip(tr(lang, "settings.system.copy_path"))
                                 .outline()
+                                .cursor_pointer()
                                 .on_click(move |_, window, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         copy_path.clone(),
