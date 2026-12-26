@@ -1,4 +1,7 @@
-use super::{ProxyPage, TOOLBAR_CONTROL_RADIUS, TOOLBAR_ICON_SIZE};
+use super::{
+    MIDDLE_PANE_LEFT_INSET, MIDDLE_PANE_RIGHT_INSET, ProxyPage, TOOLBAR_CONTROL_RADIUS,
+    TOOLBAR_ICON_SIZE,
+};
 use crate::{
     appearance::{self, metrics},
     i18n::{Lang, fmt, tr},
@@ -281,6 +284,13 @@ pub(super) fn render(
     let name = entry.name.clone();
     let lang = page.lang;
     let trailing_action_width = trailing_action_width(lang, window);
+    let fallback_width = f32::from(trailing_action_width);
+    let spectrum_width = page
+        .measured_test_group_width
+        .filter(|(measured_lang, _)| *measured_lang == lang)
+        .map(|(_, width)| px(width))
+        .unwrap_or(trailing_action_width);
+    let current_spectrum_width = f32::from(spectrum_width);
     let stats = page.group_stats(group);
     let can_cancel = stats.queued > 0;
     let filter = page.group_filters.get(&name);
@@ -362,6 +372,7 @@ pub(super) fn render(
                 .flex_shrink_0()
                 .rounded(px(TOOLBAR_CONTROL_RADIUS))
                 .outline()
+                .when(entry.selected.is_some(), |button| button.cursor_pointer())
                 .accessibility_label(tr(lang, "proxies.locate"))
                 .tooltip(tr(lang, "proxies.locate"))
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -389,7 +400,7 @@ pub(super) fn render(
                     .outline()
                     .tooltip(fastest_tooltip)
                     .when(fastest_actionable, |button| {
-                        active_dropdown_style(button, dark, cx)
+                        active_dropdown_style(button, dark, cx).cursor_pointer()
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.pick_fastest(group, cx);
@@ -406,56 +417,94 @@ pub(super) fn render(
                 false,
             ))
         })
-        .child(if can_cancel {
-            crate::kubai_icons::attach_kubai_button_icon(
-                Button::new(SharedString::from(format!("test-group-{group}")))
-                    .debug_selector(move || format!("test-group-{group}"))
-                    .small()
-                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                    .w(trailing_action_width)
-                    .justify_center()
-                    .flex_shrink_0()
-                    .rounded(px(TOOLBAR_CONTROL_RADIUS))
-                    .danger()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.cancel_group_tests(group, cx);
-                    })),
-                page.kubai_icons.clone(),
-                crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
-                    group,
-                    crate::kubai_icons::ProxyGroupActionSlot::HeaderTestOrStop,
-                ),
-                crate::kubai_icons::KubaiLineIcon::CircleStop,
-                px(TOOLBAR_ICON_SIZE),
-                Some(tr(lang, "proxies.stop_testing").into()),
-                false,
-                false,
+        .child({
+            let test_group_button = if can_cancel {
+                crate::kubai_icons::attach_kubai_button_icon(
+                    Button::new(SharedString::from(format!("test-group-{group}")))
+                        .debug_selector(move || format!("test-group-{group}"))
+                        .small()
+                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                        .w(trailing_action_width)
+                        .justify_center()
+                        .flex_shrink_0()
+                        .rounded(px(TOOLBAR_CONTROL_RADIUS))
+                        .danger()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.cancel_group_tests(group, cx);
+                        })),
+                    page.kubai_icons.clone(),
+                    crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
+                        group,
+                        crate::kubai_icons::ProxyGroupActionSlot::HeaderTestOrStop,
+                    ),
+                    crate::kubai_icons::KubaiLineIcon::CircleStop,
+                    px(TOOLBAR_ICON_SIZE),
+                    Some(tr(lang, "proxies.stop_testing").into()),
+                    false,
+                    false,
+                )
+            } else {
+                let tests_blocked = page.tests_blocked();
+                crate::kubai_icons::attach_kubai_button_icon(
+                    Button::new(SharedString::from(format!("test-group-{group}")))
+                        .debug_selector(move || format!("test-group-{group}"))
+                        .small()
+                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                        .w(trailing_action_width)
+                        .justify_center()
+                        .flex_shrink_0()
+                        .rounded(px(TOOLBAR_CONTROL_RADIUS))
+                        .outline()
+                        .when(!tests_blocked, |button| button.cursor_pointer())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.test_all(group, cx);
+                        })),
+                    page.kubai_icons.clone(),
+                    crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
+                        group,
+                        crate::kubai_icons::ProxyGroupActionSlot::HeaderTestOrStop,
+                    ),
+                    crate::kubai_icons::KubaiLineIcon::Gauge,
+                    px(TOOLBAR_ICON_SIZE),
+                    Some(tr(lang, "proxies.test_group").into()),
+                    tests_blocked,
+                    false,
+                )
+            };
+            let entity_for_test_group = cx.entity().downgrade();
+            let measure_test_group = canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let width = f32::from(bounds.size.width);
+                    if width <= 1.0 || (width - current_spectrum_width).abs() <= 0.5 {
+                        return;
+                    }
+                    let entity = entity_for_test_group.clone();
+                    window.on_next_frame(move |_, cx| {
+                        let _ = entity.update(cx, |page, cx| {
+                            let prev = page
+                                .measured_test_group_width
+                                .filter(|(measured_lang, _)| *measured_lang == lang)
+                                .map(|(_, measured)| measured)
+                                .unwrap_or(fallback_width);
+                            if (prev - width).abs() > 0.5 {
+                                page.measured_test_group_width = Some((lang, width));
+                                cx.notify();
+                            }
+                        });
+                    });
+                },
             )
-        } else {
-            crate::kubai_icons::attach_kubai_button_icon(
-                Button::new(SharedString::from(format!("test-group-{group}")))
-                    .debug_selector(move || format!("test-group-{group}"))
-                    .small()
-                    .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                    .w(trailing_action_width)
-                    .justify_center()
-                    .flex_shrink_0()
-                    .rounded(px(TOOLBAR_CONTROL_RADIUS))
-                    .outline()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.test_all(group, cx);
-                    })),
-                page.kubai_icons.clone(),
-                crate::kubai_icons::KubaiIconSlot::ProxyGroupAction(
-                    group,
-                    crate::kubai_icons::ProxyGroupActionSlot::HeaderTestOrStop,
-                ),
-                crate::kubai_icons::KubaiLineIcon::Gauge,
-                px(TOOLBAR_ICON_SIZE),
-                Some(tr(lang, "proxies.test_group").into()),
-                page.tests_blocked(),
-                false,
-            )
+            .absolute()
+            .size_full();
+            div()
+                .relative()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .child(measure_test_group)
+                .child(test_group_button)
         });
 
     let filter_row = h_flex()
@@ -506,6 +555,7 @@ pub(super) fn render(
                 .flex_shrink_0()
                 .rounded(px(TOOLBAR_CONTROL_RADIUS))
                 .outline()
+                .cursor_pointer()
                 .dropdown_caret(true)
                 .selected(sort != 0)
                 .tooltip(sort_label.clone())
@@ -540,6 +590,7 @@ pub(super) fn render(
                 .flex_shrink_0()
                 .rounded(px(TOOLBAR_CONTROL_RADIUS))
                 .outline()
+                .cursor_pointer()
                 .dropdown_caret(true)
                 .selected(active_filters > 0)
                 .tooltip(filter_label.clone())
@@ -584,13 +635,14 @@ pub(super) fn render(
                     )
                 }),
         )
-        .child(super::rail::render_inline(group, page, cx));
+        .child(super::rail::render_inline(group, page, spectrum_width, cx));
 
     v_flex()
         .debug_selector(move || format!("proxy-tools-{group}"))
         .flex_shrink_0()
         .w_full()
-        .px(px(14.))
+        .pl(px(MIDDLE_PANE_LEFT_INSET))
+        .pr(px(MIDDLE_PANE_RIGHT_INSET))
         .py(px(10.))
         .gap(px(8.))
         .border_b_1()

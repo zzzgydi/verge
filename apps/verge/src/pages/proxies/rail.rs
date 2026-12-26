@@ -2,12 +2,12 @@ use super::ProxyPage;
 use crate::{
     appearance::{self, metrics},
     domain::{AppError, ProxySnapshot, TailscaleSettings},
-    i18n::{fmt, tr},
+    i18n::tr,
     pages::home::nodes::{
         NodeSummary, horizontal_segment_radii, lerp_hsla, scale_shadows, tier_colors,
     },
 };
-use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, tooltip::Tooltip, v_flex};
+use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -28,7 +28,6 @@ const SPECTRUM_HALO_HEIGHT: f32 = 16.0;
 const SPECTRUM_IDLE_HEIGHT: f32 = 10.0;
 const SPECTRUM_ACTIVE_HEIGHT: f32 = 12.0;
 const SPECTRUM_OUTER_INSET: f32 = 2.0;
-const INLINE_SPECTRUM_WIDTH: f32 = 84.0;
 const TIER_TRACK_HEIGHT: f32 = 5.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -596,6 +595,7 @@ impl ProxyRailOverlay {
 pub(super) fn render_inline(
     group_index: usize,
     page: &ProxyPage,
+    spectrum_width: Pixels,
     cx: &mut Context<ProxyPage>,
 ) -> AnyElement {
     let summary = GroupSpectrumSummary::from_group(
@@ -605,33 +605,19 @@ pub(super) fn render_inline(
         &page.delay_errors,
         page.tailscale_settings.as_ref(),
     );
-    let total = summary.total();
-    let total_tooltip = fmt(
-        page.lang,
-        "proxies.group_items_total",
-        &[("count", &total.to_string())],
-    );
 
     h_flex()
         .debug_selector(|| "proxies-latency-strip".into())
         .flex_shrink_0()
         .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-        .pl(px(4.))
-        .gap(px(6.))
         .items_center()
-        .child(render_spectrum(group_index, page, &summary, cx))
-        .child(
-            div()
-                .id("proxies-rail-total")
-                .debug_selector(|| "proxies-rail-total".into())
-                .flex_shrink_0()
-                .text_size(px(11.))
-                .font_medium()
-                .font_features(appearance::tabular_nums())
-                .text_color(cx.theme().muted_foreground)
-                .tooltip(move |window, cx| Tooltip::new(total_tooltip.clone()).build(window, cx))
-                .child(total.to_string()),
-        )
+        .child(render_spectrum(
+            group_index,
+            page,
+            &summary,
+            spectrum_width,
+            cx,
+        ))
         .into_any_element()
 }
 
@@ -639,6 +625,7 @@ fn render_spectrum(
     group_index: usize,
     page: &ProxyPage,
     summary: &GroupSpectrumSummary,
+    spectrum_width: Pixels,
     cx: &mut Context<ProxyPage>,
 ) -> impl IntoElement {
     let lang = page.lang;
@@ -708,7 +695,6 @@ fn render_spectrum(
     let halo = div()
         .w_full()
         .h(px(geom.halo_height))
-        .px(px(2.))
         .rounded(px(geom.halo_radius))
         .flex()
         .items_center()
@@ -728,7 +714,7 @@ fn render_spectrum(
         .relative()
         .flex()
         .flex_shrink_0()
-        .w(px(INLINE_SPECTRUM_WIDTH))
+        .w(spectrum_width)
         .h(px(geom.halo_height))
         .items_center()
         .justify_center()

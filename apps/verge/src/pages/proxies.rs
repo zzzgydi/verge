@@ -61,6 +61,14 @@ fn resolve_leaf_in<'a>(snapshot: &'a ProxySnapshot, start: &'a str) -> &'a str {
 
 pub(super) const TOOLBAR_CONTROL_RADIUS: f32 = 6.0;
 pub(super) const TOOLBAR_ICON_SIZE: f32 = 14.0;
+/// Shared left inset for the middle-pane group header, filter bar, and node cell content so the
+/// group heading, filter input, and left-column node labels align on one vertical spine.
+pub(super) const MIDDLE_PANE_LEFT_INSET: f32 = metrics::ITEM_INSET + 2.0;
+/// Shared right inset matching the topbar (`FULL_BLEED_HEADER_PX`) so `test-all-groups`,
+/// `test-group`, and the latency spectrum share one right edge.
+pub(super) const MIDDLE_PANE_RIGHT_INSET: f32 = metrics::FULL_BLEED_HEADER_PX;
+const NODE_LIST_SCROLLBAR_GUTTER: f32 = 10.0;
+pub(super) const NODE_CELL_RIGHT_INSET: f32 = MIDDLE_PANE_RIGHT_INSET - NODE_LIST_SCROLLBAR_GUTTER;
 
 pub(super) struct ResolvedRoute<'a> {
     pub(super) leaf: String,
@@ -110,6 +118,7 @@ pub struct ProxyPage {
     sizes: Rc<Vec<Size<Pixels>>>,
     content_width: f32,
     columns: usize,
+    pub(super) measured_test_group_width: Option<(Lang, f32)>,
     pub(crate) rail_overlay: rail::ProxyRailOverlay,
     node_focus: FocusHandle,
     cursor: Option<(usize, usize)>,
@@ -180,6 +189,7 @@ impl ProxyPage {
             sizes: Rc::default(),
             content_width: initial_content,
             columns: Self::estimate_columns(initial_content, None),
+            measured_test_group_width: None,
             rail_overlay: rail::ProxyRailOverlay::default(),
             node_focus: cx.focus_handle(),
             cursor: None,
@@ -987,6 +997,7 @@ impl Render for ProxyPage {
                         .debug_selector(|| "direct-switch-rule".into())
                         .small()
                         .primary()
+                        .cursor_pointer()
                         .label(tr(self.lang, "proxies.switch_to_rule"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.dispatch(UiAction::SetMode(RunMode::Rule), cx)
@@ -1020,6 +1031,7 @@ impl Render for ProxyPage {
                 .when(self.profile.is_none(), |body| {
                     body.child(
                         Button::new("proxy-open-profiles")
+                            .cursor_pointer()
                             .label(tr(self.lang, "proxies.empty.action"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dispatch(UiAction::Navigate(crate::ui::Page::Profiles), cx)
@@ -1057,6 +1069,7 @@ impl Render for ProxyPage {
                                 .debug_selector(|| "proxies-clear-filters".into())
                                 .small()
                                 .outline()
+                                .cursor_pointer()
                                 .label(tr(self.lang, "proxies.clear_filters"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.clear_active_filters(window, cx);
@@ -1086,7 +1099,7 @@ impl Render for ProxyPage {
                                 },
                             )
                             .pb(px(12.))
-                            .pr(px(10.))
+                            .pr(px(NODE_LIST_SCROLLBAR_GUTTER))
                             .track_scroll(&self.scroll),
                         )
                         .child(Scrollbar::vertical(&self.scroll))
@@ -1121,6 +1134,7 @@ impl Render for ProxyPage {
                             .debug_selector(|| "proxies-clear-filters".into())
                             .small()
                             .outline()
+                            .cursor_pointer()
                             .label(tr(self.lang, "proxies.clear_filters"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.clear_active_filters(window, cx);
@@ -1306,6 +1320,7 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                                 .flex_shrink_0()
                                 .rounded(px(TOOLBAR_CONTROL_RADIUS))
                                 .danger()
+                                .cursor_pointer()
                                 .on_click(on_click),
                             icons,
                             test_all_slot,
@@ -1368,6 +1383,7 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                             .flex_shrink_0()
                             .rounded(px(TOOLBAR_CONTROL_RADIUS))
                             .outline()
+                            .when(!tests_blocked, |button| button.cursor_pointer())
                             .on_click(on_click),
                         icons,
                         test_all_slot,
@@ -1407,6 +1423,7 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                     )),
             )
         });
+    let refresh_loading = view.is_pending(&["proxy_groups"]);
     let mut header = PageHeader::new(tr(lang, "proxies.title"))
         .title_suffix(title_suffix)
         .child(crate::kubai_icons::attach_kubai_button_icon(
@@ -1420,6 +1437,7 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
                 .accessibility_label(tr(lang, "common.refresh"))
                 .tooltip(tr(lang, "common.refresh"))
                 .ghost()
+                .when(!refresh_loading, |button| button.cursor_pointer())
                 .on_click(
                     cx.listener(|this, _, _, cx| this.dispatch(UiAction::RefreshProxies, cx)),
                 ),
@@ -1431,7 +1449,7 @@ pub fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement {
             px(TOOLBAR_ICON_SIZE),
             None,
             false,
-            view.is_pending(&["proxy_groups"]),
+            refresh_loading,
         ));
     if let Some(btn) = batch_action {
         header = header.child(btn);

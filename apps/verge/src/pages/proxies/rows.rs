@@ -1,5 +1,5 @@
 use super::{
-    ProxyPage,
+    MIDDLE_PANE_LEFT_INSET, NODE_CELL_RIGHT_INSET, ProxyPage,
     model::{NODE_ROW_HEIGHT, NodeRow},
 };
 use crate::{
@@ -625,7 +625,8 @@ fn card(group: usize, member: usize, page: &ProxyPage, cx: &mut Context<ProxyPag
         .overflow_hidden()
         .size_full()
         .min_w_0()
-        .px(px(metrics::ITEM_INSET))
+        .pl(px(MIDDLE_PANE_LEFT_INSET))
+        .pr(px(NODE_CELL_RIGHT_INSET))
         .gap(px(metrics::ITEM_GAP))
         .when(selected, |this| this.bg(cx.theme().list_active))
         .when(!selected && located, |this| {
@@ -719,6 +720,9 @@ fn card(group: usize, member: usize, page: &ProxyPage, cx: &mut Context<ProxyPag
                 // Keep the foreground on the content as well: pointer/disabled styles
                 // must never replace the color of a newly received measurement.
                 .child(delay_view.content(effective_pending, group, member, cx))
+                .when(detail.is_some() && !effective_pending, |button| {
+                    button.cursor_pointer()
+                })
                 .disabled(detail.is_none())
                 .loading(effective_pending)
                 .when_some(failure_tooltip, |this, tip| this.tooltip(tip))

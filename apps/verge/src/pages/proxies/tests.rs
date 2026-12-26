@@ -1669,17 +1669,40 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
         cx.debug_bounds("proxy-chain-0").is_none(),
         "redundant chain breadcrumb next to group title must be removed"
     );
-    assert!(
-        cx.debug_bounds("proxy-group-title-0").is_some(),
-        "clean group title must render in identity row"
-    );
+    let group_title = cx
+        .debug_bounds("proxy-group-title-0")
+        .expect("clean group title must render in identity row");
     assert!(
         cx.debug_bounds("group-type-0").is_some(),
         "left rail must keep group type label"
     );
+    let group_search = cx.debug_bounds("group-search-0").unwrap();
+    let first_name = cx.debug_bounds("proxy-name-0-0").unwrap();
+    let first_meta = cx.debug_bounds("proxy-meta-0-0").unwrap();
+    assert!(
+        (group_search.left() - group_title.left()).abs() <= px(0.5),
+        "group filter input {:?} must left-align with group title {:?}",
+        group_search.left(),
+        group_title.left()
+    );
+    assert!(
+        (first_name.left() - group_title.left()).abs() <= px(0.5),
+        "left-column node name {:?} must left-align with group title {:?}",
+        first_name.left(),
+        group_title.left()
+    );
+    assert!(
+        (first_meta.left() - group_title.left()).abs() <= px(0.5),
+        "left-column node metadata {:?} must left-align with group title {:?}",
+        first_meta.left(),
+        group_title.left()
+    );
     let node_sort = cx.debug_bounds("node-sort-0").unwrap();
     let node_filter = cx.debug_bounds("node-filter-0").unwrap();
-    let rail_total = cx.debug_bounds("proxies-rail-total").unwrap();
+    assert!(
+        cx.debug_bounds("proxies-rail-total").is_none(),
+        "numeric node count next to inline latency spectrum must be removed"
+    );
     assert!(
         node_sort.right() < node_filter.left() && node_filter.right() < strip.left(),
         "filter row order must be [Search] [Sort dropdown] [Filter dropdown] [Mini spectrum]"
@@ -1689,8 +1712,35 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
         "mini spectrum bar must share the exact same toolbar row as Sort/Filter dropdowns"
     );
     assert!(
-        (rail_total.right() - test_group.right()).abs() <= px(0.5),
-        "inline spectrum total must flush-align right with top-row actions"
+        (test_group.right() - topbar_test_all.right()).abs() <= px(0.5),
+        "test-group right {:?} must flush-align with topbar test-all right {:?}",
+        test_group.right(),
+        topbar_test_all.right()
+    );
+    assert!(
+        (strip.right() - test_group.right()).abs() <= px(0.5),
+        "inline spectrum strip right {:?} must flush-align with test-group right {:?}",
+        strip.right(),
+        test_group.right()
+    );
+    assert!(
+        (strip.left() - test_group.left()).abs() <= px(0.5),
+        "inline spectrum strip left {:?} must align with test-group left {:?}",
+        strip.left(),
+        test_group.left()
+    );
+    let cols = cx.read_entity(&page, |p, _| p.columns.max(1));
+    let rightmost_selector = match cols {
+        1 => "delay-0-0",
+        2 => "delay-0-1",
+        _ => "delay-0-2",
+    };
+    let rightmost_delay = cx.debug_bounds(rightmost_selector).unwrap();
+    assert!(
+        (rightmost_delay.right() - topbar_test_all.right()).abs() <= px(0.5),
+        "rightmost node delay button {:?} must flush-align with topbar test-all right {:?}",
+        rightmost_delay.right(),
+        topbar_test_all.right()
     );
     let group_delay = cx.debug_bounds("group-delay-0").unwrap();
     assert!(
@@ -1702,6 +1752,13 @@ fn p1_full_bleed_bounds_and_horizontal_spectrum_popover_motion_and_bridge(cx: &m
     // 2. Idle concentric horizontal spectrum geometry (6px inner bar in 10px capsule) and 0 idle frames.
     let idle_capsule = cx.debug_bounds("proxies-latency-capsule").unwrap();
     assert!((f32::from(idle_capsule.size.height) - 10.0).abs() < 0.5);
+    assert!(
+        (idle_capsule.size.width - test_group.size.width).abs() <= px(0.5)
+            && (idle_capsule.right() - test_group.right()).abs() <= px(0.5),
+        "latency capsule {:?} must match test-group width and right edge {:?}",
+        idle_capsule,
+        test_group
+    );
     let first_seg = cx.debug_bounds("proxies-latency-segment-first").unwrap();
     let last_seg = cx.debug_bounds("proxies-latency-segment-last").unwrap();
     assert!(first_seg.top() >= idle_capsule.top() + px(1.5));
@@ -2317,17 +2374,35 @@ fn trailing_toolbar_actions_match_exact_width_and_edges_in_both_languages(cx: &m
             test_group.size.width,
             topbar_test_all.size.width
         );
+        assert!(
+            (test_group.right() - topbar_test_all.right()).abs() < px(0.5),
+            "{language}: test-group right {:?} must align with topbar test-all right {:?}",
+            test_group.right(),
+            topbar_test_all.right()
+        );
         let node_sort = cx.debug_bounds("node-sort-0").unwrap();
         let node_filter = cx.debug_bounds("node-filter-0").unwrap();
         let strip = cx.debug_bounds("proxies-latency-strip").unwrap();
-        let rail_total = cx.debug_bounds("proxies-rail-total").unwrap();
+        let spectrum = cx.debug_bounds("proxies-latency-spectrum").unwrap();
+        let capsule = cx.debug_bounds("proxies-latency-capsule").unwrap();
+        assert!(cx.debug_bounds("proxies-rail-total").is_none());
         assert!(cx.debug_bounds("hide-unavailable-0").is_none());
         assert!(cx.debug_bounds("udp-only-0").is_none());
         assert!(
-            (test_group.right() - rail_total.right()).abs() < px(0.5),
-            "{language}: test-group right {:?} must flush-align with inline spectrum total right {:?}",
-            test_group.right(),
-            rail_total.right()
+            (test_group.right() - spectrum.right()).abs() < px(0.5)
+                && (test_group.left() - spectrum.left()).abs() < px(0.5)
+                && (test_group.size.width - spectrum.size.width).abs() < px(0.5),
+            "{language}: test-group {:?} must match latency spectrum width and edges {:?}",
+            test_group,
+            spectrum
+        );
+        assert!(
+            (test_group.right() - capsule.right()).abs() < px(0.5)
+                && (test_group.left() - capsule.left()).abs() < px(0.5)
+                && (test_group.size.width - capsule.size.width).abs() < px(0.5),
+            "{language}: test-group {:?} must match latency capsule width and edges {:?}",
+            test_group,
+            capsule
         );
         for (name, bounds) in [
             ("test-group", test_group),
