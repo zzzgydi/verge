@@ -61,7 +61,7 @@ fn github_row(
                 .debug_selector(move || button_id.into())
                 .small()
                 .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                .ghost()
+                .text()
                 .child(
                     h_flex()
                         .items_center()

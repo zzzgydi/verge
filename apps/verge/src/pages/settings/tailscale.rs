@@ -222,10 +222,10 @@ pub(super) fn render(
         .label(tr(lang, "ts.name"))
         .description(tr(lang, "ts.name_hint"))
         .keywords(&["tailscale", "hostname", "device", "主机名"])
-        .child(gpui_kit::Styled::h(
+        .child(div().w(px(176.)).flex_shrink_0().child(gpui_kit::Styled::h(
             Input::new(&form.name).small().disabled(busy),
             px(metrics::TOOLBAR_CONTROL_HEIGHT),
-        ));
+        )));
     let advanced_rows = if form.advanced || search.is_active() {
         let mut rows = Vec::with_capacity(4);
         for (key, hint, keywords, value) in [
@@ -351,7 +351,7 @@ pub(super) fn render(
                     Button::new("ts-admin")
                         .small()
                         .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                        .ghost()
+                        .outline()
                         .label(tr(lang, "ts.manage"))
                         .on_click(|_, _, cx| {
                             cx.open_url("https://login.tailscale.com/admin/machines")

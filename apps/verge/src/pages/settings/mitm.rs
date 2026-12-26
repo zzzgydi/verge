@@ -4,8 +4,9 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, Textarea},
+    input::{Input, Textarea, TextareaState},
     notification::Notification,
+    scroll::ScrollableElement as _,
     switch::Switch,
     v_flex,
 };
@@ -19,9 +20,11 @@ use crate::appearance::{self, metrics};
 use crate::domain::TapScopeMode;
 use crate::i18n::{self, Lang, tr};
 use crate::pages::components::status_pill;
-use crate::pages::mitm::{ca_trust_badge, semantic_pill};
+use crate::pages::mitm::{
+    ca_trust_badge, format_line_list, parse_line_list, semantic_pill, validate_storage_mb,
+};
 use crate::pages::selectable_text;
-use crate::tap::TapUpstreamMode;
+use crate::tap::{TapCaptureConfig, TapUpstreamMode};
 use crate::ui::UiAction;
 use crate::view::MainView;
 
@@ -46,9 +49,6 @@ pub(super) fn render(
     let scope_mode = state.scope_mode;
     let upstream_mode = state.scope_upstream_mode;
     let block_quic = state.scope_block_quic;
-    let domains_input = state.scope_domains.clone();
-    let processes_input = state.scope_processes.clone();
-    let bypass_input = state.scope_bypass.clone();
     let storage_input = state.scope_storage_mb.clone();
     let cert_info = state.cert_info.clone();
 
@@ -395,6 +395,19 @@ pub(super) fn render(
 
     let mode_toggle = render_mode_toggle(scope_mode, busy, lang, cx);
     let upstream_toggle = render_upstream_toggle(upstream_mode, busy, lang, cx);
+    let normalized_config = tap_status.config.normalized();
+    let domains_count = normalized_config.domains.len().to_string();
+    let processes_count = normalized_config.processes.len().to_string();
+    let bypass_count = normalized_config.bypass_hosts.len().to_string();
+    let rules_summary = i18n::fmt(
+        lang,
+        "mitm.scope.rules_summary",
+        &[
+            ("domains", domains_count.as_str()),
+            ("processes", processes_count.as_str()),
+            ("bypass", bypass_count.as_str()),
+        ],
+    );
 
     let scope_section = SettingsSection::new()
         .id("settings-mitm-scope")
@@ -424,49 +437,25 @@ pub(super) fn render(
         )
         .row(
             field()
-                .debug_id("settings-mitm-domains")
-                .label(tr(lang, "mitm.scope.domains_label"))
-                .description(tr(lang, "mitm.scope.domains_desc"))
-                .keywords(&["mitm", "domain", "host", "target", "域名", "目标"])
-                .child(
-                    div().w(px(320.)).child(
-                        Textarea::new(&domains_input)
-                            .font_family(mono.clone())
-                            .disabled(busy)
-                            .h(px(92.)),
-                    ),
-                ),
-        )
-        .row(
-            field()
-                .debug_id("settings-mitm-processes")
-                .label(tr(lang, "mitm.scope.processes_label"))
-                .description(tr(lang, "mitm.scope.processes_desc"))
-                .keywords(&["mitm", "process", "app", "target", "进程", "应用", "目标"])
-                .child(
-                    div().w(px(320.)).child(
-                        Textarea::new(&processes_input)
-                            .font_family(mono.clone())
-                            .disabled(busy)
-                            .h(px(76.)),
-                    ),
-                ),
-        )
-        .row(
-            field()
-                .debug_id("settings-mitm-bypass")
-                .label(tr(lang, "mitm.scope.bypass_label"))
-                .description(tr(lang, "mitm.scope.bypass_desc"))
+                .debug_id("settings-mitm-rules")
+                .label(tr(lang, "mitm.scope.rules_label"))
+                .description(rules_summary)
                 .keywords(&[
-                    "mitm", "bypass", "ignore", "pinning", "tls", "直通", "忽略", "绕过",
+                    "mitm", "domain", "host", "target", "process", "app", "bypass", "ignore",
+                    "pinning", "tls", "rules", "域名", "目标", "进程", "应用", "直通", "忽略",
+                    "绕过", "规则",
                 ])
                 .child(
-                    div().w(px(320.)).child(
-                        Textarea::new(&bypass_input)
-                            .font_family(mono)
-                            .disabled(busy)
-                            .h(px(76.)),
-                    ),
+                    Button::new("mitm-scope-rules-configure")
+                        .debug_selector(|| "mitm-scope-rules-configure".into())
+                        .outline()
+                        .small()
+                        .h(control_height)
+                        .disabled(busy)
+                        .label(tr(lang, "mitm.scope.rules_configure"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            open_scope_rules_dialog(this, window, cx);
+                        })),
                 ),
         )
         .row(
@@ -480,12 +469,15 @@ pub(super) fn render(
                         .accessibility_label(tr(lang, "mitm.scope.block_quic_label"))
                         .checked(block_quic)
                         .disabled(busy)
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        .on_click(cx.listener(|this, checked: &bool, window, cx| {
                             let checked = *checked;
                             this.mitm_page.update(cx, |page, cx| {
                                 page.scope_block_quic = checked;
                                 cx.notify();
                             });
+                            let mut config = this.state.tap_status.config.normalized();
+                            config.block_quic = checked;
+                            dispatch_scope_config(this, config, false, window, cx);
                         })),
                 ),
         )
@@ -501,61 +493,41 @@ pub(super) fn render(
                     h_flex()
                         .flex_shrink_0()
                         .items_center()
-                        .gap_1p5()
+                        .gap_2()
                         .child(
-                            div()
-                                .w(px(110.))
-                                .h(control_height)
-                                .font_features(appearance::tabular_nums())
-                                .child(gpui_kit::Styled::h(
-                                    Input::new(&storage_input).small().disabled(busy),
-                                    control_height,
-                                )),
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .w(px(88.))
+                                        .h(control_height)
+                                        .flex_shrink_0()
+                                        .font_features(appearance::tabular_nums())
+                                        .child(gpui_kit::Styled::h(
+                                            Input::new(&storage_input).small().disabled(busy),
+                                            control_height,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("MB"),
+                                ),
                         )
                         .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("MB"),
+                            Button::new("mitm-storage-save")
+                                .debug_selector(|| "mitm-storage-save".into())
+                                .small()
+                                .h(control_height)
+                                .outline()
+                                .disabled(busy)
+                                .label(tr(lang, "common.save"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    save_storage_limit(this, window, cx);
+                                })),
                         ),
-                ),
-        )
-        .persistent_notice(
-            h_flex()
-                .w_full()
-                .items_center()
-                .justify_end()
-                .gap_2()
-                .child(
-                    Button::new("mitm-scope-reset")
-                        .debug_selector(|| "mitm-scope-reset".into())
-                        .outline()
-                        .small()
-                        .h(px(metrics::CONTROL))
-                        .disabled(busy)
-                        .label(tr(lang, "mitm.scope.reset"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let current = this.state.tap_status.config.clone();
-                            this.mitm_page.update(cx, |page, cx| {
-                                page.apply_config_to_scope_form(&current, window, cx);
-                                cx.notify();
-                            });
-                        })),
-                )
-                .child(
-                    Button::new("mitm-scope-save")
-                        .debug_selector(|| "mitm-scope-save".into())
-                        .primary()
-                        .small()
-                        .h(px(metrics::CONTROL))
-                        .px_4()
-                        .loading(busy)
-                        .disabled(busy)
-                        .icon(IconName::Check)
-                        .label(tr(lang, "mitm.scope.save_apply"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            save_scope_config(this, window, cx);
-                        })),
                 ),
         );
 
@@ -582,11 +554,19 @@ fn render_mode_toggle(
             segmented_option(id, tr(lang, label_key), active, cx)
                 .debug_selector(move || id.into())
                 .disabled(disabled)
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.state.tap_status.config.scope_mode == mode
+                        && this.mitm_page.read(cx).scope_mode == mode
+                    {
+                        return;
+                    }
                     this.mitm_page.update(cx, |page, cx| {
                         page.scope_mode = mode;
                         cx.notify();
                     });
+                    let mut config = this.state.tap_status.config.normalized();
+                    config.scope_mode = mode;
+                    dispatch_scope_config(this, config, false, window, cx);
                 }))
         }))
 }
@@ -613,30 +593,265 @@ fn render_upstream_toggle(
             segmented_option(id, tr(lang, label_key), active, cx)
                 .debug_selector(move || id.into())
                 .disabled(disabled)
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.state.tap_status.config.upstream_mode == mode
+                        && this.mitm_page.read(cx).scope_upstream_mode == mode
+                    {
+                        return;
+                    }
                     this.mitm_page.update(cx, |page, cx| {
                         page.scope_upstream_mode = mode;
                         cx.notify();
                     });
+                    let mut config = this.state.tap_status.config.normalized();
+                    config.upstream_mode = mode;
+                    dispatch_scope_config(this, config, false, window, cx);
                 }))
         }))
 }
 
-fn save_scope_config(view: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
+fn dispatch_scope_config(
+    view: &mut MainView,
+    config: TapCaptureConfig,
+    notify_saved: bool,
+    window: &mut Window,
+    cx: &mut Context<MainView>,
+) {
     let lang = view.lang();
-    let config = match view.mitm_page.read(cx).build_scope_config(cx) {
-        Ok(config) => config,
-        Err(key) => {
-            window.push_notification(Notification::error(tr(lang, key)), cx);
-            return;
-        }
-    };
+    let config = config.normalized();
     if let Err(error) = config.validate() {
         window.push_notification(Notification::error(error.message), cx);
         return;
     }
     view.dispatch(UiAction::UpdateTapConfig { config }, cx);
-    window.push_notification(Notification::success(tr(lang, "mitm.scope.saved")), cx);
+    if notify_saved {
+        window.push_notification(Notification::success(tr(lang, "mitm.scope.saved")), cx);
+    }
+}
+
+fn save_storage_limit(view: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
+    let lang = view.lang();
+    let raw = view.mitm_page.read(cx).scope_storage_mb.read(cx).value();
+    let Some(storage_mb) = validate_storage_mb(&raw) else {
+        window.push_notification(
+            Notification::error(tr(lang, "mitm.scope.storage_invalid")),
+            cx,
+        );
+        return;
+    };
+    let mut config = view.state.tap_status.config.normalized();
+    config.storage_mb = storage_mb;
+    dispatch_scope_config(view, config, true, window, cx);
+}
+
+fn open_scope_rules_dialog(view: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
+    let lang = view.lang();
+    let current = view.state.tap_status.config.normalized();
+    let domains_text = format_line_list(&current.domains);
+    let processes_text = format_line_list(&current.processes);
+    let bypass_text = format_line_list(&current.bypass_hosts);
+
+    let domains_input = cx.new(|cx| {
+        TextareaState::new(window, cx)
+            .placeholder(tr(lang, "mitm.scope.domains_placeholder"))
+            .rows(4)
+            .default_value(domains_text)
+    });
+    let processes_input = cx.new(|cx| {
+        TextareaState::new(window, cx)
+            .placeholder(tr(lang, "mitm.scope.processes_placeholder"))
+            .rows(3)
+            .default_value(processes_text)
+    });
+    let bypass_input = cx.new(|cx| {
+        TextareaState::new(window, cx)
+            .placeholder(tr(lang, "mitm.scope.bypass_placeholder"))
+            .rows(3)
+            .default_value(bypass_text)
+    });
+
+    let owner = cx.entity();
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let mono = cx.theme().mono_font_family.clone();
+        let fg = cx.theme().foreground;
+        let secondary = secondary_text_color(cx);
+        let busy = owner.read(cx).state.tap_busy;
+
+        let rule_field = |debug_id: &'static str,
+                          label_key: &'static str,
+                          desc_key: &'static str,
+                          textarea: &Entity<TextareaState>,
+                          height: Pixels| {
+            v_flex()
+                .debug_selector(move || debug_id.into())
+                .w_full()
+                .gap(px(6.))
+                .child(
+                    v_flex()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_sm()
+                                .line_height(px(20.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(fg)
+                                .child(tr(lang, label_key)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .line_height(px(17.))
+                                .text_color(secondary)
+                                .child(tr(lang, desc_key)),
+                        ),
+                )
+                .child(
+                    Textarea::new(textarea)
+                        .font_family(mono.clone())
+                        .disabled(busy)
+                        .h(height),
+                )
+        };
+
+        let body = div()
+            .id("mitm-scope-rules-dialog-scroll")
+            .debug_selector(|| "mitm-scope-rules-dialog-scroll".into())
+            .w_full()
+            .max_h(px(440.))
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_4()
+                    .px(px(2.))
+                    .py(px(2.))
+                    .child(rule_field(
+                        "settings-mitm-domains",
+                        "mitm.scope.domains_label",
+                        "mitm.scope.domains_desc",
+                        &domains_input,
+                        px(96.),
+                    ))
+                    .child(rule_field(
+                        "settings-mitm-processes",
+                        "mitm.scope.processes_label",
+                        "mitm.scope.processes_desc",
+                        &processes_input,
+                        px(80.),
+                    ))
+                    .child(rule_field(
+                        "settings-mitm-bypass",
+                        "mitm.scope.bypass_label",
+                        "mitm.scope.bypass_desc",
+                        &bypass_input,
+                        px(80.),
+                    )),
+            );
+
+        let reset_owner = owner.clone();
+        let reset_domains = domains_input.clone();
+        let reset_processes = processes_input.clone();
+        let reset_bypass = bypass_input.clone();
+
+        let save_owner = owner.clone();
+        let save_domains = domains_input.clone();
+        let save_processes = processes_input.clone();
+        let save_bypass = bypass_input.clone();
+
+        dialog
+            .title(tr(lang, "mitm.scope.rules_dialog_title"))
+            .width(px(560.))
+            .child(body)
+            .footer(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        Button::new("mitm-scope-reset")
+                            .debug_selector(|| "mitm-scope-reset".into())
+                            .outline()
+                            .disabled(busy)
+                            .label(tr(lang, "mitm.scope.reset"))
+                            .on_click(move |_, window, cx| {
+                                let saved =
+                                    reset_owner.read(cx).state.tap_status.config.normalized();
+                                let domains = format_line_list(&saved.domains);
+                                let processes = format_line_list(&saved.processes);
+                                let bypass = format_line_list(&saved.bypass_hosts);
+                                reset_domains
+                                    .update(cx, |input, cx| input.set_value(domains, window, cx));
+                                reset_processes
+                                    .update(cx, |input, cx| input.set_value(processes, window, cx));
+                                reset_bypass
+                                    .update(cx, |input, cx| input.set_value(bypass, window, cx));
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("mitm-scope-rules-cancel")
+                                    .outline()
+                                    .label(tr(lang, "common.cancel"))
+                                    .on_click(|_, window, cx| {
+                                        window.close_dialog(cx);
+                                    }),
+                            )
+                            .child(
+                                Button::new("mitm-scope-save")
+                                    .debug_selector(|| "mitm-scope-save".into())
+                                    .primary()
+                                    .loading(busy)
+                                    .disabled(busy)
+                                    .icon(IconName::Check)
+                                    .label(tr(lang, "mitm.scope.save_apply"))
+                                    .on_click(move |_, window, cx| {
+                                        let domains =
+                                            parse_line_list(&save_domains.read(cx).value());
+                                        let processes =
+                                            parse_line_list(&save_processes.read(cx).value());
+                                        let bypass_hosts =
+                                            parse_line_list(&save_bypass.read(cx).value());
+                                        let mut config = save_owner
+                                            .read(cx)
+                                            .state
+                                            .tap_status
+                                            .config
+                                            .normalized();
+                                        config.domains = domains;
+                                        config.processes = processes;
+                                        config.bypass_hosts = bypass_hosts;
+                                        let config = config.normalized();
+                                        if let Err(error) = config.validate() {
+                                            window.push_notification(
+                                                Notification::error(error.message),
+                                                cx,
+                                            );
+                                            return;
+                                        }
+                                        save_owner.update(cx, |this, cx| {
+                                            this.mitm_page.update(cx, |page, cx| {
+                                                page.apply_config_to_scope_form(
+                                                    &config, window, cx,
+                                                );
+                                                cx.notify();
+                                            });
+                                            this.dispatch(UiAction::UpdateTapConfig { config }, cx);
+                                        });
+                                        window.push_notification(
+                                            Notification::success(tr(lang, "mitm.scope.saved")),
+                                            cx,
+                                        );
+                                        window.close_dialog(cx);
+                                    }),
+                            ),
+                    ),
+            )
+    });
 }
 
 fn prompt_and_export_ca(cx: &mut Context<MainView>) {

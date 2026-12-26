@@ -485,6 +485,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
     section = section.row(
         field()
             .label(tr(lang, "network.log"))
+            .description(tr(lang, "network.log.desc"))
             .keywords(&["log", "level", "日志"])
             .child(
                 h_flex().justify_end().child(

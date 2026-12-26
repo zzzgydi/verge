@@ -998,10 +998,9 @@ fn notification_for(lang: Lang, response: &UiResponse) -> Option<(&'static str, 
     }
 }
 
-/// Symmetric top-right inset aligned with the outer 8px window frame (`WINDOW_INSET`)
-/// plus 4px breathing room inside the floating content pane so toasts nestle neatly in the
-/// upper-right corner rather than sinking below the topbar over page section headers.
-const NOTIFICATION_EDGE_INSET: f32 = crate::appearance::metrics::WINDOW_INSET + 4.;
+/// Symmetric top-right inset equal to exactly 2x the 8px subpage-to-window inset (`WINDOW_INSET`)
+/// so toasts mirror the outer frame gap inside the floating content pane (8px outer + 8px inner).
+const NOTIFICATION_EDGE_INSET: f32 = crate::appearance::metrics::WINDOW_INSET * 2.;
 
 fn notification_margins() -> gpui_kit::base::Edges<Pixels> {
     gpui_kit::base::Edges::all(px(NOTIFICATION_EDGE_INSET))
@@ -1354,8 +1353,12 @@ mod tests {
             gpui_kit::init(cx);
             configure_notification_layer(cx);
             let expected = notification_margins();
-            assert_eq!(expected.top, px(12.));
-            assert_eq!(expected.right, px(12.));
+            assert_eq!(expected.top, px(16.));
+            assert_eq!(expected.right, px(16.));
+            assert_eq!(
+                expected.top,
+                px(crate::appearance::metrics::WINDOW_INSET * 2.)
+            );
             assert_eq!(expected.top, expected.right);
 
             for mode in [ThemeMode::Light, ThemeMode::Dark] {
