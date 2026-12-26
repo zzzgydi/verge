@@ -190,6 +190,7 @@ pub struct MitmPageState {
     pub scope_processes: Entity<TextareaState>,
     pub scope_bypass: Entity<TextareaState>,
     pub scope_block_quic: bool,
+    pub scope_clear_on_start: bool,
     pub scope_storage_mb: Entity<InputState>,
     pub routing_quick_target: Entity<InputState>,
     pub(super) pending_routing_quick_add: bool,
@@ -369,6 +370,7 @@ impl MitmPageState {
             scope_processes,
             scope_bypass,
             scope_block_quic: true,
+            scope_clear_on_start: true,
             scope_storage_mb,
             routing_quick_target,
             pending_routing_quick_add: false,
@@ -547,6 +549,7 @@ impl MitmPageState {
         self.scope_mode = config.scope_mode;
         self.scope_upstream_mode = config.upstream_mode;
         self.scope_block_quic = config.block_quic;
+        self.scope_clear_on_start = config.clear_on_start;
         let domains = format_line_list(&config.domains);
         let processes = format_line_list(&config.processes);
         let bypass = format_line_list(&config.bypass_hosts);
@@ -574,6 +577,7 @@ impl MitmPageState {
             processes: parse_line_list(&self.scope_processes.read(cx).value()),
             bypass_hosts: parse_line_list(&self.scope_bypass.read(cx).value()),
             block_quic: self.scope_block_quic,
+            clear_on_start: self.scope_clear_on_start,
             storage_mb,
         };
         Ok(config.normalized())

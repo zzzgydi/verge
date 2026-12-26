@@ -1429,6 +1429,8 @@
   "mitm.scope.rules_dialog_title": "Target & Bypass Rules",
   "mitm.scope.block_quic_label": "Block QUIC (UDP 443) for HTTPS Fallback",
   "mitm.scope.block_quic_desc": "Blocks UDP 443 so browsers fall back to TCP HTTPS",
+  "mitm.scope.clear_on_start_label": "Clear history on start",
+  "mitm.scope.clear_on_start_desc": "Automatically clear previous captured flows each time capture starts",
   "mitm.scope.storage_label": "Capture Storage Limit",
   "mitm.scope.storage_desc": "Prunes oldest flows when full (16–10240 MB)",
   "mitm.scope.storage_invalid": "Storage limit must be an integer between 16 and 10240 MB.",

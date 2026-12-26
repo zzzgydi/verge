@@ -10,9 +10,9 @@ use super::{
         FlowSortDirection, FlowStatusFilter, FlowsRevision, FlowsUiState, MITM_UI_PREFS_FILENAME,
         MitmUiPrefs, SPLIT_RATIO_DEFAULT, SPLIT_RATIO_MAX, SPLIT_RATIO_MIN, build_body_preview,
         clamp_split_ratio, compute_body_page_ranges, filter_and_sort_indices,
-        format_content_type_short, format_protocol_short, format_rules_badge, format_started_at,
-        load_ui_prefs, prefs_file_path, save_ui_prefs, split_ratio_from_pointer,
-        truncate_body_preview,
+        format_content_type_short, format_created_at_local, format_protocol_short,
+        format_rules_badge, format_started_at, load_ui_prefs, prefs_file_path, save_ui_prefs,
+        split_ratio_from_pointer, truncate_body_preview,
     },
     format_body_for_display, format_duration_ms, format_headers_for_edit, format_line_list,
     parse_header_lines, parse_line_list,
@@ -259,6 +259,7 @@ fn format_tap_dsl_rules_targeted_loopback_and_direct() {
         processes: vec!["curl".into()],
         bypass_hosts: vec![],
         block_quic: true,
+        clear_on_start: true,
         storage_mb: 256,
     };
     let lines: Vec<String> = format_tap_dsl_rules(&loopback)
@@ -972,14 +973,28 @@ fn flow_column_formatters_handle_common_and_malformed_utf8_inputs() {
     assert_eq!(format_content_type_short("/json"), "—");
     assert_eq!(format_content_type_short("中文🚀/类型"), "—");
 
-    // StartedAt (HH:MM:SS) extraction.
-    assert_eq!(format_started_at("2026-12-25T08:00:00Z"), "08:00:00");
+    // StartedAt (HH:MM:SS) converts RFC 3339 timestamps to local timezone.
+    let expected_local_hms = |ts: &str| {
+        chrono::DateTime::parse_from_rfc3339(ts)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%H:%M:%S")
+            .to_string()
+    };
+    assert_eq!(
+        format_started_at("2026-12-25T08:00:00Z"),
+        expected_local_hms("2026-12-25T08:00:00Z")
+    );
     assert_eq!(
         format_started_at("2026-12-25T14:32:08.123456+08:00"),
-        "14:32:08"
+        expected_local_hms("2026-12-25T14:32:08.123456+08:00")
     );
+    assert_eq!(
+        format_started_at("2026-12-25t23:59:59z"),
+        expected_local_hms("2026-12-25t23:59:59z")
+    );
+    // Non-RFC3339 inputs fall back cleanly to raw HH:MM:SS extraction.
     assert_eq!(format_started_at("2026-12-25 09:15:42"), "09:15:42");
-    assert_eq!(format_started_at("2026-12-25t23:59:59z"), "23:59:59");
     assert_eq!(format_started_at("07:05:09"), "07:05:09");
     // Empty, malformed, out-of-range, and multi-byte UTF-8 inputs stay safe.
     assert_eq!(format_started_at(""), "—");
@@ -1008,6 +1023,35 @@ fn flow_column_formatters_handle_common_and_malformed_utf8_inputs() {
         Some("mock +2".to_owned())
     );
     assert_eq!(format_rules_badge(Some("  "), 2), Some("2".to_owned()));
+}
+
+#[test]
+fn format_created_at_local_and_started_at_convert_rfc3339_to_local_time() {
+    for raw in [
+        "2026-12-26T00:08:17.283795Z",
+        "2026-12-25T14:32:08.123456-05:00",
+        "  2026-12-25T23:59:59Z  ",
+    ] {
+        let local = chrono::DateTime::parse_from_rfc3339(raw.trim())
+            .unwrap()
+            .with_timezone(&chrono::Local);
+        assert_eq!(format_started_at(raw), local.format("%H:%M:%S").to_string());
+        assert_eq!(
+            format_created_at_local(raw),
+            local.format("%Y-%m-%d %H:%M:%S").to_string()
+        );
+    }
+
+    assert_eq!(format_created_at_local(""), "");
+    assert_eq!(format_created_at_local("   "), "");
+    assert_eq!(
+        format_created_at_local("not-a-timestamp"),
+        "not-a-timestamp"
+    );
+    assert_eq!(
+        format_created_at_local("  2026-12-25 09:15:42  "),
+        "2026-12-25 09:15:42"
+    );
 }
 
 #[test]

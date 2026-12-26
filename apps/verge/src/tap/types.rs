@@ -27,6 +27,10 @@ pub enum TapUpstreamMode {
     Direct,
 }
 
+fn default_clear_on_start() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TapCaptureConfig {
@@ -36,6 +40,8 @@ pub struct TapCaptureConfig {
     pub processes: Vec<String>,
     pub bypass_hosts: Vec<String>,
     pub block_quic: bool,
+    #[serde(default = "default_clear_on_start")]
+    pub clear_on_start: bool,
     pub storage_mb: u32,
 }
 
@@ -48,6 +54,7 @@ impl Default for TapCaptureConfig {
             processes: Vec::new(),
             bypass_hosts: Vec::new(),
             block_quic: true,
+            clear_on_start: default_clear_on_start(),
             storage_mb: TAP_STORAGE_DEFAULT_MB,
         }
     }
@@ -62,6 +69,7 @@ impl TapCaptureConfig {
             processes: normalize_entries(&self.processes),
             bypass_hosts: normalize_entries(&self.bypass_hosts),
             block_quic: self.block_quic,
+            clear_on_start: self.clear_on_start,
             storage_mb: self.storage_mb,
         }
     }

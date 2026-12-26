@@ -34,6 +34,16 @@ fn env_tapd_override() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn config_runtime_eq(a: &TapCaptureConfig, b: &TapCaptureConfig) -> bool {
+    a.scope_mode == b.scope_mode
+        && a.upstream_mode == b.upstream_mode
+        && a.domains == b.domains
+        && a.processes == b.processes
+        && a.bypass_hosts == b.bypass_hosts
+        && a.block_quic == b.block_quic
+        && a.storage_mb == b.storage_mb
+}
+
 impl TapManager {
     pub(crate) fn reap_if_exited(&mut self) -> bool {
         if let Some(process) = self.process.as_mut()
@@ -290,6 +300,14 @@ impl Backend {
         &mut self,
         config: TapCaptureConfig,
     ) -> Result<TapSessionStatus, AppError> {
+        self.start_tap_inner(config, true)
+    }
+
+    fn start_tap_inner(
+        &mut self,
+        config: TapCaptureConfig,
+        allow_clear_on_start: bool,
+    ) -> Result<TapSessionStatus, AppError> {
         let config = self.persist_tap_config(&config)?;
         self.reap_tap_if_exited();
         if self.tap.is_running() {
@@ -331,17 +349,24 @@ impl Backend {
         let data_dir = tap_data_dir(&self.config.data_dir);
         let mut process = TapdProcess::spawn(&binary, &data_dir, return_port, &config)?;
 
-        let initial_patch = {
+        let client = {
             let ready = process.ready();
-            TapClient::new(ready.api_addr.clone(), ready.ui_token.clone()).and_then(|client| {
-                client.patch_settings(&TapSettingsPatch {
-                    bypass_hosts: Some(config.bypass_hosts.clone()),
-                    paused: None,
-                    storage_mb: Some(config.storage_mb),
-                })
-            })
+            TapClient::new(ready.api_addr.clone(), ready.ui_token.clone())
         };
-        if let Err(error) = initial_patch {
+        let client = match client {
+            Ok(client) => client,
+            Err(error) => {
+                process.stop();
+                self.tap.set_last_error(Some(error.message.clone()));
+                return Err(error);
+            }
+        };
+        let should_clear_on_start = allow_clear_on_start && config.clear_on_start;
+        if let Err(error) = client.patch_settings(&TapSettingsPatch {
+            bypass_hosts: Some(config.bypass_hosts.clone()),
+            paused: should_clear_on_start.then_some(true),
+            storage_mb: Some(config.storage_mb),
+        }) {
             process.stop();
             self.tap.set_last_error(Some(error.message.clone()));
             return Err(error);
@@ -358,6 +383,32 @@ impl Backend {
             process.stop();
             self.tap.set_last_error(Some(error.message.clone()));
             return Err(error);
+        }
+
+        // Clear previous persisted flows only after Mihomo reload succeeds so a failed start
+        // never erases existing history; verge-tapd was started paused above so no new-session
+        // flows are captured and wiped before unpausing.
+        if should_clear_on_start {
+            if let Err(error) = client.clear_flows() {
+                self.log_app(
+                    "warning",
+                    format!(
+                        "Failed to clear previous MitM flows on capture start: {}",
+                        error.message
+                    ),
+                );
+            }
+            if let Err(error) = client.patch_settings(&TapSettingsPatch {
+                bypass_hosts: None,
+                paused: Some(false),
+                storage_mb: None,
+            }) {
+                self.profiles.set_tap_injection(None);
+                let _ = self.reload_mihomo_for_tap();
+                process.stop();
+                self.tap.set_last_error(Some(error.message.clone()));
+                return Err(error);
+            }
         }
 
         let proxy_addr = process.ready().proxy_addr.clone();
@@ -410,11 +461,23 @@ impl Backend {
             return Ok(());
         };
         let previous_injection = self.profiles.tap_injection().cloned();
-        self.profiles.set_tap_injection(Some(TapRuntimeInjection {
+        let next_injection = TapRuntimeInjection {
             tap_proxy_port,
             return_port,
             config: config.clone(),
-        }));
+        };
+        // `clear_on_start` only takes effect on the next fresh capture start; avoid reloading
+        // Mihomo or patching verge-tapd when no runtime-effective capture settings changed.
+        if previous_injection.as_ref().is_some_and(|prev| {
+            prev.tap_proxy_port == tap_proxy_port
+                && prev.return_port == return_port
+                && config_runtime_eq(&prev.config, config)
+        }) {
+            self.profiles.set_tap_injection(Some(next_injection));
+            self.tap.set_last_error(None);
+            return Ok(());
+        }
+        self.profiles.set_tap_injection(Some(next_injection));
         if self.engine.is_some()
             && self.profiles.selected().is_some()
             && let Err(error) = self.reload_mihomo_for_tap()
@@ -524,14 +587,14 @@ impl Backend {
                     Ok(path) => path,
                     Err(error) => {
                         if was_running {
-                            let _ = self.start_tap(saved_config);
+                            let _ = self.start_tap_inner(saved_config, false);
                         }
                         self.tap.set_last_error(Some(error.message.clone()));
                         return Err(error);
                     }
                 };
                 if was_running {
-                    match self.start_tap(saved_config) {
+                    match self.start_tap_inner(saved_config, false) {
                         Ok(_) => {
                             if was_paused {
                                 let _ = self.set_tap_paused(true);

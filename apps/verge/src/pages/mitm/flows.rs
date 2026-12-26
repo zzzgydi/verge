@@ -588,8 +588,21 @@ pub(crate) fn format_content_type_short(content_type: &str) -> &'static str {
     "—"
 }
 
-pub(crate) fn format_started_at(created_at: &str) -> &str {
+pub(crate) fn format_started_at(created_at: &str) -> String {
     let trimmed = created_at.trim();
+    if trimmed.is_empty() {
+        return "—".to_owned();
+    }
+    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return parsed
+            .with_timezone(&chrono::Local)
+            .format("%H:%M:%S")
+            .to_string();
+    }
+    format_started_at_fallback(trimmed).to_owned()
+}
+
+fn format_started_at_fallback(trimmed: &str) -> &str {
     if trimmed.len() < 8 {
         return "—";
     }
@@ -626,6 +639,20 @@ pub(crate) fn format_started_at(created_at: &str) -> &str {
         return "—";
     }
     &trimmed[start..start + 8]
+}
+
+pub(crate) fn format_created_at_local(created_at: &str) -> String {
+    let trimmed = created_at.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return parsed
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+    }
+    trimmed.to_owned()
 }
 
 pub(crate) fn format_rules_badge(first_group: Option<&str>, count: usize) -> Option<String> {
@@ -2201,11 +2228,13 @@ fn render_breakpoints_panel(
                                         div()
                                             .text_xs()
                                             .text_color(cx.theme().muted_foreground)
-                                            .child(if !bp.deadline.is_empty() {
+                                            .child(if !bp.deadline.trim().is_empty() {
+                                                let deadline_local =
+                                                    format_created_at_local(&bp.deadline);
                                                 i18n::fmt(
                                                     lang,
                                                     "mitm.bp.deadline",
-                                                    &[("time", &bp.deadline)],
+                                                    &[("time", deadline_local.as_str())],
                                                 )
                                             } else {
                                                 String::new()
@@ -2931,12 +2960,9 @@ fn render_flow_list(
                                             )
                                         })
                                         .when(columns.started_at, |r| {
-                                            let started = format_started_at(&row.created_at);
-                                            let started_text = if started == "—" {
-                                                SharedString::from("—")
-                                            } else {
-                                                SharedString::from(started.to_owned())
-                                            };
+                                            let started_text = SharedString::from(
+                                                format_started_at(&row.created_at),
+                                            );
                                             r.child(
                                                 div()
                                                     .w(col_width(FlowColumn::StartedAt))
@@ -3399,10 +3425,10 @@ fn render_overview_tab(
             crate::format::bytes(summary.res_size.max(0) as u64)
         ),
     ));
-    if !summary.created_at.is_empty() {
+    if !summary.created_at.trim().is_empty() {
         rows.push((
             tr(lang, "mitm.overview.created_at").to_owned(),
-            summary.created_at.clone(),
+            format_created_at_local(&summary.created_at),
         ));
     }
 

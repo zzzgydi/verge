@@ -287,6 +287,7 @@ rules:
                 processes: vec!["curl".into(), "Google Chrome".into()],
                 bypass_hosts: vec![],
                 block_quic: true,
+                clear_on_start: true,
                 storage_mb: 256,
             },
         };
@@ -586,6 +587,7 @@ rules:
                 processes: vec!["curl".into()],
                 bypass_hosts: vec![],
                 block_quic: true,
+                clear_on_start: true,
                 storage_mb: 256,
             },
         };

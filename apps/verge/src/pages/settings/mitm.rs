@@ -49,6 +49,7 @@ pub(super) fn render(
     let scope_mode = state.scope_mode;
     let upstream_mode = state.scope_upstream_mode;
     let block_quic = state.scope_block_quic;
+    let clear_on_start = state.scope_clear_on_start;
     let storage_input = state.scope_storage_mb.clone();
     let cert_info = state.cert_info.clone();
 
@@ -477,6 +478,32 @@ pub(super) fn render(
                             });
                             let mut config = this.state.tap_status.config.normalized();
                             config.block_quic = checked;
+                            dispatch_scope_config(this, config, false, window, cx);
+                        })),
+                ),
+        )
+        .row(
+            field()
+                .debug_id("settings-mitm-clear-on-start")
+                .label(tr(lang, "mitm.scope.clear_on_start_label"))
+                .description(tr(lang, "mitm.scope.clear_on_start_desc"))
+                .keywords(&[
+                    "mitm", "clear", "history", "start", "reset", "flows", "清空", "历史", "开启",
+                    "抓包", "重置",
+                ])
+                .child(
+                    Switch::new("mitm-clear-on-start-switch")
+                        .accessibility_label(tr(lang, "mitm.scope.clear_on_start_label"))
+                        .checked(clear_on_start)
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                            let checked = *checked;
+                            this.mitm_page.update(cx, |page, cx| {
+                                page.scope_clear_on_start = checked;
+                                cx.notify();
+                            });
+                            let mut config = this.state.tap_status.config.normalized();
+                            config.clear_on_start = checked;
                             dispatch_scope_config(this, config, false, window, cx);
                         })),
                 ),

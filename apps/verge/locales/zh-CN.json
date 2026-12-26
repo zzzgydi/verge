@@ -1429,6 +1429,8 @@
   "mitm.scope.rules_dialog_title": "抓包目标与直通规则",
   "mitm.scope.block_quic_label": "抓包时拦截 QUIC 回退 HTTPS",
   "mitm.scope.block_quic_desc": "拦截目标 UDP 443，让浏览器回退为标准 HTTPS",
+  "mitm.scope.clear_on_start_label": "开启抓包时清空历史记录",
+  "mitm.scope.clear_on_start_desc": "每次重新开启抓包时自动清空上次留存的旧记录",
   "mitm.scope.storage_label": "抓包记录存储上限",
   "mitm.scope.storage_desc": "超出上限自动清理旧记录（16–10240 MB）",
   "mitm.scope.storage_invalid": "存储上限需为 16 到 10240 之间的整数（MB）。",

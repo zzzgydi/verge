@@ -62,6 +62,7 @@ fn capture_config_validation_and_normalization() {
     let defaults = TapCaptureConfig::default();
     assert_eq!(defaults.scope_mode, TapScopeMode::Targeted);
     assert!(defaults.block_quic);
+    assert!(defaults.clear_on_start);
     assert_eq!(defaults.storage_mb, 256);
     defaults.validate().unwrap();
 
@@ -94,10 +95,12 @@ fn capture_config_validation_and_normalization() {
         processes: vec!["  Google Chrome  ".into(), "".into(), "curl".into()],
         bypass_hosts: vec!["  bank.example.com".into(), " ".into()],
         block_quic: true,
+        clear_on_start: false,
         storage_mb: 512,
     };
     raw.validate().unwrap();
     let normalized = raw.normalized();
+    assert!(!normalized.clear_on_start);
     assert_eq!(
         normalized.domains,
         vec!["*.example.com".to_owned(), "api.openai.com".to_owned()]
@@ -142,6 +145,44 @@ fn capture_config_validation_and_normalization() {
             ErrorCode::InvalidInput
         );
     }
+}
+
+#[test]
+fn capture_config_clear_on_start_serde_defaults_and_override() {
+    let legacy_json = r#"{
+        "scope_mode": "targeted",
+        "upstream_mode": "mihomo_loopback",
+        "domains": ["api.example.com"],
+        "processes": [],
+        "bypass_hosts": [],
+        "block_quic": false,
+        "storage_mb": 128
+    }"#;
+    let from_json: TapCaptureConfig = serde_json::from_str(legacy_json).unwrap();
+    assert!(from_json.clear_on_start);
+    assert!(!from_json.block_quic);
+    assert_eq!(from_json.storage_mb, 128);
+
+    let legacy_yaml = r#"
+scope_mode: all_http
+upstream_mode: direct
+domains: []
+processes: []
+bypass_hosts: []
+block_quic: true
+storage_mb: 512
+"#;
+    let from_yaml: TapCaptureConfig = serde_yaml::from_str(legacy_yaml).unwrap();
+    assert!(from_yaml.clear_on_start);
+    assert_eq!(from_yaml.scope_mode, TapScopeMode::AllHttp);
+
+    let disabled_json = r#"{"clear_on_start": false, "storage_mb": 256}"#;
+    let disabled_from_json: TapCaptureConfig = serde_json::from_str(disabled_json).unwrap();
+    assert!(!disabled_from_json.clear_on_start);
+
+    let disabled_yaml = "clear_on_start: false\nstorage_mb: 256\n";
+    let disabled_from_yaml: TapCaptureConfig = serde_yaml::from_str(disabled_yaml).unwrap();
+    assert!(!disabled_from_yaml.clear_on_start);
 }
 
 #[test]

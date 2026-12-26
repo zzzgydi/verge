@@ -2596,6 +2596,7 @@ mod tests {
             processes: vec!["curl".into()],
             bypass_hosts: Vec::new(),
             block_quic: true,
+            clear_on_start: true,
             storage_mb: 256,
         };
         let rules = format_clean_routing_rules(&config);
