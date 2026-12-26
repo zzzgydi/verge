@@ -205,6 +205,7 @@ impl MacHelperClient {
                 system_proxy,
                 managed_core_tun,
                 managed_core_sha256,
+                managed_data_dir,
             }) => Ok(HelperCapabilities {
                 protocol_version,
                 tun_lifecycle,
@@ -212,6 +213,7 @@ impl MacHelperClient {
                 system_proxy,
                 managed_core_tun,
                 managed_core_sha256,
+                managed_data_dir,
             }),
             Ok(HelperResponse::Error { code, message }) => Err(helper_call_error(&code, &message)),
             Ok(response) => Err(platform_error(format!(
@@ -223,6 +225,17 @@ impl MacHelperClient {
 
     /// 单次探测 helper 是否在线且支持当前平台协议版本的 TUN 能力。
     pub fn tun_lease_readiness(&self) -> HelperTunReadiness {
+        self.tun_lease_readiness_for_data_dir(None)
+    }
+
+    /// 单次探测 helper 是否在线、支持当前平台协议版本的 TUN 能力，且在 Windows 上
+    /// 已授权指定数据目录（当 `expected_data_dir` 为 `Some` 时）。
+    pub fn tun_lease_readiness_for_data_dir(
+        &self,
+        expected_data_dir: Option<&Path>,
+    ) -> HelperTunReadiness {
+        #[cfg(unix)]
+        let _ = expected_data_dir;
         #[cfg(unix)]
         if matches!(
             fs::symlink_metadata(&self.socket),
@@ -235,9 +248,13 @@ impl MacHelperClient {
                 protocol_version,
                 tun_fd_lease,
                 managed_core_tun,
+                managed_data_dir,
                 ..
             }) if protocol_version == PROTOCOL_VERSION
-                && ((cfg!(windows) && managed_core_tun)
+                && ((cfg!(windows)
+                    && managed_core_tun
+                    && expected_data_dir
+                        .is_none_or(|dir| windows_data_dirs_match(dir, managed_data_dir.as_deref())))
                     || (!cfg!(windows) && tun_fd_lease)) =>
             {
                 HelperTunReadiness::Ready
@@ -329,6 +346,94 @@ pub struct HelperCapabilities {
     pub system_proxy: bool,
     pub managed_core_tun: bool,
     pub managed_core_sha256: Option<String>,
+    pub managed_data_dir: Option<String>,
+}
+
+/// Normalize a Windows data directory path for case-insensitive, separator-insensitive
+/// equality comparison between Verge's active `data_dir` and the helper's authorized `--data-dir`.
+#[cfg(any(windows, test))]
+fn normalize_windows_dir_key(raw: &str) -> Option<String> {
+    let stripped = crate::identity::strip_windows_verbatim_prefix(raw.trim());
+    let trimmed = stripped.trim_end_matches(['\\', '/']);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let rest: Vec<String> = trimmed[2..]
+            .split(['\\', '/'])
+            .filter(|seg| !seg.is_empty())
+            .map(|seg| seg.to_ascii_lowercase())
+            .collect();
+        if rest.is_empty() || rest.iter().any(|seg| seg == "." || seg == "..") {
+            return None;
+        }
+        return Some(format!("{drive}:\\{}", rest.join("\\")));
+    }
+    if let Some(unc) = trimmed.strip_prefix(r"\\") {
+        let parts: Vec<String> = unc
+            .split(['\\', '/'])
+            .filter(|seg| !seg.is_empty())
+            .map(|seg| seg.to_ascii_lowercase())
+            .collect();
+        if parts.len() < 3 || parts.iter().any(|seg| seg == "." || seg == "..") {
+            return None;
+        }
+        return Some(format!(r"\\{}", parts.join("\\")));
+    }
+    None
+}
+
+/// Returns `true` iff the Windows helper reported an authorized `--data-dir`
+/// matching Verge's active `expected` data directory.
+pub(crate) fn windows_data_dirs_match(expected: &Path, reported: Option<&str>) -> bool {
+    #[cfg(any(windows, test))]
+    {
+        let Some(reported) = reported else {
+            return false;
+        };
+        let expected_resolved = fs::canonicalize(expected).unwrap_or_else(|_| expected.to_path_buf());
+        let expected_key = normalize_windows_dir_key(&expected_resolved.to_string_lossy());
+        let reported_key = normalize_windows_dir_key(reported);
+        expected_key.is_some() && expected_key == reported_key
+    }
+    #[cfg(not(any(windows, test)))]
+    {
+        let _ = (expected, reported);
+        true
+    }
+}
+
+#[cfg(test)]
+mod windows_helper_auth_tests {
+    use super::windows_data_dirs_match;
+    use std::path::Path;
+
+    #[test]
+    fn windows_data_dir_matching_enforces_exact_directory_authorization() {
+        let prod = Path::new(r"C:\Users\verge\Library\Application Support\Verge");
+        assert!(windows_data_dirs_match(
+            prod,
+            Some(r"C:\Users\verge\Library\Application Support\Verge")
+        ));
+        assert!(windows_data_dirs_match(
+            prod,
+            Some(r"\\?\C:\Users\verge\Library\Application Support\Verge\")
+        ));
+        assert!(windows_data_dirs_match(
+            prod,
+            Some(r"c:/users/verge/library/application support/verge")
+        ));
+        // Older helpers without managed_data_dir, preview data dirs, and sibling prefixes must fail.
+        assert!(!windows_data_dirs_match(prod, None));
+        assert!(!windows_data_dirs_match(
+            prod,
+            Some(r"C:\Users\verge\AppData\Local\VergePreview\d92b349\data")
+        ));
+        assert!(!windows_data_dirs_match(
+            prod,
+            Some(r"C:\Users\verge\Library\Application Support\Verge2")
+        ));
+        assert!(!windows_data_dirs_match(prod, Some(r"C:\")));
+    }
 }
 
 impl HelperCapabilities {

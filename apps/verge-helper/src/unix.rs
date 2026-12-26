@@ -347,6 +347,7 @@ fn handle_request(
                 system_proxy: backend.system_proxy_supported(),
                 managed_core_tun: false,
                 managed_core_sha256: None,
+                managed_data_dir: None,
             },
             Err(failure) => failure_response(failure),
         },
@@ -1586,6 +1587,7 @@ mod tests {
                 system_proxy: false,
                 managed_core_tun: false,
                 managed_core_sha256: None,
+                managed_data_dir: None,
             }
         );
         assert_eq!(
@@ -1597,6 +1599,7 @@ mod tests {
                 system_proxy: true,
                 managed_core_tun: false,
                 managed_core_sha256: None,
+                managed_data_dir: None,
             }
         );
     }

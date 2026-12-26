@@ -232,7 +232,12 @@ impl<R: CommandRunner> MacHelperInstaller<R> {
             )?;
             if let Some(socket) = &self.socket_path {
                 let timeout = self.ready_timeout.max(Duration::from_secs(10));
-                wait_for_helper_ready(socket, timeout, self.poll_interval)?;
+                wait_for_helper_ready_with_expected(
+                    socket,
+                    timeout,
+                    self.poll_interval,
+                    Some((core_sha256.as_str(), data_dir.as_path())),
+                )?;
             }
             Ok(())
         }
@@ -562,23 +567,55 @@ enum ProbeOutcome {
     DeadlineExceeded,
 }
 
-fn probe_helper_ready(socket: &Path, deadline: Instant) -> ProbeOutcome {
+fn probe_helper_ready(
+    socket: &Path,
+    deadline: Instant,
+    windows_expected: Option<(&str, &Path)>,
+) -> ProbeOutcome {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return ProbeOutcome::DeadlineExceeded;
     }
     let client =
         super::MacHelperClient::new(socket).with_timeout(HELPER_READY_PROBE_TIMEOUT.min(remaining));
-    match client.tun_lease_readiness() {
-        super::HelperTunReadiness::Ready => {}
-        super::HelperTunReadiness::NotInstalled => {
-            return ProbeOutcome::Pending(format!(
-                "helper socket {} not ready yet",
-                socket.display()
-            ));
+    if let Some((expected_sha, expected_dir)) = windows_expected {
+        match client.capabilities() {
+            Ok(caps)
+                if caps.protocol_version == verge_helper_protocol::PROTOCOL_VERSION
+                    && caps.supports_platform_tun()
+                    && caps
+                        .managed_core_sha256
+                        .as_deref()
+                        .is_some_and(|sha| sha.eq_ignore_ascii_case(expected_sha))
+                    && super::windows_data_dirs_match(
+                        expected_dir,
+                        caps.managed_data_dir.as_deref(),
+                    ) => {}
+            Ok(_) => {
+                return ProbeOutcome::Pending(
+                    "helper capabilities do not match installed core or authorized data directory"
+                        .into(),
+                );
+            }
+            Err(_) => {
+                return ProbeOutcome::Pending(format!(
+                    "helper socket {} not ready yet",
+                    socket.display()
+                ));
+            }
         }
-        super::HelperTunReadiness::Incompatible => {
-            return ProbeOutcome::Pending("helper reported incompatible capabilities".into());
+    } else {
+        match client.tun_lease_readiness() {
+            super::HelperTunReadiness::Ready => {}
+            super::HelperTunReadiness::NotInstalled => {
+                return ProbeOutcome::Pending(format!(
+                    "helper socket {} not ready yet",
+                    socket.display()
+                ));
+            }
+            super::HelperTunReadiness::Incompatible => {
+                return ProbeOutcome::Pending("helper reported incompatible capabilities".into());
+            }
         }
     }
     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -598,15 +635,25 @@ fn probe_helper_ready(socket: &Path, deadline: Instant) -> ProbeOutcome {
     }
 }
 
+#[cfg(not(windows))]
 fn wait_for_helper_ready(
     socket: &Path,
     timeout: Duration,
     poll_interval: Duration,
 ) -> Result<(), AppError> {
+    wait_for_helper_ready_with_expected(socket, timeout, poll_interval, None)
+}
+
+fn wait_for_helper_ready_with_expected(
+    socket: &Path,
+    timeout: Duration,
+    poll_interval: Duration,
+    windows_expected: Option<(&str, &Path)>,
+) -> Result<(), AppError> {
     let deadline = Instant::now() + timeout;
     let mut last_reason = format!("helper socket {} did not become ready", socket.display());
     loop {
-        match probe_helper_ready(socket, deadline) {
+        match probe_helper_ready(socket, deadline, windows_expected) {
             ProbeOutcome::Ready => return Ok(()),
             ProbeOutcome::Pending(reason) => last_reason = reason,
             ProbeOutcome::DeadlineExceeded => {
@@ -1460,6 +1507,7 @@ mod tests {
                         system_proxy: true,
                         managed_core_tun: false,
                         managed_core_sha256: None,
+                        managed_data_dir: None,
                     },
                     HelperRequest::Ping { protocol_version } => {
                         HelperResponse::Pong { protocol_version }
@@ -1558,6 +1606,7 @@ mod tests {
                                 system_proxy: true,
                                 managed_core_tun: false,
                                 managed_core_sha256: None,
+                                managed_data_dir: None,
                             };
                             let _ = serde_json::to_writer(&mut stream, &response);
                             let _ = stream.write_all(b"\n");

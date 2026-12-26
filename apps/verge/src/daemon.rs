@@ -2264,6 +2264,14 @@ impl Backend {
                                     };
                                 }
                             }
+                            if !crate::platform::windows_data_dirs_match(
+                                &self.config.data_dir,
+                                c.managed_data_dir.as_deref(),
+                            ) {
+                                return crate::domain::HelperStatus::Incompatible {
+                                    message: "Repair the Windows privileged helper service to authorize this Verge data directory".into(),
+                                };
+                            }
                         }
                         status
                     }

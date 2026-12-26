@@ -20,6 +20,7 @@ use std::{
     io::{self, Read, Write},
     os::windows::{
         ffi::OsStrExt as _,
+        fs::MetadataExt as _,
         io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle},
         process::CommandExt as _,
     },
@@ -81,11 +82,14 @@ use windows_sys::Win32::{
 };
 
 use crate::windows_validation::{
-    HELPER_DIR_SDDL, build_pipe_sddl, normalize_sha256_hex, validate_core_launch_paths,
-    validate_windows_sid,
+    HELPER_DIR_SDDL, build_pipe_sddl, normalize_sha256_hex, strip_windows_verbatim_prefix,
+    validate_core_launch_paths, validate_windows_data_dir_arg, validate_windows_sid,
+    windows_canonical_path_within,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+const ERROR_SERVICE_MARKED_FOR_DELETE: i32 = 1072;
 const DISPLAY_NAME: &str = "Verge Privileged Helper";
 const MAX_CONCURRENT_PIPES: u32 = 8;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -148,9 +152,13 @@ pub fn installed_core_path() -> PathBuf {
     helper_install_dir().join("verge-mihomo.exe")
 }
 
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
 fn reject_symlink_or_reparse(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+        Ok(meta) if is_reparse_or_symlink(&meta) => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("refusing symlink or reparse point at {}", path.display()),
         )),
@@ -158,6 +166,13 @@ fn reject_symlink_or_reparse(path: &Path) -> io::Result<()> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
     }
+}
+
+fn display_clean_data_dir(dir: &Path) -> String {
+    let resolved = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    strip_windows_verbatim_prefix(&resolved.to_string_lossy())
+        .trim_end_matches(['\\', '/'])
+        .to_owned()
 }
 
 fn read_verified_regular_file(path: &Path, expected_sha256: &str) -> io::Result<Vec<u8>> {
@@ -333,15 +348,12 @@ fn run_install(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std
         .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
     let sid = allowed_sid.ok_or("missing --sid")?;
     validate_windows_sid(&sid).map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
-    let data_dir = data_dir.ok_or("missing --data-dir")?;
-    if !data_dir.is_absolute()
-        || data_dir
-            .to_string_lossy()
-            .chars()
-            .any(|c| c.is_control() || c == '"')
-    {
-        return Err("--data-dir must be a safe absolute path".into());
-    }
+    let data_dir_raw = data_dir.ok_or("missing --data-dir")?;
+    let validated_data_dir = validate_windows_data_dir_arg(&data_dir_raw.to_string_lossy())
+        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+    let data_dir_path = PathBuf::from(&validated_data_dir);
+    reject_symlink_or_reparse(&data_dir_path)?;
+    let data_dir = PathBuf::from(display_clean_data_dir(&data_dir_path));
 
     let helper_bytes = read_verified_regular_file(&source, &expected)?;
     let core_bytes = read_verified_regular_file(&core_source, &core_expected)?;
@@ -418,25 +430,39 @@ fn create_and_start_service(cmdline: &str) -> io::Result<()> {
         if scm.is_null() {
             return Err(io::Error::last_os_error());
         }
-        let service = CreateServiceW(
-            scm,
-            svc_name.as_ptr(),
-            display.as_ptr(),
-            SERVICE_ALL_ACCESS,
-            SERVICE_WIN32_OWN_PROCESS,
-            SERVICE_AUTO_START,
-            SERVICE_ERROR_NORMAL,
-            bin_path.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
-            std::ptr::null(),
-        );
-        if service.is_null() {
+        let mut service = std::ptr::null_mut();
+        let mut last_err = None;
+        for _ in 0..30 {
+            service = CreateServiceW(
+                scm,
+                svc_name.as_ptr(),
+                display.as_ptr(),
+                SERVICE_ALL_ACCESS,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START,
+                SERVICE_ERROR_NORMAL,
+                bin_path.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+            if !service.is_null() {
+                last_err = None;
+                break;
+            }
             let err = io::Error::last_os_error();
+            let marked_for_delete = err.raw_os_error() == Some(ERROR_SERVICE_MARKED_FOR_DELETE);
+            last_err = Some(err);
+            if !marked_for_delete {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if service.is_null() {
             CloseServiceHandle(scm);
-            return Err(err);
+            return Err(last_err.unwrap_or_else(io::Error::last_os_error));
         }
         let started = StartServiceW(service, 0, std::ptr::null());
         let start_err = if started == 0 {
@@ -512,10 +538,11 @@ fn run_service(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std
     validate_windows_sid(&sid).map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
     let core_sha256 = normalize_sha256_hex(&core_sha256.ok_or("missing --core-sha256")?)
         .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
-    let allowed_data_dir = data_dir.ok_or("missing --data-dir")?;
-    if !allowed_data_dir.is_absolute() {
-        return Err("--data-dir must be absolute".into());
-    }
+    let allowed_data_dir_raw = data_dir.ok_or("missing --data-dir")?;
+    let allowed_data_dir = PathBuf::from(
+        validate_windows_data_dir_arg(&allowed_data_dir_raw.to_string_lossy())
+            .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?,
+    );
     let _ = SERVICE_CONFIG.set(ServiceConfig {
         allowed_sid: sid,
         core_sha256,
@@ -838,6 +865,7 @@ fn handle_pipe_client(
                     system_proxy: false,
                     managed_core_tun: true,
                     managed_core_sha256: Some(core_sha256.to_owned()),
+                    managed_data_dir: Some(display_clean_data_dir(allowed_data_dir)),
                 },
             );
         }
@@ -956,14 +984,15 @@ fn wait_for_lease_end(
     }
 }
 
-fn start_managed_core(
+fn authorize_core_launch_paths(
     binary: &str,
     working_dir: &str,
     config_path: &str,
-    core_sha256: &str,
     allowed_data_dir: &Path,
-) -> Result<ManagedCore, String> {
+) -> Result<(PathBuf, PathBuf), String> {
     validate_core_launch_paths(binary, working_dir, config_path).map_err(str::to_owned)?;
+    let _ = validate_windows_data_dir_arg(&allowed_data_dir.to_string_lossy())
+        .map_err(str::to_owned)?;
     let work_path = Path::new(working_dir);
     let cfg_path = Path::new(config_path);
 
@@ -971,35 +1000,60 @@ fn start_managed_core(
         return Err("core launch paths must be absolute".into());
     }
 
-    // Re-verify the LocalSystem-protected binary installed in %ProgramData%\Verge\helper.
-    let trusted_core = installed_core_path();
-    read_verified_regular_file(&trusted_core, core_sha256)
-        .map_err(|e| format!("trusted core verification failed: {e}"))?;
-
     // Confine working_dir and config_path strictly inside the install-time data directory.
+    let data_meta = fs::symlink_metadata(allowed_data_dir)
+        .map_err(|e| format!("cannot inspect allowed data directory: {e}"))?;
+    if is_reparse_or_symlink(&data_meta) || !data_meta.file_type().is_dir() {
+        return Err("authorized Verge data directory must be a real directory, not a symlink".into());
+    }
     let canonical_data = fs::canonicalize(allowed_data_dir)
         .map_err(|e| format!("cannot resolve allowed data directory: {e}"))?;
+    let canonical_data_str = canonical_data.to_string_lossy();
+
     let work_meta = fs::symlink_metadata(work_path)
         .map_err(|e| format!("cannot inspect working dir: {e}"))?;
-    if work_meta.file_type().is_symlink() || !work_meta.file_type().is_dir() {
+    if is_reparse_or_symlink(&work_meta) || !work_meta.file_type().is_dir() {
         return Err("core working dir must be a real directory, not a symlink".into());
     }
     let canonical_work =
         fs::canonicalize(work_path).map_err(|e| format!("cannot resolve working dir: {e}"))?;
-    if !canonical_work.starts_with(&canonical_data) {
+    let canonical_work_str = canonical_work.to_string_lossy();
+    if !windows_canonical_path_within(&canonical_work_str, &canonical_data_str) {
         return Err("core working dir is outside the authorized Verge data directory".into());
     }
 
     let cfg_meta = fs::symlink_metadata(cfg_path)
         .map_err(|e| format!("cannot inspect config: {e}"))?;
-    if cfg_meta.file_type().is_symlink() || !cfg_meta.file_type().is_file() {
+    if is_reparse_or_symlink(&cfg_meta) || !cfg_meta.file_type().is_file() {
         return Err("core config must be a regular file, not a symlink".into());
     }
     let canonical_cfg =
         fs::canonicalize(cfg_path).map_err(|e| format!("cannot resolve config path: {e}"))?;
-    if !canonical_cfg.starts_with(&canonical_data) {
+    let canonical_cfg_str = canonical_cfg.to_string_lossy();
+    if !windows_canonical_path_within(&canonical_cfg_str, &canonical_data_str) {
         return Err("core config is outside the authorized Verge data directory".into());
     }
+
+    Ok((
+        PathBuf::from(strip_windows_verbatim_prefix(&canonical_work_str)),
+        PathBuf::from(strip_windows_verbatim_prefix(&canonical_cfg_str)),
+    ))
+}
+
+fn start_managed_core(
+    binary: &str,
+    working_dir: &str,
+    config_path: &str,
+    core_sha256: &str,
+    allowed_data_dir: &Path,
+) -> Result<ManagedCore, String> {
+    let (work_path, cfg_path) =
+        authorize_core_launch_paths(binary, working_dir, config_path, allowed_data_dir)?;
+
+    // Re-verify the LocalSystem-protected binary installed in %ProgramData%\Verge\helper.
+    let trusted_core = installed_core_path();
+    read_verified_regular_file(&trusted_core, core_sha256)
+        .map_err(|e| format!("trusted core verification failed: {e}"))?;
 
     let job_raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
     if job_raw.is_null() {
@@ -1028,9 +1082,9 @@ fn start_managed_core(
 
     let mut child = Command::new(&trusted_core)
         .arg("-d")
-        .arg(work_path)
+        .arg(&work_path)
         .arg("-f")
-        .arg(cfg_path)
+        .arg(&cfg_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1060,4 +1114,126 @@ fn write_pipe_response(file: &mut fs::File, response: &HelperResponse) -> io::Re
     file.write_all(&bytes)?;
     let _ = unsafe { FlushFileBuffers(file.as_raw_handle() as HANDLE) };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempTree(PathBuf);
+
+    impl TempTree {
+        fn new(label: &str) -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "verge-helper-auth-{label}-{}-{stamp}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempTree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn authorize_core_launch_paths_accepts_children_and_strips_verbatim_prefix() {
+        let root = TempTree::new("ok");
+        let data_dir = root.0.join("Verge");
+        let work_dir = data_dir.join("mihomo");
+        let profiles_dir = data_dir.join("profiles");
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&profiles_dir).unwrap();
+        let cfg = profiles_dir.join("runtime-config.yaml");
+        fs::write(&cfg, b"mode: rule\n").unwrap();
+
+        let (resolved_work, resolved_cfg) = authorize_core_launch_paths(
+            r"C:\Program Files\Verge\sidecar\verge-mihomo.exe",
+            &work_dir.to_string_lossy(),
+            &format!("{}/runtime-config.yaml", profiles_dir.display()),
+            &data_dir,
+        )
+        .unwrap();
+        assert!(!resolved_work.to_string_lossy().starts_with(r"\\?\"));
+        assert!(!resolved_cfg.to_string_lossy().starts_with(r"\\?\"));
+        assert!(windows_canonical_path_within(
+            &resolved_work.to_string_lossy(),
+            &data_dir.to_string_lossy()
+        ));
+        assert!(windows_canonical_path_within(
+            &resolved_cfg.to_string_lossy(),
+            &data_dir.to_string_lossy()
+        ));
+    }
+
+    #[test]
+    fn authorize_core_launch_paths_rejects_out_of_bounds_sibling_and_junction_escapes() {
+        let root = TempTree::new("reject");
+        let data_dir = root.0.join("Verge");
+        let sibling_dir = root.0.join("Verge2");
+        let outside_dir = root.0.join("Outside");
+        fs::create_dir_all(data_dir.join("mihomo")).unwrap();
+        fs::create_dir_all(data_dir.join("profiles")).unwrap();
+        fs::create_dir_all(sibling_dir.join("mihomo")).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        let valid_cfg = data_dir.join("profiles").join("runtime-config.yaml");
+        let outside_cfg = outside_dir.join("evil.yaml");
+        fs::write(&valid_cfg, b"mode: rule\n").unwrap();
+        fs::write(&outside_cfg, b"mode: rule\n").unwrap();
+
+        // Sibling prefix collision (`Verge2` vs `Verge`) must be rejected.
+        let err = authorize_core_launch_paths(
+            r"C:\Program Files\Verge\sidecar\verge-mihomo.exe",
+            &sibling_dir.join("mihomo").to_string_lossy(),
+            &valid_cfg.to_string_lossy(),
+            &data_dir,
+        )
+        .unwrap_err();
+        assert!(err.contains("outside the authorized Verge data directory"), "got {err}");
+
+        // Config outside authorized data dir must be rejected.
+        let err = authorize_core_launch_paths(
+            r"C:\Program Files\Verge\sidecar\verge-mihomo.exe",
+            &data_dir.join("mihomo").to_string_lossy(),
+            &outside_cfg.to_string_lossy(),
+            &data_dir,
+        )
+        .unwrap_err();
+        assert!(err.contains("outside the authorized Verge data directory"), "got {err}");
+
+        // Directory junction inside authorized data dir pointing outside must be rejected.
+        let junction = data_dir.join("mihomo-junction");
+        let status = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &outside_dir.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+        let err = authorize_core_launch_paths(
+            r"C:\Program Files\Verge\sidecar\verge-mihomo.exe",
+            &junction.to_string_lossy(),
+            &valid_cfg.to_string_lossy(),
+            &data_dir,
+        )
+        .unwrap_err();
+        let _ = fs::remove_dir(&junction);
+        assert!(
+            err.contains("not a symlink") || err.contains("outside the authorized"),
+            "expected junction rejection, got {err}"
+        );
+    }
 }

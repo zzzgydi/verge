@@ -86,6 +86,124 @@ pub fn validate_core_launch_paths(
     Ok(())
 }
 
+/// Strip Windows verbatim path prefixes (`\\?\` / `\\?\UNC\`) when safe so
+/// Go/Mihomo bbolt (`cache.db`) and SCM service command lines receive clean paths.
+pub fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    let needs_verbatim = |candidate: &str| -> bool {
+        candidate.len() >= 248
+            || candidate
+                .split(['\\', '/'])
+                .any(|seg| seg.ends_with(' ') || (seg.ends_with('.') && seg != "." && seg != ".."))
+    };
+    if raw
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\?\UNC\"))
+    {
+        let candidate = format!(r"\\{}", &raw[8..]);
+        if !needs_verbatim(&candidate) {
+            return candidate;
+        }
+        return raw.to_owned();
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && !needs_verbatim(rest)
+        {
+            return rest.to_owned();
+        }
+    }
+    raw.to_owned()
+}
+
+/// Split an absolute Windows path (regular or `\\?\` verbatim) into normalized
+/// lowercase components `(root, segments)` for strict component-boundary matching.
+/// Returns `None` for relative paths or paths containing traversal segments.
+fn split_windows_absolute_components(raw: &str) -> Option<(String, Vec<String>)> {
+    let cleaned = strip_windows_verbatim_prefix(raw.trim());
+    let rest = if let Some(unc) = cleaned.strip_prefix(r"\\?\UNC\") {
+        let mut parts = unc.split(['\\', '/']).filter(|s| !s.is_empty());
+        let server = parts.next()?.to_ascii_lowercase();
+        let share = parts.next()?.to_ascii_lowercase();
+        let mut segs = Vec::new();
+        for seg in parts {
+            if seg == "." || seg == ".." {
+                return None;
+            }
+            segs.push(seg.to_ascii_lowercase());
+        }
+        return Some((format!("unc:{server}/{share}"), segs));
+    } else if let Some(unc) = cleaned.strip_prefix(r"\\") {
+        let mut parts = unc.split(['\\', '/']).filter(|s| !s.is_empty());
+        let server = parts.next()?.to_ascii_lowercase();
+        let share = parts.next()?.to_ascii_lowercase();
+        let mut segs = Vec::new();
+        for seg in parts {
+            if seg == "." || seg == ".." {
+                return None;
+            }
+            segs.push(seg.to_ascii_lowercase());
+        }
+        return Some((format!("unc:{server}/{share}"), segs));
+    } else {
+        cleaned.strip_prefix(r"\\?\").unwrap_or(&cleaned)
+    };
+
+    let bytes = rest.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'\\' | b'/')
+    {
+        return None;
+    }
+    let drive = (bytes[0] as char).to_ascii_lowercase();
+    let mut segs = Vec::new();
+    for seg in rest[3..].split(['\\', '/']).filter(|s| !s.is_empty()) {
+        if seg == "." || seg == ".." {
+            return None;
+        }
+        segs.push(seg.to_ascii_lowercase());
+    }
+    Some((format!("drive:{drive}:"), segs))
+}
+
+/// Validate and normalize `--data-dir` for Windows helper install/service startup.
+/// Rejects control chars, quotes, traversal, relative paths, and bare drive/share roots,
+/// and strips trailing path separators so SCM `"..."` quoting never ends with `\"`.
+pub fn validate_windows_data_dir_arg(raw: &str) -> Result<String, &'static str> {
+    if raw.is_empty() || raw.chars().any(|c| c.is_control() || c == '"') {
+        return Err("--data-dir must be a safe absolute path");
+    }
+    let cleaned = strip_windows_verbatim_prefix(raw.trim());
+    let trimmed = cleaned.trim_end_matches(['\\', '/']);
+    let Some((_, segments)) = split_windows_absolute_components(trimmed) else {
+        return Err("--data-dir must be a safe absolute path without traversal");
+    };
+    if segments.is_empty() {
+        return Err("--data-dir must not be a drive or share root");
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Strict component-wise containment check on canonicalized Windows paths.
+/// Case-insensitive on Windows path components and immune to string-prefix
+/// collisions such as `C:\Users\verge\Verge2` vs `C:\Users\verge\Verge`.
+pub fn windows_canonical_path_within(candidate: &str, allowed_root: &str) -> bool {
+    let Some((cand_root, cand_segs)) = split_windows_absolute_components(candidate) else {
+        return false;
+    };
+    let Some((allow_root, allow_segs)) = split_windows_absolute_components(allowed_root) else {
+        return false;
+    };
+    if allow_segs.is_empty() || cand_root != allow_root || cand_segs.len() < allow_segs.len() {
+        return false;
+    }
+    cand_segs[..allow_segs.len()] == allow_segs[..]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,6 +282,69 @@ mod tests {
                 r"C:\Users\demo\Verge\profiles\payload.exe",
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn validates_windows_data_dir_and_rejects_roots_and_traversal() {
+        assert_eq!(
+            validate_windows_data_dir_arg(r"C:\Users\verge\Library\Application Support\Verge\"),
+            Ok(r"C:\Users\verge\Library\Application Support\Verge".into())
+        );
+        assert_eq!(
+            validate_windows_data_dir_arg(r"\\?\C:\Users\verge\Verge"),
+            Ok(r"C:\Users\verge\Verge".into())
+        );
+        for bad in [
+            "",
+            r"C:\",
+            r"C:/",
+            r"relative\Verge",
+            r"C:\Users\verge\..\other",
+            r#"C:\Users\verge\"bad"#,
+            "C:\\Users\\verge\\bad\nline",
+            r"\\server\share",
+        ] {
+            assert!(
+                validate_windows_data_dir_arg(bad).is_err(),
+                "expected --data-dir rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_path_containment_allows_children_and_rejects_out_of_bounds_paths() {
+        let allowed = r"\\?\C:\Users\verge\Library\Application Support\Verge";
+        // Valid authorized children (verbatim, plain, mixed slashes, different drive casing).
+        for ok in [
+            r"\\?\C:\Users\verge\Library\Application Support\Verge\mihomo",
+            r"C:\Users\verge\Library\Application Support\Verge\profiles\runtime-config.yaml",
+            r"c:\users\verge\library\application support\verge/profiles/runtime-config.yaml",
+        ] {
+            assert!(
+                windows_canonical_path_within(ok, allowed),
+                "expected authorized child path {ok:?} to be allowed"
+            );
+        }
+        // Out-of-bounds: sibling prefix collision, preview dir mismatch, different drive,
+        // traversal, parent dir, and bare drive root as allowed_root.
+        for bad in [
+            r"\\?\C:\Users\verge\Library\Application Support\Verge2\mihomo",
+            r"\\?\C:\Users\verge\Library\Application Support\Verge-evil\mihomo",
+            r"\\?\C:\Users\verge\AppData\Local\VergePreview\d92b349\data\mihomo",
+            r"\\?\D:\Users\verge\Library\Application Support\Verge\mihomo",
+            r"\\?\C:\Users\verge\Library\Application Support",
+            r"\\?\C:\Users\verge\Library\Application Support\Verge\..\other\mihomo",
+            r"C:\Temp\evil.yaml",
+        ] {
+            assert!(
+                !windows_canonical_path_within(bad, allowed),
+                "expected out-of-bounds path {bad:?} to be rejected"
+            );
+        }
+        assert!(
+            !windows_canonical_path_within(r"C:\Users\verge\Verge\mihomo", r"C:\"),
+            "bare drive root must never authorize arbitrary paths"
         );
     }
 }

@@ -205,6 +205,7 @@ impl Backend {
                 core.validate_candidate(&candidate)?;
                 core.apply_config(&candidate)?;
                 let deadline = Instant::now() + Duration::from_secs(8);
+                let mut last_tun_error: Option<AppError> = None;
                 loop {
                     if !matches!(
                         engine.supervisor.state(),
@@ -216,13 +217,21 @@ impl Backend {
                         ));
                     }
                     if engine.runtime.version().is_ok() {
-                        break;
+                        // On Windows, Mihomo starts its REST controller before Wintun finishes
+                        // binding the TUN adapter (~300ms); wait for TUN readiness before
+                        // checking the runtime baseline.
+                        match engine.runtime.verify_tun(&lease.device) {
+                            Ok(()) => break,
+                            Err(err) => last_tun_error = Some(err),
+                        }
                     }
                     if Instant::now() >= deadline {
-                        return Err(AppError::new(
-                            ErrorCode::RequestTimeout,
-                            "Timed out waiting for elevated Mihomo TUN core",
-                        ));
+                        return Err(last_tun_error.unwrap_or_else(|| {
+                            AppError::new(
+                                ErrorCode::RequestTimeout,
+                                "Timed out waiting for elevated Mihomo TUN core",
+                            )
+                        }));
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }

@@ -149,6 +149,8 @@ pub enum HelperResponse {
         managed_core_tun: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         managed_core_sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        managed_data_dir: Option<String>,
     },
     /// TUN 已就绪，返回实际设备名（如 `utun4`）。
     TunEnabled {
@@ -260,7 +262,22 @@ mod tests {
                 system_proxy: true,
                 managed_core_tun: false,
                 managed_core_sha256: None,
+                managed_data_dir: None,
             }
+        );
+        let windows_caps = HelperResponse::Capabilities {
+            protocol_version: 2,
+            tun_lifecycle: false,
+            tun_fd_lease: false,
+            system_proxy: false,
+            managed_core_tun: true,
+            managed_core_sha256: Some("a".repeat(64)),
+            managed_data_dir: Some(r"C:\Users\demo\Library\Application Support\Verge".into()),
+        };
+        let encoded_caps = serde_json::to_vec(&windows_caps).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<HelperResponse>(&encoded_caps).unwrap(),
+            windows_caps
         );
         let req = HelperRequest::StartCore {
             binary: r"C:\Program Files\Verge\sidecar\verge-mihomo.exe".into(),
