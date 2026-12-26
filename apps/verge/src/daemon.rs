@@ -80,8 +80,10 @@ fn app_update_download_fetcher() -> Result<ReqwestArtifactFetcher, AppError> {
     )
 }
 
-fn mihomo_download_fetcher() -> Result<ReqwestArtifactFetcher, AppError> {
-    ReqwestArtifactFetcher::new(
+fn mihomo_download_fetcher(
+    local_proxy: Option<String>,
+) -> Result<ReqwestArtifactFetcher, AppError> {
+    ReqwestArtifactFetcher::with_local_proxy(
         Duration::from_secs(60),
         64 * 1024 * 1024,
         [
@@ -89,6 +91,7 @@ fn mihomo_download_fetcher() -> Result<ReqwestArtifactFetcher, AppError> {
             "release-assets.githubusercontent.com".to_owned(),
             "objects.githubusercontent.com".to_owned(),
         ],
+        local_proxy,
     )
 }
 
@@ -4490,10 +4493,11 @@ fn handle_daemon_request(
                         .or_default();
                 }
                 let staging = backend.config.data_dir.join("updates/mihomo");
+                let local_proxy = backend.local_proxy_url();
                 let worker_target = target.clone();
                 let tx = event_tx.clone();
                 std::thread::spawn(move || {
-                    let result = mihomo_download_fetcher().and_then(|mut fetcher| {
+                    let result = mihomo_download_fetcher(local_proxy).and_then(|mut fetcher| {
                         download_mihomo_candidate(&mut fetcher, &worker_target, &staging)
                     });
                     let _ = tx.send(DaemonEvent::MihomoDownloaded {

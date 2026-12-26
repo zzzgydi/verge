@@ -2468,6 +2468,8 @@ impl ArtifactFetcher for ReqwestArtifactFetcher {
     }
 }
 
+const MAX_MIHOMO_EXECUTABLE_BYTES: usize = 128 * 1024 * 1024;
+
 fn is_zip_sidecar_asset(target: &SidecarTarget) -> bool {
     target.asset.to_ascii_lowercase().ends_with(".zip")
         || target
@@ -2477,59 +2479,377 @@ fn is_zip_sidecar_asset(target: &SidecarTarget) -> bool {
             .is_some_and(|url| url.to_ascii_lowercase().ends_with(".zip"))
 }
 
-pub fn download_mihomo_candidate<F: ArtifactFetcher>(
-    fetcher: &mut F,
-    target: &SidecarTarget,
-    staging_directory: &Path,
-) -> Result<PathBuf, AppError> {
-    if is_zip_sidecar_asset(target) {
+fn read_u16_le(bytes: &[u8], offset: usize) -> Result<u16, AppError> {
+    let slice = bytes.get(offset..offset + 2).ok_or_else(|| {
+        AppError::new(ErrorCode::ValidationFailed, "truncated Mihomo zip archive")
+    })?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, AppError> {
+    let slice = bytes.get(offset..offset + 4).ok_or_else(|| {
+        AppError::new(ErrorCode::ValidationFailed, "truncated Mihomo zip archive")
+    })?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn validate_zip_entry_name(raw: &[u8]) -> Result<&str, AppError> {
+    let name = std::str::from_utf8(raw).map_err(|_| {
+        AppError::new(
+            ErrorCode::ValidationFailed,
+            "Mihomo zip archive contains a non-UTF-8 entry name",
+        )
+    })?;
+    if name.is_empty() || name.chars().any(char::is_control) {
         return Err(AppError::new(
-            ErrorCode::PlatformFailed,
-            format!(
-                "in-app Mihomo update does not yet extract .zip archives ({}); update Verge or replace the bundled sidecar manually",
-                target.asset
-            ),
+            ErrorCode::ValidationFailed,
+            "Mihomo zip archive contains an invalid entry name",
         ));
     }
-    fs::create_dir_all(staging_directory).map_err(profile_fetch_error)?;
-    let archive_path = staging_directory.join("mihomo-download.gz");
-    let candidate_path = staging_directory.join("verge-mihomo-candidate");
-    let archive = fetcher.fetch(&target.download_url)?;
-    fs::write(&archive_path, &archive).map_err(profile_fetch_error)?;
-    target.verify_archive(&archive_path)?;
-    if archive.starts_with(b"PK\x03\x04") {
-        let _ = fs::remove_file(&archive_path);
+    if name.starts_with('/') || name.starts_with('\\') {
         return Err(AppError::new(
-            ErrorCode::PlatformFailed,
-            format!(
-                "in-app Mihomo update does not yet extract .zip archives ({}); update Verge or replace the bundled sidecar manually",
-                target.asset
-            ),
+            ErrorCode::ValidationFailed,
+            format!("Mihomo zip archive contains an absolute path entry: {name}"),
+        ));
+    }
+    let bytes = name.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!("Mihomo zip archive contains a drive-qualified path entry: {name}"),
+        ));
+    }
+    if name.split(['/', '\\']).any(|segment| segment == "..") {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!("Mihomo zip archive contains a path traversal entry: {name}"),
+        ));
+    }
+    Ok(name)
+}
+
+/// Safely extract the single Windows `.exe` executable from a SHA-256-verified
+/// Mihomo `.zip` archive in memory without invoking external shell tools.
+fn extract_mihomo_zip_executable(archive: &[u8], max_bytes: usize) -> Result<Vec<u8>, AppError> {
+    const EOCD_SIG: u32 = 0x0605_4b50;
+    const CD_SIG: u32 = 0x0201_4b50;
+    const LOCAL_SIG: u32 = 0x0403_4b50;
+    const EOCD_MIN_LEN: usize = 22;
+    const MAX_COMMENT_LEN: usize = 65_535;
+
+    if archive.len() < EOCD_MIN_LEN {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "Mihomo zip archive is truncated",
         ));
     }
 
-    let mut decoder = flate2::read::GzDecoder::new(Cursor::new(archive));
-    let mut executable = Vec::new();
-    decoder
-        .by_ref()
-        .take(128 * 1024 * 1024 + 1)
-        .read_to_end(&mut executable)
-        .map_err(profile_fetch_error)?;
-    if executable.len() > 128 * 1024 * 1024 {
+    let search_start = archive.len().saturating_sub(EOCD_MIN_LEN + MAX_COMMENT_LEN);
+    let mut eocd_offset = None;
+    for pos in (search_start..=archive.len() - EOCD_MIN_LEN).rev() {
+        if read_u32_le(archive, pos)? == EOCD_SIG {
+            let comment_len = usize::from(read_u16_le(archive, pos + 20)?);
+            if pos + EOCD_MIN_LEN + comment_len == archive.len() {
+                eocd_offset = Some(pos);
+                break;
+            }
+        }
+    }
+    let eocd_offset = eocd_offset.ok_or_else(|| {
+        AppError::new(
+            ErrorCode::ValidationFailed,
+            "Mihomo zip archive is missing its central directory record",
+        )
+    })?;
+
+    let disk_num = read_u16_le(archive, eocd_offset + 4)?;
+    let cd_disk = read_u16_le(archive, eocd_offset + 6)?;
+    let entries_on_disk = read_u16_le(archive, eocd_offset + 8)?;
+    let total_entries = read_u16_le(archive, eocd_offset + 10)?;
+    let cd_size = read_u32_le(archive, eocd_offset + 12)?;
+    let cd_offset = read_u32_le(archive, eocd_offset + 16)?;
+    if disk_num != 0
+        || cd_disk != 0
+        || entries_on_disk != total_entries
+        || total_entries == 0
+        || total_entries == u16::MAX
+        || cd_size == u32::MAX
+        || cd_offset == u32::MAX
+    {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "unsupported or malformed Mihomo zip archive structure",
+        ));
+    }
+    let cd_start = cd_offset as usize;
+    let cd_end = cd_start
+        .checked_add(cd_size as usize)
+        .ok_or_else(|| AppError::new(ErrorCode::ValidationFailed, "zip central directory overflow"))?;
+    if cd_end > eocd_offset {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "zip central directory extends past archive end",
+        ));
+    }
+
+    struct ZipCandidate {
+        method: u16,
+        crc32: u32,
+        compressed_size: usize,
+        uncompressed_size: usize,
+        local_header_offset: usize,
+    }
+
+    let mut cursor = cd_start;
+    let mut executables: Vec<ZipCandidate> = Vec::new();
+    for _ in 0..total_entries {
+        if cursor + 46 > cd_end || read_u32_le(archive, cursor)? != CD_SIG {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                "invalid central directory header in Mihomo zip archive",
+            ));
+        }
+        let version_made_by = read_u16_le(archive, cursor + 4)?;
+        let flags = read_u16_le(archive, cursor + 8)?;
+        let method = read_u16_le(archive, cursor + 10)?;
+        let crc32 = read_u32_le(archive, cursor + 16)?;
+        let compressed_size = read_u32_le(archive, cursor + 20)?;
+        let uncompressed_size = read_u32_le(archive, cursor + 24)?;
+        let name_len = usize::from(read_u16_le(archive, cursor + 28)?);
+        let extra_len = usize::from(read_u16_le(archive, cursor + 30)?);
+        let comment_len = usize::from(read_u16_le(archive, cursor + 32)?);
+        let external_attrs = read_u32_le(archive, cursor + 38)?;
+        let local_header_offset = read_u32_le(archive, cursor + 42)?;
+
+        let name_start = cursor + 46;
+        let name_end = name_start + name_len;
+        let next_cursor = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .ok_or_else(|| {
+                AppError::new(ErrorCode::ValidationFailed, "zip entry metadata overflow")
+            })?;
+        if next_cursor > cd_end {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                "truncated central directory entry in Mihomo zip archive",
+            ));
+        }
+
+        let name = validate_zip_entry_name(&archive[name_start..name_end])?;
+        let unix_mode = (external_attrs >> 16) & 0o170_000;
+        if (version_made_by >> 8) == 3 && unix_mode == 0o120_000 {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                format!("Mihomo zip archive must not contain symlinks: {name}"),
+            ));
+        }
+        if compressed_size == u32::MAX
+            || uncompressed_size == u32::MAX
+            || local_header_offset == u32::MAX
+        {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                "Zip64 entries are not supported in Mihomo zip archives",
+            ));
+        }
+
+        let is_dir = name.ends_with('/') || name.ends_with('\\');
+        if !is_dir && name.to_ascii_lowercase().ends_with(".exe") {
+            if (flags & 0x0001) != 0 {
+                return Err(AppError::new(
+                    ErrorCode::ValidationFailed,
+                    "encrypted Mihomo zip entries are not supported",
+                ));
+            }
+            executables.push(ZipCandidate {
+                method,
+                crc32,
+                compressed_size: compressed_size as usize,
+                uncompressed_size: uncompressed_size as usize,
+                local_header_offset: local_header_offset as usize,
+            });
+        }
+        cursor = next_cursor;
+    }
+
+    if executables.len() != 1 {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!(
+                "expected exactly one .exe inside Mihomo zip archive, found {}",
+                executables.len()
+            ),
+        ));
+    }
+    let entry = &executables[0];
+    if entry.uncompressed_size > max_bytes {
         return Err(AppError::new(
             ErrorCode::ValidationFailed,
             "decompressed Mihomo executable exceeds the size limit",
         ));
     }
+
+    let local_start = entry.local_header_offset;
+    if local_start + 30 > cd_start || read_u32_le(archive, local_start)? != LOCAL_SIG {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "invalid local file header in Mihomo zip archive",
+        ));
+    }
+    let local_flags = read_u16_le(archive, local_start + 6)?;
+    let local_method = read_u16_le(archive, local_start + 8)?;
+    if (local_flags & 0x0001) != 0 || local_method != entry.method {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "inconsistent local header flags or compression method in Mihomo zip archive",
+        ));
+    }
+    let local_name_len = usize::from(read_u16_le(archive, local_start + 26)?);
+    let local_extra_len = usize::from(read_u16_le(archive, local_start + 28)?);
+    let data_start = local_start
+        .checked_add(30)
+        .and_then(|v| v.checked_add(local_name_len))
+        .and_then(|v| v.checked_add(local_extra_len))
+        .ok_or_else(|| AppError::new(ErrorCode::ValidationFailed, "zip local header overflow"))?;
+    let data_end = data_start
+        .checked_add(entry.compressed_size)
+        .ok_or_else(|| AppError::new(ErrorCode::ValidationFailed, "zip payload range overflow"))?;
+    if data_end > cd_start {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "Mihomo zip payload extends past central directory",
+        ));
+    }
+
+    let compressed = &archive[data_start..data_end];
+    let executable = match entry.method {
+        0 => {
+            if entry.compressed_size != entry.uncompressed_size {
+                return Err(AppError::new(
+                    ErrorCode::ValidationFailed,
+                    "stored Mihomo zip entry size mismatch",
+                ));
+            }
+            compressed.to_vec()
+        }
+        8 => {
+            let mut decoder = flate2::read::DeflateDecoder::new(Cursor::new(compressed));
+            let mut out = Vec::with_capacity(entry.uncompressed_size.min(4 * 1024 * 1024));
+            decoder
+                .by_ref()
+                .take(max_bytes as u64 + 1)
+                .read_to_end(&mut out)
+                .map_err(|error| {
+                    AppError::new(
+                        ErrorCode::ValidationFailed,
+                        format!("failed to decompress Mihomo zip archive: {error}"),
+                    )
+                })?;
+            if out.len() > max_bytes {
+                return Err(AppError::new(
+                    ErrorCode::ValidationFailed,
+                    "decompressed Mihomo executable exceeds the size limit",
+                ));
+            }
+            if out.len() != entry.uncompressed_size {
+                return Err(AppError::new(
+                    ErrorCode::ValidationFailed,
+                    "decompressed Mihomo zip entry size does not match header",
+                ));
+            }
+            out
+        }
+        other => {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                format!("unsupported Mihomo zip compression method: {other}"),
+            ));
+        }
+    };
+
+    let mut crc = flate2::Crc::new();
+    crc.update(&executable);
+    if crc.sum() != entry.crc32 {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "Mihomo zip entry CRC-32 mismatch",
+        ));
+    }
+
+    Ok(executable)
+}
+
+pub fn download_mihomo_candidate<F: ArtifactFetcher>(
+    fetcher: &mut F,
+    target: &SidecarTarget,
+    staging_directory: &Path,
+) -> Result<PathBuf, AppError> {
+    fs::create_dir_all(staging_directory).map_err(profile_fetch_error)?;
+    let is_zip = is_zip_sidecar_asset(target);
+    let archive_path = staging_directory.join(if is_zip {
+        "mihomo-download.zip"
+    } else {
+        "mihomo-download.gz"
+    });
+    let candidate_path = staging_directory.join("verge-mihomo-candidate");
+    let _ = fs::remove_file(&candidate_path);
+
+    let archive = fetcher.fetch(&target.download_url)?;
+    fs::write(&archive_path, &archive).map_err(profile_fetch_error)?;
+    if let Err(error) = target.verify_archive(&archive_path) {
+        let _ = fs::remove_file(&archive_path);
+        return Err(error);
+    }
+
+    let extracted = if is_zip {
+        if !archive.starts_with(b"PK\x03\x04") {
+            Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                format!("expected a .zip archive for {}", target.asset),
+            ))
+        } else {
+            extract_mihomo_zip_executable(&archive, MAX_MIHOMO_EXECUTABLE_BYTES)
+        }
+    } else if archive.starts_with(b"PK\x03\x04") {
+        Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!("unexpected .zip payload for gzip asset {}", target.asset),
+        ))
+    } else {
+        let mut decoder = flate2::read::GzDecoder::new(Cursor::new(archive));
+        let mut executable = Vec::new();
+        decoder
+            .by_ref()
+            .take(MAX_MIHOMO_EXECUTABLE_BYTES as u64 + 1)
+            .read_to_end(&mut executable)
+            .map_err(profile_fetch_error)?;
+        if executable.len() > MAX_MIHOMO_EXECUTABLE_BYTES {
+            Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                "decompressed Mihomo executable exceeds the size limit",
+            ))
+        } else {
+            Ok(executable)
+        }
+    };
+    let _ = fs::remove_file(&archive_path);
+    let executable = extracted?;
+
     fs::write(&candidate_path, executable).map_err(profile_fetch_error)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&candidate_path, fs::Permissions::from_mode(0o755))
-            .map_err(profile_fetch_error)?;
+        if let Err(error) = fs::set_permissions(&candidate_path, fs::Permissions::from_mode(0o755))
+        {
+            let _ = fs::remove_file(&candidate_path);
+            return Err(profile_fetch_error(error));
+        }
     }
-    target.verify_executable(&candidate_path)?;
-    let _ = fs::remove_file(archive_path);
+    if let Err(error) = target.verify_executable(&candidate_path) {
+        let _ = fs::remove_file(&candidate_path);
+        return Err(error);
+    }
     Ok(candidate_path)
 }
 
@@ -3872,23 +4192,167 @@ mod tests {
         assert!(!directory.0.join("verge-mihomo-candidate").exists());
     }
 
+    fn build_test_zip(entries: &[(&str, &[u8], u16, u16, u32)]) -> Vec<u8> {
+        use flate2::{Compression, Crc, write::DeflateEncoder};
+
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for &(name, data, method, version_made_by, external_attrs) in entries {
+            let mut crc = Crc::new();
+            crc.update(data);
+            let crc32 = crc.sum();
+            let compressed = match method {
+                0 => data.to_vec(),
+                8 => {
+                    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+                    enc.write_all(data).unwrap();
+                    enc.finish().unwrap()
+                }
+                other => panic!("unsupported test zip method {other}"),
+            };
+            let local_offset = out.len() as u32;
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc32.to_le_bytes());
+            out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&compressed);
+
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&version_made_by.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&method.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc32.to_le_bytes());
+            central.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&external_attrs.to_le_bytes());
+            central.extend_from_slice(&local_offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
     #[test]
-    fn mihomo_download_rejects_zip_archives_without_gzip_decoding() {
-        let directory = TestDir::new("mihomo-download-zip");
-        let zip_bytes = b"PK\x03\x04fake-zip-archive".to_vec();
+    fn mihomo_download_extracts_and_verifies_windows_arm64_and_amd64_zip_archives() {
+        for (asset, inner, method) in [
+            (
+                "mihomo-windows-arm64-v1.19.36.zip",
+                "mihomo-windows-arm64-v1.19.36.exe",
+                8u16,
+            ),
+            (
+                "mihomo-windows-amd64-v1.19.36.zip",
+                "mihomo-windows-amd64-v1.19.36.exe",
+                0u16,
+            ),
+        ] {
+            let directory = TestDir::new("mihomo-download-zip-ok");
+            let executable = b"MZ-fake-mihomo-windows-executable-payload";
+            let zip_bytes = build_test_zip(&[(inner, executable, method, 20, 0)]);
+            let target = SidecarTarget {
+                asset: asset.into(),
+                download_url: format!(
+                    "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/{asset}"
+                ),
+                archive_sha256: sha256(&zip_bytes),
+                executable_sha256: sha256(executable),
+            };
+            let mut fetcher = FakeArtifactFetcher { bytes: zip_bytes };
+
+            let candidate = download_mihomo_candidate(&mut fetcher, &target, &directory.0).unwrap();
+            assert_eq!(fs::read(&candidate).unwrap(), executable);
+            assert!(!directory.0.join("mihomo-download.zip").exists());
+        }
+    }
+
+    #[test]
+    fn mihomo_download_rejects_unsafe_or_malformed_zip_archives() {
+        let exe = b"MZ-payload";
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "path-traversal",
+                build_test_zip(&[("../evil.exe", exe, 8, 20, 0)]),
+            ),
+            (
+                "absolute-path",
+                build_test_zip(&[("/evil.exe", exe, 8, 20, 0)]),
+            ),
+            (
+                "drive-path",
+                build_test_zip(&[("C:/evil.exe", exe, 8, 20, 0)]),
+            ),
+            (
+                "unix-symlink",
+                build_test_zip(&[("mihomo.exe", exe, 8, (3 << 8) | 20, 0o120_777u32 << 16)]),
+            ),
+            (
+                "multiple-executables",
+                build_test_zip(&[("a.exe", exe, 8, 20, 0), ("b.exe", exe, 8, 20, 0)]),
+            ),
+            (
+                "no-executable",
+                build_test_zip(&[("README.txt", b"hello", 8, 20, 0)]),
+            ),
+            ("corrupt-zip", b"PK\x03\x04fake-zip-archive".to_vec()),
+        ];
+
+        for (label, zip_bytes) in cases {
+            let directory = TestDir::new(&format!("mihomo-zip-reject-{label}"));
+            let target = SidecarTarget {
+                asset: "mihomo-windows-arm64-v1.19.36.zip".into(),
+                download_url:
+                    "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-windows-arm64-v1.19.36.zip"
+                        .into(),
+                archive_sha256: sha256(&zip_bytes),
+                executable_sha256: sha256(exe),
+            };
+            let mut fetcher = FakeArtifactFetcher { bytes: zip_bytes };
+            let error = download_mihomo_candidate(&mut fetcher, &target, &directory.0).unwrap_err();
+            assert_eq!(error.code, ErrorCode::ValidationFailed, "case={label}");
+            assert!(!directory.0.join("verge-mihomo-candidate").exists());
+            assert!(!directory.0.join("mihomo-download.zip").exists());
+        }
+
+        // Valid zip whose inner executable digest mismatches manifest executable_sha256.
+        let directory = TestDir::new("mihomo-zip-bad-exe-sha");
+        let zip_bytes = build_test_zip(&[("mihomo-windows-arm64-v1.19.36.exe", exe, 8, 20, 0)]);
         let target = SidecarTarget {
-            asset: "mihomo-windows-amd64-v1.19.36.zip".into(),
+            asset: "mihomo-windows-arm64-v1.19.36.zip".into(),
             download_url:
-                "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-windows-amd64-v1.19.36.zip"
+                "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-windows-arm64-v1.19.36.zip"
                     .into(),
             archive_sha256: sha256(&zip_bytes),
-            executable_sha256: sha256(b"mihomo.exe"),
+            executable_sha256: "0".repeat(64),
         };
         let mut fetcher = FakeArtifactFetcher { bytes: zip_bytes };
-
         let error = download_mihomo_candidate(&mut fetcher, &target, &directory.0).unwrap_err();
-        assert_eq!(error.code, ErrorCode::PlatformFailed);
-        assert!(error.message.contains(".zip"));
+        assert_eq!(error.code, ErrorCode::CoreUnavailable);
         assert!(!directory.0.join("verge-mihomo-candidate").exists());
     }
 
