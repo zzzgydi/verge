@@ -842,6 +842,7 @@ impl Panel {
                 .xsmall()
                 .size(px(28.))
                 .rounded(px(6.))
+                .cursor_pointer()
                 .icon(IconName::Close)
                 .accessibility_label(tr(lang, "common.close"))
                 .tooltip(tr(lang, "common.close"))
@@ -876,6 +877,7 @@ impl Panel {
                             .label(history_label)
                             .xsmall()
                             .ghost()
+                            .cursor_pointer()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.set_subview(SubView::History, window, cx);
                             })),
@@ -887,6 +889,7 @@ impl Panel {
                             .tooltip(tr(lang, "health.open_settings_tooltip"))
                             .xsmall()
                             .ghost()
+                            .cursor_pointer()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.navigate_to_automation_settings(window, cx);
                             })),
@@ -917,6 +920,7 @@ impl Panel {
                             .label(tr(lang, "health.back_to_main"))
                             .xsmall()
                             .ghost()
+                            .cursor_pointer()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.set_subview(SubView::Main, window, cx);
                             })),
@@ -989,6 +993,7 @@ impl Panel {
                             .icon(IconName::Close)
                             .xsmall()
                             .ghost()
+                            .cursor_pointer()
                             .accessibility_label(tr(lang, "common.close"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.dismissed_error = Some(error_owned.clone());
@@ -1161,6 +1166,7 @@ impl Panel {
                         .small()
                         .outline()
                         .disabled(self.pending || self.disconnected)
+                        .when(!(self.pending || self.disconnected), |b| b.cursor_pointer())
                         .on_click(cx.listener(|this, _, _, cx| this.send(Command::Cancel, cx))),
                 );
             }
@@ -1191,6 +1197,7 @@ impl Panel {
                         .small()
                         .outline()
                         .disabled(self.disabled())
+                        .when(!self.disabled(), |b| b.cursor_pointer())
                         .on_click(cx.listener(|this, _, _, cx| this.request_check(cx))),
                 );
                 if show_manual_replacement
@@ -1207,6 +1214,7 @@ impl Panel {
                             .small()
                             .outline()
                             .disabled(self.disabled())
+                            .when(!self.disabled(), |b| b.cursor_pointer())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.optimize = true;
                                 this.focus_overlay(window, cx);
@@ -1228,6 +1236,7 @@ impl Panel {
                         .small()
                         .primary()
                         .disabled(self.disabled())
+                        .when(!self.disabled(), |b| b.cursor_pointer())
                         .on_click(cx.listener(|this, _, _, cx| this.request_check(cx))),
                 );
             }
@@ -1240,6 +1249,7 @@ impl Panel {
                             .small()
                             .primary()
                             .disabled(self.disabled())
+                            .when(!self.disabled(), |b| b.cursor_pointer())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.send(Command::AllowProbesAndCheck, cx);
                             })),
@@ -1250,6 +1260,7 @@ impl Panel {
                             .small()
                             .outline()
                             .disabled(self.disabled())
+                            .when(!self.disabled(), |b| b.cursor_pointer())
                             .on_click(cx.listener(|this, _, _, cx| this.request_check(cx))),
                     );
             }
@@ -1269,6 +1280,7 @@ impl Panel {
                             .small()
                             .primary()
                             .disabled(self.disabled())
+                            .when(!self.disabled(), |b| b.cursor_pointer())
                             .accessibility_label(action_text)
                             .child(
                                 div()
@@ -1295,6 +1307,7 @@ impl Panel {
                             .small()
                             .outline()
                             .disabled(self.disabled())
+                            .when(!self.disabled(), |b| b.cursor_pointer())
                             .on_click(cx.listener(|this, _, _, cx| this.request_check(cx))),
                     );
             }
@@ -1306,6 +1319,7 @@ impl Panel {
                         .small()
                         .primary()
                         .disabled(self.disabled())
+                        .when(!self.disabled(), |b| b.cursor_pointer())
                         .on_click(cx.listener(|this, _, _, cx| this.request_check(cx))),
                 );
             }

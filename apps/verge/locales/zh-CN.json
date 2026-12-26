@@ -166,6 +166,8 @@
   "home.mode.rule": "规则",
   "home.network": "网络与流量",
   "home.network_settings_hint": "前往网络设置调整 TUN、DNS 与 IPv6",
+  "home.network_interface": "网卡",
+  "home.network_interface_hint": "前往测试页面查看网卡详情",
   "home.no_profile": "尚未选择配置",
   "home.no_routes": "暂无可用代理组",
   "home.nodes": "个节点",

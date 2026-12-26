@@ -166,6 +166,8 @@
   "home.mode.rule": "Rule",
   "home.network": "Network & traffic",
   "home.network_settings_hint": "Open Network settings to configure TUN, DNS and IPv6",
+  "home.network_interface": "Interface",
+  "home.network_interface_hint": "Open Network Test to view interface details",
   "home.no_profile": "No profile selected",
   "home.no_routes": "No proxy groups available",
   "home.nodes": "nodes",

@@ -619,6 +619,7 @@ fn render_popover(
                                 .xsmall()
                                 .ghost()
                                 .h(px(20.))
+                                .cursor_pointer()
                                 .label(tr(lang, "home.all_proxies"))
                                 .child(Icon::new(IconName::ChevronRight).xsmall())
                                 .accessibility_label(tr(lang, "proxies.title"))
@@ -646,6 +647,7 @@ fn render_popover(
                                     .debug_selector(|| "home-latency-close".into())
                                     .small()
                                     .ghost()
+                                    .cursor_pointer()
                                     .label(tr(lang, "home.collapse"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.home_overlay.close_animated(cx);
@@ -686,6 +688,7 @@ fn render_popover_test_all_button(
                     .debug_selector(|| "home-popover-test-all".into())
                     .small()
                     .danger()
+                    .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| this.cancel_all_node_tests(cx))),
                 view.kubai_icons.clone(),
                 slot,
@@ -735,6 +738,7 @@ fn render_popover_test_all_button(
                 .debug_selector(|| "home-popover-test-all".into())
                 .small()
                 .primary()
+                .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| this.test_all_nodes(cx))),
             view.kubai_icons.clone(),
             slot,

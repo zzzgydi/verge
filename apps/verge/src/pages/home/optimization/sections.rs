@@ -195,6 +195,10 @@ impl Panel {
                             .small()
                             .primary()
                             .disabled(self.disabled() || !self.snapshot.active_probes || expired)
+                            .when(
+                                !(self.disabled() || !self.snapshot.active_probes || expired),
+                                |b| b.cursor_pointer(),
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.send(Command::Apply { id: id.clone() }, cx)
                             })),
@@ -205,6 +209,7 @@ impl Panel {
                             .label(tr(lang, "health.discard_plan"))
                             .small()
                             .outline()
+                            .cursor_pointer()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.dismissed_plan = Some(dismiss_id.clone());
                                 this.optimize = false;
@@ -231,6 +236,7 @@ impl Panel {
                                 .debug_selector(|| "health-primary".into())
                                 .small()
                                 .primary()
+                                .cursor_pointer()
                                 .accessibility_label(action_text)
                                 .child(
                                     div()
@@ -257,6 +263,7 @@ impl Panel {
                                 .small()
                                 .outline()
                                 .disabled(self.disabled())
+                                .when(!self.disabled(), |b| b.cursor_pointer())
                                 .on_click(cx.listener(|this, _, _, cx| this.request_check(cx))),
                         ),
                 );
@@ -276,6 +283,7 @@ impl Panel {
                                 .small()
                                 .primary()
                                 .disabled(self.disabled())
+                                .when(!self.disabled(), |b| b.cursor_pointer())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.send(Command::AllowProbesAndCheck, cx);
                                 })),
@@ -286,6 +294,7 @@ impl Panel {
                                 .small()
                                 .outline()
                                 .disabled(self.disabled())
+                                .when(!self.disabled(), |b| b.cursor_pointer())
                                 .on_click(cx.listener(|this, _, _, cx| this.request_check(cx))),
                         ),
                 );
@@ -312,6 +321,7 @@ impl Panel {
                             .small()
                             .outline()
                             .disabled(self.disabled())
+                            .when(!self.disabled(), |b| b.cursor_pointer())
                             .accessibility_label(group_label.clone())
                             .child(
                                 div()
@@ -355,6 +365,7 @@ impl Panel {
                             .small()
                             .primary()
                             .disabled(self.disabled() || !group_valid)
+                            .when(!(self.disabled() || !group_valid), |b| b.cursor_pointer())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(group) = &group {
                                     this.send(
@@ -373,6 +384,7 @@ impl Panel {
                             .small()
                             .outline()
                             .disabled(self.disabled())
+                            .when(!self.disabled(), |b| b.cursor_pointer())
                             .on_click(cx.listener(|this, _, _, cx| this.request_check(cx))),
                     ),
             )
@@ -463,6 +475,7 @@ impl Panel {
                 Button::new("health-local-passed")
                     .debug_selector(|| "health-local-passed".into())
                     .ghost()
+                    .cursor_pointer()
                     .w_full()
                     .h(px(38.))
                     .px(px(14.))
@@ -545,6 +558,7 @@ impl Panel {
             Button::new("health-details")
                 .debug_selector(|| "health-details".into())
                 .ghost()
+                .cursor_pointer()
                 .w_full()
                 .h(px(38.))
                 .px(px(14.))
@@ -715,6 +729,7 @@ impl Panel {
                     .debug_selector(move || format!("health-local-fix-{index}"))
                     .xsmall()
                     .ghost()
+                    .cursor_pointer()
                     .flex_shrink_0()
                     .accessibility_label(action_label)
                     .child(
@@ -885,6 +900,7 @@ impl Panel {
                         .child(
                             Button::new(("health-history-row", index))
                                 .ghost()
+                                .cursor_pointer()
                                 .w_full()
                                 .h(px(54.))
                                 .px(px(14.))
@@ -1002,6 +1018,7 @@ impl Panel {
                         .small()
                         .outline()
                         .disabled(self.disabled())
+                        .when(!self.disabled(), |b| b.cursor_pointer())
                         .on_click(
                             cx.listener(|this, _, _, cx| this.send(Command::ClearHistory, cx)),
                         ),
