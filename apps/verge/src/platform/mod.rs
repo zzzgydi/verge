@@ -57,6 +57,8 @@ pub use tray::{
 };
 #[cfg(target_os = "windows")]
 mod tray_windows;
+#[cfg(any(target_os = "windows", test))]
+mod tray_windows_icon;
 #[cfg(target_os = "windows")]
 pub use tray_windows::{
     TrayCommand, TrayDirectory, TrayIndicator, TrayMenuState, TrayService, TraySnapshot,

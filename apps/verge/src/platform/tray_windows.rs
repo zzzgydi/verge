@@ -26,6 +26,10 @@ use windows_sys::Win32::{
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
     },
     UI::{
+        HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, GetSystemMetricsForDpi,
+            SetThreadDpiAwarenessContext,
+        },
         Shell::{
             NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_STATE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
             NIM_MODIFY, NIS_HIDDEN, NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -33,21 +37,16 @@ use windows_sys::Win32::{
         WindowsAndMessaging::{
             AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
             DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-            HICON, HMENU, HWND_MESSAGE, ICONINFO, IDI_APPLICATION, LoadIconW, MF_CHECKED,
-            MF_GRAYED, MF_POPUP,
-            MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-            RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-            TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
-            WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-            WNDCLASSW, WS_OVERLAPPEDWINDOW,
+            GetSystemMetrics, HICON, HMENU, HWND_MESSAGE, ICONINFO, IDI_APPLICATION, LoadIconW,
+            MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
+            PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON,
+            SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+            TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY,
+            WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+            WM_SETTINGCHANGE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
         },
     },
 };
-
-const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../../assets/icons/tray-logo.png");
-const SYSTEM_PROXY_ICON_PNG: &[u8] =
-    include_bytes!("../../../../assets/icons/tray/system-proxy.png");
-const TUN_ICON_PNG: &[u8] = include_bytes!("../../../../assets/icons/tray/tun.png");
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_APP_UPDATE_TRAY: u32 = WM_APP + 2;
@@ -143,21 +142,31 @@ static ACTIVE_RUNTIME: OnceLock<Arc<TrayRuntime>> = OnceLock::new();
 static TASKBAR_CREATED_MSG: AtomicU64 = AtomicU64::new(0);
 
 struct IconSet {
+    size: u32,
     normal: HICON,
     system_proxy: HICON,
     tun: HICON,
+    owned: Vec<HICON>,
 }
 
 impl IconSet {
-    fn load() -> Self {
+    fn load(size: u32) -> Self {
         let fallback = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
-        let normal = decode_png_hicon(TRAY_ICON_PNG).unwrap_or(fallback);
-        let system_proxy = decode_png_hicon(SYSTEM_PROXY_ICON_PNG).unwrap_or(normal);
-        let tun = decode_png_hicon(TUN_ICON_PNG).unwrap_or(normal);
+        let mut owned = Vec::with_capacity(3);
+        let mut render = |indicator| {
+            super::tray_windows_icon::render_windows_tray_icon(indicator, size)
+                .and_then(|rgba| rgba_image_to_hicon(&rgba))
+                .inspect(|&hicon| owned.push(hicon))
+        };
+        let normal = render(TrayIndicator::None).unwrap_or(fallback);
+        let system_proxy = render(TrayIndicator::SystemProxy).unwrap_or(normal);
+        let tun = render(TrayIndicator::Tun).unwrap_or(normal);
         Self {
+            size,
             normal,
             system_proxy,
             tun,
+            owned,
         }
     }
 
@@ -173,17 +182,10 @@ impl IconSet {
 impl Drop for IconSet {
     fn drop(&mut self) {
         unsafe {
-            if !self.normal.is_null() {
-                DestroyIcon(self.normal);
-            }
-            if !self.system_proxy.is_null() && self.system_proxy != self.normal {
-                DestroyIcon(self.system_proxy);
-            }
-            if !self.tun.is_null()
-                && self.tun != self.normal
-                && self.tun != self.system_proxy
-            {
-                DestroyIcon(self.tun);
+            for hicon in self.owned.drain(..) {
+                if !hicon.is_null() {
+                    DestroyIcon(hicon);
+                }
             }
         }
     }
@@ -288,6 +290,10 @@ impl TrayService {
         hotkey_sync: Receiver<Option<String>>,
         shutdown: Receiver<()>,
     ) {
+        unsafe {
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+
         let class_name = wide_null("VergeTrayWindowClass");
         let hinstance: HINSTANCE = unsafe { GetModuleHandleW(std::ptr::null()) };
         let wc = WNDCLASSW {
@@ -335,8 +341,9 @@ impl TrayService {
         }
 
         self.runtime.hwnd.store(hwnd as isize, Ordering::SeqCst);
+        let icon_size = query_tray_icon_size(hwnd, None);
         TRAY_ICONS.with(|cell| {
-            *cell.borrow_mut() = Some(IconSet::load());
+            *cell.borrow_mut() = Some(IconSet::load(icon_size));
         });
         match super::GlobalHotKeyBackend::new() {
             Ok(backend) => {
@@ -585,6 +592,7 @@ unsafe extern "system" fn tray_wnd_proc(
 ) -> LRESULT {
     let taskbar_created = TASKBAR_CREATED_MSG.load(Ordering::SeqCst) as u32;
     if taskbar_created != 0 && msg == taskbar_created {
+        reload_tray_icons_if_needed(hwnd, None);
         if let Some(runtime) = ACTIVE_RUNTIME.get() {
             add_or_update_tray_icon(hwnd, &runtime.snapshot.lock().unwrap(), NIM_ADD);
         }
@@ -637,6 +645,25 @@ unsafe extern "system" fn tray_wnd_proc(
                 && let Some((title, body)) = runtime.pending_balloon.lock().unwrap().take()
             {
                 show_balloon_on_hwnd(hwnd, &title, &body);
+            }
+            0
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam & 0xffff) as u32;
+            if reload_tray_icons_if_needed(hwnd, (new_dpi > 0).then_some(new_dpi))
+                && let Some(runtime) = ACTIVE_RUNTIME.get()
+            {
+                let snapshot = runtime.snapshot.lock().unwrap().clone();
+                add_or_update_tray_icon(hwnd, &snapshot, NIM_MODIFY);
+            }
+            0
+        }
+        WM_SETTINGCHANGE => {
+            if reload_tray_icons_if_needed(hwnd, None)
+                && let Some(runtime) = ACTIVE_RUNTIME.get()
+            {
+                let snapshot = runtime.snapshot.lock().unwrap().clone();
+                add_or_update_tray_icon(hwnd, &snapshot, NIM_MODIFY);
             }
             0
         }
@@ -935,8 +962,33 @@ fn show_context_menu(hwnd: HWND) {
     }
 }
 
-fn decode_png_hicon(png_bytes: &[u8]) -> Option<HICON> {
-    let rgba = image::load_from_memory(png_bytes).ok()?.to_rgba8();
+fn query_tray_icon_size(hwnd: HWND, dpi_override: Option<u32>) -> u32 {
+    let dpi = dpi_override.unwrap_or_else(|| unsafe { GetDpiForWindow(hwnd) });
+    let metric = if dpi > 0 {
+        let cx = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) };
+        let cy = unsafe { GetSystemMetricsForDpi(SM_CYSMICON, dpi) };
+        cx.max(cy)
+    } else {
+        let cx = unsafe { GetSystemMetrics(SM_CXSMICON) };
+        let cy = unsafe { GetSystemMetrics(SM_CYSMICON) };
+        cx.max(cy)
+    };
+    super::tray_windows_icon::normalize_icon_size(metric)
+}
+
+fn reload_tray_icons_if_needed(hwnd: HWND, dpi_override: Option<u32>) -> bool {
+    let desired_size = query_tray_icon_size(hwnd, dpi_override);
+    TRAY_ICONS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.as_ref().is_some_and(|set| set.size == desired_size) {
+            return false;
+        }
+        *slot = Some(IconSet::load(desired_size));
+        true
+    })
+}
+
+fn rgba_image_to_hicon(rgba: &image::RgbaImage) -> Option<HICON> {
     let (width, height) = rgba.dimensions();
     if width == 0 || height == 0 {
         return None;
@@ -975,7 +1027,19 @@ fn decode_png_hicon(png_bytes: &[u8]) -> Option<HICON> {
         *pixel = [b, g, r, a];
     }
 
-    let mask_bmp = unsafe { CreateBitmap(width as i32, height as i32, 1, 1, std::ptr::null()) };
+    // Zero-initialized 1bpp monochrome AND mask (WORD-aligned scanlines) so
+    // CreateIconIndirect relies deterministically on the 32-bit alpha channel.
+    let mask_stride = ((width as usize).div_ceil(16)) * 2;
+    let mask_bits = vec![0u8; mask_stride * height as usize];
+    let mask_bmp = unsafe {
+        CreateBitmap(
+            width as i32,
+            height as i32,
+            1,
+            1,
+            mask_bits.as_ptr().cast(),
+        )
+    };
     let icon_info = ICONINFO {
         fIcon: 1,
         xHotspot: 0,
