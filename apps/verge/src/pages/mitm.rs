@@ -25,7 +25,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
-use super::components::{full_bleed_topbar, status_pill, window_drag_region};
+use super::components::{PageHeader, full_bleed_topbar, status_pill};
 use crate::appearance::{self, metrics};
 use crate::domain::{TapCaptureConfig, TapScopeMode, TapSessionStatus};
 use crate::i18n::{self, Lang, tr};
@@ -1362,7 +1362,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
         .size_full()
         .min_h_0()
         .overflow_hidden()
-        .child(render_topbar(view, hairline, window, cx))
+        .child(render_topbar(view, hairline, cx))
         .child(
             div()
                 .flex_1()
@@ -1376,12 +1376,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
         .into_any_element()
 }
 
-fn render_topbar(
-    view: &MainView,
-    hairline: Hsla,
-    window: &mut Window,
-    cx: &mut Context<MainView>,
-) -> AnyElement {
+fn render_topbar(view: &MainView, hairline: Hsla, cx: &mut Context<MainView>) -> AnyElement {
     const TABS: [MitmTab; 3] = [MitmTab::Routing, MitmTab::Flows, MitmTab::Rules];
     let lang = view.lang();
     let tap_status = &view.state.tap_status;
@@ -1497,84 +1492,60 @@ fn render_topbar(
             .into_any_element()
     };
 
-    full_bleed_topbar("mitm-topbar", hairline)
-        .gap_2()
+    let title_suffix = h_flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_2p5()
+        .child(status_badge)
+        .child(tabs);
+
+    let mut header = PageHeader::new(tr(lang, "mitm.title"))
+        .title_suffix(title_suffix)
         .child(
-            h_flex()
-                .flex_shrink_0()
-                .items_center()
-                .gap_2p5()
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(metrics::PAGE_TITLE))
-                        .line_height(px(metrics::CONTROL))
-                        .font_semibold()
-                        .child(tr(lang, "mitm.title")),
-                )
-                .child(status_badge),
-        )
-        .child(
-            window_drag_region("mitm-topbar-drag-left", window, cx)
-                .flex_1()
-                .h_full()
-                .min_w(px(8.)),
-        )
-        .child(tabs)
-        .child(
-            window_drag_region("mitm-topbar-drag-right", window, cx)
-                .flex_1()
-                .h_full()
-                .min_w(px(8.)),
-        )
-        .child(
-            h_flex()
-                .flex_shrink_0()
-                .items_center()
-                .gap_2()
-                .child(
-                    Button::new("mitm-open-settings")
-                        .debug_selector(|| "mitm-open-settings".into())
-                        .ghost()
-                        .small()
-                        .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                        .icon(IconName::Settings2)
-                        .accessibility_label(tr(lang, "mitm.action.settings"))
-                        .tooltip(tr(lang, "mitm.action.settings"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_mitm_settings(cx);
-                        })),
-                )
-                .when(running, |row| {
-                    row.child(
-                        Button::new("mitm-pause-toggle")
-                            .debug_selector(|| "mitm-pause-toggle".into())
-                            .small()
-                            .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                            .outline()
-                            .icon(if paused {
-                                IconName::Play
-                            } else {
-                                IconName::Pause
-                            })
-                            .label(tr(
-                                lang,
-                                if paused {
-                                    "mitm.action.resume"
-                                } else {
-                                    "mitm.action.pause"
-                                },
-                            ))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.mitm_page.update(cx, |page, cx| {
-                                    page.toggle_pause(!paused, cx);
-                                });
-                            })),
-                    )
+            Button::new("mitm-open-settings")
+                .debug_selector(|| "mitm-open-settings".into())
+                .ghost()
+                .small()
+                .w(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                .icon(IconName::Settings2)
+                .accessibility_label(tr(lang, "mitm.action.settings"))
+                .tooltip(tr(lang, "mitm.action.settings"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_mitm_settings(cx);
+                })),
+        );
+    if running {
+        header = header.child(
+            Button::new("mitm-pause-toggle")
+                .debug_selector(|| "mitm-pause-toggle".into())
+                .small()
+                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                .outline()
+                .icon(if paused {
+                    IconName::Play
+                } else {
+                    IconName::Pause
                 })
-                .child(power_btn),
-        )
+                .label(tr(
+                    lang,
+                    if paused {
+                        "mitm.action.resume"
+                    } else {
+                        "mitm.action.pause"
+                    },
+                ))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.mitm_page.update(cx, |page, cx| {
+                        page.toggle_pause(!paused, cx);
+                    });
+                })),
+        );
+    }
+    header = header.child(power_btn);
+
+    full_bleed_topbar("mitm-topbar", hairline)
+        .child(header)
         .into_any_element()
 }
 
@@ -1637,7 +1608,7 @@ fn render_stopped_flows(view: &MainView, cx: &mut Context<MainView>) -> AnyEleme
                 .min_h_full()
                 .items_center()
                 .justify_center()
-                .px(px(24.))
+                .px(px(metrics::PAGE_INSET))
                 .pt(px(24.))
                 .pb(px(56.))
                 .child(
@@ -1877,7 +1848,7 @@ fn render_stopped_rules(view: &MainView, cx: &mut Context<MainView>) -> AnyEleme
 pub(super) fn section_bar(cx: &App) -> Div {
     h_flex()
         .w_full()
-        .px(px(16.))
+        .px(px(metrics::PAGE_INSET))
         .py(px(7.))
         .bg(cx.theme().muted)
         .border_b_1()

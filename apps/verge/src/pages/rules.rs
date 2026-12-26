@@ -759,7 +759,7 @@ fn render_rules_toolbar_band(
         .justify_between()
         .gap_x(px(12.))
         .gap_y(px(8.))
-        .px(px(20.))
+        .px(px(metrics::PAGE_INSET))
         .py(px(10.))
         .border_b_1()
         .border_color(hairline)
@@ -941,8 +941,8 @@ fn render_column_header(
         .w_full()
         .h(px(30.))
         .flex_shrink_0()
-        .pl(px(20.))
-        .pr(px(20. + RULE_LIST_RIGHT_PAD))
+        .pl(px(metrics::PAGE_INSET))
+        .pr(px(metrics::PAGE_INSET + RULE_LIST_RIGHT_PAD))
         .gap_3()
         .items_center()
         .bg(cx.theme().table_head)
@@ -1040,7 +1040,7 @@ fn render_rule_row(
         .debug_selector(move || format!("rule-row-{rule_ix}"))
         .h(px(RULE_ROW_HEIGHT))
         .w_full()
-        .px(px(20.))
+        .px(px(metrics::PAGE_INSET))
         .gap_3()
         .items_center()
         .overflow_hidden()
@@ -1136,7 +1136,7 @@ fn render_provider_row(
         .debug_selector(move || format!("provider-row-{provider_ix}"))
         .h(px(PROVIDER_ROW_HEIGHT))
         .w_full()
-        .px(px(20.))
+        .px(px(metrics::PAGE_INSET))
         .gap_3()
         .items_center()
         .overflow_hidden()
@@ -1281,7 +1281,7 @@ fn render_empty_or_loading(
         RulesTab::Rules => {
             if refreshing && view.state.rules.is_empty() {
                 return div()
-                    .p(px(20.))
+                    .p(px(metrics::PAGE_INSET))
                     .child(super::skeleton_rows(6))
                     .into_any_element();
             }
@@ -1323,7 +1323,7 @@ fn render_empty_or_loading(
         RulesTab::Providers => {
             if refreshing && view.state.providers.is_empty() {
                 return div()
-                    .p(px(20.))
+                    .p(px(metrics::PAGE_INSET))
                     .child(super::skeleton_rows(4))
                     .into_any_element();
             }

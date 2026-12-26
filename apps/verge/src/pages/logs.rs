@@ -39,10 +39,10 @@ pub enum LogSource {
 /// 日志行高。虚拟列表要求渲染行高与 item_sizes 逐像素一致。
 const LOG_ROW_HEIGHT: f32 = 24.;
 const LOG_FONT_SIZE: f32 = 12.;
-const LOG_ROW_PAD_X: f32 = 12.;
+const LOG_ROW_PAD_X: f32 = metrics::PAGE_INSET;
 const LOG_LINE_NUM_WIDTH: f32 = 36.;
 const LOG_LEVEL_BADGE_WIDTH: f32 = 54.;
-/// 行内除日志正文外的固定水平占用：左右内边距 + 行号列 + 级别胶囊列（12*2 + 36 + 54 = 114px）。
+/// 行内除日志正文外的固定水平占用：左右内边距 + 行号列 + 级别胶囊列（20*2 + 36 + 54 = 130px）。
 const LOG_ROW_HORIZONTAL_CHROME: f32 =
     LOG_ROW_PAD_X * 2. + LOG_LINE_NUM_WIDTH + LOG_LEVEL_BADGE_WIDTH;
 /// 供 layout.rs 预留右侧文字余量，避免长行或无级别前缀的续行贴边。
