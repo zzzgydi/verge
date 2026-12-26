@@ -21,6 +21,10 @@ impl Frame {
             Self((elapsed_ms / FRAME_INTERVAL_MS) as u8)
         }
     }
+
+    pub(super) fn progress(self) -> f64 {
+        f64::from(self.0) / f64::from(FRAME_COUNT)
+    }
 }
 
 fn smooth(value: f64) -> f64 {
@@ -28,7 +32,7 @@ fn smooth(value: f64) -> f64 {
     value * value * (3.0 - 2.0 * value)
 }
 
-fn pulse(t: f64, start: f64, peak: f64, end: f64) -> f64 {
+pub(super) fn pulse(t: f64, start: f64, peak: f64, end: f64) -> f64 {
     if t < peak {
         smooth((t - start) / (peak - start))
     } else {
@@ -46,7 +50,7 @@ struct Pose {
 
 impl Pose {
     fn new(frame: Frame) -> Self {
-        let t = f64::from(frame.0) / f64::from(FRAME_COUNT);
+        let t = frame.progress();
         Self {
             head: pulse(t, 0.05, 0.35, 0.97) - 0.08 * pulse(t, 0.76, 0.87, 1.0),
             body: pulse(t, 0.0, 0.31, 0.94) - 0.12 * pulse(t, 0.74, 0.86, 1.0),

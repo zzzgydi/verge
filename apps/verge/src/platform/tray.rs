@@ -26,6 +26,83 @@ const TRAY_ICON: &[u8] = include_bytes!("../../../../assets/icons/tray-logo.png"
 const SYSTEM_PROXY_ICON: &[u8] = include_bytes!("../../../../assets/icons/tray/system-proxy.png");
 const TUN_ICON: &[u8] = include_bytes!("../../../../assets/icons/tray/tun.png");
 const TRAY_ICON_SIZE: f64 = 18.0;
+const TRAY_BASE_SIZE: u32 = 32;
+const TRAY_TAP_ICON_WIDTH: u32 = 40;
+// Concentric sniffing waves radiating from the wolf's nose tip, shortened and rotated 20° CCW.
+const TAP_WAVE_CENTER_X: f64 = 27.79;
+const TAP_WAVE_CENTER_Y: f64 = 17.76;
+const TAP_WAVE_RADII: [f64; 2] = [6.9, 10.6];
+const TAP_WAVE_START_RAD: f64 = -55.0_f64.to_radians();
+const TAP_WAVE_END_RAD: f64 = 1.0_f64.to_radians();
+const TAP_WAVE_HALF_STROKE: f64 = 1.05;
+const TAP_WAVE_PAUSED_OPACITY: f64 = 0.36;
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+enum TapIndicator {
+    #[default]
+    Off,
+    Running,
+    Paused,
+}
+
+impl TapIndicator {
+    const ALL: [Self; 3] = [Self::Off, Self::Running, Self::Paused];
+
+    fn from_menu(menu: &TrayMenuState) -> Self {
+        if !menu.mitm_running {
+            Self::Off
+        } else if menu.mitm_paused {
+            Self::Paused
+        } else {
+            Self::Running
+        }
+    }
+
+    fn wave_arcs(self, frame: Frame) -> Option<[TapWaveArc; 2]> {
+        if self == Self::Off {
+            return None;
+        }
+        let (p_in, p_out, op_in, op_out) = if frame == Frame::REST {
+            let base = match self {
+                Self::Running => 1.0,
+                Self::Paused => TAP_WAVE_PAUSED_OPACITY,
+                Self::Off => unreachable!(),
+            };
+            (0.0, 0.0, base, base)
+        } else {
+            let t = frame.progress();
+            let p_in = animation::pulse(t, 0.08, 0.30, 0.68);
+            let p_out = animation::pulse(t, 0.22, 0.48, 0.88);
+            let (op_in, op_out) = match self {
+                Self::Running => (
+                    1.0 - 0.38 * animation::pulse(t, 0.04, 0.16, 0.36),
+                    1.0 - 0.38 * animation::pulse(t, 0.18, 0.32, 0.54),
+                ),
+                Self::Paused => (
+                    TAP_WAVE_PAUSED_OPACITY + 0.34 * p_in,
+                    TAP_WAVE_PAUSED_OPACITY + 0.34 * p_out,
+                ),
+                Self::Off => unreachable!(),
+            };
+            (p_in, p_out, op_in, op_out)
+        };
+        let expand_rad = 3.0_f64.to_radians();
+        Some([
+            TapWaveArc {
+                radius: TAP_WAVE_RADII[0] + 0.48 * p_in,
+                start_rad: TAP_WAVE_START_RAD - expand_rad * p_in,
+                end_rad: TAP_WAVE_END_RAD + expand_rad * p_in,
+                opacity: op_in,
+            },
+            TapWaveArc {
+                radius: TAP_WAVE_RADII[1] + 0.48 * p_out,
+                start_rad: TAP_WAVE_START_RAD - expand_rad * p_out,
+                end_rad: TAP_WAVE_END_RAD + expand_rad * p_out,
+                opacity: op_out,
+            },
+        ])
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum TrayIndicator {
@@ -578,8 +655,9 @@ pub struct TrayService {
     status: Retained<NSStatusItem>,
     button: Retained<NSStatusBarButton>,
     menu: RefCell<Menu>,
-    icons: HashMap<(TrayIndicator, Frame), Retained<NSImage>>,
+    icons: HashMap<(TrayIndicator, TapIndicator, Frame), Retained<NSImage>>,
     indicator: Cell<TrayIndicator>,
+    tap_indicator: Cell<TapIndicator>,
     animation_generation: Cell<u64>,
     commands: RefCell<HashMap<String, TrayCommand>>,
     state: RefCell<Option<Arc<TrayMenuState>>>,
@@ -721,7 +799,7 @@ impl TrayService {
                 .proxy_interaction
                 .borrow()
                 .displayed_indicator(self.indicator.get());
-            if let Err(error) = self.update_indicator(indicator) {
+            if let Err(error) = self.update_indicator(indicator, self.tap_indicator.get()) {
                 eprintln!("[verge] tray proxy icon: {}", error.message);
             }
         } else {
@@ -738,8 +816,10 @@ impl TrayService {
             TrayIndicator::SystemProxy,
             TrayIndicator::Tun,
         ] {
-            for frame in Frame::all() {
-                icons.insert((indicator, frame), render_icon(indicator, frame)?);
+            for tap in TapIndicator::ALL {
+                for frame in Frame::all() {
+                    icons.insert((indicator, tap, frame), render_icon(indicator, tap, frame)?);
+                }
             }
         }
         let status =
@@ -757,6 +837,7 @@ impl TrayService {
             menu: RefCell::new(Menu::new()),
             icons,
             indicator: Cell::new(TrayIndicator::None),
+            tap_indicator: Cell::new(TapIndicator::Off),
             animation_generation: Cell::new(0),
             commands: RefCell::default(),
             state: RefCell::new(None),
@@ -770,7 +851,7 @@ impl TrayService {
             deferred_menu: RefCell::new(None),
             tracking_observers: RefCell::new(Vec::new()),
         };
-        service.set_icon(TrayIndicator::None, Frame::REST)?;
+        service.set_icon(TrayIndicator::None, TapIndicator::Off, Frame::REST)?;
         service.update(&TraySnapshot::default())?;
         Ok(service)
     }
@@ -805,7 +886,8 @@ impl TrayService {
             .proxy_interaction
             .borrow()
             .displayed_indicator(snapshot.indicator);
-        self.update_indicator(indicator)?;
+        let tap = TapIndicator::from_menu(&snapshot.menu);
+        self.update_indicator(indicator, tap)?;
         self.update_menu(&snapshot.menu)?;
         if was_pending {
             self.update_proxy_item(&snapshot.menu);
@@ -817,12 +899,8 @@ impl TrayService {
                 item.set_checked(*checked);
             }
         }
-        self.button.setToolTip(Some(&NSString::from_str(&format!(
-            "{} · ↑ {}/s   ↓ {}/s",
-            crate::identity::AppChannel::current().name(),
-            format_bytes(snapshot.upload_bytes_per_second),
-            format_bytes(snapshot.download_bytes_per_second)
-        ))));
+        self.button
+            .setToolTip(Some(&NSString::from_str(&tray_tooltip(snapshot, tap))));
         Ok(())
     }
 
@@ -896,7 +974,7 @@ impl TrayService {
         self.animation_generation
             .set(self.animation_generation.get().wrapping_add(1));
         // Quit can be selected while the menu-opening animation is still playing.
-        if let Err(error) = self.set_icon(self.indicator.get(), Frame::REST) {
+        if let Err(error) = self.set_icon(self.indicator.get(), self.tap_indicator.get(), Frame::REST) {
             eprintln!("[verge] tray shutdown icon: {}", error.message);
         }
         let lang = self
@@ -946,18 +1024,28 @@ impl TrayService {
         }
     }
 
-    fn update_indicator(&self, indicator: TrayIndicator) -> Result<(), AppError> {
-        if self.indicator.get() != indicator {
+    fn update_indicator(
+        &self,
+        indicator: TrayIndicator,
+        tap: TapIndicator,
+    ) -> Result<(), AppError> {
+        if self.indicator.get() != indicator || self.tap_indicator.get() != tap {
             self.animation_generation
                 .set(self.animation_generation.get().wrapping_add(1));
-            self.set_icon(indicator, Frame::REST)?;
+            self.set_icon(indicator, tap, Frame::REST)?;
             self.indicator.set(indicator);
+            self.tap_indicator.set(tap);
         }
         Ok(())
     }
 
-    fn set_icon(&self, indicator: TrayIndicator, frame: Frame) -> Result<(), AppError> {
-        let icon = self.icons.get(&(indicator, frame)).ok_or_else(|| {
+    fn set_icon(
+        &self,
+        indicator: TrayIndicator,
+        tap: TapIndicator,
+        frame: Frame,
+    ) -> Result<(), AppError> {
+        let icon = self.icons.get(&(indicator, tap, frame)).ok_or_else(|| {
             AppError::new(ErrorCode::InvalidInput, "missing tray icon animation frame")
         })?;
         self.button.setImage(Some(icon));
@@ -967,13 +1055,14 @@ impl TrayService {
     fn start_click_animation(&self) -> Result<u64, AppError> {
         let generation = self.animation_generation.get().wrapping_add(1);
         self.animation_generation.set(generation);
-        self.set_icon(self.indicator.get(), Frame::REST)?;
+        self.set_icon(self.indicator.get(), self.tap_indicator.get(), Frame::REST)?;
         Ok(generation)
     }
 
     fn advance_click_animation(&self, generation: u64, frame: Frame) {
         if self.animation_generation.get() == generation
-            && let Err(error) = self.set_icon(self.indicator.get(), frame)
+            && let Err(error) =
+                self.set_icon(self.indicator.get(), self.tap_indicator.get(), frame)
         {
             eprintln!("[verge] tray animation: {}", error.message);
         }
@@ -1037,7 +1126,57 @@ impl TrayService {
     }
 }
 
-fn icon_image(indicator: TrayIndicator, frame: Frame) -> Result<image::RgbaImage, AppError> {
+#[derive(Clone, Copy)]
+struct TapWaveArc {
+    radius: f64,
+    start_rad: f64,
+    end_rad: f64,
+    opacity: f64,
+}
+
+impl TapWaveArc {
+    fn sdf(self, px: f64, py: f64) -> f64 {
+        let dx = px - TAP_WAVE_CENTER_X;
+        let dy = py - TAP_WAVE_CENTER_Y;
+        let angle = dy.atan2(dx);
+        let dist = if (self.start_rad..=self.end_rad).contains(&angle) {
+            (dx.hypot(dy) - self.radius).abs()
+        } else {
+            let x1 = TAP_WAVE_CENTER_X + self.radius * self.start_rad.cos();
+            let y1 = TAP_WAVE_CENTER_Y + self.radius * self.start_rad.sin();
+            let x2 = TAP_WAVE_CENTER_X + self.radius * self.end_rad.cos();
+            let y2 = TAP_WAVE_CENTER_Y + self.radius * self.end_rad.sin();
+            (px - x1).hypot(py - y1).min((px - x2).hypot(py - y2))
+        };
+        dist - TAP_WAVE_HALF_STROKE
+    }
+}
+
+fn tap_wave_alpha(x: u32, y: u32, arcs: [TapWaveArc; 2]) -> f64 {
+    const SAMPLES: u32 = 4;
+    let mut hits = [0u32; 2];
+    for sy in 0..SAMPLES {
+        for sx in 0..SAMPLES {
+            let px = f64::from(x) + (f64::from(sx) + 0.5) / f64::from(SAMPLES);
+            let py = f64::from(y) + (f64::from(sy) + 0.5) / f64::from(SAMPLES);
+            for (i, arc) in arcs.into_iter().enumerate() {
+                if arc.sdf(px, py) <= 0.0 {
+                    hits[i] += 1;
+                }
+            }
+        }
+    }
+    let norm = f64::from(SAMPLES * SAMPLES);
+    let inner = (f64::from(hits[0]) / norm) * arcs[0].opacity;
+    let outer = (f64::from(hits[1]) / norm) * arcs[1].opacity;
+    (inner + outer * (1.0 - inner)).clamp(0.0, 1.0)
+}
+
+fn icon_image(
+    indicator: TrayIndicator,
+    tap: TapIndicator,
+    frame: Frame,
+) -> Result<image::RgbaImage, AppError> {
     let base = match indicator {
         TrayIndicator::None => TRAY_ICON,
         TrayIndicator::SystemProxy => SYSTEM_PROXY_ICON,
@@ -1046,16 +1185,38 @@ fn icon_image(indicator: TrayIndicator, frame: Frame) -> Result<image::RgbaImage
     let image = image::load_from_memory(base)
         .map_err(tray_error)?
         .into_rgba8();
-    if image.dimensions() != (32, 32) {
+    if image.dimensions() != (TRAY_BASE_SIZE, TRAY_BASE_SIZE) {
         return Err(tray_error(
             "tray animation requires the original 32px artwork",
         ));
     }
-    Ok(animation::render(&image, frame))
+    let animated = animation::render(&image, frame);
+    let Some(arcs) = tap.wave_arcs(frame) else {
+        return Ok(animated);
+    };
+    Ok(image::RgbaImage::from_fn(
+        TRAY_TAP_ICON_WIDTH,
+        TRAY_BASE_SIZE,
+        |x, y| {
+            let base_alpha = if x < TRAY_BASE_SIZE {
+                f64::from(animated.get_pixel(x, y)[3]) / 255.0
+            } else {
+                0.0
+            };
+            let wave_alpha = tap_wave_alpha(x, y, arcs);
+            let combined = (base_alpha + wave_alpha * (1.0 - base_alpha)).clamp(0.0, 1.0);
+            image::Rgba([0, 0, 0, (combined * 255.0).round() as u8])
+        },
+    ))
 }
 
-fn render_icon(indicator: TrayIndicator, frame: Frame) -> Result<Retained<NSImage>, AppError> {
-    let image = icon_image(indicator, frame)?;
+fn render_icon(
+    indicator: TrayIndicator,
+    tap: TapIndicator,
+    frame: Frame,
+) -> Result<Retained<NSImage>, AppError> {
+    let image = icon_image(indicator, tap, frame)?;
+    let (width, height) = image.dimensions();
     let mut png = std::io::Cursor::new(Vec::new());
     image
         .write_to(&mut png, image::ImageFormat::Png)
@@ -1063,9 +1224,30 @@ fn render_icon(indicator: TrayIndicator, frame: Frame) -> Result<Retained<NSImag
     let data = NSData::from_vec(png.into_inner());
     let image = NSImage::initWithData(NSImage::alloc(), &data)
         .ok_or_else(|| tray_error("tray icon image unavailable"))?;
-    image.setSize(NSSize::new(TRAY_ICON_SIZE, TRAY_ICON_SIZE));
+    let point_width = TRAY_ICON_SIZE * f64::from(width) / f64::from(height);
+    image.setSize(NSSize::new(point_width, TRAY_ICON_SIZE));
     image.setTemplate(true);
     Ok(image)
+}
+
+fn tray_tooltip(snapshot: &TraySnapshot, tap: TapIndicator) -> String {
+    let name = crate::identity::AppChannel::current().name();
+    let up = format_bytes(snapshot.upload_bytes_per_second);
+    let down = format_bytes(snapshot.download_bytes_per_second);
+    let lang = Lang::from_code(&snapshot.menu.language);
+    match tap {
+        TapIndicator::Off => format!("{name} · ↑ {up}/s   ↓ {down}/s"),
+        TapIndicator::Running => format!(
+            "{name} · {} {} · ↑ {up}/s   ↓ {down}/s",
+            tr(lang, "tray.mitm"),
+            tr(lang, "mitm.status.running"),
+        ),
+        TapIndicator::Paused => format!(
+            "{name} · {} {} · ↑ {up}/s   ↓ {down}/s",
+            tr(lang, "tray.mitm"),
+            tr(lang, "mitm.status.paused"),
+        ),
+    }
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -1197,21 +1379,21 @@ mod tests {
 
         let original = image::load_from_memory(TRAY_ICON).unwrap().into_rgba8();
         assert_eq!(
-            icon_image(TrayIndicator::None, Frame::REST).unwrap(),
+            icon_image(TrayIndicator::None, TapIndicator::Off, Frame::REST).unwrap(),
             original
         );
         assert_ne!(
-            icon_image(TrayIndicator::SystemProxy, Frame::REST).unwrap(),
-            icon_image(TrayIndicator::Tun, Frame::REST).unwrap()
+            icon_image(TrayIndicator::SystemProxy, TapIndicator::Off, Frame::REST).unwrap(),
+            icon_image(TrayIndicator::Tun, TapIndicator::Off, Frame::REST).unwrap()
         );
         for indicator in [
             TrayIndicator::None,
             TrayIndicator::SystemProxy,
             TrayIndicator::Tun,
         ] {
-            let rest = icon_image(indicator, Frame::REST).unwrap();
+            let rest = icon_image(indicator, TapIndicator::Off, Frame::REST).unwrap();
             for frame in Frame::all().skip(1) {
-                let image = icon_image(indicator, frame).unwrap();
+                let image = icon_image(indicator, TapIndicator::Off, frame).unwrap();
                 assert_eq!(image.dimensions(), original.dimensions());
                 assert_ne!(image, rest);
                 // The complete status region stays pixel-identical, including antialiasing.
@@ -1223,7 +1405,7 @@ mod tests {
             }
         }
         for indicator in [TrayIndicator::SystemProxy, TrayIndicator::Tun] {
-            let image = icon_image(indicator, Frame::REST).unwrap();
+            let image = icon_image(indicator, TapIndicator::Off, Frame::REST).unwrap();
             assert_eq!(image.dimensions(), original.dimensions());
             let mut cutout_pixels = 0;
             // Only the lower central glyph is cut out; the outline and ears stay intact.
@@ -1252,10 +1434,10 @@ mod tests {
             (TrayIndicator::Tun, TUN_ICON),
         ] {
             let original = image::load_from_memory(bytes).unwrap().into_rgba8();
-            assert_eq!(icon_image(indicator, Frame::REST).unwrap(), original);
+            assert_eq!(icon_image(indicator, TapIndicator::Off, Frame::REST).unwrap(), original);
             for frame in Frame::all() {
-                let plain = icon_image(TrayIndicator::None, frame).unwrap();
-                let marked = icon_image(indicator, frame).unwrap();
+                let plain = icon_image(TrayIndicator::None, TapIndicator::Off, frame).unwrap();
+                let marked = icon_image(indicator, TapIndicator::Off, frame).unwrap();
                 for (x, y, pixel) in marked.enumerate_pixels() {
                     assert!(pixel[3] <= plain.get_pixel(x, y)[3]);
                     if !(11..=21).contains(&x) || !(16..=27).contains(&y) {
@@ -1268,7 +1450,7 @@ mod tests {
 
     #[test]
     fn animation_moves_ears_head_jaw_and_neck_without_shrinking_the_icon() {
-        let original = icon_image(TrayIndicator::None, Frame::REST).unwrap();
+        let original = icon_image(TrayIndicator::None, TapIndicator::Off, Frame::REST).unwrap();
         let alpha_mass = |image: &image::RgbaImage| -> i64 {
             image.pixels().map(|pixel| i64::from(pixel[3])).sum()
         };
@@ -1284,7 +1466,7 @@ mod tests {
         let original_mass = alpha_mass(&original);
         let mut changed_regions = [false; 4];
         for frame in Frame::all().skip(1) {
-            let image = icon_image(TrayIndicator::None, frame).unwrap();
+            let image = icon_image(TrayIndicator::None, TapIndicator::Off, frame).unwrap();
             let actual = bounds(&image);
             for (a, b) in [
                 (actual.0, original_bounds.0),
@@ -1497,5 +1679,93 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn tap_waves_render_with_template_alpha_without_touching_wolf_or_status_cutout() {
+        for indicator in [
+            TrayIndicator::None,
+            TrayIndicator::SystemProxy,
+            TrayIndicator::Tun,
+        ] {
+            let off = icon_image(indicator, TapIndicator::Off, Frame::REST).unwrap();
+            let running = icon_image(indicator, TapIndicator::Running, Frame::REST).unwrap();
+            let paused = icon_image(indicator, TapIndicator::Paused, Frame::REST).unwrap();
+
+            assert_eq!(off.dimensions(), (TRAY_BASE_SIZE, TRAY_BASE_SIZE));
+            assert_eq!(running.dimensions(), (TRAY_TAP_ICON_WIDTH, TRAY_BASE_SIZE));
+            assert_eq!(paused.dimensions(), (TRAY_TAP_ICON_WIDTH, TRAY_BASE_SIZE));
+
+            // Original 32px wolf silhouette and S/T cutout alpha remain intact on the left.
+            for y in 0..TRAY_BASE_SIZE {
+                for x in 0..TRAY_BASE_SIZE {
+                    let base_alpha = off.get_pixel(x, y)[3];
+                    if base_alpha > 0 {
+                        assert_eq!(running.get_pixel(x, y)[3], base_alpha);
+                        assert_eq!(paused.get_pixel(x, y)[3], base_alpha);
+                    }
+                }
+            }
+
+            // Waves occupy the expanded right band: opaque when running, dimmed template alpha when paused.
+            let mut running_opaque = 0usize;
+            let mut paused_max_alpha = 0u8;
+            let mut paused_nonzero = 0usize;
+            for y in 0..TRAY_BASE_SIZE {
+                for x in TRAY_BASE_SIZE..TRAY_TAP_ICON_WIDTH {
+                    let ra = running.get_pixel(x, y)[3];
+                    let pa = paused.get_pixel(x, y)[3];
+                    if ra >= 200 {
+                        running_opaque += 1;
+                    }
+                    if pa > 0 {
+                        paused_nonzero += 1;
+                        paused_max_alpha = paused_max_alpha.max(pa);
+                        assert!(pa < ra, "paused wave should be dimmer than running at ({x},{y})");
+                    }
+                }
+            }
+            assert!(running_opaque > 15, "expected solid running wave pixels");
+            assert!(paused_nonzero > 15, "expected dimmed paused wave pixels");
+            assert!(
+                (80..=105).contains(&paused_max_alpha),
+                "expected paused wave alpha near 36%, got {paused_max_alpha}"
+            );
+
+            // Click animation pulses the waves cleanly in both Running and Paused states.
+            for tap in [TapIndicator::Running, TapIndicator::Paused] {
+                let rest = icon_image(indicator, tap, Frame::REST).unwrap();
+                let wave_changed = Frame::all().skip(1).any(|frame| {
+                    let animated = icon_image(indicator, tap, frame).unwrap();
+                    (0..TRAY_BASE_SIZE).any(|y| {
+                        (TRAY_BASE_SIZE..TRAY_TAP_ICON_WIDTH)
+                            .any(|x| animated.get_pixel(x, y)[3] != rest.get_pixel(x, y)[3])
+                    })
+                });
+                assert!(wave_changed, "expected click animation wave pulse for {tap:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn tap_indicator_and_tooltip_reflect_running_and_paused_states() {
+        let mut snapshot = TraySnapshot::default();
+        assert_eq!(TapIndicator::from_menu(&snapshot.menu), TapIndicator::Off);
+        assert!(!tray_tooltip(&snapshot, TapIndicator::Off).contains("MitM"));
+
+        Arc::make_mut(&mut snapshot.menu).language = "zh-CN".into();
+        Arc::make_mut(&mut snapshot.menu).mitm_running = true;
+        assert_eq!(
+            TapIndicator::from_menu(&snapshot.menu),
+            TapIndicator::Running
+        );
+        assert!(tray_tooltip(&snapshot, TapIndicator::Running).contains("抓包 运行中"));
+
+        Arc::make_mut(&mut snapshot.menu).mitm_paused = true;
+        assert_eq!(
+            TapIndicator::from_menu(&snapshot.menu),
+            TapIndicator::Paused
+        );
+        assert!(tray_tooltip(&snapshot, TapIndicator::Paused).contains("抓包 已暂停"));
     }
 }
