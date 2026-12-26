@@ -938,7 +938,6 @@
   "profiles.prop.danger": "危险操作",
   "profiles.delete_active_guard": "当前使用中的配置受保护，请先切换其他配置后再删除。",
   "profiles.delete_hint": "移除此配置的本地文件，操作不可撤销。",
-  "profiles.chain.label": "当前生效链",
   "profiles.chain.no_profile": "未选择配置",
   "profiles.chain.no_profile_script": "无配置脚本",
   "profiles.chain.core_loaded": "内核已加载",

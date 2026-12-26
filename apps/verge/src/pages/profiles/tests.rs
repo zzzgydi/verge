@@ -921,9 +921,21 @@ fn profiles_topbar_deduplicates_global_entries_and_adapts_narrow_window(cx: &mut
     assert!(cx.debug_bounds("profiles-global-section").is_some());
     assert!(cx.debug_bounds("profiles-overview").is_some());
     assert!(cx.debug_bounds("profiles-action-band").is_some());
+    let topbar_bounds = cx.debug_bounds("profiles-topbar").unwrap();
+    let footer_bounds = cx
+        .debug_bounds("profiles-active-chain")
+        .expect("bottom active-chain pipeline strip must be rendered");
+    let first_pill_bounds = cx.debug_bounds("chain-node-profile").unwrap();
     assert!(
-        cx.debug_bounds("profiles-active-chain").is_none(),
-        "bottom active-chain footer must be removed"
+        (first_pill_bounds.left()
+            - (footer_bounds.left() + gpui_kit::px(crate::appearance::metrics::PAGE_INSET)))
+        .abs()
+            <= gpui_kit::px(1.)
+            && (first_pill_bounds.left()
+                - (topbar_bounds.left() + gpui_kit::px(crate::appearance::metrics::PAGE_INSET)))
+            .abs()
+                <= gpui_kit::px(1.),
+        "first pipeline pill must align directly to 20px PAGE_INSET left spine with no prefix label: pill={first_pill_bounds:?}, footer={footer_bounds:?}, topbar={topbar_bounds:?}"
     );
 
     // Narrow window (< 760px content width) folds the left rail into a compact horizontal strip.
@@ -1098,6 +1110,165 @@ fn profiles_left_pane_and_drill_in_state_machine(cx: &mut TestAppContext) {
     ));
     assert!(!cx.update(|window, cx| window.has_active_sheet(cx)));
     assert!(cx.debug_bounds("profiles-inline-runtime").is_some());
+}
+
+#[gpui_kit::test]
+fn profiles_active_chain_footer_jumps_between_stages_and_reflects_independent_merge_toggles(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (view, rx, cx) = setup(cx);
+    let main_id = ProfileId::parse("main").unwrap();
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(760.)));
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.state
+                .daemon_capabilities
+                .push(crate::script::CAPABILITY.into());
+            view.state
+                .daemon_capabilities
+                .push(crate::ipc::protocol::PROFILE_MERGE_V1.into());
+            view.state
+                .daemon_capabilities
+                .push(crate::ipc::protocol::MERGE_TOGGLE_V1.into());
+            view.state.page = crate::ui::Page::Profiles;
+            view.state.selected_profile = Some(main_id.clone());
+            view.state.merge_config_enabled = Some(false);
+            view.state
+                .profile_merge_enabled
+                .insert(main_id.clone(), false);
+            view.state.profiles = vec![
+                Profile::new(
+                    main_id.clone(),
+                    "Main",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    0,
+                    None,
+                )
+                .unwrap(),
+            ];
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // All 7 pipeline stages + core status badge render in exact compile order,
+    // aligned cleanly to the 20px PAGE_INSET spine with no "当前生效链" prefix label.
+    let topbar_bounds = cx.debug_bounds("profiles-topbar").unwrap();
+    let footer_bounds = cx.debug_bounds("profiles-active-chain").unwrap();
+    let profile_bounds = cx.debug_bounds("chain-node-profile").unwrap();
+    let merge_bounds = cx.debug_bounds("chain-node-merge").unwrap();
+    let pmerge_bounds = cx.debug_bounds("chain-node-profile-merge").unwrap();
+    let gscript_bounds = cx.debug_bounds("chain-node-global-script").unwrap();
+    let pscript_bounds = cx.debug_bounds("chain-node-profile-script").unwrap();
+    let inject_bounds = cx.debug_bounds("chain-node-system-inject").unwrap();
+    let runtime_bounds = cx.debug_bounds("chain-node-runtime").unwrap();
+    let core_bounds = cx.debug_bounds("chain-core-status").unwrap();
+
+    let inset = gpui_kit::px(crate::appearance::metrics::PAGE_INSET);
+    assert!(
+        (profile_bounds.left() - (footer_bounds.left() + inset)).abs() <= gpui_kit::px(1.)
+            && (profile_bounds.left() - (topbar_bounds.left() + inset)).abs() <= gpui_kit::px(1.),
+        "first pipeline pill must flush-align to 20px PAGE_INSET without any prefix label: profile={profile_bounds:?}, footer={footer_bounds:?}, topbar={topbar_bounds:?}"
+    );
+    assert!(
+        (footer_bounds.right() - core_bounds.right() - inset).abs() <= gpui_kit::px(1.),
+        "core status badge must flush-align to 20px PAGE_INSET right edge: core={core_bounds:?}, footer={footer_bounds:?}"
+    );
+    assert!(
+        profile_bounds.right() < merge_bounds.left()
+            && merge_bounds.right() < pmerge_bounds.left()
+            && pmerge_bounds.right() < gscript_bounds.left()
+            && gscript_bounds.right() < pscript_bounds.left()
+            && pscript_bounds.right() < inject_bounds.left()
+            && inject_bounds.right() < runtime_bounds.left()
+            && runtime_bounds.right() <= core_bounds.left(),
+        "Active Chain must match compile order: Profile -> Global Merge -> Profile Merge -> Global Script -> Profile Script -> System Inject -> Runtime -> Core"
+    );
+
+    // Independent Merge toggle dots reflect authoritative enabled states separately.
+    assert!(cx.debug_bounds("chain-node-merge-active-dot").is_none());
+    assert!(
+        cx.debug_bounds("chain-node-profile-merge-active-dot")
+            .is_none()
+    );
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.state.merge_config_enabled = Some(true);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("chain-node-merge-active-dot").is_some());
+    assert!(
+        cx.debug_bounds("chain-node-profile-merge-active-dot")
+            .is_none()
+    );
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.state.merge_config_enabled = Some(false);
+            view.state
+                .profile_merge_enabled
+                .insert(main_id.clone(), true);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("chain-node-merge-active-dot").is_none());
+    assert!(
+        cx.debug_bounds("chain-node-profile-merge-active-dot")
+            .is_some()
+    );
+
+    let click = |selector: &'static str, cx: &mut VisualTestContext| {
+        let bounds = cx.debug_bounds(selector).unwrap();
+        cx.simulate_click(bounds.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+    };
+
+    click("chain-node-merge", cx);
+    assert!(matches!(
+        rx.try_recv().unwrap().request,
+        UiRequest::Profile(AppCommand::GetMergeConfig)
+    ));
+    assert!(cx.debug_bounds("profiles-inline-merge").is_some());
+
+    click("chain-node-profile-merge", cx);
+    assert!(matches!(
+        rx.try_recv().unwrap().request,
+        UiRequest::Profile(AppCommand::GetProfileMergeConfig { ref id }) if id == &main_id
+    ));
+    assert!(cx.debug_bounds("profiles-inline-profile-merge").is_some());
+
+    click("chain-node-global-script", cx);
+    assert!(matches!(
+        rx.try_recv().unwrap().request,
+        UiRequest::Profile(AppCommand::GetProfileScript { id: None })
+    ));
+    assert!(cx.debug_bounds("profiles-inline-script").is_some());
+
+    click("chain-node-profile-script", cx);
+    assert!(matches!(
+        rx.try_recv().unwrap().request,
+        UiRequest::Profile(AppCommand::GetProfileScript { id: Some(ref id) }) if id == &main_id
+    ));
+    assert!(cx.debug_bounds("profiles-inline-script").is_some());
+
+    click("chain-node-system-inject", cx);
+    assert!(cx.debug_bounds("profiles-inline-system-inject").is_some());
+
+    click("chain-node-runtime", cx);
+    assert!(matches!(
+        rx.try_recv().unwrap().request,
+        UiRequest::Profile(AppCommand::GetRuntimeConfigYaml)
+    ));
+    assert!(cx.debug_bounds("profiles-inline-runtime").is_some());
+
+    click("chain-node-profile", cx);
+    assert!(cx.debug_bounds("profiles-overview").is_some());
 }
 
 #[gpui_kit::test]
@@ -2422,8 +2593,14 @@ fn profiles_system_inject_nav_opens_readonly_dsl_and_jumps_to_mitm(cx: &mut Test
     });
     cx.run_until_parked();
 
-    assert!(cx.debug_bounds("profiles-active-chain").is_none());
-    let inject_bounds = cx.debug_bounds("profiles-nav-system-inject").unwrap();
+    let script_bounds = cx.debug_bounds("chain-node-profile-script").unwrap();
+    let inject_bounds = cx.debug_bounds("chain-node-system-inject").unwrap();
+    let runtime_bounds = cx.debug_bounds("chain-node-runtime").unwrap();
+    assert!(
+        script_bounds.right() < inject_bounds.left()
+            && inject_bounds.right() < runtime_bounds.left(),
+        "System Inject node must sit right between Profile Script and Runtime Config"
+    );
     cx.simulate_click(inject_bounds.center(), gpui_kit::Modifiers::default());
     cx.run_until_parked();
 
@@ -2461,6 +2638,157 @@ fn profiles_system_inject_nav_opens_readonly_dsl_and_jumps_to_mitm(cx: &mut Test
             crate::pages::mitm::MitmTab::Routing
         );
     });
+}
+
+#[gpui_kit::test]
+fn profiles_active_chain_footer_truncates_long_profile_name_and_keeps_clean_system_inject_label(
+    cx: &mut TestAppContext,
+) {
+    use crate::i18n::{Lang, tr};
+
+    assert_eq!(tr(Lang::En, "profiles.global_script"), "Global Script");
+    assert_eq!(tr(Lang::En, "profiles.script"), "Profile Script");
+
+    let zh_stages = [
+        super::active_chain_merge_label(Lang::ZhCn),
+        super::active_chain_profile_merge_label(Lang::ZhCn),
+        super::active_chain_global_script_label(Lang::ZhCn),
+        super::active_chain_profile_script_label(Lang::ZhCn),
+        super::active_chain_system_inject_label(Lang::ZhCn),
+        super::active_chain_runtime_label(Lang::ZhCn),
+    ];
+    assert_eq!(
+        zh_stages,
+        [
+            "全局覆写",
+            "配置覆写",
+            "全局脚本",
+            "配置脚本",
+            "系统注入",
+            "运行配置",
+        ]
+    );
+    assert!(zh_stages.iter().all(|label| !label.starts_with('无')));
+
+    let en_stages = [
+        super::active_chain_merge_label(Lang::En),
+        super::active_chain_profile_merge_label(Lang::En),
+        super::active_chain_global_script_label(Lang::En),
+        super::active_chain_profile_script_label(Lang::En),
+        super::active_chain_system_inject_label(Lang::En),
+        super::active_chain_runtime_label(Lang::En),
+    ];
+    assert_eq!(
+        en_stages,
+        [
+            "Merge",
+            "Profile Merge",
+            "Script",
+            "Profile Script",
+            "Inject",
+            "Runtime",
+        ]
+    );
+    assert!(en_stages.iter().all(|label| !label.starts_with("No ")));
+
+    // Confirm the removed "当前生效链" / "Active Chain" prefix key is no longer present in locales.
+    assert!(
+        !include_str!("../../../locales/zh-CN.json").contains("\"profiles.chain.label\""),
+        "zh-CN locale must not keep unused profiles.chain.label key"
+    );
+    assert!(
+        !include_str!("../../../locales/en.json").contains("\"profiles.chain.label\""),
+        "en locale must not keep unused profiles.chain.label key"
+    );
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (view, _rx, cx) = setup(cx);
+    let main_id = ProfileId::parse("long-sub").unwrap();
+    let long_name = "Ultra-Long-Subscription-Profile-Name-That-Must-Truncate-With-Ellipsis-And-Never-Wrap-The-Active-Chain-Footer";
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(960.), gpui_kit::px(640.)));
+
+    for lang_code in ["zh-CN", "en"] {
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                let mut core_net = crate::domain::CoreNetworkSettings::default();
+                core_net.tailscale.enabled = true;
+                view.state.core_network_settings = Some(core_net);
+                view.state.core_status = crate::ui::CoreStatus::Running;
+                view.state.tap_status.running = true;
+                view.state.merge_config_enabled = Some(true);
+                view.state
+                    .profile_merge_enabled
+                    .insert(main_id.clone(), true);
+                view.profiles_page.script_enabled.insert(None, true);
+                view.profiles_page
+                    .script_enabled
+                    .insert(Some(main_id.clone()), true);
+                view.state.page = crate::ui::Page::Profiles;
+                view.state.selected_profile = Some(main_id.clone());
+                view.state.profiles = vec![
+                    Profile::new(
+                        main_id.clone(),
+                        long_name,
+                        ProfileSource::Local,
+                        UpdatePolicy::Manual,
+                        0,
+                        None,
+                    )
+                    .unwrap(),
+                ];
+                view.state.application_settings =
+                    Some(crate::domain::ApplicationSettingsSnapshot {
+                        settings: crate::domain::ApplicationSettings {
+                            language: lang_code.into(),
+                            ..crate::domain::ApplicationSettings::default()
+                        },
+                        data_directory: "/tmp/verge-data".into(),
+                        app_version: Some("0.1.0".into()),
+                        network_scene_status: Default::default(),
+                    });
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+
+        let footer_bounds = cx.debug_bounds("profiles-active-chain").unwrap();
+        let profile_bounds = cx.debug_bounds("chain-node-profile").unwrap();
+        let inject_bounds = cx.debug_bounds("chain-node-system-inject").unwrap();
+        let runtime_bounds = cx.debug_bounds("chain-node-runtime").unwrap();
+        let core_bounds = cx.debug_bounds("chain-core-status").unwrap();
+
+        assert!(
+            (profile_bounds.left()
+                - (footer_bounds.left() + gpui_kit::px(crate::appearance::metrics::PAGE_INSET)))
+            .abs()
+                <= gpui_kit::px(1.),
+            "{lang_code}: profile pill must align to 20px PAGE_INSET without prefix label: profile={profile_bounds:?}, footer={footer_bounds:?}"
+        );
+        assert!(
+            profile_bounds.size.width <= gpui_kit::px(super::ACTIVE_CHAIN_PROFILE_MAX_WIDTH + 2.),
+            "{lang_code}: active profile pill must respect max width: got {:?}",
+            profile_bounds.size.width
+        );
+        assert!(
+            (profile_bounds.top() - runtime_bounds.top()).abs() <= gpui_kit::px(2.),
+            "{lang_code}: long profile name must not wrap active-chain footer onto two lines: profile={profile_bounds:?}, runtime={runtime_bounds:?}"
+        );
+        assert!(
+            footer_bounds.size.height <= gpui_kit::px(44.),
+            "{lang_code}: active-chain footer should stay single-line: got {:?}",
+            footer_bounds.size.height
+        );
+        assert!(
+            inject_bounds.size.width < gpui_kit::px(100.),
+            "{lang_code}: Inject pill should stay compact: got {:?}",
+            inject_bounds.size.width
+        );
+        assert!(
+            runtime_bounds.right() <= core_bounds.left()
+                && core_bounds.right() <= footer_bounds.right(),
+            "{lang_code}: Runtime pill and Core loaded pill must never collide at 960px: runtime={runtime_bounds:?}, core={core_bounds:?}, footer={footer_bounds:?}"
+        );
+    }
 }
 
 #[gpui_kit::test]
@@ -2543,9 +2871,24 @@ fn profile_merge_card_opens_inline_editor_supports_preview_save_and_chain_node(
     });
     cx.run_until_parked();
 
+    // Active chain footer shows Profile Merge node without wrapping at 960px.
+    let footer_bounds = cx.debug_bounds("profiles-active-chain").unwrap();
+    let pmerge_bounds = cx.debug_bounds("chain-node-profile-merge").unwrap();
+    let runtime_bounds = cx.debug_bounds("chain-node-runtime").unwrap();
+    let core_bounds = cx.debug_bounds("chain-core-status").unwrap();
     assert!(
-        cx.debug_bounds("profiles-active-chain").is_none(),
-        "bottom active-chain footer must stay removed"
+        footer_bounds.size.height <= gpui_kit::px(44.),
+        "active-chain footer must stay single-line with Profile Merge node: {footer_bounds:?}"
+    );
+    assert!(
+        (pmerge_bounds.top() - runtime_bounds.top()).abs() <= gpui_kit::px(2.)
+            && runtime_bounds.right() <= core_bounds.left()
+            && core_bounds.right() <= footer_bounds.right(),
+        "Profile Merge node must fit cleanly inside 960px footer: pmerge={pmerge_bounds:?}, runtime={runtime_bounds:?}, core={core_bounds:?}, footer={footer_bounds:?}"
+    );
+    assert!(
+        cx.debug_bounds("chain-node-profile-merge-active-dot")
+            .is_some()
     );
 
     // 2) Clicking Preview dispatches PreviewProfileMergeConfig for this profile.
@@ -2863,6 +3206,9 @@ fn merge_editors_provide_independent_enable_switches_and_default_prepend_append_
     });
     cx.run_until_parked();
 
+    assert!(cx.debug_bounds("chain-node-merge").is_some());
+    assert!(cx.debug_bounds("chain-node-merge-active-dot").is_none());
+
     // Toggling Global Merge Switch dispatches SetMergeEnabled immediately without saving YAML.
     click("merge-enable-switch", cx);
     let toggle_global_on = rx.try_recv().expect("SetMergeEnabled dispatched");
@@ -2882,6 +3228,10 @@ fn merge_editors_provide_independent_enable_switches_and_default_prepend_append_
         });
     });
     cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chain-node-merge-active-dot").is_some(),
+        "toggling Global Merge switch on must immediately light up the bottom pipeline dot"
+    );
 
     // 2) Open Profile Merge -> empty "rules: []\n" pre-populates commented template without dirtying.
     click("profile-row-main", cx);
@@ -2911,6 +3261,12 @@ fn merge_editors_provide_independent_enable_switches_and_default_prepend_append_
     });
     cx.run_until_parked();
 
+    assert!(cx.debug_bounds("chain-node-profile-merge").is_some());
+    assert!(
+        cx.debug_bounds("chain-node-profile-merge-active-dot")
+            .is_none()
+    );
+
     // Toggling Profile Merge Switch dispatches SetProfileMergeEnabled immediately.
     click("profile-merge-enable-switch", cx);
     let toggle_profile_on = rx.try_recv().expect("SetProfileMergeEnabled dispatched");
@@ -2931,6 +3287,11 @@ fn merge_editors_provide_independent_enable_switches_and_default_prepend_append_
         });
     });
     cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chain-node-profile-merge-active-dot")
+            .is_some(),
+        "toggling Profile Merge switch on must immediately light up the bottom pipeline dot"
+    );
 
     // 3) Legacy daemon without MERGE_TOGGLE_V1 fails locally without sending IPC commands.
     cx.update(|_, cx| {

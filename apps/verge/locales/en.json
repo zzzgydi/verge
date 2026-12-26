@@ -938,7 +938,6 @@
   "profiles.prop.danger": "Danger Zone",
   "profiles.delete_active_guard": "The active profile is protected. Switch to another profile before deleting.",
   "profiles.delete_hint": "Remove this profile's local files. This cannot be undone.",
-  "profiles.chain.label": "Active Chain",
   "profiles.chain.no_profile": "No active profile",
   "profiles.chain.no_profile_script": "No Profile Script",
   "profiles.chain.core_loaded": "Core loaded",

@@ -18,7 +18,7 @@ use crate::{
     },
     format,
     i18n::{self, Lang, tr},
-    ui::{Page, UiAction},
+    ui::{CoreStatus, Page, UiAction},
     view::{MainView, SheetState},
 };
 use gpui_kit::component::{
@@ -470,6 +470,10 @@ pub(super) fn global_merge_enabled(view: &MainView) -> Option<bool> {
     view.state.merge_config_enabled()
 }
 
+pub(super) fn profile_merge_enabled(view: &MainView, id: &ProfileId) -> Option<bool> {
+    view.state.profile_merge_enabled(id)
+}
+
 fn global_merge_active(view: &MainView) -> bool {
     global_merge_enabled(view) == Some(true)
 }
@@ -630,12 +634,15 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
             .into_any_element()
     };
 
+    let footer = render_active_chain_footer(view, resolved_target.as_ref(), subview, hairline, cx);
+
     v_flex()
         .flex_1()
         .min_h_0()
         .w_full()
         .child(topbar)
         .child(body)
+        .child(footer)
         .into_any_element()
 }
 
@@ -1946,6 +1953,333 @@ fn property_row(
                 .child(value)
                 .when_some(action, |row, button| row.child(button)),
         )
+}
+
+fn render_active_chain_footer(
+    view: &MainView,
+    resolved_target: Option<&ProfileInspectTarget>,
+    subview: ProfileDetailSubview,
+    hairline: Hsla,
+    cx: &mut Context<MainView>,
+) -> AnyElement {
+    let lang = view.lang();
+    let active_profile = view
+        .state
+        .selected_profile
+        .as_ref()
+        .and_then(|id| view.state.profiles.iter().find(|p| &p.id == id));
+    let active_id = active_profile.map(|profile| profile.id.clone());
+    let active_name = active_profile
+        .map(|profile| profile.name.clone())
+        .unwrap_or_else(|| tr(lang, "profiles.chain.no_profile").to_owned());
+    let global_merge_is_active = global_merge_active(view);
+    let profile_merge_active = active_id
+        .as_ref()
+        .is_some_and(|id| profile_merge_enabled(view, id) == Some(true));
+    let global_script_enabled = view.profiles_page.script_enabled.get(&None).copied() == Some(true);
+    let profile_script_active = active_id.as_ref().is_some_and(|id| {
+        view.profiles_page
+            .script_enabled
+            .get(&Some(id.clone()))
+            .copied()
+            == Some(true)
+    });
+
+    let viewing_active_overview = active_id.as_ref().is_some_and(|id| {
+        matches!(resolved_target, Some(ProfileInspectTarget::Profile(sel)) if sel == id)
+            && subview == ProfileDetailSubview::Overview
+    });
+    let viewing_merge = matches!(resolved_target, Some(ProfileInspectTarget::GlobalMerge));
+    let viewing_active_profile_merge = active_id.as_ref().is_some_and(|id| {
+        matches!(resolved_target, Some(ProfileInspectTarget::Profile(sel)) if sel == id)
+            && subview == ProfileDetailSubview::Merge
+    });
+    let viewing_global_script = matches!(resolved_target, Some(ProfileInspectTarget::GlobalScript));
+    let viewing_active_script = active_id.as_ref().is_some_and(|id| {
+        matches!(resolved_target, Some(ProfileInspectTarget::Profile(sel)) if sel == id)
+            && subview == ProfileDetailSubview::Script
+    });
+    let viewing_system_inject = matches!(resolved_target, Some(ProfileInspectTarget::SystemInject));
+    let viewing_runtime = matches!(resolved_target, Some(ProfileInspectTarget::RuntimeConfig));
+    let ts_enabled = view
+        .state
+        .tailscale_settings()
+        .is_some_and(|settings| settings.enabled);
+    let tap_running = view.state.tap_status.running;
+    let system_inject_active = ts_enabled || tap_running;
+
+    let (core_label, core_color) = match view.state.core_status {
+        CoreStatus::Running => (tr(lang, "profiles.chain.core_loaded"), cx.theme().success),
+        CoreStatus::Offline => (
+            tr(lang, "profiles.chain.core_offline"),
+            cx.theme().muted_foreground,
+        ),
+        CoreStatus::Unknown => (
+            tr(lang, "profiles.chain.core_unknown"),
+            cx.theme().muted_foreground,
+        ),
+    };
+
+    let profile_click_id = active_id.clone();
+    let profile_merge_click_id = active_id.clone();
+    let script_click_id = active_id.clone();
+    let on_chain_profile = cx.listener(move |this, _, _, cx| {
+        if let Some(id) = profile_click_id.clone() {
+            this.select_profile_inspect(id, cx);
+        }
+    });
+    let on_chain_merge = cx.listener(|this, _, window, cx| this.open_inline_merge(window, cx));
+    let on_chain_profile_merge = cx.listener(move |this, _, window, cx| {
+        if let Some(id) = profile_merge_click_id.clone() {
+            this.open_inline_profile_merge(id, window, cx);
+        }
+    });
+    let on_chain_global_script =
+        cx.listener(|this, _, window, cx| this.open_inline_script(None, window, cx));
+    let on_chain_profile_script = cx.listener(move |this, _, window, cx| {
+        if let Some(id) = script_click_id.clone() {
+            this.open_inline_script(Some(id), window, cx);
+        }
+    });
+    let on_chain_system_inject = cx.listener(|this, _, _, cx| this.open_inline_system_inject(cx));
+    let on_chain_runtime = cx.listener(|this, _, window, cx| this.open_inline_runtime(window, cx));
+
+    h_flex()
+        .debug_selector(|| "profiles-active-chain".into())
+        .w_full()
+        .flex_shrink_0()
+        .px(px(metrics::PAGE_INSET))
+        .py(px(8.))
+        .gap_1p5()
+        .items_center()
+        .justify_between()
+        .border_t_1()
+        .border_color(hairline)
+        .rounded_b(px(metrics::CONTENT_RADIUS - 1.))
+        .bg(cx.theme().group_box.opacity(0.65))
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .items_center()
+                .gap(px(2.))
+                .child(chain_node_with_bounds(
+                    "chain-node-profile",
+                    active_name.clone(),
+                    active_id.is_some(),
+                    active_id.is_none(),
+                    viewing_active_overview,
+                    active_id.is_some(),
+                    Some(px(ACTIVE_CHAIN_PROFILE_MAX_WIDTH)),
+                    active_id.is_some().then_some(active_name),
+                    on_chain_profile,
+                    cx,
+                ))
+                .child(chain_arrow(cx))
+                .child(chain_node(
+                    "chain-node-merge",
+                    active_chain_merge_label(lang).to_owned(),
+                    global_merge_is_active,
+                    !global_merge_is_active,
+                    viewing_merge,
+                    true,
+                    on_chain_merge,
+                    cx,
+                ))
+                .child(chain_arrow(cx))
+                .child(chain_node(
+                    "chain-node-profile-merge",
+                    active_chain_profile_merge_label(lang).to_owned(),
+                    profile_merge_active,
+                    !profile_merge_active,
+                    viewing_active_profile_merge,
+                    active_id.is_some(),
+                    on_chain_profile_merge,
+                    cx,
+                ))
+                .child(chain_arrow(cx))
+                .child(chain_node(
+                    "chain-node-global-script",
+                    active_chain_global_script_label(lang).to_owned(),
+                    global_script_enabled,
+                    !global_script_enabled,
+                    viewing_global_script,
+                    true,
+                    on_chain_global_script,
+                    cx,
+                ))
+                .child(chain_arrow(cx))
+                .child(chain_node(
+                    "chain-node-profile-script",
+                    active_chain_profile_script_label(lang).to_owned(),
+                    profile_script_active,
+                    !profile_script_active,
+                    viewing_active_script,
+                    active_id.is_some(),
+                    on_chain_profile_script,
+                    cx,
+                ))
+                .child(chain_arrow(cx))
+                .child(chain_node(
+                    "chain-node-system-inject",
+                    active_chain_system_inject_label(lang).to_owned(),
+                    system_inject_active,
+                    !system_inject_active,
+                    viewing_system_inject,
+                    true,
+                    on_chain_system_inject,
+                    cx,
+                ))
+                .child(chain_arrow(cx))
+                .child(chain_node(
+                    "chain-node-runtime",
+                    active_chain_runtime_label(lang).to_owned(),
+                    false,
+                    false,
+                    viewing_runtime,
+                    true,
+                    on_chain_runtime,
+                    cx,
+                )),
+        )
+        .child(
+            status_pill(core_color, core_label, cx)
+                .debug_selector(|| "chain-core-status".into())
+                .px_2()
+                .whitespace_nowrap(),
+        )
+        .into_any_element()
+}
+
+fn chain_arrow(cx: &App) -> impl IntoElement {
+    Icon::new(IconName::ArrowRight)
+        .size(px(9.))
+        .flex_shrink_0()
+        .text_color(cx.theme().muted_foreground.opacity(0.75))
+}
+
+pub(crate) const ACTIVE_CHAIN_PROFILE_MAX_WIDTH: f32 = 120.;
+
+pub(crate) fn active_chain_merge_label(lang: Lang) -> &'static str {
+    tr(lang, "profiles.chain.merge")
+}
+
+pub(crate) fn active_chain_profile_merge_label(lang: Lang) -> &'static str {
+    tr(lang, "profiles.chain.profile_merge")
+}
+
+pub(crate) fn active_chain_global_script_label(lang: Lang) -> &'static str {
+    tr(lang, "profiles.chain.global_script")
+}
+
+pub(crate) fn active_chain_profile_script_label(lang: Lang) -> &'static str {
+    tr(lang, "profiles.chain.profile_script")
+}
+
+pub(crate) fn active_chain_system_inject_label(lang: Lang) -> &'static str {
+    tr(lang, "profiles.chain.system_inject")
+}
+
+pub(crate) fn active_chain_runtime_label(lang: Lang) -> &'static str {
+    tr(lang, "profiles.chain.runtime")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chain_node(
+    id: &'static str,
+    label: String,
+    active_dot: bool,
+    muted: bool,
+    highlighted: bool,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> impl IntoElement {
+    chain_node_with_bounds(
+        id,
+        label,
+        active_dot,
+        muted,
+        highlighted,
+        enabled,
+        None,
+        None,
+        on_click,
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chain_node_with_bounds(
+    id: &'static str,
+    label: String,
+    active_dot: bool,
+    muted: bool,
+    highlighted: bool,
+    enabled: bool,
+    max_width: Option<Pixels>,
+    tooltip: Option<String>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> impl IntoElement {
+    h_flex()
+        .id(id)
+        .debug_selector(move || id.into())
+        .when_some(max_width, |node, width| {
+            node.flex_shrink(1.)
+                .min_w(px(48.))
+                .max_w(width)
+                .overflow_hidden()
+        })
+        .when(max_width.is_none(), |node| node.flex_shrink_0())
+        .h(px(24.))
+        .px(px(5.))
+        .gap(px(3.))
+        .items_center()
+        .rounded(px(5.))
+        .border_1()
+        .text_size(px(11.))
+        .when(highlighted, |node| {
+            node.bg(cx.theme().accent)
+                .border_color(cx.theme().list_active_border)
+                .text_color(cx.theme().accent_foreground)
+                .font_medium()
+        })
+        .when(!highlighted, |node| {
+            node.bg(cx.theme().background)
+                .border_color(cx.theme().border)
+                .text_color(if enabled && !muted {
+                    cx.theme().foreground
+                } else {
+                    cx.theme().muted_foreground
+                })
+        })
+        .when(enabled, |node| {
+            node.cursor_pointer()
+                .when(!highlighted, |node| {
+                    node.hover(|style| style.bg(cx.theme().list_hover))
+                })
+                .on_click(on_click)
+        })
+        .when_some(tooltip, |node, tip| {
+            node.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        })
+        .when(active_dot, |node| {
+            node.child(
+                div()
+                    .debug_selector(move || format!("{id}-active-dot"))
+                    .flex_shrink_0()
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(cx.theme().success),
+            )
+        })
+        .child(if max_width.is_some() {
+            div().min_w_0().overflow_hidden().truncate().child(label)
+        } else {
+            div().whitespace_nowrap().child(label)
+        })
 }
 
 fn compact_active_badge(label: &'static str, cx: &App) -> impl IntoElement {
