@@ -1531,6 +1531,10 @@ struct Manifest {
     version: u32,
     selected: Option<ProfileId>,
     profiles: Vec<Profile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    global_merge_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    profile_merge_enabled: BTreeMap<String, bool>,
 }
 
 impl Default for Manifest {
@@ -1539,6 +1543,8 @@ impl Default for Manifest {
             version: MANIFEST_VERSION,
             selected: None,
             profiles: Vec::new(),
+            global_merge_enabled: None,
+            profile_merge_enabled: BTreeMap::new(),
         }
     }
 }
@@ -1548,7 +1554,9 @@ pub struct FileProfileStore {
     root: PathBuf,
     manifest: Manifest,
     merge: MergeConfig,
+    merge_draft: MergeConfig,
     profile_merges: BTreeMap<String, MergeConfig>,
+    profile_merge_drafts: BTreeMap<String, MergeConfig>,
     network: Option<crate::domain::CoreNetworkSettings>,
     internal_socket: Option<PathBuf>,
     keychain_service: Option<String>,
@@ -1593,7 +1601,7 @@ impl FileProfileStore {
             Manifest::default()
         };
         let merge_path = root.join("merge.yaml");
-        let merge = if merge_path.exists() {
+        let merge_draft = if merge_path.exists() {
             let bytes = fs::read_to_string(&merge_path).map_err(storage_error)?;
             parse_merge_yaml(&bytes).map_err(|error| {
                 AppError::new(
@@ -1604,7 +1612,16 @@ impl FileProfileStore {
         } else {
             MergeConfig::default()
         };
+        let global_enabled = manifest
+            .global_merge_enabled
+            .unwrap_or(!merge_draft.rules.is_empty());
+        let merge = if global_enabled {
+            merge_draft.clone()
+        } else {
+            MergeConfig::default()
+        };
         let mut profile_merges = BTreeMap::new();
+        let mut profile_merge_drafts = BTreeMap::new();
         for profile in &manifest.profiles {
             let merge_file = root
                 .join("profile-merges")
@@ -1641,7 +1658,16 @@ impl FileProfileStore {
                 }
             }
             if !profile_merge.rules.is_empty() {
-                profile_merges.insert(profile.id.as_str().to_owned(), profile_merge);
+                let key = profile.id.as_str().to_owned();
+                let enabled = manifest
+                    .profile_merge_enabled
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(true);
+                if enabled {
+                    profile_merges.insert(key.clone(), profile_merge.clone());
+                }
+                profile_merge_drafts.insert(key, profile_merge);
             }
         }
         let network = network::load(&root, keychain_service.as_deref())?;
@@ -1658,7 +1684,9 @@ impl FileProfileStore {
             root,
             manifest,
             merge,
+            merge_draft,
             profile_merges,
+            profile_merge_drafts,
             network,
             internal_socket: None,
             keychain_service,
@@ -1705,9 +1733,51 @@ impl FileProfileStore {
         &self.merge
     }
 
-    /// 供界面编辑的 merge 配置 YAML 文本。
+    /// 判断全局覆写（Global Merge）是否处于启用状态。
+    pub fn global_merge_enabled(&self) -> bool {
+        self.manifest
+            .global_merge_enabled
+            .unwrap_or(!self.merge_draft.rules.is_empty())
+    }
+
+    /// 返回清单中显式记录的全局覆写启用覆盖值（`None` 表示尚未显式切换，按草稿非空默认生效）。
+    pub fn global_merge_enabled_override(&self) -> Option<bool> {
+        self.manifest.global_merge_enabled
+    }
+
+    fn sync_effective_global_merge(&mut self) {
+        self.merge = if self.global_merge_enabled() {
+            self.merge_draft.clone()
+        } else {
+            MergeConfig::default()
+        };
+    }
+
+    /// 设置或清除清单中的全局覆写启用覆盖值；禁用时保留磁盘上的 `merge.yaml` 草稿但编译跳过。
+    pub fn set_merge_enabled_override(&mut self, enabled: Option<bool>) -> Result<(), AppError> {
+        for profile in self.list() {
+            self.protect_compilation(&profile.id)?;
+        }
+        let previous_flag = self.manifest.global_merge_enabled;
+        let previous_effective = self.merge.clone();
+        self.manifest.global_merge_enabled = enabled;
+        self.sync_effective_global_merge();
+        if let Err(error) = self.save_manifest() {
+            self.manifest.global_merge_enabled = previous_flag;
+            self.merge = previous_effective;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// 独立切换全局覆写启用状态；禁用时保留磁盘上的 `merge.yaml` 草稿但编译跳过。
+    pub fn set_merge_enabled(&mut self, enabled: bool) -> Result<(), AppError> {
+        self.set_merge_enabled_override(Some(enabled))
+    }
+
+    /// 供界面编辑的 merge 配置 YAML 文本（始终返回磁盘草稿，不受启用开关影响）。
     pub fn merge_yaml(&self) -> Result<String, AppError> {
-        serde_yaml::to_string(&self.merge).map_err(storage_error)
+        serde_yaml::to_string(&self.merge_draft).map_err(storage_error)
     }
 
     /// 解析并校验 merge 配置 YAML,原子写入后替换内存副本;失败时保持原配置。
@@ -1717,15 +1787,18 @@ impl FileProfileStore {
         for profile in self.list() {
             self.protect_compilation(&profile.id)?;
         }
-        let previous = std::mem::replace(&mut self.merge, merge);
+        let previous_draft = std::mem::replace(&mut self.merge_draft, merge);
+        let previous_effective = self.merge.clone();
+        self.sync_effective_global_merge();
         if let Err(error) = atomic_write(&self.root.join("merge.yaml"), bytes.as_bytes()) {
-            self.merge = previous;
+            self.merge_draft = previous_draft;
+            self.merge = previous_effective;
             return Err(storage_error(error));
         }
         Ok(())
     }
 
-    /// 读取单个配置的专属覆写（Profile Merge）；未配置时返回空 MergeConfig。
+    /// 读取单个配置的生效中专属覆写（Profile Merge）；未配置或已禁用时返回空 MergeConfig。
     pub fn profile_merge(&self, id: &ProfileId) -> MergeConfig {
         self.profile_merges
             .get(id.as_str())
@@ -1733,17 +1806,102 @@ impl FileProfileStore {
             .unwrap_or_default()
     }
 
-    /// 判断单个配置是否启用了专属覆写（Profile Merge）。
-    pub fn profile_merge_enabled(&self, id: &ProfileId) -> bool {
-        self.profile_merges
+    /// 读取单个配置保存在磁盘上的专属覆写草稿（不受启用开关影响）。
+    pub fn profile_merge_draft(&self, id: &ProfileId) -> MergeConfig {
+        self.profile_merge_drafts
             .get(id.as_str())
-            .is_some_and(|merge| !merge.rules.is_empty())
+            .cloned()
+            .unwrap_or_default()
     }
 
-    /// 读取单个配置的专属覆写（Profile Merge）YAML 文本。
+    /// 判断单个配置是否启用了专属覆写（Profile Merge）。
+    pub fn profile_merge_enabled(&self, id: &ProfileId) -> bool {
+        self.manifest
+            .profile_merge_enabled
+            .get(id.as_str())
+            .copied()
+            .unwrap_or_else(|| {
+                self.profile_merge_drafts
+                    .get(id.as_str())
+                    .is_some_and(|merge| !merge.rules.is_empty())
+            })
+    }
+
+    /// 返回清单中显式记录的单配置覆写启用覆盖值（`None` 表示尚未显式切换）。
+    pub fn profile_merge_enabled_override(&self, id: &ProfileId) -> Option<bool> {
+        self.manifest
+            .profile_merge_enabled
+            .get(id.as_str())
+            .copied()
+    }
+
+    fn sync_effective_profile_merge(&mut self, id: &ProfileId) {
+        let key = id.as_str();
+        if self.profile_merge_enabled(id)
+            && let Some(draft) = self.profile_merge_drafts.get(key)
+            && !draft.rules.is_empty()
+        {
+            self.profile_merges.insert(key.to_owned(), draft.clone());
+        } else {
+            self.profile_merges.remove(key);
+        }
+    }
+
+    /// 设置或清除清单中单个配置专属覆写的启用覆盖值；禁用时保留磁盘草稿但编译跳过。
+    pub fn set_profile_merge_enabled_override(
+        &mut self,
+        id: &ProfileId,
+        enabled: Option<bool>,
+    ) -> Result<(), AppError> {
+        self.require_profile(id)?;
+        self.protect_compilation(id)?;
+        let key = id.as_str().to_owned();
+        let previous_flag = match enabled {
+            Some(flag) => self
+                .manifest
+                .profile_merge_enabled
+                .insert(key.clone(), flag),
+            None => self.manifest.profile_merge_enabled.remove(&key),
+        };
+        let previous_effective = self.profile_merges.get(&key).cloned();
+        self.sync_effective_profile_merge(id);
+        if let Err(error) = self.save_manifest() {
+            match previous_flag {
+                Some(prev) => {
+                    self.manifest
+                        .profile_merge_enabled
+                        .insert(key.clone(), prev);
+                }
+                None => {
+                    self.manifest.profile_merge_enabled.remove(&key);
+                }
+            }
+            match previous_effective {
+                Some(prev) => {
+                    self.profile_merges.insert(key, prev);
+                }
+                None => {
+                    self.profile_merges.remove(&key);
+                }
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// 独立切换单个配置专属覆写的启用状态；禁用时保留磁盘上的 YAML 草稿但编译跳过。
+    pub fn set_profile_merge_enabled(
+        &mut self,
+        id: &ProfileId,
+        enabled: bool,
+    ) -> Result<(), AppError> {
+        self.set_profile_merge_enabled_override(id, Some(enabled))
+    }
+
+    /// 读取单个配置的专属覆写（Profile Merge）YAML 文本（始终返回磁盘草稿）。
     pub fn profile_merge_yaml(&self, id: &ProfileId) -> Result<String, AppError> {
         self.require_profile(id)?;
-        serde_yaml::to_string(&self.profile_merge(id)).map_err(storage_error)
+        serde_yaml::to_string(&self.profile_merge_draft(id)).map_err(storage_error)
     }
 
     /// 校验并原子持久化单个配置的专属覆写（Profile Merge）；规则列表为空时清理磁盘文件。
@@ -1763,14 +1921,25 @@ impl FileProfileStore {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(storage_error(error)),
             }
-            self.profile_merges.remove(&key);
+            self.profile_merge_drafts.remove(&key);
+            self.sync_effective_profile_merge(id);
             return Ok(());
         }
         fs::create_dir_all(self.root.join("profile-merges")).map_err(storage_error)?;
         let bytes = serde_yaml::to_string(&merge).map_err(storage_error)?;
-        let previous = self.profile_merges.insert(key.clone(), merge);
+        let previous_draft = self.profile_merge_drafts.insert(key.clone(), merge);
+        let previous_effective = self.profile_merges.get(&key).cloned();
+        self.sync_effective_profile_merge(id);
         if let Err(error) = atomic_write(&path, bytes.as_bytes()) {
-            match previous {
+            match previous_draft {
+                Some(prev) => {
+                    self.profile_merge_drafts.insert(key.clone(), prev);
+                }
+                None => {
+                    self.profile_merge_drafts.remove(&key);
+                }
+            }
+            match previous_effective {
                 Some(prev) => {
                     self.profile_merges.insert(key, prev);
                 }
@@ -1795,6 +1964,7 @@ impl FileProfileStore {
         serde_yaml::to_string(&value).map_err(storage_error)
     }
 
+    /// 预览候选 Global Merge 草稿（始终按启用状态模拟候选草稿，同时尊重目标配置当前的 Profile Merge 启用状态，不落盘）。
     pub fn preview_merge(&self, id: &ProfileId, yaml: &str) -> Result<String, AppError> {
         let merge = parse_merge_yaml(yaml)?;
         let profile_merge = self.profile_merge(id);
@@ -1816,7 +1986,8 @@ impl FileProfileStore {
         Ok(self.preview_profile_merge_compiled(id, yaml)?.1)
     }
 
-    /// 预览候选 Profile Merge：返回（脚本执行后/系统注入前的值，含网络与系统注入的最终 YAML）。
+    /// 预览候选 Profile Merge 草稿（始终按启用状态模拟候选草稿，同时尊重当前 Global Merge 启用状态）：
+    /// 返回（脚本执行后/系统注入前的值，含网络与系统注入的最终 YAML）。
     pub(crate) fn preview_profile_merge_compiled(
         &self,
         id: &ProfileId,
@@ -1859,7 +2030,7 @@ impl FileProfileStore {
     pub fn validate_agent_merge_update(&self, yaml: &str) -> Result<(), AppError> {
         let next_merge = parse_merge_yaml(yaml)?;
         let current_restricted: Vec<&MergeRule> = self
-            .merge
+            .merge_draft
             .rules
             .iter()
             .filter(|rule| !AGENT_ALLOWED_MERGE_KEYS.contains(&rule.key.as_str()))
@@ -1913,7 +2084,7 @@ impl FileProfileStore {
             .iter()
             .find(|p| &p.id == id)
             .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Profile not found"))?;
-        let current_merge = self.profile_merge(id);
+        let current_merge = self.profile_merge_draft(id);
         let next_merge = parse_merge_yaml(yaml)?;
         let current_restricted: Vec<&MergeRule> = current_merge
             .rules
@@ -2536,6 +2707,11 @@ impl FileProfileStore {
             }
         }
         self.profile_merges.remove(profile.id.as_str());
+        self.profile_merge_drafts.remove(profile.id.as_str());
+        let previous_merge_flag = self
+            .manifest
+            .profile_merge_enabled
+            .remove(profile.id.as_str());
         atomic_write(&self.profile_path(&profile.id), yaml.as_bytes()).map_err(storage_error)?;
         let profile_id = profile.id.clone();
         let created_at = profile.updated_at;
@@ -2546,6 +2722,11 @@ impl FileProfileStore {
                 .profiles
                 .pop()
                 .expect("profile was just pushed");
+            if let Some(prev) = previous_merge_flag {
+                self.manifest
+                    .profile_merge_enabled
+                    .insert(profile.id.as_str().to_owned(), prev);
+            }
             let _ = fs::remove_file(self.profile_path(&profile.id));
             return Err(error);
         }
@@ -2633,12 +2814,18 @@ impl FileProfileStore {
 
         let profile = self.manifest.profiles.remove(index);
         let previous_selected = self.manifest.selected.clone();
+        let previous_merge_flag = self.manifest.profile_merge_enabled.remove(id.as_str());
         if self.manifest.selected.as_ref() == Some(id) {
             self.manifest.selected = None;
         }
         if let Err(error) = self.save_manifest() {
             self.manifest.profiles.insert(index, profile);
             self.manifest.selected = previous_selected;
+            if let Some(prev) = previous_merge_flag {
+                self.manifest
+                    .profile_merge_enabled
+                    .insert(id.as_str().to_owned(), prev);
+            }
             let _ = fs::rename(&deleted_path, &profile_path);
             return Err(error);
         }
@@ -2647,6 +2834,7 @@ impl FileProfileStore {
         let _ = fs::remove_file(self.profile_merge_path(id));
         let _ = fs::remove_file(self.profile_pinned_path(id));
         self.profile_merges.remove(id.as_str());
+        self.profile_merge_drafts.remove(id.as_str());
         let _ = fs::remove_file(
             self.root
                 .join("scripts")
@@ -5251,5 +5439,91 @@ proxy-groups:
             .filter_map(|g| g.get("name").and_then(serde_yaml::Value::as_str))
             .collect();
         assert_eq!(group_names, vec!["TOP_GROUP", "MAIN_GROUP"]);
+    }
+
+    #[test]
+    fn global_and_profile_merge_toggles_preserve_drafts_and_skip_compilation() {
+        let dir = TestDir::new("merge-enable-toggles");
+        let mut store = FileProfileStore::open(&dir.0).unwrap();
+        let id = ProfileId::parse("daily").unwrap();
+        store
+            .import(
+                profile("daily", UpdatePolicy::Manual),
+                "mixed-port: 7897\nrules:\n  - MATCH,DIRECT\n",
+            )
+            .unwrap();
+        store.select(&id).unwrap();
+
+        // Save non-empty Global Merge and Profile Merge -> enabled by default for backwards compatibility.
+        store
+            .set_merge_yaml("prepend-rules:\n  - DOMAIN,global.example,DIRECT\n")
+            .unwrap();
+        store
+            .set_profile_merge_yaml(&id, "prepend-rules:\n  - DOMAIN,profile.example,DIRECT\n")
+            .unwrap();
+        assert!(store.global_merge_enabled());
+        assert!(store.profile_merge_enabled(&id));
+        let both_on = store.merged_yaml(&id).unwrap();
+        assert!(both_on.contains("DOMAIN,global.example,DIRECT"));
+        assert!(both_on.contains("DOMAIN,profile.example,DIRECT"));
+
+        // Disabling Global Merge skips it in compiled output & runtime while preserving merge.yaml draft.
+        store.set_merge_enabled(false).unwrap();
+        assert!(!store.global_merge_enabled());
+        assert!(
+            store
+                .merge_yaml()
+                .unwrap()
+                .contains("DOMAIN,global.example,DIRECT")
+        );
+        let global_off = store.merged_yaml(&id).unwrap();
+        assert!(!global_off.contains("DOMAIN,global.example,DIRECT"));
+        assert!(global_off.contains("DOMAIN,profile.example,DIRECT"));
+        let runtime_path = store
+            .materialize_runtime(&id, "127.0.0.1:9090".parse().unwrap(), "sec")
+            .unwrap();
+        let runtime_yaml = fs::read_to_string(&runtime_path).unwrap();
+        assert!(!runtime_yaml.contains("DOMAIN,global.example,DIRECT"));
+        assert!(runtime_yaml.contains("DOMAIN,profile.example,DIRECT"));
+
+        // Disabling Profile Merge skips it too while preserving profile-merges/<id>.yaml draft.
+        store.set_profile_merge_enabled(&id, false).unwrap();
+        assert!(!store.profile_merge_enabled(&id));
+        assert!(
+            store
+                .profile_merge_yaml(&id)
+                .unwrap()
+                .contains("DOMAIN,profile.example,DIRECT")
+        );
+        let both_off = store.merged_yaml(&id).unwrap();
+        assert!(!both_off.contains("DOMAIN,global.example,DIRECT"));
+        assert!(!both_off.contains("DOMAIN,profile.example,DIRECT"));
+
+        // Disabled state persists across reopen while keeping drafts intact.
+        let mut reopened = FileProfileStore::open(&dir.0).unwrap();
+        assert!(!reopened.global_merge_enabled());
+        assert!(!reopened.profile_merge_enabled(&id));
+        assert!(
+            reopened
+                .merge_yaml()
+                .unwrap()
+                .contains("DOMAIN,global.example,DIRECT")
+        );
+        assert!(
+            reopened
+                .profile_merge_yaml(&id)
+                .unwrap()
+                .contains("DOMAIN,profile.example,DIRECT")
+        );
+        let reopened_off = reopened.merged_yaml(&id).unwrap();
+        assert!(!reopened_off.contains("DOMAIN,global.example,DIRECT"));
+        assert!(!reopened_off.contains("DOMAIN,profile.example,DIRECT"));
+
+        // Re-enabling immediately re-applies both preserved drafts without re-saving YAML.
+        reopened.set_merge_enabled(true).unwrap();
+        reopened.set_profile_merge_enabled(&id, true).unwrap();
+        let restored = reopened.merged_yaml(&id).unwrap();
+        assert!(restored.contains("DOMAIN,global.example,DIRECT"));
+        assert!(restored.contains("DOMAIN,profile.example,DIRECT"));
     }
 }

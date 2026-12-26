@@ -315,6 +315,7 @@ fn initial_snapshot_and_pinned_rule_stay_backward_and_forward_compatible_for_pro
         crate::domain::AppCommandOutput::PinnedRule {
             rule: "DOMAIN,example.com,DIRECT".into(),
             profile_id: None,
+            enabled: None,
         }
     );
 
@@ -323,6 +324,7 @@ fn initial_snapshot_and_pinned_rule_stay_backward_and_forward_compatible_for_pro
         "value": {
             "rule": "DOMAIN,example.com,DIRECT",
             "profile_id": "dog1",
+            "enabled": true,
             "future_extra": true
         }
     });
@@ -333,6 +335,7 @@ fn initial_snapshot_and_pinned_rule_stay_backward_and_forward_compatible_for_pro
         crate::domain::AppCommandOutput::PinnedRule {
             rule: "DOMAIN,example.com,DIRECT".into(),
             profile_id: Some(ProfileId::parse("dog1").unwrap()),
+            enabled: Some(true),
         }
     );
 }
@@ -419,5 +422,119 @@ fn initial_snapshot_and_tap_rules_commands_stay_compatible_for_tap_offline_rules
     assert_eq!(
         serde_json::from_value::<crate::domain::TapCommandOutput>(out_wire).unwrap(),
         crate::domain::TapCommandOutput::Rules(ruleset)
+    );
+}
+
+#[test]
+fn initial_snapshot_and_merge_toggle_commands_stay_compatible_for_merge_toggle_v1() {
+    // Legacy daemon snapshot without MERGE_TOGGLE_V1 or global_merge_enabled decodes cleanly.
+    let legacy_snapshot = json!({
+        "capabilities": [PROFILE_MERGE_V1],
+        "profiles": [],
+        "selected_profile": null,
+        "application_settings": {
+            "settings": {},
+            "data_directory": "/tmp/verge"
+        },
+        "runtime_settings": null
+    });
+    let decoded_legacy: InitialSnapshot = serde_json::from_value(legacy_snapshot).unwrap();
+    assert_eq!(decoded_legacy.global_merge_enabled, None);
+    assert!(
+        !decoded_legacy
+            .capabilities
+            .iter()
+            .any(|cap| cap == MERGE_TOGGLE_V1)
+    );
+
+    // Newer daemon snapshot with MERGE_TOGGLE_V1 and explicit global_merge_enabled decodes cleanly.
+    let newer_snapshot = json!({
+        "capabilities": [PROFILE_MERGE_V1, MERGE_TOGGLE_V1],
+        "profiles": [],
+        "selected_profile": "dog1",
+        "application_settings": {
+            "settings": {},
+            "data_directory": "/tmp/verge"
+        },
+        "runtime_settings": null,
+        "global_merge_enabled": false,
+        "active_profile_merge_enabled": false,
+        "profile_merges_enabled": [],
+        "future_merge_toggle_field": {"v": 2}
+    });
+    let decoded_newer: InitialSnapshot = serde_json::from_value(newer_snapshot).unwrap();
+    assert_eq!(decoded_newer.global_merge_enabled, Some(false));
+    assert_eq!(decoded_newer.active_profile_merge_enabled, Some(false));
+    assert!(
+        decoded_newer
+            .capabilities
+            .iter()
+            .any(|cap| cap == MERGE_TOGGLE_V1)
+    );
+
+    // SetMergeEnabled and SetProfileMergeEnabled round-trip cleanly over JSON.
+    let global_cmd = crate::domain::AppCommand::SetMergeEnabled { enabled: false };
+    let global_wire = serde_json::to_value(&global_cmd).unwrap();
+    assert_eq!(
+        serde_json::from_value::<crate::domain::AppCommand>(global_wire).unwrap(),
+        global_cmd
+    );
+
+    let profile_cmd = crate::domain::AppCommand::SetProfileMergeEnabled {
+        id: ProfileId::parse("dog1").unwrap(),
+        enabled: true,
+    };
+    let profile_wire = serde_json::to_value(&profile_cmd).unwrap();
+    assert_eq!(
+        serde_json::from_value::<crate::domain::AppCommand>(profile_wire).unwrap(),
+        profile_cmd
+    );
+
+    // MergeConfigYaml and ProfileMergeConfigYaml decode both legacy (without enabled) and newer payloads.
+    let legacy_merge = json!({
+        "type": "merge_config_yaml",
+        "value": {"yaml": "rules: []\n"}
+    });
+    assert_eq!(
+        serde_json::from_value::<crate::domain::AppCommandOutput>(legacy_merge).unwrap(),
+        crate::domain::AppCommandOutput::MergeConfigYaml {
+            yaml: "rules: []\n".into(),
+            enabled: None,
+        }
+    );
+    let newer_merge = json!({
+        "type": "merge_config_yaml",
+        "value": {"yaml": "rules: []\n", "enabled": false}
+    });
+    assert_eq!(
+        serde_json::from_value::<crate::domain::AppCommandOutput>(newer_merge).unwrap(),
+        crate::domain::AppCommandOutput::MergeConfigYaml {
+            yaml: "rules: []\n".into(),
+            enabled: Some(false),
+        }
+    );
+    let legacy_profile_merge = json!({
+        "type": "profile_merge_config_yaml",
+        "value": {"id": "dog1", "yaml": "rules: []\n"}
+    });
+    assert_eq!(
+        serde_json::from_value::<crate::domain::AppCommandOutput>(legacy_profile_merge).unwrap(),
+        crate::domain::AppCommandOutput::ProfileMergeConfigYaml {
+            id: ProfileId::parse("dog1").unwrap(),
+            yaml: "rules: []\n".into(),
+            enabled: None,
+        }
+    );
+    let newer_profile_merge = json!({
+        "type": "profile_merge_config_yaml",
+        "value": {"id": "dog1", "yaml": "rules: []\n", "enabled": false}
+    });
+    assert_eq!(
+        serde_json::from_value::<crate::domain::AppCommandOutput>(newer_profile_merge).unwrap(),
+        crate::domain::AppCommandOutput::ProfileMergeConfigYaml {
+            id: ProfileId::parse("dog1").unwrap(),
+            yaml: "rules: []\n".into(),
+            enabled: Some(false),
+        }
     );
 }

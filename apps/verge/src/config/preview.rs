@@ -54,7 +54,9 @@ impl FileProfileStore {
             serde_json::to_vec(&(
                 &self.manifest,
                 &self.merge,
+                &self.merge_draft,
                 &self.profile_merges,
+                &self.profile_merge_drafts,
                 &self.network,
                 &self.internal_socket,
                 self.runtime_tun,

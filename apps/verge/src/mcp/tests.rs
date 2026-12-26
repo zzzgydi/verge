@@ -733,6 +733,7 @@ impl McpBackend for MockBackend {
             let dns_yaml = "enable: true\nenhanced-mode: fake-ip\n".to_owned();
             Ok(McpGlobalLayersOutput {
                 merge_yaml: "rules: []\n".into(),
+                global_merge_enabled: false,
                 merge_rule_count: 0,
                 global_script_enabled: false,
                 global_script_active: None,

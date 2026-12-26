@@ -288,7 +288,10 @@ fn reopened_editors_wait_for_their_own_response(cx: &mut TestAppContext) {
                 view,
                 response(
                     &old,
-                    Ok(AppCommandOutput::MergeConfigYaml { yaml: "old".into() }),
+                    Ok(AppCommandOutput::MergeConfigYaml {
+                        yaml: "old".into(),
+                        enabled: None,
+                    }),
                 ),
                 window,
                 cx,
@@ -301,6 +304,7 @@ fn reopened_editors_wait_for_their_own_response(cx: &mut TestAppContext) {
                     &current,
                     Ok(AppCommandOutput::MergeConfigYaml {
                         yaml: "fresh".into(),
+                        enabled: None,
                     }),
                 ),
                 window,
@@ -316,6 +320,7 @@ fn reopened_editors_wait_for_their_own_response(cx: &mut TestAppContext) {
                     &current,
                     Ok(AppCommandOutput::MergeConfigYaml {
                         yaml: "fresh".into(),
+                        enabled: None,
                     }),
                 ),
                 window,
@@ -433,6 +438,7 @@ fn closed_merge_editor_ignores_pending_preview(cx: &mut TestAppContext) {
                     &request,
                     Ok(AppCommandOutput::MergeConfigYaml {
                         yaml: "rules: []".into(),
+                        enabled: None,
                     }),
                 ),
                 window,
@@ -898,8 +904,16 @@ fn profiles_topbar_deduplicates_global_entries_and_adapts_narrow_window(cx: &mut
     cx.run_until_parked();
 
     assert!(cx.debug_bounds("profiles-topbar").is_some());
-    assert!(cx.debug_bounds("open-import-dialog").is_some());
-    assert!(cx.debug_bounds("refresh-profiles").is_some());
+    let refresh_bounds = cx.debug_bounds("refresh-profiles").unwrap();
+    let import_bounds = cx.debug_bounds("open-import-dialog").unwrap();
+    assert!(
+        refresh_bounds.right() < import_bounds.left(),
+        "refresh icon button must sit to the left of Import Profile: refresh={refresh_bounds:?}, import={import_bounds:?}"
+    );
+    assert!(
+        (refresh_bounds.size.height - import_bounds.size.height).abs() <= gpui_kit::px(1.),
+        "topbar refresh and import controls must share identical height"
+    );
     assert!(cx.debug_bounds("open-global-script").is_none());
     assert!(cx.debug_bounds("open-merge-sheet").is_none());
     assert!(cx.debug_bounds("open-runtime-sheet").is_none());
@@ -907,7 +921,10 @@ fn profiles_topbar_deduplicates_global_entries_and_adapts_narrow_window(cx: &mut
     assert!(cx.debug_bounds("profiles-global-section").is_some());
     assert!(cx.debug_bounds("profiles-overview").is_some());
     assert!(cx.debug_bounds("profiles-action-band").is_some());
-    assert!(cx.debug_bounds("profiles-active-chain").is_some());
+    assert!(
+        cx.debug_bounds("profiles-active-chain").is_none(),
+        "bottom active-chain footer must be removed"
+    );
 
     // Narrow window (< 760px content width) folds the left rail into a compact horizontal strip.
     cx.simulate_resize(gpui_kit::size(gpui_kit::px(960.), gpui_kit::px(640.)));
@@ -1084,91 +1101,6 @@ fn profiles_left_pane_and_drill_in_state_machine(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn profiles_active_chain_footer_jumps_between_stages(cx: &mut TestAppContext) {
-    cx.update(|cx| cx.set_reduce_motion(true));
-    let (view, rx, cx) = setup(cx);
-    let main_id = ProfileId::parse("main").unwrap();
-    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(760.)));
-    cx.update(|_, cx| {
-        view.update(cx, |view, cx| {
-            view.state
-                .daemon_capabilities
-                .push(crate::script::CAPABILITY.into());
-            view.state.page = crate::ui::Page::Profiles;
-            view.state.selected_profile = Some(main_id.clone());
-            view.state.profiles = vec![
-                Profile::new(
-                    main_id.clone(),
-                    "Main",
-                    ProfileSource::Local,
-                    UpdatePolicy::Manual,
-                    0,
-                    None,
-                )
-                .unwrap(),
-            ];
-            cx.notify();
-        });
-    });
-    cx.run_until_parked();
-
-    assert!(cx.debug_bounds("chain-node-global-script").is_none());
-
-    let click = |selector: &'static str, cx: &mut VisualTestContext| {
-        let bounds = cx.debug_bounds(selector).unwrap();
-        cx.simulate_click(bounds.center(), gpui_kit::Modifiers::default());
-        cx.run_until_parked();
-    };
-
-    click("chain-node-merge", cx);
-    assert!(matches!(
-        rx.try_recv().unwrap().request,
-        UiRequest::Profile(AppCommand::GetMergeConfig)
-    ));
-    assert!(cx.debug_bounds("profiles-inline-merge").is_some());
-
-    click("chain-node-runtime", cx);
-    assert!(matches!(
-        rx.try_recv().unwrap().request,
-        UiRequest::Profile(AppCommand::GetRuntimeConfigYaml)
-    ));
-    assert!(cx.debug_bounds("profiles-inline-runtime").is_some());
-
-    click("chain-node-profile-script", cx);
-    assert!(matches!(
-        rx.try_recv().unwrap().request,
-        UiRequest::Profile(AppCommand::GetProfileScript { id: Some(ref id) }) if id == &main_id
-    ));
-    assert!(cx.debug_bounds("profiles-inline-script").is_some());
-
-    click("chain-node-profile", cx);
-    assert!(cx.debug_bounds("profiles-overview").is_some());
-
-    // Once global script is known enabled, its node appears in the active chain and is clickable.
-    cx.update(|_, cx| {
-        view.update(cx, |view, cx| {
-            view.profiles_page.script_enabled.insert(None, true);
-            cx.notify();
-        });
-    });
-    cx.run_until_parked();
-    let merge_bounds = cx.debug_bounds("chain-node-merge").unwrap();
-    let global_script_bounds = cx.debug_bounds("chain-node-global-script").unwrap();
-    let profile_script_bounds = cx.debug_bounds("chain-node-profile-script").unwrap();
-    assert!(
-        merge_bounds.right() < global_script_bounds.left()
-            && global_script_bounds.right() < profile_script_bounds.left(),
-        "Active Chain must match compile order: Global Merge -> Global Script -> Profile Script"
-    );
-    click("chain-node-global-script", cx);
-    assert!(matches!(
-        rx.try_recv().unwrap().request,
-        UiRequest::Profile(AppCommand::GetProfileScript { id: None })
-    ));
-    assert!(cx.debug_bounds("profiles-inline-script").is_some());
-}
-
-#[gpui_kit::test]
 fn profiles_empty_state_keeps_global_layer_accessible(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_reduce_motion(true));
     let (view, rx, cx) = setup(cx);
@@ -1311,6 +1243,7 @@ fn inline_editors_keep_dirty_drafts_on_reclick_and_switch_until_saved_or_discard
                     &merge_req,
                     Ok(AppCommandOutput::MergeConfigYaml {
                         yaml: "rules: []\n".into(),
+                        enabled: Some(false),
                     }),
                 ),
                 window,
@@ -1567,7 +1500,9 @@ fn inline_script_toolbar_groups_actions_and_shows_dirty_hint_only_when_modified(
         "preview button must sit in the top right header row next to save"
     );
     assert!(
-        (toolbar.right() - save_btn.right() - gpui_kit::px(16.)).abs() <= gpui_kit::px(1.),
+        (toolbar.right() - save_btn.right() - gpui_kit::px(crate::appearance::metrics::PAGE_INSET))
+            .abs()
+            <= gpui_kit::px(1.),
         "script save action must flush-align to the right edge of the toolbar"
     );
     assert_eq!(
@@ -1602,7 +1537,10 @@ fn inline_script_toolbar_groups_actions_and_shows_dirty_hint_only_when_modified(
     assert!(narrow_switch.right() <= narrow_preview.left());
     assert!(narrow_preview.right() <= narrow_save.left());
     assert!(
-        (narrow_toolbar.right() - narrow_save.right() - gpui_kit::px(16.)).abs()
+        (narrow_toolbar.right()
+            - narrow_save.right()
+            - gpui_kit::px(crate::appearance::metrics::PAGE_INSET))
+        .abs()
             <= gpui_kit::px(1.),
         "narrow row 1 actions must remain flush-aligned to the right edge"
     );
@@ -1653,7 +1591,10 @@ fn inline_script_toolbar_groups_actions_and_shows_dirty_hint_only_when_modified(
     assert!(en_global_discard.right() <= en_global_preview.left());
     assert!(en_global_preview.right() <= en_global_save.left());
     assert!(
-        (en_global_toolbar.right() - en_global_save.right() - gpui_kit::px(16.)).abs()
+        (en_global_toolbar.right()
+            - en_global_save.right()
+            - gpui_kit::px(crate::appearance::metrics::PAGE_INSET))
+        .abs()
             <= gpui_kit::px(1.),
         "narrow English global script actions must stay flush-right without overlapping"
     );
@@ -1699,13 +1640,20 @@ fn inline_script_toolbar_groups_actions_and_shows_dirty_hint_only_when_modified(
     let en_prof_preview = cx.debug_bounds("preview-script").unwrap();
     let en_prof_save = cx.debug_bounds("save-script-draft").unwrap();
     assert!(en_prof_back.right() <= en_prof_help.left());
-    assert!(en_prof_help.right() <= en_prof_toolbar.right() - gpui_kit::px(16.) + gpui_kit::px(1.));
+    assert!(
+        en_prof_help.right()
+            <= en_prof_toolbar.right() - gpui_kit::px(crate::appearance::metrics::PAGE_INSET)
+                + gpui_kit::px(1.)
+    );
     assert!(en_prof_switch.top() > en_prof_help.bottom());
     assert!(en_prof_switch.right() <= en_prof_discard.left());
     assert!(en_prof_discard.right() <= en_prof_preview.left());
     assert!(en_prof_preview.right() <= en_prof_save.left());
     assert!(
-        (en_prof_toolbar.right() - en_prof_save.right() - gpui_kit::px(16.)).abs()
+        (en_prof_toolbar.right()
+            - en_prof_save.right()
+            - gpui_kit::px(crate::appearance::metrics::PAGE_INSET))
+        .abs()
             <= gpui_kit::px(1.),
         "narrow English profile script actions must stay flush-right without overlapping"
     );
@@ -1833,11 +1781,15 @@ fn profile_action_band_renders_single_four_column_row_and_falls_back_when_narrow
             && (script.center().y - merged.center().y).abs() <= gpui_kit::px(1.),
         "desktop profile action tiles must sit on one single horizontal row"
     );
-    assert!(yaml.right() < merge.left());
-    assert!(merge.right() < script.left());
-    assert!(script.right() < merged.left());
+    assert!(yaml.left() < merge.left() && (yaml.right() - merge.left()).abs() <= gpui_kit::px(1.));
+    assert!(
+        merge.left() < script.left() && (merge.right() - script.left()).abs() <= gpui_kit::px(1.)
+    );
+    assert!(
+        script.left() < merged.left() && (script.right() - merged.left()).abs() <= gpui_kit::px(1.)
+    );
 
-    // Very narrow window (< 480px detail width) falls back cleanly to a 2x2 grid.
+    // Very narrow window (< 480px detail width) falls back cleanly to a 2x2 vertical-divider grid.
     cx.simulate_resize(gpui_kit::size(gpui_kit::px(640.), gpui_kit::px(760.)));
     cx.run_until_parked();
     let narrow_yaml = cx.debug_bounds("profile-action-yaml").unwrap();
@@ -1846,9 +1798,15 @@ fn profile_action_band_renders_single_four_column_row_and_falls_back_when_narrow
     let narrow_merged = cx.debug_bounds("profile-action-merged").unwrap();
     assert!((narrow_yaml.center().y - narrow_merge.center().y).abs() <= gpui_kit::px(1.));
     assert!((narrow_script.center().y - narrow_merged.center().y).abs() <= gpui_kit::px(1.));
-    assert!(narrow_yaml.right() < narrow_merge.left());
-    assert!(narrow_script.right() < narrow_merged.left());
-    assert!(narrow_script.top() > narrow_yaml.bottom());
+    assert!(
+        narrow_yaml.left() < narrow_merge.left()
+            && (narrow_yaml.right() - narrow_merge.left()).abs() <= gpui_kit::px(1.)
+    );
+    assert!(
+        narrow_script.left() < narrow_merged.left()
+            && (narrow_script.right() - narrow_merged.left()).abs() <= gpui_kit::px(1.)
+    );
+    assert!(narrow_script.top() >= narrow_yaml.bottom() - gpui_kit::px(1.));
 }
 
 #[gpui_kit::test]
@@ -1935,6 +1893,7 @@ fn navigating_to_profiles_preloads_global_merge_status_before_opening_editor(
                     merge_req,
                     Ok(AppCommandOutput::MergeConfigYaml {
                         yaml: "rules:\n  - key: mode\n    op: override\n    value: global\n".into(),
+                        enabled: None,
                     }),
                 ),
                 window,
@@ -1970,6 +1929,7 @@ fn navigating_to_profiles_preloads_global_merge_status_before_opening_editor(
                     reconnect_merge_req,
                     Ok(AppCommandOutput::MergeConfigYaml {
                         yaml: "rules: []\n".into(),
+                        enabled: Some(false),
                     }),
                 ),
                 window,
@@ -2430,7 +2390,7 @@ fn system_inject_dsl_formatters_cover_tailscale_and_tap_modes() {
 }
 
 #[gpui_kit::test]
-fn profiles_system_inject_chain_node_opens_readonly_dsl_and_jumps_to_mitm(cx: &mut TestAppContext) {
+fn profiles_system_inject_nav_opens_readonly_dsl_and_jumps_to_mitm(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_reduce_motion(true));
     let (view, _rx, cx) = setup(cx);
     let main_id = ProfileId::parse("main").unwrap();
@@ -2462,15 +2422,8 @@ fn profiles_system_inject_chain_node_opens_readonly_dsl_and_jumps_to_mitm(cx: &m
     });
     cx.run_until_parked();
 
-    let script_bounds = cx.debug_bounds("chain-node-profile-script").unwrap();
-    let inject_bounds = cx.debug_bounds("chain-node-system-inject").unwrap();
-    let runtime_bounds = cx.debug_bounds("chain-node-runtime").unwrap();
-    assert!(
-        script_bounds.right() < inject_bounds.left()
-            && inject_bounds.right() < runtime_bounds.left(),
-        "System Inject node must sit right between Profile Script and Runtime Config"
-    );
-
+    assert!(cx.debug_bounds("profiles-active-chain").is_none());
+    let inject_bounds = cx.debug_bounds("profiles-nav-system-inject").unwrap();
     cx.simulate_click(inject_bounds.center(), gpui_kit::Modifiers::default());
     cx.run_until_parked();
 
@@ -2508,107 +2461,6 @@ fn profiles_system_inject_chain_node_opens_readonly_dsl_and_jumps_to_mitm(cx: &m
             crate::pages::mitm::MitmTab::Routing
         );
     });
-}
-
-#[gpui_kit::test]
-fn profiles_active_chain_footer_truncates_long_profile_name_and_keeps_clean_system_inject_label(
-    cx: &mut TestAppContext,
-) {
-    use crate::i18n::{Lang, tr};
-
-    assert_eq!(tr(Lang::En, "profiles.global_script"), "Global Script");
-    assert_eq!(tr(Lang::En, "profiles.script"), "Profile Script");
-
-    let zh_stages = [
-        super::active_chain_merge_label(Lang::ZhCn),
-        super::active_chain_global_script_label(Lang::ZhCn),
-        super::active_chain_profile_script_label(Lang::ZhCn),
-        super::active_chain_system_inject_label(Lang::ZhCn),
-        super::active_chain_runtime_label(Lang::ZhCn),
-    ];
-    assert_eq!(
-        zh_stages,
-        ["全局覆写", "全局脚本", "配置脚本", "系统注入", "运行配置"]
-    );
-    assert!(zh_stages.iter().all(|label| !label.starts_with('无')));
-
-    let en_stages = [
-        super::active_chain_merge_label(Lang::En),
-        super::active_chain_global_script_label(Lang::En),
-        super::active_chain_profile_script_label(Lang::En),
-        super::active_chain_system_inject_label(Lang::En),
-        super::active_chain_runtime_label(Lang::En),
-    ];
-    assert_eq!(
-        en_stages,
-        ["Merge", "Script", "Profile Script", "Inject", "Runtime"]
-    );
-    assert!(en_stages.iter().all(|label| !label.starts_with("No ")));
-
-    cx.update(|cx| cx.set_reduce_motion(true));
-    let (view, _rx, cx) = setup(cx);
-    let main_id = ProfileId::parse("long-sub").unwrap();
-    let long_name = "Ultra-Long-Subscription-Profile-Name-That-Must-Truncate-With-Ellipsis-And-Never-Wrap-The-Active-Chain-Footer";
-    cx.simulate_resize(gpui_kit::size(gpui_kit::px(960.), gpui_kit::px(640.)));
-    cx.update(|_, cx| {
-        view.update(cx, |view, cx| {
-            let mut core_net = crate::domain::CoreNetworkSettings::default();
-            core_net.tailscale.enabled = true;
-            view.state.core_network_settings = Some(core_net);
-            view.state.core_status = crate::ui::CoreStatus::Running;
-            view.state.tap_status.running = true;
-            view.profiles_page.script_enabled.insert(None, true);
-            view.profiles_page
-                .script_enabled
-                .insert(Some(main_id.clone()), false);
-            view.state.page = crate::ui::Page::Profiles;
-            view.state.selected_profile = Some(main_id.clone());
-            view.state.profiles = vec![
-                Profile::new(
-                    main_id.clone(),
-                    long_name,
-                    ProfileSource::Local,
-                    UpdatePolicy::Manual,
-                    0,
-                    None,
-                )
-                .unwrap(),
-            ];
-            cx.notify();
-        });
-    });
-    cx.run_until_parked();
-
-    let footer_bounds = cx.debug_bounds("profiles-active-chain").unwrap();
-    let profile_bounds = cx.debug_bounds("chain-node-profile").unwrap();
-    let inject_bounds = cx.debug_bounds("chain-node-system-inject").unwrap();
-    let runtime_bounds = cx.debug_bounds("chain-node-runtime").unwrap();
-    let core_bounds = cx.debug_bounds("chain-core-status").unwrap();
-
-    assert!(
-        profile_bounds.size.width <= gpui_kit::px(super::ACTIVE_CHAIN_PROFILE_MAX_WIDTH + 2.),
-        "active profile pill must respect max width: got {:?}",
-        profile_bounds.size.width
-    );
-    assert!(
-        (profile_bounds.top() - runtime_bounds.top()).abs() <= gpui_kit::px(2.),
-        "long profile name must not wrap active-chain footer onto two lines: profile={profile_bounds:?}, runtime={runtime_bounds:?}"
-    );
-    assert!(
-        footer_bounds.size.height <= gpui_kit::px(44.),
-        "active-chain footer should stay single-line: got {:?}",
-        footer_bounds.size.height
-    );
-    assert!(
-        inject_bounds.size.width < gpui_kit::px(100.),
-        "Inject pill should stay compact: got {:?}",
-        inject_bounds.size.width
-    );
-    assert!(
-        runtime_bounds.right() <= core_bounds.left()
-            && core_bounds.right() <= footer_bounds.right(),
-        "Runtime pill and Core loaded pill must never collide at 960px: runtime={runtime_bounds:?}, core={core_bounds:?}, footer={footer_bounds:?}"
-    );
 }
 
 #[gpui_kit::test]
@@ -2679,6 +2531,7 @@ fn profile_merge_card_opens_inline_editor_supports_preview_save_and_chain_node(
                     Ok(AppCommandOutput::ProfileMergeConfigYaml {
                         id: main_id.clone(),
                         yaml: loaded_yaml.into(),
+                        enabled: None,
                     }),
                 ),
                 window,
@@ -2690,20 +2543,9 @@ fn profile_merge_card_opens_inline_editor_supports_preview_save_and_chain_node(
     });
     cx.run_until_parked();
 
-    // Active chain footer shows Profile Merge node without wrapping at 960px.
-    let footer_bounds = cx.debug_bounds("profiles-active-chain").unwrap();
-    let pmerge_bounds = cx.debug_bounds("chain-node-profile-merge").unwrap();
-    let runtime_bounds = cx.debug_bounds("chain-node-runtime").unwrap();
-    let core_bounds = cx.debug_bounds("chain-core-status").unwrap();
     assert!(
-        footer_bounds.size.height <= gpui_kit::px(44.),
-        "active-chain footer must stay single-line with Profile Merge node: {footer_bounds:?}"
-    );
-    assert!(
-        (pmerge_bounds.top() - runtime_bounds.top()).abs() <= gpui_kit::px(2.)
-            && runtime_bounds.right() <= core_bounds.left()
-            && core_bounds.right() <= footer_bounds.right(),
-        "Profile Merge node must fit cleanly inside 960px footer: pmerge={pmerge_bounds:?}, runtime={runtime_bounds:?}, core={core_bounds:?}, footer={footer_bounds:?}"
+        cx.debug_bounds("profiles-active-chain").is_none(),
+        "bottom active-chain footer must stay removed"
     );
 
     // 2) Clicking Preview dispatches PreviewProfileMergeConfig for this profile.
@@ -2829,6 +2671,7 @@ fn profile_merge_actions_require_capability_and_fence_stale_save_responses(
                     Ok(AppCommandOutput::ProfileMergeConfigYaml {
                         id: main_id.clone(),
                         yaml: baseline_yaml.into(),
+                        enabled: None,
                     }),
                 ),
                 window,
@@ -2882,6 +2725,7 @@ fn profile_merge_actions_require_capability_and_fence_stale_save_responses(
                     output: AppCommandOutput::PinnedRule {
                         rule: "DOMAIN,external-pin.example,DIRECT".into(),
                         profile_id: Some(main_id.clone()),
+                        enabled: Some(true),
                     },
                     summary: "Pinned".into(),
                 },
@@ -2892,4 +2736,390 @@ fn profile_merge_actions_require_capability_and_fence_stale_save_responses(
             );
         });
     });
+}
+
+#[gpui_kit::test]
+fn profiles_subpages_render_icon_only_back_button_without_text_label(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (view, _rx, cx) = setup(cx);
+    let main_id = ProfileId::parse("main").unwrap();
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(760.)));
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.state
+                .daemon_capabilities
+                .push(crate::ipc::protocol::PROFILE_MERGE_V1.into());
+            view.state.page = crate::ui::Page::Profiles;
+            view.state.selected_profile = Some(main_id.clone());
+            view.state.profiles = vec![
+                Profile::new(
+                    main_id.clone(),
+                    "Main",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    0,
+                    None,
+                )
+                .unwrap(),
+            ];
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let click = |selector: &'static str, cx: &mut VisualTestContext| {
+        let bounds = cx.debug_bounds(selector).unwrap();
+        cx.simulate_click(bounds.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+    };
+
+    for action_selector in [
+        "profile-action-yaml",
+        "profile-action-merge",
+        "profile-action-merged",
+    ] {
+        click(action_selector, cx);
+        let back_bounds = cx
+            .debug_bounds("profiles-back-overview")
+            .expect("inline subpage must render icon-only back button");
+        assert!(
+            back_bounds.size.width <= gpui_kit::px(32.),
+            "back button on {action_selector} must be icon-only without text label: {back_bounds:?}"
+        );
+        click("profiles-back-overview", cx);
+        assert!(cx.debug_bounds("profiles-overview").is_some());
+    }
+}
+
+#[gpui_kit::test]
+fn merge_editors_provide_independent_enable_switches_and_default_prepend_append_template(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (view, rx, cx) = setup(cx);
+    let main_id = ProfileId::parse("main").unwrap();
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(760.)));
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.state
+                .daemon_capabilities
+                .push(crate::ipc::protocol::PROFILE_MERGE_V1.into());
+            view.state
+                .daemon_capabilities
+                .push(crate::ipc::protocol::MERGE_TOGGLE_V1.into());
+            view.state.page = crate::ui::Page::Profiles;
+            view.state.selected_profile = Some(main_id.clone());
+            view.state.merge_config_enabled = Some(false);
+            view.state
+                .profile_merge_enabled
+                .insert(main_id.clone(), false);
+            view.state.profiles = vec![
+                Profile::new(
+                    main_id.clone(),
+                    "Main",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    0,
+                    None,
+                )
+                .unwrap(),
+            ];
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let click = |selector: &'static str, cx: &mut VisualTestContext| {
+        let bounds = cx.debug_bounds(selector).unwrap();
+        cx.simulate_click(bounds.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+    };
+
+    // 1) Open Global Merge -> empty "rules: []\n" pre-populates commented prepend/append example without dirtying.
+    click("profiles-nav-merge", cx);
+    let global_load = rx.try_recv().expect("GetMergeConfig dispatched");
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            deliver(
+                view,
+                response(
+                    &global_load,
+                    Ok(AppCommandOutput::MergeConfigYaml {
+                        yaml: "rules: []\n".into(),
+                        enabled: Some(false),
+                    }),
+                ),
+                window,
+                cx,
+            );
+            let editor_val = view.merge_editor.read(cx).value().to_string();
+            assert!(editor_val.contains("prepend-rules:"));
+            assert!(editor_val.contains("append-rules:"));
+            assert!(
+                !view.is_inline_merge_dirty(cx),
+                "pre-populated merge template must not mark editor dirty"
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    // Toggling Global Merge Switch dispatches SetMergeEnabled immediately without saving YAML.
+    click("merge-enable-switch", cx);
+    let toggle_global_on = rx.try_recv().expect("SetMergeEnabled dispatched");
+    assert!(matches!(
+        toggle_global_on.request,
+        UiRequest::Profile(AppCommand::SetMergeEnabled { enabled: true })
+    ));
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            deliver(
+                view,
+                response(&toggle_global_on, Ok(AppCommandOutput::None)),
+                window,
+                cx,
+            );
+            assert_eq!(view.state.merge_config_enabled, Some(true));
+        });
+    });
+    cx.run_until_parked();
+
+    // 2) Open Profile Merge -> empty "rules: []\n" pre-populates commented template without dirtying.
+    click("profile-row-main", cx);
+    click("profile-action-merge", cx);
+    let pmerge_load = rx.try_recv().expect("GetProfileMergeConfig dispatched");
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            deliver(
+                view,
+                response(
+                    &pmerge_load,
+                    Ok(AppCommandOutput::ProfileMergeConfigYaml {
+                        id: main_id.clone(),
+                        yaml: "rules: []\n".into(),
+                        enabled: Some(false),
+                    }),
+                ),
+                window,
+                cx,
+            );
+            let editor_val = view.merge_editor.read(cx).value().to_string();
+            assert!(editor_val.contains("prepend-rules:"));
+            assert!(editor_val.contains("append-rules:"));
+            assert!(!view.is_inline_profile_merge_dirty(&main_id, cx));
+            assert!(!view.has_profile_merge_external_conflict(&main_id));
+        });
+    });
+    cx.run_until_parked();
+
+    // Toggling Profile Merge Switch dispatches SetProfileMergeEnabled immediately.
+    click("profile-merge-enable-switch", cx);
+    let toggle_profile_on = rx.try_recv().expect("SetProfileMergeEnabled dispatched");
+    assert!(matches!(
+        &toggle_profile_on.request,
+        UiRequest::Profile(AppCommand::SetProfileMergeEnabled { id, enabled: true })
+            if id == &main_id
+    ));
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            deliver(
+                view,
+                response(&toggle_profile_on, Ok(AppCommandOutput::None)),
+                window,
+                cx,
+            );
+            assert_eq!(view.state.profile_merge_enabled(&main_id), Some(true));
+        });
+    });
+    cx.run_until_parked();
+
+    // 3) Legacy daemon without MERGE_TOGGLE_V1 fails locally without sending IPC commands.
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.state
+                .daemon_capabilities
+                .retain(|c| c != crate::ipc::protocol::MERGE_TOGGLE_V1);
+            view.state.clear_error();
+            view.dispatch(crate::ui::UiAction::SetMergeEnabled(false), cx);
+            assert_eq!(
+                view.state.last_error.as_ref().map(|e| e.code),
+                Some(crate::domain::ErrorCode::Conflict),
+            );
+            view.state.clear_error();
+            view.dispatch(
+                crate::ui::UiAction::SetProfileMergeEnabled {
+                    id: main_id.clone(),
+                    enabled: false,
+                },
+                cx,
+            );
+            assert_eq!(
+                view.state.last_error.as_ref().map(|e| e.code),
+                Some(crate::domain::ErrorCode::Conflict),
+            );
+        });
+    });
+    assert!(
+        rx.try_recv().is_err(),
+        "legacy daemon without MERGE_TOGGLE_V1 must never receive merge toggle IPC commands"
+    );
+}
+
+#[gpui_kit::test]
+fn undo_pinned_rule_refreshes_authoritative_off_state_and_preview_while_disabled_shows_note(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (view, rx, cx) = setup(cx);
+    let main_id = ProfileId::parse("main").unwrap();
+    let non_empty_draft = "prepend-rules:\n  - DOMAIN,kept-disabled.example,DIRECT\n";
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(760.)));
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.state
+                .daemon_capabilities
+                .push(crate::ipc::protocol::PROFILE_MERGE_V1.into());
+            view.state
+                .daemon_capabilities
+                .push(crate::ipc::protocol::MERGE_TOGGLE_V1.into());
+            view.state
+                .daemon_capabilities
+                .push(crate::ipc::protocol::PIN_ROUTE.into());
+            view.state
+                .daemon_capabilities
+                .push(crate::ipc::protocol::MERGE_PREVIEW.into());
+            view.state.page = crate::ui::Page::Profiles;
+            view.state.selected_profile = Some(main_id.clone());
+            view.state.merge_config_enabled = Some(false);
+            view.state
+                .profile_merge_enabled
+                .insert(main_id.clone(), false);
+            view.state.profiles = vec![
+                Profile::new(
+                    main_id.clone(),
+                    "Main",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    0,
+                    None,
+                )
+                .unwrap(),
+            ];
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // 1) Pin over previously-disabled non-empty Profile Merge, then Undo -> dispatches
+    // GetProfileMergeConfig and restores switch to Off when authoritative enabled=Some(false) arrives.
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.state.apply_profile(
+                &AppCommand::PinConnectionRule {
+                    request: crate::domain::PinRuleRequest {
+                        match_kind: crate::domain::PinMatchKind::Domain,
+                        pattern: "pin.example".into(),
+                        target: "DIRECT".into(),
+                    },
+                },
+                crate::domain::AppCommandResult {
+                    output: AppCommandOutput::PinnedRule {
+                        rule: "DOMAIN,pin.example,DIRECT".into(),
+                        profile_id: Some(main_id.clone()),
+                        enabled: Some(true),
+                    },
+                    summary: "Pinned".into(),
+                },
+            );
+            assert_eq!(view.state.profile_merge_enabled(&main_id), Some(true));
+            view.dispatch(crate::ui::UiAction::UndoLastPinnedRule, cx);
+        });
+    });
+    let undo_req = rx.try_recv().expect("UndoLastPinnedRule dispatched");
+    while rx.try_recv().is_ok() {}
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            deliver(
+                view,
+                response(&undo_req, Ok(AppCommandOutput::None)),
+                window,
+                cx,
+            );
+        });
+    });
+    let refresh_req = rx
+        .try_recv()
+        .expect("UndoLastPinnedRule must refresh ProfileMergeConfig");
+    assert!(matches!(
+        &refresh_req.request,
+        UiRequest::Profile(AppCommand::GetProfileMergeConfig { id }) if id == &main_id
+    ));
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            deliver(
+                view,
+                response(
+                    &refresh_req,
+                    Ok(AppCommandOutput::ProfileMergeConfigYaml {
+                        id: main_id.clone(),
+                        yaml: non_empty_draft.into(),
+                        enabled: Some(false),
+                    }),
+                ),
+                window,
+                cx,
+            );
+            assert_eq!(
+                view.state.profile_merge_enabled(&main_id),
+                Some(false),
+                "authoritative enabled=Some(false) must restore switch to Off despite non-empty YAML"
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    // 2) Previewing Global Merge draft while switch is Off displays the disabled-switch preview note.
+    let nav_merge = cx.debug_bounds("profiles-nav-merge").unwrap();
+    cx.simulate_click(nav_merge.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let load_global = rx.try_recv().expect("GetMergeConfig dispatched");
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            deliver(
+                view,
+                response(
+                    &load_global,
+                    Ok(AppCommandOutput::MergeConfigYaml {
+                        yaml: non_empty_draft.into(),
+                        enabled: Some(false),
+                    }),
+                ),
+                window,
+                cx,
+            );
+            view.preview_merge_draft(main_id.clone(), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    let preview_req = rx.try_recv().expect("PreviewMergeConfig dispatched");
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            deliver(
+                view,
+                response(
+                    &preview_req,
+                    Ok(AppCommandOutput::MergedProfileYaml {
+                        id: main_id.clone(),
+                        yaml: "rules:\n  - DOMAIN,kept-disabled.example,DIRECT\n".into(),
+                    }),
+                ),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("merge-preview-disabled-note").is_some(),
+        "preview dialog must explain it previews as if enabled when switch is off"
+    );
 }

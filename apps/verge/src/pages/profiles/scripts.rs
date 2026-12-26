@@ -5,8 +5,7 @@ use crate::{
     view::MainView,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Side, Sizable as _, StyledExt as _,
-    WindowExt as _,
+    ActiveTheme as _, Disableable as _, Side, Sizable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Editor, EditorState, Textarea, TextareaState},
@@ -560,7 +559,8 @@ pub(super) fn render_inline_script(
             .items_center()
             .justify_center()
             .gap_3()
-            .p_6()
+            .px(px(crate::appearance::metrics::PAGE_INSET))
+            .py(px(16.))
             .child(
                 div()
                     .text_sm()
@@ -630,19 +630,8 @@ pub(super) fn render_inline_script(
         .items_center()
         .gap_1p5()
         .when(!is_global, |row| {
-            row.child(
-                Button::new("profiles-back-overview")
-                    .debug_selector(|| "profiles-back-overview".into())
-                    .icon(IconName::ArrowLeft)
-                    .label(tr(lang, "common.back"))
-                    .small()
-                    .h(control_h)
-                    .ghost()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.return_to_profile_overview(cx);
-                    })),
-            )
-            .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(hairline))
+            row.child(super::sheets::inline_back_button(lang, cx))
+                .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(hairline))
         })
         .child(div().text_sm().font_semibold().truncate().child(title))
         .child(
@@ -795,7 +784,7 @@ pub(super) fn render_inline_script(
             .debug_selector(|| "profiles-script-toolbar".into())
             .w_full()
             .flex_shrink_0()
-            .px(px(16.))
+            .px(px(crate::appearance::metrics::PAGE_INSET))
             .py(px(10.))
             .gap_2()
             .items_center()
@@ -818,7 +807,7 @@ pub(super) fn render_inline_script(
             .debug_selector(|| "profiles-script-toolbar".into())
             .w_full()
             .flex_shrink_0()
-            .px(px(16.))
+            .px(px(crate::appearance::metrics::PAGE_INSET))
             .py(px(10.))
             .gap(px(8.))
             .bg(cx.theme().group_box)
@@ -850,7 +839,7 @@ pub(super) fn render_inline_script(
             .debug_selector(|| "profiles-script-toolbar".into())
             .w_full()
             .flex_shrink_0()
-            .px(px(16.))
+            .px(px(crate::appearance::metrics::PAGE_INSET))
             .py(px(10.))
             .gap(px(8.))
             .bg(cx.theme().group_box)
@@ -890,7 +879,7 @@ pub(super) fn render_inline_script(
                 v_flex()
                     .w_full()
                     .flex_shrink_0()
-                    .px(px(16.))
+                    .px(px(crate::appearance::metrics::PAGE_INSET))
                     .py(px(6.))
                     .gap_1()
                     .border_b_1()

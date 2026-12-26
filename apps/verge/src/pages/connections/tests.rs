@@ -468,6 +468,7 @@ fn pin_route_works_from_active_closed_and_details_and_dispatches_undo(cx: &mut T
                     output: crate::domain::AppCommandOutput::PinnedRule {
                         rule: "DOMAIN-SUFFIX,github.com,DIRECT".into(),
                         profile_id: None,
+                        enabled: Some(true),
                     },
                     summary: "Pinned".into(),
                 },

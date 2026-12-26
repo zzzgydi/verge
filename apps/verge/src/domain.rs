@@ -244,6 +244,9 @@ pub enum AppCommand {
     UpdateMergeConfig {
         yaml: String,
     },
+    SetMergeEnabled {
+        enabled: bool,
+    },
     GetProfileMergeConfig {
         id: ProfileId,
     },
@@ -254,6 +257,10 @@ pub enum AppCommand {
     UpdateProfileMergeConfig {
         id: ProfileId,
         yaml: String,
+    },
+    SetProfileMergeEnabled {
+        id: ProfileId,
+        enabled: bool,
     },
     PinConnectionRule {
         request: PinRuleRequest,
@@ -428,10 +435,14 @@ pub enum AppCommandOutput {
     ScriptPreview(crate::script::ScriptPreview),
     MergeConfigYaml {
         yaml: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
     },
     ProfileMergeConfigYaml {
         id: ProfileId,
         yaml: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
     },
     MergedProfileYaml {
         id: ProfileId,
@@ -442,6 +453,8 @@ pub enum AppCommandOutput {
         rule: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profile_id: Option<ProfileId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
     },
     PinRulePreview {
         rule: String,
@@ -1199,7 +1212,9 @@ impl AppCommand {
             | Self::SetProfileScript { .. }
             | Self::UpdateProfileYaml { .. }
             | Self::UpdateMergeConfig { .. }
+            | Self::SetMergeEnabled { .. }
             | Self::UpdateProfileMergeConfig { .. }
+            | Self::SetProfileMergeEnabled { .. }
             | Self::PinConnectionRule { .. }
             | Self::UndoLastPinnedRule
             | Self::UpdateRemoteProfile { .. }
@@ -1367,8 +1382,20 @@ mod tests {
         );
         assert_eq!(
             AppCommand::UpdateProfileMergeConfig {
-                id: daily,
+                id: daily.clone(),
                 yaml: "rules: []\n".into(),
+            }
+            .risk(),
+            CommandRisk::LowRiskWrite
+        );
+        assert_eq!(
+            AppCommand::SetMergeEnabled { enabled: false }.risk(),
+            CommandRisk::LowRiskWrite
+        );
+        assert_eq!(
+            AppCommand::SetProfileMergeEnabled {
+                id: daily,
+                enabled: true,
             }
             .risk(),
             CommandRisk::LowRiskWrite

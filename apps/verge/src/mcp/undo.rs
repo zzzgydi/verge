@@ -34,10 +34,12 @@ pub enum McpUndoPayload {
     },
     MergeConfig {
         previous_merge_yaml: String,
+        previous_merge_enabled_override: Option<bool>,
     },
     ProfileMergeConfig {
         profile_id: ProfileId,
         previous_merge_yaml: String,
+        previous_merge_enabled_override: Option<bool>,
     },
     NetworkSettings {
         previous_core: CoreNetworkSettings,
@@ -104,10 +106,12 @@ impl McpUndoPayload {
             }
             Self::MergeConfig {
                 previous_merge_yaml,
+                ..
             } => previous_merge_yaml.len(),
             Self::ProfileMergeConfig {
                 profile_id,
                 previous_merge_yaml,
+                ..
             } => profile_id.as_str().len() + previous_merge_yaml.len(),
             Self::NetworkSettings { previous_core, .. } => previous_core.dns_yaml.len() + 512,
             Self::SystemProxy {
@@ -301,6 +305,7 @@ mod tests {
                     format!("fp_{idx}"),
                     McpUndoPayload::MergeConfig {
                         previous_merge_yaml: format!("rules: [] # {idx}\n"),
+                        previous_merge_enabled_override: None,
                     },
                 )
                 .expect("small payload must fit");
@@ -320,6 +325,7 @@ mod tests {
             "fp_oversized",
             McpUndoPayload::MergeConfig {
                 previous_merge_yaml: "x".repeat(MAX_UNDO_SNAPSHOT_BYTES + 1),
+                previous_merge_enabled_override: None,
             },
         );
         assert!(oversized.is_none());

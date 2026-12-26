@@ -1905,6 +1905,8 @@ pub(super) fn handle_task(
                     )
                 })?;
                 let previous_merge_yaml = backend.profiles.profile_merge_yaml(&selected)?;
+                let previous_merge_enabled_override =
+                    backend.profiles.profile_merge_enabled_override(&selected);
                 let res = execute_profile_write_via_pipeline(
                     backend,
                     AppCommand::PinConnectionRule { request },
@@ -1924,6 +1926,7 @@ pub(super) fn handle_task(
                     McpUndoPayload::ProfileMergeConfig {
                         profile_id: selected,
                         previous_merge_yaml,
+                        previous_merge_enabled_override,
                     },
                 );
                 Ok(McpAddRuleOutput {
@@ -1939,14 +1942,19 @@ pub(super) fn handle_task(
         DaemonMcpTask::MergeApply { auth, yaml, reply } => {
             let result = (|| {
                 backend.mcp.shared_state().revalidate_write(&auth)?;
-                crate::config::parse_merge_yaml(&yaml)?;
+                let parsed = crate::config::parse_merge_yaml(&yaml)?;
                 backend.profiles.validate_agent_merge_update(&yaml)?;
                 backend.mcp.shared_state().revalidate_write(&auth)?;
                 let previous_merge_yaml = backend.profiles.merge_yaml()?;
-                let res = execute_profile_write_via_pipeline(
-                    backend,
-                    AppCommand::UpdateMergeConfig { yaml },
-                )?;
+                let previous_merge_enabled_override =
+                    backend.profiles.global_merge_enabled_override();
+                let next_enabled_override =
+                    if !parsed.rules.is_empty() && !backend.profiles.global_merge_enabled() {
+                        Some(true)
+                    } else {
+                        previous_merge_enabled_override
+                    };
+                let res = backend.execute_mcp_merge_write(&yaml, next_enabled_override)?;
                 let after_fingerprint = compute_merge_config_fingerprint(backend)?;
                 backend.mcp.shared_state().push_undo_snapshot(
                     "merge_config",
@@ -1955,6 +1963,7 @@ pub(super) fn handle_task(
                     after_fingerprint,
                     McpUndoPayload::MergeConfig {
                         previous_merge_yaml,
+                        previous_merge_enabled_override,
                     },
                 );
                 Ok(McpMergeApplyOutput {
@@ -2021,6 +2030,7 @@ pub(super) fn handle_task(
         DaemonMcpTask::GetGlobalLayers(reply) => {
             let result = (|| {
                 let raw_merge = backend.profiles.merge_yaml()?;
+                let global_merge_enabled = backend.profiles.global_merge_enabled();
                 let merge_rule_count = backend.profiles.merge().rules.len();
                 let sensitive = backend.sensitive_values();
                 let sensitive_refs: Vec<&str> = sensitive
@@ -2040,6 +2050,7 @@ pub(super) fn handle_task(
                 let undo_history_count = backend.mcp.snapshot().undo_history_count;
                 Ok(McpGlobalLayersOutput {
                     merge_yaml,
+                    global_merge_enabled,
                     merge_rule_count,
                     global_script_enabled: global_script.active.is_some(),
                     global_script_active: global_script
@@ -4664,30 +4675,26 @@ fn handle_revert_last_change(
         }
         McpUndoPayload::MergeConfig {
             previous_merge_yaml,
+            previous_merge_enabled_override,
         } => {
-            execute_profile_write_via_pipeline(
-                backend,
-                AppCommand::UpdateMergeConfig {
-                    yaml: previous_merge_yaml.clone(),
-                },
-            )?;
+            backend
+                .execute_mcp_merge_write(previous_merge_yaml, *previous_merge_enabled_override)?;
             "Reverted global merge configuration".into()
         }
         McpUndoPayload::ProfileMergeConfig {
             profile_id,
             previous_merge_yaml,
+            previous_merge_enabled_override,
         } => {
             backend.profiles.validate_agent_profile_merge_update(
                 profile_id,
                 previous_merge_yaml,
                 "agent profile merge undo",
             )?;
-            execute_profile_write_via_pipeline(
-                backend,
-                AppCommand::UpdateProfileMergeConfig {
-                    id: profile_id.clone(),
-                    yaml: previous_merge_yaml.clone(),
-                },
+            backend.execute_mcp_profile_merge_write(
+                profile_id,
+                previous_merge_yaml,
+                *previous_merge_enabled_override,
             )?;
             format!(
                 "Reverted profile merge configuration for '{}'",
@@ -4953,7 +4960,9 @@ fn compute_profile_meta_fingerprint(
 
 fn compute_merge_config_fingerprint(backend: &Backend) -> Result<String, AppError> {
     let merge_yaml = backend.profiles.merge_yaml()?;
-    sha256_json("merge_config:v1", &merge_yaml)
+    let enabled = backend.profiles.global_merge_enabled();
+    let enabled_override = backend.profiles.global_merge_enabled_override();
+    sha256_json("merge_config:v2", &(merge_yaml, enabled, enabled_override))
 }
 
 fn compute_profile_merge_config_fingerprint(
@@ -4961,9 +4970,11 @@ fn compute_profile_merge_config_fingerprint(
     profile_id: &ProfileId,
 ) -> Result<String, AppError> {
     let merge_yaml = backend.profiles.profile_merge_yaml(profile_id)?;
+    let enabled = backend.profiles.profile_merge_enabled(profile_id);
+    let enabled_override = backend.profiles.profile_merge_enabled_override(profile_id);
     sha256_json(
-        "profile_merge_config:v1",
-        &(profile_id.as_str(), merge_yaml),
+        "profile_merge_config:v2",
+        &(profile_id.as_str(), merge_yaml, enabled, enabled_override),
     )
 }
 

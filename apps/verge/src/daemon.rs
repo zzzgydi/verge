@@ -276,6 +276,7 @@ struct Engine {
 struct PinnedRuleUndo {
     profile_id: ProfileId,
     previous_profile_merge_yaml: String,
+    previous_merge_enabled_override: Option<bool>,
     applied_profile_merge_yaml: String,
     rule: String,
 }
@@ -910,7 +911,9 @@ impl Backend {
             AppCommand::SelectProfile { .. }
                 | AppCommand::UpdateProfileYaml { .. }
                 | AppCommand::UpdateMergeConfig { .. }
+                | AppCommand::SetMergeEnabled { .. }
                 | AppCommand::UpdateProfileMergeConfig { .. }
+                | AppCommand::SetProfileMergeEnabled { .. }
                 | AppCommand::PinConnectionRule { .. }
                 | AppCommand::UndoLastPinnedRule
                 | AppCommand::UpdateRemoteProfile { .. }
@@ -1131,7 +1134,10 @@ impl Backend {
                     raw_yaml
                 };
                 return Ok(AppCommandResult {
-                    output: AppCommandOutput::MergeConfigYaml { yaml },
+                    output: AppCommandOutput::MergeConfigYaml {
+                        yaml,
+                        enabled: Some(self.profiles.global_merge_enabled()),
+                    },
                     summary: "Merge config loaded".into(),
                 });
             }
@@ -1157,6 +1163,7 @@ impl Backend {
                     output: AppCommandOutput::ProfileMergeConfigYaml {
                         id: id.clone(),
                         yaml,
+                        enabled: Some(self.profiles.profile_merge_enabled(id)),
                     },
                     summary: "Profile merge config loaded".into(),
                 });
@@ -1505,6 +1512,48 @@ impl Backend {
                     return Err(error);
                 }
             }
+            AppCommand::SetMergeEnabled { enabled } => {
+                self.apply_merge_enabled(*enabled, now)?;
+                let mut summary = if *enabled {
+                    "Global merge enabled".to_owned()
+                } else {
+                    "Global merge disabled".to_owned()
+                };
+                if let Err(error) = self.synchronize_owned_proxy() {
+                    self.log_app(
+                        "error",
+                        format!("切换全局覆写开关后同步系统代理失败: {}", error.message),
+                    );
+                    summary = format!("{summary} (system proxy sync failed: {})", error.message);
+                }
+                self.refresh_sensitive_values();
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::None,
+                    summary,
+                });
+            }
+            AppCommand::SetProfileMergeEnabled { id, enabled } => {
+                self.apply_profile_merge_enabled(id, *enabled, now)?;
+                let mut summary = if *enabled {
+                    "Profile merge enabled".to_owned()
+                } else {
+                    "Profile merge disabled".to_owned()
+                };
+                if self.profiles.selected() == Some(id)
+                    && let Err(error) = self.synchronize_owned_proxy()
+                {
+                    self.log_app(
+                        "error",
+                        format!("切换配置覆写开关后同步系统代理失败: {}", error.message),
+                    );
+                    summary = format!("{summary} (system proxy sync failed: {})", error.message);
+                }
+                self.refresh_sensitive_values();
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::None,
+                    summary,
+                });
+            }
             AppCommand::UpdateProfileMergeConfig { id, yaml } => {
                 if command_context.actor == crate::domain::CommandActor::Agent {
                     self.profiles.validate_agent_profile_merge_update(
@@ -1562,7 +1611,20 @@ impl Backend {
                     &next_profile_merge_yaml,
                     &rule,
                 )?;
-                self.apply_profile_merge_yaml(&selected, &next_profile_merge_yaml, now)?;
+                let previous_merge_enabled_override =
+                    self.profiles.profile_merge_enabled_override(&selected);
+                let next_merge_enabled_override = if self.profiles.profile_merge_enabled(&selected)
+                {
+                    previous_merge_enabled_override
+                } else {
+                    Some(true)
+                };
+                self.apply_profile_merge_yaml_with_enabled(
+                    &selected,
+                    &next_profile_merge_yaml,
+                    next_merge_enabled_override,
+                    now,
+                )?;
                 if command_context.actor == crate::domain::CommandActor::Agent {
                     // Agent pins use their own MCP undo stack and must invalidate any stale UI
                     // undo slot targeting the same profile so GUI Undo can never revert a newer
@@ -1578,6 +1640,7 @@ impl Backend {
                     self.last_pinned_rule = Some(PinnedRuleUndo {
                         profile_id: selected.clone(),
                         previous_profile_merge_yaml,
+                        previous_merge_enabled_override,
                         applied_profile_merge_yaml: next_profile_merge_yaml,
                         rule: rule.clone(),
                     });
@@ -1598,10 +1661,12 @@ impl Backend {
                     summary = format!("{summary} (system proxy sync failed: {})", error.message);
                 }
                 self.refresh_sensitive_values();
+                let enabled = Some(self.profiles.profile_merge_enabled(&selected));
                 return Ok(AppCommandResult {
                     output: AppCommandOutput::PinnedRule {
                         rule,
                         profile_id: Some(selected),
+                        enabled,
                     },
                     summary,
                 });
@@ -1633,7 +1698,9 @@ impl Backend {
                             ),
                         )
                     })?;
-                if current_merge_yaml != undo.applied_profile_merge_yaml {
+                if current_merge_yaml != undo.applied_profile_merge_yaml
+                    || !self.profiles.profile_merge_enabled(&undo.profile_id)
+                {
                     self.last_pinned_rule = None;
                     return Err(AppError::new(
                         ErrorCode::Conflict,
@@ -1643,9 +1710,10 @@ impl Backend {
                         ),
                     ));
                 }
-                self.apply_profile_merge_yaml(
+                self.apply_profile_merge_yaml_with_enabled(
                     &undo.profile_id,
                     &undo.previous_profile_merge_yaml,
+                    undo.previous_merge_enabled_override,
                     now,
                 )?;
                 self.last_pinned_rule = None;
@@ -1728,17 +1796,28 @@ impl Backend {
         })
     }
 
-    fn apply_profile_merge_yaml(
+    fn apply_merge_yaml_with_enabled(
         &mut self,
-        id: &ProfileId,
         yaml: &str,
+        enabled_override: Option<bool>,
         now: i64,
     ) -> Result<(), AppError> {
         if self.engine.is_none() {
-            let previous = self.profiles.profile_merge_yaml(id)?;
-            self.profiles.set_profile_merge_yaml(id, yaml)?;
-            if let Err(error) = self.validate_offline_yaml(id, &self.profiles.yaml(id)?) {
-                self.profiles.set_profile_merge_yaml(id, &previous)?;
+            let previous_yaml = self.profiles.merge_yaml()?;
+            let previous_override = self.profiles.global_merge_enabled_override();
+            let override_changed = enabled_override != previous_override;
+            self.profiles.set_merge_yaml(yaml)?;
+            if override_changed
+                && let Err(error) = self.profiles.set_merge_enabled_override(enabled_override)
+            {
+                let _ = self.profiles.set_merge_yaml(&previous_yaml);
+                return Err(error);
+            }
+            if let Err(error) = self.validate_profiles_offline() {
+                let _ = self.profiles.set_merge_yaml(&previous_yaml);
+                if override_changed {
+                    let _ = self.profiles.set_merge_enabled_override(previous_override);
+                }
                 return Err(error);
             }
             return Ok(());
@@ -1765,7 +1844,273 @@ impl Backend {
             secret: self.config.secret.clone(),
         };
         ConfigCommandHandler::with_runtime_credentials(&mut self.profiles, &mut core, credentials)
-            .update_profile_merge_config(id, yaml, now)
+            .update_merge_config_with_enabled(yaml, enabled_override, now)
+            .map_err(|error| error.cause)?;
+        if let Some(mode) = live_mode {
+            let restore_err = {
+                let engine = self.engine.as_mut().expect("engine was checked above");
+                if engine.runtime.mode().ok() != Some(mode) {
+                    engine.runtime.set_mode(mode).err()
+                } else {
+                    None
+                }
+            };
+            if let Some(error) = restore_err {
+                self.log_app(
+                    "warning",
+                    format!("规则重载后恢复运行模式失败: {}", error.message),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_merge_enabled(&mut self, enabled: bool, now: i64) -> Result<(), AppError> {
+        if self.engine.is_none() {
+            let previous = self.profiles.global_merge_enabled_override();
+            self.profiles.set_merge_enabled(enabled)?;
+            if let Err(error) = self.validate_profiles_offline() {
+                let _ = self.profiles.set_merge_enabled_override(previous);
+                return Err(error);
+            }
+            return Ok(());
+        }
+        use crate::application::RuntimeControl as _;
+        let (live_mode, live_tun) = {
+            let engine = self.engine.as_mut().expect("engine was checked above");
+            (
+                engine.runtime.mode().ok(),
+                engine
+                    .runtime
+                    .network_settings()
+                    .ok()
+                    .map(|s| s.tun_enabled),
+            )
+        };
+        if let Some(tun_enabled) = live_tun {
+            self.profiles.preserve_runtime_tun(tun_enabled);
+        }
+        let engine = self.engine.as_mut().expect("engine was checked above");
+        let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
+        let credentials = RuntimeCredentials {
+            controller: self.config.controller,
+            secret: self.config.secret.clone(),
+        };
+        ConfigCommandHandler::with_runtime_credentials(&mut self.profiles, &mut core, credentials)
+            .set_merge_enabled(enabled, now)
+            .map_err(|error| error.cause)?;
+        if let Some(mode) = live_mode {
+            let restore_err = {
+                let engine = self.engine.as_mut().expect("engine was checked above");
+                if engine.runtime.mode().ok() != Some(mode) {
+                    engine.runtime.set_mode(mode).err()
+                } else {
+                    None
+                }
+            };
+            if let Some(error) = restore_err {
+                self.log_app(
+                    "warning",
+                    format!("规则重载后恢复运行模式失败: {}", error.message),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn execute_mcp_merge_write(
+        &mut self,
+        yaml: &str,
+        enabled_override: Option<bool>,
+    ) -> Result<AppCommandResult, AppError> {
+        self.check_dev_request(&UiRequest::Profile(AppCommand::UpdateMergeConfig {
+            yaml: yaml.to_owned(),
+        }))?;
+        if self.optimization.verifying() {
+            return Err(crate::optimization::error("optimization.verifying"));
+        }
+        self.optimization.invalidate();
+        let now = unix_timestamp()?;
+        self.apply_merge_yaml_with_enabled(yaml, enabled_override, now)?;
+        let mut summary = "Global merge config saved".to_owned();
+        if let Err(error) = self.synchronize_owned_proxy() {
+            self.log_app(
+                "error",
+                format!("保存全局覆写后同步系统代理失败: {}", error.message),
+            );
+            summary = format!("{summary} (system proxy sync failed: {})", error.message);
+        }
+        self.refresh_sensitive_values();
+        Ok(AppCommandResult {
+            output: AppCommandOutput::None,
+            summary,
+        })
+    }
+
+    pub(super) fn execute_mcp_profile_merge_write(
+        &mut self,
+        id: &ProfileId,
+        yaml: &str,
+        enabled_override: Option<bool>,
+    ) -> Result<AppCommandResult, AppError> {
+        self.check_dev_request(&UiRequest::Profile(AppCommand::UpdateProfileMergeConfig {
+            id: id.clone(),
+            yaml: yaml.to_owned(),
+        }))?;
+        if self.optimization.verifying() {
+            return Err(crate::optimization::error("optimization.verifying"));
+        }
+        self.optimization.invalidate();
+        let now = unix_timestamp()?;
+        self.apply_profile_merge_yaml_with_enabled(id, yaml, enabled_override, now)?;
+        if self
+            .last_pinned_rule
+            .as_ref()
+            .is_some_and(|undo| &undo.profile_id == id)
+        {
+            self.last_pinned_rule = None;
+        }
+        let mut summary = "Profile merge config saved".to_owned();
+        if self.profiles.selected() == Some(id)
+            && let Err(error) = self.synchronize_owned_proxy()
+        {
+            self.log_app(
+                "error",
+                format!("保存配置覆写后同步系统代理失败: {}", error.message),
+            );
+            summary = format!("{summary} (system proxy sync failed: {})", error.message);
+        }
+        self.refresh_sensitive_values();
+        Ok(AppCommandResult {
+            output: AppCommandOutput::None,
+            summary,
+        })
+    }
+
+    fn apply_profile_merge_yaml(
+        &mut self,
+        id: &ProfileId,
+        yaml: &str,
+        now: i64,
+    ) -> Result<(), AppError> {
+        let keep_override = self.profiles.profile_merge_enabled_override(id);
+        self.apply_profile_merge_yaml_with_enabled(id, yaml, keep_override, now)
+    }
+
+    fn apply_profile_merge_yaml_with_enabled(
+        &mut self,
+        id: &ProfileId,
+        yaml: &str,
+        enabled_override: Option<bool>,
+        now: i64,
+    ) -> Result<(), AppError> {
+        if self.engine.is_none() {
+            let previous = self.profiles.profile_merge_yaml(id)?;
+            let previous_override = self.profiles.profile_merge_enabled_override(id);
+            let override_changed = enabled_override != previous_override;
+            self.profiles.set_profile_merge_yaml(id, yaml)?;
+            if override_changed
+                && let Err(error) = self
+                    .profiles
+                    .set_profile_merge_enabled_override(id, enabled_override)
+            {
+                let _ = self.profiles.set_profile_merge_yaml(id, &previous);
+                return Err(error);
+            }
+            if let Err(error) = self.validate_offline_yaml(id, &self.profiles.yaml(id)?) {
+                let _ = self.profiles.set_profile_merge_yaml(id, &previous);
+                if override_changed {
+                    let _ = self
+                        .profiles
+                        .set_profile_merge_enabled_override(id, previous_override);
+                }
+                return Err(error);
+            }
+            return Ok(());
+        }
+        use crate::application::RuntimeControl as _;
+        let (live_mode, live_tun) = {
+            let engine = self.engine.as_mut().expect("engine was checked above");
+            (
+                engine.runtime.mode().ok(),
+                engine
+                    .runtime
+                    .network_settings()
+                    .ok()
+                    .map(|s| s.tun_enabled),
+            )
+        };
+        if let Some(tun_enabled) = live_tun {
+            self.profiles.preserve_runtime_tun(tun_enabled);
+        }
+        let engine = self.engine.as_mut().expect("engine was checked above");
+        let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
+        let credentials = RuntimeCredentials {
+            controller: self.config.controller,
+            secret: self.config.secret.clone(),
+        };
+        ConfigCommandHandler::with_runtime_credentials(&mut self.profiles, &mut core, credentials)
+            .update_profile_merge_config_with_enabled(id, yaml, enabled_override, now)
+            .map_err(|error| error.cause)?;
+        if let Some(mode) = live_mode {
+            let restore_err = {
+                let engine = self.engine.as_mut().expect("engine was checked above");
+                if engine.runtime.mode().ok() != Some(mode) {
+                    engine.runtime.set_mode(mode).err()
+                } else {
+                    None
+                }
+            };
+            if let Some(error) = restore_err {
+                self.log_app(
+                    "warning",
+                    format!("规则重载后恢复运行模式失败: {}", error.message),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_profile_merge_enabled(
+        &mut self,
+        id: &ProfileId,
+        enabled: bool,
+        now: i64,
+    ) -> Result<(), AppError> {
+        if self.engine.is_none() {
+            let previous = self.profiles.profile_merge_enabled_override(id);
+            self.profiles.set_profile_merge_enabled(id, enabled)?;
+            if let Err(error) = self.validate_offline_yaml(id, &self.profiles.yaml(id)?) {
+                let _ = self
+                    .profiles
+                    .set_profile_merge_enabled_override(id, previous);
+                return Err(error);
+            }
+            return Ok(());
+        }
+        use crate::application::RuntimeControl as _;
+        let (live_mode, live_tun) = {
+            let engine = self.engine.as_mut().expect("engine was checked above");
+            (
+                engine.runtime.mode().ok(),
+                engine
+                    .runtime
+                    .network_settings()
+                    .ok()
+                    .map(|s| s.tun_enabled),
+            )
+        };
+        if let Some(tun_enabled) = live_tun {
+            self.profiles.preserve_runtime_tun(tun_enabled);
+        }
+        let engine = self.engine.as_mut().expect("engine was checked above");
+        let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
+        let credentials = RuntimeCredentials {
+            controller: self.config.controller,
+            secret: self.config.secret.clone(),
+        };
+        ConfigCommandHandler::with_runtime_credentials(&mut self.profiles, &mut core, credentials)
+            .set_profile_merge_enabled(id, enabled, now)
             .map_err(|error| error.cause)?;
         if let Some(mode) = live_mode {
             let restore_err = {
@@ -2129,7 +2474,7 @@ impl Backend {
             "system_proxy": system_proxy,
             "mihomo_version": mihomo_version,
             "merge_config": {
-                "enabled": !merge.rules.is_empty(),
+                "enabled": self.profiles.global_merge_enabled(),
                 "rule_count": merge.rules.len(),
             },
             "selected_profile": self.profiles.selected().map(|id| id.as_str()),
@@ -2658,6 +3003,7 @@ impl Backend {
                 crate::ipc::protocol::MCP_HTTP_V1.into(),
                 crate::ipc::protocol::TAP_MITM_V1.into(),
                 crate::ipc::protocol::PROFILE_MERGE_V1.into(),
+                crate::ipc::protocol::MERGE_TOGGLE_V1.into(),
                 crate::ipc::protocol::TAP_OFFLINE_RULES_V1.into(),
                 crate::script::CAPABILITY.into(),
                 crate::optimization::CAPABILITY.into(),
@@ -2681,6 +3027,7 @@ impl Backend {
                 .selected()
                 .and_then(|id| self.profiles.script(Some(id)).ok())
                 .map(|script| script.active.is_some()),
+            global_merge_enabled: Some(self.profiles.global_merge_enabled()),
             active_profile_merge_enabled: self
                 .profiles
                 .selected()
@@ -5939,6 +6286,7 @@ mod tests {
             AppCommandOutput::PinnedRule {
                 rule: "DOMAIN-SUFFIX,github.com,DIRECT".into(),
                 profile_id: Some(id.clone()),
+                enabled: Some(true),
             }
         );
         assert!(
@@ -6027,6 +6375,7 @@ mod tests {
             AppCommandOutput::PinnedRule {
                 rule: "DOMAIN,cross.example.com,PROXY".into(),
                 profile_id: Some(id.clone()),
+                enabled: Some(true),
             }
         );
         let active_merged: serde_yaml::Value =
@@ -6108,6 +6457,7 @@ mod tests {
             AppCommandOutput::PinnedRule {
                 rule: "DOMAIN,shadowed.example.com,DIRECT".into(),
                 profile_id: Some(id.clone()),
+                enabled: Some(true),
             }
         );
         assert!(
@@ -6632,6 +6982,96 @@ mod tests {
             snapshot.recent_logs.last().unwrap().payload,
             format!("log-entry-{}", total - 1)
         );
+
+        let _ = fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn pin_undo_restores_disabled_non_empty_profile_merge_and_global_toggle_is_consistent() {
+        let (mut backend, data_dir) = test_backend("pin-undo-disabled-merge");
+        backend.config.binary = test_validator_binary(&data_dir, true);
+        let id = ProfileId::parse("daily").unwrap();
+        backend
+            .execute_profile(AppCommand::ImportProfile {
+                id: id.clone(),
+                name: "Daily".into(),
+                yaml: "mixed-port: 7897\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,PROXY\n".into(),
+                source: ProfileSource::Local,
+                update_policy: UpdatePolicy::Manual,
+            })
+            .unwrap();
+        backend.profiles.select(&id).unwrap();
+        backend
+            .profiles
+            .set_profile_merge_yaml(
+                &id,
+                "prepend-rules:\n  - DOMAIN,kept-disabled.example,DIRECT\n",
+            )
+            .unwrap();
+        backend
+            .profiles
+            .set_profile_merge_enabled(&id, false)
+            .unwrap();
+
+        // Pin auto-enables Profile Merge; Undo restores both non-empty YAML and explicit Off override.
+        let pinned = backend
+            .execute_profile(AppCommand::PinConnectionRule {
+                request: crate::domain::PinRuleRequest {
+                    match_kind: crate::domain::PinMatchKind::Domain,
+                    pattern: "pinned.example".into(),
+                    target: "DIRECT".into(),
+                },
+            })
+            .unwrap();
+        assert_eq!(
+            pinned.output,
+            AppCommandOutput::PinnedRule {
+                rule: "DOMAIN,pinned.example,DIRECT".into(),
+                profile_id: Some(id.clone()),
+                enabled: Some(true),
+            }
+        );
+        assert!(backend.profiles.profile_merge_enabled(&id));
+
+        backend
+            .execute_profile(AppCommand::UndoLastPinnedRule)
+            .unwrap();
+        assert!(!backend.profiles.profile_merge_enabled(&id));
+        assert_eq!(
+            backend.profiles.profile_merge_enabled_override(&id),
+            Some(false)
+        );
+        assert!(
+            backend
+                .profiles
+                .profile_merge_yaml(&id)
+                .unwrap()
+                .contains("kept-disabled.example")
+        );
+
+        // GetProfileMergeConfig & GetMergeConfig report authoritative enabled state.
+        let loaded_profile = backend
+            .execute_profile(AppCommand::GetProfileMergeConfig { id: id.clone() })
+            .unwrap();
+        assert!(matches!(
+            loaded_profile.output,
+            AppCommandOutput::ProfileMergeConfigYaml {
+                enabled: Some(false),
+                ..
+            }
+        ));
+
+        backend
+            .execute_profile(AppCommand::SetMergeEnabled { enabled: false })
+            .unwrap();
+        let loaded_global = backend.execute_profile(AppCommand::GetMergeConfig).unwrap();
+        assert!(matches!(
+            loaded_global.output,
+            AppCommandOutput::MergeConfigYaml {
+                enabled: Some(false),
+                ..
+            }
+        ));
 
         let _ = fs::remove_dir_all(data_dir);
     }

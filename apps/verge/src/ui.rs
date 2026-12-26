@@ -382,10 +382,15 @@ pub enum UiAction {
     SaveMergeConfig {
         yaml: String,
     },
+    SetMergeEnabled(bool),
     LoadProfileMergeConfig(ProfileId),
     SaveProfileMergeConfig {
         id: ProfileId,
         yaml: String,
+    },
+    SetProfileMergeEnabled {
+        id: ProfileId,
+        enabled: bool,
     },
     PreviewProfileMergeConfig {
         id: ProfileId,
@@ -665,6 +670,9 @@ impl UiAction {
                 UiRequest::Profile(AppCommand::UpdateMergeConfig { yaml }),
                 UiRequest::Profile(AppCommand::GetMergeConfig),
             ],
+            Self::SetMergeEnabled(enabled) => {
+                vec![UiRequest::Profile(AppCommand::SetMergeEnabled { enabled })]
+            }
             Self::LoadProfileMergeConfig(id) => {
                 vec![UiRequest::Profile(AppCommand::GetProfileMergeConfig { id })]
             }
@@ -675,6 +683,12 @@ impl UiAction {
                 }),
                 UiRequest::Profile(AppCommand::GetProfileMergeConfig { id }),
             ],
+            Self::SetProfileMergeEnabled { id, enabled } => {
+                vec![UiRequest::Profile(AppCommand::SetProfileMergeEnabled {
+                    id,
+                    enabled,
+                })]
+            }
             Self::PreviewProfileMergeConfig { id, yaml } => {
                 vec![UiRequest::Profile(AppCommand::PreviewProfileMergeConfig {
                     id,
@@ -831,7 +845,7 @@ pub struct UiState {
     pub profile_yaml: Option<(ProfileId, String)>,
     /// 全局 Merge 配置的 YAML 文本(供编辑)。
     pub merge_yaml: Option<String>,
-    /// 全局 Merge 配置是否已加载并包含生效规则（`None` 表示尚未加载）。
+    /// 全局 Merge 配置是否已加载并处于启用状态（`None` 表示尚未加载）。
     pub merge_config_enabled: Option<bool>,
     /// 各配置专属覆写（Profile Merge）的启用状态缓存。
     pub profile_merge_enabled: HashMap<ProfileId, bool>,
@@ -970,6 +984,12 @@ impl UiState {
 
     pub fn profile_merge_enabled(&self, id: &ProfileId) -> Option<bool> {
         self.profile_merge_enabled.get(id).copied()
+    }
+
+    pub fn supports_merge_toggle(&self) -> bool {
+        self.daemon_capabilities
+            .iter()
+            .any(|cap| cap == crate::ipc::protocol::MERGE_TOGGLE_V1)
     }
 
     pub fn has_pending_refresh(&self, request: &UiRequest) -> bool {
@@ -1374,14 +1394,23 @@ impl UiState {
                 self.profile_yaml = Some((id, yaml));
             }
             AppCommandOutput::ProfileScript(_) | AppCommandOutput::ScriptPreview(_) => {}
-            AppCommandOutput::MergeConfigYaml { yaml } => {
-                self.merge_config_enabled = crate::config::parse_merge_yaml(&yaml)
-                    .ok()
-                    .map(|config| !config.rules.is_empty());
+            AppCommandOutput::MergeConfigYaml { yaml, enabled } => {
+                if let Some(enabled) = enabled {
+                    self.merge_config_enabled = Some(enabled);
+                } else if !self.supports_merge_toggle() || self.merge_config_enabled.is_none() {
+                    self.merge_config_enabled = crate::config::parse_merge_yaml(&yaml)
+                        .ok()
+                        .map(|config| !config.rules.is_empty());
+                }
                 self.merge_yaml = Some(yaml);
             }
-            AppCommandOutput::ProfileMergeConfigYaml { id, yaml } => {
-                if let Ok(config) = crate::config::parse_merge_yaml(&yaml) {
+            AppCommandOutput::ProfileMergeConfigYaml { id, yaml, enabled } => {
+                if let Some(enabled) = enabled {
+                    self.profile_merge_enabled.insert(id.clone(), enabled);
+                } else if (!self.supports_merge_toggle()
+                    || !self.profile_merge_enabled.contains_key(&id))
+                    && let Ok(config) = crate::config::parse_merge_yaml(&yaml)
+                {
                     self.profile_merge_enabled
                         .insert(id.clone(), !config.rules.is_empty());
                 }
@@ -1392,9 +1421,14 @@ impl UiState {
                 self.merged_yaml = Some((id, yaml));
             }
             AppCommandOutput::RuntimeConfigYaml(_) => {}
-            AppCommandOutput::PinnedRule { rule, profile_id } => {
+            AppCommandOutput::PinnedRule {
+                rule,
+                profile_id,
+                enabled,
+            } => {
                 if let Some(pid) = profile_id {
-                    self.profile_merge_enabled.insert(pid.clone(), true);
+                    self.profile_merge_enabled
+                        .insert(pid.clone(), enabled.unwrap_or(true));
                     self.profile_merge_externally_changed.insert(pid.clone());
                     if self.selected_profile.as_ref() == Some(&pid) {
                         self.last_pinned_rule = Some(rule);
@@ -1431,18 +1465,35 @@ impl UiState {
                     self.clear_all_delay_caches();
                 } else if matches!(
                     request,
-                    AppCommand::UpdateMergeConfig { .. } | AppCommand::SetProfileScript { .. }
+                    AppCommand::UpdateMergeConfig { .. }
+                        | AppCommand::SetMergeEnabled { .. }
+                        | AppCommand::SetProfileScript { .. }
                 ) || matches!(
                     request,
                     AppCommand::UpdateProfileYaml { id, .. }
                         | AppCommand::UpdateProfileMergeConfig { id, .. }
+                        | AppCommand::SetProfileMergeEnabled { id, .. }
                         | AppCommand::UpdateRemoteProfile { id, .. }
                         if self.selected_profile.as_ref() == Some(id)
                 ) {
                     self.clear_all_delay_caches();
                 }
+                if let AppCommand::SetMergeEnabled { enabled } = request {
+                    self.merge_config_enabled = Some(*enabled);
+                }
+                if let AppCommand::SetProfileMergeEnabled { id, enabled } = request {
+                    self.profile_merge_enabled.insert(id.clone(), *enabled);
+                }
+                if let AppCommand::UpdateMergeConfig { yaml } = request
+                    && !self.supports_merge_toggle()
+                    && let Ok(config) = crate::config::parse_merge_yaml(yaml)
+                {
+                    self.merge_config_enabled = Some(!config.rules.is_empty());
+                }
                 if let AppCommand::UpdateProfileMergeConfig { id, yaml } = request {
-                    if let Ok(config) = crate::config::parse_merge_yaml(yaml) {
+                    if !self.supports_merge_toggle()
+                        && let Ok(config) = crate::config::parse_merge_yaml(yaml)
+                    {
                         self.profile_merge_enabled
                             .insert(id.clone(), !config.rules.is_empty());
                     }
@@ -1891,7 +1942,9 @@ fn request_key(request: &UiRequest) -> &'static str {
             | AppCommand::SelectProfile { .. }
             | AppCommand::UpdateProfileYaml { .. }
             | AppCommand::UpdateMergeConfig { .. }
+            | AppCommand::SetMergeEnabled { .. }
             | AppCommand::UpdateProfileMergeConfig { .. }
+            | AppCommand::SetProfileMergeEnabled { .. }
             | AppCommand::PinConnectionRule { .. }
             | AppCommand::UndoLastPinnedRule
             | AppCommand::UpdateRemoteProfile { .. }
@@ -2600,6 +2653,7 @@ mod tests {
             AppCommandResult {
                 output: AppCommandOutput::MergeConfigYaml {
                     yaml: "rules: []\n".into(),
+                    enabled: None,
                 },
                 summary: "loaded".into(),
             },
@@ -2640,6 +2694,7 @@ mod tests {
                 output: AppCommandOutput::PinnedRule {
                     rule: "DOMAIN,a.example.com,DIRECT".into(),
                     profile_id: Some(prof_a.clone()),
+                    enabled: Some(true),
                 },
                 summary: "Pinned".into(),
             },
@@ -2663,6 +2718,7 @@ mod tests {
                 output: AppCommandOutput::PinnedRule {
                     rule: "DOMAIN,a2.example.com,DIRECT".into(),
                     profile_id: Some(prof_a.clone()),
+                    enabled: Some(true),
                 },
                 summary: "Pinned".into(),
             },
@@ -2682,6 +2738,107 @@ mod tests {
         assert_eq!(state.profile_merge_enabled(&prof_a), None);
         assert_eq!(state.profile_merge_enabled(&prof_b), Some(false));
         assert_eq!(state.last_pinned_rule, None);
+    }
+
+    #[test]
+    fn authoritative_merge_enabled_survives_non_empty_save_and_undo_after_reconnect() {
+        let mut state = UiState::default();
+        let prof_a = ProfileId::parse("prof_a").unwrap();
+        state
+            .daemon_capabilities
+            .push(crate::ipc::protocol::MERGE_TOGGLE_V1.into());
+        // Simulated reconnect snapshot: both Global Merge and Profile Merge are explicitly Off.
+        state.merge_config_enabled = Some(false);
+        state.profile_merge_enabled.insert(prof_a.clone(), false);
+
+        // Saving a non-empty Global Merge draft must NOT flip the switch to On via YAML inference.
+        let non_empty = "prepend-rules:\n  - DOMAIN,keep-off.example,DIRECT\n".to_owned();
+        state.apply_profile(
+            &AppCommand::UpdateMergeConfig {
+                yaml: non_empty.clone(),
+            },
+            AppCommandResult {
+                output: AppCommandOutput::None,
+                summary: "saved".into(),
+            },
+        );
+        assert_eq!(state.merge_config_enabled, Some(false));
+        state.apply_profile(
+            &AppCommand::GetMergeConfig,
+            AppCommandResult {
+                output: AppCommandOutput::MergeConfigYaml {
+                    yaml: non_empty.clone(),
+                    enabled: Some(false),
+                },
+                summary: "loaded".into(),
+            },
+        );
+        assert_eq!(state.merge_config_enabled, Some(false));
+
+        // Saving a non-empty Profile Merge draft while Off also stays Off.
+        state.apply_profile(
+            &AppCommand::UpdateProfileMergeConfig {
+                id: prof_a.clone(),
+                yaml: non_empty.clone(),
+            },
+            AppCommandResult {
+                output: AppCommandOutput::None,
+                summary: "saved".into(),
+            },
+        );
+        assert_eq!(state.profile_merge_enabled(&prof_a), Some(false));
+        state.apply_profile(
+            &AppCommand::GetProfileMergeConfig { id: prof_a.clone() },
+            AppCommandResult {
+                output: AppCommandOutput::ProfileMergeConfigYaml {
+                    id: prof_a.clone(),
+                    yaml: non_empty.clone(),
+                    enabled: Some(false),
+                },
+                summary: "loaded".into(),
+            },
+        );
+        assert_eq!(state.profile_merge_enabled(&prof_a), Some(false));
+
+        // Undoing a pin over a previously-disabled non-empty draft restores Off when refreshed.
+        state.selected_profile = Some(prof_a.clone());
+        state.apply_profile(
+            &AppCommand::PinConnectionRule {
+                request: crate::domain::PinRuleRequest {
+                    match_kind: crate::domain::PinMatchKind::Domain,
+                    pattern: "pin.example".into(),
+                    target: "DIRECT".into(),
+                },
+            },
+            AppCommandResult {
+                output: AppCommandOutput::PinnedRule {
+                    rule: "DOMAIN,pin.example,DIRECT".into(),
+                    profile_id: Some(prof_a.clone()),
+                    enabled: Some(true),
+                },
+                summary: "Pinned".into(),
+            },
+        );
+        assert_eq!(state.profile_merge_enabled(&prof_a), Some(true));
+        state.apply_profile(
+            &AppCommand::UndoLastPinnedRule,
+            AppCommandResult {
+                output: AppCommandOutput::None,
+                summary: "Undone".into(),
+            },
+        );
+        state.apply_profile(
+            &AppCommand::GetProfileMergeConfig { id: prof_a.clone() },
+            AppCommandResult {
+                output: AppCommandOutput::ProfileMergeConfigYaml {
+                    id: prof_a.clone(),
+                    yaml: non_empty,
+                    enabled: Some(false),
+                },
+                summary: "loaded".into(),
+            },
+        );
+        assert_eq!(state.profile_merge_enabled(&prof_a), Some(false));
     }
 
     #[test]

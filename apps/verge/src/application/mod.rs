@@ -1264,9 +1264,28 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
 
     /// 更新全局 Merge 配置。存在激活配置时,与 UpdateProfileYaml 走相同的
     /// 候选校验/应用路径;校验或健康检查失败时恢复上一份 merge 配置。
-    pub fn update_merge_config(&mut self, yaml: &str, _now: i64) -> Result<(), CommandFailure> {
+    pub fn update_merge_config(&mut self, yaml: &str, now: i64) -> Result<(), CommandFailure> {
+        let keep_override = self.profiles.global_merge_enabled_override();
+        self.update_merge_config_with_enabled(yaml, keep_override, now)
+    }
+
+    /// 原子更新全局 Merge YAML 及清单中的启用覆盖标记；校验、重载或健康检查失败时，
+    /// 在重新生成并重载 Mihomo 运行配置之前同时恢复先前的 YAML 与启用覆盖标记。
+    pub fn update_merge_config_with_enabled(
+        &mut self,
+        yaml: &str,
+        enabled_override: Option<bool>,
+        _now: i64,
+    ) -> Result<(), CommandFailure> {
         let previous_yaml = self.profiles.merge_yaml().map_err(no_recovery)?;
+        let previous_override = self.profiles.global_merge_enabled_override();
+        let override_changed = enabled_override != previous_override;
         self.profiles.set_merge_yaml(yaml).map_err(no_recovery)?;
+        if override_changed
+            && let Err(cause) = self.profiles.set_merge_enabled_override(enabled_override)
+        {
+            return Err(self.restore_merge(cause, &previous_yaml, previous_override, false));
+        }
         // 先对所有配置做纯函数合并,尽早暴露类型冲突,不依赖内核是否运行。
         let merged = self
             .profiles
@@ -1275,15 +1294,19 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
             .map(|profile| self.profiles.merged_yaml(&profile.id).map(|_| ()))
             .collect::<Result<Vec<_>, _>>();
         if let Err(cause) = merged {
-            return Err(self.restore_merge(cause, &previous_yaml));
+            return Err(self.restore_merge(
+                cause,
+                &previous_yaml,
+                previous_override,
+                override_changed,
+            ));
         }
         let Some(selected) = self.profiles.selected().cloned() else {
             return Ok(());
         };
-        let source = self
-            .profiles
-            .yaml(&selected)
-            .map_err(|cause| self.restore_merge(cause, &previous_yaml))?;
+        let source = self.profiles.yaml(&selected).map_err(|cause| {
+            self.restore_merge(cause, &previous_yaml, previous_override, override_changed)
+        })?;
         let candidate = match &self.runtime_credentials {
             Some(credentials) => self.profiles.prepare_runtime_candidate(
                 &selected,
@@ -1293,18 +1316,37 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
             ),
             None => self.profiles.prepare_merge_candidate(&selected),
         }
-        .map_err(|cause| self.restore_merge(cause, &previous_yaml))?;
+        .map_err(|cause| {
+            self.restore_merge(cause, &previous_yaml, previous_override, override_changed)
+        })?;
         if let Err(cause) = self.core.validate_candidate(candidate.path()) {
-            return Err(self.restore_merge(cause, &previous_yaml));
+            return Err(self.restore_merge(
+                cause,
+                &previous_yaml,
+                previous_override,
+                override_changed,
+            ));
         }
-        let active_path = self
-            .active_path(&selected)
-            .map_err(|cause| self.restore_merge(cause, &previous_yaml))?;
+        let active_path = self.active_path(&selected).map_err(|cause| {
+            self.restore_merge(cause, &previous_yaml, previous_override, override_changed)
+        })?;
         if let Err(cause) = self.core.apply_config(&active_path) {
-            return Err(self.recover_merge(cause, &selected, &previous_yaml));
+            return Err(self.recover_merge(
+                cause,
+                &selected,
+                &previous_yaml,
+                previous_override,
+                override_changed,
+            ));
         }
         if let Err(cause) = self.core.health() {
-            return Err(self.recover_merge(cause, &selected, &previous_yaml));
+            return Err(self.recover_merge(
+                cause,
+                &selected,
+                &previous_yaml,
+                previous_override,
+                override_changed,
+            ));
         }
         Ok(())
     }
@@ -1328,7 +1370,12 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         let check =
             verify_profile_merge_pin_precedence(self.profiles, &selected, &next_yaml, &rule)
                 .map_err(no_recovery)?;
-        self.update_profile_merge_config(&selected, &next_yaml, now)?;
+        let next_override = if self.profiles.profile_merge_enabled(&selected) {
+            self.profiles.profile_merge_enabled_override(&selected)
+        } else {
+            Some(true)
+        };
+        self.update_profile_merge_config_with_enabled(&selected, &next_yaml, next_override, now)?;
         Ok((
             selected,
             rule,
@@ -1344,16 +1391,49 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         &mut self,
         id: &ProfileId,
         yaml: &str,
+        now: i64,
+    ) -> Result<(), CommandFailure> {
+        let keep_override = self.profiles.profile_merge_enabled_override(id);
+        self.update_profile_merge_config_with_enabled(id, yaml, keep_override, now)
+    }
+
+    /// 原子更新单个配置的专属覆写 YAML 及启用覆盖标记；校验、重载或健康检查失败时，
+    /// 在重新生成并重载 Mihomo 运行配置之前同时恢复先前的 YAML 与启用覆盖标记。
+    pub fn update_profile_merge_config_with_enabled(
+        &mut self,
+        id: &ProfileId,
+        yaml: &str,
+        enabled_override: Option<bool>,
         _now: i64,
     ) -> Result<(), CommandFailure> {
         let previous_yaml = self.profiles.profile_merge_yaml(id).map_err(no_recovery)?;
+        let previous_override = self.profiles.profile_merge_enabled_override(id);
+        let override_changed = enabled_override != previous_override;
         self.profiles
             .set_profile_merge_yaml(id, yaml)
             .map_err(no_recovery)?;
-        let source = self
-            .profiles
-            .yaml(id)
-            .map_err(|cause| self.restore_profile_merge(cause, id, &previous_yaml))?;
+        if override_changed
+            && let Err(cause) = self
+                .profiles
+                .set_profile_merge_enabled_override(id, enabled_override)
+        {
+            return Err(self.restore_profile_merge(
+                cause,
+                id,
+                &previous_yaml,
+                previous_override,
+                false,
+            ));
+        }
+        let source = self.profiles.yaml(id).map_err(|cause| {
+            self.restore_profile_merge(
+                cause,
+                id,
+                &previous_yaml,
+                previous_override,
+                override_changed,
+            )
+        })?;
         let candidate = match &self.runtime_credentials {
             Some(credentials) => self.profiles.prepare_runtime_candidate(
                 id,
@@ -1363,21 +1443,53 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
             ),
             None => self.profiles.prepare_merge_candidate(id),
         }
-        .map_err(|cause| self.restore_profile_merge(cause, id, &previous_yaml))?;
+        .map_err(|cause| {
+            self.restore_profile_merge(
+                cause,
+                id,
+                &previous_yaml,
+                previous_override,
+                override_changed,
+            )
+        })?;
         if let Err(cause) = self.core.validate_candidate(candidate.path()) {
-            return Err(self.restore_profile_merge(cause, id, &previous_yaml));
+            return Err(self.restore_profile_merge(
+                cause,
+                id,
+                &previous_yaml,
+                previous_override,
+                override_changed,
+            ));
         }
         if self.profiles.selected() != Some(id) {
             return Ok(());
         }
-        let active_path = self
-            .active_path(id)
-            .map_err(|cause| self.restore_profile_merge(cause, id, &previous_yaml))?;
+        let active_path = self.active_path(id).map_err(|cause| {
+            self.restore_profile_merge(
+                cause,
+                id,
+                &previous_yaml,
+                previous_override,
+                override_changed,
+            )
+        })?;
         if let Err(cause) = self.core.apply_config(&active_path) {
-            return Err(self.recover_profile_merge(cause, id, &previous_yaml));
+            return Err(self.recover_profile_merge(
+                cause,
+                id,
+                &previous_yaml,
+                previous_override,
+                override_changed,
+            ));
         }
         if let Err(cause) = self.core.health() {
-            return Err(self.recover_profile_merge(cause, id, &previous_yaml));
+            return Err(self.recover_profile_merge(
+                cause,
+                id,
+                &previous_yaml,
+                previous_override,
+                override_changed,
+            ));
         }
         Ok(())
     }
@@ -1387,10 +1499,19 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         cause: AppError,
         id: &ProfileId,
         previous_yaml: &str,
+        previous_override: Option<bool>,
+        override_changed: bool,
     ) -> CommandFailure {
-        let recovery = self
-            .profiles
-            .set_profile_merge_yaml(id, previous_yaml)
+        let mut res = self.profiles.set_profile_merge_yaml(id, previous_yaml);
+        if override_changed {
+            let override_res = self
+                .profiles
+                .set_profile_merge_enabled_override(id, previous_override);
+            if res.is_ok() {
+                res = override_res;
+            }
+        }
+        let recovery = res
             .map(|()| RecoveryStatus::Restored)
             .unwrap_or_else(|error| RecoveryStatus::Failed { error });
         CommandFailure { cause, recovery }
@@ -1401,10 +1522,21 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         cause: AppError,
         selected: &ProfileId,
         previous_yaml: &str,
+        previous_override: Option<bool>,
+        override_changed: bool,
     ) -> CommandFailure {
-        let recovery = self
+        let mut restore = self
             .profiles
-            .set_profile_merge_yaml(selected, previous_yaml)
+            .set_profile_merge_yaml(selected, previous_yaml);
+        if override_changed {
+            let override_res = self
+                .profiles
+                .set_profile_merge_enabled_override(selected, previous_override);
+            if restore.is_ok() {
+                restore = override_res;
+            }
+        }
+        let recovery = restore
             .and_then(|()| {
                 let path = self.active_path(selected)?;
                 self.core.apply_config(&path)?;
@@ -1415,26 +1547,195 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         CommandFailure { cause, recovery }
     }
 
-    /// 内核尚未应用新配置时的回退:只恢复上一份 merge 配置。
-    fn restore_merge(&mut self, cause: AppError, previous_yaml: &str) -> CommandFailure {
-        let recovery = self
-            .profiles
-            .set_merge_yaml(previous_yaml)
+    /// 内核尚未应用新配置时的回退:同时恢复上一份 merge 配置与启用覆盖标记。
+    fn restore_merge(
+        &mut self,
+        cause: AppError,
+        previous_yaml: &str,
+        previous_override: Option<bool>,
+        override_changed: bool,
+    ) -> CommandFailure {
+        let mut res = self.profiles.set_merge_yaml(previous_yaml);
+        if override_changed {
+            let override_res = self.profiles.set_merge_enabled_override(previous_override);
+            if res.is_ok() {
+                res = override_res;
+            }
+        }
+        let recovery = res
             .map(|()| RecoveryStatus::Restored)
             .unwrap_or_else(|error| RecoveryStatus::Failed { error });
         CommandFailure { cause, recovery }
     }
 
-    /// 新配置已应用但健康检查失败时的回退:恢复 merge 配置并重新应用旧运行配置。
+    /// 新配置已应用但健康检查失败时的回退:先恢复 merge 配置与启用覆盖标记,再重新应用旧运行配置。
     fn recover_merge(
         &mut self,
         cause: AppError,
         selected: &ProfileId,
         previous_yaml: &str,
+        previous_override: Option<bool>,
+        override_changed: bool,
+    ) -> CommandFailure {
+        let mut restore = self.profiles.set_merge_yaml(previous_yaml);
+        if override_changed {
+            let override_res = self.profiles.set_merge_enabled_override(previous_override);
+            if restore.is_ok() {
+                restore = override_res;
+            }
+        }
+        let recovery = restore
+            .and_then(|()| {
+                let path = self.active_path(selected)?;
+                self.core.apply_config(&path)?;
+                self.core.health()
+            })
+            .map(|()| RecoveryStatus::Restored)
+            .unwrap_or_else(|error| RecoveryStatus::Failed { error });
+        CommandFailure { cause, recovery }
+    }
+
+    /// 独立切换全局覆写（Global Merge）启用状态；存在激活配置时校验并热重载，失败自动回滚。
+    pub fn set_merge_enabled(&mut self, enabled: bool, _now: i64) -> Result<(), CommandFailure> {
+        let previous = self.profiles.global_merge_enabled_override();
+        self.profiles
+            .set_merge_enabled(enabled)
+            .map_err(no_recovery)?;
+        let merged = self
+            .profiles
+            .list()
+            .iter()
+            .map(|profile| self.profiles.merged_yaml(&profile.id).map(|_| ()))
+            .collect::<Result<Vec<_>, _>>();
+        if let Err(cause) = merged {
+            return Err(self.restore_merge_enabled(cause, previous));
+        }
+        let Some(selected) = self.profiles.selected().cloned() else {
+            return Ok(());
+        };
+        let source = self
+            .profiles
+            .yaml(&selected)
+            .map_err(|cause| self.restore_merge_enabled(cause, previous))?;
+        let candidate = match &self.runtime_credentials {
+            Some(credentials) => self.profiles.prepare_runtime_candidate(
+                &selected,
+                &source,
+                credentials.controller,
+                &credentials.secret,
+            ),
+            None => self.profiles.prepare_merge_candidate(&selected),
+        }
+        .map_err(|cause| self.restore_merge_enabled(cause, previous))?;
+        if let Err(cause) = self.core.validate_candidate(candidate.path()) {
+            return Err(self.restore_merge_enabled(cause, previous));
+        }
+        let active_path = self
+            .active_path(&selected)
+            .map_err(|cause| self.restore_merge_enabled(cause, previous))?;
+        if let Err(cause) = self.core.apply_config(&active_path) {
+            return Err(self.recover_merge_enabled(cause, &selected, previous));
+        }
+        if let Err(cause) = self.core.health() {
+            return Err(self.recover_merge_enabled(cause, &selected, previous));
+        }
+        Ok(())
+    }
+
+    fn restore_merge_enabled(&mut self, cause: AppError, previous: Option<bool>) -> CommandFailure {
+        let recovery = self
+            .profiles
+            .set_merge_enabled_override(previous)
+            .map(|()| RecoveryStatus::Restored)
+            .unwrap_or_else(|error| RecoveryStatus::Failed { error });
+        CommandFailure { cause, recovery }
+    }
+
+    fn recover_merge_enabled(
+        &mut self,
+        cause: AppError,
+        selected: &ProfileId,
+        previous: Option<bool>,
     ) -> CommandFailure {
         let recovery = self
             .profiles
-            .set_merge_yaml(previous_yaml)
+            .set_merge_enabled_override(previous)
+            .and_then(|()| {
+                let path = self.active_path(selected)?;
+                self.core.apply_config(&path)?;
+                self.core.health()
+            })
+            .map(|()| RecoveryStatus::Restored)
+            .unwrap_or_else(|error| RecoveryStatus::Failed { error });
+        CommandFailure { cause, recovery }
+    }
+
+    /// 独立切换单个配置专属覆写（Profile Merge）启用状态；校验并在激活时热重载，失败自动回滚。
+    pub fn set_profile_merge_enabled(
+        &mut self,
+        id: &ProfileId,
+        enabled: bool,
+        _now: i64,
+    ) -> Result<(), CommandFailure> {
+        let previous = self.profiles.profile_merge_enabled_override(id);
+        self.profiles
+            .set_profile_merge_enabled(id, enabled)
+            .map_err(no_recovery)?;
+        let source = self
+            .profiles
+            .yaml(id)
+            .map_err(|cause| self.restore_profile_merge_enabled(cause, id, previous))?;
+        let candidate = match &self.runtime_credentials {
+            Some(credentials) => self.profiles.prepare_runtime_candidate(
+                id,
+                &source,
+                credentials.controller,
+                &credentials.secret,
+            ),
+            None => self.profiles.prepare_merge_candidate(id),
+        }
+        .map_err(|cause| self.restore_profile_merge_enabled(cause, id, previous))?;
+        if let Err(cause) = self.core.validate_candidate(candidate.path()) {
+            return Err(self.restore_profile_merge_enabled(cause, id, previous));
+        }
+        if self.profiles.selected() != Some(id) {
+            return Ok(());
+        }
+        let active_path = self
+            .active_path(id)
+            .map_err(|cause| self.restore_profile_merge_enabled(cause, id, previous))?;
+        if let Err(cause) = self.core.apply_config(&active_path) {
+            return Err(self.recover_profile_merge_enabled(cause, id, previous));
+        }
+        if let Err(cause) = self.core.health() {
+            return Err(self.recover_profile_merge_enabled(cause, id, previous));
+        }
+        Ok(())
+    }
+
+    fn restore_profile_merge_enabled(
+        &mut self,
+        cause: AppError,
+        id: &ProfileId,
+        previous: Option<bool>,
+    ) -> CommandFailure {
+        let recovery = self
+            .profiles
+            .set_profile_merge_enabled_override(id, previous)
+            .map(|()| RecoveryStatus::Restored)
+            .unwrap_or_else(|error| RecoveryStatus::Failed { error });
+        CommandFailure { cause, recovery }
+    }
+
+    fn recover_profile_merge_enabled(
+        &mut self,
+        cause: AppError,
+        selected: &ProfileId,
+        previous: Option<bool>,
+    ) -> CommandFailure {
+        let recovery = self
+            .profiles
+            .set_profile_merge_enabled_override(selected, previous)
             .and_then(|()| {
                 let path = self.active_path(selected)?;
                 self.core.apply_config(&path)?;
@@ -2427,9 +2728,11 @@ impl<'a, C: CoreControl> ProfileCommandHandler<'a, C> {
             }
             AppCommand::GetMergeConfig => AppCommandOutput::MergeConfigYaml {
                 yaml: self.profiles.merge_yaml().map_err(no_recovery)?,
+                enabled: Some(self.profiles.global_merge_enabled()),
             },
             AppCommand::GetProfileMergeConfig { id } => AppCommandOutput::ProfileMergeConfigYaml {
                 yaml: self.profiles.profile_merge_yaml(&id).map_err(no_recovery)?,
+                enabled: Some(self.profiles.profile_merge_enabled(&id)),
                 id,
             },
             AppCommand::PreviewMergeConfig { id, yaml } => AppCommandOutput::MergedProfileYaml {
@@ -2497,8 +2800,16 @@ impl<'a, C: CoreControl> ProfileCommandHandler<'a, C> {
                 self.config().update_merge_config(&yaml, now)?;
                 AppCommandOutput::None
             }
+            AppCommand::SetMergeEnabled { enabled } => {
+                self.config().set_merge_enabled(enabled, now)?;
+                AppCommandOutput::None
+            }
             AppCommand::UpdateProfileMergeConfig { id, yaml } => {
                 self.config().update_profile_merge_config(&id, &yaml, now)?;
+                AppCommandOutput::None
+            }
+            AppCommand::SetProfileMergeEnabled { id, enabled } => {
+                self.config().set_profile_merge_enabled(&id, enabled, now)?;
                 AppCommandOutput::None
             }
             AppCommand::PinConnectionRule { request } => {
@@ -2512,10 +2823,12 @@ impl<'a, C: CoreControl> ProfileCommandHandler<'a, C> {
                 } else {
                     "Pinned connection rule to active profile merge".into()
                 };
+                let enabled = Some(self.profiles.profile_merge_enabled(&selected));
                 return Ok(AppCommandResult {
                     output: AppCommandOutput::PinnedRule {
                         rule,
                         profile_id: Some(selected),
+                        enabled,
                     },
                     summary,
                 });
@@ -3905,6 +4218,7 @@ mod tests {
             AppCommandOutput::PinnedRule {
                 rule: "DOMAIN,pinned.example.com,狗狗加速.com".into(),
                 profile_id: Some(active_id.clone()),
+                enabled: Some(true),
             }
         );
         assert!(
@@ -3938,6 +4252,157 @@ mod tests {
             compiled["rules"][1].as_str(),
             Some("DOMAIN,pinned.example.com,狗狗加速.com")
         );
+    }
+
+    #[test]
+    fn pin_connection_rule_auto_enables_previously_disabled_profile_merge() {
+        let directory = TestDir::new("pin-auto-enable-profile-merge");
+        let mut store = FileProfileStore::open(&directory.0).unwrap();
+        let active_id = ProfileId::parse("daily").unwrap();
+        store
+            .import(
+                Profile::new(
+                    active_id.clone(),
+                    "Daily",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    100,
+                    None,
+                )
+                .unwrap(),
+                "mode: rule\nrules:\n  - MATCH,DIRECT\n",
+            )
+            .unwrap();
+        store.select(&active_id).unwrap();
+        store
+            .set_profile_merge_yaml(
+                &active_id,
+                "prepend-rules:\n  - DOMAIN,existing.example,DIRECT\n",
+            )
+            .unwrap();
+        store.set_profile_merge_enabled(&active_id, false).unwrap();
+        assert!(!store.profile_merge_enabled(&active_id));
+
+        let mut core = FakeCore::default();
+        ProfileCommandHandler::new(&mut store, &mut core, Some(credentials()))
+            .execute(
+                AppCommand::PinConnectionRule {
+                    request: crate::domain::PinRuleRequest {
+                        match_kind: crate::domain::PinMatchKind::Domain,
+                        pattern: "pinned.example.com".into(),
+                        target: "DIRECT".into(),
+                    },
+                },
+                3_000,
+            )
+            .unwrap();
+
+        assert!(store.profile_merge_enabled(&active_id));
+        let merged = store.merged_yaml(&active_id).unwrap();
+        assert!(merged.contains("DOMAIN,pinned.example.com,DIRECT"));
+        assert!(merged.contains("DOMAIN,existing.example,DIRECT"));
+    }
+
+    #[test]
+    fn pin_and_merge_apply_rollback_restores_enabled_override_before_core_reload() {
+        let directory = TestDir::new("atomic-merge-override-rollback");
+        let mut store = FileProfileStore::open(&directory.0).unwrap();
+        let active_id = ProfileId::parse("daily").unwrap();
+        store
+            .import(
+                Profile::new(
+                    active_id.clone(),
+                    "Daily",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    100,
+                    None,
+                )
+                .unwrap(),
+                "mode: rule\nrules:\n  - MATCH,DIRECT\n",
+            )
+            .unwrap();
+        store.select(&active_id).unwrap();
+        store
+            .set_profile_merge_yaml(
+                &active_id,
+                "prepend-rules:\n  - DOMAIN,disabled-draft.example,DIRECT\n",
+            )
+            .unwrap();
+        store.set_profile_merge_enabled(&active_id, false).unwrap();
+
+        // Fail the first health check so recover_profile_merge runs and reloads Mihomo.
+        let mut core = FakeCore::default();
+        core.health.push_back(Err(AppError::new(
+            ErrorCode::CoreUnavailable,
+            "health boom",
+        )));
+        core.health.push_back(Ok(()));
+        let err =
+            ConfigCommandHandler::with_runtime_credentials(&mut store, &mut core, credentials())
+                .pin_connection_rule(
+                    &crate::domain::PinRuleRequest {
+                        match_kind: crate::domain::PinMatchKind::Domain,
+                        pattern: "pinned.example.com".into(),
+                        target: "DIRECT".into(),
+                    },
+                    3_000,
+                )
+                .unwrap_err();
+        assert_eq!(err.recovery, RecoveryStatus::Restored);
+        assert!(!store.profile_merge_enabled(&active_id));
+        assert_eq!(
+            store.profile_merge_enabled_override(&active_id),
+            Some(false)
+        );
+        assert!(
+            store
+                .profile_merge_yaml(&active_id)
+                .unwrap()
+                .contains("disabled-draft.example")
+        );
+        // The last runtime-config.yaml reloaded into Mihomo during rollback MUST NOT contain
+        // either the failed pinned rule OR the previously disabled draft!
+        assert_eq!(core.applied_yaml.len(), 2);
+        let reloaded_yaml = core.applied_yaml.last().unwrap();
+        assert!(!reloaded_yaml.contains("pinned.example.com"));
+        assert!(!reloaded_yaml.contains("disabled-draft.example"));
+
+        // Same atomic rollback guarantee for Global Merge YAML + enabled override.
+        store
+            .set_merge_yaml("prepend-rules:\n  - DOMAIN,disabled-global.example,DIRECT\n")
+            .unwrap();
+        store.set_merge_enabled(false).unwrap();
+        let mut global_core = FakeCore::default();
+        global_core.health.push_back(Err(AppError::new(
+            ErrorCode::CoreUnavailable,
+            "health boom",
+        )));
+        global_core.health.push_back(Ok(()));
+        let err = ConfigCommandHandler::with_runtime_credentials(
+            &mut store,
+            &mut global_core,
+            credentials(),
+        )
+        .update_merge_config_with_enabled(
+            "prepend-rules:\n  - DOMAIN,new-global.example,DIRECT\n",
+            Some(true),
+            4_000,
+        )
+        .unwrap_err();
+        assert_eq!(err.recovery, RecoveryStatus::Restored);
+        assert!(!store.global_merge_enabled());
+        assert_eq!(store.global_merge_enabled_override(), Some(false));
+        assert!(
+            store
+                .merge_yaml()
+                .unwrap()
+                .contains("disabled-global.example")
+        );
+        assert_eq!(global_core.applied_yaml.len(), 2);
+        let reloaded_global = global_core.applied_yaml.last().unwrap();
+        assert!(!reloaded_global.contains("new-global.example"));
+        assert!(!reloaded_global.contains("disabled-global.example"));
     }
 
     #[test]
@@ -4067,7 +4532,7 @@ mod tests {
         let loaded = handler.execute(AppCommand::GetMergeConfig, 100).unwrap();
         assert!(matches!(
             loaded.output,
-            AppCommandOutput::MergeConfigYaml { ref yaml } if yaml.contains("rules: []")
+            AppCommandOutput::MergeConfigYaml { ref yaml, .. } if yaml.contains("rules: []")
         ));
 
         handler

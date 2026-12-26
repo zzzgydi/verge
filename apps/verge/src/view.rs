@@ -73,6 +73,7 @@ pub struct SheetState {
     /// 运行配置文件尚未生成时的友好空态标记。
     pub runtime_missing: bool,
     pub merge_preview_dialog: bool,
+    pub merge_preview_while_disabled: bool,
 }
 
 pub struct MainView {
@@ -665,6 +666,17 @@ impl MainView {
             .any(|c| c == crate::ipc::protocol::TAP_OFFLINE_RULES_V1)
     }
 
+    pub(crate) fn daemon_supports_profile_merge(&self) -> bool {
+        self.state
+            .daemon_capabilities
+            .iter()
+            .any(|c| c == crate::ipc::protocol::PROFILE_MERGE_V1)
+    }
+
+    pub(crate) fn daemon_supports_merge_toggle(&self) -> bool {
+        self.state.supports_merge_toggle()
+    }
+
     fn dispatch_with_context(
         &mut self,
         action: UiAction,
@@ -785,6 +797,18 @@ impl MainView {
             .daemon_capabilities
             .iter()
             .any(|c| c == crate::ipc::protocol::PROFILE_MERGE_V1)
+        {
+            self.state.set_error(crate::domain::AppError::new(
+                crate::domain::ErrorCode::Conflict,
+                tr(self.lang(), "connection.incompatible"),
+            ));
+            cx.notify();
+            return false;
+        }
+        if matches!(
+            action,
+            UiAction::SetMergeEnabled(_) | UiAction::SetProfileMergeEnabled { .. }
+        ) && !self.daemon_supports_merge_toggle()
         {
             self.state.set_error(crate::domain::AppError::new(
                 crate::domain::ErrorCode::Conflict,
@@ -1341,6 +1365,9 @@ impl MainView {
             && let Some(enabled) = initial.active_profile_script_enabled
         {
             self.profiles_page.script_enabled.insert(Some(id), enabled);
+        }
+        if let Some(enabled) = initial.global_merge_enabled {
+            self.state.merge_config_enabled = Some(enabled);
         }
         if let Some(enabled_ids) = initial.profile_merges_enabled {
             self.state.profile_merge_enabled.clear();

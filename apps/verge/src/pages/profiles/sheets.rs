@@ -8,12 +8,14 @@ use crate::{
     view::{MainView, RuntimeSheetMeta, SheetState},
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, IconName, Side, Sizable as _, StyledExt as _,
+    WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::DialogButtonProps,
     h_flex,
     input::{Editor, EditorState},
     notification::Notification,
+    switch::Switch,
     tooltip::Tooltip,
     v_flex,
 };
@@ -23,6 +25,79 @@ fn copy_editor_value(lang: Lang, editor: &Entity<EditorState>, window: &mut Wind
     let yaml = editor.read(cx).value().to_string();
     cx.write_to_clipboard(ClipboardItem::new_string(yaml));
     window.push_notification(Notification::success(tr(lang, "common.copied")), cx);
+}
+
+pub(crate) fn is_empty_merge_yaml(yaml: &str) -> bool {
+    let trimmed = yaml.trim();
+    if trimmed.is_empty() || trimmed == "rules: []" || trimmed == "{}" {
+        return true;
+    }
+    !trimmed
+        .lines()
+        .any(|line| line.trim_start().starts_with('#'))
+        && crate::config::parse_merge_yaml(yaml)
+            .ok()
+            .is_some_and(|config| config.rules.is_empty())
+}
+
+pub(crate) fn merge_editor_display_yaml(lang: Lang, yaml: &str) -> String {
+    if is_empty_merge_yaml(yaml) {
+        tr(lang, "sheet.merge.default_template").to_owned()
+    } else {
+        yaml.to_owned()
+    }
+}
+
+pub(super) fn inline_back_button(lang: Lang, cx: &mut Context<MainView>) -> Button {
+    Button::new("profiles-back-overview")
+        .debug_selector(|| "profiles-back-overview".into())
+        .icon(IconName::ArrowLeft)
+        .accessibility_label(tr(lang, "common.back"))
+        .tooltip(tr(lang, "common.back"))
+        .small()
+        .w(px(appearance::metrics::COMPACT_CONTROL))
+        .h(px(appearance::metrics::COMPACT_CONTROL))
+        .ghost()
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.return_to_profile_overview(cx);
+        }))
+}
+
+fn merge_help_tip(lang: Lang, desc_key: &'static str, cx: &App) -> impl IntoElement {
+    div()
+        .id("merge-help-tip")
+        .debug_selector(|| "merge-help-tip".into())
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(18.))
+        .rounded_full()
+        .border_1()
+        .border_color(cx.theme().border)
+        .text_size(px(11.))
+        .font_medium()
+        .text_color(cx.theme().muted_foreground)
+        .hover(|style| {
+            style
+                .text_color(cx.theme().foreground)
+                .border_color(cx.theme().muted_foreground)
+        })
+        .tooltip(move |window, cx| {
+            Tooltip::element(move |_, _| {
+                div()
+                    .debug_selector(|| "merge-help-tooltip".into())
+                    .w(px(300.))
+                    .max_w(px(300.))
+                    .whitespace_normal()
+                    .text_xs()
+                    .line_height(px(18.))
+                    .py_0p5()
+                    .child(tr(lang, desc_key))
+            })
+            .build(window, cx)
+        })
+        .child("?")
 }
 
 impl MainView {
@@ -315,6 +390,13 @@ impl MainView {
                         .drafts
                         .remove(&super::ProfileDraftKey::Script(Some(id.clone())));
                 }
+                AppCommand::UndoLastPinnedRule => {
+                    if let Some(id) = self.state.last_pinned_profile.clone()
+                        && self.daemon_supports_profile_merge()
+                    {
+                        self.dispatch(UiAction::LoadProfileMergeConfig(id), cx);
+                    }
+                }
                 _ => {}
             }
         }
@@ -355,16 +437,18 @@ impl MainView {
             }
             AppCommand::GetMergeConfig if self.sheet_state.read(cx).pending_merge => match result {
                 Ok(result) => {
-                    if let AppCommandOutput::MergeConfigYaml { yaml } = &result.output {
+                    if let AppCommandOutput::MergeConfigYaml { yaml, .. } = &result.output {
                         self.ensure_inline_editor_dirty_subscriptions(cx);
                         self.sheet_state.update(cx, |state, cx| {
                             state.pending_merge = false;
                             cx.notify();
                         });
-                        self.profiles_page.merge_loaded_baseline = Some((None, yaml.clone()));
+                        let display_yaml = merge_editor_display_yaml(self.lang(), yaml);
+                        self.profiles_page.merge_loaded_baseline =
+                            Some((None, display_yaml.clone()));
                         self.sync_merge_editor_placeholder(window, cx);
                         self.merge_editor
-                            .update(cx, |editor, cx| editor.set_value(yaml.clone(), window, cx));
+                            .update(cx, |editor, cx| editor.set_value(display_yaml, window, cx));
                         self.refresh_inline_merge_dirty(cx);
                     }
                 }
@@ -383,11 +467,12 @@ impl MainView {
                                 state.pending_profile_merge = None;
                                 cx.notify();
                             });
+                            let display_yaml = merge_editor_display_yaml(self.lang(), yaml);
                             self.profiles_page.merge_loaded_baseline =
-                                Some((Some(id.clone()), yaml.clone()));
+                                Some((Some(id.clone()), display_yaml.clone()));
                             self.sync_merge_editor_placeholder(window, cx);
                             self.merge_editor.update(cx, |editor, cx| {
-                                editor.set_value(yaml.clone(), window, cx)
+                                editor.set_value(display_yaml, window, cx)
                             });
                             self.refresh_inline_merge_dirty(cx);
                         }
@@ -544,14 +629,22 @@ impl MainView {
     ) {
         let lang = self.lang();
         let yaml = self.merge_editor.read(cx).value().to_string();
+        let preview_while_disabled =
+            self.daemon_supports_merge_toggle() && self.state.merge_config_enabled == Some(false);
         self.sheet_state.update(cx, |state, cx| {
             state.pending_merged = Some(id.clone());
             state.merge_preview_dialog = true;
+            state.merge_preview_while_disabled = preview_while_disabled;
             cx.notify();
         });
         self.state.merged_yaml = None;
         self.load_profile_sheet(UiAction::PreviewMergeConfig { id, yaml }, window, cx);
-        window.push_notification(Notification::info(tr(lang, "sheet.merge.preview_note")), cx);
+        let note_key = if preview_while_disabled {
+            "sheet.merge.preview_note_disabled"
+        } else {
+            "sheet.merge.preview_note"
+        };
+        window.push_notification(Notification::info(tr(lang, note_key)), cx);
     }
 
     pub(super) fn confirm_save_merge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -789,14 +882,22 @@ impl MainView {
     ) {
         let lang = self.lang();
         let yaml = self.merge_editor.read(cx).value().to_string();
+        let preview_while_disabled = self.daemon_supports_merge_toggle()
+            && self.state.profile_merge_enabled(&id) == Some(false);
         self.sheet_state.update(cx, |state, cx| {
             state.pending_merged = Some(id.clone());
             state.merge_preview_dialog = true;
+            state.merge_preview_while_disabled = preview_while_disabled;
             cx.notify();
         });
         self.state.merged_yaml = None;
         self.load_profile_sheet(UiAction::PreviewProfileMergeConfig { id, yaml }, window, cx);
-        window.push_notification(Notification::info(tr(lang, "sheet.merge.preview_note")), cx);
+        let note_key = if preview_while_disabled {
+            "sheet.merge.preview_note_disabled"
+        } else {
+            "sheet.merge.preview_note"
+        };
+        window.push_notification(Notification::info(tr(lang, note_key)), cx);
     }
 
     pub(crate) fn has_profile_merge_external_conflict(&self, id: &ProfileId) -> bool {
@@ -811,7 +912,7 @@ impl MainView {
         if let (Some(baseline), Some(latest)) =
             (baseline, self.state.authoritative_profile_merge.get(id))
         {
-            return baseline != latest;
+            return *baseline != merge_editor_display_yaml(self.lang(), latest);
         }
         false
     }
@@ -1003,20 +1104,36 @@ impl MainView {
         self.merged_editor
             .update(cx, |editor, cx| editor.set_value(yaml.clone(), window, cx));
         if self.sheet_state.read(cx).merge_preview_dialog {
+            let preview_while_disabled = self.sheet_state.read(cx).merge_preview_while_disabled;
             self.sheet_state.update(cx, |state, cx| {
                 state.merge_preview_dialog = false;
+                state.merge_preview_while_disabled = false;
                 cx.notify();
             });
             let editor = self.merged_editor.clone();
             let lang = self.lang();
-            window.open_dialog(cx, move |dialog, window, _| {
+            window.open_dialog(cx, move |dialog, window, cx| {
+                let muted = cx.theme().muted_foreground;
                 dialog
                     .title(tr(lang, "sheet.merge.preview"))
                     .width(rems(36.).to_pixels(window.rem_size()))
                     .child(
-                        div()
-                            .h(px(340.))
-                            .child(Editor::new(&editor).readonly(true).h_full()),
+                        v_flex()
+                            .gap_2()
+                            .when(preview_while_disabled, |el| {
+                                el.child(
+                                    div()
+                                        .debug_selector(|| "merge-preview-disabled-note".into())
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(tr(lang, "sheet.merge.preview_note_disabled")),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .h(px(340.))
+                                    .child(Editor::new(&editor).readonly(true).h_full()),
+                            ),
                     )
             });
         }
@@ -1032,6 +1149,7 @@ impl MainView {
         self.sheet_state.update(cx, |state, cx| {
             state.pending_merged = None;
             state.merge_preview_dialog = false;
+            state.merge_preview_while_disabled = false;
             cx.notify();
         });
         self.merged_editor.update(cx, |editor, cx| {
@@ -1132,7 +1250,7 @@ pub(super) fn render_inline_yaml(
             h_flex()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(20.))
+                .px(px(appearance::metrics::PAGE_INSET))
                 .py(px(10.))
                 .gap_3()
                 .items_center()
@@ -1146,18 +1264,7 @@ pub(super) fn render_inline_yaml(
                         .min_w_0()
                         .items_center()
                         .gap_2()
-                        .child(
-                            Button::new("profiles-back-overview")
-                                .debug_selector(|| "profiles-back-overview".into())
-                                .icon(IconName::ArrowLeft)
-                                .label(tr(lang, "common.back"))
-                                .small()
-                                .h(px(appearance::metrics::COMPACT_CONTROL))
-                                .ghost()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.return_to_profile_overview(cx);
-                                })),
-                        )
+                        .child(inline_back_button(lang, cx))
                         .child(div().w(px(1.)).h(px(16.)).bg(hairline))
                         .child(
                             div()
@@ -1252,7 +1359,7 @@ pub(super) fn render_inline_merged(
             h_flex()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(20.))
+                .px(px(appearance::metrics::PAGE_INSET))
                 .py(px(10.))
                 .gap_3()
                 .items_center()
@@ -1266,18 +1373,7 @@ pub(super) fn render_inline_merged(
                         .min_w_0()
                         .items_center()
                         .gap_2()
-                        .child(
-                            Button::new("profiles-back-overview")
-                                .debug_selector(|| "profiles-back-overview".into())
-                                .icon(IconName::ArrowLeft)
-                                .label(tr(lang, "common.back"))
-                                .small()
-                                .h(px(appearance::metrics::COMPACT_CONTROL))
-                                .ghost()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.return_to_profile_overview(cx);
-                                })),
-                        )
+                        .child(inline_back_button(lang, cx))
                         .child(div().w(px(1.)).h(px(16.)).bg(hairline))
                         .child(
                             div()
@@ -1325,10 +1421,12 @@ pub(super) fn render_inline_merge(
 ) -> AnyElement {
     let lang = view.lang();
     let loading = view.sheet_state.read(cx).pending_merge;
+    let write_pending = view.is_pending(&["profile_write"]);
     let dirty = view.is_inline_merge_dirty(cx);
     let editor = view.merge_editor.clone();
     let selected_profile = view.state.selected_profile.clone();
-    let merge_enabled = super::global_merge_enabled(view);
+    let merge_enabled = super::global_merge_enabled(view).unwrap_or(false);
+    let control_h = px(appearance::metrics::COMPACT_CONTROL);
 
     v_flex()
         .debug_selector(|| "profiles-inline-merge".into())
@@ -1337,9 +1435,10 @@ pub(super) fn render_inline_merge(
         .w_full()
         .child(
             h_flex()
+                .debug_selector(|| "profiles-merge-toolbar".into())
                 .w_full()
                 .flex_shrink_0()
-                .px(px(20.))
+                .px(px(appearance::metrics::PAGE_INSET))
                 .py(px(10.))
                 .gap_3()
                 .items_center()
@@ -1352,7 +1451,7 @@ pub(super) fn render_inline_merge(
                     h_flex()
                         .min_w_0()
                         .items_center()
-                        .gap_2()
+                        .gap_1p5()
                         .child(
                             div()
                                 .text_sm()
@@ -1360,27 +1459,12 @@ pub(super) fn render_inline_merge(
                                 .truncate()
                                 .child(tr(lang, "profiles.global_merge")),
                         )
-                        .when_some(merge_enabled, |row, enabled| {
-                            let color = if enabled {
-                                cx.theme().success
-                            } else {
-                                cx.theme().muted_foreground
-                            };
-                            let label = tr(
-                                lang,
-                                if enabled {
-                                    "profiles.status.enabled"
-                                } else {
-                                    "profiles.status.disabled"
-                                },
-                            );
-                            row.child(status_pill(color, label, cx))
-                        }),
+                        .child(merge_help_tip(lang, "sheet.merge.desc", cx)),
                 )
                 .child(
                     h_flex()
                         .flex_shrink_0()
-                        .gap_2()
+                        .gap_1p5()
                         .items_center()
                         .when(dirty, |row| {
                             row.child(
@@ -1388,8 +1472,9 @@ pub(super) fn render_inline_merge(
                                     .debug_selector(|| "profiles-discard-draft".into())
                                     .label(tr(lang, "profiles.discard_draft"))
                                     .small()
-                                    .h(px(appearance::metrics::COMPACT_CONTROL))
+                                    .h(control_h)
                                     .ghost()
+                                    .disabled(loading || write_pending)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.discard_inline_draft(
                                             super::ProfileDraftKey::GlobalMerge,
@@ -1404,7 +1489,7 @@ pub(super) fn render_inline_merge(
                                 .debug_selector(|| "preview-merge".into())
                                 .label(tr(lang, "sheet.merge.preview"))
                                 .small()
-                                .h(px(appearance::metrics::COMPACT_CONTROL))
+                                .h(control_h)
                                 .outline()
                                 .disabled(loading || selected_profile.is_none())
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1413,41 +1498,37 @@ pub(super) fn render_inline_merge(
                                     }
                                 })),
                         )
+                        .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(hairline))
+                        .child(
+                            h_flex()
+                                .debug_selector(|| "merge-enable-switch".into())
+                                .flex_shrink_0()
+                                .h(control_h)
+                                .items_center()
+                                .child(
+                                    Switch::new("merge-enabled-switch")
+                                        .small()
+                                        .label_side(Side::Left)
+                                        .label(tr(lang, "script.enable_toggle"))
+                                        .checked(merge_enabled)
+                                        .disabled(loading || write_pending)
+                                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                            this.dispatch(UiAction::SetMergeEnabled(*checked), cx);
+                                        })),
+                                ),
+                        )
                         .child(
                             Button::new("save-merge")
                                 .debug_selector(|| "save-merge".into())
-                                .label(tr(lang, "sheet.merge.save"))
+                                .label(tr(lang, "common.save"))
                                 .small()
-                                .h(px(appearance::metrics::COMPACT_CONTROL))
+                                .h(control_h)
                                 .primary()
-                                .disabled(loading)
+                                .disabled(loading || write_pending)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.confirm_save_merge(window, cx);
                                 })),
                         ),
-                ),
-        )
-        .child(
-            v_flex()
-                .w_full()
-                .flex_shrink_0()
-                .px(px(20.))
-                .py(px(8.))
-                .gap_1()
-                .border_b_1()
-                .border_color(hairline)
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(tr(lang, "sheet.merge.desc")),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_color(cx.theme().muted_foreground)
-                        .child(tr(lang, "sheet.merge.example_hint")),
                 ),
         )
         .child(
@@ -1476,12 +1557,15 @@ pub(super) fn render_inline_profile_merge(
 ) -> AnyElement {
     let lang = view.lang();
     let loading = view.sheet_state.read(cx).pending_profile_merge.as_ref() == Some(id);
+    let write_pending = view.is_pending(&["profile_write"]);
     let dirty = view.is_inline_profile_merge_dirty(id, cx);
     let editor = view.merge_editor.clone();
-    let merge_enabled = view.state.profile_merge_enabled(id);
+    let merge_enabled = view.state.profile_merge_enabled(id).unwrap_or(false);
     let discard_id = id.clone();
     let preview_id = id.clone();
+    let toggle_id = id.clone();
     let save_id = id.clone();
+    let control_h = px(appearance::metrics::COMPACT_CONTROL);
 
     v_flex()
         .debug_selector(|| "profiles-inline-profile-merge".into())
@@ -1490,9 +1574,10 @@ pub(super) fn render_inline_profile_merge(
         .w_full()
         .child(
             h_flex()
+                .debug_selector(|| "profiles-profile-merge-toolbar".into())
                 .w_full()
                 .flex_shrink_0()
-                .px(px(20.))
+                .px(px(appearance::metrics::PAGE_INSET))
                 .py(px(10.))
                 .gap_3()
                 .items_center()
@@ -1505,20 +1590,9 @@ pub(super) fn render_inline_profile_merge(
                     h_flex()
                         .min_w_0()
                         .items_center()
-                        .gap_2()
-                        .child(
-                            Button::new("profiles-back-overview")
-                                .debug_selector(|| "profiles-back-overview".into())
-                                .icon(IconName::ArrowLeft)
-                                .label(tr(lang, "common.back"))
-                                .small()
-                                .h(px(appearance::metrics::COMPACT_CONTROL))
-                                .ghost()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.return_to_profile_overview(cx);
-                                })),
-                        )
-                        .child(div().w(px(1.)).h(px(16.)).bg(hairline))
+                        .gap_1p5()
+                        .child(inline_back_button(lang, cx))
+                        .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(hairline))
                         .child(
                             div()
                                 .text_sm()
@@ -1526,27 +1600,12 @@ pub(super) fn render_inline_profile_merge(
                                 .truncate()
                                 .child(tr(lang, "sheet.profile_merge.title")),
                         )
-                        .when_some(merge_enabled, |row, enabled| {
-                            let color = if enabled {
-                                cx.theme().success
-                            } else {
-                                cx.theme().muted_foreground
-                            };
-                            let label = tr(
-                                lang,
-                                if enabled {
-                                    "profiles.status.enabled"
-                                } else {
-                                    "profiles.status.disabled"
-                                },
-                            );
-                            row.child(status_pill(color, label, cx))
-                        }),
+                        .child(merge_help_tip(lang, "sheet.profile_merge.desc", cx)),
                 )
                 .child(
                     h_flex()
                         .flex_shrink_0()
-                        .gap_2()
+                        .gap_1p5()
                         .items_center()
                         .when(dirty, |row| {
                             row.child(
@@ -1554,8 +1613,9 @@ pub(super) fn render_inline_profile_merge(
                                     .debug_selector(|| "profiles-discard-draft".into())
                                     .label(tr(lang, "profiles.discard_draft"))
                                     .small()
-                                    .h(px(appearance::metrics::COMPACT_CONTROL))
+                                    .h(control_h)
                                     .ghost()
+                                    .disabled(loading || write_pending)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.discard_inline_draft(
                                             super::ProfileDraftKey::ProfileMerge(
@@ -1572,7 +1632,7 @@ pub(super) fn render_inline_profile_merge(
                                 .debug_selector(|| "preview-profile-merge".into())
                                 .label(tr(lang, "sheet.merge.preview"))
                                 .small()
-                                .h(px(appearance::metrics::COMPACT_CONTROL))
+                                .h(control_h)
                                 .outline()
                                 .disabled(loading)
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1583,41 +1643,45 @@ pub(super) fn render_inline_profile_merge(
                                     );
                                 })),
                         )
+                        .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(hairline))
+                        .child(
+                            h_flex()
+                                .debug_selector(|| "profile-merge-enable-switch".into())
+                                .flex_shrink_0()
+                                .h(control_h)
+                                .items_center()
+                                .child(
+                                    Switch::new("profile-merge-enabled-switch")
+                                        .small()
+                                        .label_side(Side::Left)
+                                        .label(tr(lang, "script.enable_toggle"))
+                                        .checked(merge_enabled)
+                                        .disabled(loading || write_pending)
+                                        .on_click(cx.listener(
+                                            move |this, checked: &bool, _, cx| {
+                                                this.dispatch(
+                                                    UiAction::SetProfileMergeEnabled {
+                                                        id: toggle_id.clone(),
+                                                        enabled: *checked,
+                                                    },
+                                                    cx,
+                                                );
+                                            },
+                                        )),
+                                ),
+                        )
                         .child(
                             Button::new("save-profile-merge")
                                 .debug_selector(|| "save-profile-merge".into())
-                                .label(tr(lang, "sheet.profile_merge.save"))
+                                .label(tr(lang, "common.save"))
                                 .small()
-                                .h(px(appearance::metrics::COMPACT_CONTROL))
+                                .h(control_h)
                                 .primary()
-                                .disabled(loading)
+                                .disabled(loading || write_pending)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.confirm_save_profile_merge(save_id.clone(), window, cx);
                                 })),
                         ),
-                ),
-        )
-        .child(
-            v_flex()
-                .w_full()
-                .flex_shrink_0()
-                .px(px(20.))
-                .py(px(8.))
-                .gap_1()
-                .border_b_1()
-                .border_color(hairline)
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(tr(lang, "sheet.profile_merge.desc")),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_color(cx.theme().muted_foreground)
-                        .child(tr(lang, "sheet.merge.example_hint")),
                 ),
         )
         .child(
@@ -1666,7 +1730,7 @@ pub(super) fn render_inline_runtime(
             h_flex()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(20.))
+                .px(px(appearance::metrics::PAGE_INSET))
                 .py(px(10.))
                 .gap_3()
                 .items_center()
@@ -1812,7 +1876,8 @@ pub(super) fn render_inline_runtime(
                     .min_h_0()
                     .items_center()
                     .justify_center()
-                    .p_6()
+                    .px(px(appearance::metrics::PAGE_INSET))
+                    .py(px(16.))
                     .child(
                         div()
                             .max_w(px(420.))

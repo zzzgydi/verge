@@ -424,6 +424,7 @@ pub struct McpProfileDetailOutput {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct McpGlobalLayersOutput {
     pub merge_yaml: String,
+    pub global_merge_enabled: bool,
     pub merge_rule_count: usize,
     pub global_script_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]

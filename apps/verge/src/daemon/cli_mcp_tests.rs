@@ -404,7 +404,10 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
         ));
     }
     let saved_merge = agent.profile_read(AppCommand::GetMergeConfig).unwrap();
-    let AppCommandOutput::MergeConfigYaml { yaml: saved_yaml } = saved_merge.output else {
+    let AppCommandOutput::MergeConfigYaml {
+        yaml: saved_yaml, ..
+    } = saved_merge.output
+    else {
         panic!("expected saved merge yaml");
     };
     assert!(saved_yaml.contains("keep-me.example.com"));
@@ -630,7 +633,10 @@ rules:
     let UiResponse::Profile {
         result:
             Ok(AppCommandResult {
-                output: AppCommandOutput::MergeConfigYaml { yaml: agent_global },
+                output:
+                    AppCommandOutput::MergeConfigYaml {
+                        yaml: agent_global, ..
+                    },
                 ..
             }),
         ..
@@ -667,7 +673,10 @@ rules:
     let UiResponse::Profile {
         result:
             Ok(AppCommandResult {
-                output: AppCommandOutput::MergeConfigYaml { yaml: ui_global },
+                output:
+                    AppCommandOutput::MergeConfigYaml {
+                        yaml: ui_global, ..
+                    },
                 ..
             }),
         ..
@@ -5126,6 +5135,248 @@ fn tap_rules_work_offline_for_gui_ipc_and_mcp_with_undo() {
             .unwrap(),
         crate::domain::TapCommandOutput::Rules(updated_ruleset)
     );
+
+    server.shutdown();
+    backend.shutdown();
+    let _ = fs::remove_file(&socket);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn mcp_merge_and_pin_undo_restore_enabled_override_and_detect_toggle_conflicts() {
+    let (mut backend, dir) = super::tests::test_backend("mcp-merge-toggle-undo");
+    backend.config.binary = super::tests::test_validator_binary(&dir, true);
+    let id = ProfileId::parse("daily").unwrap();
+    backend
+        .execute_profile(AppCommand::ImportProfile {
+            id: id.clone(),
+            name: "Daily".into(),
+            yaml: "mixed-port: 7897\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,PROXY\n".into(),
+            source: ProfileSource::Local,
+            update_policy: UpdatePolicy::Manual,
+        })
+        .unwrap();
+    backend.profiles.select(&id).unwrap();
+
+    // Seed non-empty disabled Global Merge and Profile Merge drafts.
+    let initial_global = "prepend-rules:\n  - DOMAIN,disabled-global.example,DIRECT\n";
+    let initial_profile = "prepend-rules:\n  - DOMAIN,disabled-profile.example,DIRECT\n";
+    backend.profiles.set_merge_yaml(initial_global).unwrap();
+    backend.profiles.set_merge_enabled(false).unwrap();
+    backend
+        .profiles
+        .set_profile_merge_yaml(&id, initial_profile)
+        .unwrap();
+    backend
+        .profiles
+        .set_profile_merge_enabled(&id, false)
+        .unwrap();
+
+    let socket = unique_sock("mcp-merge-toggle-undo");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let mut tray_state = tray::TrayState::new();
+    let (event_tx, _event_rx) = mpsc::channel();
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            event_tx.clone(),
+        )));
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port: pick_free_port(),
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let token = backend
+        .mcp
+        .snapshot()
+        .static_token
+        .expect("static token enabled");
+    let auth = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token)
+        .expect("valid write auth");
+
+    // 1. verge_get_global_layers exposes global_merge_enabled == false alongside draft YAML.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::GetGlobalLayers(tx),
+    );
+    let layers = rx.blocking_recv().unwrap().unwrap();
+    assert!(!layers.global_merge_enabled);
+    assert!(layers.merge_yaml.contains("disabled-global.example"));
+
+    // 2. verge_merge_apply auto-enables Global Merge, and verge_revert_last_change restores BOTH YAML and Off state.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::MergeApply {
+            auth: auth.clone(),
+            yaml: "prepend-rules:\n  - DOMAIN,ai-global.example,DIRECT\n".into(),
+            reply: tx,
+        },
+    );
+    let applied = rx.blocking_recv().unwrap().unwrap();
+    assert!(applied.applied);
+    assert!(backend.profiles.global_merge_enabled());
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth: auth.clone(),
+            snapshot_id: None,
+            reply: tx,
+        },
+    );
+    let reverted = rx.blocking_recv().unwrap().unwrap();
+    assert!(reverted.reverted);
+    assert!(!backend.profiles.global_merge_enabled());
+    assert_eq!(
+        backend.profiles.global_merge_enabled_override(),
+        Some(false)
+    );
+    assert!(
+        backend
+            .profiles
+            .merge_yaml()
+            .unwrap()
+            .contains("disabled-global.example")
+    );
+
+    // 3. External toggle after verge_merge_apply must be detected as a Conflict by fingerprint.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::MergeApply {
+            auth: auth.clone(),
+            yaml: "prepend-rules:\n  - DOMAIN,ai-global-2.example,DIRECT\n".into(),
+            reply: tx,
+        },
+    );
+    rx.blocking_recv().unwrap().unwrap();
+    backend
+        .execute_profile(AppCommand::SetMergeEnabled { enabled: false })
+        .unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth: auth.clone(),
+            snapshot_id: None,
+            reply: tx,
+        },
+    );
+    let conflict = rx.blocking_recv().unwrap().unwrap_err();
+    assert_eq!(conflict.code, ErrorCode::Conflict);
+
+    // 4. verge_add_rule over a disabled non-empty Profile Merge auto-enables it, and revert restores BOTH YAML and Off.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::AddRule {
+            auth: auth.clone(),
+            rule: "DOMAIN,ai-pin.example,DIRECT".into(),
+            dry_run: false,
+            reply: tx,
+        },
+    );
+    rx.blocking_recv().unwrap().unwrap();
+    assert!(backend.profiles.profile_merge_enabled(&id));
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth: auth.clone(),
+            snapshot_id: None,
+            reply: tx,
+        },
+    );
+    let pin_reverted = rx.blocking_recv().unwrap().unwrap();
+    assert!(pin_reverted.reverted);
+    assert!(!backend.profiles.profile_merge_enabled(&id));
+    assert_eq!(
+        backend.profiles.profile_merge_enabled_override(&id),
+        Some(false)
+    );
+    assert!(
+        backend
+            .profiles
+            .profile_merge_yaml(&id)
+            .unwrap()
+            .contains("disabled-profile.example")
+    );
+    assert!(
+        !backend
+            .profiles
+            .profile_merge_yaml(&id)
+            .unwrap()
+            .contains("ai-pin.example")
+    );
+
+    // 5. External profile merge toggle after verge_add_rule triggers Conflict on revert.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::AddRule {
+            auth: auth.clone(),
+            rule: "DOMAIN,ai-pin-2.example,DIRECT".into(),
+            dry_run: false,
+            reply: tx,
+        },
+    );
+    rx.blocking_recv().unwrap().unwrap();
+    backend
+        .execute_profile(AppCommand::SetProfileMergeEnabled {
+            id: id.clone(),
+            enabled: false,
+        })
+        .unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth,
+            snapshot_id: None,
+            reply: tx,
+        },
+    );
+    let pin_conflict = rx.blocking_recv().unwrap().unwrap_err();
+    assert_eq!(pin_conflict.code, ErrorCode::Conflict);
 
     server.shutdown();
     backend.shutdown();
