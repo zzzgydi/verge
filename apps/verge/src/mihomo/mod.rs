@@ -93,6 +93,15 @@ impl MihomoConfig {
     }
 }
 
+// Mihomo appends "/cache.db" to -d. Windows verbatim paths reject forward slashes.
+fn add_mihomo_paths(command: &mut Command, working_dir: &Path, config: &Path) {
+    command
+        .arg("-d")
+        .arg(dunce::simplified(working_dir))
+        .arg("-f")
+        .arg(dunce::simplified(config));
+}
+
 pub fn validate_config_file(
     binary: &Path,
     working_dir: &Path,
@@ -114,11 +123,9 @@ fn validate_config_file_with_timeout(
         ));
     }
     let mut command = Command::new(binary);
+    command.arg("-t");
+    add_mihomo_paths(&mut command, working_dir, candidate);
     command
-        .args(["-t", "-d"])
-        .arg(working_dir)
-        .arg("-f")
-        .arg(candidate)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -512,11 +519,8 @@ impl CoreSupervisor {
         };
         #[cfg(not(unix))]
         let mut command = Command::new(&self.config.binary);
+        add_mihomo_paths(&mut command, &self.config.working_dir, &self.config_path);
         let mut child = command
-            .arg("-d")
-            .arg(&self.config.working_dir)
-            .arg("-f")
-            .arg(&self.config_path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -707,6 +711,23 @@ mod tests {
     };
 
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn mihomo_receives_dos_paths_for_verbatim_drive_paths() {
+        let dir = Path::new(r"\\?\C:\Users\verge\Application Support\mihomo");
+        let mut command = Command::new("verge-mihomo.exe");
+        add_mihomo_paths(&mut command, dir, &dir.join("config.yaml"));
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [
+                "-d",
+                r"C:\Users\verge\Application Support\mihomo",
+                "-f",
+                r"C:\Users\verge\Application Support\mihomo\config.yaml",
+            ]
+        );
+    }
 
     struct TestDir(PathBuf);
 

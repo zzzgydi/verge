@@ -3729,8 +3729,9 @@ mod tests {
 
     #[test]
     fn artifact_fetcher_classifies_network_and_http_errors_without_core_unavailable() {
+        // Windows can take just over two seconds to refuse a loopback connection.
         let fetcher = ReqwestArtifactFetcher::direct_for_test(
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             1024,
             ["github.com".to_owned()],
         )
