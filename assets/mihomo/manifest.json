@@ -26,6 +26,12 @@
       "download_url": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-windows-amd64-v1.19.36.zip",
       "archive_sha256": "be7d4d65be38412824e1e2b0a416ca05ddacaaf74153756b4f0b7285c678cde7",
       "executable_sha256": "f57bb7a7989c0a47aa48d397d0a7bd389e04780a1d2021afb34ad84da851d9aa"
+    },
+    "aarch64-pc-windows-msvc": {
+      "asset": "mihomo-windows-arm64-v1.19.36.zip",
+      "download_url": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-windows-arm64-v1.19.36.zip",
+      "archive_sha256": "814bfafc43d5d5ddc51b7cf9d8c97f8a083a84b8ba9aab1a002d6ca4a69a96ed",
+      "executable_sha256": "f1ba16dab497f398c0117555eaffce0f63aee952353fa731ebee71c7f82572fd"
     }
   }
 }

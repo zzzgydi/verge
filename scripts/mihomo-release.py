@@ -44,6 +44,11 @@ TARGETS = {
         "asset_template": "mihomo-windows-amd64-{tag}.zip",
         "executable": "verge-mihomo.exe",
     },
+    "aarch64-pc-windows-msvc": {
+        "platform": "windows-arm64",
+        "asset_template": "mihomo-windows-arm64-{tag}.zip",
+        "executable": "verge-mihomo.exe",
+    },
 }
 
 PLATFORM_TO_TARGET = {
@@ -69,6 +74,8 @@ def resolve_target(platform_or_target=None):
         return "aarch64-unknown-linux-gnu"
     if system == "windows" and machine in ("amd64", "x86_64"):
         return "x86_64-pc-windows-msvc"
+    if system == "windows" and machine in ("arm64", "aarch64"):
+        return "aarch64-pc-windows-msvc"
     raise ValueError(f"unsupported host platform: {platform.system()} {platform.machine()}")
 
 
@@ -268,7 +275,7 @@ def main():
     parser.add_argument("action", choices=("check", "update", "fetch"))
     parser.add_argument(
         "--platform",
-        help="Platform alias (darwin-arm64, linux-amd64, linux-arm64, windows-amd64) or Rust target triple",
+        help="Platform alias (darwin-arm64, linux-amd64, linux-arm64, windows-amd64, windows-arm64) or Rust target triple",
     )
     parser.add_argument(
         "--output",

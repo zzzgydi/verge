@@ -79,6 +79,7 @@ class ReleaseTests(unittest.TestCase):
             "x86_64-unknown-linux-gnu",
             "aarch64-unknown-linux-gnu",
             "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
         ):
             entry = manifest["targets"][target]
             self.assertTrue(entry["download_url"].startswith(
@@ -93,6 +94,10 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(release.resolve_target("linux-amd64"), "x86_64-unknown-linux-gnu")
         self.assertEqual(release.resolve_target("linux-arm64"), "aarch64-unknown-linux-gnu")
         self.assertEqual(release.resolve_target("windows-amd64"), "x86_64-pc-windows-msvc")
+        self.assertEqual(release.resolve_target("windows-arm64"), "aarch64-pc-windows-msvc")
+        with patch.object(release.platform, "system", return_value="Windows"), \
+                patch.object(release.platform, "machine", return_value="ARM64"):
+            self.assertEqual(release.resolve_target(), "aarch64-pc-windows-msvc")
         self.assertEqual(release.resolve_target("x86_64-pc-windows-msvc"), "x86_64-pc-windows-msvc")
         with self.assertRaises(ValueError):
             release.resolve_target("solaris-sparc")

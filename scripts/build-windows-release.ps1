@@ -1,11 +1,20 @@
 #Requires -Version 5.1
+param([string]$Target = $env:CARGO_BUILD_TARGET)
+
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoDir = (Resolve-Path (Join-Path $ScriptDir '..')).Path
 $DistDir = if ($env:VERGE_DIST_DIR) { $env:VERGE_DIST_DIR } else { Join-Path $RepoDir 'dist' }
-$StageName = 'Verge-windows-x86_64'
+if (-not $Target) {
+    $Target = (rustc -vV | Select-String '^host: (.+)$').Matches[0].Groups[1].Value
+}
+switch ($Target) {
+    'x86_64-pc-windows-msvc' { $StageName = 'Verge-windows-x86_64' }
+    'aarch64-pc-windows-msvc' { $StageName = 'Verge-windows-arm64' }
+    default { throw "Unsupported Windows target: $Target" }
+}
 $StageDir = Join-Path $DistDir $StageName
 $ArchiveName = "$StageName.zip"
 $ArchivePath = Join-Path $DistDir $ArchiveName
@@ -19,20 +28,21 @@ $PythonCmd = if (Get-Command python -ErrorAction SilentlyContinue) {
     throw 'Python 3 is required to fetch and verify the pinned Mihomo sidecar.'
 }
 
-$MihomoBin = (& $PythonCmd (Join-Path $RepoDir 'scripts\mihomo-release.py') fetch --platform windows-amd64 | Select-Object -Last 1).Trim()
+$MihomoBin = (& $PythonCmd (Join-Path $RepoDir 'scripts\mihomo-release.py') fetch --platform $Target | Select-Object -Last 1).Trim()
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $MihomoBin -PathType Leaf)) {
-    throw "Failed to fetch verified Mihomo sidecar for windows-amd64."
+    throw "Failed to fetch verified Mihomo sidecar for $Target."
 }
 
-$TapdOutput = @(& $PythonCmd (Join-Path $RepoDir 'scripts\tap-release.py') fetch --platform windows-amd64)
+$TapdOutput = @(& $PythonCmd (Join-Path $RepoDir 'scripts\tap-release.py') fetch --platform $Target)
 if ($LASTEXITCODE -ne 0) {
-    throw "Failed to resolve verge-tapd sidecar for windows-amd64."
+    throw "Failed to resolve verge-tapd sidecar for $Target."
 }
 $TapdBin = if ($TapdOutput.Count -gt 0) { ($TapdOutput | Select-Object -Last 1).Trim() } else { '' }
 
 $env:VERGE_BUILD_CHANNEL = 'stable'
 & cargo build `
     --manifest-path (Join-Path $RepoDir 'Cargo.toml') `
+    --target $Target `
     --release `
     --locked `
     -p verge `
@@ -46,7 +56,7 @@ if ($LASTEXITCODE -ne 0) {
     throw "cargo metadata failed with exit code $LASTEXITCODE"
 }
 $TargetDir = ($MetadataJson | ConvertFrom-Json).target_directory
-$BinaryPath = Join-Path $TargetDir 'release\verge-gpui.exe'
+$BinaryPath = Join-Path $TargetDir "$Target\release\verge-gpui.exe"
 if (-not (Test-Path -LiteralPath $BinaryPath -PathType Leaf)) {
     throw "Built binary not found: $BinaryPath"
 }

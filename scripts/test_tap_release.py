@@ -45,6 +45,10 @@ class TapReleaseTests(unittest.TestCase):
         self.assertEqual(release.resolve_target("linux-amd64"), "x86_64-unknown-linux-gnu")
         self.assertEqual(release.resolve_target("linux-arm64"), "aarch64-unknown-linux-gnu")
         self.assertEqual(release.resolve_target("windows-amd64"), "x86_64-pc-windows-msvc")
+        self.assertEqual(release.resolve_target("windows-arm64"), "aarch64-pc-windows-msvc")
+        with patch.object(release.platform, "system", return_value="Windows"), \
+                patch.object(release.platform, "machine", return_value="ARM64"):
+            self.assertEqual(release.resolve_target(), "aarch64-pc-windows-msvc")
         with self.assertRaises(ValueError):
             release.resolve_target("freebsd-riscv64")
 
