@@ -66,6 +66,10 @@ fn history_detail_summary(lang: Lang, report: &Report) -> String {
     )
 }
 
+pub(super) fn allow_manual_replacement(verdict: &Verdict) -> bool {
+    verdict.state != VisualState::Healthy
+}
+
 impl Panel {
     pub(super) fn plan_card(&self, report: &Report, plan: &Plan, cx: &mut Context<Self>) -> Div {
         let lang = self.lang;
@@ -364,6 +368,7 @@ impl Panel {
                     )
                     .child(
                         Button::new("health-run")
+                            .debug_selector(|| "health-run".into())
                             .label(tr(lang, "health.check_again"))
                             .small()
                             .outline()

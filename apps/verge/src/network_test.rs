@@ -1,6 +1,6 @@
 use std::{
     io::Read,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket},
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
@@ -29,6 +29,15 @@ pub struct CloudflareTrace {
     pub ip: Option<String>,
     pub loc: Option<String>,
     pub colo: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LocalNetworkSnapshot {
+    pub interface_name: Option<String>,
+    pub wifi_ssid: Option<String>,
+    pub lan_ipv4: Option<String>,
+    pub local_ipv6: Option<String>,
+    pub dns_servers: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1290,6 +1299,371 @@ pub fn probe_route(
     }
 }
 
+const MAX_LOCAL_DNS_SERVERS: usize = 3;
+
+fn is_benchmarking_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    a == 198 && (b == 18 || b == 19)
+}
+
+pub fn is_usable_local_ipv4(ip: Ipv4Addr) -> bool {
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_link_local()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+        && !is_benchmarking_ipv4(ip)
+}
+
+pub fn is_usable_local_ipv6(ip: Ipv6Addr) -> bool {
+    let segments = ip.segments();
+    let is_link_local = (segments[0] & 0xffc0) == 0xfe80;
+    let is_ipv4_mapped = segments[..6] == [0, 0, 0, 0, 0, 0xffff];
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !is_link_local
+        && !is_ipv4_mapped
+}
+
+fn probe_local_ipv4(target: &str) -> Option<Ipv4Addr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect(target).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
+    }
+}
+
+fn detect_local_ipv4() -> Option<Ipv4Addr> {
+    let mut fallback = None;
+    for target in [
+        "1.1.1.1:80",
+        "223.5.5.5:80",
+        "192.168.1.1:80",
+        "10.0.0.1:80",
+        "172.16.0.1:80",
+    ] {
+        if let Some(ip) = probe_local_ipv4(target)
+            && is_usable_local_ipv4(ip)
+        {
+            if ip.is_private() {
+                return Some(ip);
+            }
+            if fallback.is_none() {
+                fallback = Some(ip);
+            }
+        }
+    }
+    fallback
+}
+
+fn probe_local_ipv6(target: &str) -> Option<Ipv6Addr> {
+    let socket = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect(target).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V6(ip) => Some(ip),
+        IpAddr::V4(_) => None,
+    }
+}
+
+fn detect_local_ipv6() -> Option<Ipv6Addr> {
+    for target in ["[2606:4700:4700::1111]:80", "[2400:3200::1]:80"] {
+        if let Some(ip) = probe_local_ipv6(target)
+            && is_usable_local_ipv6(ip)
+        {
+            return Some(ip);
+        }
+    }
+    None
+}
+
+pub fn parse_resolv_conf_nameservers(content: &str) -> Vec<String> {
+    let mut servers = Vec::new();
+    for raw_line in content.lines() {
+        let line = raw_line.split(['#', ';']).next().unwrap_or("").trim();
+        let mut tokens = line.split_whitespace();
+        let Some(directive) = tokens.next() else {
+            continue;
+        };
+        if !directive.eq_ignore_ascii_case("nameserver") {
+            continue;
+        }
+        let Some(raw_addr) = tokens.next() else {
+            continue;
+        };
+        let addr_part = raw_addr.split('%').next().unwrap_or("");
+        if addr_part.parse::<IpAddr>().is_err() {
+            continue;
+        }
+        if !servers.iter().any(|existing| existing == raw_addr) {
+            servers.push(raw_addr.to_owned());
+            if servers.len() >= MAX_LOCAL_DNS_SERVERS {
+                break;
+            }
+        }
+    }
+    servers
+}
+
+pub fn parse_ifconfig_interface_ips(output: &str) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
+    let mut ipv4_private = None;
+    let mut ipv4_fallback = None;
+    let mut ipv6_preferred = None;
+    let mut ipv6_deprecated = None;
+
+    for raw_line in output.lines() {
+        let trimmed = raw_line.trim();
+        let mut tokens = trimmed.split_whitespace();
+        let Some(kind) = tokens.next() else {
+            continue;
+        };
+        let Some(raw_addr) = tokens.next() else {
+            continue;
+        };
+        let addr_part = raw_addr.split('%').next().unwrap_or("");
+        match kind {
+            "inet" => {
+                if let Ok(ip) = addr_part.parse::<Ipv4Addr>()
+                    && is_usable_local_ipv4(ip)
+                {
+                    if ip.is_private() && ipv4_private.is_none() {
+                        ipv4_private = Some(ip);
+                    } else if ipv4_fallback.is_none() {
+                        ipv4_fallback = Some(ip);
+                    }
+                }
+            }
+            "inet6" => {
+                if let Ok(ip) = addr_part.parse::<Ipv6Addr>()
+                    && is_usable_local_ipv6(ip)
+                {
+                    let is_deprecated = tokens.any(|tok| tok.eq_ignore_ascii_case("deprecated"));
+                    if !is_deprecated && ipv6_preferred.is_none() {
+                        ipv6_preferred = Some(ip);
+                    } else if ipv6_deprecated.is_none() {
+                        ipv6_deprecated = Some(ip);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (
+        ipv4_private.or(ipv4_fallback),
+        ipv6_preferred.or(ipv6_deprecated),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn detect_interface_ips_macos(interface: &str) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
+    if interface.is_empty()
+        || interface.starts_with('-')
+        || !interface
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return (None, None);
+    }
+    let Ok(output) = std::process::Command::new("/sbin/ifconfig")
+        .arg(interface)
+        .output()
+    else {
+        return (None, None);
+    };
+    if !output.status.success() {
+        return (None, None);
+    }
+    parse_ifconfig_interface_ips(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[derive(Default)]
+struct ScutilResolverBlock {
+    scoped_section: bool,
+    has_domain: bool,
+    interface: Option<String>,
+    nameservers: Vec<String>,
+}
+
+fn push_unique_nameserver(servers: &mut Vec<String>, raw_addr: &str) {
+    let trimmed = raw_addr.trim();
+    let addr_part = trimmed.split('%').next().unwrap_or("");
+    if addr_part.parse::<IpAddr>().is_err() {
+        return;
+    }
+    if servers.len() < MAX_LOCAL_DNS_SERVERS && !servers.iter().any(|existing| existing == trimmed)
+    {
+        servers.push(trimmed.to_owned());
+    }
+}
+
+pub fn parse_scutil_dns_nameservers(output: &str, primary_interface: Option<&str>) -> Vec<String> {
+    let mut blocks: Vec<ScutilResolverBlock> = Vec::new();
+    let mut in_scoped_section = false;
+    let mut current: Option<ScutilResolverBlock> = None;
+
+    for raw_line in output.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("DNS configuration") {
+            if let Some(block) = current.take() {
+                blocks.push(block);
+            }
+            in_scoped_section = trimmed.to_ascii_lowercase().contains("scoped");
+            continue;
+        }
+        if trimmed.starts_with("resolver #") {
+            if let Some(block) = current.take() {
+                blocks.push(block);
+            }
+            current = Some(ScutilResolverBlock {
+                scoped_section: in_scoped_section,
+                ..ScutilResolverBlock::default()
+            });
+            continue;
+        }
+        let Some(block) = current.as_mut() else {
+            continue;
+        };
+        let Some((key, value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        if key.starts_with("nameserver[") {
+            push_unique_nameserver(&mut block.nameservers, value);
+        } else if key == "domain" && !value.is_empty() {
+            block.has_domain = true;
+        } else if key == "if_index"
+            && let Some(iface) = value
+                .split('(')
+                .nth(1)
+                .and_then(|part| part.split(')').next())
+                .map(str::trim)
+                .filter(|iface| !iface.is_empty())
+        {
+            block.interface = Some(iface.to_owned());
+        }
+    }
+    if let Some(block) = current {
+        blocks.push(block);
+    }
+
+    if let Some(iface) = primary_interface.map(str::trim).filter(|s| !s.is_empty()) {
+        // Prefer a default (non-domain-specific) resolver matching the active physical interface:
+        // check the scoped section first (accurate even when TUN hijacks resolver #1), then main.
+        for scoped_first in [true, false] {
+            if let Some(block) = blocks.iter().find(|b| {
+                b.scoped_section == scoped_first
+                    && !b.has_domain
+                    && !b.nameservers.is_empty()
+                    && b.interface.as_deref() == Some(iface)
+            }) {
+                return block.nameservers.clone();
+            }
+        }
+    }
+
+    // Otherwise prefer the first default (non-domain) resolver block in the main section,
+    // then any scoped default block, then collect unique nameservers across all blocks.
+    if let Some(block) = blocks
+        .iter()
+        .find(|b| !b.scoped_section && !b.has_domain && !b.nameservers.is_empty())
+    {
+        return block.nameservers.clone();
+    }
+    if let Some(block) = blocks
+        .iter()
+        .find(|b| !b.has_domain && !b.nameservers.is_empty())
+    {
+        return block.nameservers.clone();
+    }
+
+    let mut fallback = Vec::new();
+    for block in &blocks {
+        for ns in &block.nameservers {
+            push_unique_nameserver(&mut fallback, ns);
+            if fallback.len() >= MAX_LOCAL_DNS_SERVERS {
+                return fallback;
+            }
+        }
+    }
+    fallback
+}
+
+#[cfg(target_os = "macos")]
+fn read_scutil_dns_servers_macos(primary_interface: Option<&str>) -> Vec<String> {
+    let Ok(output) = std::process::Command::new("/usr/sbin/scutil")
+        .arg("--dns")
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    parse_scutil_dns_nameservers(&String::from_utf8_lossy(&output.stdout), primary_interface)
+}
+
+fn read_system_dns_servers(primary_interface: Option<&str>) -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let scutil_servers = read_scutil_dns_servers_macos(primary_interface);
+        if !scutil_servers.is_empty() {
+            return scutil_servers;
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = primary_interface;
+
+    #[cfg(unix)]
+    {
+        std::fs::read_to_string("/etc/resolv.conf")
+            .map(|content| parse_resolv_conf_nameservers(&content))
+            .unwrap_or_default()
+    }
+    #[cfg(not(unix))]
+    {
+        Vec::new()
+    }
+}
+
+pub fn collect_local_network_info() -> LocalNetworkSnapshot {
+    use crate::platform::{MacNetworkContextProvider, NetworkContextProvider as _};
+
+    let context = MacNetworkContextProvider.current();
+    let primary_interface = context.primary_interface.clone();
+    let interface_name = context.primary_interface.or(context.primary_service);
+    let wifi_ssid = context.wifi_ssid;
+
+    #[cfg(target_os = "macos")]
+    let (iface_ipv4, iface_ipv6) = primary_interface
+        .as_deref()
+        .map(detect_interface_ips_macos)
+        .unwrap_or((None, None));
+    #[cfg(not(target_os = "macos"))]
+    let (iface_ipv4, iface_ipv6): (Option<Ipv4Addr>, Option<Ipv6Addr>) = (None, None);
+
+    let lan_ipv4 = iface_ipv4
+        .or_else(detect_local_ipv4)
+        .map(|ip| ip.to_string());
+    let local_ipv6 = iface_ipv6
+        .or_else(detect_local_ipv6)
+        .map(|ip| ip.to_string());
+    let dns_servers = read_system_dns_servers(primary_interface.as_deref());
+
+    LocalNetworkSnapshot {
+        interface_name,
+        wifi_ssid,
+        lan_ipv4,
+        local_ipv6,
+        dns_servers,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1671,5 +2045,163 @@ mod tests {
         let invalid_pair = probe_direct_outbound_with_provider(&invalid);
         assert!(invalid_pair.ipv4.is_none());
         assert!(invalid_pair.error.is_some());
+    }
+
+    #[test]
+    fn parses_resolv_conf_nameservers_deduplicated_and_capped() {
+        let sample = r#"
+# macOS Notice
+; semicolon comment
+search example.local
+options ndots:2
+nameserver 192.168.1.1
+nameserver 1.1.1.1 # inline comment
+nameserver 192.168.1.1
+nameserver not-an-ip
+nameserver 2606:4700:4700::1111
+nameserver 8.8.8.8
+"#;
+        assert_eq!(
+            parse_resolv_conf_nameservers(sample),
+            vec![
+                "192.168.1.1".to_owned(),
+                "1.1.1.1".to_owned(),
+                "2606:4700:4700::1111".to_owned(),
+            ]
+        );
+        assert_eq!(
+            parse_resolv_conf_nameservers("nameserver fe80::1%en0\n"),
+            vec!["fe80::1%en0".to_owned()]
+        );
+        assert!(parse_resolv_conf_nameservers("# empty\nsearch lan\n").is_empty());
+    }
+
+    #[test]
+    fn filters_usable_local_ipv4_and_ipv6_addresses() {
+        assert!(is_usable_local_ipv4(Ipv4Addr::new(192, 168, 1, 24)));
+        assert!(is_usable_local_ipv4(Ipv4Addr::new(10, 0, 0, 5)));
+        assert!(is_usable_local_ipv4(Ipv4Addr::new(172, 16, 4, 9)));
+        assert!(is_usable_local_ipv4(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(!is_usable_local_ipv4(Ipv4Addr::LOCALHOST));
+        assert!(!is_usable_local_ipv4(Ipv4Addr::UNSPECIFIED));
+        assert!(!is_usable_local_ipv4(Ipv4Addr::new(169, 254, 1, 2)));
+        assert!(!is_usable_local_ipv4(Ipv4Addr::new(224, 0, 0, 1)));
+        assert!(!is_usable_local_ipv4(Ipv4Addr::BROADCAST));
+        assert!(!is_usable_local_ipv4(Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(!is_usable_local_ipv4(Ipv4Addr::new(198, 19, 255, 254)));
+
+        assert!(is_usable_local_ipv6(
+            "2406:da18:88a:3304::1".parse::<Ipv6Addr>().unwrap()
+        ));
+        assert!(is_usable_local_ipv6("fd00::1".parse::<Ipv6Addr>().unwrap()));
+        assert!(!is_usable_local_ipv6(Ipv6Addr::LOCALHOST));
+        assert!(!is_usable_local_ipv6(Ipv6Addr::UNSPECIFIED));
+        assert!(!is_usable_local_ipv6(
+            "fe80::1".parse::<Ipv6Addr>().unwrap()
+        ));
+        assert!(!is_usable_local_ipv6(
+            "febf::1".parse::<Ipv6Addr>().unwrap()
+        ));
+        assert!(!is_usable_local_ipv6(
+            "ff02::1".parse::<Ipv6Addr>().unwrap()
+        ));
+        assert!(!is_usable_local_ipv6(
+            "::ffff:192.168.1.1".parse::<Ipv6Addr>().unwrap()
+        ));
+    }
+
+    #[test]
+    fn collect_local_network_info_returns_valid_filtered_fields() {
+        let snapshot = collect_local_network_info();
+        assert!(snapshot.dns_servers.len() <= MAX_LOCAL_DNS_SERVERS);
+        if let Some(ip) = snapshot.lan_ipv4.as_deref() {
+            let parsed = ip.parse::<Ipv4Addr>().expect("lan_ipv4 must parse as IPv4");
+            assert!(is_usable_local_ipv4(parsed));
+        }
+        if let Some(ip) = snapshot.local_ipv6.as_deref() {
+            let parsed = ip
+                .parse::<Ipv6Addr>()
+                .expect("local_ipv6 must parse as IPv6");
+            assert!(is_usable_local_ipv6(parsed));
+        }
+    }
+
+    #[test]
+    fn parses_ifconfig_output_for_physical_ipv4_and_global_ipv6() {
+        let sample = r#"
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	ether 9e:eb:24:80:6d:71
+	inet6 fe80::e1:1c67:697b:dda8%en0 prefixlen 64 secured scopeid 0xe
+	inet6 240e:390:2cb:6890::old prefixlen 64 deprecated autoconf
+	inet6 240e:390:2cb:6890:cf3:6e4b:9b13:3c94%en0 prefixlen 64 autoconf secured
+	inet 198.18.0.1 netmask 0xffff0000
+	inet 192.168.1.118 netmask 0xffffff00 broadcast 192.168.1.255
+	status: active
+"#;
+        let (v4, v6) = parse_ifconfig_interface_ips(sample);
+        assert_eq!(v4, Some(Ipv4Addr::new(192, 168, 1, 118)));
+        assert_eq!(
+            v6,
+            Some(
+                "240e:390:2cb:6890:cf3:6e4b:9b13:3c94"
+                    .parse::<Ipv6Addr>()
+                    .unwrap()
+            )
+        );
+
+        let link_local_only =
+            "\tinet6 fe80::1%en0 prefixlen 64\n\tinet 127.0.0.1 netmask 0xff000000\n";
+        assert_eq!(parse_ifconfig_interface_ips(link_local_only), (None, None));
+    }
+
+    #[test]
+    fn parses_scutil_dns_preferring_scoped_primary_interface_and_deduplicating() {
+        let sample = r#"
+DNS configuration
+
+resolver #1
+  nameserver[0] : 198.18.0.2
+  if_index : 20 (utun4)
+  flags    : Request A records
+
+resolver #2
+  domain   : corp.internal
+  nameserver[0] : 10.20.0.53
+  if_index : 14 (en0)
+
+DNS configuration (for scoped queries)
+
+resolver #1
+  search domain[0] : lan
+  nameserver[0] : 192.168.1.1
+  nameserver[1] : 1.1.1.1
+  nameserver[2] : 192.168.1.1
+  nameserver[3] : 2606:4700:4700::1111
+  nameserver[4] : 8.8.8.8
+  if_index : 14 (en0)
+  flags    : Scoped, Request A records
+"#;
+        // When primary interface is en0, prefers the scoped en0 resolver over TUN's resolver #1.
+        assert_eq!(
+            parse_scutil_dns_nameservers(sample, Some("en0")),
+            vec![
+                "192.168.1.1".to_owned(),
+                "1.1.1.1".to_owned(),
+                "2606:4700:4700::1111".to_owned(),
+            ]
+        );
+        // Without a matching interface, falls back to the main default resolver #1.
+        assert_eq!(
+            parse_scutil_dns_nameservers(sample, Some("en5")),
+            vec!["198.18.0.2".to_owned()]
+        );
+        assert_eq!(
+            parse_scutil_dns_nameservers(sample, None),
+            vec!["198.18.0.2".to_owned()]
+        );
+        assert!(
+            parse_scutil_dns_nameservers("No DNS configuration available\n", Some("en0"))
+                .is_empty()
+        );
     }
 }

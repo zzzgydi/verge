@@ -263,6 +263,7 @@ pub fn apply(mode: ThemeMode, cx: &mut App) {
     c.description_list_label_foreground = c.muted_foreground;
     c.popover = c.group_box;
     c.popover_foreground = c.foreground;
+    c.overlay = color(0x05070d, 0x0f172a).opacity(if dark { 0.56 } else { 0.24 });
     c.ring = c.primary;
     c.caret = c.primary;
     c.drag_border = c.primary;
@@ -451,6 +452,34 @@ mod tests {
                     );
                 }
             }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn overlay_scrim_is_translucent_in_both_themes(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            Theme::change(ThemeMode::Light, None, cx);
+            apply(ThemeMode::Light, cx);
+            let light_overlay = cx.theme().overlay;
+            assert!(
+                light_overlay.a > 0.15 && light_overlay.a < 0.35,
+                "light overlay scrim must stay softly translucent, got alpha={}",
+                light_overlay.a
+            );
+
+            Theme::change(ThemeMode::Dark, None, cx);
+            apply(ThemeMode::Dark, cx);
+            let dark_overlay = cx.theme().overlay;
+            assert!(
+                dark_overlay.a > 0.45 && dark_overlay.a < 0.70,
+                "dark overlay scrim must stay crisp and translucent, got alpha={}",
+                dark_overlay.a
+            );
+            assert!(
+                dark_overlay.a > light_overlay.a,
+                "dark overlay scrim must be deeper than light overlay scrim"
+            );
         });
     }
 }

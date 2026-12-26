@@ -1,11 +1,15 @@
-use super::{OVERLAY_RADIUS_PX, Panel, SubView};
+use super::{OVERLAY_RADIUS_PX, Panel, SubView, floating_card_shadows, overlay_scrim_color};
 use crate::{
+    appearance,
     i18n::Lang,
     optimization::{Command, Finding, Measurement, Report, Severity, Snapshot},
     ui::{Page, UiRequest, UiResponse, UiResponseEnvelope},
     view::MainView,
 };
-use gpui_kit::component::Root;
+use gpui_kit::component::{
+    ActiveTheme as _, Root,
+    theme::{Theme, ThemeMode},
+};
 use gpui_kit::{AppContext as _, Modifiers, TestAppContext, px, size};
 use std::{cell::RefCell, rc::Rc, sync::mpsc};
 
@@ -251,7 +255,9 @@ fn direct_check_runs_without_consent_wall_and_probes_toggle_in_place(cx: &mut Te
 }
 
 #[gpui_kit::test]
-fn healthy_report_with_manual_groups_exposes_secondary_compare_action(cx: &mut TestAppContext) {
+fn healthy_report_with_manual_groups_hides_manual_replacement_and_keeps_config_audit(
+    cx: &mut TestAppContext,
+) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         cx.set_reduce_motion(true);
@@ -259,6 +265,18 @@ fn healthy_report_with_manual_groups_exposes_secondary_compare_action(cx: &mut T
     let healthy_with_groups = Report {
         id: 1,
         groups: vec!["Proxy".into(), "Media".into()],
+        findings: vec![
+            Finding {
+                code: "profile".into(),
+                severity: Severity::Pass,
+                detail: String::new(),
+            },
+            Finding {
+                code: "config_audit".into(),
+                severity: Severity::Notice,
+                detail: "tcp-concurrent=off; process-rules=46".into(),
+            },
+        ],
         measurements: (0..2)
             .map(|target| Measurement {
                 node: "HK-01".into(),
@@ -271,6 +289,7 @@ fn healthy_report_with_manual_groups_exposes_secondary_compare_action(cx: &mut T
     };
     let (_, cx) = cx.add_window_view(|window, cx| {
         let panel = cx.new(|_| Panel {
+            optimize: true,
             snapshot: Snapshot {
                 active_probes: true,
                 report: Some(healthy_with_groups),
@@ -284,15 +303,81 @@ fn healthy_report_with_manual_groups_exposes_secondary_compare_action(cx: &mut T
     cx.run_until_parked();
 
     assert!(cx.debug_bounds("health-primary").is_some());
-    let compare_btn = cx
-        .debug_bounds("health-open-compare")
-        .expect("healthy report with manual groups must show secondary compare button");
-    assert!(cx.debug_bounds("health-group-picker").is_none());
+    assert!(
+        cx.debug_bounds("health-open-compare").is_none(),
+        "healthy report must hide compare alternatives button"
+    );
+    assert!(
+        cx.debug_bounds("health-group-picker").is_none(),
+        "healthy report must hide manual group picker even when optimize flag is set"
+    );
+    assert!(
+        cx.debug_bounds("health-optimize").is_none(),
+        "healthy report must hide find replacement CTA"
+    );
+    assert!(
+        cx.debug_bounds("health-alerts-card").is_some(),
+        "static config audit card must remain visible in healthy state"
+    );
+}
 
-    cx.simulate_click(compare_btn.center(), Modifiers::default());
+#[gpui_kit::test]
+fn degraded_report_shows_manual_replacement_controls_and_preserves_static_config_audit(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let degraded = Report {
+        id: 2,
+        groups: vec!["Proxy".into(), "Media".into()],
+        findings: vec![
+            Finding {
+                code: "profile".into(),
+                severity: Severity::Pass,
+                detail: String::new(),
+            },
+            Finding {
+                code: "config_audit".into(),
+                severity: Severity::Notice,
+                detail: "tcp-concurrent=off".into(),
+            },
+        ],
+        measurements: vec![Measurement {
+            node: "HK-01".into(),
+            target: 0,
+            delay_ms: None,
+            captured_at: 1,
+        }],
+        ..Default::default()
+    };
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let panel = cx.new(|_| Panel {
+            snapshot: Snapshot {
+                active_probes: true,
+                report: Some(degraded),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        Root::new(panel, window, cx)
+    });
+    cx.simulate_resize(size(px(450.), px(720.)));
     cx.run_until_parked();
+
     assert!(cx.debug_bounds("health-group-picker").is_some());
     assert!(cx.debug_bounds("health-optimize").is_some());
+    assert!(
+        cx.debug_bounds("health-alerts-card").is_some(),
+        "static config audit card must remain visible in degraded state"
+    );
+    let picker_label = cx.debug_bounds("health-group-picker-label").unwrap();
+    let picker_icon = cx.debug_bounds("health-group-picker-icon").unwrap();
+    assert!(
+        picker_label.right() <= picker_icon.left(),
+        "group picker label must sit to the left of its dropdown chevron"
+    );
 }
 
 #[gpui_kit::test]
@@ -683,15 +768,12 @@ fn redesigned_hierarchy_prioritizes_alerts_and_places_trailing_arrows_right_of_l
         );
     }
 
-    let compare_btn = cx.debug_bounds("health-open-compare").unwrap();
-    cx.simulate_click(compare_btn.center(), Modifiers::default());
-    cx.run_until_parked();
-    let picker_label = cx.debug_bounds("health-group-picker-label").unwrap();
-    let picker_icon = cx.debug_bounds("health-group-picker-icon").unwrap();
     assert!(
-        picker_label.right() <= picker_icon.left(),
-        "group picker label must sit to the left of its dropdown chevron"
+        cx.debug_bounds("health-open-compare").is_none(),
+        "healthy report must hide manual replacement controls while preserving static config audit"
     );
+    assert!(cx.debug_bounds("health-group-picker").is_none());
+    assert!(cx.debug_bounds("health-optimize").is_none());
 }
 
 #[gpui_kit::test]
@@ -858,11 +940,7 @@ fn subview_transitions_refocus_overlay_so_focus_trap_and_escape_keep_working(
     cx.run_until_parked();
     assert_focus_trapped(cx, "returning from History subview");
 
-    // Main -> inline Compare subview (unmounts health-open-compare button) -> Escape closes card.
-    let compare = cx.debug_bounds("health-open-compare").unwrap();
-    cx.simulate_click(compare.center(), Modifiers::default());
-    cx.run_until_parked();
-    assert_focus_trapped(cx, "entering inline Compare view");
+    assert!(cx.debug_bounds("health-open-compare").is_none());
 
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
@@ -921,7 +999,7 @@ fn inline_compare_open_proxies_cta_places_trailing_arrow_right_of_label(cx: &mut
 }
 
 #[gpui_kit::test]
-fn diagnostic_result_recheck_and_compare_buttons_share_height_and_alignment(
+fn degraded_result_replacement_controls_and_recheck_share_height_and_alignment(
     cx: &mut TestAppContext,
 ) {
     cx.update(|cx| {
@@ -945,20 +1023,12 @@ fn diagnostic_result_recheck_and_compare_buttons_share_height_and_alignment(
                         severity: Severity::Pass,
                         detail: "Main".into(),
                     }],
-                    measurements: vec![
-                        crate::optimization::Measurement {
-                            node: "HK-01".into(),
-                            target: 0,
-                            delay_ms: Some(45),
-                            captured_at: crate::optimization::now(),
-                        },
-                        crate::optimization::Measurement {
-                            node: "HK-01".into(),
-                            target: 1,
-                            delay_ms: Some(52),
-                            captured_at: crate::optimization::now(),
-                        },
-                    ],
+                    measurements: vec![crate::optimization::Measurement {
+                        node: "HK-01".into(),
+                        target: 0,
+                        delay_ms: None,
+                        captured_at: crate::optimization::now(),
+                    }],
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -976,18 +1046,52 @@ fn diagnostic_result_recheck_and_compare_buttons_share_height_and_alignment(
     });
     cx.run_until_parked();
 
+    let picker = cx
+        .debug_bounds("health-group-picker")
+        .expect("group picker must render in degraded result card");
+    let optimize = cx
+        .debug_bounds("health-optimize")
+        .expect("find replacement button must render beside group picker");
     let recheck = cx
-        .debug_bounds("health-primary")
-        .expect("recheck button must render in healthy result card");
-    let compare = cx
-        .debug_bounds("health-open-compare")
-        .expect("compare button must render beside recheck button");
+        .debug_bounds("health-run")
+        .expect("recheck button must render alongside replacement controls");
     assert!(
-        (recheck.size.height - compare.size.height).abs() < px(0.5),
-        "recheck ({recheck:?}) and compare ({compare:?}) buttons must share identical height"
+        (picker.size.height - optimize.size.height).abs() < px(0.5),
+        "picker ({picker:?}) and optimize ({optimize:?}) buttons must share identical height"
     );
     assert!(
-        (recheck.center().y - compare.center().y).abs() < px(1.),
-        "recheck ({recheck:?}) and compare ({compare:?}) buttons must align on one row"
+        (optimize.size.height - recheck.size.height).abs() < px(0.5),
+        "optimize ({optimize:?}) and recheck ({recheck:?}) buttons must share identical height"
     );
+    assert!(
+        (picker.center().y - optimize.center().y).abs() < px(1.),
+        "picker ({picker:?}) and optimize ({optimize:?}) buttons must align on one row"
+    );
+}
+
+#[gpui_kit::test]
+fn overlay_scrim_uses_theme_overlay_and_elevation_scales_with_progress(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            Theme::change(mode, None, cx);
+            appearance::apply(mode, cx);
+            let theme_overlay = cx.theme().overlay;
+            assert_eq!(overlay_scrim_color(cx, 1.0), theme_overlay);
+            assert_eq!(overlay_scrim_color(cx, 0.0).a, 0.0);
+            assert!(
+                (overlay_scrim_color(cx, 0.5).a - theme_overlay.a * 0.5).abs() < 0.001,
+                "{mode:?}: scrim alpha must scale linearly with progress"
+            );
+
+            let shadows = floating_card_shadows(cx, 1.0);
+            assert_eq!(shadows.len(), 3);
+            assert!(shadows[0].inset, "first layer is 1px top surface highlight");
+            assert!(
+                !shadows[1].inset,
+                "second layer is tight ambient contact shadow"
+            );
+            assert!(!shadows[2].inset, "third layer is wide soft key shadow");
+        }
+    });
 }

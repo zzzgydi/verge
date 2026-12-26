@@ -258,70 +258,66 @@ impl OverlayState {
 }
 
 fn overlay_scrim_color(cx: &App, progress: f32) -> Hsla {
-    let alpha = progress.clamp(0.0, 1.0);
-    if cx.theme().is_dark() {
-        Hsla::from(rgb(0x090b12)).opacity(0.44 * alpha)
-    } else {
-        Hsla::from(rgb(0x161c2e)).opacity(0.16 * alpha)
-    }
+    cx.theme().overlay.opacity(progress.clamp(0.0, 1.0))
 }
 
 fn floating_card_border(cx: &App) -> Hsla {
     if cx.theme().is_dark() {
-        Hsla::white().opacity(0.11)
+        Hsla::white().opacity(0.13)
     } else {
-        Hsla::from(rgb(0x182038)).opacity(0.11)
+        Hsla::from(rgb(0x0f172a)).opacity(0.12)
     }
 }
 
 fn floating_card_shadows(cx: &App, progress: f32) -> Vec<BoxShadow> {
     let alpha = progress.clamp(0.0, 1.0);
     if cx.theme().is_dark() {
+        let umbra = Hsla::from(rgb(0x03050a));
         vec![
             BoxShadow {
-                color: Hsla::white().opacity(0.09 * alpha),
+                color: Hsla::white().opacity(0.10 * alpha),
                 offset: point(px(0.), px(1.)),
                 blur_radius: px(0.),
                 spread_radius: px(0.),
                 inset: true,
             },
             BoxShadow {
-                color: Hsla::black().opacity(0.58 * alpha),
-                offset: point(px(0.), px(22.)),
-                blur_radius: px(52.),
-                spread_radius: px(-10.),
+                color: umbra.opacity(0.42 * alpha),
+                offset: point(px(0.), px(2.)),
+                blur_radius: px(8.),
+                spread_radius: px(-1.),
                 inset: false,
             },
             BoxShadow {
-                color: Hsla::black().opacity(0.36 * alpha),
-                offset: point(px(0.), px(6.)),
-                blur_radius: px(16.),
-                spread_radius: px(-3.),
+                color: umbra.opacity(0.62 * alpha),
+                offset: point(px(0.), px(24.)),
+                blur_radius: px(56.),
+                spread_radius: px(-12.),
                 inset: false,
             },
         ]
     } else {
-        let slate = Hsla::from(rgb(0x12182b));
+        let slate = Hsla::from(rgb(0x0f172a));
         vec![
             BoxShadow {
-                color: slate.opacity(0.16 * alpha),
-                offset: point(px(0.), px(20.)),
+                color: Hsla::white().opacity(0.75 * alpha),
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(0.),
+                spread_radius: px(0.),
+                inset: true,
+            },
+            BoxShadow {
+                color: slate.opacity(0.09 * alpha),
+                offset: point(px(0.), px(2.)),
+                blur_radius: px(6.),
+                spread_radius: px(-1.),
+                inset: false,
+            },
+            BoxShadow {
+                color: slate.opacity(0.18 * alpha),
+                offset: point(px(0.), px(22.)),
                 blur_radius: px(48.),
                 spread_radius: px(-10.),
-                inset: false,
-            },
-            BoxShadow {
-                color: slate.opacity(0.10 * alpha),
-                offset: point(px(-2.), px(8.)),
-                blur_radius: px(20.),
-                spread_radius: px(-4.),
-                inset: false,
-            },
-            BoxShadow {
-                color: slate.opacity(0.06 * alpha),
-                offset: point(px(0.), px(1.)),
-                blur_radius: px(3.),
-                spread_radius: px(0.),
                 inset: false,
             },
         ]
@@ -483,6 +479,9 @@ impl Panel {
                 .is_none_or(|name| !report.groups.contains(name))
         {
             self.selected_group = None;
+        }
+        if !sections::allow_manual_replacement(&summarize(&snapshot)) {
+            self.optimize = false;
         }
         self.snapshot = snapshot;
         self.lang = lang;
@@ -1174,7 +1173,9 @@ impl Panel {
             return hero.child(self.plan_card(report, plan, cx));
         }
 
+        let show_manual_replacement = sections::allow_manual_replacement(&verdict);
         if let Some(report) = &self.snapshot.report
+            && show_manual_replacement
             && (verdict.next == Next::Compare || self.optimize)
         {
             return hero.child(self.inline_compare_bar(report, cx));
@@ -1192,11 +1193,12 @@ impl Panel {
                         .disabled(self.disabled())
                         .on_click(cx.listener(|this, _, _, cx| this.request_check(cx))),
                 );
-                if self
-                    .snapshot
-                    .report
-                    .as_ref()
-                    .is_some_and(|report| !report.groups.is_empty())
+                if show_manual_replacement
+                    && self
+                        .snapshot
+                        .report
+                        .as_ref()
+                        .is_some_and(|report| !report.groups.is_empty())
                 {
                     actions = actions.child(
                         Button::new("health-open-compare")
