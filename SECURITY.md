@@ -44,7 +44,7 @@ Verge handles network traffic routing, system proxy/TUN configuration, and local
 ### 3. Credential Storage & Redaction
 
 - On macOS, the optional external controller secret is stored in Keychain; runtime YAML files containing sensitive fields are written with owner-only permissions.
-- All diagnostic exports, rotated logs, and MCP read/preview responses automatically redact node passwords, UUIDs, private keys, passphrases, `tuic-server`/`users`, `authentication`, controller secrets, provider headers, subscription URLs, and the user's home path.
+- Diagnostic exports, rotated logs, MCP profile/config read & preview responses, and `tap_inspect_flow` automatically redact node passwords, UUIDs, private keys, passphrases, `tuic-server`/`users`, `authentication`, controller secrets, provider headers, subscription URLs, sensitive HTTP query/header/JSON keys, and the user's home path. User-authored custom scripts, Merge YAML comments, and Whistle-style rule files (`tap_get_rules`) are returned as written and should not contain raw secrets.
 
 ### 4. Sandboxed Profile Scripts
 

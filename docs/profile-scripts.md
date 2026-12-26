@@ -22,7 +22,7 @@ plain object containing JSON-compatible values. Promises, asynchronous work,
 accessors, cycles, undefined, non-finite numbers, unsafe integers, tagged YAML,
 and non-string YAML keys are rejected rather than silently converted.
 
-The order is source YAML → global Merge → global script → profile script →
+The order is source YAML → global Merge → profile Merge → global script → profile script →
 Network overrides → private runtime controller/TUN settings. Script output does
 not overwrite the imported subscription YAML. A content-addressed private cache
 reuses the same result for matching inputs, validation, activation, refreshes,

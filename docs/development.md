@@ -1,0 +1,137 @@
+# Development & Building
+
+This guide covers building Verge from source, running an isolated development instance alongside a daily-driver installation, packaging release artifacts, and running the test suite.
+
+---
+
+## Requirements
+
+### macOS (Primary)
+- **macOS 15+** (Apple Silicon for `.app` / `.dmg` packaging)
+- **Xcode Command Line Tools**
+- **Rust `1.100+`** (`stable` via `rust-toolchain.toml`, with `rustfmt` and `clippy`)
+- **Python 3** and **`jq`** (used by `scripts/dev.sh` and `scripts/ensure-mihomo.sh`)
+
+```bash
+xcode-select --install
+brew install jq
+rustup update stable
+rustup component add --toolchain stable rustfmt clippy
+```
+
+### Linux (`x86_64`)
+Install Rust `1.100+`, Python 3, and the GPUI system libraries (`pkg-config`, `cmake`, `libasound2-dev`, `libfreetype-dev`, `libfontconfig1-dev`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`, `libwayland-dev`, `libxcb1-dev`, `libxcb-shape0-dev`, `libxcb-xfixes0-dev`, `libvulkan-dev`, `libssl-dev`). See `.github/workflows/release.yml` for the exact CI setup.
+
+### Windows (`x86_64`)
+Install Rust `1.100+` (`msvc` toolchain), PowerShell 5.1+, and Python 3.
+
+---
+
+## Running in Development (macOS)
+
+```bash
+git clone https://github.com/zzzgydi/verge.git
+cd verge
+make dev
+```
+
+`make dev` builds and launches `dist/Verge Dev.app` (`com.zzzgydi.verge.dev`) with isolated storage at `~/Library/Application Support/Verge Dev` and a separate Keychain service, so it runs safely alongside `/Applications/Verge.app`.
+
+Dev builds automatically block host-level mutations: system proxy/PAC, TUN, privileged helper installation/uninstallation, global hotkeys, login items, and in-app self-updates.
+
+### Common `make` Targets
+
+| Command | Description |
+| --- | --- |
+| `make dev` | Build and launch isolated `Verge Dev.app` |
+| `make dev-build` | Rebuild `Verge Dev.app` and stop the previous Dev daemon without opening a window |
+| `make dev-stop` | Stop the Dev daemon, core, and GUI |
+| `VERGE_DEV_PROFILE=release make dev` | Run Dev with release optimizations while keeping Dev isolation |
+| `make mihomo` | Prepare the pinned `verge-mihomo` binary in local cache |
+| `make mihomo-check` | Check upstream Mihomo releases against `assets/mihomo/manifest.json` |
+| `make mihomo-upgrade` | Advance the pinned Mihomo manifest and refresh local cache |
+| `make tapd` | Prepare the pinned `verge-tapd` binary (when configured in `assets/tap/manifest.json`) |
+| `make tapd-check` / `make tapd-upgrade` | Check or advance `assets/tap/manifest.json` |
+
+---
+
+## Environment Overrides
+
+| Variable | Purpose |
+| --- | --- |
+| `VERGE_DATA_DIR` | Absolute data directory path (Dev defaults to `~/Library/Application Support/Verge Dev`; stable defaults to `~/Library/Application Support/Verge`) |
+| `VERGE_DEV_PROFILE` | `dev` (default) or `release` optimization for `make dev` |
+| `VERGE_DIST_DIR` | Absolute output directory for `make release` (defaults to `<repo>/dist`) |
+| `VERGE_MIHOMO_BIN` | Override the Mihomo executable path |
+| `VERGE_MIHOMO_CACHE_DIR` | Override the local Mihomo cache directory |
+| `VERGE_MIHOMO_MANIFEST` | Override the Mihomo sidecar manifest path |
+| `VERGE_TAPD_PATH` | Override the optional `verge-tapd` MitM binary path (useful while `assets/tap/manifest.json` is `unreleased`) |
+| `VERGE_TAPD_CACHE_DIR` | Override the local `verge-tapd` cache directory |
+| `VERGE_TAPD_MANIFEST` | Override the `verge-tapd` sidecar manifest path |
+| `VERGE_CONTROLLER` | Override the loopback controller address |
+| `VERGE_SECRET` | Override the controller secret |
+| `VERGE_NETWORK_SERVICES` | Comma-separated macOS network service names |
+| `VERGE_HELPER_SOCKET` | Override the privileged-helper Unix socket path |
+| `VERGE_CODESIGN_IDENTITY` | Apple Developer ID code-signing identity for `make release` (defaults to ad-hoc `-`) |
+
+---
+
+## Building Release Artifacts
+
+### macOS (`arm64`)
+
+```bash
+make release
+```
+
+Outputs in `dist/` (or `$VERGE_DIST_DIR`):
+
+- `Verge.app` — Standalone application bundle with pinned `verge-mihomo`, `verge-helper`, and optional `verge-tapd`
+- `Verge-macos-arm64.dmg` & `.sha256` — Drag-to-install DMG (uses `create-dmg` in interactive macOS sessions and headless `hdiutil` automatically in CI)
+- `Verge-macos-arm64.zip` & `.sha256` — In-app updater archive
+
+With Developer ID signing:
+
+```bash
+VERGE_CODESIGN_IDENTITY="Developer ID Application: Example (TEAMID)" make release
+```
+
+- **Local signing vs. CI notarization**: `make release` (`apps/verge/scripts/build-macos-app.sh`) handles local code signing (ad-hoc `-` by default, or your `VERGE_CODESIGN_IDENTITY`) and packaging; Apple notarization (`xcrun notarytool`) and stapling (`xcrun stapler`) run in `.github/workflows/release.yml` when Apple signing and notary secrets are configured. Note that `release.yml` creates a `--draft` GitHub Release for manual review before publication.
+- **In-app self-update verification**: Verge verifies `Verge-macos-arm64.zip` against `Verge-macos-arm64.zip.sha256`, checks `codesign --verify --deep --strict`, and enforces same-signer identity matching (an ad-hoc build only upgrades to an ad-hoc build; a Developer ID build only upgrades to the same signing authority). See [SECURITY.md](../SECURITY.md) for details.
+
+Useful helpers:
+- `make release-size` — Print artifact sizes
+- `make release-run` — Build and launch the release bundle from the terminal
+
+### Linux (`x86_64`)
+
+```bash
+./scripts/build-linux-release.sh
+```
+
+Produces `dist/Verge-linux-x86_64.tar.gz` and `.sha256`.
+
+### Windows (`x86_64`)
+
+```powershell
+./scripts/build-windows-release.ps1
+```
+
+Produces `dist/Verge-windows-x86_64.zip` and `.sha256`.
+
+---
+
+## Testing
+
+```bash
+# Full Rust workspace test suite + strict Clippy (-D warnings)
+./scripts/check-rust-workspaces.sh
+
+# Release manifest helper unit tests
+python3 -m unittest scripts/test_mihomo_release.py
+python3 -m unittest scripts/test_tap_release.py
+
+# Opt-in real Mihomo contract tests (requires binary matching assets/mihomo/manifest.json)
+MIHOMO_BIN=/absolute/path/to/verge-mihomo cargo test -p verge --test mihomo_contract -- --ignored
+MIHOMO_BIN=/absolute/path/to/verge-mihomo cargo test -p verge --test mihomo_runtime_contract -- --ignored
+```

@@ -53,7 +53,7 @@ Use this skill whenever the user asks to inspect, troubleshoot, edit, or automat
 
 Verge runs profile and global scripts in an isolated Boa 0.22 worker subprocess:
 - Entry point: `function main(config, profileName, context)` (`context` has `{ profileId, apiVersion: 1 }`).
-- Pipeline order: `source YAML -> global Merge -> global script -> profile script -> network overrides -> runtime controller/TUN`.
+- Pipeline order: `source YAML -> global Merge -> profile Merge -> global script -> profile script -> network overrides -> runtime controller/TUN`.
 - **Hard sandbox rules**: no filesystem/network/timers/modules; no `async`/Promises; do not leave `undefined`, `NaN`, `Infinity`, cycles, or accessors in the returned object; script size ≤ 256 KiB; 5-second timeout; fixed Unix-epoch clock.
 
 ### Template A: Append Custom Proxy Nodes & Attach to Proxy Groups
@@ -195,10 +195,10 @@ Verge exposes 11 MitM MCP tools backed by the local `verge-tapd` sidecar and Mih
 | `tap_get_flow` | Read-only | Get sanitized metadata for a single flow by `id` (no raw headers/query/bodies). |
 | `tap_search_flows` | Read-only | Search sanitized flow metadata by `host` substring. |
 | `tap_inspect_flow` | Read-only | Inspect a flow's sanitized URL/query, request & response headers, text/JSON bodies (`max_body_bytes` default `16384`, clamped `1..=65536`; binary bodies omitted), SSE events (up to 50), and WS frames (up to 50). All sensitive query keys, headers, and nested JSON fields are redacted to `[REDACTED]`. |
-| `tap_get_rules` | Read-only | Read active Whistle rule groups, named values, and breakpoint rules from running `verge-tapd`. |
-| `tap_update_scope` | Write (undo) | Incrementally add/remove `domains`, `processes`, `bypass_hosts`, or update `scope_mode`, `upstream_mode` (`"mihomo_loopback"` vs `"direct"`), `block_quic`, `storage_mb`. Hot-reloads Mihomo when running, reports overridden live Mihomo rules, and records an undo snapshot. Switching to `"all_http"` requires `confirmed: true`. |
+| `tap_get_rules` | Read-only | Read Whistle-style rule groups, named values, and breakpoint rules (from running `verge-tapd` or offline `<tap_data_dir>/rules.json`; returned verbatim as authored). |
+| `tap_update_scope` | Write (undo) | Incrementally `add_domains`/`remove_domains`, `add_processes`/`remove_processes`, `add_bypass_hosts`/`remove_bypass_hosts`, or update `scope_mode`, `upstream_mode` (`"mihomo_loopback"` vs `"direct"`), `block_quic`, `storage_mb`. Hot-reloads Mihomo when running, reports overridden live Mihomo rules, and records an undo snapshot. Switching to `"all_http"` requires `confirmed: true`. |
 | `tap_control` | Write | `action`: `"start"` / `"stop"` (require `confirmed: true`) or `"pause"` / `"resume"` / `"clear_flows"` (direct). |
-| `tap_update_rules` | Write (undo) | Replace Whistle rule `groups` (plus optional `values` and `breakpoints`) on running `verge-tapd`; records an undo snapshot for `verge_revert_last_change`. |
+| `tap_update_rules` | Write (undo) | Replace Whistle-style rule `groups` (plus optional `values` and `breakpoints`) on running `verge-tapd` or offline `<tap_data_dir>/rules.json`; records an undo snapshot for `verge_revert_last_change`. |
 | `tap_compose` | Write (`confirmed: true`) | Send a custom `http://` or `https://` request through the MitM capture proxy and return `{ flow_id }`. |
 
 ### End-to-End MitM Debugging Recipe
