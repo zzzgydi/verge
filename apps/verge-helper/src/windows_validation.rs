@@ -346,5 +346,12 @@ mod tests {
             !windows_canonical_path_within(r"C:\Users\verge\Verge\mihomo", r"C:\"),
             "bare drive root must never authorize arbitrary paths"
         );
+        assert!(
+            !windows_canonical_path_within(
+                r"C:\Users\runneradmin\AppData\Local\Temp\Verge\mihomo",
+                r"C:\Users\RUNNER~1\AppData\Local\Temp\Verge",
+            ),
+            "uncanonicalized 8.3 aliases must not match lexically; callers must canonicalize both paths"
+        );
     }
 }

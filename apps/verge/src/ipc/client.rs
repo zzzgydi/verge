@@ -243,19 +243,20 @@ mod tests {
         dir.join("daemon.sock")
     }
 
-    /// 最小假守护：accept 后应答 Welcome。
-    fn spawn_fake_daemon(socket: &std::path::Path, response: ClientMessage) {
-        let socket = socket.to_path_buf();
+    /// 同步绑定，确保客户端连接前 Windows 已完成端点文件写入和 ACL 设置。
+    fn spawn_fake_daemon(socket: &std::path::Path, response: ClientMessage) -> mpsc::Sender<()> {
+        let listener = super::super::transport::bind_listener(socket).unwrap();
+        let (keep_alive, closed) = mpsc::channel();
         std::thread::spawn(move || {
-            let listener = super::super::transport::bind_listener(&socket).unwrap();
             let (stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut writer = BufWriter::new(stream);
             let _hello: DaemonMessage = frame::read_message(&mut reader).unwrap();
             frame::write_message(&mut writer, &response).unwrap();
-            // 保持连接直到测试结束。
-            std::thread::sleep(Duration::from_secs(10));
+            // 测试结束时发送端被释放，连接随之关闭。
+            let _ = closed.recv();
         });
+        keep_alive
     }
 
     #[test]
@@ -379,14 +380,13 @@ mod tests {
     #[test]
     fn connect_receives_welcome_and_initial_snapshot() {
         let socket = temp_socket("welcome");
-        spawn_fake_daemon(
+        let _daemon = spawn_fake_daemon(
             &socket,
             ClientMessage::Welcome {
                 protocol_version: PROTOCOL_VERSION,
                 initial: test_snapshot(),
             },
         );
-        std::thread::sleep(Duration::from_millis(100));
         let client = IpcClient::connect(&socket, "test").unwrap();
         let mut events = client.into_events();
         match futures::executor::block_on(events.next()) {
@@ -401,14 +401,13 @@ mod tests {
     fn version_mismatch_is_reported() {
         for version in [PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
             let socket = temp_socket(&format!("mismatch-{version}"));
-            spawn_fake_daemon(
+            let _daemon = spawn_fake_daemon(
                 &socket,
                 ClientMessage::Welcome {
                     protocol_version: version,
                     initial: test_snapshot(),
                 },
             );
-            std::thread::sleep(Duration::from_millis(100));
             let error = IpcClient::connect(&socket, "test").unwrap_err();
             assert!(matches!(error, ConnectError::VersionMismatch { .. }));
             let _ = std::fs::remove_file(&socket);
@@ -498,13 +497,12 @@ mod tests {
     #[test]
     fn closed_reason_propagates() {
         let socket = temp_socket("closed");
-        spawn_fake_daemon(
+        let _daemon = spawn_fake_daemon(
             &socket,
             ClientMessage::Closed {
                 reason: "shutting down".into(),
             },
         );
-        std::thread::sleep(Duration::from_millis(100));
         let error = IpcClient::connect(&socket, "test").unwrap_err();
         assert!(matches!(error, ConnectError::Closed { .. }));
         let _ = std::fs::remove_file(&socket);
@@ -520,10 +518,9 @@ mod tests {
     #[test]
     fn requests_flow_to_daemon_side() {
         let socket = temp_socket("requests");
-        let socket_server = socket.clone();
+        let (server, events) = IpcServer::bind(&socket).unwrap();
+        server.spawn_accept();
         let daemon = std::thread::spawn(move || {
-            let (server, events) = IpcServer::bind(&socket_server).unwrap();
-            server.spawn_accept();
             // 消费事件直到收到一个 Request。
             loop {
                 match events.recv_timeout(Duration::from_secs(5)) {
@@ -537,12 +534,12 @@ mod tests {
                         );
                     }
                     Ok(IpcServerEvent::Request { .. }) => break,
-                    _ => {}
+                    Ok(_) => {}
+                    Err(error) => panic!("timed out waiting for IPC request: {error}"),
                 }
             }
             server
         });
-        std::thread::sleep(Duration::from_millis(100));
         let client = IpcClient::connect(&socket, "test").unwrap();
         let sender = client.request_sender();
         let request = UiRequestEnvelope {

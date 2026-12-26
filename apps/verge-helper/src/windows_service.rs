@@ -1162,16 +1162,38 @@ mod tests {
             &data_dir,
         )
         .unwrap();
+        let canonical_data = fs::canonicalize(&data_dir).unwrap();
+        let expected_work = PathBuf::from(strip_windows_verbatim_prefix(
+            &fs::canonicalize(&work_dir).unwrap().to_string_lossy(),
+        ));
+        let expected_cfg = PathBuf::from(strip_windows_verbatim_prefix(
+            &fs::canonicalize(&cfg).unwrap().to_string_lossy(),
+        ));
         assert!(!resolved_work.to_string_lossy().starts_with(r"\\?\"));
         assert!(!resolved_cfg.to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(resolved_work, expected_work);
+        assert_eq!(resolved_cfg, expected_cfg);
         assert!(windows_canonical_path_within(
             &resolved_work.to_string_lossy(),
-            &data_dir.to_string_lossy()
+            &canonical_data.to_string_lossy()
         ));
         assert!(windows_canonical_path_within(
             &resolved_cfg.to_string_lossy(),
-            &data_dir.to_string_lossy()
+            &canonical_data.to_string_lossy()
         ));
+
+        // Service install stores a canonicalized --data-dir, while callers may still
+        // pass uncanonicalized paths (e.g. Windows 8.3 short names like RUNNER~1).
+        let clean_data_dir = PathBuf::from(display_clean_data_dir(&data_dir));
+        let (resolved_work_clean, resolved_cfg_clean) = authorize_core_launch_paths(
+            r"C:\Program Files\Verge\sidecar\verge-mihomo.exe",
+            &work_dir.to_string_lossy(),
+            &format!("{}/runtime-config.yaml", profiles_dir.display()),
+            &clean_data_dir,
+        )
+        .unwrap();
+        assert_eq!(resolved_work_clean, expected_work);
+        assert_eq!(resolved_cfg_clean, expected_cfg);
     }
 
     #[test]
