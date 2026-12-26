@@ -172,6 +172,40 @@ pub struct TapLogEntry {
     pub payload: String,
 }
 
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TapDiagnosticsCapability {
+    /// Capability has not yet been observed from a live `verge-tapd` `/api/status` response.
+    #[default]
+    Unknown,
+    /// Observed `status.diagnostics == true`: supports on-demand diagnostics,
+    /// sanitized section pagination, and event waiting.
+    Supported,
+    /// Observed `status.diagnostics == false`: legacy binary without on-demand
+    /// diagnostics, sanitized section pagination, or event waiting.
+    Legacy,
+}
+
+impl TapDiagnosticsCapability {
+    pub const fn from_status_flag(diagnostics: bool) -> Self {
+        if diagnostics {
+            Self::Supported
+        } else {
+            Self::Legacy
+        }
+    }
+
+    pub const fn is_supported(self) -> bool {
+        matches!(self, Self::Supported)
+    }
+
+    pub const fn is_legacy(self) -> bool {
+        matches!(self, Self::Legacy)
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TapSessionStatus {
@@ -192,6 +226,7 @@ pub struct TapSessionStatus {
     pub ca_trusted: Option<bool>,
     pub cert_download_url: Option<String>,
     pub version: Option<String>,
+    pub diagnostics_capability: TapDiagnosticsCapability,
     pub pid: Option<u32>,
     pub last_error: Option<String>,
     pub config: TapCaptureConfig,

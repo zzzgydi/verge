@@ -18,8 +18,9 @@ use super::{
         resolve_tapd_binary,
     },
     types::{
-        TapCaptureConfig, TapComposeRequest, TapFlowFilter, TapFlowSummary, TapScopeMode,
-        TapSettingsPatch, TapStreamEvent, TapUpstreamMode, merge_flows,
+        TapCaptureConfig, TapComposeRequest, TapDiagnosticsCapability, TapFlowFilter,
+        TapFlowSummary, TapScopeMode, TapSessionStatus, TapSettingsPatch, TapStatusResponse,
+        TapStreamEvent, TapUpstreamMode, merge_flows,
     },
 };
 
@@ -1056,4 +1057,31 @@ fn live_progress_ignores_stale_updates_and_preserves_observed_zero() {
     assert!(row.diagnostics.ws_truncated);
     assert_eq!(row.diagnostics.timing.unwrap().first_body_byte_ms, Some(0));
     assert_eq!(row.diagnostics.headers_ms, None);
+}
+
+#[test]
+fn tap_diagnostics_capability_distinguishes_unknown_supported_and_legacy() {
+    let legacy_status: TapStatusResponse =
+        serde_json::from_str(r#"{"running":true,"paused":false,"capture_count":1}"#).unwrap();
+    assert!(!legacy_status.diagnostics);
+    assert_eq!(
+        TapDiagnosticsCapability::from_status_flag(legacy_status.diagnostics),
+        TapDiagnosticsCapability::Legacy
+    );
+
+    let modern_status: TapStatusResponse =
+        serde_json::from_str(r#"{"running":true,"diagnostics":true,"capture_count":1}"#).unwrap();
+    assert!(modern_status.diagnostics);
+    assert_eq!(
+        TapDiagnosticsCapability::from_status_flag(modern_status.diagnostics),
+        TapDiagnosticsCapability::Supported
+    );
+
+    let session_0_1_0: TapSessionStatus =
+        serde_json::from_str(r#"{"binary_available":true,"version":"0.1.0"}"#).unwrap();
+    assert_eq!(session_0_1_0.version.as_deref(), Some("0.1.0"));
+    assert_eq!(
+        session_0_1_0.diagnostics_capability,
+        TapDiagnosticsCapability::Unknown
+    );
 }

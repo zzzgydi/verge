@@ -12,14 +12,15 @@ use crate::{
     application::{CoreControl as _, RuntimeControl as _},
     tap::{
         TAP_LOCAL_HOST, TapCaptureConfig, TapCommand, TapCommandOutput, TapCoreUpdateResult,
-        TapCoreUpdateStatus, TapLogEntry, TapRuleset, TapRuntimeInjection, TapSessionStatus,
-        TapSettingsPatch,
+        TapCoreUpdateStatus, TapDiagnosticsCapability, TapLogEntry, TapRuleset,
+        TapRuntimeInjection, TapSessionStatus, TapSettingsPatch,
         cert::{ca_cert_path, check_ca_trusted, export_ca_pem, install_and_trust_ca},
         client::TapClient,
         rules::{load_tap_rules_locked, save_tap_rules_locked},
         sidecar::{
             TapCoreDownloadOutcome, TapdProcess, allocate_loopback_port, install_tap_core_binary,
-            prepare_tap_core_update, resolve_tapd_binary, tap_data_dir, tap_version,
+            prepare_tap_core_update, record_tap_diagnostics_capability, resolve_tapd_binary,
+            tap_data_dir, tap_diagnostics_capability, tap_version,
         },
     },
 };
@@ -32,6 +33,8 @@ pub(crate) struct TapManager {
     diagnosis: Option<Diagnosis>,
     retry_route_cleanup: Option<Instant>,
     process: Option<TapdProcess>,
+    running_binary: Option<PathBuf>,
+    running_diagnostics: TapDiagnosticsCapability,
     paused: bool,
     retained_logs: Vec<TapLogEntry>,
     last_error: Option<String>,
@@ -70,6 +73,8 @@ impl TapManager {
             }
             self.instance_id = None;
             self.diagnosis = None;
+            self.running_binary = None;
+            self.running_diagnostics = TapDiagnosticsCapability::Unknown;
             self.paused = false;
             self.last_error = Some("verge-tapd exited unexpectedly".into());
             return true;
@@ -146,15 +151,27 @@ impl TapManager {
         let ca_path = self.ca_path(data_dir);
         let ca_trusted = check_ca_trusted(&ca_path);
         let probed_version = binary.as_deref().and_then(tap_version);
+        let diagnostics_capability = if self.process.is_some() {
+            self.running_diagnostics
+        } else {
+            binary
+                .as_deref()
+                .map(tap_diagnostics_capability)
+                .unwrap_or_default()
+        };
         if let Some(process) = &self.process {
             let ready = process.ready();
             TapSessionStatus {
-                instance_id: self.instance_id.clone(),
+                instance_id: self.instance(),
                 diagnosis: self.diagnosis_status(),
                 running: true,
                 paused: self.paused,
                 binary_available: true,
-                binary_path: binary.map(|path| path.display().to_string()),
+                binary_path: self
+                    .running_binary
+                    .as_ref()
+                    .or(binary.as_ref())
+                    .map(|path| path.display().to_string()),
                 proxy_addr: Some(ready.proxy_addr.clone()),
                 api_addr: Some(ready.api_addr.clone()),
                 return_port: Some(process.return_port()),
@@ -165,6 +182,7 @@ impl TapManager {
                 version: (!ready.version.is_empty())
                     .then(|| ready.version.clone())
                     .or(probed_version),
+                diagnostics_capability,
                 pid: Some(ready.pid),
                 last_error: self.last_error.clone(),
                 config: config.clone(),
@@ -186,6 +204,7 @@ impl TapManager {
                 ca_trusted,
                 cert_download_url: None,
                 version: probed_version,
+                diagnostics_capability,
                 pid: None,
                 last_error: self.last_error.clone(),
                 config: config.clone(),
@@ -204,6 +223,8 @@ impl TapManager {
         *live_creds = Some((ready.api_addr.clone(), ready.ui_token.clone()));
         self.retained_logs.clear();
         self.process = Some(process);
+        self.running_binary = None;
+        self.running_diagnostics = TapDiagnosticsCapability::Unknown;
         self.paused = false;
         self.last_error = None;
     }
@@ -232,6 +253,8 @@ impl TapManager {
     fn stop_unlocked(&mut self) {
         self.instance_id = None;
         self.diagnosis = None;
+        self.running_binary = None;
+        self.running_diagnostics = TapDiagnosticsCapability::Unknown;
         self.paused = false;
         if let Some(mut process) = self.process.take() {
             process.stop();
@@ -525,10 +548,25 @@ impl Backend {
                 return Err(error);
             }
         };
+        let status_probe = client.status();
+        let observed_capability = match &status_probe {
+            Ok(status) => record_tap_diagnostics_capability(&binary, status.diagnostics),
+            Err(error) => {
+                if !temporary {
+                    eprintln!("Failed to verify verge-tapd diagnostics ({:?})", error.code);
+                }
+                TapDiagnosticsCapability::Unknown
+            }
+        };
         if temporary
-            && let Err(error) = client.status().and_then(|status| {
+            && let Err(error) = status_probe.and_then(|status| {
                 if status.temporary_capture && status.diagnostics && status.capture_count == 0 {
                     Ok(())
+                } else if !status.diagnostics {
+                    Err(AppError::new(
+                        ErrorCode::CoreUnavailable,
+                        "Update verge-tapd: on-demand diagnostics, sanitized pagination, and event waiting require a newer verge-tapd",
+                    ))
                 } else {
                     Err(AppError::new(
                         ErrorCode::CoreUnavailable,
@@ -594,6 +632,8 @@ impl Backend {
 
         let proxy_addr = process.ready().proxy_addr.clone();
         self.tap.set_process_locked(&mut live_creds, process);
+        self.tap.running_binary = Some(binary);
+        self.tap.running_diagnostics = observed_capability;
         self.tap.retry_route_cleanup = None;
         self.tap.instance_id = Some(instance_id);
         self.tap.diagnosis = diagnosis.map(|lease| lease.activated(Instant::now()));

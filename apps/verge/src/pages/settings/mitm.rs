@@ -98,6 +98,8 @@ pub(super) fn render(
         .title(tr(lang, "mitm.cert.section_title"))
         .subtitle(tr(lang, "settings.mitm.cert.subtitle"));
 
+    cert_section = cert_section.row(super::about::tap_version_row(view, lang, false, cx));
+
     if let Some(proxy_addr) = active_proxy_addr {
         let copy_proxy_addr = proxy_addr.clone();
         let (status_color, status_label) = if paused {

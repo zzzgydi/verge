@@ -2992,51 +2992,20 @@ pub(super) fn handle_task(
             let _ = reply.send(result);
         }
         DaemonMcpTask::TapStatus(reply) => {
-            backend.reap_tap_if_exited();
-            let diagnosis = backend.tap.diagnosis_status();
-            let instance_id = backend.tap.instance();
-            let scope_mode = match backend
-                .profiles
-                .tap_injection()
-                .map_or(backend.settings.get().tap.scope_mode, |runtime| {
-                    runtime.config.scope_mode
-                }) {
-                crate::tap::TapScopeMode::Targeted => "targeted".to_owned(),
-                crate::tap::TapScopeMode::AllHttp => "all_http".to_owned(),
-            };
-            let ca_path = backend.tap.ca_path(&backend.config.data_dir);
-            let ca_trusted = crate::tap::cert::check_ca_trusted(&ca_path);
-            let Some((api_addr, ui_token)) = backend.tap.api_credentials() else {
-                let _ = reply.send(Ok(McpTapStatusOutput {
-                    instance_id,
-                    diagnosis,
-                    running: false,
-                    paused: false,
-                    proxy_addr: None,
-                    ca_trusted,
-                    capture_count: 0,
-                    commit_seq: 0,
-                    scope_mode,
-                }));
-                return;
-            };
-            thread::spawn(move || {
-                let result = crate::tap::client::TapClient::new(api_addr, ui_token)
-                    .and_then(|client| client.status())
-                    .map(|status| McpTapStatusOutput {
-                        instance_id,
-                        diagnosis,
-                        running: status.running,
-                        paused: status.paused,
-                        proxy_addr: (!status.proxy_addr.is_empty()).then_some(status.proxy_addr),
-                        ca_trusted,
-                        capture_count: status.capture_count,
-                        commit_seq: status.commit_seq,
-                        scope_mode,
-                    })
-                    .map_err(sanitize_tap_mcp_error);
-                let _ = reply.send(result);
-            });
+            let status = backend.tap_status();
+            if let (Some(addr), Some(token)) = (&status.api_addr, &status.ui_token) {
+                let addr = addr.clone();
+                let token = token.clone();
+                thread::spawn(move || {
+                    let result = crate::tap::client::TapClient::new(addr, token)
+                        .and_then(|client| client.status())
+                        .map(|live| mcp_tap_status(status, Some(live)))
+                        .map_err(sanitize_tap_mcp_error);
+                    let _ = reply.send(result);
+                });
+            } else {
+                let _ = reply.send(Ok(mcp_tap_status(status, None)));
+            }
         }
         DaemonMcpTask::TapListFlows {
             limit,
@@ -3353,7 +3322,17 @@ fn tap_not_running_error() -> AppError {
     AppError::new(ErrorCode::Conflict, "MitM capture is not running")
 }
 
+const TAP_PAGINATION_REQUIRES_UPDATE_MSG: &str = "Update verge-tapd: sanitized section pagination requires a newer verge-tapd with diagnostics support";
+const TAP_WAIT_REQUIRES_UPDATE_MSG: &str =
+    "Update verge-tapd: event waiting requires a newer verge-tapd with diagnostics support";
+
 pub(crate) fn sanitize_tap_mcp_error(error: AppError) -> AppError {
+    if matches!(
+        error.message.as_str(),
+        TAP_PAGINATION_REQUIRES_UPDATE_MSG | TAP_WAIT_REQUIRES_UPDATE_MSG
+    ) {
+        return error;
+    }
     let message = match error.code {
         ErrorCode::NotFound => "MitM captured flow not found",
         ErrorCode::InvalidInput => "Invalid MitM request parameters",
@@ -3364,6 +3343,35 @@ pub(crate) fn sanitize_tap_mcp_error(error: AppError) -> AppError {
         _ => "MitM sidecar is unavailable",
     };
     AppError::new(error.code, message)
+}
+
+fn mcp_tap_status(
+    session: crate::tap::TapSessionStatus,
+    live: Option<crate::tap::TapStatusResponse>,
+) -> McpTapStatusOutput {
+    let config = session
+        .temporary_config
+        .as_deref()
+        .unwrap_or(&session.config);
+    let diagnostics_capability = live.as_ref().map_or(session.diagnostics_capability, |s| {
+        crate::tap::TapDiagnosticsCapability::from_status_flag(s.diagnostics)
+    });
+    McpTapStatusOutput {
+        instance_id: session.instance_id,
+        diagnosis: session.diagnosis,
+        running: live.as_ref().is_some_and(|s| s.running),
+        paused: live.as_ref().is_some_and(|s| s.paused),
+        ca_trusted: session.ca_trusted,
+        core_version: session.version,
+        diagnostics_capability,
+        compatibility_hint: crate::mcp::backend::tap_diagnostics_compatibility_hint(
+            diagnostics_capability,
+        ),
+        capture_count: live.as_ref().map_or(0, |s| s.capture_count),
+        commit_seq: live.as_ref().map_or(0, |s| s.commit_seq),
+        proxy_addr: live.map(|s| s.proxy_addr).filter(|a| !a.is_empty()),
+        scope_mode: format_tap_scope_mode(config.scope_mode).into(),
+    }
 }
 
 fn format_tap_scope_mode(mode: crate::tap::TapScopeMode) -> &'static str {
@@ -7549,7 +7557,7 @@ fn inspect_tap_flow(
     {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
-            "Update verge-tapd to page through sanitized content",
+            TAP_PAGINATION_REQUIRES_UPDATE_MSG,
         ));
     }
     let detail = client.get_flow(id)?;
@@ -7681,7 +7689,7 @@ async fn wait_tap_events(
             if !status.diagnostics {
                 return Err(AppError::new(
                     ErrorCode::CoreUnavailable,
-                    "Update verge-tapd to wait for flow events",
+                    TAP_WAIT_REQUIRES_UPDATE_MSG,
                 ));
             }
             return Err(AppError::new(

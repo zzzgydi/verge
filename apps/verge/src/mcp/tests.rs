@@ -80,6 +80,9 @@ struct MockState {
     pinned_rules: Vec<String>,
     merged_yamls: Vec<String>,
     profile_refreshes: usize,
+    tap_running: bool,
+    tap_core_version: Option<String>,
+    tap_diagnostics_capability: crate::tap::TapDiagnosticsCapability,
 }
 
 struct MockBackend {
@@ -97,6 +100,9 @@ impl MockBackend {
                 pinned_rules: Vec::new(),
                 merged_yamls: Vec::new(),
                 profile_refreshes: 0,
+                tap_running: true,
+                tap_core_version: Some("0.1.0".into()),
+                tap_diagnostics_capability: crate::tap::TapDiagnosticsCapability::Supported,
             }),
         }
     }
@@ -1291,16 +1297,23 @@ impl McpBackend for MockBackend {
         Box::pin(async { Ok("abcd".into()) })
     }
     fn tap_status(&self) -> BoxFutureResult<McpTapStatusOutput> {
-        Box::pin(async {
+        let st = self.inner.lock().unwrap();
+        let running = st.tap_running;
+        let core_version = st.tap_core_version.clone();
+        let capability = st.tap_diagnostics_capability;
+        Box::pin(async move {
             Ok(McpTapStatusOutput {
                 instance_id: None,
                 diagnosis: None,
-                running: true,
+                running,
                 paused: false,
-                proxy_addr: Some("127.0.0.1:8889".into()),
+                proxy_addr: running.then(|| "127.0.0.1:8889".into()),
                 ca_trusted: Some(true),
-                capture_count: 1,
-                commit_seq: 1,
+                core_version,
+                diagnostics_capability: capability,
+                compatibility_hint: super::backend::tap_diagnostics_compatibility_hint(capability),
+                capture_count: i64::from(running),
+                commit_seq: i64::from(running),
                 scope_mode: "targeted".into(),
             })
         })
@@ -4376,6 +4389,108 @@ fn approving_reauth_immediately_invalidates_old_codes_and_tokens_and_emits_clien
     assert_eq!(ro_resp.status(), 200);
     let ro_json = resp_json(ro_resp);
     assert_eq!(ro_json["scope"].as_str(), Some("verge:read"));
+
+    handle.shutdown();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn tap_status_distinguishes_unknown_supported_and_legacy_for_same_0_1_0_version() {
+    let dir = temp_data_dir("tap-status-capability");
+    let store = FileMcpStore::open(&dir).unwrap();
+    let backend = Arc::new(MockBackend::new());
+    let mut handle = McpServerHandle::new_for_test(
+        store,
+        Arc::new(|_, _| Err("not used".into())),
+        backend.clone(),
+        None,
+        None,
+        None,
+    );
+    let port = handle.start_on_port(0).unwrap();
+    handle
+        .shared_state()
+        .update_settings(McpSettings {
+            enabled: true,
+            port,
+            access_mode: McpAccessMode::ReadOnly,
+            static_token_enabled: true,
+        })
+        .unwrap();
+    let token = handle
+        .shared_state()
+        .ensure_static_token()
+        .unwrap()
+        .expect("static token");
+    let client = http_client();
+
+    let call_tap_status = |id: u64| {
+        let resp = post_mcp(
+            &client,
+            port,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": "tap_status", "arguments": {} }
+            }),
+        );
+        assert_eq!(resp.status(), 200);
+        resp_json(resp)
+    };
+
+    // 1. Unknown (stopped 0.1.0 binary, capability not yet observed)
+    {
+        let mut st = backend.inner.lock().unwrap();
+        st.tap_running = false;
+        st.tap_core_version = Some("0.1.0".into());
+        st.tap_diagnostics_capability = crate::tap::TapDiagnosticsCapability::Unknown;
+    }
+    let unknown = call_tap_status(1);
+    let unknown_sc = &unknown["result"]["structuredContent"];
+    assert_eq!(unknown_sc["core_version"], "0.1.0");
+    assert_eq!(unknown_sc["diagnostics_capability"], "unknown");
+    assert!(unknown_sc.get("compatibility_hint").is_none());
+    let unknown_text = unknown["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!unknown_text.contains("legacy verge-tapd"));
+
+    // 2. Supported (new 0.1.0 binary with status.diagnostics=true)
+    {
+        let mut st = backend.inner.lock().unwrap();
+        st.tap_running = true;
+        st.tap_core_version = Some("0.1.0".into());
+        st.tap_diagnostics_capability = crate::tap::TapDiagnosticsCapability::Supported;
+    }
+    let supported = call_tap_status(2);
+    let supported_sc = &supported["result"]["structuredContent"];
+    assert_eq!(supported_sc["core_version"], "0.1.0");
+    assert_eq!(supported_sc["diagnostics_capability"], "supported");
+    assert!(supported_sc.get("compatibility_hint").is_none());
+    let supported_text = supported["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!supported_text.contains("legacy verge-tapd"));
+
+    // 3. Legacy (old 0.1.0 binary with status.diagnostics=false)
+    {
+        let mut st = backend.inner.lock().unwrap();
+        st.tap_running = true;
+        st.tap_core_version = Some("0.1.0".into());
+        st.tap_diagnostics_capability = crate::tap::TapDiagnosticsCapability::Legacy;
+    }
+    let legacy = call_tap_status(3);
+    let legacy_sc = &legacy["result"]["structuredContent"];
+    assert_eq!(legacy_sc["core_version"], "0.1.0");
+    assert_eq!(legacy_sc["diagnostics_capability"], "legacy");
+    let hint = legacy_sc["compatibility_hint"]
+        .as_str()
+        .expect("legacy tap_status must include compatibility_hint");
+    assert!(hint.contains("diagnostics"));
+    assert!(hint.contains("pagination"));
+    assert!(hint.contains("waiting"));
+    let legacy_text = legacy["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(legacy_text.contains(hint));
+    assert!(legacy_text.contains("pagination"));
+    assert!(legacy_text.contains("waiting"));
 
     handle.shutdown();
     let _ = fs::remove_dir_all(dir);

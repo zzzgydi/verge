@@ -916,7 +916,7 @@ fn build_tools() -> Vec<Tool> {
         .annotate(write_annotations("Update GeoData", true, true, true)),
         Tool::new(
             "tap_status",
-            "Read-only MitM capture status (`running`, `paused`, `proxy_addr`, `ca_trusted`, `capture_count`, `commit_seq`, `scope_mode`). Returns `running: false` when stopped and never auto-starts verge-tapd.",
+            "Read-only MitM capture status (`running`, `paused`, `proxy_addr`, `ca_trusted`, `core_version`, `diagnostics_capability`: `unknown` | `supported` | `legacy`, `compatibility_hint`, `capture_count`, `commit_seq`, `scope_mode`). `diagnostics_capability` reflects `verge-tapd`'s actual `/api/status` `diagnostics` flag rather than guessing from version strings. Returns `running: false` when stopped and never auto-starts verge-tapd.",
             schema_for_type::<EmptyArgs>(),
         )
         .with_output_schema::<McpTapStatusOutput>()

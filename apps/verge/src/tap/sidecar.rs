@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     domain::{AppError, ErrorCode},
-    tap::types::{TapCaptureConfig, TapLogEntry, TapReadyMessage},
+    tap::types::{TapCaptureConfig, TapDiagnosticsCapability, TapLogEntry, TapReadyMessage},
 };
 
 #[cfg(windows)]
@@ -58,28 +58,39 @@ pub fn managed_tapd_path(data_dir: &Path) -> PathBuf {
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct TapVersionCacheKey {
+struct TapBinaryCacheKey {
     path: PathBuf,
     modified: Option<SystemTime>,
     len: u64,
 }
 
-fn tap_version_cache() -> &'static Mutex<HashMap<TapVersionCacheKey, Option<String>>> {
-    static CACHE: OnceLock<Mutex<HashMap<TapVersionCacheKey, Option<String>>>> = OnceLock::new();
+fn tap_binary_cache_key(binary_path: &Path) -> Option<TapBinaryCacheKey> {
+    let metadata = fs::metadata(binary_path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    Some(TapBinaryCacheKey {
+        path: binary_path.to_path_buf(),
+        modified: metadata.modified().ok(),
+        len: metadata.len(),
+    })
+}
+
+fn tap_version_cache() -> &'static Mutex<HashMap<TapBinaryCacheKey, Option<String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<TapBinaryCacheKey, Option<String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn tap_diagnostics_capability_cache()
+-> &'static Mutex<HashMap<TapBinaryCacheKey, TapDiagnosticsCapability>> {
+    static CACHE: OnceLock<Mutex<HashMap<TapBinaryCacheKey, TapDiagnosticsCapability>>> =
+        OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Probe `verge-tapd --version` and cache by `(path, mtime, size)` so repeated status polls stay zero-cost.
 pub fn tap_version(binary_path: &Path) -> Option<String> {
-    let metadata = fs::metadata(binary_path).ok()?;
-    if !metadata.is_file() {
-        return None;
-    }
-    let key = TapVersionCacheKey {
-        path: binary_path.to_path_buf(),
-        modified: metadata.modified().ok(),
-        len: metadata.len(),
-    };
+    let key = tap_binary_cache_key(binary_path)?;
     if let Ok(guard) = tap_version_cache().lock()
         && let Some(cached) = guard.get(&key)
     {
@@ -93,6 +104,47 @@ pub fn tap_version(binary_path: &Path) -> Option<String> {
         guard.insert(key, probed.clone());
     }
     probed
+}
+
+/// Look up the last observed `status.diagnostics` capability for `binary_path`,
+/// keyed by `(path, mtime, size)`. Never spawns `verge-tapd` or guesses from `--version`.
+pub fn tap_diagnostics_capability(binary_path: &Path) -> TapDiagnosticsCapability {
+    let Some(key) = tap_binary_cache_key(binary_path) else {
+        return TapDiagnosticsCapability::Unknown;
+    };
+    tap_diagnostics_capability_cache()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(&key).copied())
+        .unwrap_or(TapDiagnosticsCapability::Unknown)
+}
+
+/// Record `status.diagnostics` observed from a live `verge-tapd` `/api/status` response
+/// for `binary_path`, keyed by `(path, mtime, size)`.
+pub fn record_tap_diagnostics_capability(
+    binary_path: &Path,
+    diagnostics: bool,
+) -> TapDiagnosticsCapability {
+    let capability = TapDiagnosticsCapability::from_status_flag(diagnostics);
+    if let Some(key) = tap_binary_cache_key(binary_path)
+        && let Ok(mut guard) = tap_diagnostics_capability_cache().lock()
+    {
+        if guard.len() >= TAP_VERSION_CACHE_LIMIT {
+            guard.clear();
+        }
+        guard.insert(key, capability);
+    }
+    capability
+}
+
+/// Drop cached version and diagnostics capability entries for `binary_path`.
+pub fn invalidate_tap_binary_cache(binary_path: &Path) {
+    if let Ok(mut guard) = tap_version_cache().lock() {
+        guard.retain(|key, _| key.path != binary_path);
+    }
+    if let Ok(mut guard) = tap_diagnostics_capability_cache().lock() {
+        guard.retain(|key, _| key.path != binary_path);
+    }
 }
 
 fn probe_tap_version(binary_path: &Path) -> Option<String> {
@@ -961,6 +1013,7 @@ pub fn install_tap_core_binary(staged_binary: &Path, data_dir: &Path) -> Result<
         }
     }
 
+    invalidate_tap_binary_cache(&dest);
     Ok(dest)
 }
 
@@ -1646,5 +1699,78 @@ mod tests {
         assert!(tap_version_is_up_to_date(Some("v0.2.1"), "0.2.0"));
         assert!(!tap_version_is_up_to_date(Some("0.1.9"), "0.2.0"));
         assert!(!tap_version_is_up_to_date(None, "0.2.0"));
+    }
+
+    #[test]
+    fn tap_diagnostics_capability_cache_tracks_binary_fingerprint_and_never_guesses_version() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "verge-tap-cap-cache-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let data_dir = root.join("data");
+        let binary = managed_tapd_path(&data_dir);
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(&binary, "#!/bin/sh\necho 'verge-tapd 0.1.0'\n").unwrap();
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&binary, b"legacy-0.1.0").unwrap();
+        }
+
+        #[cfg(unix)]
+        assert_eq!(tap_version(&binary).as_deref(), Some("0.1.0"));
+        // Even with version 0.1.0 probed, capability remains Unknown until /api/status is observed.
+        assert_eq!(
+            tap_diagnostics_capability(&binary),
+            TapDiagnosticsCapability::Unknown
+        );
+
+        assert_eq!(
+            record_tap_diagnostics_capability(&binary, false),
+            TapDiagnosticsCapability::Legacy
+        );
+        assert_eq!(
+            tap_diagnostics_capability(&binary),
+            TapDiagnosticsCapability::Legacy
+        );
+
+        // Replacing the binary (e.g. a new 0.1.0 binary of different length) invalidates the cache.
+        fs::write(&binary, "#!/bin/sh\n# upgraded 0.1.0\necho 'verge-tapd 0.1.0'\n").unwrap();
+        assert_eq!(
+            tap_diagnostics_capability(&binary),
+            TapDiagnosticsCapability::Unknown
+        );
+
+        assert_eq!(
+            record_tap_diagnostics_capability(&binary, true),
+            TapDiagnosticsCapability::Supported
+        );
+        assert_eq!(
+            tap_diagnostics_capability(&binary),
+            TapDiagnosticsCapability::Supported
+        );
+
+        // Installing over the managed path via install_tap_core_binary clears cached capability
+        // even when file length and coarse mtime match.
+        let staged = root.join("staged-tapd");
+        fs::write(&staged, "#!/bin/sh\n# replaced 0.1.0\necho 'verge-tapd 0.1.0'\n").unwrap();
+        let installed = install_tap_core_binary(&staged, &data_dir).unwrap();
+        assert_eq!(installed, binary);
+        assert_eq!(
+            tap_diagnostics_capability(&binary),
+            TapDiagnosticsCapability::Unknown
+        );
+
+        let _ = fs::remove_dir_all(root);
     }
 }

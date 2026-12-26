@@ -189,7 +189,7 @@ Verge exposes 12 MitM MCP tools backed by the local `verge-tapd` sidecar and Mih
 
 | Tool | Access | Purpose |
 | --- | --- | --- |
-| `tap_status` | Read-only | Lightweight capture status (`running`, `paused`, `proxy_addr`, `ca_trusted`, `capture_count`, `commit_seq`, `scope_mode`). |
+| `tap_status` | Read-only | Lightweight capture status (`running`, `paused`, `proxy_addr`, `ca_trusted`, `capture_count`, `commit_seq`, `scope_mode`), `core_version`, `diagnostics_capability` and any `compatibility_hint`. |
 | `tap_get_config` | Read-only | Full capture scope & routing state (`running`, `paused`, `binary_available`, `proxy_addr`, `return_port`, `ca_trusted`, `scope_mode`, `upstream_mode`, `domains`, `processes`, `bypass_hosts`, `block_quic`, `storage_mb`, `loop_guard`, `run_mode`). |
 | `tap_list_flows` | Read-only | List sanitized flow metadata (`limit` 1..=100, `cursor`, `host`, `kind`: `"errors"` \| `"matched"` \| `"sse"` \| `"api"`). |
 | `tap_get_flow` | Read-only | Get sanitized metadata for a single flow by `id` (no raw headers/query/bodies). |
@@ -204,7 +204,7 @@ Verge exposes 12 MitM MCP tools backed by the local `verge-tapd` sidecar and Mih
 
 ### Temporary diagnosis
 
-1. Start with `tap_status` and `tap_get_config`. Leave existing captures alone. An isolated session needs a trusted MitM CA, a selected profile, Mihomo Rule mode, and a compatible sidecar. Report a failed prerequisite. Never broaden the capture automatically.
+1. Start with `tap_status` and `tap_get_config`. Check `diagnostics_capability` for temporary sessions, pagination and event waiting. Use these features when `supported`. For `legacy`, report `compatibility_hint`. Treat `unknown` as unverified even if the version matches. Leave existing captures alone. An isolated session needs a trusted MitM CA, a selected profile, Mihomo Rule mode, and a compatible sidecar. Report a failed prerequisite. Never broaden the capture automatically.
 2. After confirming the start, call `tap_control(action="start", domains=["api.example.com"], processes=["curl"], ttl_secs=120, confirmed=true)`. Specify domains, processes, or both. With both, a request must match both. Keep the returned `instance_id`.
 3. Pass that ID to every flow read and control. Use `tap_list_flows(instance_id=...)` and `tap_wait_events(instance_id=..., flow_id=42, until="first_sse_event")` for metadata. Select only the required sections, for example `tap_inspect_flow(instance_id=..., id=42, include_request_body=true)`. Continue reads without additional prompts. Never reuse IDs or cursors across instances.
 4. Check `diagnosis.remaining_secs` and `diagnosis.max_remaining_secs` in `tap_status`. If needed, `tap_control(action="renew", instance_id=..., ttl_secs=120)` requests 120 seconds from now. Each window is at most 900 seconds and the total is at most one hour. Stop on takeover, credential change or expiry. A shared static token identifies one owner.

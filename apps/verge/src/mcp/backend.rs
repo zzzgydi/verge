@@ -885,6 +885,17 @@ pub struct McpUpdateGeoDataOutput {
     pub summary: String,
 }
 
+/// Static compatibility hint surfaced when `verge-tapd` reports `status.diagnostics == false`.
+pub const TAP_LEGACY_DIAGNOSTICS_HINT: &str = "Update legacy verge-tapd for on-demand diagnostics, sanitized section pagination and event waiting.";
+
+pub fn tap_diagnostics_compatibility_hint(
+    capability: crate::tap::TapDiagnosticsCapability,
+) -> Option<String> {
+    capability
+        .is_legacy()
+        .then(|| TAP_LEGACY_DIAGNOSTICS_HINT.to_owned())
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct McpTapStatusOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -897,6 +908,11 @@ pub struct McpTapStatusOutput {
     pub proxy_addr: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ca_trusted: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub core_version: Option<String>,
+    pub diagnostics_capability: crate::tap::TapDiagnosticsCapability,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compatibility_hint: Option<String>,
     pub capture_count: i64,
     pub commit_seq: i64,
     pub scope_mode: String,
@@ -1515,6 +1531,9 @@ pub trait McpBackend: Send + Sync + 'static {
                 paused: false,
                 proxy_addr: None,
                 ca_trusted: None,
+                core_version: None,
+                diagnostics_capability: crate::tap::TapDiagnosticsCapability::Unknown,
+                compatibility_hint: None,
                 capture_count: 0,
                 commit_seq: 0,
                 scope_mode: "targeted".into(),

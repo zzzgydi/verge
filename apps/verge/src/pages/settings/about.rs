@@ -1,7 +1,7 @@
 use std::{path::PathBuf, sync::OnceLock};
 
 use gpui_kit::component::{
-    Disableable as _, Icon, IconName, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
 };
@@ -10,8 +10,8 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 use crate::{
     appearance::metrics,
     i18n::{self, Lang, tr},
-    pages::muted,
-    tap::{TapCoreUpdateStatus, sidecar::TAP_GITHUB_URL},
+    pages::{mitm::semantic_pill, muted},
+    tap::{TapCoreUpdateStatus, TapDiagnosticsCapability, sidecar::TAP_GITHUB_URL},
     ui::UiAction,
     view::MainView,
 };
@@ -87,6 +87,37 @@ fn tap_version_label(lang: Lang, view: &MainView) -> String {
     } else {
         tr(lang, "settings.tap.not_installed").to_owned()
     }
+}
+
+fn tap_capability_badge_key(capability: TapDiagnosticsCapability) -> &'static str {
+    match capability {
+        TapDiagnosticsCapability::Unknown => "settings.tap.capability.unknown",
+        TapDiagnosticsCapability::Supported => "settings.tap.capability.supported",
+        TapDiagnosticsCapability::Legacy => "settings.tap.capability.legacy",
+    }
+}
+
+fn tap_capability_hint_key(capability: TapDiagnosticsCapability) -> &'static str {
+    match capability {
+        TapDiagnosticsCapability::Unknown => "settings.tap.capability.unknown_hint",
+        TapDiagnosticsCapability::Supported => "settings.tap.capability.supported_hint",
+        TapDiagnosticsCapability::Legacy => "settings.tap.capability.legacy_hint",
+    }
+}
+
+fn tap_capability_pill(
+    lang: Lang,
+    capability: TapDiagnosticsCapability,
+    debug_id: &'static str,
+    cx: &App,
+) -> Div {
+    let color = match capability {
+        TapDiagnosticsCapability::Unknown => cx.theme().muted_foreground,
+        TapDiagnosticsCapability::Supported => cx.theme().success,
+        TapDiagnosticsCapability::Legacy => cx.theme().warning,
+    };
+    semantic_pill(tr(lang, tap_capability_badge_key(capability)), color, cx)
+        .debug_selector(move || debug_id.into())
 }
 
 fn github_row(
@@ -346,57 +377,92 @@ fn build_mihomo_core_section(
         ))
 }
 
+pub(super) fn tap_version_row(
+    view: &MainView,
+    lang: Lang,
+    about: bool,
+    cx: &mut Context<MainView>,
+) -> SettingRow {
+    let status = &view.state.tap_status;
+    let present = status.binary_available || status.running;
+    let capability = status.diagnostics_capability;
+    let loading = view.is_pending(&["tap_core_update"]);
+    let (id, label, badge, update) = if about {
+        (
+            "settings-tap-version",
+            "settings.tap.update",
+            "settings-tap-capability-badge",
+            "update-tap-core",
+        )
+    } else {
+        (
+            "settings-mitm-core",
+            "settings.tap.core_label",
+            "settings-mitm-capability-badge",
+            "mitm-legacy-update-tap-core",
+        )
+    };
+    let mut row = field().debug_id(id).label(tr(lang, label)).keywords(&[
+        "tap",
+        "verge-tapd",
+        "mitm",
+        "core",
+        "update",
+        "version",
+        "diagnostics",
+        "legacy",
+        "抓包",
+        "内核",
+        "更新",
+        "版本",
+        "诊断",
+        "兼容",
+    ]);
+    if present {
+        row = row.description(tr(lang, tap_capability_hint_key(capability)));
+    }
+    row.child(
+        h_flex()
+            .items_center()
+            .justify_end()
+            .gap_2()
+            .child(muted(tap_version_label(lang, view), cx))
+            .when(present, |row| {
+                row.child(tap_capability_pill(lang, capability, badge, cx))
+            })
+            .when(about || capability.is_legacy(), |row| {
+                row.child(
+                    Button::new(update)
+                        .debug_selector(move || update.into())
+                        .label(tr(lang, "settings.tap.update.button"))
+                        .small()
+                        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+                        .outline()
+                        .loading(loading)
+                        .when(!loading, |b| b.cursor_pointer())
+                        .on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.dispatch(UiAction::UpdateTapCore, cx)
+                            }),
+                        ),
+                )
+            }),
+    )
+}
+
 fn build_tap_core_section(
     view: &MainView,
     lang: Lang,
     cx: &mut Context<MainView>,
 ) -> SettingsSection {
-    let tap_version = muted(tap_version_label(lang, view), cx);
     let tap_update = view.state.tap_core_update.clone();
-    let tap_loading = view.is_pending(&["tap_core_update"]);
-
-    SettingsSection::new()
+    let section = SettingsSection::new()
         .id("settings-tap-update")
         .category(tr(lang, "settings.nav.about"))
         .title(tr(lang, "settings.group.tap_update"))
-        .row(
-            field()
-                .debug_id("settings-tap-version")
-                .label(tr(lang, "settings.tap.update"))
-                .keywords(&[
-                    "tap",
-                    "verge-tap",
-                    "verge-tapd",
-                    "mitm",
-                    "core",
-                    "update",
-                    "version",
-                    "抓包",
-                    "内核",
-                    "更新",
-                    "版本",
-                ])
-                .child(
-                    h_flex()
-                        .items_center()
-                        .justify_end()
-                        .gap_2()
-                        .child(tap_version)
-                        .child(
-                            Button::new("update-tap-core")
-                                .debug_selector(|| "update-tap-core".into())
-                                .label(tr(lang, "settings.tap.update.button"))
-                                .small()
-                                .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-                                .outline()
-                                .loading(tap_loading)
-                                .when(!tap_loading, |b| b.cursor_pointer())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.dispatch(UiAction::UpdateTapCore, cx);
-                                })),
-                        ),
-                ),
-        )
+        .row(tap_version_row(view, lang, true, cx));
+
+    section
         .when_some_row(tap_update, |result| {
             let status_text = match result.status {
                 TapCoreUpdateStatus::Updated => {
@@ -459,7 +525,11 @@ fn build_tap_core_section(
 
 #[cfg(test)]
 mod tests {
-    use super::{format_semver_label, manifest_mihomo_version};
+    use super::{
+        format_semver_label, manifest_mihomo_version, tap_capability_badge_key,
+        tap_capability_hint_key,
+    };
+    use crate::tap::TapDiagnosticsCapability;
 
     #[test]
     fn format_semver_label_normalizes_prefix() {
@@ -473,5 +543,33 @@ mod tests {
         let version = manifest_mihomo_version().expect("bundled mihomo manifest version");
         assert!(!version.trim().is_empty());
         assert!(format_semver_label(&version).starts_with('v'));
+    }
+
+    #[test]
+    fn tap_capability_keys_separate_unknown_supported_and_legacy() {
+        assert_eq!(
+            tap_capability_badge_key(TapDiagnosticsCapability::Unknown),
+            "settings.tap.capability.unknown"
+        );
+        assert_eq!(
+            tap_capability_badge_key(TapDiagnosticsCapability::Supported),
+            "settings.tap.capability.supported"
+        );
+        assert_eq!(
+            tap_capability_badge_key(TapDiagnosticsCapability::Legacy),
+            "settings.tap.capability.legacy"
+        );
+        assert_eq!(
+            tap_capability_hint_key(TapDiagnosticsCapability::Unknown),
+            "settings.tap.capability.unknown_hint"
+        );
+        assert_eq!(
+            tap_capability_hint_key(TapDiagnosticsCapability::Supported),
+            "settings.tap.capability.supported_hint"
+        );
+        assert_eq!(
+            tap_capability_hint_key(TapDiagnosticsCapability::Legacy),
+            "settings.tap.capability.legacy_hint"
+        );
     }
 }
