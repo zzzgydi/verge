@@ -362,6 +362,7 @@ impl MainView {
                             cx.notify();
                         });
                         self.profiles_page.merge_loaded_baseline = Some((None, yaml.clone()));
+                        self.sync_merge_editor_placeholder(window, cx);
                         self.merge_editor
                             .update(cx, |editor, cx| editor.set_value(yaml.clone(), window, cx));
                         self.refresh_inline_merge_dirty(cx);
@@ -384,6 +385,7 @@ impl MainView {
                             });
                             self.profiles_page.merge_loaded_baseline =
                                 Some((Some(id.clone()), yaml.clone()));
+                            self.sync_merge_editor_placeholder(window, cx);
                             self.merge_editor.update(cx, |editor, cx| {
                                 editor.set_value(yaml.clone(), window, cx)
                             });
@@ -463,6 +465,13 @@ impl MainView {
         self.refresh_inline_yaml_dirty(cx);
     }
 
+    fn sync_merge_editor_placeholder(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder = tr(self.lang(), "sheet.merge.placeholder");
+        self.merge_editor.update(cx, |editor, cx| {
+            editor.set_placeholder(placeholder, window, cx);
+        });
+    }
+
     fn begin_merge_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_inline_editor_dirty_subscriptions(cx);
         self.profiles_page.merge_dirty = false;
@@ -475,6 +484,7 @@ impl MainView {
             };
             cx.notify();
         });
+        self.sync_merge_editor_placeholder(window, cx);
         self.merge_editor.update(cx, |editor, cx| {
             editor.set_value(tr(lang, "sheet.merge.loading"), window, cx)
         });
@@ -514,6 +524,7 @@ impl MainView {
                 *state = SheetState::default();
                 cx.notify();
             });
+            self.sync_merge_editor_placeholder(window, cx);
             self.merge_editor
                 .update(cx, |editor, cx| editor.set_value(draft.content, window, cx));
             self.refresh_inline_merge_dirty(cx);
@@ -602,10 +613,21 @@ impl MainView {
                         .min_h_0()
                         .gap_2()
                         .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(tr(lang, "sheet.merge.desc")),
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(tr(lang, "sheet.merge.desc")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(mono.clone())
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(tr(lang, "sheet.merge.example_hint")),
+                                ),
                         )
                         .child(
                             div()
@@ -695,6 +717,7 @@ impl MainView {
             };
             cx.notify();
         });
+        self.sync_merge_editor_placeholder(window, cx);
         self.merge_editor.update(cx, |editor, cx| {
             editor.set_value(tr(lang, "sheet.profile_merge.loading"), window, cx)
         });
@@ -746,6 +769,7 @@ impl MainView {
                 *state = SheetState::default();
                 cx.notify();
             });
+            self.sync_merge_editor_placeholder(window, cx);
             self.merge_editor
                 .update(cx, |editor, cx| editor.set_value(draft.content, window, cx));
             self.refresh_inline_merge_dirty(cx);
@@ -1404,16 +1428,27 @@ pub(super) fn render_inline_merge(
                 ),
         )
         .child(
-            div()
+            v_flex()
                 .w_full()
                 .flex_shrink_0()
                 .px(px(20.))
                 .py(px(8.))
+                .gap_1()
                 .border_b_1()
                 .border_color(hairline)
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(tr(lang, "sheet.merge.desc")),
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr(lang, "sheet.merge.desc")),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr(lang, "sheet.merge.example_hint")),
+                ),
         )
         .child(
             div()
@@ -1563,16 +1598,27 @@ pub(super) fn render_inline_profile_merge(
                 ),
         )
         .child(
-            div()
+            v_flex()
                 .w_full()
                 .flex_shrink_0()
                 .px(px(20.))
                 .py(px(8.))
+                .gap_1()
                 .border_b_1()
                 .border_color(hairline)
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(tr(lang, "sheet.profile_merge.desc")),
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr(lang, "sheet.profile_merge.desc")),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr(lang, "sheet.merge.example_hint")),
+                ),
         )
         .child(
             div()

@@ -174,18 +174,222 @@ impl MergeConfig {
 }
 
 pub fn parse_merge_yaml(yaml: &str) -> Result<MergeConfig, AppError> {
-    let merge = if yaml.trim().is_empty() {
+    let cleaned = yaml.strip_prefix('\u{FEFF}').unwrap_or(yaml);
+    let merge = if cleaned.trim().is_empty() {
         MergeConfig::default()
     } else {
-        serde_yaml::from_str::<MergeConfig>(yaml).map_err(|error| {
+        let value: serde_yaml::Value = serde_yaml::from_str(cleaned).map_err(|error| {
             AppError::new(
                 ErrorCode::ValidationFailed,
                 format!("invalid merge config YAML: {error}"),
             )
-        })?
+        })?;
+        parse_merge_value(cleaned, value)?
     };
     merge.validate()?;
     Ok(merge)
+}
+
+fn parse_merge_value(cleaned: &str, value: serde_yaml::Value) -> Result<MergeConfig, AppError> {
+    if value.is_null() {
+        return Ok(MergeConfig::default());
+    }
+    let serde_yaml::Value::Mapping(mapping) = value else {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "invalid merge config YAML: root must be a YAML mapping",
+        ));
+    };
+    if mapping.is_empty() {
+        return Ok(MergeConfig::default());
+    }
+
+    // Format A (Legacy/Structured Verge MergeConfig):
+    // Root mapping with ONLY key "rules" where "rules" is empty, null, or a sequence of mappings.
+    if mapping.len() == 1
+        && let Some(rules_val) = mapping.get(serde_yaml::Value::String("rules".into()))
+    {
+        match rules_val {
+            serde_yaml::Value::Null => return Ok(MergeConfig::default()),
+            serde_yaml::Value::Sequence(items) => {
+                if items.is_empty() {
+                    return Ok(MergeConfig::default());
+                }
+                let has_mapping = items.iter().any(serde_yaml::Value::is_mapping);
+                let all_mapping = items.iter().all(serde_yaml::Value::is_mapping);
+                if all_mapping {
+                    return serde_yaml::from_str::<MergeConfig>(cleaned).map_err(|error| {
+                        AppError::new(
+                            ErrorCode::ValidationFailed,
+                            format!("invalid merge config YAML: {error}"),
+                        )
+                    });
+                }
+                if has_mapping {
+                    return Err(AppError::new(
+                        ErrorCode::ValidationFailed,
+                        "invalid merge config YAML: 'rules' cannot mix structured MergeRule objects with Clash rule strings",
+                    ));
+                }
+            }
+            _ => {
+                return Err(AppError::new(
+                    ErrorCode::ValidationFailed,
+                    "invalid merge config YAML: 'rules' must be a sequence",
+                ));
+            }
+        }
+    }
+
+    // Format B (Standard Clash/Mihomo YAML Override):
+    parse_clash_merge_mapping(mapping)
+}
+
+fn parse_clash_merge_mapping(mapping: serde_yaml::Mapping) -> Result<MergeConfig, AppError> {
+    let mut base_rules = Vec::with_capacity(mapping.len());
+    let mut list_modifier_rules = Vec::new();
+    for (raw_key, val) in mapping {
+        let Some(key) = raw_key.as_str() else {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                "invalid merge config YAML: top-level keys must be strings",
+            ));
+        };
+        match key {
+            "rules" => {
+                let items = parse_clash_rule_sequence("rules", val)?;
+                if !items.is_empty() {
+                    list_modifier_rules.push(MergeRule {
+                        key: "rules".into(),
+                        op: MergeOp::Prepend { items },
+                    });
+                }
+            }
+            "prepend-rules" => {
+                let items = parse_clash_rule_sequence("prepend-rules", val)?;
+                if !items.is_empty() {
+                    list_modifier_rules.push(MergeRule {
+                        key: "rules".into(),
+                        op: MergeOp::Prepend { items },
+                    });
+                }
+            }
+            "append-rules" => {
+                let items = parse_clash_rule_sequence("append-rules", val)?;
+                if !items.is_empty() {
+                    list_modifier_rules.push(MergeRule {
+                        key: "rules".into(),
+                        op: MergeOp::Append { items },
+                    });
+                }
+            }
+            "prepend-proxies" => {
+                let items = parse_clash_sequence_override("prepend-proxies", val)?;
+                if !items.is_empty() {
+                    list_modifier_rules.push(MergeRule {
+                        key: "proxies".into(),
+                        op: MergeOp::Prepend { items },
+                    });
+                }
+            }
+            "append-proxies" => {
+                let items = parse_clash_sequence_override("append-proxies", val)?;
+                if !items.is_empty() {
+                    list_modifier_rules.push(MergeRule {
+                        key: "proxies".into(),
+                        op: MergeOp::Append { items },
+                    });
+                }
+            }
+            "prepend-proxy-groups" => {
+                let items = parse_clash_sequence_override("prepend-proxy-groups", val)?;
+                if !items.is_empty() {
+                    list_modifier_rules.push(MergeRule {
+                        key: "proxy-groups".into(),
+                        op: MergeOp::Prepend { items },
+                    });
+                }
+            }
+            "append-proxy-groups" => {
+                let items = parse_clash_sequence_override("append-proxy-groups", val)?;
+                if !items.is_empty() {
+                    list_modifier_rules.push(MergeRule {
+                        key: "proxy-groups".into(),
+                        op: MergeOp::Append { items },
+                    });
+                }
+            }
+            _ => {
+                let op = if val.is_mapping() {
+                    MergeOp::Merge { value: val }
+                } else {
+                    MergeOp::Override { value: val }
+                };
+                base_rules.push(MergeRule {
+                    key: key.to_owned(),
+                    op,
+                });
+            }
+        }
+    }
+    base_rules.extend(list_modifier_rules);
+    Ok(MergeConfig { rules: base_rules })
+}
+
+fn parse_clash_rule_sequence(
+    field: &str,
+    val: serde_yaml::Value,
+) -> Result<Vec<serde_yaml::Value>, AppError> {
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let serde_yaml::Value::Sequence(items) = val else {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!("invalid merge config YAML: '{field}' must be a sequence of rule strings"),
+        ));
+    };
+    if items.iter().any(serde_yaml::Value::is_mapping) {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!(
+                "invalid merge config YAML: '{field}' cannot mix structured MergeRule objects with Clash rule strings"
+            ),
+        ));
+    }
+    for item in &items {
+        let Some(rule_str) = item.as_str() else {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                format!("invalid merge config YAML: '{field}' entries must be strings"),
+            ));
+        };
+        if crate::domain::rule_identity_key(rule_str).is_none() {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                format!(
+                    "invalid merge config YAML: '{field}' entry '{rule_str}' must follow Clash rule syntax (e.g. DOMAIN,example.com,DIRECT)"
+                ),
+            ));
+        }
+    }
+    Ok(items)
+}
+
+fn parse_clash_sequence_override(
+    field: &str,
+    val: serde_yaml::Value,
+) -> Result<Vec<serde_yaml::Value>, AppError> {
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let serde_yaml::Value::Sequence(items) = val else {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!("invalid merge config YAML: '{field}' must be a sequence"),
+        ));
+    };
+    Ok(items)
 }
 
 fn validate_merge_key(key: &str) -> Result<(), AppError> {
@@ -387,6 +591,8 @@ pub(crate) fn is_sensitive_preview_key(key: &str) -> bool {
             | "clientsecret"
             | "clientkey"
             | "tlskey"
+            | "statickey"
+            | "tlscryptkey"
             | "shortid"
             | "obfspassword"
             | "url"
@@ -839,10 +1045,17 @@ pub(crate) fn redact_merge_yaml_str(
     extra_sensitive: &[&str],
     max_chars: usize,
 ) -> Result<String, AppError> {
-    if raw.trim().is_empty() {
+    let cleaned = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    if cleaned.trim().is_empty() {
         return Ok(String::new());
     }
-    let (redacted, _, _, _) = redact_yaml_str(raw, secret, extra_sensitive, None, max_chars)?;
+    if matches!(
+        serde_yaml::from_str::<serde_yaml::Value>(cleaned),
+        Ok(serde_yaml::Value::Null)
+    ) {
+        return Ok(String::new());
+    }
+    let (redacted, _, _, _) = redact_yaml_str(cleaned, secret, extra_sensitive, None, max_chars)?;
     Ok(redacted)
 }
 
@@ -1382,19 +1595,12 @@ impl FileProfileStore {
         let merge_path = root.join("merge.yaml");
         let merge = if merge_path.exists() {
             let bytes = fs::read_to_string(&merge_path).map_err(storage_error)?;
-            let merge: MergeConfig = serde_yaml::from_str(&bytes).map_err(|error| {
-                AppError::new(
-                    ErrorCode::StorageFailed,
-                    format!("invalid merge config: {error}"),
-                )
-            })?;
-            merge.validate().map_err(|error| {
+            parse_merge_yaml(&bytes).map_err(|error| {
                 AppError::new(
                     ErrorCode::StorageFailed,
                     format!("invalid merge config: {}", error.message),
                 )
-            })?;
-            merge
+            })?
         } else {
             MergeConfig::default()
         };
@@ -1646,10 +1852,10 @@ impl FileProfileStore {
         apply_merge(&after_global, &profile_merge)
     }
 
-    /// Enforce agent-connection restrictions on `UpdateMergeConfig`:
-    /// rejects unknown top-level fields, blocks adding/modifying/removing non-allowlisted
-    /// network/core merge rules, and verifies effective network/listener/DNS/TUN fields
-    /// do not change for any profile.
+    /// Enforce agent-connection restrictions on `UpdateMergeConfig` (both structured Verge
+    /// `MergeConfig` and standard Clash/Mihomo override YAML): blocks adding/modifying/removing
+    /// non-allowlisted network/core merge rules, enforces reserved-key checks, and verifies
+    /// effective network/listener/DNS/TUN fields do not change for any profile.
     pub fn validate_agent_merge_update(&self, yaml: &str) -> Result<(), AppError> {
         let next_merge = parse_merge_yaml(yaml)?;
         let current_restricted: Vec<&MergeRule> = self
@@ -4630,5 +4836,420 @@ nameserver:
             .claim_due_available(&store, 200, UpdateTrigger::Scheduled)
             .unwrap();
         assert_eq!(after_finish.len(), 2);
+    }
+
+    #[test]
+    fn parse_merge_yaml_supports_clash_rules_prepend_ahead_of_subscription() {
+        let source = source_value("rules:\n  - DOMAIN-SUFFIX,example.com,PROXY\n  - MATCH,PROXY\n");
+        let merge = parse_merge_yaml("rules:\n  - DOMAIN,ecop.com,DIRECT\n").unwrap();
+        assert_eq!(
+            merge.rules,
+            vec![MergeRule {
+                key: "rules".into(),
+                op: MergeOp::Prepend {
+                    items: vec![serde_yaml::Value::String("DOMAIN,ecop.com,DIRECT".into())],
+                },
+            }]
+        );
+        let applied = apply_merge(&source, &merge).unwrap();
+        let rules: Vec<&str> = applied["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(serde_yaml::Value::as_str)
+            .collect();
+        assert_eq!(
+            rules,
+            vec![
+                "DOMAIN,ecop.com,DIRECT",
+                "DOMAIN-SUFFIX,example.com,PROXY",
+                "MATCH,PROXY",
+            ]
+        );
+
+        // Empty, whitespace-only, and comment-only YAML parse to empty MergeConfig.
+        assert_eq!(parse_merge_yaml("").unwrap(), MergeConfig::default());
+        assert_eq!(
+            parse_merge_yaml("   \n\t\n").unwrap(),
+            MergeConfig::default()
+        );
+        assert_eq!(
+            parse_merge_yaml("# comment only\n").unwrap(),
+            MergeConfig::default()
+        );
+        assert_eq!(
+            parse_merge_yaml("rules: []\n").unwrap(),
+            MergeConfig::default()
+        );
+    }
+
+    #[test]
+    fn parse_merge_yaml_supports_clash_prepend_and_append_directives() {
+        let source = source_value(
+            "rules:\n  - DOMAIN,mid.example,PROXY\nproxies:\n  - name: sub-node\n    type: ss\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [sub-node]\n",
+        );
+        let clash_yaml = r#"
+prepend-rules:
+  - DOMAIN,first.example,DIRECT
+append-rules:
+  - MATCH,DIRECT
+prepend-proxies:
+  - name: custom-first
+    type: ss
+append-proxies:
+  - name: custom-last
+    type: ss
+prepend-proxy-groups:
+  - name: TOP_GROUP
+    type: select
+    proxies: [custom-first]
+append-proxy-groups:
+  - name: BOTTOM_GROUP
+    type: select
+    proxies: [custom-last]
+"#;
+        let merge = parse_merge_yaml(clash_yaml).unwrap();
+        let applied = apply_merge(&source, &merge).unwrap();
+
+        let rules: Vec<&str> = applied["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(serde_yaml::Value::as_str)
+            .collect();
+        assert_eq!(
+            rules,
+            vec![
+                "DOMAIN,first.example,DIRECT",
+                "DOMAIN,mid.example,PROXY",
+                "MATCH,DIRECT",
+            ]
+        );
+
+        let proxy_names: Vec<&str> = applied["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p.get("name").and_then(serde_yaml::Value::as_str))
+            .collect();
+        assert_eq!(proxy_names, vec!["custom-first", "sub-node", "custom-last"]);
+
+        let group_names: Vec<&str> = applied["proxy-groups"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|g| g.get("name").and_then(serde_yaml::Value::as_str))
+            .collect();
+        assert_eq!(group_names, vec!["TOP_GROUP", "PROXY", "BOTTOM_GROUP"]);
+    }
+
+    #[test]
+    fn parse_merge_yaml_supports_clash_scalar_sequence_and_mapping_overrides() {
+        let source = source_value(
+            "mode: rule\ntcp-concurrent: false\nhosts:\n  existing.local: 10.0.0.1\nsniffer:\n  enable: false\n  parse-pure-ip: true\n",
+        );
+        let clash_yaml = r#"
+tcp-concurrent: true
+unified-delay: true
+hosts:
+  router.local: 192.168.1.1
+sniffer:
+  enable: true
+proxies:
+  - name: only-node
+    type: ss
+"#;
+        let merge = parse_merge_yaml(clash_yaml).unwrap();
+        assert_eq!(merge.rules.len(), 5);
+        assert!(matches!(merge.rules[0].op, MergeOp::Override { .. }));
+        assert_eq!(merge.rules[0].key, "tcp-concurrent");
+        assert!(matches!(merge.rules[2].op, MergeOp::Merge { .. }));
+        assert_eq!(merge.rules[2].key, "hosts");
+        assert!(matches!(merge.rules[3].op, MergeOp::Merge { .. }));
+        assert_eq!(merge.rules[3].key, "sniffer");
+        assert!(matches!(merge.rules[4].op, MergeOp::Override { .. }));
+        assert_eq!(merge.rules[4].key, "proxies");
+
+        let applied = apply_merge(&source, &merge).unwrap();
+        assert_eq!(applied["tcp-concurrent"], true);
+        assert_eq!(applied["unified-delay"], true);
+        assert_eq!(applied["hosts"]["existing.local"], "10.0.0.1");
+        assert_eq!(applied["hosts"]["router.local"], "192.168.1.1");
+        assert_eq!(applied["sniffer"]["enable"], true);
+        assert_eq!(applied["sniffer"]["parse-pure-ip"], true);
+        assert_eq!(applied["proxies"].as_sequence().unwrap().len(), 1);
+        assert_eq!(applied["proxies"][0]["name"], "only-node");
+    }
+
+    #[test]
+    fn parse_merge_yaml_rejects_reserved_and_protected_keys_in_clash_format() {
+        for reserved_yaml in [
+            "external-controller: 0.0.0.0:9090\n",
+            "external-controller-unix: /tmp/evil.sock\n",
+            "external-controller-tls: 0.0.0.0:9443\n",
+            "secret: stolen\n",
+        ] {
+            let err = parse_merge_yaml(reserved_yaml).unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::InvalidInput,
+                "reserved Clash key must be rejected: {reserved_yaml}"
+            );
+        }
+
+        // Agent validation strictly blocks protected network/core keys in Format B too.
+        let directory = TestDir::new("clash-agent-restricted");
+        let mut store = FileProfileStore::open(&directory.0).unwrap();
+        let id = ProfileId::parse("daily").unwrap();
+        store
+            .import(
+                profile("daily", UpdatePolicy::Manual),
+                "mode: rule\nmixed-port: 7890\nrules:\n  - MATCH,DIRECT\n",
+            )
+            .unwrap();
+        store.select(&id).unwrap();
+
+        for blocked_yaml in [
+            "mixed-port: 9999\n",
+            "dns:\n  enable: true\n",
+            "tun:\n  enable: true\n",
+            "listeners:\n  - name: l1\n    type: mixed\n    port: 7899\n",
+            "sniffer:\n  enable: true\n",
+        ] {
+            let global_err = store.validate_agent_merge_update(blocked_yaml).unwrap_err();
+            assert_eq!(
+                global_err.code,
+                ErrorCode::PermissionDenied,
+                "agent global merge must reject protected Clash key: {blocked_yaml}"
+            );
+            let profile_err = store
+                .validate_agent_profile_merge_update(&id, blocked_yaml, "test")
+                .unwrap_err();
+            assert_eq!(
+                profile_err.code,
+                ErrorCode::PermissionDenied,
+                "agent profile merge must reject protected Clash key: {blocked_yaml}"
+            );
+        }
+
+        // Safe allowlisted keys in Format B pass agent validation.
+        store
+            .validate_agent_merge_update(
+                "tcp-concurrent: true\nrules:\n  - DOMAIN,ecop.com,DIRECT\n",
+            )
+            .unwrap();
+        store
+            .validate_agent_profile_merge_update(
+                &id,
+                "prepend-rules:\n  - DOMAIN,ecop.com,DIRECT\n",
+                "test",
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn parse_merge_yaml_rejects_mixed_rules_and_preserves_structured_format() {
+        let mixed_single_key = r#"
+rules:
+  - DOMAIN,ecop.com,DIRECT
+  - key: mode
+    op: override
+    value: global
+"#;
+        let err = parse_merge_yaml(mixed_single_key).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+        assert!(err.message.contains("cannot mix"));
+
+        let mixed_multi_key = r#"
+tcp-concurrent: true
+rules:
+  - key: mode
+    op: override
+    value: global
+"#;
+        let err_multi = parse_merge_yaml(mixed_multi_key).unwrap_err();
+        assert_eq!(err_multi.code, ErrorCode::ValidationFailed);
+
+        let non_string_rule = "rules:\n  - 12345\n";
+        assert_eq!(
+            parse_merge_yaml(non_string_rule).unwrap_err().code,
+            ErrorCode::ValidationFailed
+        );
+
+        // Structured Verge MergeConfig remains 100% backwards-compatible.
+        let structured = r#"
+rules:
+  - key: mode
+    op: override
+    value: global
+  - key: rules
+    op: prepend
+    items:
+      - DOMAIN,structured.example,DIRECT
+  - key: log-level
+    op: remove
+"#;
+        let parsed = parse_merge_yaml(structured).unwrap();
+        assert_eq!(parsed.rules.len(), 3);
+        assert_eq!(parsed.rules[0].key, "mode");
+        assert!(matches!(parsed.rules[0].op, MergeOp::Override { .. }));
+        assert_eq!(parsed.rules[1].key, "rules");
+        assert!(matches!(parsed.rules[1].op, MergeOp::Prepend { .. }));
+        assert_eq!(parsed.rules[2].key, "log-level");
+        assert!(matches!(parsed.rules[2].op, MergeOp::Remove));
+    }
+
+    #[test]
+    fn redact_merge_yaml_str_redacts_secrets_in_clash_format() {
+        let clash_yaml = r#"
+prepend-proxies:
+  - name: hk-ss
+    type: ss
+    server: 1.2.3.4
+    port: 8388
+    cipher: aes-256-gcm
+    password: CLASH_SS_PASSWORD_999
+  - name: hk-vless
+    type: vless
+    server: 5.6.7.8
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    reality-opts:
+      public-key: REALITY_PUBKEY_XYZ
+      short-id: deadbeef
+proxy-providers:
+  sub1:
+    type: http
+    url: https://sub.example.com/get?token=CLASH_SUB_TOKEN_777
+authentication:
+  - "alice:CLASH_AUTH_PASS_888"
+rules:
+  - DOMAIN,ecop.com,DIRECT
+"#;
+        let redacted =
+            redact_merge_yaml_str(clash_yaml, "RUNTIME_SECRET_000", &[], 65_536).unwrap();
+        for secret in [
+            "CLASH_SS_PASSWORD_999",
+            "11111111-2222-3333-4444-555555555555",
+            "REALITY_PUBKEY_XYZ",
+            "deadbeef",
+            "CLASH_SUB_TOKEN_777",
+            "CLASH_AUTH_PASS_888",
+        ] {
+            assert!(
+                !redacted.contains(secret),
+                "Clash merge secret '{secret}' leaked: {redacted}"
+            );
+        }
+        assert!(redacted.contains("[REDACTED]"));
+        assert!(redacted.contains("DOMAIN,ecop.com,DIRECT"));
+        assert_eq!(
+            redact_merge_yaml_str("# comment only\n", "", &[], 65_536).unwrap(),
+            ""
+        );
+    }
+
+    #[test]
+    fn upsert_and_remove_pinned_rule_round_trip_on_clash_format_yaml() {
+        let source = source_value("tcp-concurrent: false\nrules:\n  - MATCH,PROXY\n");
+        let clash_yaml = r#"
+tcp-concurrent: true
+rules:
+  - DOMAIN,ecop.com,DIRECT
+"#;
+        let after_pin = upsert_pinned_rule(clash_yaml, "DOMAIN,api.github.com,PROXY").unwrap();
+        let parsed = parse_merge_yaml(&after_pin).unwrap();
+        let applied = apply_merge(&source, &parsed).unwrap();
+        assert_eq!(applied["tcp-concurrent"], true);
+        let rules: Vec<&str> = applied["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(serde_yaml::Value::as_str)
+            .collect();
+        assert_eq!(
+            rules,
+            vec![
+                "DOMAIN,api.github.com,PROXY",
+                "DOMAIN,ecop.com,DIRECT",
+                "MATCH,PROXY",
+            ]
+        );
+
+        // Re-pinning an existing Clash rule replaces its target and moves it to index 0.
+        let replaced = upsert_pinned_rule(&after_pin, "DOMAIN,ecop.com,PROXY").unwrap();
+        let replaced_applied = apply_merge(&source, &parse_merge_yaml(&replaced).unwrap()).unwrap();
+        let replaced_rules: Vec<&str> = replaced_applied["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(serde_yaml::Value::as_str)
+            .collect();
+        assert_eq!(
+            replaced_rules,
+            vec![
+                "DOMAIN,ecop.com,PROXY",
+                "DOMAIN,api.github.com,PROXY",
+                "MATCH,PROXY",
+            ]
+        );
+
+        // Removing a pinned rule directly from Format B YAML preserves other Clash overrides.
+        let after_remove =
+            remove_pinned_rule_identity(clash_yaml, "DOMAIN,ecop.com,PROXY").unwrap();
+        let removed_parsed = parse_merge_yaml(&after_remove).unwrap();
+        let removed_applied = apply_merge(&source, &removed_parsed).unwrap();
+        assert_eq!(removed_applied["tcp-concurrent"], true);
+        let removed_rules: Vec<&str> = removed_applied["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(serde_yaml::Value::as_str)
+            .collect();
+        assert_eq!(removed_rules, vec!["MATCH,PROXY"]);
+    }
+
+    #[test]
+    fn parse_merge_yaml_orders_base_keys_before_prepend_and_append_directives() {
+        let source = source_value(
+            "proxies:\n  - name: sub-node\n    type: ss\nproxy-groups:\n  - name: OLD_GROUP\n    type: select\n    proxies: [sub-node]\n",
+        );
+        let clash_yaml = r#"
+prepend-proxies:
+  - name: first-node
+    type: ss
+append-proxies:
+  - name: last-node
+    type: ss
+proxies:
+  - name: base-node
+    type: ss
+prepend-proxy-groups:
+  - name: TOP_GROUP
+    type: select
+    proxies: [first-node]
+proxy-groups:
+  - name: MAIN_GROUP
+    type: select
+    proxies: [base-node]
+"#;
+        let merge = parse_merge_yaml(clash_yaml).unwrap();
+        let applied = apply_merge(&source, &merge).unwrap();
+
+        let proxy_names: Vec<&str> = applied["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p.get("name").and_then(serde_yaml::Value::as_str))
+            .collect();
+        assert_eq!(proxy_names, vec!["first-node", "base-node", "last-node"]);
+
+        let group_names: Vec<&str> = applied["proxy-groups"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|g| g.get("name").and_then(serde_yaml::Value::as_str))
+            .collect();
+        assert_eq!(group_names, vec!["TOP_GROUP", "MAIN_GROUP"]);
     }
 }

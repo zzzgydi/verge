@@ -1113,18 +1113,50 @@ impl Backend {
                 });
             }
             AppCommand::GetMergeConfig => {
+                let raw_yaml = self.profiles.merge_yaml()?;
+                let yaml = if command_context.actor == crate::domain::CommandActor::Agent {
+                    let sensitive = self.sensitive_values();
+                    let refs: Vec<&str> = sensitive
+                        .iter()
+                        .filter(|v| !v.is_empty())
+                        .map(String::as_str)
+                        .collect();
+                    crate::config::redact_merge_yaml_str(
+                        &raw_yaml,
+                        &self.config.secret,
+                        &refs,
+                        usize::MAX,
+                    )?
+                } else {
+                    raw_yaml
+                };
                 return Ok(AppCommandResult {
-                    output: AppCommandOutput::MergeConfigYaml {
-                        yaml: self.profiles.merge_yaml()?,
-                    },
+                    output: AppCommandOutput::MergeConfigYaml { yaml },
                     summary: "Merge config loaded".into(),
                 });
             }
             AppCommand::GetProfileMergeConfig { id } => {
+                let raw_yaml = self.profiles.profile_merge_yaml(id)?;
+                let yaml = if command_context.actor == crate::domain::CommandActor::Agent {
+                    let sensitive = self.sensitive_values();
+                    let refs: Vec<&str> = sensitive
+                        .iter()
+                        .filter(|v| !v.is_empty())
+                        .map(String::as_str)
+                        .collect();
+                    crate::config::redact_merge_yaml_str(
+                        &raw_yaml,
+                        &self.config.secret,
+                        &refs,
+                        usize::MAX,
+                    )?
+                } else {
+                    raw_yaml
+                };
                 return Ok(AppCommandResult {
                     output: AppCommandOutput::ProfileMergeConfigYaml {
                         id: id.clone(),
-                        yaml: self.profiles.profile_merge_yaml(id)?,
+                        yaml,
                     },
                     summary: "Profile merge config loaded".into(),
                 });

@@ -341,7 +341,7 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
         UiResponse::Profile { result: Err(ref e), .. } if e.code == ErrorCode::PermissionDenied
     ));
 
-    // Unknown top-level Merge key must be rejected with ValidationFailed without clearing saved rules.
+    // Invalid Merge payload must be rejected with ValidationFailed without clearing saved rules.
     frame::write_message(
         &mut raw_agent,
         &DaemonMessage::Request(UiRequestEnvelope {
@@ -356,7 +356,7 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
                 }),
             },
             request: UiRequest::Profile(AppCommand::UpdateMergeConfig {
-                yaml: "tcp-concurrent: true\n".into(),
+                yaml: "rules: 123\n".into(),
             }),
         }),
     )
@@ -368,11 +368,105 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
         env.response,
         UiResponse::Profile { result: Err(ref e), .. } if e.code == ErrorCode::ValidationFailed
     ));
+
+    // Reserved or restricted Format B top-level Merge keys must be rejected without clearing saved rules.
+    for (req_id, yaml, expected_code) in [
+        (
+            101,
+            "external-controller: 127.0.0.1:9999\n",
+            ErrorCode::InvalidInput,
+        ),
+        (102, "mixed-port: 9999\n", ErrorCode::PermissionDenied),
+    ] {
+        frame::write_message(
+            &mut raw_agent,
+            &DaemonMessage::Request(UiRequestEnvelope {
+                request_id: req_id,
+                operation_id: req_id,
+                operation_index: 0,
+                operation_len: 1,
+                context: CommandContext {
+                    actor: CommandActor::Agent,
+                    approval: Some(CommandApproval {
+                        max_risk: crate::domain::CommandRisk::LowRiskWrite,
+                    }),
+                },
+                request: UiRequest::Profile(AppCommand::UpdateMergeConfig { yaml: yaml.into() }),
+            }),
+        )
+        .unwrap();
+        let ClientMessage::Response(env) = frame::read_message(&mut raw_agent).unwrap() else {
+            panic!("expected response");
+        };
+        assert!(matches!(
+            env.response,
+            UiResponse::Profile { result: Err(ref e), .. } if e.code == expected_code
+        ));
+    }
     let saved_merge = agent.profile_read(AppCommand::GetMergeConfig).unwrap();
     let AppCommandOutput::MergeConfigYaml { yaml: saved_yaml } = saved_merge.output else {
         panic!("expected saved merge yaml");
     };
     assert!(saved_yaml.contains("keep-me.example.com"));
+
+    // Valid Format B standard Clash/Mihomo Merge payloads with allowlisted keys pass agent
+    // validation (in this no-core-binary test daemon they proceed past the agent guard into
+    // offline core validation, which returns CoreUnavailable and rolls back saved rules).
+    for (req_id, yaml) in [
+        (103, "tcp-concurrent: true\n"),
+        (104, "rules:\n  - DOMAIN,example.com,DIRECT\n"),
+    ] {
+        frame::write_message(
+            &mut raw_agent,
+            &DaemonMessage::Request(UiRequestEnvelope {
+                request_id: req_id,
+                operation_id: req_id,
+                operation_index: 0,
+                operation_len: 1,
+                context: CommandContext {
+                    actor: CommandActor::Agent,
+                    approval: Some(CommandApproval {
+                        max_risk: crate::domain::CommandRisk::LowRiskWrite,
+                    }),
+                },
+                request: UiRequest::Profile(AppCommand::UpdateMergeConfig { yaml: yaml.into() }),
+            }),
+        )
+        .unwrap();
+        let ClientMessage::Response(env) = frame::read_message(&mut raw_agent).unwrap() else {
+            panic!("expected response");
+        };
+        assert!(
+            matches!(
+                env.response,
+                UiResponse::Profile { result: Err(ref e), .. } if e.code == ErrorCode::CoreUnavailable
+            ),
+            "expected valid Format B merge payload to pass agent validation and reach offline core validation, got {:?}",
+            env.response
+        );
+    }
+
+    // Format B merge preview succeeds end-to-end over the agent IPC channel.
+    let mut format_b_preview_out = Vec::new();
+    execute_invocation(
+        &CliInvocation {
+            json: true,
+            socket: Some(socket.clone()),
+            command: CliCommand::MergePreview {
+                input: crate::cli::MergeInput::Inline("tcp-concurrent: true\n".into()),
+            },
+        },
+        &mut format_b_preview_out,
+    )
+    .unwrap();
+    let format_b_preview_json: Value = serde_json::from_slice(&format_b_preview_out).unwrap();
+    assert!(
+        format_b_preview_json["changed_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k == "tcp-concurrent")
+    );
 
     // Merge preview diff must only include changed keys and must never expose proxy credentials.
     let mut preview_out = Vec::new();
@@ -486,9 +580,104 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
     drop(gui_stream);
     stop.store(true, Ordering::Release);
     let backend = handle.join().unwrap();
+    assert!(
+        backend
+            .profiles
+            .validate_agent_merge_update("tcp-concurrent: true\n")
+            .is_ok()
+    );
+    assert!(
+        backend
+            .profiles
+            .validate_agent_merge_update("rules:\n  - DOMAIN,example.com,DIRECT\n")
+            .is_ok()
+    );
     server.shutdown();
     drop(backend);
     let _ = fs::remove_file(&socket);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn agent_get_merge_config_redacts_secrets_while_ui_keeps_plaintext() {
+    let (mut backend, dir) = super::tests::test_backend("agent-merge-redact");
+    let id = seed_profile(&mut backend);
+    let secret_merge = r#"prepend-proxies:
+  - name: secret-ss
+    type: ss
+    server: 1.2.3.4
+    port: 8388
+    cipher: aes-256-gcm
+    password: MERGE_AGENT_SECRET_PASS_123
+rules:
+  - DOMAIN,visible.example.com,DIRECT
+"#;
+    backend.profiles.set_merge_yaml(secret_merge).unwrap();
+    backend
+        .profiles
+        .set_profile_merge_yaml(&id, secret_merge)
+        .unwrap();
+
+    let agent_ctx = CommandContext {
+        actor: CommandActor::Agent,
+        approval: None,
+    };
+    let ui_ctx = CommandContext {
+        actor: CommandActor::UserInterface,
+        approval: None,
+    };
+
+    let UiResponse::Profile {
+        result:
+            Ok(AppCommandResult {
+                output: AppCommandOutput::MergeConfigYaml { yaml: agent_global },
+                ..
+            }),
+        ..
+    } = backend.execute_with_context(UiRequest::Profile(AppCommand::GetMergeConfig), agent_ctx)
+    else {
+        panic!("expected agent GetMergeConfig response");
+    };
+    assert!(!agent_global.contains("MERGE_AGENT_SECRET_PASS_123"));
+    assert!(agent_global.contains("[REDACTED]"));
+    assert!(agent_global.contains("visible.example.com"));
+
+    let UiResponse::Profile {
+        result:
+            Ok(AppCommandResult {
+                output:
+                    AppCommandOutput::ProfileMergeConfigYaml {
+                        yaml: agent_profile,
+                        ..
+                    },
+                ..
+            }),
+        ..
+    } = backend.execute_with_context(
+        UiRequest::Profile(AppCommand::GetProfileMergeConfig { id: id.clone() }),
+        agent_ctx,
+    )
+    else {
+        panic!("expected agent GetProfileMergeConfig response");
+    };
+    assert!(!agent_profile.contains("MERGE_AGENT_SECRET_PASS_123"));
+    assert!(agent_profile.contains("[REDACTED]"));
+    assert!(agent_profile.contains("visible.example.com"));
+
+    let UiResponse::Profile {
+        result:
+            Ok(AppCommandResult {
+                output: AppCommandOutput::MergeConfigYaml { yaml: ui_global },
+                ..
+            }),
+        ..
+    } = backend.execute_with_context(UiRequest::Profile(AppCommand::GetMergeConfig), ui_ctx)
+    else {
+        panic!("expected UI GetMergeConfig response");
+    };
+    assert!(ui_global.contains("MERGE_AGENT_SECRET_PASS_123"));
+
+    drop(backend);
     let _ = fs::remove_dir_all(dir);
 }
 
