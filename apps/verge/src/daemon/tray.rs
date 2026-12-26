@@ -169,6 +169,11 @@ impl TrayState {
     }
 
     pub(super) fn publish(&mut self, backend: &Backend, send: impl FnOnce(TraySnapshot)) {
+        let mitm_running = backend.tap.is_running_snapshot();
+        let mitm_paused = backend.tap.is_paused();
+        if self.menu.mitm_running != mitm_running || self.menu.mitm_paused != mitm_paused {
+            self.menu_dirty = true;
+        }
         if self.menu_dirty {
             let selected_profile = backend.profiles.selected().cloned();
             let menu = TrayMenuState {
@@ -203,8 +208,8 @@ impl TrayState {
                     .filter(|g| !self.proxies.proxies.get(&g.name).is_some_and(|p| p.hidden))
                     .cloned()
                     .collect(),
-                mitm_running: backend.tap.is_running_snapshot(),
-                mitm_paused: backend.tap.is_paused(),
+                mitm_running,
+                mitm_paused,
                 can_start_mitm: backend.engine.is_some()
                     && selected_profile.is_some()
                     && self.mode != Some(RunMode::Global)
