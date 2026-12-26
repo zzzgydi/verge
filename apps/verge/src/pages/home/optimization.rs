@@ -35,9 +35,9 @@ const OVERLAY_MAX_WIDTH_PX: f32 = 440.0;
 const OVERLAY_RADIUS_PX: f32 = 14.0;
 const OVERLAY_INNER_RADIUS_PX: f32 = OVERLAY_RADIUS_PX - 1.0;
 /// Aligns `optimization-topbar`'s bottom hairline flush with `home-topbar`'s bottom hairline
-/// behind it (`WINDOW_INSET + 1 + FULL_BLEED_HEADER_HEIGHT` == `OVERLAY_MARGIN_PX + 1 + OVERLAY_TOPBAR_HEIGHT_PX`).
-const OVERLAY_TOPBAR_HEIGHT_PX: f32 =
-    metrics::FULL_BLEED_HEADER_HEIGHT - (OVERLAY_MARGIN_PX - metrics::WINDOW_INSET);
+/// by keeping a fixed gap between the content pane and the card on every platform.
+const OVERLAY_PANE_GAP_PX: f32 = OVERLAY_MARGIN_PX - metrics::WINDOW_INSET;
+const OVERLAY_TOPBAR_HEIGHT_PX: f32 = metrics::FULL_BLEED_HEADER_HEIGHT - OVERLAY_PANE_GAP_PX;
 const CARD_SHELL_RADIUS_PX: f32 = 10.0;
 const CARD_SHELL_INNER_RADIUS_PX: f32 = CARD_SHELL_RADIUS_PX - 1.0;
 
@@ -334,11 +334,18 @@ pub(crate) fn render_overlay(
     let window_width = f32::from(window.bounds().size.width);
     let card_width = (window_width - OVERLAY_MARGIN_PX * 2.0).clamp(0.0, OVERLAY_MAX_WIDTH_PX);
 
+    // Keep the window controls outside the modal backdrop.
+    let (overlay_top, card_top) = if crate::view::uses_desktop_titlebar(window) {
+        (metrics::DESKTOP_TITLEBAR_HEIGHT, OVERLAY_PANE_GAP_PX)
+    } else {
+        (0., OVERLAY_MARGIN_PX)
+    };
     div()
         .id("optimization-overlay")
         .debug_selector(|| "optimization-overlay".into())
         .absolute()
         .inset_0()
+        .top(px(overlay_top))
         .overflow_hidden()
         .child(
             div()
@@ -363,7 +370,7 @@ pub(crate) fn render_overlay(
                 .id("optimization-floating-card")
                 .debug_selector(|| "optimization-floating-card".into())
                 .absolute()
-                .top(px(OVERLAY_MARGIN_PX))
+                .top(px(card_top))
                 .bottom(px(OVERLAY_MARGIN_PX))
                 .right(px(OVERLAY_MARGIN_PX - slide_x))
                 .w(px(card_width))

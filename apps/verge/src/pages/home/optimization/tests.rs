@@ -438,7 +438,7 @@ fn floating_card_margins_dismiss_paths_and_motion_settle_cleanly(cx: &mut TestAp
     cx.run_until_parked();
     assert!(cx.debug_bounds("optimization-floating-card").is_none());
 
-    // Open floating card and verify 16px margins + 440px width.
+    // Measure from the content pane so the title bar stays clear on decorated windows.
     cx.update(|window, app| {
         view.update(app, |v, cx| v.open_optimization(false, window, cx));
     });
@@ -446,7 +446,13 @@ fn floating_card_margins_dismiss_paths_and_motion_settle_cleanly(cx: &mut TestAp
     let card = cx
         .debug_bounds("optimization-floating-card")
         .expect("floating card must be mounted");
-    assert!((card.top() - px(16.)).abs() < px(1.));
+    let pane = cx.debug_bounds("content-pane").unwrap();
+    let backdrop = cx.debug_bounds("optimization-overlay-backdrop").unwrap();
+    let titlebar_bottom = cx
+        .debug_bounds("desktop-window-titlebar")
+        .map_or(px(0.), |bar| bar.bottom());
+    assert_eq!(backdrop.top(), titlebar_bottom);
+    assert!((card.top() - pane.top() - px(8.)).abs() < px(1.));
     assert!((card.right() - px(944.)).abs() < px(1.));
     assert!((card.bottom() - px(624.)).abs() < px(1.));
     assert!((card.size.width - px(440.)).abs() < px(1.));

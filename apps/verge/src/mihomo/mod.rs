@@ -5,7 +5,7 @@ use std::{
     io::{self, BufRead, BufReader, Read},
     net::SocketAddr,
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -613,7 +613,7 @@ impl CoreSupervisor {
             if let Some(dead) = self.managed_lease.take() {
                 let _ = dead.release();
             }
-            self.handle_managed_exit(now);
+            self.handle_exit(None, now);
             return Ok(());
         }
         let Some(child) = self.child.as_mut() else {
@@ -636,7 +636,7 @@ impl CoreSupervisor {
             self.lifeline = None;
         }
         self.finish_log_readers();
-        self.handle_exit(status, now);
+        self.handle_exit(status.code(), now);
         Ok(())
     }
 
@@ -712,26 +712,7 @@ impl CoreSupervisor {
         }
     }
 
-    #[cfg(windows)]
-    fn handle_managed_exit(&mut self, now: Instant) {
-        self.events.push_back(SupervisorEvent::Exited { code: None });
-        self.restart_attempts += 1;
-        if self.restart_attempts > self.config.max_restarts {
-            self.state = SupervisorState::Failed {
-                attempts: self.restart_attempts,
-                last_code: None,
-            };
-        } else {
-            let delay = self.backoff_delay(self.restart_attempts);
-            self.state = SupervisorState::Backoff {
-                attempt: self.restart_attempts,
-                retry_at: now + delay,
-            };
-        }
-    }
-
-    fn handle_exit(&mut self, status: ExitStatus, now: Instant) {
-        let code = status.code();
+    fn handle_exit(&mut self, code: Option<i32>, now: Instant) {
         self.events.push_back(SupervisorEvent::Exited { code });
         self.restart_attempts += 1;
         if self.restart_attempts > self.config.max_restarts {

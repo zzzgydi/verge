@@ -220,7 +220,7 @@ impl Backend {
                     }
                     if Instant::now() >= deadline {
                         return Err(AppError::new(
-                            ErrorCode::Timeout,
+                            ErrorCode::RequestTimeout,
                             "Timed out waiting for elevated Mihomo TUN core",
                         ));
                     }

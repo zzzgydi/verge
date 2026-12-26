@@ -200,7 +200,9 @@ pub(super) fn respond(
                 let language = backend.settings.get().language.clone();
                 std::thread::spawn(move || {
                     if let Err(error) = notify_proxy_failure(
-                        &mut crate::platform::MacNotifier::new(ProcessRunner),
+                        |title, body| {
+                            crate::platform::MacNotifier::new(ProcessRunner).notify(title, body)
+                        },
                         &language,
                         &error,
                     ) {
@@ -228,8 +230,8 @@ pub(super) fn respond(
     }
 }
 
-fn notify_proxy_failure<R: crate::platform::CommandRunner>(
-    notifier: &mut crate::platform::MacNotifier<R>,
+fn notify_proxy_failure(
+    notify: impl FnOnce(&str, &str) -> Result<(), AppError>,
     language: &str,
     error: &AppError,
 ) -> Result<(), AppError> {
@@ -245,7 +247,7 @@ fn notify_proxy_failure<R: crate::platform::CommandRunner>(
         "tray.system_proxy_failed",
         &[("error", &detail)],
     );
-    notifier.notify(crate::identity::AppChannel::current().name(), &body)
+    notify(crate::identity::AppChannel::current().name(), &body)
 }
 
 pub(super) fn deferred(event: &DaemonEvent, operation: Option<(u64, u64)>) -> bool {
@@ -310,13 +312,6 @@ mod tests {
 
     #[test]
     fn proxy_failure_notifies_with_localized_context_even_for_multiline_errors() {
-        struct RecordingRunner<'a>(&'a mut Vec<(String, Vec<String>)>);
-        impl crate::platform::CommandRunner for RecordingRunner<'_> {
-            fn run(&mut self, program: &str, args: &[String]) -> Result<String, AppError> {
-                self.0.push((program.into(), args.to_vec()));
-                Ok(String::new())
-            }
-        }
         for (language, expected) in [
             (
                 "en",
@@ -324,20 +319,23 @@ mod tests {
             ),
             ("zh-CN", "系统代理切换失败。write failed permission denied"),
         ] {
-            let mut calls = Vec::new();
+            let mut notification = None;
             let error = AppError::new(
                 ErrorCode::PlatformFailed,
                 "write failed\n\tpermission\0denied",
             );
             notify_proxy_failure(
-                &mut crate::platform::MacNotifier::new(RecordingRunner(&mut calls)),
+                |title, body| {
+                    notification = Some((title.to_owned(), body.to_owned()));
+                    Ok(())
+                },
                 language,
                 &error,
             )
             .unwrap();
-            assert_eq!(calls.len(), 1);
-            assert_eq!(calls[0].0, "/usr/bin/osascript");
-            assert_eq!(&calls[0].1[2..], ["--", "Verge", expected]);
+            let (title, body) = notification.expect("proxy failure must notify the user");
+            assert_eq!(title, crate::identity::AppChannel::current().name());
+            assert_eq!(body, expected);
         }
     }
 
