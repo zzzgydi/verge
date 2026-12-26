@@ -5,6 +5,8 @@ impl Backend {
         let (errors, connections) = self.optimization.observations();
         crate::optimization::Context {
             socket: self.config.internal_socket(),
+            controller: Some((self.config.controller, self.config.secret.clone())),
+            data_dir: self.config.data_dir.clone(),
             profiles: self.profiles.clone(),
             services: self.config.services.clone(),
             recovery: self.config.recovery_path.clone(),

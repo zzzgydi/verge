@@ -119,6 +119,8 @@ pub struct Snapshot {
     #[serde(default = "default_active_probes")]
     pub active_probes: bool,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover_error: Option<String>,
     #[serde(default)]
     pub failover_policy: FailoverPolicy,
     #[serde(default)]
@@ -135,6 +137,7 @@ impl Default for Snapshot {
             observe: false,
             active_probes: default_active_probes(),
             error: None,
+            failover_error: None,
             failover_policy: FailoverPolicy::default(),
             failover_history: Vec::new(),
         }

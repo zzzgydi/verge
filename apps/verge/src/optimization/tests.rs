@@ -141,6 +141,8 @@ impl Scratch {
     fn context(&self) -> Context {
         Context {
             socket: self.0.join("missing.sock"),
+            controller: None,
+            data_dir: self.0.clone(),
             profiles: crate::config::FileProfileStore::open(self.0.clone()).unwrap(),
             services: Vec::new(),
             recovery: self.0.join("recovery.json"),
@@ -1676,4 +1678,73 @@ fn clear_failover_history_persists_without_erasing_policy_or_reports() {
     assert!(restarted.snapshot().failover_history.is_empty());
     assert_eq!(restarted.snapshot().history.len(), 1);
     assert!(restarted.snapshot().failover_policy.enabled);
+}
+
+#[test]
+fn tcp_controller_context_supports_readonly_check_and_baseline_without_unix_socket() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let scratch = Scratch::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let secret = "test-win-secret".to_owned();
+    let expected_auth = format!("Authorization: Bearer {secret}");
+
+    let server = std::thread::spawn(move || {
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => raw.extend_from_slice(&buf[..n]),
+                }
+            }
+            let req = String::from_utf8_lossy(&raw);
+            assert!(
+                req.contains(&expected_auth),
+                "TCP controller request must send bearer secret: {req}"
+            );
+            let body = if req.starts_with("GET /version ") {
+                r#"{"version":"v1.19.36"}"#
+            } else if req.starts_with("GET /configs ") {
+                r#"{"mode":"rule","tun":{"enable":false},"dns":{"enable":false},"ipv6":true}"#
+            } else if req.starts_with("GET /proxies ") {
+                r#"{"proxies":{"DIRECT":{"name":"DIRECT","type":"Direct","history":[]},"PROXY":{"name":"PROXY","type":"Selector","now":"DIRECT","all":["DIRECT"],"history":[]}}}"#
+            } else {
+                r#"{}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let mut context = scratch.context();
+    context.controller = Some((addr, secret));
+    let report = run_readonly_check(&context).unwrap();
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.code == "core" && f.severity == Severity::Pass),
+        "expected core Pass finding via TCP controller, got {:?}",
+        report.findings
+    );
+    assert!(
+        !report.findings.iter().any(|f| f.code == "check_failed"),
+        "TCP controller check must not fail: {:?}",
+        report.findings
+    );
+    drop(server);
 }

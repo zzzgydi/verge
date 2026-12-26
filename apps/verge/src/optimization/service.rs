@@ -99,10 +99,16 @@ impl Service {
                     history,
                     failover_policy,
                     failover_history,
-                    error: directory
-                        .join("optimization-intent.json")
-                        .exists()
-                        .then(|| "optimization.apply_unknown".into()),
+                    error: {
+                        let intent_path = directory.join("optimization-intent.json");
+                        (intent_path.exists() && !is_failover_intent(&intent_path))
+                            .then(|| "optimization.apply_unknown".into())
+                    },
+                    failover_error: {
+                        let intent_path = directory.join("optimization-intent.json");
+                        (intent_path.exists() && is_failover_intent(&intent_path))
+                            .then(|| "optimization.apply_unknown".into())
+                    },
                     ..Default::default()
                 },
                 pending: None,
@@ -464,24 +470,27 @@ impl Service {
                         .snapshot
                         .failover_history
                         .truncate(failover::MAX_FAILOVER_HISTORY);
-                    state.snapshot.error = None;
+                    state.snapshot.failover_error = None;
                     state.snapshot.revision += 1;
                     let saved = saved_state(&state);
                     if persist(&directory, &saved).is_err()
                         || (wrote_intent && clear_intent(&directory).is_err())
                     {
-                        state.snapshot.error = Some("optimization.storage_failed".into());
+                        state.snapshot.failover_error = Some("optimization.storage_failed".into());
                     }
                 }
                 Ok(None) => {
                     if wrote_intent && clear_intent(&directory).is_err() {
-                        state.snapshot.error = Some("optimization.storage_failed".into());
+                        state.snapshot.failover_error = Some("optimization.storage_failed".into());
+                        state.snapshot.revision += 1;
+                    } else if state.snapshot.failover_error.is_some() {
+                        state.snapshot.failover_error = None;
                         state.snapshot.revision += 1;
                     }
                 }
                 Err(failure) => {
                     if entered_verifying || wrote_intent {
-                        state.snapshot.error = Some(failure.message);
+                        state.snapshot.failover_error = Some(failure.message);
                         state.snapshot.revision += 1;
                     }
                 }
@@ -581,6 +590,7 @@ impl Service {
                 };
                 persist(&self.directory, &saved)?;
                 state.snapshot.failover_policy = policy;
+                state.snapshot.failover_error = None;
                 state.failover_cancel.store(true, Ordering::Relaxed);
                 state.failover_tracker.reset_failures();
                 state.next_failover_check = Instant::now() + Duration::from_secs(15);
@@ -626,7 +636,7 @@ impl Service {
                 saved.failover_history.clear();
                 persist(&self.directory, &saved)?;
                 state.snapshot.failover_history.clear();
-                state.snapshot.error = None;
+                state.snapshot.failover_error = None;
                 state.snapshot.revision += 1;
             }
             Command::Check => self.start_check(context, None, false)?,
@@ -860,6 +870,13 @@ fn network_failure(log: &crate::domain::LogEvent) -> bool {
         && log.payload.contains(" error: ")
 }
 
+fn is_failover_intent(path: &std::path::Path) -> bool {
+    crate::config::read_bounded(path, 16 * 1024)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|value| value.get("kind").and_then(|v| v.as_str()) == Some("smart_failover"))
+}
+
 fn clear_intent(directory: &std::path::Path) -> Result<(), AppError> {
     match std::fs::remove_file(directory.join("optimization-intent.json")) {
         Ok(()) => Ok(()),
@@ -920,6 +937,8 @@ mod tests {
             std::env::temp_dir().join(format!("verge-health-failure-{}", hex::encode(random)));
         let context = checks::Context {
             socket: directory.join("missing.sock"),
+            controller: None,
+            data_dir: directory.clone(),
             profiles: crate::config::FileProfileStore::open(directory.clone()).unwrap(),
             services: Vec::new(),
             recovery: directory.join("recovery.json"),
@@ -990,6 +1009,8 @@ mod tests {
             std::env::temp_dir().join(format!("verge-rotation-{}", hex::encode(random)));
         let context = checks::Context {
             socket: directory.join("missing.sock"),
+            controller: None,
+            data_dir: directory.clone(),
             profiles: crate::config::FileProfileStore::open(directory.clone()).unwrap(),
             services: Vec::new(),
             recovery: directory.join("recovery.json"),

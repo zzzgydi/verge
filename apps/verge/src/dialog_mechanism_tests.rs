@@ -6015,7 +6015,7 @@ fn settings_s1_review_regressions(cx: &mut TestAppContext) {
             });
             v.state.core_network_settings = Some(CoreNetworkSettings::default());
             v.state.network_settings = Some(NetworkSettings::default());
-            v.state.optimization.error = Some("failover_invalid".into());
+            v.state.optimization.failover_error = Some("failover_invalid".into());
             v.sync_form_inputs(window, cx);
             cx.notify();
         });
@@ -6093,6 +6093,36 @@ fn settings_s1_review_regressions(cx: &mut TestAppContext) {
         cx.debug_bounds("settings-failover-error").is_some(),
         "searching Cooldown must preserve Failover inline error banner"
     );
+
+    // 4b) Doctor check errors belong to the Network Diagnosis section, not Smart Failover.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.state.optimization.failover_error = None;
+            v.state.optimization.error = Some("optimization.failed".into());
+            let input = v.settings_search.clone();
+            input.update(cx, |state, cx| state.set_value("", window, cx));
+            v.navigate_to_settings_category(SettingsCategory::Automation, cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("settings-failover-error").is_none(),
+        "diagnosis error must not appear under Smart Failover"
+    );
+    assert!(
+        cx.debug_bounds("settings-doctor-error").is_some(),
+        "diagnosis error must remain visible under Network Diagnosis"
+    );
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.settings_category = SettingsCategory::General;
+            let input = v.settings_search.clone();
+            input.update(cx, |state, cx| state.set_value("Cooldown", window, cx));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
 
     // 5) Leaving Page::Settings clears search state so returning does not show stale filtered results.
     cx.update(|_, cx| {

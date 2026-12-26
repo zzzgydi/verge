@@ -10,6 +10,7 @@ use crate::{
 };
 use std::{
     collections::HashMap,
+    net::SocketAddr,
     path::PathBuf,
     sync::{
         Arc,
@@ -20,7 +21,10 @@ use std::{
 
 #[derive(Clone)]
 pub(crate) struct Context {
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub socket: PathBuf,
+    pub controller: Option<(SocketAddr, String)>,
+    pub data_dir: PathBuf,
     pub profiles: FileProfileStore,
     pub services: Vec<String>,
     pub recovery: PathBuf,
@@ -38,6 +42,15 @@ impl Context {
     pub fn client(&self) -> Result<MihomoClient<TcpControllerTransport>, AppError> {
         #[cfg(unix)]
         {
+            if let Some((addr, secret)) = &self.controller
+                && !self.socket.exists()
+            {
+                return Ok(MihomoClient::new(TcpControllerTransport::new(
+                    *addr,
+                    secret.clone(),
+                    Duration::from_secs(2),
+                )?));
+            }
             Ok(MihomoClient::new(TcpControllerTransport::unix(
                 self.socket.clone(),
                 Duration::from_secs(2),
@@ -45,26 +58,40 @@ impl Context {
         }
         #[cfg(not(unix))]
         {
-            Err(error("optimization.core_unavailable"))
+            let Some((addr, secret)) = &self.controller else {
+                return Err(error("optimization.core_unavailable"));
+            };
+            Ok(MihomoClient::new(TcpControllerTransport::new(
+                *addr,
+                secret.clone(),
+                Duration::from_secs(2),
+            )?))
         }
     }
     pub fn baseline(&self, snapshot: &ProxySnapshot, mode: RunMode) -> Result<String, AppError> {
-        let socket = std::fs::metadata(&self.socket).map_err(|_| error("optimization.stale"))?;
         let network = self.client()?.network_settings()?;
         #[cfg(unix)]
-        let (identity, modified) = {
+        let (identity, modified) = if let Ok(socket) = std::fs::metadata(&self.socket) {
             use std::os::unix::fs::MetadataExt as _;
             (socket.ino(), socket.ctime())
+        } else if let Some((addr, _)) = self.controller {
+            (u64::from(addr.port()), 0_i64)
+        } else {
+            return Err(error("optimization.stale"));
         };
         #[cfg(not(unix))]
-        let (identity, modified) = (
-            socket.len(),
-            socket
-                .modified()
+        let (identity, modified) = {
+            let Some((addr, _)) = self.controller else {
+                return Err(error("optimization.stale"));
+            };
+            let runtime_path = self.data_dir.join("profiles/runtime-config.yaml");
+            let runtime_modified = std::fs::metadata(&runtime_path)
                 .ok()
+                .and_then(|meta| meta.modified().ok())
                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0_i64, |duration| duration.as_secs() as i64),
-        );
+                .map_or(0_i64, |duration| duration.as_secs() as i64);
+            (u64::from(addr.port()), runtime_modified)
+        };
         Ok(super::digest(format!(
             "{}:{:?}:{mode:?}:{}:{}:{network:?}:{}:{}",
             self.profiles.preview_digest()?,
@@ -576,8 +603,8 @@ pub(super) fn check_with_targets(
         let platform = MacSystemProxy::system(context.recovery.clone()).state(&context.services);
         let proxy_severity = proxy_severity(&platform, context.target.as_ref());
         finding(&mut report, "system_proxy", proxy_severity, "");
-        let helper_readiness =
-            crate::platform::MacHelperClient::new(&context.helper_socket).tun_lease_readiness();
+        let helper_readiness = crate::platform::MacHelperClient::new(&context.helper_socket)
+            .tun_lease_readiness_for_data_dir(Some(&context.data_dir));
         match client.network_settings() {
             Ok(network) => {
                 finding(
