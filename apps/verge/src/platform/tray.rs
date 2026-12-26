@@ -476,22 +476,6 @@ fn menu_entries(state: &TrayMenuState) -> Vec<Entry> {
         Entry::Separator,
         Entry::Submenu(tr(lang, "tray.profiles").into(), profiles),
         Entry::Submenu(tr(lang, "tray.proxies").into(), proxies),
-        Entry::Separator,
-        Entry::check(
-            tr(lang, "tray.system_proxy"),
-            TrayCommand::SetSystemProxy {
-                enabled: !state.system_proxy_enabled,
-                request_id: 0,
-            },
-            state.system_proxy_enabled,
-            can_change_proxy(state),
-        ),
-        Entry::action(
-            tr(lang, "tray.copy_env"),
-            TrayCommand::CopyProxyEnv,
-            state.proxy_env_command.is_some(),
-        ),
-        Entry::Separator,
         Entry::Submenu(
             tr(lang, "tray.mitm").into(),
             vec![
@@ -544,6 +528,22 @@ fn menu_entries(state: &TrayMenuState) -> Vec<Entry> {
                 Entry::action(tr(lang, "tray.mitm.open"), TrayCommand::OpenMitmPage, true),
             ],
         ),
+        Entry::Separator,
+        Entry::check(
+            tr(lang, "tray.system_proxy"),
+            TrayCommand::SetSystemProxy {
+                enabled: !state.system_proxy_enabled,
+                request_id: 0,
+            },
+            state.system_proxy_enabled,
+            can_change_proxy(state),
+        ),
+        Entry::action(
+            tr(lang, "tray.copy_env"),
+            TrayCommand::CopyProxyEnv,
+            state.proxy_env_command.is_some(),
+        ),
+        Entry::Separator,
         Entry::Submenu(
             tr(lang, "tray.open_directory").into(),
             vec![
@@ -1347,7 +1347,7 @@ mod tests {
         };
         let initial = state.clone();
         assert!(matches!(
-            &menu_entries(&state)[7],
+            &menu_entries(&state)[8],
             Entry::Item {
                 command: Some(TrayCommand::SetSystemProxy { enabled: true, .. }),
                 ..
@@ -1357,7 +1357,7 @@ mod tests {
         state.can_enable_system_proxy = false;
         assert!(state.same_structure(&initial));
         assert!(matches!(
-            &menu_entries(&state)[7],
+            &menu_entries(&state)[8],
             Entry::Item {
                 command: Some(TrayCommand::SetSystemProxy { enabled: false, .. }),
                 ..
@@ -1544,12 +1544,12 @@ mod tests {
     fn offline_menu_disables_writes_and_preserves_recovery() {
         let mut state = TrayMenuState::default();
         assert!(matches!(
-            &menu_entries(&state)[7],
+            &menu_entries(&state)[8],
             Entry::Item { enabled: false, .. }
         ));
         state.system_proxy_enabled = true;
         assert!(matches!(
-            &menu_entries(&state)[7],
+            &menu_entries(&state)[8],
             Entry::Item {
                 enabled,
                 checked: Some(true),
@@ -1578,7 +1578,7 @@ mod tests {
         };
         let initial = state.clone();
         assert!(matches!(
-            &menu_entries(&state)[8],
+            &menu_entries(&state)[9],
             Entry::Item {
                 label,
                 command: Some(TrayCommand::CopyProxyEnv),
@@ -1593,7 +1593,7 @@ mod tests {
         );
         assert!(state.same_structure(&initial));
         assert!(matches!(
-            &menu_entries(&state)[8],
+            &menu_entries(&state)[9],
             Entry::Item {
                 label,
                 command: Some(TrayCommand::CopyProxyEnv),
@@ -1604,7 +1604,7 @@ mod tests {
 
         state.language = "zh-CN".into();
         assert!(matches!(
-            &menu_entries(&state)[8],
+            &menu_entries(&state)[9],
             Entry::Item {
                 label,
                 command: Some(TrayCommand::CopyProxyEnv),
@@ -1621,8 +1621,11 @@ mod tests {
             can_start_mitm: true,
             ..Default::default()
         };
-        let Entry::Submenu(title, items) = &menu_entries(&state)[10] else {
-            panic!("mitm submenu expected at index 10");
+        let entries = menu_entries(&state);
+        assert!(matches!(&entries[5], Entry::Submenu(title, _) if title == "代理"));
+        assert!(matches!(&entries[7], Entry::Separator));
+        let Entry::Submenu(title, items) = &entries[6] else {
+            panic!("mitm submenu expected at index 6");
         };
         assert_eq!(title, "抓包");
         assert!(matches!(
@@ -1660,7 +1663,7 @@ mod tests {
 
         state.mitm_running = true;
         state.mitm_paused = true;
-        let Entry::Submenu(_, running_items) = &menu_entries(&state)[10] else {
+        let Entry::Submenu(_, running_items) = &menu_entries(&state)[6] else {
             panic!("mitm submenu expected");
         };
         assert!(matches!(
