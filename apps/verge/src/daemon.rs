@@ -2668,7 +2668,7 @@ impl Backend {
             settings.launch_at_login = false;
             settings.global_hotkey = None;
         }
-        // Respect changes made in macOS System Settings; reading never registers an item.
+        // Respect changes made in system settings; reading never registers an item.
         if !self.config.channel.is_dev()
             && let Ok(enabled) = self.login_item.status()
         {
@@ -3062,7 +3062,7 @@ impl Backend {
     }
 
     /// 组装 IPC 握手快照：一次拉全可重建的领域态。
-    fn initial_snapshot(&self) -> InitialSnapshot {
+    fn initial_snapshot(&mut self) -> InitialSnapshot {
         let mut snapshot = InitialSnapshot {
             capabilities: vec![
                 crate::ipc::protocol::CLOSE_ALL_CONNECTIONS.into(),
@@ -3082,12 +3082,7 @@ impl Backend {
             ],
             profiles: self.profiles.list().to_vec(),
             selected_profile: self.profiles.selected().cloned(),
-            application_settings: ApplicationSettingsSnapshot {
-                settings: self.settings.get().clone(),
-                data_directory: self.config.data_dir.display().to_string(),
-                app_version: current_app_version(),
-                network_scene_status: self.scene_engine.status(),
-            },
+            application_settings: self.settings_snapshot(),
             runtime_settings: self.runtime_settings_snapshot(),
             global_script_enabled: self
                 .profiles
@@ -3122,8 +3117,6 @@ impl Backend {
         };
         if self.config.channel.is_dev() {
             snapshot.capabilities.push("dev_instance_v1".into());
-            snapshot.application_settings.settings.launch_at_login = false;
-            snapshot.application_settings.settings.global_hotkey = None;
         }
         snapshot
     }
@@ -5630,6 +5623,27 @@ mod tests {
             panic!("expected application settings snapshot");
         };
         snapshot.settings
+    }
+
+    #[test]
+    fn handshake_reflects_disabled_login_item_without_registering_again() {
+        let (mut backend, dir) = test_backend("login-handshake");
+        let state = Arc::new(std::sync::Mutex::new(FakeLoginItemState::default()));
+        backend.login_item = Box::new(FakeLoginItem {
+            state: state.clone(),
+        });
+        backend
+            .persist_settings(&ApplicationSettings {
+                launch_at_login: true,
+                ..Default::default()
+            })
+            .unwrap();
+        state.lock().unwrap().enabled = false;
+        assert!(backend.settings.get().launch_at_login);
+        let snapshot = backend.initial_snapshot();
+        assert!(!snapshot.application_settings.settings.launch_at_login);
+        assert_eq!(state.lock().unwrap().calls, [true]);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
