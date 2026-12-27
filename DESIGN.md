@@ -159,6 +159,11 @@ controls and Root-owned overlay behavior. Do not duplicate global overlay layers
 
 ## Color And Accessibility
 
+- The default accent is muted violet (`#796295` in light mode, `#C9ABE6` in dark
+  mode). The macOS app icon keeps its violet mark on warm porcelain (`#F6F2E9`)
+  in both modes. Edit `assets/branding/app-icon.svg` and regenerate both icon
+  sets with `swift scripts/generate-packaging-assets.swift` on macOS with
+  `rsvg-convert` installed. Normal builds use the checked-in icons.
 - Light and dark themes use the same hierarchy, not identical RGB values.
   Semantic tokens live in `appearance.rs`; do not hard-code colors inside pages.
 - Purple identifies download, blue identifies upload. Labels, samples and paths

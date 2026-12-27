@@ -10,8 +10,9 @@ use gpui_kit::{
 };
 use std::sync::{Arc, OnceLock};
 
-// Linear / Raycast inspired studio violet tuned for WCAG AA contrast on light surfaces.
-const BRAND_PURPLE: u32 = 0x6d28d9;
+// Shared with the MCP authorization page, which renders outside GPUI.
+pub(crate) const BRAND_PURPLE_LIGHT: u32 = 0x796295;
+pub(crate) const BRAND_PURPLE_DARK: u32 = 0xc9abe6;
 
 /// OpenType tabular numerals (`tnum`) so live rates, delays, ports and counters stay rock-steady.
 pub fn tabular_nums() -> FontFeatures {
@@ -216,14 +217,14 @@ pub fn apply(mode: ThemeMode, cx: &mut App) {
     c.sidebar = c.title_bar;
     c.sidebar_border = c.border;
     c.sidebar_foreground = c.muted_foreground;
-    c.sidebar_accent = color(0x231d36, 0xeae2fc);
-    c.sidebar_accent_foreground = color(0xdec2ff, BRAND_PURPLE);
-    c.accent = color(0x251e3a, 0xefe9fd);
-    c.accent_foreground = color(0xdec2ff, BRAND_PURPLE);
-    c.primary = color(0xc490ff, BRAND_PURPLE);
-    c.primary_foreground = color(0x160a26, 0xffffff);
-    c.primary_hover = color(0xd2a8ff, 0x7c3aed);
-    c.primary_active = color(0xb274fb, 0x5b21b6);
+    c.primary = color(BRAND_PURPLE_DARK, BRAND_PURPLE_LIGHT);
+    c.primary_foreground = color(0x21182b, 0xffffff);
+    c.primary_hover = color(0xd8bfef, 0x6e568a);
+    c.primary_active = color(0xb898d6, 0x604977);
+    c.sidebar_accent = color(0x282134, 0xf1edf6);
+    c.sidebar_accent_foreground = c.primary;
+    c.accent = color(0x292336, 0xf4f0f8);
+    c.accent_foreground = c.primary;
     c.sidebar_primary = c.primary;
     c.sidebar_primary_foreground = c.primary_foreground;
     c.button_primary = c.primary;
@@ -245,8 +246,8 @@ pub fn apply(mode: ThemeMode, cx: &mut App) {
     c.list = c.background;
     c.list_head = c.secondary;
     c.list_even = color(0x141720, 0xf8f9fd);
-    c.list_active = color(0x251e3a, 0xefeafd);
-    c.list_active_border = color(0x845ec2, 0xbca3f5);
+    c.list_active = c.accent;
+    c.list_active_border = color(0x856d9f, 0xc5b6d5);
     c.list_hover = color(0x1b1f2c, 0xf3f5fb);
     c.list_highlight_foreground = c.primary;
     c.table = c.background;
@@ -372,6 +373,13 @@ mod tests {
                         t.list_hover,
                     ] {
                         assert!(contrast(fg, bg) >= 4.5, "{mode:?}: {fg:?} on {bg:?}");
+                    }
+                }
+                assert!(contrast(t.sidebar_accent_foreground, t.sidebar_accent) >= 4.5);
+                assert!(contrast(t.accent_foreground, t.accent) >= 4.5);
+                for link in [t.link, t.link_hover, t.link_active] {
+                    for bg in [t.background, t.group_box, t.list_active, t.sidebar_accent] {
+                        assert!(contrast(link, bg) >= 4.5, "{mode:?}: {link:?} on {bg:?}");
                     }
                 }
                 for bg in [t.primary, t.primary_hover, t.primary_active] {

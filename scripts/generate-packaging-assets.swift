@@ -1,4 +1,4 @@
-// Regenerate with: swift scripts/generate-packaging-assets.swift
+// Regenerate with: swift scripts/generate-packaging-assets.swift (requires librsvg for rsvg-convert)
 import AppKit
 
 let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
@@ -38,12 +38,33 @@ let background = bitmap(width: 640, height: 380) {
 }
 try background.representation(using: .png, properties: [:])!.write(to: destination.appendingPathComponent("background.png"))
 
-let original = NSImage(contentsOf: root.appendingPathComponent("assets/icons/icon.icns"))!
-let iconset = root.appendingPathComponent(".cache/dev-icon.iconset")
-try FileManager.default.createDirectory(at: iconset, withIntermediateDirectories: true)
+func run(_ tool: String, _ arguments: [String]) throws {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+    process.arguments = [tool] + arguments
+    try process.run()
+    process.waitUntilExit()
+    if process.terminationStatus != 0 { exit(process.terminationStatus) }
+}
+
+let iconset = root.appendingPathComponent(".cache/verge.iconset")
+let devIconset = root.appendingPathComponent(".cache/dev-icon.iconset")
+for directory in [iconset, devIconset] {
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+}
+// Preserve the thin diagonals at Finder list sizes, including Retina representations.
+let smallStyle = root.appendingPathComponent(".cache/verge-small.css")
+try "#wolf { stroke-width: 10.1; }".write(to: smallStyle, atomically: true, encoding: .utf8)
 for base in [16, 32, 128, 256, 512] {
     for scale in [1, 2] {
         let pixels = base * scale
+        let suffix = scale == 2 ? "@2x" : ""
+        let file = "icon_\(base)x\(base)\(suffix).png"
+        let png = iconset.appendingPathComponent(file)
+        let style = base <= 32 ? ["--stylesheet", smallStyle.path] : []
+        try run("rsvg-convert", style + ["-w", String(pixels), "-h", String(pixels),
+            "-o", png.path, "assets/branding/app-icon.svg"])
+        let original = NSImage(contentsOf: png)!
         let rep = bitmap(width: pixels, height: pixels) {
             let factor = CGFloat(pixels) / 1024
             let transform = AffineTransform(scale: factor)
@@ -53,13 +74,8 @@ for base in [16, 32, 128, 256, 512] {
             NSBezierPath(roundedRect: NSRect(x: 432, y: 56, width: 544, height: 250), xRadius: 70, yRadius: 70).fill()
             text("DEV", x: 498, y: 95, size: 174, bold: true, color: .white)
         }
-        let suffix = scale == 2 ? "@2x" : ""
-        try rep.representation(using: .png, properties: [:])!.write(to: iconset.appendingPathComponent("icon_\(base)x\(base)\(suffix).png"))
+        try rep.representation(using: .png, properties: [:])!.write(to: devIconset.appendingPathComponent(file))
     }
 }
-let process = Process()
-process.executableURL = URL(fileURLWithPath: "/usr/bin/iconutil")
-process.arguments = ["-c", "icns", iconset.path, "-o", root.appendingPathComponent("assets/icons/dev.icns").path]
-try process.run()
-process.waitUntilExit()
-if process.terminationStatus != 0 { exit(process.terminationStatus) }
+try run("iconutil", ["-c", "icns", iconset.path, "-o", "assets/icons/icon.icns"])
+try run("iconutil", ["-c", "icns", devIconset.path, "-o", "assets/icons/dev.icns"])

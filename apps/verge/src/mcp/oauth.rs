@@ -629,6 +629,8 @@ fn render_waiting_page(
     requested_scopes: &[String],
     csp_nonce: &str,
 ) -> String {
+    use crate::appearance::{BRAND_PURPLE_DARK, BRAND_PURPLE_LIGHT};
+
     let escaped_client = html_escape(client_name);
     let scopes_text = html_escape(&requested_scopes.join(" "));
     let status_url = {
@@ -655,7 +657,8 @@ fn render_waiting_page(
       --meta-bg: #eef0f7;
       --text: #161922;
       --muted: #5b6478;
-      --accent: #7c3aed;
+      --accent: #{BRAND_PURPLE_LIGHT:06x};
+      --on-accent: #ffffff;
       --border: #e2e5ec;
       --shadow: 0 18px 48px rgba(22, 25, 34, 0.08);
     }}
@@ -666,7 +669,8 @@ fn render_waiting_page(
         --meta-bg: #1d222b;
         --text: #eceff4;
         --muted: #9aa4b6;
-        --accent: #a78bfa;
+        --accent: #{BRAND_PURPLE_DARK:06x};
+        --on-accent: #21182b;
         --border: #2b313d;
         --shadow: 0 18px 48px rgba(0, 0, 0, 0.36);
       }}
@@ -681,7 +685,7 @@ fn render_waiting_page(
     .meta {{ padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--meta-bg); color: var(--text); font-size: 13px; margin: 14px 0 18px; }}
     .meta div {{ margin: 4px 0; }}
     .status {{ font-size: 14px; font-weight: 600; margin-top: 8px; color: var(--text); }}
-    .fallback {{ display: none; margin-top: 16px; text-align: center; padding: 10px 14px; border-radius: 10px; background: #7c3aed; color: #ffffff; text-decoration: none; font-size: 14px; font-weight: 600; }}
+    .fallback {{ display: none; margin-top: 16px; text-align: center; padding: 10px 14px; border-radius: 10px; background: var(--accent); color: var(--on-accent); text-decoration: none; font-size: 14px; font-weight: 600; }}
   </style>
 </head>
 <body>
@@ -854,6 +858,9 @@ mod tests {
         assert!(html.contains("--card: #fdfeff;"));
         assert!(html.contains("--meta-bg: #eef0f7;"));
         assert!(html.contains("--text: #161922;"));
+        assert!(html.contains("--accent: #796295;"));
+        assert!(html.contains("--accent: #c9abe6;"));
+        assert!(html.contains("background: var(--accent); color: var(--on-accent);"));
         assert!(html.contains("@media (prefers-color-scheme: dark)"));
         assert!(
             !html.contains("@media (prefers-color-scheme: light)"),
