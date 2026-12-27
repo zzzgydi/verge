@@ -983,25 +983,28 @@ impl Render for ProxyPage {
                 .debug_selector(|| "proxies-direct-empty".into())
                 .flex_1()
                 .size_full()
+                .min_w_0()
+                .min_h_0()
                 .items_center()
                 .justify_center()
-                .py_8()
-                .gap_4()
-                .child(super::EmptyState::new(
-                    IconName::Globe,
-                    tr(self.lang, "proxies.direct.title"),
-                    tr(self.lang, "proxies.direct.desc"),
-                ))
+                .px(px(metrics::PAGE_INSET))
                 .child(
-                    Button::new("direct-switch-rule")
-                        .debug_selector(|| "direct-switch-rule".into())
-                        .small()
-                        .primary()
-                        .cursor_pointer()
-                        .label(tr(self.lang, "proxies.switch_to_rule"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.dispatch(UiAction::SetMode(RunMode::Rule), cx)
-                        })),
+                    super::EmptyState::new(
+                        IconName::Globe,
+                        tr(self.lang, "proxies.direct.title"),
+                        tr(self.lang, "proxies.direct.desc"),
+                    )
+                    .action(
+                        Button::new("direct-switch-rule")
+                            .debug_selector(|| "direct-switch-rule".into())
+                            .small()
+                            .primary()
+                            .cursor_pointer()
+                            .label(tr(self.lang, "proxies.switch_to_rule"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch(UiAction::SetMode(RunMode::Rule), cx)
+                            })),
+                    ),
                 )
                 .into_any_element()
         } else if self.snapshot.groups.is_empty()

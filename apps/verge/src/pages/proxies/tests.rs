@@ -2903,3 +2903,78 @@ fn r13b2_spectrum_summary_includes_subgroups_and_leaf_nodes_in_total(cx: &mut Te
         "popover must show the sub-groups tier row when the group contains nested sub-groups"
     );
 }
+
+#[gpui_kit::test]
+fn direct_mode_centers_description_and_rule_action(
+    cx: &mut TestAppContext,
+) {
+    use crate::{
+        appearance::metrics,
+        domain::{ApplicationSettings, ApplicationSettingsSnapshot},
+    };
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder = Rc::new(RefCell::new(None));
+    let copy = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *copy.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+
+    for (width, height) in [(1280., 800.), (960., 640.), (520., 640.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        for language in ["zh-CN", "en"] {
+            cx.update(|_, cx| {
+                view.update(cx, |view, cx| {
+                    view.state.page = Page::Proxies;
+                    view.state.mode = Some(RunMode::Direct);
+                    view.state.proxies = Arc::new(snapshot());
+                    view.state.application_settings = Some(ApplicationSettingsSnapshot {
+                        settings: ApplicationSettings {
+                            language: language.into(),
+                            ..Default::default()
+                        },
+                        data_directory: "/tmp/verge-proxies-direct-empty-test".into(),
+                        app_version: None,
+                        network_scene_status: Default::default(),
+                    });
+                    view.sync_proxies(cx);
+                    cx.notify();
+                });
+            });
+            cx.run_until_parked();
+            let body = cx.debug_bounds("proxies-direct-empty").unwrap();
+            let icon = cx.debug_bounds("empty-state-icon").unwrap();
+            let desc = cx.debug_bounds("empty-state-description").unwrap();
+            let button = cx.debug_bounds("direct-switch-rule").unwrap();
+            let gap = button.top() - desc.bottom();
+            assert!((px(16.)..=px(20.5)).contains(&gap), "{language} at {width}: {gap:?}");
+            let center = (icon.top() + button.bottom()) * 0.5;
+            assert!((center - body.center().y).abs() <= px(2.));
+            for bounds in [icon, desc, button] {
+                assert!((bounds.center().x - body.center().x).abs() <= px(2.));
+                assert!(bounds.left() >= body.left() + px(metrics::PAGE_INSET - 1.));
+                assert!(bounds.right() <= body.right() - px(metrics::PAGE_INSET - 1.));
+            }
+            if language == "en" {
+                assert!(desc.size.height > px(24.), "English description should wrap");
+            }
+        }
+    }
+
+    let button = cx.debug_bounds("direct-switch-rule").unwrap();
+    cx.simulate_click(button.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(rx.try_iter().any(|r| matches!(
+        r.request,
+        UiRequest::Runtime(RuntimeCommand::SetMode {
+            mode: RunMode::Rule
+        })
+    )));
+}

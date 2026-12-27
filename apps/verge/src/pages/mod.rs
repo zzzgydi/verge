@@ -14,8 +14,9 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, StyledExt as _, skeleton::Skeleton, text::TextView,
 };
 use gpui_kit::{
-    AnyElement, App, Context, Div, ElementId, IntoElement, ParentElement as _, RenderOnce,
-    SharedString, Styled, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, Context, Div, ElementId, InteractiveElement as _, IntoElement,
+    ParentElement as _, RenderOnce, SharedString, Styled, Window, div, prelude::FluentBuilder as _,
+    px,
 };
 
 use crate::view::MainView;
@@ -108,6 +109,7 @@ impl RenderOnce for EmptyState {
             .py_12()
             .child(
                 div()
+                    .debug_selector(|| "empty-state-icon".into())
                     .size(px(52.))
                     .rounded(px(14.))
                     .bg(crate::appearance::emblem_surface(cx))
@@ -126,6 +128,7 @@ impl RenderOnce for EmptyState {
             .child(div().text_base().font_semibold().child(self.title))
             .child(
                 div()
+                    .debug_selector(|| "empty-state-description".into())
                     .max_w(px(360.))
                     .text_sm()
                     .text_center()
