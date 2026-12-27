@@ -1789,6 +1789,7 @@
   "tun.alert.reason.state_verification_failed": "TUN runtime state verification failed",
   "tun.alert.reason.unknown": "TUN session interrupted unexpectedly",
   "tun.alert.summary": "{reason}. Recovery failed after {attempts} attempts. Some traffic may now go direct.",
+  "tun.alert.helper_unavailable": "The helper service is unavailable. Check whether it is running in Settings → Network.",
   "tun.alert.detail": "Last error: {error}",
   "tun.alert.suggestion.helper_disconnected": "Check or repair the helper in Settings → Network, then turn TUN back on.",
   "tun.alert.suggestion.managed_core_exited": "Review the core logs and check your profile and DNS settings before retrying.",

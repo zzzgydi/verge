@@ -1789,6 +1789,7 @@
   "tun.alert.reason.state_verification_failed": "TUN 状态验证失败",
   "tun.alert.reason.unknown": "TUN 会话异常中断",
   "tun.alert.summary": "{reason}。已重试 {attempts} 次，仍未恢复。部分流量可能绕过代理直连。",
+  "tun.alert.helper_unavailable": "无法连接到 Helper 服务。请打开「设置 → 网络」检查服务状态。",
   "tun.alert.detail": "最近错误：{error}",
   "tun.alert.suggestion.helper_disconnected": "在「设置 → 网络」检查或修复 Helper，然后重新开启 TUN。",
   "tun.alert.suggestion.managed_core_exited": "请先查看内核日志，检查当前配置和 DNS 设置，然后重新开启 TUN。",

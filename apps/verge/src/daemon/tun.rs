@@ -337,7 +337,7 @@ fn run_tun_recovery_attempt(
             HelperStatus::NotInstalled => {
                 return Err(AppError::new(
                     ErrorCode::PlatformFailed,
-                    crate::i18n::tr(lang, "tun.error.helper_not_installed"),
+                    crate::i18n::tr(lang, "tun.alert.helper_unavailable"),
                 ));
             }
             HelperStatus::Incompatible { message } => {
@@ -739,7 +739,7 @@ impl Backend {
                 .logs()
                 .into_iter()
                 .rev()
-                .find(|line| !line.message.trim().is_empty())
+                .find(|line| !line.message.trim().is_empty() && !line.message.contains("level=info"))
                 .map(|line| line.message);
         }
         let helper_note = match helper {
@@ -1138,7 +1138,7 @@ impl Backend {
             .collect();
         let helper_summary = match self.helper_status() {
             HelperStatus::Ready { protocol_version } => format!("ready(v{protocol_version})"),
-            HelperStatus::NotInstalled => "not_installed".into(),
+            HelperStatus::NotInstalled => "unavailable".into(),
             HelperStatus::Incompatible { message } => {
                 format!(
                     "incompatible({})",
