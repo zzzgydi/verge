@@ -1,6 +1,6 @@
 ---
 name: verge-mcp
-description: Operate Verge's local Streamable HTTP MCP server safely to inspect or edit Clash/Mihomo profiles, author and preview Boa JS transform scripts, manage routing rules, system proxy/PAC, Wi-Fi automation/failover, Tailscale, safe app preferences, GeoData, MitM HTTP/HTTPS capture (`tap_*`), and roll back recent AI changes.
+description: Operate Verge's local Streamable HTTP MCP server safely to diagnose issues using App, Mihomo, and Verge Tap logs, inspect or edit Clash/Mihomo profiles, author and preview Boa JS transform scripts, manage routing rules, system proxy/PAC, Wi-Fi automation/failover, Tailscale, safe app preferences, GeoData, MitM HTTP/HTTPS capture (`tap_*`), and roll back recent AI changes.
 ---
 
 # Verge MCP Operational Guide
@@ -11,6 +11,7 @@ Use this skill when working with Verge through its local MCP server. Follow the 
 
 1. **Inspect redacted state first**
    - Start with `verge_status` and the relevant read tool (`verge_profiles`, `verge_get_profile_detail`, `verge_get_global_layers`, `verge_get_system_proxy`, `verge_get_automation`, `verge_tailscale_status`, `verge_get_app_settings`, or `tap_status` / `tap_get_config`) before mutating state.
+   - Use `verge_logs(source="app")` for Verge events and system proxy timings, `source="mihomo"` for routing and connection errors, or `source="tap"` for capture service failures. Omitting `source` combines App and Mihomo only.
    - Never ask the user to paste secrets unless they are creating a brand-new node. Read and preview outputs scrub recognized credential fields and patterns, but sanitized outputs and captured payloads may still contain sensitive data—handle them carefully.
 
 2. **Pick the right configuration layer**
@@ -40,5 +41,5 @@ Otherwise, read each reference relevant to the tools you will use, and skip the 
   Profile inspection (`section`/`max_chars`), redaction preservation, remote-overwrite guidance, profile deletion, Boa 0.22 sandbox limits, preview workflow, and `main(config, profileName, context)` templates.
 - **Network settings, system proxy/PAC, Wi-Fi automation/failover, Tailscale, app preferences, GeoData, or connectivity troubleshooting** -> [references/network-and-settings.md](references/network-and-settings.md)
   Domain-specific edit rules, high/low-risk confirmation matrix, and fast troubleshooting recipes.
-- **MitM HTTP/HTTPS/SSE/WS capture & debugging (`tap_*`)** -> [references/mitm-capture.md](references/mitm-capture.md)
+- **Verge Tap startup failures, service logs, and MitM HTTP/HTTPS/SSE/WS debugging** -> [references/mitm-capture.md](references/mitm-capture.md)
   All 12 `tap_*` tools, temporary isolated diagnosis sessions, persistent MitM debugging, selective flow inspection, and Whistle rules.

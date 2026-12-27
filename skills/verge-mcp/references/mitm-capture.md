@@ -1,6 +1,12 @@
 # MitM Capture & Debugging (`tap_*`)
 
-Load this reference when capturing, inspecting, replaying, or rewriting HTTP/HTTPS/SSE/WS traffic through Verge's `verge-tapd` sidecar.
+Load this reference when troubleshooting `verge-tapd` or capturing, inspecting, replaying, or rewriting HTTP/HTTPS/SSE/WS traffic through it.
+
+## Diagnose startup failures or unexpected exits
+
+1. Call `tap_status` to check `running` and `paused`. If the service is stopped, check `tap_get_config` for `binary_available` and `ca_trusted`.
+2. Call `verge_logs(source="tap", level="info", limit=50)` for recent service messages. This read-only call can return retained logs after an exit and does not start capture. It takes no `instance_id`, so older entries may belong to a previous run.
+3. If the service exited or produced no useful logs, check `verge_logs(source="app", level="info", limit=50)` for startup, exit, or routing cleanup events. Report what the logs establish. Do not restart capture or widen its scope just to collect logs.
 
 ## 1. MitM Tool Reference (12 Tools)
 
