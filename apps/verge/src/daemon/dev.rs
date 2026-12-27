@@ -14,7 +14,7 @@ impl Backend {
                 command,
                 AppCommand::InstallHelper
                     | AppCommand::UninstallHelper
-                    | AppCommand::UpdateApplication
+                    | AppCommand::UpdateApplication { .. }
                     | AppCommand::UpdateSystemProxySettings { .. }
             ),
             UiRequest::Tap(crate::tap::TapCommand::InstallCaCert) => true,
@@ -271,7 +271,9 @@ mod tests {
         for command in [
             AppCommand::InstallHelper,
             AppCommand::UninstallHelper,
-            AppCommand::UpdateApplication,
+            AppCommand::UpdateApplication {
+                version: "2.0.0".into(),
+            },
         ] {
             assert_eq!(
                 backend.execute_profile(command).unwrap_err().code,

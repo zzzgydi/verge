@@ -1,9 +1,9 @@
 mod dialogs;
-use super::components::{SettingsSection, field, v_form};
+use super::components::{SettingRow, SettingsSection, field, v_form};
 use crate::{
     domain::{CoreNetworkSettings, HelperStatus, RuntimeSettings},
     format,
-    i18n::tr,
+    i18n::{Lang, tr},
     ui::UiAction,
     view::MainView,
 };
@@ -11,7 +11,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputState},
+    input::{Input, InputState, NumberInput},
     menu::{DropdownMenu as _, PopupMenuItem},
     notification::Notification,
     switch::Switch,
@@ -117,6 +117,24 @@ fn format_lan_proxy_address(ip: Option<Ipv4Addr>, port: u16) -> String {
     format!("{host}:{port}")
 }
 
+fn render_log_limit_row(view: &MainView, lang: Lang) -> SettingRow {
+    field()
+        .debug_id("settings-network-log-limit")
+        .label(tr(lang, "settings.log_limit"))
+        .description(tr(lang, "settings.log_limit.desc"))
+        .keywords(&["log", "buffer", "limit", "日志", "缓冲"])
+        .child(
+            h_flex()
+                .w(px(112.))
+                .flex_shrink_0()
+                .debug_selector(|| "settings-log-limit".into())
+                .child(gpui_kit::Styled::h(
+                    NumberInput::new(&view.log_limit).small(),
+                    px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT),
+                )),
+        )
+}
+
 pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSection {
     let lang = view.lang();
     let mut section = SettingsSection::new()
@@ -127,6 +145,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
     let Some(settings) = view.state.core_network_settings.clone() else {
         return section
             .row(super::system_proxy::render_row(view, cx))
+            .row(render_log_limit_row(view, lang))
             .notice(super::super::skeleton_rows(4));
     };
     let busy = view.is_pending(&["core_network_write"]);
@@ -255,7 +274,21 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                     _ => (tr(lang, "settings.network.tun.desc"), None),
                 }
             };
-        let mut control = h_flex().justify_end().items_center().gap_3();
+        let mut control = h_flex().justify_end().items_center().gap_3().child(
+            Button::new("settings-tun-configure")
+                .debug_selector(|| "settings-tun-configure".into())
+                .accessibility_label(tr(lang, "settings.network.tun.settings.title"))
+                .tooltip(tr(lang, "settings.network.tun.settings.title"))
+                .icon(IconName::Settings)
+                .ghost()
+                .small()
+                .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
+                .disabled(busy)
+                .when(!busy, |b| b.cursor_pointer())
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.open_tun_settings_dialog(window, cx)),
+                ),
+        );
         if let Some((button_id, label_key)) = helper_action {
             control = control.child(
                 Button::new(button_id)
@@ -272,21 +305,6 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                     })),
             );
         }
-        control = control.child(
-            Button::new("settings-tun-configure")
-                .debug_selector(|| "settings-tun-configure".into())
-                .accessibility_label(tr(lang, "settings.network.tun.settings.title"))
-                .tooltip(tr(lang, "settings.network.tun.settings.title"))
-                .icon(IconName::Settings)
-                .ghost()
-                .small()
-                .h(px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
-                .disabled(busy)
-                .when(!busy, |b| b.cursor_pointer())
-                .on_click(
-                    cx.listener(|this, _, window, cx| this.open_tun_settings_dialog(window, cx)),
-                ),
-        );
         if helper_action.is_none() || network.tun_enabled {
             control = control.child(
                 div().debug_selector(|| "switch-tun".into()).child(
@@ -494,6 +512,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
     let current_log_level = settings.log_level.clone();
     section = section.row(
         field()
+            .debug_id("settings-network-log-level")
             .label(tr(lang, "network.log"))
             .description(tr(lang, log_level_desc_key(&current_log_level)))
             .keywords(&["log", "level", "日志"])
@@ -536,6 +555,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
                 ),
             ),
     );
+    section = section.row(render_log_limit_row(view, lang));
     let controller = settings.external_controller;
     let controller_label = if controller.enabled {
         controller.address
@@ -544,6 +564,7 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> SettingsSec
     };
     section = section.row(
         field()
+            .debug_id("settings-network-controller")
             .label(tr(lang, "network.controller"))
             .description(tr(lang, "network.controller.desc"))
             .keywords(&["controller", "api", "secret", "控制器"])

@@ -68,13 +68,7 @@ pub fn outbound_kind(
 pub fn outbound_color(kind: ConnectionOutboundKind, cx: &App) -> Hsla {
     let dark = cx.theme().is_dark();
     let hex = match kind {
-        ConnectionOutboundKind::Proxy => {
-            if dark {
-                0xa78bfa
-            } else {
-                0x7c3aed
-            }
-        }
+        ConnectionOutboundKind::Proxy => return appearance::default_accent_hsla(cx.theme().mode),
         ConnectionOutboundKind::Direct => {
             if dark {
                 0x4ade80
@@ -82,13 +76,7 @@ pub fn outbound_color(kind: ConnectionOutboundKind, cx: &App) -> Hsla {
                 0x16a34a
             }
         }
-        ConnectionOutboundKind::Tailscale => {
-            if dark {
-                0x38bdf8
-            } else {
-                0x0284c7
-            }
-        }
+        ConnectionOutboundKind::Tailscale => return appearance::tailscale_outbound_color(cx),
     };
     Hsla::from(rgb(hex))
 }
@@ -113,7 +101,11 @@ pub fn outbound_badge(kind: ConnectionOutboundKind, lang: Lang, cx: &App) -> Div
         .text_size(px(10.5))
         .line_height(px(15.))
         .font_medium()
-        .bg(color.opacity(if dark { 0.16 } else { 0.09 }))
+        .bg(if kind == ConnectionOutboundKind::Proxy {
+            cx.theme().accent
+        } else {
+            color.opacity(if dark { 0.16 } else { 0.09 })
+        })
         .border_1()
         .border_color(color.opacity(if dark { 0.34 } else { 0.24 }))
         .text_color(color)

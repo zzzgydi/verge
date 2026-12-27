@@ -35,7 +35,7 @@ use crate::ipc::{
     ClientMessage, InitialSnapshot, IpcServer, IpcServerEvent, PROTOCOL_VERSION, ServerError,
 };
 use crate::mihomo::{
-    CoreSupervisor, MihomoClient, MihomoConfig, RealtimeOptions, SidecarManifest, SidecarTarget,
+    CoreSupervisor, MihomoClient, MihomoConfig, RealtimeOptions, SidecarManifest,
     TcpControllerTransport, cleanup_legacy_managed_sidecar, install_verified_artifact,
     managed_sidecar_path, resolve_bundled_manifest, resolve_sidecar_binary,
 };
@@ -211,6 +211,13 @@ impl BackendConfig {
             .unwrap_or_else(|| {
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/mihomo/manifest.json")
             });
+        let manifest = if env::var_os("VERGE_MIHOMO_MANIFEST").is_none()
+            && env::var_os("VERGE_MIHOMO_BIN").is_none()
+        {
+            updates::active_manifest(manifest, &data_dir, sidecar_target().unwrap_or(""))
+        } else {
+            manifest
+        };
         let binary = resolve_sidecar_binary(
             env::var_os("VERGE_MIHOMO_BIN").map(PathBuf::from),
             &data_dir,
@@ -271,6 +278,7 @@ mod tap;
 pub use dev::stop_dev_daemon;
 mod tray;
 mod tun;
+mod updates;
 
 struct Engine {
     supervisor: CoreSupervisor,
@@ -318,7 +326,6 @@ struct Backend {
     proxy_job_operation: Option<(u64, u64)>,
     update_scheduler: UpdateScheduler,
     profile_fetcher: ReqwestProfileFetcher,
-    artifact_fetcher: ReqwestArtifactFetcher,
     /// 应用自身更新专用下载器（host 白名单含 api.github.com，限额更大）。
     app_fetcher: ReqwestArtifactFetcher,
     /// RestartApplication 请求重启，事件循环收尾后再拉起新进程。
@@ -449,15 +456,6 @@ impl Backend {
             proxy_job_operation: None,
             update_scheduler: UpdateScheduler::default(),
             profile_fetcher: ReqwestProfileFetcher::new(Duration::from_secs(20), 8 * 1024 * 1024)?,
-            artifact_fetcher: ReqwestArtifactFetcher::new(
-                Duration::from_secs(60),
-                64 * 1024 * 1024,
-                [
-                    "github.com".to_owned(),
-                    "release-assets.githubusercontent.com".to_owned(),
-                    "objects.githubusercontent.com".to_owned(),
-                ],
-            )?,
             app_fetcher: ReqwestArtifactFetcher::new(
                 Duration::from_secs(300),
                 512 * 1024 * 1024,
@@ -567,7 +565,6 @@ impl Backend {
     }
 
     fn shutdown(&mut self) {
-        let started = Instant::now();
         let phase = Instant::now();
         self.mcp.shutdown();
         self.optimization.shutdown();
@@ -579,7 +576,12 @@ impl Backend {
                 phase.elapsed().as_millis()
             ),
         );
+        self.stop_mihomo();
+    }
+
+    fn stop_mihomo(&mut self) {
         self.cancel_tun_recovery();
+        let started = Instant::now();
         self.proxy_session.target = None;
         let mut errors = Vec::new();
         if let Some(mut engine) = self.engine.take() {
@@ -628,7 +630,7 @@ impl Backend {
         self.log_app(
             "info",
             format!(
-                "Shutdown backend: success={}, elapsed_ms={}",
+                "Shutdown Mihomo: success={}, elapsed_ms={}",
                 errors.is_empty(),
                 started.elapsed().as_millis()
             ),
@@ -1071,22 +1073,24 @@ impl Backend {
                     summary: "Redacted diagnostics exported".into(),
                 });
             }
-            AppCommand::UpdateMihomo => {
-                let version = self.update_mihomo()?;
+            AppCommand::UpdateMihomo { version } => {
+                let candidate =
+                    updates::stage_mihomo(&self.config, version, self.local_proxy_url())?;
+                let version = self.apply_mihomo_candidate(candidate, version.clone())?;
                 return Ok(AppCommandResult {
                     output: AppCommandOutput::MihomoUpdated { version },
-                    summary: "Mihomo updated and health checked".into(),
+                    summary: "Mihomo update installed".into(),
                 });
             }
-            AppCommand::CheckAppUpdate => {
-                let status = self.check_app_update()?;
+            AppCommand::CheckUpdate { target } => {
+                let status = self.version_check(*target).run()?;
                 return Ok(AppCommandResult {
-                    output: AppCommandOutput::AppUpdateStatus(status),
+                    output: AppCommandOutput::UpdateChecked(status),
                     summary: "Application update status loaded".into(),
                 });
             }
-            AppCommand::UpdateApplication => {
-                let version = self.update_application()?;
+            AppCommand::UpdateApplication { version } => {
+                let version = self.update_application(version)?;
                 return Ok(AppCommandResult {
                     output: AppCommandOutput::ApplicationUpdated {
                         version,
@@ -2613,38 +2617,58 @@ impl Backend {
             })
     }
 
-    fn update_mihomo(&mut self) -> Result<String, AppError> {
-        let manifest = SidecarManifest::load(&self.config.manifest)?;
-        let target = manifest.target(sidecar_target()?)?.clone();
-        let staging = self.config.data_dir.join("updates/mihomo");
-        let candidate = download_mihomo_candidate(&mut self.artifact_fetcher, &target, &staging)?;
-        self.apply_mihomo_candidate(&candidate, &target.executable_sha256, manifest.version)
-    }
-
     fn apply_mihomo_candidate(
         &mut self,
-        candidate: &std::path::Path,
-        executable_sha256: &str,
+        candidate: updates::Candidate,
         version: String,
     ) -> Result<String, AppError> {
+        let old_manifest = self.config.manifest.clone();
+        let manifest = self.config.data_dir.join("bin/mihomo-manifest.json");
+        let restart = self.engine.is_some();
         let managed_binary = managed_sidecar_path(&self.config.data_dir);
         let old_binary = self.config.binary.clone();
 
-        self.shutdown();
-        let install = match install_verified_artifact(candidate, &managed_binary, executable_sha256)
-        {
+        if restart {
+            self.stop_mihomo();
+        }
+        let install = match install_verified_artifact(
+            &candidate.binary,
+            &managed_binary,
+            &candidate.digest,
+        ) {
             Ok(install) => install,
             Err(error) => {
-                let _ = self.start_selected();
+                if restart && let Err(recovery) = self.start_selected() {
+                    return Err(AppError::new(ErrorCode::CoreUnavailable, format!(
+                        "Mihomo install failed: {}. Restoring the previous core failed: {}",
+                        error.message, recovery.message
+                    )));
+                }
                 return Err(error);
             }
         };
         self.config.binary = managed_binary;
-        if let Err(error) = self.start_selected() {
-            self.shutdown();
+        self.config.manifest = candidate.manifest.clone();
+        let activate = if restart {
+            self.start_selected()
+        } else {
+            Ok(())
+        };
+        if let Err(error) = activate.and_then(|()| {
+            fs::rename(&candidate.manifest, &manifest)
+                .map_err(|e| AppError::new(ErrorCode::StorageFailed, e.to_string()))
+        }) {
+            if restart {
+                self.stop_mihomo();
+            }
             self.config.binary = old_binary;
+            self.config.manifest = old_manifest;
             let rollback_error = install.rollback().err();
-            let restart_error = self.start_selected().err();
+            let restart_error = if restart {
+                self.start_selected().err()
+            } else {
+                None
+            };
             return Err(match rollback_error.or(restart_error) {
                 Some(recovery) => AppError::new(
                     ErrorCode::CoreUnavailable,
@@ -2656,9 +2680,10 @@ impl Backend {
                 None => error,
             });
         }
+        self.config.manifest = manifest;
         install.commit()?;
         cleanup_legacy_managed_sidecar(&self.config.data_dir);
-        let _ = fs::remove_file(candidate);
+        let _ = fs::remove_file(candidate.binary);
         Ok(version)
     }
 
@@ -2683,15 +2708,9 @@ impl Backend {
         }
     }
 
-    /// 检查应用自身更新（只读；非 .app 运行时当前版本为 None，不会误报可更新）。
-    fn check_app_update(&mut self) -> Result<crate::domain::AppUpdateStatus, AppError> {
-        let mut fetcher = app_update_check_fetcher()?;
-        check_app_update(&mut fetcher, current_app_version().as_deref())
-    }
-
     /// 应用自身更新事务：非 .app 运行直接给可读错误，其余见
     /// `crate::application::app_update` 的模块注释（校验、签名、替换与回滚策略）。
-    fn update_application(&mut self) -> Result<String, AppError> {
+    fn update_application(&mut self, version: &str) -> Result<String, AppError> {
         let bundle = current_app_bundle().ok_or_else(|| {
             AppError::new(
                 ErrorCode::PlatformFailed,
@@ -2708,6 +2727,7 @@ impl Backend {
             &mut signer,
             &bundle,
             &staging,
+            Some(version),
         )?;
         self.apply_staged_app_update(&bundle, &staging, &staged)
     }
@@ -3087,6 +3107,9 @@ impl Backend {
             selected_profile: self.profiles.selected().cloned(),
             application_settings: self.settings_snapshot(),
             runtime_settings: self.runtime_settings_snapshot(),
+            mihomo_version: SidecarManifest::load(&self.config.manifest)
+                .ok()
+                .map(|manifest| manifest.version),
             global_script_enabled: self
                 .profiles
                 .script(None)
@@ -3556,38 +3579,32 @@ fn run_daemon_backend(
                     ClientMessage::Response(UiResponseEnvelope::for_request(&envelope, response)),
                 );
             }
-            DaemonEvent::MihomoDownloaded {
+            DaemonEvent::TapDownloaded {
                 conn_id,
                 envelope,
                 version,
-                target,
                 result,
             } => {
                 backend.geo_job_running = false;
                 let Some(command_bus) = command_buses.get_mut(&conn_id) else {
-                    if let Ok(candidate) = result {
-                        let _ = fs::remove_file(candidate);
+                    if let Ok(crate::tap::sidecar::TapCoreDownloadOutcome::Downloaded {
+                        staging_dir,
+                        ..
+                    }) = result
+                    {
+                        let _ = fs::remove_dir_all(staging_dir);
                     }
                     continue;
                 };
-                let result = result.and_then(|candidate| {
+                let result = result.and_then(|outcome| {
                     backend.optimization.invalidate();
-                    let applied = backend.apply_mihomo_candidate(
-                        &candidate,
-                        &target.executable_sha256,
-                        version,
-                    );
-                    let _ = fs::remove_file(candidate);
-                    applied.map(|version| AppCommandResult {
-                        output: AppCommandOutput::MihomoUpdated { version },
-                        summary: "Mihomo updated and health checked".into(),
-                    })
+                    backend
+                        .apply_tap_update(outcome)
+                        .map(crate::tap::TapCommandOutput::CoreUpdate)
                 });
-                if result.is_ok() {
-                    tray_state.invalidate();
-                }
-                let response = UiResponse::Profile {
-                    request: AppCommand::UpdateMihomo,
+                tray_state.invalidate();
+                let response = UiResponse::Tap {
+                    request: crate::tap::TapCommand::UpdateCore { version },
                     result,
                 };
                 finish_queued_ipc_operation(
@@ -3601,7 +3618,47 @@ fn run_daemon_backend(
                     &mut isolated_jobs,
                 );
             }
-            DaemonEvent::AppUpdateChecked {
+            DaemonEvent::MihomoDownloaded {
+                conn_id,
+                envelope,
+                version,
+                result,
+            } => {
+                backend.geo_job_running = false;
+                let Some(command_bus) = command_buses.get_mut(&conn_id) else {
+                    if let Ok(candidate) = result {
+                        let _ = fs::remove_file(candidate.binary);
+                    }
+                    continue;
+                };
+                let result = result.and_then(|candidate| {
+                    backend.optimization.invalidate();
+                    let applied = backend.apply_mihomo_candidate(candidate, version.clone());
+                    applied.map(|version| AppCommandResult {
+                        output: AppCommandOutput::MihomoUpdated { version },
+                        summary: "Mihomo update installed".into(),
+                    })
+                });
+                if result.is_ok() {
+                    tray_state.invalidate();
+                }
+                let response = UiResponse::Profile {
+                    request: AppCommand::UpdateMihomo { version },
+                    result,
+                };
+                finish_queued_ipc_operation(
+                    &mut backend,
+                    &server,
+                    command_bus,
+                    &event_tx,
+                    conn_id,
+                    envelope,
+                    response,
+                    &mut isolated_jobs,
+                );
+            }
+            DaemonEvent::UpdateChecked {
+                target,
                 conn_id,
                 envelope,
                 result,
@@ -3610,9 +3667,9 @@ fn run_daemon_backend(
                     continue;
                 };
                 let response = UiResponse::Profile {
-                    request: AppCommand::CheckAppUpdate,
+                    request: AppCommand::CheckUpdate { target },
                     result: result.map(|status| AppCommandResult {
-                        output: AppCommandOutput::AppUpdateStatus(status),
+                        output: AppCommandOutput::UpdateChecked(status),
                         summary: "Application update status loaded".into(),
                     }),
                 };
@@ -3628,6 +3685,7 @@ fn run_daemon_backend(
                 );
             }
             DaemonEvent::AppUpdateStaged {
+                version,
                 conn_id,
                 envelope,
                 bundle,
@@ -3660,7 +3718,7 @@ fn run_daemon_backend(
                     })
                 });
                 let response = UiResponse::Profile {
-                    request: AppCommand::UpdateApplication,
+                    request: AppCommand::UpdateApplication { version },
                     result,
                 };
                 finish_queued_ipc_operation(
@@ -4528,7 +4586,7 @@ fn handle_daemon_request(
         }
         return None;
     }
-    if matches!(&request, UiRequest::Profile(AppCommand::CheckAppUpdate)) {
+    if let UiRequest::Profile(AppCommand::CheckUpdate { target }) = request {
         let prepare = command_bus
             .authorize(envelope.operation_id, envelope.context, risk)
             .and_then(|()| backend.check_dev_request(&request));
@@ -4550,13 +4608,12 @@ fn handle_daemon_request(
                         .entry((conn_id, envelope.operation_id))
                         .or_default();
                 }
-                let current_version = current_app_version();
+                let check = backend.version_check(target);
                 let tx = event_tx.clone();
                 std::thread::spawn(move || {
-                    let result = app_update_check_fetcher().and_then(|mut fetcher| {
-                        check_app_update(&mut fetcher, current_version.as_deref())
-                    });
-                    let _ = tx.send(DaemonEvent::AppUpdateChecked {
+                    let result = check.run();
+                    let _ = tx.send(DaemonEvent::UpdateChecked {
+                        target,
                         conn_id,
                         envelope,
                         result,
@@ -4566,7 +4623,10 @@ fn handle_daemon_request(
         }
         return None;
     }
-    if matches!(&request, UiRequest::Profile(AppCommand::UpdateMihomo)) {
+    if let UiRequest::Profile(AppCommand::UpdateMihomo { ref version })
+    | UiRequest::Tap(crate::tap::TapCommand::UpdateCore { ref version }) = request
+    {
+        let tap = matches!(&request, UiRequest::Tap(_));
         let prepare = command_bus
             .authorize(envelope.operation_id, envelope.context, risk)
             .and_then(|()| backend.check_dev_request(&request))
@@ -4577,9 +4637,11 @@ fn handle_daemon_request(
                         "Another update job is already running",
                     ));
                 }
-                let manifest = SidecarManifest::load(&backend.config.manifest)?;
-                let target = manifest.target(sidecar_target()?)?.clone();
-                Ok((manifest.version, target))
+                if tap {
+                    backend.reap_tap_if_exited();
+                    backend.tap.require_regular()?;
+                }
+                Ok(())
             });
         match prepare {
             Err(error) => {
@@ -4592,7 +4654,8 @@ fn handle_daemon_request(
                     )),
                 );
             }
-            Ok((version, target)) => {
+            Ok(()) => {
+                let version = version.clone();
                 backend.geo_job_running = true;
                 if !last_in_operation {
                     backend
@@ -4600,19 +4663,33 @@ fn handle_daemon_request(
                         .entry((conn_id, envelope.operation_id))
                         .or_default();
                 }
-                let staging = backend.config.data_dir.join("updates/mihomo");
-                let local_proxy = backend.local_proxy_url();
-                let worker_target = target.clone();
                 let tx = event_tx.clone();
-                std::thread::spawn(move || {
-                    let result = mihomo_download_fetcher(local_proxy).and_then(|mut fetcher| {
-                        download_mihomo_candidate(&mut fetcher, &worker_target, &staging)
+                if tap {
+                    let data_dir = backend.config.data_dir.clone();
+                    let current = backend.tap_status().version;
+                    std::thread::spawn(move || {
+                        let result = crate::tap::sidecar::prepare_tap_core_update(
+                            &data_dir,
+                            current.as_deref(),
+                            Some(&version),
+                        );
+                        let _ = tx.send(DaemonEvent::TapDownloaded {
+                            conn_id,
+                            envelope,
+                            version,
+                            result,
+                        });
                     });
+                    return None;
+                }
+                let config = backend.config.clone();
+                let local_proxy = backend.local_proxy_url();
+                std::thread::spawn(move || {
+                    let result = updates::stage_mihomo(&config, &version, local_proxy);
                     let _ = tx.send(DaemonEvent::MihomoDownloaded {
                         conn_id,
                         envelope,
                         version,
-                        target,
                         result,
                     });
                 });
@@ -4620,7 +4697,7 @@ fn handle_daemon_request(
         }
         return None;
     }
-    if matches!(&request, UiRequest::Profile(AppCommand::UpdateApplication)) {
+    if let UiRequest::Profile(AppCommand::UpdateApplication { ref version }) = request {
         let prepare = command_bus
             .authorize(envelope.operation_id, envelope.context, risk)
             .and_then(|()| backend.check_dev_request(&request))
@@ -4659,6 +4736,7 @@ fn handle_daemon_request(
                         .or_default();
                 }
                 let staging = backend.config.data_dir.join("updates/app");
+                let version = version.clone();
                 let worker_bundle = bundle.clone();
                 let worker_staging = staging.clone();
                 let tx = event_tx.clone();
@@ -4672,9 +4750,11 @@ fn handle_daemon_request(
                             &mut signer,
                             &worker_bundle,
                             &worker_staging,
+                            Some(&version),
                         )
                     });
                     let _ = tx.send(DaemonEvent::AppUpdateStaged {
+                        version,
                         conn_id,
                         envelope,
                         bundle,
@@ -5148,19 +5228,26 @@ enum DaemonEvent {
         asset: String,
         result: Result<(PathBuf, String), AppError>,
     },
+    TapDownloaded {
+        conn_id: u64,
+        envelope: UiRequestEnvelope,
+        version: String,
+        result: Result<crate::tap::sidecar::TapCoreDownloadOutcome, AppError>,
+    },
     MihomoDownloaded {
         conn_id: u64,
         envelope: UiRequestEnvelope,
         version: String,
-        target: SidecarTarget,
-        result: Result<PathBuf, AppError>,
+        result: Result<updates::Candidate, AppError>,
     },
-    AppUpdateChecked {
+    UpdateChecked {
+        target: crate::domain::UpdateTarget,
         conn_id: u64,
         envelope: UiRequestEnvelope,
-        result: Result<crate::domain::AppUpdateStatus, AppError>,
+        result: Result<Option<crate::domain::AppUpdateStatus>, AppError>,
     },
     AppUpdateStaged {
+        version: String,
         conn_id: u64,
         envelope: UiRequestEnvelope,
         bundle: PathBuf,
@@ -6265,7 +6352,9 @@ mod tests {
         let (mut backend, data_dir) = test_backend("app-update-unpackaged");
 
         let error = backend
-            .execute_profile(AppCommand::UpdateApplication)
+            .execute_profile(AppCommand::UpdateApplication {
+                version: "2.0.0".into(),
+            })
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::PlatformFailed);
         if cfg!(target_os = "macos") {
@@ -6350,7 +6439,7 @@ mod tests {
             assert!(output.status.success(), "{output:?}");
             let text = fs::read_to_string(log_dir.join("logs/verge.log")).unwrap();
             assert!(text.contains("Shutdown cleanup failed"));
-            assert!(text.contains("Shutdown backend: success=false"));
+            assert!(text.contains("Shutdown Mihomo: success=false"));
             fs::remove_dir_all(log_dir).unwrap();
             return;
         };
@@ -6406,7 +6495,7 @@ mod tests {
             backend
                 .app_log_buffer
                 .iter()
-                .any(|log| log.payload.contains("Shutdown backend: success=false"))
+                .any(|log| log.payload.contains("Shutdown Mihomo: success=false"))
         );
         assert!(
             !backend

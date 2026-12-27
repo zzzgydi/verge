@@ -2169,7 +2169,12 @@ fn artifact_http_status_error(host: Option<&str>, status: reqwest::StatusCode) -
             "download failed ({status_text}); check your network or proxy settings and retry"
         ),
     };
-    AppError::new(ErrorCode::PlatformFailed, message)
+    let code = if host == Some("api.github.com") && status == reqwest::StatusCode::NOT_FOUND {
+        ErrorCode::NotFound
+    } else {
+        ErrorCode::PlatformFailed
+    };
+    AppError::new(code, message)
 }
 
 fn artifact_reqwest_error(error: reqwest::Error) -> AppError {
@@ -3014,9 +3019,9 @@ impl<'a, C: CoreControl> ProfileCommandHandler<'a, C> {
             | AppCommand::ResetApplicationSettingsScope { .. }
             | AppCommand::ExportDiagnostics { .. }
             | AppCommand::UpdateGeoData { .. }
-            | AppCommand::UpdateMihomo
-            | AppCommand::CheckAppUpdate
-            | AppCommand::UpdateApplication
+            | AppCommand::UpdateMihomo { .. }
+            | AppCommand::CheckUpdate { .. }
+            | AppCommand::UpdateApplication { .. }
             | AppCommand::RestartApplication
             | AppCommand::QuitApplication
             | AppCommand::DismissTunFailureAlert => {

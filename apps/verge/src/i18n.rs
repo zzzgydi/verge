@@ -111,11 +111,6 @@ pub fn fmt_save_yaml_title(lang: Lang, id: &str) -> String {
     fmt(lang, "dialog.save_yaml_title", &[("id", id)])
 }
 
-/// 应用更新确认弹窗标题。
-pub fn fmt_update_app_title(lang: Lang, version: &str) -> String {
-    fmt(lang, "dialog.update_app_title", &[("version", version)])
-}
-
 /// 恢复默认值确认弹窗标题（中英文语序不同）。
 pub fn fmt_reset_scope_title(lang: Lang, scope_label: &str) -> String {
     fmt(lang, "dialog.reset_scope_title", &[("scope", scope_label)])
@@ -172,16 +167,6 @@ pub fn fmt_helper_incompatible(lang: Lang, message: &str) -> String {
         "settings.helper.incompatible",
         &[("message", message)],
     )
-}
-
-/// 应用更新最新版本行。
-pub fn fmt_app_latest(lang: Lang, version: &str, update_available: bool) -> String {
-    let key = if update_available {
-        "settings.app.latest_available"
-    } else {
-        "settings.app.latest_current"
-    };
-    fmt(lang, key, &[("version", version)])
 }
 
 /// 应用更新待重启行。
@@ -314,6 +299,12 @@ mod tests {
         assert_eq!(tr(Lang::En, "home.title"), "Overview");
         assert_eq!(tr(Lang::ZhCn, "profiles.import"), "导入配置");
         assert_eq!(tr(Lang::En, "profiles.import"), "Import Profile");
+        assert_eq!(tr(Lang::ZhCn, "settings.nav.core"), "内核");
+        assert_eq!(tr(Lang::En, "settings.nav.core"), "Cores");
+        assert!(!tr(Lang::ZhCn, "settings.core.purpose").is_empty());
+        assert!(!tr(Lang::En, "settings.core.purpose").is_empty());
+        assert!(!tr(Lang::ZhCn, "settings.tap.purpose").is_empty());
+        assert!(!tr(Lang::En, "settings.tap.purpose").is_empty());
     }
 
     #[test]

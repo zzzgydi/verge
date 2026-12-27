@@ -15,7 +15,7 @@ use crate::assets::Assets;
 
 use crate::domain::{
     AppCommand, CommandActor, CommandApproval, CommandContext, CommandRisk, RunMode,
-    RuntimeCommand, SystemProxyCommand, SystemProxyState,
+    RuntimeCommand, SystemProxyCommand, SystemProxyState, UpdateTarget,
 };
 use crate::i18n::{self, Lang, tr};
 use crate::ipc::{ClientEvent, ConnectError, IpcClient};
@@ -611,7 +611,26 @@ pub fn run() {
                                     } else {
                                         notification_for(lang, &envelope.response)
                                     };
-                                    let toast = toast_for(lang, &envelope.response);
+                                    let check = match &envelope.response {
+                                        UiResponse::Profile {
+                                            request: AppCommand::CheckUpdate { target },
+                                            result,
+                                        } => {
+                                            let automatic = envelope.request_id.is_some_and(|id| {
+                                                view.automatic_checks.get(target) == Some(&id)
+                                            });
+                                            if automatic {
+                                                view.automatic_checks.remove(target);
+                                            }
+                                            Some((*target, automatic, result.is_ok()))
+                                        }
+                                        _ => None,
+                                    };
+                                    let toast = if matches!(check, Some((_, true, _))) {
+                                        None
+                                    } else {
+                                        toast_for(lang, &envelope.response)
+                                    };
                                     let optimization_finished = matches!(&envelope.response, UiResponse::Optimization { result: Ok(snapshot), .. }
                                         if (view.state.optimization.phase == crate::optimization::Phase::Verifying && snapshot.phase == crate::optimization::Phase::Idle)
                                             || matches!(&envelope.response, UiResponse::Optimization { command: crate::optimization::Command::RevertFailover { .. }, result: Ok(_) }));
@@ -655,6 +674,9 @@ pub fn run() {
                                     };
                                     let response_request_id = envelope.request_id;
                                     view.state.apply_response_envelope(envelope);
+                                    if let Some((target, automatic, true)) = check {
+                                        view.update_check_finished(target, automatic, window, cx);
+                                    }
                                     if navigate_mitm {
                                         foreground_window(window, cx);
                                         view.navigate(Page::Mitm, cx);
@@ -788,7 +810,6 @@ pub(crate) fn bind_window_actions(cx: &mut App) {
         if with_main_view(cx, true, |view, window, cx| {
             view.navigate_to_settings_category(SettingsCategory::About, cx);
             view.clear_settings_search(window, cx);
-            view.dispatch(UiAction::RefreshTapStatus, cx);
             cx.notify();
         }) {
             return;
@@ -810,10 +831,7 @@ pub(crate) fn bind_window_actions(cx: &mut App) {
         let _ = with_main_view(cx, true, |view, window, cx| {
             view.navigate_to_settings_category(SettingsCategory::About, cx);
             view.clear_settings_search(window, cx);
-            if !crate::identity::AppChannel::current().is_dev() {
-                view.dispatch(UiAction::CheckAppUpdate, cx);
-            }
-            view.dispatch(UiAction::RefreshTapStatus, cx);
+            view.check_app_from_menu(cx);
             cx.notify();
         });
     });
@@ -1183,8 +1201,8 @@ fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
                     Some(tr(lang, "toast.settings_reset"))
                 }
                 AppCommand::UpdateGeoData { .. } => Some(tr(lang, "toast.geo_updated")),
-                AppCommand::UpdateMihomo => Some(tr(lang, "toast.mihomo_updated")),
-                AppCommand::UpdateApplication => Some(tr(lang, "toast.app_updated")),
+                AppCommand::UpdateMihomo { .. } => Some(tr(lang, "toast.mihomo_updated")),
+                AppCommand::UpdateApplication { .. } => Some(tr(lang, "toast.app_updated")),
                 AppCommand::RestartApplication => Some(tr(lang, "toast.app_restarting")),
                 AppCommand::InstallHelper => Some(tr(lang, "toast.helper_installed")),
                 AppCommand::UninstallHelper => Some(tr(lang, "toast.helper_uninstalled")),
@@ -1236,10 +1254,16 @@ fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
                                 | AppCommand::UpdateMcpSettings { .. }
                                 | AppCommand::RevealRuntimeConfig
                                 | AppCommand::PreviewApplicationSettingsImport { .. }
-                                | AppCommand::CheckAppUpdate
+                                | AppCommand::CheckUpdate { .. }
                         ) =>
                 {
-                    Some(fail(error))
+                    let note = fail(error);
+                    Some(match request {
+                        AppCommand::CheckUpdate { target } => {
+                            note.id1::<UpdateTarget>(target.name())
+                        }
+                        _ => note,
+                    })
                 }
                 Err(_) => None,
             }

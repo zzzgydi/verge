@@ -5855,6 +5855,7 @@ fn settings_s1_full_bleed_rail_search_narrow_and_corner_mask(cx: &mut TestAppCon
         "settings-category-settings.group.automation",
         "settings-category-settings.group.mcp",
         "settings-category-settings.group.mitm",
+        "settings-category-settings.group.core",
         "settings-category-settings.group.system",
         "settings-category-settings.group.about",
     ];
@@ -5954,9 +5955,39 @@ fn settings_s1_full_bleed_rail_search_narrow_and_corner_mask(cx: &mut TestAppCon
         cx.read_entity(&view, |v, _| v.settings_category),
         SettingsCategory::About
     );
-    assert!(cx.debug_bounds("settings-core").is_some());
     assert!(cx.debug_bounds("settings-app-update").is_some());
+    assert!(cx.debug_bounds("settings-core").is_none());
+    assert!(cx.debug_bounds("settings-tap-update").is_none());
     assert!(cx.debug_bounds("settings-network").is_none());
+
+    // Core category hosts Mihomo and Verge Tap groups immediately before System.
+    let core_tab = cx
+        .debug_bounds("settings-category-settings.group.core")
+        .unwrap();
+    cx.simulate_click(core_tab.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.settings_category),
+        SettingsCategory::Core
+    );
+    assert!(cx.debug_bounds("settings-core").is_some());
+    assert!(cx.debug_bounds("settings-tap-update").is_some());
+    assert!(cx.debug_bounds("settings-app-update").is_none());
+    assert!(cx.debug_bounds("settings-network").is_none());
+
+    // Searching across categories finds Core sections with their category badge.
+    cx.update(|window, cx| {
+        let input = view.read(cx).settings_search.clone();
+        input.update(cx, |state, cx| state.set_value("Mihomo", window, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-core").is_some());
+    assert!(cx.debug_bounds("settings-core-category-badge").is_some());
+    let core_tab = cx
+        .debug_bounds("settings-category-settings.group.core")
+        .unwrap();
+    cx.simulate_click(core_tab.center(), Modifiers::default());
+    cx.run_until_parked();
 
     // 5) Narrow viewport (< 760px content width) collapses rail into horizontal strip.
     cx.simulate_resize(size(px(960.), px(640.)));
@@ -6014,20 +6045,10 @@ fn settings_s1_review_regressions(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
 
-    // 1) Log limit NumberInput aligns to 148px x 28px (TOOLBAR_CONTROL_HEIGHT).
-    let log_limit = cx
-        .debug_bounds("settings-log-limit")
-        .expect("General renders log limit NumberInput");
+    // 1) Log limit NumberInput lives in Network (not General) and aligns to 112px x 28px.
     assert!(
-        (log_limit.size.height - px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT)).abs()
-            <= px(0.5),
-        "expected 28px NumberInput height, got {:?}",
-        log_limit.size.height
-    );
-    assert!(
-        (log_limit.size.width - px(148.)).abs() <= px(0.5),
-        "expected 148px log limit NumberInput width, got {:?}",
-        log_limit.size.width
+        cx.debug_bounds("settings-log-limit").is_none(),
+        "General must not render log limit NumberInput"
     );
 
     // 2) Switching category resets scroll position instead of reusing the prior scroll handle.
@@ -6036,6 +6057,20 @@ fn settings_s1_review_regressions(cx: &mut TestAppContext) {
         .unwrap();
     cx.simulate_click(network_tab.center(), Modifiers::default());
     cx.run_until_parked();
+    let log_limit = cx
+        .debug_bounds("settings-log-limit")
+        .expect("Network renders log limit NumberInput");
+    assert!(
+        (log_limit.size.height - px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT)).abs()
+            <= px(0.5),
+        "expected 28px NumberInput height, got {:?}",
+        log_limit.size.height
+    );
+    assert!(
+        (log_limit.size.width - px(112.)).abs() <= px(0.5),
+        "expected 112px log limit NumberInput width, got {:?}",
+        log_limit.size.width
+    );
     let pane_bounds = cx.debug_bounds("settings-scroll-pane").unwrap();
     let initial_proxy_top = cx.debug_bounds("settings-system-proxy").unwrap().top();
     cx.simulate_event(ScrollEvent {
@@ -6723,21 +6758,10 @@ fn settings_mcp_s1_rail_search_controls_and_actions(cx: &mut TestAppContext) {
         Some("http://127.0.0.1:31415/mcp")
     );
 
-    let copy_btn = cx.debug_bounds("mcp-copy-client-config").unwrap();
-    cx.simulate_click(copy_btn.center(), Modifiers::default());
-    cx.run_until_parked();
-    let cursor_text = cx
-        .read_from_clipboard()
-        .and_then(|item| item.text())
-        .unwrap();
-    assert!(cursor_text.contains("\"mcpServers\""));
-    assert!(cursor_text.contains("Bearer vrg_test_token_123456"));
-
-    view.update(cx, |v, cx| {
-        v.mcp_form.selected_client = crate::pages::settings::mcp::McpClientSnippetKind::Codex;
-        cx.notify();
-    });
-    cx.run_until_parked();
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.mcp_form.selected_client),
+        crate::pages::settings::mcp::McpClientSnippetKind::Codex
+    );
     let copy_btn = cx.debug_bounds("mcp-copy-client-config").unwrap();
     cx.simulate_click(copy_btn.center(), Modifiers::default());
     cx.run_until_parked();
@@ -6746,7 +6770,24 @@ fn settings_mcp_s1_rail_search_controls_and_actions(cx: &mut TestAppContext) {
         .and_then(|item| item.text())
         .unwrap();
     assert!(codex_text.contains("[mcp_servers.verge]"));
+    assert!(codex_text.contains("http://127.0.0.1:31415/mcp"));
     assert!(codex_text.contains("Bearer vrg_test_token_123456"));
+
+    view.update(cx, |v, cx| {
+        v.mcp_form.selected_client = crate::pages::settings::mcp::McpClientSnippetKind::Cursor;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let copy_btn = cx.debug_bounds("mcp-copy-client-config").unwrap();
+    cx.simulate_click(copy_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    let cursor_text = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap();
+    assert!(cursor_text.contains("\"mcpServers\""));
+    assert!(cursor_text.contains("http://127.0.0.1:31415/mcp"));
+    assert!(cursor_text.contains("Bearer vrg_test_token_123456"));
 
     // 4) Reveal token toggle flips retained state; revoke & clear dispatch expected commands.
     let toggle_btn = cx.debug_bounds("mcp-toggle-token").unwrap();
@@ -7659,10 +7700,17 @@ fn network_and_system_settings_r5_regressions(cx: &mut TestAppContext) {
         "expected Proxy port -> System proxy -> TUN order: port={port:?}, proxy={proxy:?}, tun={tun:?}"
     );
 
-    // 2) Helper NotInstalled shows Install Helper button in TUN row and hides TUN switch when off.
+    // 2) Helper NotInstalled shows TUN gear left of Install Helper button and hides TUN switch when off.
+    let tun_gear = cx
+        .debug_bounds("settings-tun-configure")
+        .expect("TUN row must show settings gear button");
     let install_btn = cx
         .debug_bounds("network-install-helper")
         .expect("TUN row must show install helper button when helper is not installed");
+    assert!(
+        tun_gear.right() <= install_btn.left(),
+        "TUN gear button must sit to the left of Install Helper: gear={tun_gear:?}, install={install_btn:?}"
+    );
     assert!(cx.debug_bounds("network-repair-helper").is_none());
     assert!(cx.debug_bounds("switch-tun").is_none());
     cx.simulate_click(install_btn.center(), Modifiers::default());
@@ -7691,11 +7739,20 @@ fn network_and_system_settings_r5_regressions(cx: &mut TestAppContext) {
         });
     });
     cx.run_until_parked();
-    assert!(cx.debug_bounds("network-repair-helper").is_some());
+    let tun_gear = cx
+        .debug_bounds("settings-tun-configure")
+        .expect("TUN row must show settings gear button");
+    let repair_btn = cx
+        .debug_bounds("network-repair-helper")
+        .expect("TUN row must show repair helper button when helper is incompatible");
+    assert!(
+        tun_gear.right() <= repair_btn.left(),
+        "TUN gear button must sit to the left of Repair Helper: gear={tun_gear:?}, repair={repair_btn:?}"
+    );
     assert!(cx.debug_bounds("network-install-helper").is_none());
     assert!(cx.debug_bounds("switch-tun").is_none());
 
-    // Ready helper hides install/repair buttons and renders the TUN switch.
+    // Ready helper hides install/repair buttons and renders the TUN switch to the right of the gear.
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
             v.state.helper_status = Some(HelperStatus::Ready {
@@ -7707,7 +7764,16 @@ fn network_and_system_settings_r5_regressions(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(cx.debug_bounds("network-install-helper").is_none());
     assert!(cx.debug_bounds("network-repair-helper").is_none());
-    assert!(cx.debug_bounds("switch-tun").is_some());
+    let tun_gear = cx
+        .debug_bounds("settings-tun-configure")
+        .expect("TUN row must show settings gear button");
+    let tun_switch = cx
+        .debug_bounds("switch-tun")
+        .expect("TUN row must show switch when helper is ready");
+    assert!(
+        tun_gear.right() <= tun_switch.left(),
+        "TUN gear button must sit to the left of TUN switch: gear={tun_gear:?}, switch={tun_switch:?}"
+    );
 
     // 3) System page: Open Folder / Copy Path on data dir, native file chooser import entry,
     // and Reveal in Finder / Copy Path on exported diagnostic notice.
@@ -8198,8 +8264,39 @@ fn settings_topbar_github_button_and_updates_homepage_row_render(cx: &mut TestAp
         "Settings -> About must render the Verge GitHub row"
     );
     assert!(
+        cx.debug_bounds("settings-about-mihomo-github").is_none(),
+        "Settings -> About must not render the Mihomo GitHub row"
+    );
+    assert!(
+        cx.debug_bounds("settings-about-tap-github").is_none(),
+        "Settings -> About must not render the Verge Tap GitHub row"
+    );
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.settings_category = crate::pages::settings::SettingsCategory::Core;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("settings-about-mihomo-github").is_some(),
+        "Settings -> Core must render the Mihomo GitHub row"
+    );
+    assert!(
         cx.debug_bounds("settings-about-tap-github").is_some(),
-        "Settings -> About must render the Verge Tap GitHub row"
+        "Settings -> Core must render the Verge Tap GitHub row"
+    );
+    assert!(
+        cx.debug_bounds("settings-core-geo").is_some(),
+        "Settings -> Core must render the Geo data row"
+    );
+    assert!(
+        cx.debug_bounds("settings-tap-version").is_some(),
+        "Settings -> Core must render the Verge Tap version row"
+    );
+    assert!(
+        cx.debug_bounds("settings-about-verge-github").is_none(),
+        "Settings -> Core must not render the Verge GitHub row"
     );
 }
 
@@ -8802,6 +8899,522 @@ fn global_error_overlay_never_shifts_overview_layout_and_startup_probes_do_not_f
         cx.debug_bounds("home-body").unwrap(),
         initial_body,
         "floating global error overlay must not displace home-body"
+    );
+}
+
+#[gpui_kit::test]
+fn core_checks_only_install_the_reviewed_version_after_explicit_click(cx: &mut TestAppContext) {
+    use crate::{
+        domain::*,
+        pages::settings::SettingsCategory,
+        ui::{Page, UiRequest, UiResponse, UiResponseEnvelope},
+    };
+    use gpui_kit::{Modifiers, px, size};
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder: ViewHolder = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1100.), px(720.)));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Settings;
+            v.settings_category = SettingsCategory::Core;
+            v.state.application_settings = Some(ApplicationSettingsSnapshot {
+                settings: ApplicationSettings::default(),
+                data_directory: "/tmp/verge-test".into(),
+                app_version: Some("0.1.0".into()),
+                network_scene_status: Default::default(),
+            });
+            v.check_enabled_updates(cx);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert!(rx.try_recv().is_err());
+    let target = UpdateTarget::Mihomo;
+    for (automatic, button) in [
+        (true, None),
+        (false, Some("cancel-update")),
+        (false, Some("install-update")),
+    ] {
+        if automatic {
+            let toggle = cx.debug_bounds("auto-check-mihomo").unwrap();
+            cx.simulate_click(toggle.center(), Modifiers::default());
+            cx.run_until_parked();
+            let save = rx.try_recv().unwrap();
+            let UiRequest::Profile(AppCommand::UpdateApplicationSettings { settings }) =
+                &save.request
+            else {
+                panic!("Checking for updates must be opt-in");
+            };
+            assert!(settings.auto_update_checks.mihomo);
+            assert!(!settings.auto_update_checks.app && !settings.auto_update_checks.tap);
+            let read = rx.try_recv().unwrap();
+            assert_eq!(
+                read.request,
+                UiRequest::Profile(AppCommand::GetApplicationSettings)
+            );
+            assert!(rx.try_recv().is_err());
+            cx.update(|_, cx| {
+                view.update(cx, |v, cx| {
+                    let mut snapshot = v.state.application_settings.clone().unwrap();
+                    snapshot.settings = settings.clone();
+                    for request in [&save, &read] {
+                        let UiRequest::Profile(command) = &request.request else {
+                            unreachable!()
+                        };
+                        v.state
+                            .apply_response_envelope(UiResponseEnvelope::for_request(
+                                request,
+                                UiResponse::Profile {
+                                    request: command.clone(),
+                                    result: Ok(AppCommandResult {
+                                        output: AppCommandOutput::ApplicationSettings(
+                                            snapshot.clone(),
+                                        ),
+                                        summary: String::new(),
+                                    }),
+                                },
+                            ));
+                    }
+                    v.check_enabled_updates(cx);
+                    v.check_enabled_updates(cx);
+                })
+            });
+        } else {
+            let check = cx.debug_bounds("update-mihomo").unwrap();
+            cx.simulate_click(check.center(), Modifiers::default());
+        }
+        cx.run_until_parked();
+        let request = rx.try_recv().expect("one metadata check");
+        assert_eq!(
+            request.request,
+            UiRequest::Profile(AppCommand::CheckUpdate { target })
+        );
+        assert!(request.context.approval.is_none());
+        assert!(rx.try_recv().is_err());
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                assert_eq!(v.automatic_checks.remove(&target).is_some(), automatic);
+                v.state
+                    .apply_response_envelope(UiResponseEnvelope::for_request(
+                        &request,
+                        UiResponse::Profile {
+                            request: AppCommand::CheckUpdate { target },
+                            result: Ok(AppCommandResult {
+                                output: AppCommandOutput::UpdateChecked(Some(AppUpdateStatus {
+                                    current_version: Some("1.0.0".into()),
+                                    latest_version: "2.0.0".into(),
+                                    update_available: true,
+                                    asset_url: String::new(),
+                                    release_notes: Some("Fixes\n".repeat(100)),
+                                })),
+                                summary: String::new(),
+                            }),
+                        },
+                    ));
+                v.update_check_finished(target, automatic, window, cx);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("update-release-notes").is_some(),
+            !automatic
+        );
+        assert!(rx.try_recv().is_err());
+        if automatic {
+            assert_eq!(cx.update(|window, cx| window.notifications(cx).len()), 1);
+        }
+        if let Some(button) = button {
+            let bounds = cx.debug_bounds(button).unwrap();
+            assert!(bounds.bottom() <= px(720.));
+            cx.simulate_click(bounds.center(), Modifiers::default());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("update-release-notes").is_none());
+            if button == "install-update" {
+                let install = rx.try_recv().unwrap();
+                assert_eq!(
+                    install.request,
+                    UiRequest::Profile(AppCommand::UpdateMihomo {
+                        version: "2.0.0".into()
+                    })
+                );
+                assert!(install.context.approval.is_some());
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn manual_update_feedback_never_inserts_settings_rows(cx: &mut TestAppContext) {
+    use crate::{domain::*, pages::settings::SettingsCategory, ui::Page};
+    use gpui_kit::{Modifiers, px, size};
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder: ViewHolder = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1100.), px(900.)));
+    for (target, category, selector) in [
+        (UpdateTarget::App, SettingsCategory::About, "auto-check-app"),
+        (
+            UpdateTarget::Mihomo,
+            SettingsCategory::Core,
+            "auto-check-mihomo",
+        ),
+        (UpdateTarget::Tap, SettingsCategory::Core, "auto-check-tap"),
+    ] {
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.state.page = Page::Settings;
+                v.settings_category = category;
+                v.state.application_settings = Some(ApplicationSettingsSnapshot {
+                    settings: ApplicationSettings::default(),
+                    data_directory: "/tmp/verge-test".into(),
+                    app_version: Some("1.0.0".into()),
+                    network_scene_status: Default::default(),
+                });
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        let before = cx.debug_bounds(selector).unwrap();
+        for release in [None, Some("1.0.0"), Some("2.0.0")] {
+            let newer = release == Some("2.0.0");
+            cx.update(|window, cx| window.clear_notifications(cx));
+            // GPUI retains dismissed notifications through their 200 ms exit.
+            cx.executor().advance_clock(std::time::Duration::from_millis(250));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                view.update(cx, |v, cx| {
+                    v.state.apply_profile(
+                        &AppCommand::CheckUpdate { target },
+                        AppCommandResult {
+                            output: AppCommandOutput::UpdateChecked(release.map(|version| {
+                                AppUpdateStatus {
+                                    current_version: Some("1.0.0".into()),
+                                    latest_version: version.into(),
+                                    update_available: newer,
+                                    asset_url: String::new(),
+                                    release_notes: None,
+                                }
+                            })),
+                            summary: String::new(),
+                        },
+                    );
+                    v.update_check_finished(target, false, window, cx);
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("update-release-notes").is_some(), newer);
+            assert_eq!(
+                cx.update(|w, cx| w.notifications(cx).len()),
+                usize::from(!newer)
+            );
+            if newer {
+                let cancel = cx.debug_bounds("cancel-update").unwrap();
+                cx.simulate_click(cancel.center(), Modifiers::default());
+                cx.run_until_parked();
+            }
+            assert_eq!(
+                cx.debug_bounds(selector),
+                Some(before),
+                "{target:?} {release:?}"
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "Checking or cancelling must not install"
+            );
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn settings_network_log_limit_and_tun_helper_regressions(cx: &mut TestAppContext) {
+    use crate::domain::{
+        AppCommand, ApplicationSettings, ApplicationSettingsSnapshot, CoreNetworkSettings,
+        HelperStatus, NetworkSettings,
+    };
+    use crate::pages::settings::SettingsCategory;
+    use crate::ui::{Page, UiRequest};
+    use gpui_kit::component::input::InputEvent;
+    use gpui_kit::{Modifiers, px, size};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder: ViewHolder = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Settings;
+            v.settings_category = SettingsCategory::General;
+            v.state.application_settings = Some(ApplicationSettingsSnapshot {
+                settings: ApplicationSettings {
+                    language: "zh-CN".into(),
+                    ..ApplicationSettings::default()
+                },
+                data_directory: "/tmp/verge-network-test".into(),
+                app_version: Some("0.1.0".into()),
+                network_scene_status: Default::default(),
+            });
+            v.state.core_network_settings = Some(CoreNetworkSettings::default());
+            v.state.network_settings = Some(NetworkSettings {
+                tun_enabled: false,
+                ..NetworkSettings::default()
+            });
+            v.state.helper_status = Some(HelperStatus::NotInstalled);
+            v.sync_form_inputs(window, cx);
+        });
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx).bg(cx.theme().background)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1280.), px(720.)));
+    cx.run_until_parked();
+
+    // 1) General no longer renders Log Buffer.
+    assert!(cx.debug_bounds("settings-general").is_some());
+    assert!(cx.debug_bounds("settings-network-log-limit").is_none());
+    assert!(cx.debug_bounds("settings-log-limit").is_none());
+
+    // 2) Network renders Log Buffer directly below Log Level and directly before External Controller.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.navigate_to_settings_category(SettingsCategory::Network, cx);
+        });
+    });
+    cx.run_until_parked();
+    let log_level_row = cx
+        .debug_bounds("settings-network-log-level")
+        .expect("Network renders Log Level row");
+    let log_limit_row = cx
+        .debug_bounds("settings-network-log-limit")
+        .expect("Network renders Log Buffer row");
+    let controller_row = cx
+        .debug_bounds("settings-network-controller")
+        .expect("Network renders External Controller row");
+    let log_limit_input = cx
+        .debug_bounds("settings-log-limit")
+        .expect("Network renders 112px Log Buffer NumberInput");
+    assert!(
+        log_level_row.bottom() <= log_limit_row.top()
+            && (log_limit_row.top() - log_level_row.bottom()).abs() <= px(1.)
+            && log_limit_row.bottom() <= controller_row.top()
+            && (controller_row.top() - log_limit_row.bottom()).abs() <= px(1.),
+        "Log Buffer must sit directly below Log Level and before External Controller: log_level={log_level_row:?}, log_limit={log_limit_row:?}, controller={controller_row:?}"
+    );
+    assert!(
+        log_limit_input.top() >= log_limit_row.top()
+            && log_limit_input.bottom() <= log_limit_row.bottom()
+            && (log_limit_input.size.width - px(112.)).abs() <= px(0.5)
+            && (log_limit_input.size.height
+                - px(crate::appearance::metrics::TOOLBAR_CONTROL_HEIGHT))
+            .abs()
+                <= px(0.5),
+        "Log Buffer NumberInput must remain 112px x 28px inside its row: row={log_limit_row:?}, input={log_limit_input:?}"
+    );
+
+    // 3) TUN row without Helper places gear on the left and Install Helper on the right,
+    //    preserving click dispatch, pending loading/disabled guards, and dialog opening.
+    let tun_row = cx
+        .debug_bounds("settings-network-tun")
+        .expect("TUN row must render");
+    let tun_gear = cx
+        .debug_bounds("settings-tun-configure")
+        .expect("TUN gear button must render");
+    let install_btn = cx
+        .debug_bounds("network-install-helper")
+        .expect("Install Helper button must render when helper is NotInstalled");
+    assert!(
+        tun_gear.top() >= tun_row.top()
+            && tun_gear.bottom() <= tun_row.bottom()
+            && install_btn.top() >= tun_row.top()
+            && install_btn.bottom() <= tun_row.bottom()
+            && tun_gear.right() <= install_btn.left(),
+        "TUN gear must sit left of Install Helper inside TUN row: row={tun_row:?}, gear={tun_gear:?}, install={install_btn:?}"
+    );
+    cx.simulate_click(install_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    let mut install_dispatches = 0;
+    while let Ok(envelope) = rx.try_recv() {
+        if matches!(
+            envelope.request,
+            UiRequest::Profile(AppCommand::InstallHelper)
+        ) {
+            install_dispatches += 1;
+        }
+    }
+    assert_eq!(
+        install_dispatches, 1,
+        "clicking Install Helper must dispatch InstallHelper once"
+    );
+    assert!(
+        cx.read_entity(&view, |v, _| v.is_pending(&["helper_write"])),
+        "InstallHelper dispatch must mark helper_write pending for loading/disabled guard"
+    );
+    let loading_install_btn = cx.debug_bounds("network-install-helper").unwrap();
+    cx.simulate_click(loading_install_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        rx.try_recv().is_err(),
+        "disabled/loading Install Helper button must ignore clicks while helper_write is pending"
+    );
+
+    // While core_network_write is pending, both TUN gear and Install Helper stay disabled.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.pending.remove("helper_write");
+            v.state.pending.insert("core_network_write");
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let tun_gear = cx.debug_bounds("settings-tun-configure").unwrap();
+    let install_btn = cx.debug_bounds("network-install-helper").unwrap();
+    cx.simulate_click(install_btn.center(), Modifiers::default());
+    cx.simulate_click(tun_gear.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(rx.try_recv().is_err());
+    assert!(
+        cx.debug_bounds("tun-dialog-helper-section").is_none(),
+        "disabled TUN gear button must not open dialog while core_network_write is pending"
+    );
+
+    // Once idle, clicking the left-side TUN gear button opens the TUN settings dialog.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.pending.remove("core_network_write");
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let tun_gear = cx.debug_bounds("settings-tun-configure").unwrap();
+    cx.simulate_click(tun_gear.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("tun-dialog-helper-section").is_some(),
+        "clicking TUN gear button must open TUN settings dialog"
+    );
+    cx.update(|window, cx| window.close_dialog(cx));
+    cx.run_until_parked();
+
+    // 4) Search attribution: Log Buffer matches Network only (zh-CN & en).
+    cx.update(|window, cx| {
+        let search = view.read(cx).settings_search.clone();
+        search.update(cx, |input, cx| input.set_value("日志缓冲", window, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-general").is_none());
+    assert!(cx.debug_bounds("settings-network").is_some());
+    assert!(cx.debug_bounds("settings-network-category-badge").is_some());
+    assert!(cx.debug_bounds("settings-log-limit").is_some());
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            if let Some(snapshot) = v.state.application_settings.as_mut() {
+                snapshot.settings.language = "en".into();
+            }
+            cx.notify();
+        });
+        let search = view.read(cx).settings_search.clone();
+        search.update(cx, |input, cx| input.set_value("Log Buffer", window, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-general").is_none());
+    assert!(cx.debug_bounds("settings-network").is_some());
+    assert!(cx.debug_bounds("settings-network-category-badge").is_some());
+    assert!(cx.debug_bounds("settings-log-limit").is_some());
+
+    // 5) Without an active profile / core network settings, Log Buffer stays searchable under
+    //    Network, remains visible in Network, enforces 100..=5000, and persists via ApplicationSettings.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.core_network_settings = None;
+            v.state.runtime_settings = None;
+            v.state.network_settings = None;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-general").is_none());
+    assert!(cx.debug_bounds("settings-network").is_some());
+    assert!(cx.debug_bounds("settings-network-category-badge").is_some());
+    assert!(cx.debug_bounds("settings-log-limit").is_some());
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.navigate_to_settings_category(SettingsCategory::Network, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-network-log-limit").is_some());
+    let no_profile_limit = cx
+        .debug_bounds("settings-log-limit")
+        .expect("Log Buffer must remain visible and editable without an active profile");
+    assert!((no_profile_limit.size.width - px(112.)).abs() <= px(0.5));
+    // Navigating to Network queues read-only refreshes before the edit.
+    for request in rx.try_iter() {
+        assert!(!matches!(
+            request.request,
+            UiRequest::Profile(AppCommand::UpdateApplicationSettings { .. })
+        ));
+    }
+
+    cx.update(|window, cx| {
+        view.read(cx).log_limit.clone().update(cx, |input, cx| {
+            input.set_value("5001", window, cx);
+            cx.emit(InputEvent::Blur);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        rx.try_recv().is_err(),
+        "out-of-range log limit (> 5000) must not dispatch UpdateApplicationSettings"
+    );
+    assert_eq!(
+        cx.read_entity(&view, |v, cx| v.log_limit.read(cx).value().to_string()),
+        ApplicationSettings::default().log_limit.to_string(),
+        "invalid log limit must revert to current application setting"
+    );
+
+    cx.update(|window, cx| {
+        view.read(cx).log_limit.clone().update(cx, |input, cx| {
+            input.set_value("1200", window, cx);
+            cx.emit(InputEvent::Blur);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        matches!(
+            rx.try_recv().unwrap().request,
+            UiRequest::Profile(AppCommand::UpdateApplicationSettings { settings })
+                if settings.log_limit == 1200
+        ),
+        "editing Log Buffer without an active profile must persist via UpdateApplicationSettings"
     );
 }
 

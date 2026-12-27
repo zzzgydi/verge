@@ -1,4 +1,5 @@
 mod about;
+mod accent;
 mod actions;
 mod automation;
 mod components;
@@ -8,6 +9,7 @@ pub(crate) mod network;
 mod qr;
 mod system_proxy;
 pub(crate) mod tailscale;
+mod updates;
 use crate::appearance::metrics;
 use crate::domain::{ApplicationSettings, HelperStatus, SettingsScope, ThemePreference};
 use crate::kubai_icons::{KubaiIconSlot, KubaiLineIcon, kubai_line_icon};
@@ -18,7 +20,7 @@ use gpui_kit::component::{
     StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, NumberInput},
+    input::Input,
     notification::Notification,
     scroll::ScrollableElement as _,
     switch::Switch,
@@ -93,11 +95,12 @@ pub enum SettingsCategory {
     Automation,
     Mcp,
     Mitm,
+    Core,
     System,
     About,
 }
 
-const CATEGORIES: [(SettingsCategory, &str, &str, KubaiLineIcon); 8] = [
+const CATEGORIES: [(SettingsCategory, &str, &str, KubaiLineIcon); 9] = [
     (
         SettingsCategory::General,
         "settings.group.general",
@@ -133,6 +136,12 @@ const CATEGORIES: [(SettingsCategory, &str, &str, KubaiLineIcon); 8] = [
         "settings.group.mitm",
         "settings.nav.mitm",
         KubaiLineIcon::Inspect,
+    ),
+    (
+        SettingsCategory::Core,
+        "settings.group.core",
+        "settings.nav.core",
+        KubaiLineIcon::Cpu,
     ),
     (
         SettingsCategory::System,
@@ -190,7 +199,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
 
     let sections: Vec<SettingsSection> = if search_active {
         let mut all = Vec::with_capacity(14);
-        all.push(build_general_section(view, &settings, dev, lang, cx));
+        all.push(build_general_section(view, &settings, dev, lang, window, cx));
         all.push(network::render(view, cx));
         all.extend(tailscale::render(view, &search, cx));
         all.extend(automation::render(
@@ -202,6 +211,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
         ));
         all.extend(mcp::render(view, &search, cx));
         all.extend(mitm::render(view, &search, cx));
+        all.extend(about::render_core(view, lang, cx));
         all.push(build_system_section(
             view,
             data_directory,
@@ -211,12 +221,12 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
             lang,
             cx,
         ));
-        all.extend(about::render(view, app_version, dev, lang, cx));
+        all.extend(about::render(view, app_version, lang, cx));
         all
     } else {
         match view.settings_category {
             SettingsCategory::General => {
-                vec![build_general_section(view, &settings, dev, lang, cx)]
+                vec![build_general_section(view, &settings, dev, lang, window, cx)]
             }
             SettingsCategory::Network => vec![network::render(view, cx)],
             SettingsCategory::Tailscale => tailscale::render(view, &search, cx),
@@ -225,6 +235,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
             }
             SettingsCategory::Mcp => mcp::render(view, &search, cx),
             SettingsCategory::Mitm => mitm::render(view, &search, cx),
+            SettingsCategory::Core => about::render_core(view, lang, cx),
             SettingsCategory::System => vec![build_system_section(
                 view,
                 data_directory,
@@ -234,7 +245,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
                 lang,
                 cx,
             )],
-            SettingsCategory::About => about::render(view, app_version, dev, lang, cx),
+            SettingsCategory::About => about::render(view, app_version, lang, cx),
         }
     };
 
@@ -458,7 +469,7 @@ fn render_nav_rail(
                     this.clear_settings_search(window, cx);
                     if category == SettingsCategory::Mcp {
                         this.dispatch(UiAction::LoadMcpSnapshot, cx);
-                    } else if matches!(category, SettingsCategory::Mitm | SettingsCategory::About) {
+                    } else if matches!(category, SettingsCategory::Mitm | SettingsCategory::Core) {
                         this.dispatch(UiAction::RefreshTapStatus, cx);
                     }
                     this.kubai_icons.update(cx, |icons, cx| {
@@ -593,7 +604,7 @@ fn render_nav_strip(
                     this.clear_settings_search(window, cx);
                     if category == SettingsCategory::Mcp {
                         this.dispatch(UiAction::LoadMcpSnapshot, cx);
-                    } else if matches!(category, SettingsCategory::Mitm | SettingsCategory::About) {
+                    } else if matches!(category, SettingsCategory::Mitm | SettingsCategory::Core) {
                         this.dispatch(UiAction::RefreshTapStatus, cx);
                     }
                     this.kubai_icons.update(cx, |icons, cx| {
@@ -634,6 +645,7 @@ fn build_general_section(
     settings: &ApplicationSettings,
     dev: bool,
     lang: Lang,
+    window: &mut Window,
     cx: &mut Context<MainView>,
 ) -> SettingsSection {
     SettingsSection::new()
@@ -679,6 +691,7 @@ fn build_general_section(
                     ),
                 ),
         )
+        .row(accent::build_accent_row(view, settings, lang, window, cx))
         .row(
             field()
                 .label(tr(lang, "settings.language"))
@@ -702,22 +715,6 @@ fn build_general_section(
                             ))
                         },
                     )),
-                ),
-        )
-        .row(
-            field()
-                .label(tr(lang, "settings.log_limit"))
-                .description(tr(lang, "settings.log_limit.desc"))
-                .keywords(&["log", "buffer", "limit", "日志"])
-                .child(
-                    h_flex()
-                        .w(px(148.))
-                        .flex_shrink_0()
-                        .debug_selector(|| "settings-log-limit".into())
-                        .child(gpui_kit::Styled::h(
-                            NumberInput::new(&view.log_limit).small(),
-                            px(metrics::TOOLBAR_CONTROL_HEIGHT),
-                        )),
                 ),
         )
         .row(

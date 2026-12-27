@@ -5,7 +5,8 @@ use std::{
 };
 
 use crate::domain::{
-    CommandActor, CommandApproval, CommandContext, CommandRisk, ProfileId, ThemePreference,
+    AccentColor, CommandActor, CommandApproval, CommandContext, CommandRisk, ProfileId,
+    ThemePreference,
 };
 use crate::ui::{Page, UiAction, UiRequestEnvelope, UiState};
 use gpui_kit::component::{
@@ -13,6 +14,7 @@ use gpui_kit::component::{
     VirtualListScrollHandle,
     alert::Alert,
     button::{Button, ButtonVariants as _},
+    color_picker::{ColorPickerEvent, ColorPickerState},
     h_flex,
     input::{EditorState, InputEvent, InputState},
     table::TableState,
@@ -115,6 +117,8 @@ pub struct MainView {
     pub pending_proxy_settings: Option<(u64, FocusHandle)>,
     /// 设置页的全局快捷键输入框。
     pub global_hotkey: Entity<InputState>,
+    /// 设置页的自定义主题色选择器（支持色板、HSLA 滑块与六位 HEX 输入）。
+    pub accent_color_picker: Entity<ColorPickerState>,
     /// 导入对话框的 YAML 表单。
     pub profile_yaml: Entity<EditorState>,
     /// YAML 抽屉的编辑器，与导入表单分开，互不覆盖草稿。
@@ -153,7 +157,12 @@ pub struct MainView {
     focus_handle: FocusHandle,
     pub(crate) kubai_icons: Entity<crate::kubai_icons::KubaiIcons>,
     sidebar_collapsed: bool,
-    applied_theme: Option<ThemeMode>,
+    applied_theme: Option<(ThemeMode, Option<AccentColor>)>,
+    /// 已同步进主题色选择器的 `(accent_color, effective_mode)`；外部重置或导入时回填。
+    accent_picker_applied: Option<(Option<AccentColor>, ThemeMode)>,
+    accent_save_task: Option<Task<()>>,
+    pub(crate) automatic_checks: HashMap<crate::domain::UpdateTarget, u64>,
+    update_check_task: Option<Task<()>>,
     /// 已同步进日志缓冲输入框的值；外部变更（如导入设置）与输入框不一致时回填。
     log_limit_applied: Option<u16>,
     /// 已同步进全局快捷键输入框的值，语义同 `log_limit_applied`。
@@ -193,6 +202,7 @@ impl MainView {
     ) -> Self {
         cx.observe_window_appearance(window, |view, window, cx| {
             view.sync_theme(window, cx);
+            view.sync_form_inputs(window, cx);
         })
         .detach();
         cx.observe_window_activation(window, |view, window, cx| {
@@ -371,6 +381,23 @@ impl MainView {
                     cx.notify();
                 }
             });
+        let accent_color_picker = cx.new(|cx| {
+            ColorPickerState::new(window, cx).default_value(
+                crate::appearance::default_accent_hsla(ThemeMode::from(window.appearance())),
+            )
+        });
+        let accent_color_subscription = cx.subscribe_in(
+            &accent_color_picker,
+            window,
+            |this, picker, event: &ColorPickerEvent, window, cx| {
+                let ColorPickerEvent::Change(Some(color)) = event else {
+                    return;
+                };
+                let accent = crate::appearance::hsla_to_accent(*color);
+                let persist_now = !picker.read(cx).is_open();
+                this.handle_accent_picker_change(accent, persist_now, window, cx);
+            },
+        );
         let mcp_form = pages::settings::mcp::McpForm::new(window, cx);
         let mcp_port_subscription = cx.subscribe_in(
             &mcp_form.port,
@@ -421,6 +448,7 @@ impl MainView {
             global_hotkey: cx.new(|cx| {
                 InputState::new(window, cx).placeholder(tr(lang, "placeholder.global_hotkey"))
             }),
+            accent_color_picker,
             profile_yaml: cx.new(|cx| {
                 EditorState::new(window, cx).language("yaml").default_value(
                     "mode: rule\nmixed-port: 7890\nproxies: []\nproxy-groups: []\nrules: []\n",
@@ -464,6 +492,10 @@ impl MainView {
             kubai_icons,
             sidebar_collapsed: false,
             applied_theme: None,
+            accent_picker_applied: None,
+            accent_save_task: None,
+            automatic_checks: HashMap::new(),
+            update_check_task: None,
             log_limit_applied: None,
             global_hotkey_applied: None,
             placeholders_lang: Some(lang),
@@ -472,6 +504,7 @@ impl MainView {
             _subscriptions: vec![
                 log_limit_subscription,
                 settings_search_subscription,
+                accent_color_subscription,
                 mcp_port_subscription,
                 test_page_subscription,
                 test_probe_subscription,
@@ -493,6 +526,12 @@ impl MainView {
             return;
         }
         self.placeholders_lang = Some(lang);
+        let locale = match lang {
+            Lang::ZhCn => "zh-CN",
+            Lang::En => "en",
+            Lang::Other(code) => code,
+        };
+        gpui_kit::component::set_locale(locale);
         let search = self.proxy_page.read(cx).search.clone();
         search.update(cx, |input, cx| {
             input.set_placeholder(tr(lang, "proxies.search_global"), window, cx)
@@ -619,6 +658,21 @@ impl MainView {
                 input.set_value(hotkey.clone().unwrap_or_default(), window, cx)
             });
             self.global_hotkey_applied = Some(hotkey);
+        }
+
+        let effective_mode = self.effective_theme_mode(window);
+        let accent = snapshot.settings.accent_color;
+        let picker_state = (accent, effective_mode);
+        if self.accent_picker_applied != Some(picker_state)
+            && !self.accent_color_picker.read(cx).is_open()
+        {
+            let displayed = accent.map_or_else(
+                || crate::appearance::default_accent_hsla(effective_mode),
+                crate::appearance::accent_to_hsla,
+            );
+            self.accent_color_picker
+                .update(cx, |picker, cx| picker.set_value(displayed, window, cx));
+            self.accent_picker_applied = Some(picker_state);
         }
     }
 
@@ -987,6 +1041,10 @@ impl MainView {
             *state = SheetState::default();
             cx.notify();
         });
+        self.accent_save_task = None;
+        self.automatic_checks.clear();
+        self.update_check_task = None;
+        self.state.update_checks.clear();
         self.pending_settings_import = None;
         self.pending_proxy_settings = None;
         self.tailscale_form.pending = None;
@@ -1353,6 +1411,20 @@ impl MainView {
             self.refresh_current_page(cx);
         }
         self.state.end_connect_refresh();
+        self.check_enabled_updates(cx);
+        self.update_check_task = Some(cx.spawn(async move |view, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(24 * 60 * 60))
+                    .await;
+                if view
+                    .update(cx, |view, cx| view.check_enabled_updates(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
     }
 
     /// 用守护进程握手快照填充领域态，让首帧即具备完整流量曲线与已关闭连接历史。
@@ -1373,6 +1445,7 @@ impl MainView {
         self.state.application_settings = Some(initial.application_settings);
         self.state.runtime_settings = initial.runtime_settings;
         self.state.tun_failure_alert = initial.tun_failure_alert;
+        self.state.mihomo_version = initial.mihomo_version;
         if let Some(enabled) = initial.global_script_enabled {
             self.profiles_page.script_enabled.insert(None, enabled);
         }
@@ -1691,6 +1764,7 @@ impl MainView {
                 if matches!(
                     self.settings_category,
                     pages::settings::SettingsCategory::Mitm
+                        | pages::settings::SettingsCategory::Core
                         | pages::settings::SettingsCategory::Mcp
                 ) {
                     self.dispatch(UiAction::RefreshTapStatus, cx);
@@ -1720,24 +1794,98 @@ impl MainView {
         }
     }
 
-    /// 按设置里的主题偏好同步 GPUI Kit 主题；`System` 跟随当前窗口外观。
-    pub fn sync_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn effective_theme_mode(&self, window: &Window) -> ThemeMode {
         let preference = self
             .state
             .application_settings
             .as_ref()
             .map_or(ThemePreference::System, |snapshot| snapshot.settings.theme);
-        let mode = match preference {
+        match preference {
             ThemePreference::Light => ThemeMode::Light,
             ThemePreference::Dark => ThemeMode::Dark,
             ThemePreference::System => ThemeMode::from(window.appearance()),
+        }
+    }
+
+    /// 立即应用并持久化主题主色；传 `None` 恢复 A 版品牌默认配色。
+    pub fn set_accent_color(
+        &mut self,
+        accent: Option<AccentColor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pending_preview = self.accent_save_task.take().is_some();
+        if self.accent_color_picker.read(cx).is_open() {
+            self.accent_color_picker
+                .update(cx, |picker, cx| picker.set_open(false, cx));
+        }
+        let Some(snapshot) = self.state.application_settings.as_mut() else {
+            return;
         };
-        if self.applied_theme != Some(mode) {
-            self.applied_theme = Some(mode);
+        if !pending_preview && snapshot.settings.accent_color == accent {
+            return;
+        }
+        snapshot.settings.accent_color = accent;
+        let updated = snapshot.settings.clone();
+        self.sync_theme(window, cx);
+        self.sync_form_inputs(window, cx);
+        self.dispatch(UiAction::UpdateSettings(updated), cx);
+        cx.notify();
+    }
+
+    fn handle_accent_picker_change(
+        &mut self,
+        accent: AccentColor,
+        persist_now: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if persist_now {
+            self.set_accent_color(Some(accent), window, cx);
+            return;
+        }
+        let Some(snapshot) = self.state.application_settings.as_mut() else {
+            return;
+        };
+        if snapshot.settings.accent_color == Some(accent) {
+            return;
+        }
+        snapshot.settings.accent_color = Some(accent);
+        self.sync_theme(window, cx);
+        cx.notify();
+        self.accent_save_task = Some(cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(200))
+                .await;
+            let _ = view.update(cx, |this, cx| {
+                this.accent_save_task = None;
+                // A settings refresh during the drag may have returned the previous
+                // color. Preserve the final slider value together with other edits.
+                if let Some(snapshot) = &this.state.application_settings {
+                    let mut settings = snapshot.settings.clone();
+                    settings.accent_color = Some(accent);
+                    this.dispatch(UiAction::UpdateSettings(settings), cx);
+                }
+            });
+        }));
+    }
+
+    /// 按设置里的主题偏好与主题主色同步 GPUI Kit 主题；`System` 跟随当前窗口外观。
+    pub fn sync_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mode = self.effective_theme_mode(window);
+        let accent = self
+            .state
+            .application_settings
+            .as_ref()
+            .and_then(|snapshot| snapshot.settings.accent_color);
+        let next = (mode, accent);
+        if self.applied_theme != Some(next) {
+            self.applied_theme = Some(next);
             Theme::change(mode, Some(window), cx);
-            crate::appearance::apply(mode, cx);
+            crate::appearance::apply_with_accent(mode, accent, cx);
             crate::gui::configure_windows_window_chrome(window, mode.is_dark());
             self.kubai_icons.update(cx, |icons, _| icons.clear_cache());
+            cx.refresh_windows();
         }
     }
 }

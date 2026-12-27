@@ -15,10 +15,11 @@ use serde::{Deserialize, Serialize};
 /// Keep this unchanged for internal/UI changes, optional fields with safe defaults, and
 /// new error codes (readers fall back to ErrorCode::Unknown and retain the message).
 /// Increment only for incompatible required fields, message shapes, or command semantics.
+/// Generation 12 separates update checks from installs bound to a confirmed version.
 /// Generation 11 adds Tailscale to strict CoreNetworkSettings readers and GUI probes.
 /// Generation 10 removes built-in AI IPC variants and optimization model_analysis fields.
 /// See README.md in this module for the evolution rules and compatibility tests.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 pub const MERGE_PREVIEW: &str = "merge_preview";
 pub const PROFILE_ORDER: &str = "profile_order";
@@ -90,6 +91,8 @@ pub struct InitialSnapshot {
     pub application_settings: ApplicationSettingsSnapshot,
     pub runtime_settings: Option<RuntimeSettings>,
     #[serde(default)]
+    pub mihomo_version: Option<String>,
+    #[serde(default)]
     pub global_script_enabled: Option<bool>,
     #[serde(default)]
     pub active_profile_script_enabled: Option<bool>,
@@ -130,6 +133,7 @@ impl Default for InitialSnapshot {
                 network_scene_status: Default::default(),
             },
             runtime_settings: None,
+            mihomo_version: None,
             global_script_enabled: None,
             active_profile_script_enabled: None,
             global_merge_enabled: None,

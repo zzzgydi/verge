@@ -496,7 +496,7 @@ pub(super) fn changes_menu(request: &UiRequest) -> bool {
             crate::tap::TapCommand::Start { .. }
                 | crate::tap::TapCommand::Stop
                 | crate::tap::TapCommand::SetPaused { .. }
-                | crate::tap::TapCommand::UpdateCore
+                | crate::tap::TapCommand::UpdateCore { .. }
         ),
     }
 }

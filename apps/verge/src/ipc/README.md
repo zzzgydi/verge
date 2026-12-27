@@ -1,7 +1,9 @@
 # IPC compatibility
 
 `PROTOCOL_VERSION` identifies an incompatible wire generation, not an application
-release or feature revision. Generation **11** adds Tailscale settings and the GUI-only
+release or feature revision. Generation **12** requires a confirmed version for application and core installs.
+Update checks are separate read-only commands. Restart the GUI and daemon together.
+Generation 11 adds Tailscale settings and the GUI-only
 connection probe. Older clients reject unknown fields in `CoreNetworkSettings`.
 Restart both the daemon and GUI after updating. Existing network settings load
 with Tailscale disabled. Generation 10 removed the legacy built-in AI commands; external AI assistants now

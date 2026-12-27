@@ -1,0 +1,349 @@
+use super::components::{SettingsSection, field};
+use crate::{
+    appearance::metrics,
+    domain::UpdateTarget,
+    i18n::{self, Lang, tr},
+    ui::UiAction,
+    view::MainView,
+};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    notification::Notification,
+    scroll::ScrollableElement as _,
+    switch::Switch,
+    v_flex,
+};
+use gpui_kit::{prelude::FluentBuilder as _, *};
+
+impl UpdateTarget {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::App => "Verge",
+            Self::Mihomo => "Mihomo",
+            Self::Tap => "Verge Tap",
+        }
+    }
+
+    fn install(self, version: String) -> UiAction {
+        match self {
+            Self::App => UiAction::UpdateApplication(version),
+            Self::Mihomo => UiAction::UpdateMihomo(version),
+            Self::Tap => UiAction::UpdateTapCore(version),
+        }
+    }
+}
+
+fn unavailable(view: &MainView, target: UpdateTarget) -> bool {
+    view.state.connection_notice.is_some()
+        || (target == UpdateTarget::App
+            && (crate::identity::AppChannel::current().is_dev()
+                || view.state.app_update_installed.is_some()))
+        || view.is_pending(&["app_update_write", "mihomo_write", "tap_core_update_write"])
+}
+
+pub(super) fn check_button(
+    id: &'static str,
+    target: UpdateTarget,
+    view: &MainView,
+    cx: &mut Context<MainView>,
+) -> Button {
+    let installing = view.is_pending(&[match target {
+        UpdateTarget::App => "app_update_write",
+        UpdateTarget::Mihomo => "mihomo_write",
+        UpdateTarget::Tap => "tap_core_update_write",
+    }]);
+    let busy = installing || view.is_pending(&[target.check_key()]);
+    let disabled = busy || unavailable(view, target);
+    Button::new(id)
+        .debug_selector(move || id.into())
+        .label(tr(
+            view.lang(),
+            if installing {
+                "updates.installing"
+            } else {
+                "settings.app.check"
+            },
+        ))
+        .small()
+        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+        .outline()
+        .loading(busy)
+        .disabled(disabled)
+        .when(!disabled, |b| b.cursor_pointer())
+        .on_click(
+            cx.listener(move |this, _, _, cx| this.dispatch(UiAction::CheckUpdate(target), cx)),
+        )
+}
+
+pub(super) fn controls(
+    section: SettingsSection,
+    target: UpdateTarget,
+    view: &MainView,
+    lang: Lang,
+    cx: &mut Context<MainView>,
+) -> SettingsSection {
+    let switch_id = match target {
+        UpdateTarget::App => "auto-check-app",
+        UpdateTarget::Mihomo => "auto-check-mihomo",
+        UpdateTarget::Tap => "auto-check-tap",
+    };
+    let checked = view.check_enabled(target);
+    let disabled = view.state.connection_notice.is_some()
+        || view.is_pending(&["application_settings_write"])
+        || (target == UpdateTarget::App && crate::identity::AppChannel::current().is_dev());
+    section.row(
+        field()
+            .label(tr(lang, "updates.auto"))
+            .description(tr(lang, "updates.auto.desc"))
+            .keywords(&["自动更新", "自动检查", "auto", "updates"])
+            .child(
+                div().debug_selector(move || switch_id.into()).child(
+                    Switch::new(switch_id)
+                        .accessibility_label(format!(
+                            "{} {}",
+                            target.name(),
+                            tr(lang, "updates.auto")
+                        ))
+                        .checked(checked)
+                        .disabled(disabled)
+                        .when(!disabled, |s| s.cursor_pointer())
+                        .on_click(cx.listener(move |this, enabled: &bool, _, cx| {
+                            let Some(snapshot) = &this.state.application_settings else {
+                                return;
+                            };
+                            let mut settings = snapshot.settings.clone();
+                            settings.auto_update_checks.set(target, *enabled);
+                            this.dispatch(UiAction::UpdateSettings(settings), cx);
+                        })),
+                ),
+            ),
+    )
+}
+
+impl MainView {
+    pub(crate) fn check_app_from_menu(&mut self, cx: &mut Context<Self>) {
+        if !unavailable(self, UpdateTarget::App)
+            && !self.is_pending(&[UpdateTarget::App.check_key()])
+        {
+            self.dispatch(UiAction::CheckUpdate(UpdateTarget::App), cx);
+        }
+    }
+
+    fn check_enabled(&self, target: UpdateTarget) -> bool {
+        self.state
+            .application_settings
+            .as_ref()
+            .is_some_and(|s| s.settings.auto_update_checks.enabled(target))
+    }
+
+    pub(crate) fn check_enabled_updates(&mut self, cx: &mut Context<Self>) {
+        for target in [UpdateTarget::App, UpdateTarget::Mihomo, UpdateTarget::Tap] {
+            if self.check_enabled(target)
+                && !unavailable(self, target)
+                && !self.is_pending(&[target.check_key()])
+                && let Some(id) = self.dispatch_sheet_request(UiAction::CheckUpdate(target), cx)
+            {
+                self.automatic_checks.insert(target, id);
+            }
+        }
+    }
+
+    pub(crate) fn update_check_finished(
+        &mut self,
+        target: UpdateTarget,
+        automatic: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.remove_notification1::<UpdateTarget>(target.name(), cx);
+        if automatic && !self.check_enabled(target) {
+            return;
+        }
+        let Some(checked) = self.state.update_checks.get(&target) else {
+            return;
+        };
+        let Some(status) = checked else {
+            if !automatic {
+                window.push_notification(
+                    Notification::info(tr(self.lang(), "updates.no_release"))
+                        .id1::<UpdateTarget>(target.name()),
+                    cx,
+                );
+            }
+            return;
+        };
+        if !status.update_available {
+            if !automatic {
+                window.push_notification(
+                    Notification::info(tr(self.lang(), "updates.up_to_date"))
+                        .id1::<UpdateTarget>(target.name()),
+                    cx,
+                );
+            }
+            return;
+        }
+        if !automatic && !window.has_active_dialog(cx) {
+            self.show_update(target, window, cx);
+            return;
+        }
+        let view = cx.weak_entity();
+        let text = i18n::fmt(
+            self.lang(),
+            "updates.available",
+            &[("name", target.name()), ("version", &status.latest_version)],
+        );
+        window.push_notification(
+            Notification::info(text)
+                .id1::<UpdateTarget>(target.name())
+                .autohide(false)
+                .on_click(move |_, window, cx| {
+                    let _ = view.update(cx, |this, cx| this.show_update(target, window, cx));
+                }),
+            cx,
+        );
+    }
+
+    fn install_reviewed(&mut self, target: UpdateTarget, expected: &str, cx: &mut Context<Self>) {
+        let Some(Some(status)) = self.state.update_checks.get(&target) else {
+            return;
+        };
+        if !unavailable(self, target)
+            && status.update_available
+            && status.latest_version == expected
+        {
+            self.dispatch_confirmed(target.install(expected.to_owned()), cx);
+        }
+    }
+
+    fn show_update(&self, target: UpdateTarget, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Some(status)) = self.state.update_checks.get(&target) else {
+            return;
+        };
+        if !status.update_available || unavailable(self, target) {
+            return;
+        }
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        window.remove_notification1::<UpdateTarget>(target.name(), cx);
+        let lang = self.lang();
+        let version = status.latest_version.clone();
+        let title = i18n::fmt(
+            lang,
+            "updates.available",
+            &[("name", target.name()), ("version", &version)],
+        );
+        let impact = tr(
+            lang,
+            match target {
+                UpdateTarget::App => "dialog.update_app.desc",
+                UpdateTarget::Mihomo => "updates.mihomo.impact",
+                UpdateTarget::Tap => "updates.tap.impact",
+            },
+        );
+        let notes: SharedString = status
+            .release_notes
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(tr(lang, "updates.no_notes"))
+            .to_owned()
+            .into();
+        let view = cx.entity();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let owner = view.clone();
+            let expected = version.clone();
+            dialog
+                .title(title.clone())
+                .width(px(488.))
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .min_w_0()
+                        .debug_selector(|| "update-release-notes".into())
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(impact),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(tr(lang, "updates.notes")),
+                        )
+                        .child(
+                            div()
+                                .id("release-notes-scroll")
+                                .max_h(px(240.))
+                                .overflow_y_scrollbar()
+                                .text_sm()
+                                .child(notes.clone()),
+                        ),
+                )
+                .footer(
+                    h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("cancel-update")
+                                .debug_selector(|| "cancel-update".into())
+                                .label(tr(lang, "common.cancel"))
+                                .outline()
+                                .cursor_pointer()
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("install-update")
+                                .debug_selector(|| "install-update".into())
+                                .label(tr(lang, "updates.install"))
+                                .primary()
+                                .cursor_pointer()
+                                .on_click(move |_, window, cx| {
+                                    owner.update(cx, |this, cx| {
+                                        this.install_reviewed(target, &expected, cx);
+                                    });
+                                    window.close_dialog(cx);
+                                }),
+                        ),
+                )
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{UiAction, UpdateTarget};
+    use crate::domain::{ApplicationSettings, CommandRisk, SettingsScope};
+
+    #[test]
+    fn update_preferences_are_independent_and_legacy_settings_default_to_off() {
+        let mut old = serde_json::to_value(ApplicationSettings::default()).unwrap();
+        old.as_object_mut().unwrap().remove("auto_update_checks");
+        let mut settings: ApplicationSettings = serde_json::from_value(old).unwrap();
+        assert_eq!(settings.auto_update_checks, Default::default());
+        for target in [UpdateTarget::App, UpdateTarget::Tap, UpdateTarget::Mihomo] {
+            assert!(!settings.auto_update_checks.enabled(target));
+            settings.auto_update_checks.set(target, true);
+            assert!(settings.auto_update_checks.enabled(target));
+            let saved = serde_json::to_vec(&settings).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<ApplicationSettings>(&saved).unwrap(),
+                settings
+            );
+            assert_eq!(
+                UiAction::CheckUpdate(target).requests()[0].risk(),
+                CommandRisk::ReadOnly
+            );
+            assert_eq!(
+                target.install("1.2.3".into()).requests()[0].risk(),
+                CommandRisk::PrivilegedWrite
+            );
+        }
+        settings.reset_scope(SettingsScope::System);
+        assert_eq!(settings.auto_update_checks, Default::default());
+    }
+}

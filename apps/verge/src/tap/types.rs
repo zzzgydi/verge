@@ -273,7 +273,7 @@ pub enum TapCommand {
     UpdateConfig { config: TapCaptureConfig },
     InstallCaCert,
     ExportCaCert { destination: String },
-    UpdateCore,
+    UpdateCore { version: String },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
