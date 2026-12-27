@@ -45,6 +45,9 @@ pub(super) fn render_row(view: &MainView, cx: &mut Context<MainView>) -> Setting
                 .justify_end()
                 .items_center()
                 .gap_3()
+                .when(view.state.system_proxy_switching(), |row| {
+                    row.child(crate::pages::components::proxy_switch_progress(cx))
+                })
                 .child(
                     Button::new("system-proxy-options")
                         .accessibility_label(tr(lang, "proxy.title"))
