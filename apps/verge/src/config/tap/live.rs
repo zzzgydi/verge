@@ -148,10 +148,26 @@ rules:
         thread::sleep(Duration::from_millis(25));
     }
     let proxy = format!("http://{address}");
+    // The fixture CA has no CRL or OCSP endpoint. Allow unknown revocation
+    // status only for this local Schannel probe, retaining --cacert and host checks.
+    let schannel = cfg!(windows) && {
+        let version = Command::new("curl")
+            .args(["--disable", "--version"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&version.stdout)
+            .lines()
+            .next()
+            .is_some_and(|line| line.split_whitespace().any(|word| word == "Schannel"))
+    };
     let curl = |host: &str| {
-        Command::new("curl")
+        let mut command = Command::new("curl");
+        command.arg("--disable");
+        if schannel {
+            command.arg("--ssl-revoke-best-effort");
+        }
+        command
             .args([
-                "--disable",
                 "--silent",
                 "--show-error",
                 "--fail",
