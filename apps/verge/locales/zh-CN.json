@@ -1788,16 +1788,16 @@
   "tun.alert.reason.managed_core_exited": "TUN 托管内核异常退出",
   "tun.alert.reason.state_verification_failed": "TUN 状态验证失败",
   "tun.alert.reason.unknown": "TUN 会话异常中断",
-  "tun.alert.summary": "原因：{reason}（已静默自动恢复 {attempts} 次均失败）。当前未启用 Kill Switch，系统流量可能已直接出站。",
+  "tun.alert.summary": "{reason}。已重试 {attempts} 次，仍未恢复。部分流量可能绕过代理直连。",
   "tun.alert.detail": "最近错误：{error}",
-  "tun.alert.suggestion.helper_disconnected": "操作建议：请前往「设置 → 网络」检查或修复特权 Helper 服务（macOS LaunchDaemon / Windows VergeHelper 服务），确认正常后重新开启 TUN。",
-  "tun.alert.suggestion.managed_core_exited": "操作建议：请检查当前配置与 DNS/TUN 设置、在日志页查看内核报错，或在「设置 → 网络」修复特权 Helper 后重新开启 TUN。",
-  "tun.alert.suggestion.state_verification_failed": "操作建议：请检查是否存在其他 VPN 或虚拟网卡冲突并核对 DNS 与 fake-ip 配置，然后重试开启 TUN 或修复特权 Helper。",
-  "tun.alert.suggestion.unknown": "操作建议：请查看日志并在「设置 → 网络」检查特权 Helper 状态，排除异常后重新开启 TUN。",
-  "tun.alert.action.copy_diagnostics": "复制脱敏诊断",
+  "tun.alert.suggestion.helper_disconnected": "在「设置 → 网络」检查或修复 Helper，然后重新开启 TUN。",
+  "tun.alert.suggestion.managed_core_exited": "请先查看内核日志，检查当前配置和 DNS 设置，然后重新开启 TUN。",
+  "tun.alert.suggestion.state_verification_failed": "检查其他 VPN 或虚拟网卡是否冲突，确认 DNS 和 Fake IP 设置后重试。",
+  "tun.alert.suggestion.unknown": "请在「设置 → 网络」检查 Helper 状态，查看日志后重试。",
+  "tun.alert.action.copy_diagnostics": "复制诊断信息",
   "tun.alert.action.retry": "重新开启 TUN",
   "tun.alert.action.open_settings": "网络设置",
   "tun.alert.action.dismiss": "关闭提示",
   "tun.alert.diagnostics_copied": "已复制脱敏后的 TUN 诊断信息",
-  "tun.alert.notification_body": "TUN 自动恢复失败（{reason}，已重试 {attempts} 次），流量可能已直连。请打开 Verge 查看操作建议与脱敏诊断。"
+  "tun.alert.notification_body": "{reason}。自动重试 {attempts} 次后仍未恢复，部分流量可能直连。打开 Verge 可查看原因并复制诊断信息。"
 }

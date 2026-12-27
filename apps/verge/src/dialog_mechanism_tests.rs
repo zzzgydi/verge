@@ -9468,7 +9468,7 @@ fn tun_failure_banner_persists_across_pages_copies_redacted_diagnostics_and_dism
     let en_summary = format_tun_alert_summary(Lang::En, &alert);
     assert!(zh_summary.contains("TUN 托管内核异常退出"));
     assert!(zh_summary.contains("3"));
-    assert!(zh_summary.contains("Kill Switch"));
+    assert!(zh_summary.contains("直连"));
     assert!(en_summary.contains("TUN-managed Mihomo core exited unexpectedly"));
     assert!(en_summary.contains("3"));
     assert!(en_summary.contains("direct"));

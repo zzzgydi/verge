@@ -52,6 +52,7 @@ pub(super) enum TunRecoveryPhase {
         attempt_index: usize,
         retry_at: Instant,
     },
+    Interrupted,
     InFlight {
         cancel: Arc<AtomicBool>,
     },
@@ -396,7 +397,11 @@ fn run_tun_recovery_attempt(
                     }
                     if engine.runtime.version().is_ok() {
                         match engine.runtime.verify_tun(&lease.device) {
-                            Ok(()) => break,
+                            Ok(()) => match engine.supervisor.health(Duration::from_millis(250)) {
+                                Ok(_) => break,
+                                Err(err) if err.code == ErrorCode::Conflict => return Err(err),
+                                Err(err) => last_tun_error = Some(err),
+                            },
                             Err(err) => last_tun_error = Some(err),
                         }
                     }
@@ -552,6 +557,14 @@ impl Backend {
             self.tun_recovery.as_ref().map(|r| &r.phase),
             Some(TunRecoveryPhase::InFlight { .. })
         )
+    }
+
+    pub(super) fn interrupt_tun_attempt(&self) {
+        if let Some(TunRecoveryPhase::InFlight { cancel }) =
+            self.tun_recovery.as_ref().map(|r| &r.phase)
+        {
+            cancel.store(true, Ordering::SeqCst);
+        }
     }
 
     /// Cancels any scheduled or in-flight automatic TUN recovery so explicit
@@ -920,7 +933,17 @@ impl Backend {
             self.engine = Some(engine);
         }
 
-        let stale = self.quit_requested
+        let interrupted = self.tun_recovery.as_mut().is_some_and(|active| {
+            if active.generation == completion.generation
+                && let TunRecoveryPhase::InFlight { cancel } = &active.phase
+                && cancel.load(Ordering::SeqCst)
+            {
+                active.phase = TunRecoveryPhase::Interrupted;
+                return true;
+            }
+            false
+        });
+        let stale = interrupted || self.quit_requested
             || self.restart_requested
             || self
                 .tun_recovery
@@ -1048,7 +1071,7 @@ impl Backend {
         self.log_app(
             "error",
             format!(
-                "TUN 自动恢复在 {} 次重试后失败（{}），已回退为普通模式，流量可能直连: {}",
+                "TUN 自动恢复在 {} 次重试后失败（{}），流量可能直连: {}",
                 alert.attempts,
                 alert.reason.as_str(),
                 alert.last_error
@@ -1075,7 +1098,7 @@ impl Backend {
             core.health()?;
             if let Some(mut baseline) = baseline {
                 baseline.network.tun_enabled = false;
-                let _ = restore_selections(engine, &baseline);
+                restore_selections(engine, &baseline)?;
             }
         }
         Ok(())
@@ -1125,24 +1148,7 @@ impl Backend {
             None => "restored_non_tun".to_owned(),
             Some(err) => format!("failed({err})"),
         };
-        let recent_logs: Vec<String> = self
-            .recent_logs
-            .iter()
-            .rev()
-            .filter(|entry| matches!(entry.level.as_str(), "error" | "warning"))
-            .take(8)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .map(|entry| {
-                format!(
-                    "  - [{}] {}",
-                    entry.level,
-                    truncate_chars(&sanitize_single_line(&self.redact_tun_text(&entry.payload)), 200)
-                )
-            })
-            .collect();
-
+        // Unrelated log entries may contain browsing history or private profile names.
         let suggestion_en = crate::i18n::tr(crate::i18n::Lang::En, active.reason.suggestion_key());
         let suggestion_zh =
             crate::i18n::tr(crate::i18n::Lang::ZhCn, active.reason.suggestion_key());
@@ -1152,7 +1158,7 @@ impl Backend {
             .collect::<Vec<_>>()
             .join(", ");
 
-        let mut diagnostics = format!(
+        let diagnostics = format!(
             concat!(
                 "Verge TUN Recovery Failure Diagnostics (Redacted)\n",
                 "app_version: {app_version}\n",
@@ -1184,14 +1190,6 @@ impl Backend {
             suggestion_en = suggestion_en,
             suggestion_zh = suggestion_zh,
         );
-        if !recent_logs.is_empty() {
-            diagnostics.push_str("recent_logs:\n");
-            for line in recent_logs {
-                diagnostics.push_str(&line);
-                diagnostics.push('\n');
-            }
-        }
-
         TunFailureAlert {
             id: self.tun_alert_seq,
             reason: active.reason,
@@ -1575,7 +1573,7 @@ impl Backend {
         restarted
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn stop_tun_after_failure(&mut self) -> Result<(), AppError> {
         self.cancel_tun_recovery();
         self.optimization.invalidate();
@@ -2280,6 +2278,29 @@ mod tests {
             let _ = fs::remove_file(&backend.config.helper_socket);
             let _ = fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn interrupt_keeps_engine_handoff_pending_until_the_worker_returns() {
+        let (mut backend, dir) = super::super::tests::test_backend("tun-handoff");
+        let now = Instant::now();
+        backend.begin_tun_recovery(TunFailureReason::HelperDisconnected, "disconnected".into(), now);
+        let (generation, attempt_index, cancel) = simulate_in_flight_attempt(&mut backend);
+        backend.interrupt_tun_attempt();
+        assert!(cancel.load(Ordering::SeqCst));
+        assert!(backend.tun_recovery_in_flight());
+        let outcome = backend.finish_tun_recovery_attempt(TunRecoveryCompletion {
+            generation,
+            attempt_index,
+            engine: None,
+            result: Err(check_cancelled(&cancel).unwrap_err()),
+        }, now);
+        assert!(matches!(outcome, TunRecoveryOutcome::None));
+        assert!(!backend.tun_recovery_in_flight());
+        assert_eq!(backend.poll_at(now + Duration::from_secs(60)).unwrap(), TunPollAction::None);
+        assert!(backend.tun_failure_alert.is_none());
+        backend.cancel_tun_recovery();
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

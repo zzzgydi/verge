@@ -3467,8 +3467,15 @@ fn run_daemon_backend(
             continue;
         }
         if backend.tun_recovery_in_flight() {
-            if tun::cancels_in_flight_recovery(&event) {
-                backend.cancel_tun_recovery();
+            if tun::cancels_in_flight_recovery(&event)
+                && !matches!(&event, DaemonEvent::Ipc(IpcServerEvent::Request { conn_id, .. })
+                    if backend.agent_connections.contains(conn_id))
+            {
+                // The worker still owns the engine. Return it before handling the
+                // user's stop request, even if a lease was acquired concurrently.
+                backend.interrupt_tun_attempt();
+                deferred.push_front(event);
+                continue;
             }
             if tun::deferred_while_in_flight(&event) {
                 if !matches!(event, DaemonEvent::PollTick)
