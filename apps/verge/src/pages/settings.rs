@@ -18,7 +18,7 @@ use gpui_kit::component::{
     StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, NumberInput},
+    input::Input,
     notification::Notification,
     scroll::ScrollableElement as _,
     switch::Switch,
@@ -702,22 +702,6 @@ fn build_general_section(
                             ))
                         },
                     )),
-                ),
-        )
-        .row(
-            field()
-                .label(tr(lang, "settings.log_limit"))
-                .description(tr(lang, "settings.log_limit.desc"))
-                .keywords(&["log", "buffer", "limit", "日志"])
-                .child(
-                    h_flex()
-                        .w(px(148.))
-                        .flex_shrink_0()
-                        .debug_selector(|| "settings-log-limit".into())
-                        .child(gpui_kit::Styled::h(
-                            NumberInput::new(&view.log_limit).small(),
-                            px(metrics::TOOLBAR_CONTROL_HEIGHT),
-                        )),
                 ),
         )
         .row(
