@@ -275,15 +275,51 @@ impl MacHelperClient {
 
     /// 请 root helper 在单次 SCPreferences 事务中原子写入系统代理配置。
     pub fn apply_system_proxy(&self, services: &[SystemProxyServicePatch]) -> Result<(), AppError> {
+        self.request_proxy_write(services)
+            .map_err(|(_, error)| error)
+    }
+
+    // Only the fixed reason is safe to log. Helper messages can include network details.
+    fn request_proxy_write(
+        &self,
+        services: &[SystemProxyServicePatch],
+    ) -> Result<(), (&'static str, AppError)> {
         match self.exchange(&HelperRequest::ApplySystemProxy {
             services: services.to_vec(),
         }) {
             Ok(HelperResponse::SystemProxyApplied) => Ok(()),
-            Ok(HelperResponse::Error { code, message }) => Err(helper_call_error(&code, &message)),
-            Ok(response) => Err(platform_error(format!(
-                "unexpected helper response: {response:?}"
-            ))),
-            Err(error) => Err(platform_io_error(error)),
+            Ok(HelperResponse::Error { code, message }) => {
+                let reason = match code.as_str() {
+                    "request_timeout" => "helper_lock_timeout",
+                    "unauthorized_peer" => "permission_denied",
+                    "system_proxy_unsupported" | "protocol_mismatch" => "unsupported",
+                    "invalid_proxy_config" => "invalid_config",
+                    _ => "helper_error",
+                };
+                Err((reason, helper_call_error(&code, &message)))
+            }
+            Ok(_) => Err((
+                "unexpected_reply",
+                platform_error("unexpected helper response"),
+            )),
+            Err(error) => {
+                let reason = match error.kind() {
+                    io::ErrorKind::NotFound => "not_installed",
+                    io::ErrorKind::ConnectionRefused => "unreachable",
+                    io::ErrorKind::PermissionDenied => "permission_denied",
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+                        return Err((
+                            "reply_timeout",
+                            AppError::new(
+                                ErrorCode::RequestTimeout,
+                                "System proxy helper timed out; recovery snapshot retained",
+                            ),
+                        ));
+                    }
+                    _ => "transport_error",
+                };
+                Err((reason, platform_io_error(error)))
+            }
         }
     }
 
@@ -1038,7 +1074,7 @@ pub struct MacSystemProxy<R> {
     read_only: bool,
     recovery_path: PathBuf,
     native_snapshot: bool,
-    helper_socket: Option<PathBuf>,
+    helper: Option<MacHelperClient>,
 }
 
 #[cfg(target_os = "macos")]
@@ -1054,11 +1090,7 @@ impl MacSystemProxy<SystemProxyRunner> {
         recovery_path: impl Into<PathBuf>,
         helper_socket: impl Into<PathBuf>,
     ) -> Self {
-        Self {
-            native_snapshot: true,
-            helper_socket: Some(helper_socket.into()),
-            ..Self::new(SystemProxyRunner, recovery_path)
-        }
+        Self::system(recovery_path).with_helper(helper_socket)
     }
 }
 
@@ -1070,12 +1102,15 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
             recovery_path: recovery_path.into(),
             read_only: false,
             native_snapshot: false,
-            helper_socket: None,
+            helper: None,
         }
     }
 
     pub fn with_helper(mut self, helper_socket: impl Into<PathBuf>) -> Self {
-        self.helper_socket = Some(helper_socket.into());
+        // Leave room for commit, apply and reply after the shared lock budget.
+        let timeout =
+            verge_helper_protocol::SYSTEM_PROXY_LOCK_BUDGET + std::time::Duration::from_secs(2);
+        self.helper = Some(MacHelperClient::new(helper_socket).with_timeout(timeout));
         self
     }
 
@@ -1188,10 +1223,9 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
         }
         // A proxy may have been enabled outside Verge. Turning it off must also work
         // without a Verge recovery file. The master switch includes SOCKS and PAC.
-        let helper_socket = self.helper_socket.clone();
         let (_, mut state) = self.apply_change_checked(
             services,
-            |previous| {
+            |proxy, previous| {
                 let patches: Vec<_> = previous
                     .services
                     .iter()
@@ -1210,7 +1244,7 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
                         service_patch(&next)
                     })
                     .collect();
-                try_helper_apply(helper_socket.as_deref(), &patches)
+                proxy.try_helper_apply(&patches)
             },
             |proxy, current| {
                 for (protocol, old) in [
@@ -1299,16 +1333,15 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
         if let SystemProxyTarget::Pac { url } = target {
             validate_argument("PAC URL", url)?;
         }
-        let helper_socket = self.helper_socket.clone();
         self.apply_change_checked(
             services,
-            |previous| {
+            |proxy, previous| {
                 let patches: Vec<_> = previous
                     .services
                     .iter()
                     .filter_map(|current| target_service_patch(current, target))
                     .collect();
-                try_helper_apply(helper_socket.as_deref(), &patches)
+                proxy.try_helper_apply(&patches)
             },
             |proxy, current| match target {
                 SystemProxyTarget::Manual { endpoint, bypass } => {
@@ -1383,7 +1416,7 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
     ) -> Result<SystemProxyState, AppError> {
         self.apply_change_checked(
             services,
-            |_| false,
+            |_, _| Ok(ProxyWrite::Networksetup("port_remap")),
             |proxy, current| apply(proxy, &current.service),
             |_| Ok(()),
         )
@@ -1393,7 +1426,7 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
     fn apply_change_checked(
         &mut self,
         services: &[String],
-        mut try_batch: impl FnMut(&SystemProxyState) -> bool,
+        try_batch: impl FnOnce(&Self, &SystemProxyState) -> Result<ProxyWrite, AppError>,
         mut apply: impl FnMut(&mut Self, &SystemProxyServiceState) -> Result<(), AppError>,
         verify: impl FnOnce(&SystemProxyState) -> Result<(), AppError>,
     ) -> Result<(SystemProxyState, SystemProxyState), AppError> {
@@ -1426,14 +1459,21 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
                 replaced_record = Some(before);
             }
         }
+        // A missing reply does not cancel the Helper. Keep the recovery record and
+        // return before either the fallback or rollback can race a late commit.
+        let started = std::time::Instant::now();
+        let method = self.try_batch_logged("write", started, try_batch(self, &previous))?;
         let result = (|| {
-            let started = std::time::Instant::now();
-            if !try_batch(&previous) {
-                for current in &previous.services {
-                    apply(self, current)?;
-                }
-            }
-            self.log_proxy_phase("write", started);
+            let write = if matches!(method, ProxyWrite::Networksetup(_)) {
+                previous
+                    .services
+                    .iter()
+                    .try_for_each(|current| apply(self, current))
+            } else {
+                Ok(())
+            };
+            self.log_proxy_write("write", started, method, write.is_ok());
+            write?;
             let started = std::time::Instant::now();
             let state = self.state(services)?;
             verify(&state)?;
@@ -1467,6 +1507,53 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
             auto_proxy: self.get_auto_proxy(service)?,
             bypass: self.get_bypass(service)?,
         })
+    }
+
+    fn try_helper_apply(
+        &self,
+        patches: &[SystemProxyServicePatch],
+    ) -> Result<ProxyWrite, AppError> {
+        if patches.is_empty() {
+            return Ok(ProxyWrite::Unchanged);
+        }
+        let Some(helper) = &self.helper else {
+            return Ok(ProxyWrite::Networksetup("not_configured"));
+        };
+        match helper.request_proxy_write(patches) {
+            Ok(()) => Ok(ProxyWrite::Helper),
+            Err((_, error)) if error.code == ErrorCode::RequestTimeout => Err(error),
+            Err((reason, _)) => Ok(ProxyWrite::Networksetup(reason)),
+        }
+    }
+
+    fn try_batch_logged(
+        &self,
+        phase: &str,
+        started: std::time::Instant,
+        result: Result<ProxyWrite, AppError>,
+    ) -> Result<ProxyWrite, AppError> {
+        result.inspect_err(|_| self.log_proxy_write(phase, started, ProxyWrite::Helper, false))
+    }
+
+    fn log_proxy_write(
+        &self,
+        phase: &str,
+        started: std::time::Instant,
+        method: ProxyWrite,
+        success: bool,
+    ) {
+        if self.native_snapshot {
+            let (backend, reason) = match method {
+                ProxyWrite::Unchanged => ("unchanged", "none"),
+                ProxyWrite::Helper if success => ("helper", "none"),
+                ProxyWrite::Helper => ("helper", "reply_timeout"),
+                ProxyWrite::Networksetup(reason) => ("networksetup", reason),
+            };
+            eprintln!(
+                "[verge] [info] System proxy phase={phase}, elapsed_ms={}, backend={backend}, reason={reason}, success={success}",
+                started.elapsed().as_millis()
+            );
+        }
     }
 
     fn log_proxy_phase(&self, phase: &str, started: std::time::Instant) {
@@ -1587,7 +1674,9 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
             })
             .map(service_patch)
             .collect();
-        if !try_helper_apply(self.helper_socket.as_deref(), &patches) {
+        let method =
+            self.try_batch_logged("restore_write", started, self.try_helper_apply(&patches))?;
+        if matches!(method, ProxyWrite::Networksetup(_)) {
             for state in states {
                 let old =
                     current.and_then(|s| s.services.iter().find(|s| s.service == state.service));
@@ -1634,7 +1723,7 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
                 }
             }
         }
-        self.log_proxy_phase("restore_write", started);
+        self.log_proxy_write("restore_write", started, method, errors.is_empty());
         if !errors.is_empty() {
             return Err(platform_error(format!(
                 "system proxy recovery was incomplete: {}",
@@ -2024,16 +2113,10 @@ fn target_service_patch(
 }
 
 #[cfg(target_os = "macos")]
-fn try_helper_apply(helper_socket: Option<&Path>, patches: &[SystemProxyServicePatch]) -> bool {
-    if patches.is_empty() {
-        return true;
-    }
-    let Some(socket) = helper_socket else {
-        return false;
-    };
-    MacHelperClient::new(socket)
-        .apply_system_proxy(patches)
-        .is_ok()
+enum ProxyWrite {
+    Unchanged,
+    Helper,
+    Networksetup(&'static str),
 }
 
 fn remove_recovery(path: &Path) -> Result<(), AppError> {

@@ -437,6 +437,83 @@ fn external_disable_verifies_switches_without_a_second_post_read() {
 }
 
 #[test]
+fn helper_reply_timeout_preserves_recovery_without_fallback_or_rollback() {
+    use std::{os::unix::net::UnixListener, time::Duration};
+    let (_dir, mut proxy, services, target) = fixture(7897, false);
+    let path = std::env::temp_dir().join(format!("v-timeout-{}.sock", std::process::id()));
+    let listener = UnixListener::bind(&path).unwrap();
+    proxy = proxy.with_helper(&path);
+    let client = proxy.helper.as_mut().unwrap();
+    assert!(client.timeout > verge_helper_protocol::SYSTEM_PROXY_LOCK_BUDGET);
+    client.timeout = Duration::from_millis(60);
+
+    // Leave the request in the socket queue so there is no reply by the deadline.
+    let error = proxy.configure(&services[..1], &target).unwrap_err();
+    assert_eq!(error.code, ErrorCode::RequestTimeout);
+    assert_eq!(proxy.runner.writes, 0);
+    assert!(proxy.recovery_pending());
+    let record = fs::read(&proxy.recovery_path).unwrap();
+    let _first = listener.accept().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+
+    // Simulate the late commit. A subsequent restore can time out in the same way.
+    let current = &mut proxy.runner.services[0];
+    current.web.enabled = true;
+    current.secure_web.enabled = true;
+    current.socks.enabled = true;
+    let error = proxy.disable(&services[..1]).unwrap_err();
+    assert_eq!(error.code, ErrorCode::RequestTimeout);
+    assert_eq!(fs::read(&proxy.recovery_path).unwrap(), record);
+    assert_eq!(proxy.runner.writes, 0);
+    let _second = listener.accept().unwrap();
+    fs::remove_file(&path).unwrap();
+
+    // A missing socket is safe to fall back from, including on recovery.
+    let patches = [service_patch(&proxy.runner.services[0])];
+    assert!(matches!(
+        proxy.try_helper_apply(&patches).unwrap(),
+        ProxyWrite::Networksetup("not_installed")
+    ));
+    assert!(!proxy.disable(&services[..1]).unwrap().unified_enabled());
+    assert_eq!(proxy.runner.writes, 3);
+    assert!(!proxy.recovery_pending());
+}
+
+#[test]
+fn explicit_helper_lock_timeout_allows_verified_networksetup_fallback() {
+    use std::os::unix::net::UnixListener;
+    let (_dir, proxy, services, target) = fixture(7897, false);
+    let path = std::env::temp_dir().join(format!("v-busy-{}.sock", std::process::id()));
+    let listener = UnixListener::bind(&path).unwrap();
+    let mut proxy = proxy.with_helper(&path);
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<HelperRequest>(&line).unwrap(),
+            HelperRequest::ApplySystemProxy { .. }
+        ));
+        let response = HelperResponse::Error {
+            code: "request_timeout".into(),
+            message: "test lock unavailable".into(),
+        };
+        serde_json::to_writer(&mut stream, &response).unwrap();
+        stream.write_all(b"\n").unwrap();
+    });
+    let state = proxy.configure(&services[..1], &target).unwrap();
+    server.join().unwrap();
+    fs::remove_file(&path).unwrap();
+    assert!(target.matches(&state));
+    assert_eq!(proxy.runner.writes, 3);
+    assert!(proxy.recovery_pending());
+}
+
+#[test]
 fn helper_fast_path_replaces_all_networksetup_writes_with_single_ipc_batch() {
     use std::{
         io::{BufRead, BufReader, Write},

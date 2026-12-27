@@ -319,7 +319,8 @@ impl Backend {
             self.settings.update(settings.clone())
         })();
         if let Err(mut error) = result {
-            if let Some(snapshot) = snapshot
+            if error.code != ErrorCode::RequestTimeout
+                && let Some(snapshot) = snapshot
                 && let Err(rollback) = self.system_proxy.restore_snapshot(&snapshot)
             {
                 error
@@ -420,6 +421,10 @@ pub(super) fn save_proxy_preferences<P: crate::platform::SystemProxyPlatform>(
         Ok(())
     })();
     if let Err(error) = result {
+        // A timed-out proxy request may still commit. No settings were saved yet.
+        if error.code == ErrorCode::RequestTimeout {
+            return Err(PreferenceFailure::Rejected(error));
+        }
         // Attempt both recoveries even when one fails. Existing recovery records stay intact.
         let disk = if store.get() != &previous {
             store.update(previous.clone())
@@ -517,6 +522,9 @@ fn synchronize_owned_proxy_with<P: crate::platform::SystemProxyPlatform>(
         // Do not write a conflicting port or keep guarding an obsolete one; restore
         // the user's pre-Verge system proxy settings instead.
         session.target = None;
+        if error.code == ErrorCode::RequestTimeout {
+            return Err(error);
+        }
         if let Err(restore) = proxy.disable() {
             error
                 .message
@@ -583,7 +591,7 @@ mod tests {
         fail_disable: bool,
         fail_restore: bool,
         ignore_configure: bool,
-        fail_after_configure: bool,
+        fail_after_configure: Option<ErrorCode>,
         sabotage_settings: Option<PathBuf>,
     }
     struct TestProxy(Arc<Mutex<FakeProxy>>);
@@ -630,11 +638,8 @@ mod tests {
                 fs::rename(path, path.with_extension("saved-test")).unwrap();
                 fs::create_dir(path).unwrap();
             }
-            if p.fail_after_configure {
-                return Err(AppError::new(
-                    ErrorCode::PlatformFailed,
-                    "partial configure failure",
-                ));
+            if let Some(code) = p.fail_after_configure {
+                return Err(AppError::new(code, "partial configure failure"));
             }
             Ok(p.current.clone())
         }
@@ -698,13 +703,36 @@ mod tests {
             fail_disable: false,
             fail_restore: false,
             ignore_configure: false,
-            fail_after_configure: false,
+            fail_after_configure: None,
             sabotage_settings: None,
         }));
         (
             PlatformSystemProxy::new(TestProxy(state.clone()), vec!["Wi-Fi".into()]).unwrap(),
             state,
         )
+    }
+
+    #[test]
+    fn unconfirmed_proxy_write_skips_preferences_rollback_and_preserves_recovery() {
+        let dir = crate::config::tests::TestDir::new("proxy-preferences-timeout");
+        let mut settings = FileSettingsStore::open(&dir.0).unwrap();
+        let (mut proxy, state) = fake_proxy();
+        let target = SystemProxyTarget::Manual {
+            endpoint: crate::domain::ProxyEndpoint::new("127.0.0.1", 8080).unwrap(),
+            bypass: vec![],
+        };
+        let previous = settings.get().clone();
+        let mut next = (*previous.system_proxy).clone();
+        next.guard_enabled = true;
+        state.lock().unwrap().fail_after_configure = Some(ErrorCode::RequestTimeout);
+        let result =
+            save_proxy_preferences(&mut proxy, &mut settings, &next, Some(&target), &dir.0);
+        assert!(
+            matches!(result, Err(PreferenceFailure::Rejected(e)) if e.code == ErrorCode::RequestTimeout)
+        );
+        assert!(target.matches(&proxy.state().unwrap()));
+        assert!(proxy.recovery_pending());
+        assert_eq!(settings.get(), &previous);
     }
 
     #[test]
@@ -750,13 +778,13 @@ mod tests {
         assert_eq!(proxy.state().unwrap(), previous_state);
         assert_eq!(settings.get(), &previous_settings);
         state.lock().unwrap().ignore_configure = false;
-        state.lock().unwrap().fail_after_configure = true;
+        state.lock().unwrap().fail_after_configure = Some(ErrorCode::PlatformFailed);
         assert!(matches!(
             save_proxy_preferences(&mut proxy, &mut settings, &next, Some(&target), &dir.0),
             Err(PreferenceFailure::Restored(_))
         ));
         assert_eq!(proxy.state().unwrap(), previous_state);
-        state.lock().unwrap().fail_after_configure = false;
+        state.lock().unwrap().fail_after_configure = None;
         state.lock().unwrap().sabotage_settings = Some(dir.0.join("settings.json"));
         assert!(matches!(
             save_proxy_preferences(&mut proxy, &mut settings, &next, Some(&target), &dir.0),

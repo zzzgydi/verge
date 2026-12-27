@@ -43,10 +43,12 @@ impl Drop for LockGuard {
     }
 }
 
-const SC_PREFERENCES_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const SC_PREFERENCES_LOCK_POLL: Duration = Duration::from_millis(25);
 
-pub(super) fn apply(services: &[SystemProxyServicePatch]) -> Result<(), HelperFailure> {
+pub(super) fn apply(
+    services: &[SystemProxyServicePatch],
+    deadline: Instant,
+) -> Result<(), HelperFailure> {
     if unsafe { libc::geteuid() } != 0 {
         return Err(HelperFailure::new(
             "system_proxy_unsupported",
@@ -75,20 +77,20 @@ pub(super) fn apply(services: &[SystemProxyServicePatch]) -> Result<(), HelperFa
         ));
     }
     let prefs = PrefsGuard(raw_prefs);
-    let lock_deadline = Instant::now() + SC_PREFERENCES_LOCK_TIMEOUT;
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(HelperFailure::new(
+                "request_timeout",
+                "Timed out waiting to lock network preferences",
+            ));
+        }
         // SAFETY: wait=0 attempts non-blocking exclusive acquisition so a stuck peer
         // cannot hold the helper's global backend mutex indefinitely.
         if unsafe { SCPreferencesLock(prefs.0, 0) } != 0 {
             break;
         }
-        if Instant::now() >= lock_deadline {
-            return Err(HelperFailure::new(
-                "system_proxy_failed",
-                "Timed out waiting to lock network preferences",
-            ));
-        }
-        std::thread::sleep(SC_PREFERENCES_LOCK_POLL);
+        std::thread::sleep(SC_PREFERENCES_LOCK_POLL.min(remaining));
     }
     let _lock = LockGuard(prefs.0);
     // SAFETY: SCNetworkServiceCopyAll returns a +1 CFArray of SCNetworkServiceRef.
@@ -180,6 +182,13 @@ pub(super) fn apply(services: &[SystemProxyServicePatch]) -> Result<(), HelperFa
                 ),
             ));
         }
+    }
+    // Do not start a late commit after a contended lock consumed the budget.
+    if Instant::now() >= deadline {
+        return Err(HelperFailure::new(
+            "request_timeout",
+            "System proxy deadline expired before commit",
+        ));
     }
     if unsafe { SCPreferencesCommitChanges(prefs.0) } == 0 {
         return Err(HelperFailure::new(

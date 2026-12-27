@@ -178,6 +178,7 @@ pub trait TunBackend: Send {
     fn apply_system_proxy(
         &mut self,
         _services: &[SystemProxyServicePatch],
+        _deadline: Instant,
     ) -> Result<(), HelperFailure> {
         Err(HelperFailure::new(
             "system_proxy_unsupported",
@@ -322,7 +323,12 @@ fn serve_connection_with_timeouts(
     if let HelperRequest::LeaseTun { ipv6 } = request {
         return lease::serve_with_timeout(stream, tun, ipv6, operation_timeout);
     }
-    let response = handle_request(request, tun, operation_deadline);
+    let deadline = if matches!(request, HelperRequest::ApplySystemProxy { .. }) {
+        operation_deadline.min(started + verge_helper_protocol::SYSTEM_PROXY_LOCK_BUDGET)
+    } else {
+        operation_deadline
+    };
+    let response = handle_request(request, tun, deadline);
     write_response(&mut stream, &response)
 }
 
@@ -377,8 +383,9 @@ fn handle_request(
         HelperRequest::ApplySystemProxy { services } => {
             match validate_proxy_patches(&services)
                 .map_err(|message| HelperFailure::new("invalid_proxy_config", message))
-                .and_then(|()| try_lock_tun_until(tun, deadline)?.apply_system_proxy(&services))
-            {
+                .and_then(|()| {
+                    try_lock_tun_until(tun, deadline)?.apply_system_proxy(&services, deadline)
+                }) {
                 Ok(()) => HelperResponse::SystemProxyApplied,
                 Err(failure) => failure_response(failure),
             }
@@ -904,14 +911,15 @@ impl TunBackend for MacTun {
     fn apply_system_proxy(
         &mut self,
         services: &[SystemProxyServicePatch],
+        deadline: Instant,
     ) -> Result<(), HelperFailure> {
         #[cfg(target_os = "macos")]
         {
-            proxy::apply(services)
+            proxy::apply(services, deadline)
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = services;
+            let _ = (services, deadline);
             Err(HelperFailure::new("system_proxy_unsupported", "macOS only"))
         }
     }
@@ -1495,7 +1503,12 @@ mod tests {
         fn apply_system_proxy(
             &mut self,
             services: &[SystemProxyServicePatch],
+            deadline: Instant,
         ) -> Result<(), HelperFailure> {
+            assert!(
+                deadline.saturating_duration_since(Instant::now())
+                    <= verge_helper_protocol::SYSTEM_PROXY_LOCK_BUDGET
+            );
             self.calls
                 .lock()
                 .unwrap()

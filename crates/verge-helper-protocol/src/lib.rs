@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u32 = 2;
 pub const MAX_REQUEST_BYTES: u64 = 16 * 1024;
+/// Total wait for the Helper backend and macOS network preferences locks.
+pub const SYSTEM_PROXY_LOCK_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 pub const WINDOWS_HELPER_PIPE_NAME: &str = r"\\.\pipe\verge-helper-v2";
 pub const WINDOWS_HELPER_SERVICE_NAME: &str = "VergeHelper";
 
