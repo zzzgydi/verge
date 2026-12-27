@@ -167,7 +167,7 @@ pub fn run_status(client: &mut DaemonClient) -> Result<StatusOutput, AppError> {
         Err(err)
             if matches!(
                 err.code,
-                ErrorCode::CoreUnavailable | ErrorCode::CoreRejectedConfig
+                ErrorCode::CoreUnavailable | ErrorCode::CoreRejectedConfig | ErrorCode::Conflict
             ) =>
         {
             core_error = Some(err.message);
@@ -183,7 +183,7 @@ pub fn run_status(client: &mut DaemonClient) -> Result<StatusOutput, AppError> {
         Err(err)
             if matches!(
                 err.code,
-                ErrorCode::CoreUnavailable | ErrorCode::CoreRejectedConfig
+                ErrorCode::CoreUnavailable | ErrorCode::CoreRejectedConfig | ErrorCode::Conflict
             ) =>
         {
             if core_error.is_none() {
@@ -201,7 +201,7 @@ pub fn run_status(client: &mut DaemonClient) -> Result<StatusOutput, AppError> {
         Err(err)
             if matches!(
                 err.code,
-                ErrorCode::CoreUnavailable | ErrorCode::CoreRejectedConfig
+                ErrorCode::CoreUnavailable | ErrorCode::CoreRejectedConfig | ErrorCode::Conflict
             ) =>
         {
             if core_error.is_none() {
