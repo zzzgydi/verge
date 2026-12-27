@@ -19,7 +19,7 @@ Verge.app
           +-- Local IPC (<data_dir>/daemon.sock: 0600 Unix socket on macOS/Linux; loopback TCP + per-session token on Windows)
           +-- Local Streamable HTTP MCP server (127.0.0.1:31415/mcp, opt-in)
           +-- Mihomo sidecar (verge-mihomo, SHA-256 verified)
-          +-- Optional MitM capture sidecar (verge-tapd, managed on demand when provided)
+          +-- Bundled MitM capture sidecar (verge-tapd, started on demand)
           +-- Privileged helper (verge-helper, protocol v2, macOS) for TUN
 ```
 
@@ -38,7 +38,7 @@ The GUI communicates exclusively through typed IPC requests over `<data_dir>/dae
 | `assets/icons` | Application, site brand, and menu bar icons |
 | `assets/branding` | Brand artwork |
 | `assets/mihomo/manifest.json` | Pinned Mihomo release metadata (`verge-mihomo`) and SHA-256 checksums across macOS, Linux, and Windows |
-| `assets/tap/manifest.json` | Optional `verge-tapd` release metadata for multi-platform bundling and in-app core updates (currently `unreleased` until the first `verge-tap` release is pinned) |
+| `assets/tap/manifest.json` | Pinned `verge-tapd` build inputs with per-target archive and executable SHA-256 digests |
 | `skills/verge-mcp/SKILL.md` | Agent Skill for MCP-compatible AI assistants |
 
 Additional UI & framework docs:
@@ -81,9 +81,9 @@ TUN mode is managed via the narrowly scoped privileged helper `verge-helper` (pr
 
 ---
 
-## Optional MitM Capture Sidecar (`verge-tapd`)
+## MitM Capture Sidecar (`verge-tapd`)
 
-Verge integrates the standalone Go capture engine `verge-tapd` as an optional, on-demand sidecar. Until `assets/tap/manifest.json` pins a published `verge-tap` release, builds skip bundling `verge-tapd` unless a local binary is supplied (e.g., via `VERGE_TAPD_PATH` or the local cache):
+Verge packages the standalone Go capture engine `verge-tapd` and starts it on demand. Ordinary proxying only needs Mihomo. Build scripts verify the archive and extracted executable against `assets/tap/manifest.json` before packaging. The Verge Tap desktop app is not required.
 
 - **Loop-Safe Routing**: During the `System Inject` stage, Verge injects a temporary loopback return listener (`verge-tap-return`). In **Mihomo Loopback** mode (default), capture rules exclude traffic arriving on `verge-tap-return` (`NOT,((IN-NAME,verge-tap-return))`) so decrypted traffic returns through normal Mihomo proxy routing without looping. In **Direct** mode, Verge prepends `IN-NAME,verge-tap-return,DIRECT` so decrypted traffic exits directly.
 - **Atomic Start & Clear**: With `clear_on_start` enabled (default), `verge-tapd` starts paused and clears previous flows only after Mihomo reloads cleanly, rolling back on failure without losing prior history.

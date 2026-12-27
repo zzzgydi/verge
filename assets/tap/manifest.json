@@ -1,37 +1,37 @@
 {
   "schema_version": 1,
-  "version": "unreleased",
-  "release_url": "https://github.com/zzzgydi/verge-tap/releases",
+  "version": "0.1.0",
+  "release_url": "https://github.com/zzzgydi/verge-tap/releases/tag/v0.1.0",
   "targets": {
     "aarch64-apple-darwin": {
-      "asset": "",
-      "download_url": "",
-      "archive_sha256": "",
-      "executable_sha256": ""
+      "asset": "verge-tapd-0.1.0-darwin-arm64.tar.gz",
+      "download_url": "https://github.com/zzzgydi/verge-tap/releases/download/v0.1.0/verge-tapd-0.1.0-darwin-arm64.tar.gz",
+      "archive_sha256": "3fc35117f1e3e6a056bb3467b2f13437b3714fdb3b5e8fc4f85342d6a37979fe",
+      "executable_sha256": "1a5f67d650a6bee40a40ed1768548be872636bdf2fc6edacaddb53ff12db93f4"
     },
     "x86_64-unknown-linux-gnu": {
-      "asset": "",
-      "download_url": "",
-      "archive_sha256": "",
-      "executable_sha256": ""
+      "asset": "verge-tapd-0.1.0-linux-amd64.tar.gz",
+      "download_url": "https://github.com/zzzgydi/verge-tap/releases/download/v0.1.0/verge-tapd-0.1.0-linux-amd64.tar.gz",
+      "archive_sha256": "680654dc1cd10b2366547337f3af3ba50e98ae567714b2fd5e28268374338274",
+      "executable_sha256": "9331ef8e179a03a3f04c4902c09ef022f5f618e706f911962869ca1cdfcf2367"
     },
     "aarch64-unknown-linux-gnu": {
-      "asset": "",
-      "download_url": "",
-      "archive_sha256": "",
-      "executable_sha256": ""
+      "asset": "verge-tapd-0.1.0-linux-arm64.tar.gz",
+      "download_url": "https://github.com/zzzgydi/verge-tap/releases/download/v0.1.0/verge-tapd-0.1.0-linux-arm64.tar.gz",
+      "archive_sha256": "f8627bd2ad3e18dba5e88f95a8f231dc7a0fa83c27d69bb9139721d1d1deeb13",
+      "executable_sha256": "8207e6d24ecb9de7b60d304b18337c5d3b433ef26ff50d2d89805ce0f027d9a7"
     },
     "x86_64-pc-windows-msvc": {
-      "asset": "",
-      "download_url": "",
-      "archive_sha256": "",
-      "executable_sha256": ""
+      "asset": "verge-tapd-0.1.0-windows-amd64.zip",
+      "download_url": "https://github.com/zzzgydi/verge-tap/releases/download/v0.1.0/verge-tapd-0.1.0-windows-amd64.zip",
+      "archive_sha256": "c223ab0b6695f02a7a069cdbdd46cabf8525dc40735886f63f9875e7395db5f8",
+      "executable_sha256": "2cb65d89138d79afa071982ceb230cb0b063b93cf1d782bdd55169eefc780a01"
     },
     "aarch64-pc-windows-msvc": {
-      "asset": "",
-      "download_url": "",
-      "archive_sha256": "",
-      "executable_sha256": ""
+      "asset": "verge-tapd-0.1.0-windows-arm64.zip",
+      "download_url": "https://github.com/zzzgydi/verge-tap/releases/download/v0.1.0/verge-tapd-0.1.0-windows-arm64.zip",
+      "archive_sha256": "4b964660553f81be5452ced95c3870a929f7c2a32610c1573b4f4882f4676008",
+      "executable_sha256": "f220fea2818032a03fc336b91fc4b23471504a5d4c8773fc6e09ce40485ffc58"
     }
   }
 }

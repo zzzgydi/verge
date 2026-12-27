@@ -23,7 +23,7 @@ Built with Rust, GPUI, and Mihomo — with Light & Dark themes and English & Sim
 - **Profiles & Layered Overrides** — Manage local YAML files and remote subscriptions with independently toggleable Global Merge, Profile Merge (native Clash/Mihomo YAML or structured rules), and sandboxed JS scripts, validated before applying with automatic rollback.
 - **System Proxy & TUN Mode** — Manage macOS HTTP/HTTPS/SOCKS/PAC/bypass rules with crash recovery and a proxy guard, or enable full-device TUN mode via a least-privilege helper (`verge-helper`).
 - **Live Visibility & Network Test** — Track live traffic, proxy latencies, rules, connections, and logs, plus a dedicated Test page for Direct vs. Proxy IPv4/IPv6 checks, site probes, and Route Probe.
-- **MitM Capture & Rewrite** — Integrate the optional `verge-tapd` capture engine to inspect live HTTP/HTTPS, SSE, and WebSocket traffic, write Whistle-style rewrite/breakpoint rules, and install CA certificates on LAN devices via QR code.
+- **MitM Capture & Rewrite** — Use the bundled [`verge-tapd`](https://github.com/zzzgydi/verge-tap) capture engine to inspect live HTTP/HTTPS, SSE, and WebSocket traffic, write Whistle-style rewrite/breakpoint rules, and install CA certificates on LAN devices via QR code.
 - **Tailscale & Automation** — Connect to your Tailscale network directly through Mihomo (MagicDNS, subnet routing, exit node, and TailRemote), alongside local Network Diagnostics, Smart Failover, and Wi-Fi scenes.
 - **Built-in Local MCP Server** — Loopback-only OAuth 2.1 server (55 tools across proxy management and MitM debugging) with setup presets for 10 AI clients. Disabled by default, Read-only until opted in, with automatic redaction of profile credentials and inspected HTTP flows plus undo for up to 5 recent reversible changes.
 
@@ -35,7 +35,7 @@ Built with Rust, GPUI, and Mihomo — with Light & Dark themes and English & Sim
 
 Download `Verge-macos-arm64.dmg` from [GitHub Releases](https://github.com/zzzgydi/verge/releases), drag **Verge.app** into `/Applications`, and launch it.
 
-> If no prebuilt release is published yet—or if you want to build from source—see [Development & Building](docs/development.md) (`make release`).
+> For source builds, see [Development & Building](docs/development.md) (`make release`).
 
 <details>
 <summary><strong>macOS Gatekeeper notice (for unnotarized / local builds)</strong></summary>
@@ -50,7 +50,7 @@ xattr -cr /Applications/Verge.app
 
 ### Linux & Windows (Portable Builds)
 
-Portable `x86_64` archives (`Verge-linux-x86_64.tar.gz` and `Verge-windows-x86_64.zip`) bundling `verge-gpui` and pinned `verge-mihomo` are built by the release workflow (or locally via [Development & Building](docs/development.md)). macOS 15+ (Apple Silicon) is the primary supported platform with full native tray, Keychain, System Proxy, and TUN helper integration.
+Portable `x86_64` archives (`Verge-linux-x86_64.tar.gz` and `Verge-windows-x86_64.zip`) bundling `verge-gpui`, `verge-helper`, `verge-mihomo`, and `verge-tapd` are built by the release workflow (or locally via [Development & Building](docs/development.md)). macOS 15+ (Apple Silicon) is the primary supported platform with full native tray, Keychain, System Proxy, and TUN helper integration.
 
 ---
 

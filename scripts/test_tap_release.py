@@ -34,11 +34,14 @@ def make_zip(member_name, payload):
 
 
 class TapReleaseTests(unittest.TestCase):
-    def test_repo_manifest_has_expected_unreleased_structure(self):
+    def test_repo_manifest_pins_all_supported_targets(self):
         manifest_path = Path(__file__).resolve().parent.parent / "assets/tap/manifest.json"
         manifest = json.loads(manifest_path.read_text())
         self.assertEqual(manifest["schema_version"], 1)
-        self.assertTrue(manifest["release_url"].startswith("https://github.com/zzzgydi/verge-tap/releases"))
+        version = manifest["version"]
+        tag = f"v{version}"
+        self.assertIsNotNone(release.VERSION_RE.fullmatch(tag))
+        self.assertEqual(manifest["release_url"], f"{release.REPOSITORY}/releases/tag/{tag}")
         expected_targets = (
             "aarch64-apple-darwin",
             "x86_64-unknown-linux-gnu",
@@ -49,10 +52,18 @@ class TapReleaseTests(unittest.TestCase):
         self.assertCountEqual(manifest["targets"], expected_targets)
         for target in expected_targets:
             entry = manifest["targets"][target]
-            for field in ("asset", "download_url", "archive_sha256", "executable_sha256"):
-                self.assertIn(field, entry)
-            if manifest["version"] == "unreleased":
-                self.assertFalse(release.is_target_pinned(manifest, target))
+            asset = release.TARGETS[target]["asset_template"].format(version=version)
+            self.assertTrue(release.is_target_pinned(manifest, target), target)
+            self.assertEqual(entry["asset"], asset)
+            self.assertEqual(entry["download_url"], f"{release.REPOSITORY}/releases/download/{tag}/{asset}")
+
+    def test_incomplete_release_pin_cannot_reuse_unverified_cache(self):
+        manifest = {"version": "0.1.0", "targets": {}}
+        with tempfile.TemporaryDirectory() as directory:
+            cached = Path(directory) / "verge-tapd"
+            cached.write_bytes(b"unverified")
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                release.fetch_sidecar(manifest, "linux-amd64", output_path=cached, env_override="")
 
     def test_platform_alias_resolution(self):
         self.assertEqual(release.resolve_target("darwin-arm64"), "aarch64-apple-darwin")

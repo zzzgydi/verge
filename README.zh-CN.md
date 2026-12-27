@@ -23,7 +23,7 @@
 - **配置管理与分层覆写** — 支持本地 YAML 与远程订阅，独立开关控制全局 Merge、单配置 Merge（原生支持 Clash / Mihomo YAML 及结构化规则）与沙箱 JS 脚本，校验通过再原子生效，失败自动回滚。
 - **系统代理与 TUN 模式** — 管理 macOS HTTP / HTTPS / SOCKS / PAC / Bypass（含异常恢复与代理守卫），也可通过最小权限 Helper（`verge-helper`）开启接管全局流量的 TUN 模式。
 - **实时观测与网络测试** — 内置实时流量概览、节点测速、规则检索、连接管理与分离日志，以及独立测试页，支持直连 / 代理 IPv4 & IPv6 检测、站点测速与路由探测。
-- **MitM 抓包与改写** — 集成可选的 `verge-tapd` 抓包内核，实时查看 HTTP / HTTPS、SSE 与 WebSocket 流量，支持 Whistle 风格改写 / 断点规则与局域网扫码安装 CA 证书。
+- **MitM 抓包与改写** — 内置按需启动的 [`verge-tapd`](https://github.com/zzzgydi/verge-tap) 抓包内核，实时查看 HTTP / HTTPS、SSE 与 WebSocket 流量，支持 Whistle 风格改写 / 断点规则与局域网扫码安装 CA 证书。
 - **Tailscale 与自动化** — 原生接入 Mihomo Tailscale 组网（MagicDNS、子网分流、出口节点、TailRemote），配套本地网络诊断、智能故障转移与 Wi-Fi 场景自动切换。
 - **内置本地 MCP Server** — 仅监听回环地址的 OAuth 2.1 服务（55 个工具，覆盖代理管理与 MitM 抓包调试），内置 10 款 AI 客户端配置预设；默认关闭、启用后默认只读，自动脱敏配置凭据与抓包流量，并支持撤销最近 5 次可回滚的配置变更。
 
@@ -35,7 +35,7 @@
 
 前往 [GitHub Releases](https://github.com/zzzgydi/verge/releases) 下载 `Verge-macos-arm64.dmg`，将 **Verge.app** 拖入 `/Applications` 后启动。
 
-> 若尚未发布预编译版本或需要自行从源码构建，请参见 [开发与构建指南](docs/development.md)（`make release`）。
+> 如需从源码构建，请参见 [开发与构建指南](docs/development.md)（`make release`）。
 
 <details>
 <summary><strong>macOS Gatekeeper 提示（未公证 / 本地构建版本）</strong></summary>
@@ -50,7 +50,7 @@ xattr -cr /Applications/Verge.app
 
 ### Linux 与 Windows（便携版）
 
-发布工作流与构建脚本同步提供内置 `verge-gpui` 与固定版本 `verge-mihomo` 的 `x86_64` 便携包（`Verge-linux-x86_64.tar.gz` 与 `Verge-windows-x86_64.zip`，构建方式见 [开发与构建指南](docs/development.md)）。当前主力支持平台为 macOS 15+（Apple Silicon），提供完整的原生托盘、Keychain、系统代理与特权 TUN Helper 集成。
+发布工作流与构建脚本同步提供内置 `verge-gpui`、`verge-helper`、`verge-mihomo` 和 `verge-tapd` 的 `x86_64` 便携包（`Verge-linux-x86_64.tar.gz` 与 `Verge-windows-x86_64.zip`，构建方式见 [开发与构建指南](docs/development.md)）。当前主力支持平台为 macOS 15+（Apple Silicon），提供完整的原生托盘、Keychain、系统代理与特权 TUN Helper 集成。
 
 ---
 

@@ -50,7 +50,7 @@ Dev builds automatically block host-level mutations: system proxy/PAC, TUN, priv
 | `make mihomo` | Prepare the pinned `verge-mihomo` binary in local cache |
 | `make mihomo-check` | Check upstream Mihomo releases against `assets/mihomo/manifest.json` |
 | `make mihomo-upgrade` | Advance the pinned Mihomo manifest and refresh local cache |
-| `make tapd` | Prepare the pinned `verge-tapd` binary (when configured in `assets/tap/manifest.json`) |
+| `make tapd` | Fetch and verify the pinned `verge-tapd` binary in the local cache |
 | `make tapd-check` / `make tapd-upgrade` | Check or advance `assets/tap/manifest.json` |
 
 ---
@@ -65,7 +65,7 @@ Dev builds automatically block host-level mutations: system proxy/PAC, TUN, priv
 | `VERGE_MIHOMO_BIN` | Override the Mihomo executable path |
 | `VERGE_MIHOMO_CACHE_DIR` | Override the local Mihomo cache directory |
 | `VERGE_MIHOMO_MANIFEST` | Override the Mihomo sidecar manifest path |
-| `VERGE_TAPD_PATH` | Override the optional `verge-tapd` MitM binary path (useful while `assets/tap/manifest.json` is `unreleased`) |
+| `VERGE_TAPD_PATH` | Use a local `verge-tapd` build instead of downloading and verifying the pinned binary |
 | `VERGE_TAPD_CACHE_DIR` | Override the local `verge-tapd` cache directory |
 | `VERGE_TAPD_MANIFEST` | Override the `verge-tapd` sidecar manifest path |
 | `VERGE_CONTROLLER` | Override the loopback controller address |
@@ -86,7 +86,7 @@ make release
 
 Outputs in `dist/` (or `$VERGE_DIST_DIR`):
 
-- `Verge.app` — Standalone application bundle with pinned `verge-mihomo`, `verge-helper`, and optional `verge-tapd`
+- `Verge.app` — Standalone application bundle with pinned `verge-mihomo`, `verge-helper`, and `verge-tapd`
 - `Verge-macos-arm64.dmg` & `.sha256` — Drag-to-install DMG (uses `create-dmg` in interactive macOS sessions and headless `hdiutil` automatically in CI)
 - `Verge-macos-arm64.zip` & `.sha256` — In-app updater archive
 
@@ -137,6 +137,12 @@ On restart the managed executable takes precedence only if its manifest
 is newer than the bundled one and its digest matches. Explicit
 `VERGE_MIHOMO_BIN` and `VERGE_MIHOMO_MANIFEST` overrides retain precedence.
 
+Builds bundle the Verge Tap version pinned in `assets/tap/manifest.json`.
+In-app updates check [Verge Tap releases](https://github.com/zzzgydi/verge-tap/releases)
+independently and verify the archive against the published checksum when present.
+At runtime, an explicit `VERGE_TAPD_PATH` takes priority over the managed
+binary in the data directory, followed by the bundled binary.
+
 ## Testing
 
 ```bash
@@ -146,6 +152,9 @@ is newer than the bundled one and its digest matches. Explicit
 # Release manifest helper unit tests
 python3 -m unittest scripts/test_mihomo_release.py
 python3 -m unittest scripts/test_tap_release.py
+
+# Loopback capture and MCP integration with the pinned cores
+make test-tap-e2e
 
 # Opt-in real Mihomo contract tests (requires binary matching assets/mihomo/manifest.json)
 MIHOMO_BIN=/absolute/path/to/verge-mihomo cargo test -p verge --test mihomo_contract -- --ignored

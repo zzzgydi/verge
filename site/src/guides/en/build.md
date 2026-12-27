@@ -12,7 +12,7 @@ git clone https://github.com/zzzgydi/verge.git
 cd verge
 ```
 
-All platforms require **Rust `1.100+`** (`stable` toolchain with `rustfmt` and `clippy`) and **Python 3**. The build scripts automatically download and SHA-256 verify the pinned `verge-mihomo` proxy core for your target platform.
+All platforms require **Rust `1.100+`** (`stable` toolchain with `rustfmt` and `clippy`) and **Python 3**. The build scripts download the pinned `verge-mihomo` and `verge-tapd` binaries for your platform and verify their SHA-256 digests.
 
 ## macOS (Apple Silicon, macOS 15+)
 
@@ -31,7 +31,7 @@ make release
 
 Outputs are written to `dist/` (or an absolute path set via `VERGE_DIST_DIR`):
 
-- `Verge.app`: Standalone application bundle with verified `verge-mihomo`, `verge-helper`, and optional `verge-tapd` when supplied.
+- `Verge.app`: Standalone application bundle with verified `verge-mihomo`, `verge-helper`, and `verge-tapd`.
 - `Verge-macos-arm64.dmg` and `.sha256`: Drag-to-install disk image and checksum.
 - `Verge-macos-arm64.zip` and `.sha256`: In-app updater archive and checksum.
 
@@ -58,7 +58,7 @@ sudo apt-get install -y --no-install-recommends \
 
 Outputs in `dist/`:
 
-- `Verge-linux-x86_64.tar.gz` and `.sha256`: Portable archive containing `verge-gpui`, `sidecar/verge-mihomo`, and `helper/verge-helper`.
+- `Verge-linux-x86_64.tar.gz` and `.sha256`: Portable archive containing `verge-gpui`, `sidecar/verge-mihomo`, `bin/verge-tapd`, and `helper/verge-helper`.
 
 Extract the archive and run `./verge-gpui` from the extracted directory. Keep the bundled folders together.
 
@@ -74,12 +74,12 @@ Run in PowerShell:
 
 Outputs in `dist/`:
 
-- `Verge-windows-x86_64.zip` and `.sha256`: Portable archive containing `verge-gpui.exe`, `sidecar/verge-mihomo.exe`, and `helper/verge-helper.exe` (building on Windows ARM64 produces `Verge-windows-arm64.zip`).
+- `Verge-windows-x86_64.zip` and `.sha256`: Portable archive containing `verge-gpui.exe`, `sidecar/verge-mihomo.exe`, `bin/verge-tapd.exe`, and `helper/verge-helper.exe` (building on Windows ARM64 produces `Verge-windows-arm64.zip`).
 
 Extract the archive and run `verge-gpui.exe` on Windows. Keep the other folders alongside it.
 
-## Optional capture core and verification
+## Capture core and verification
 
-- **Bundling `verge-tapd`**: The MitM capture core is optional. While `assets/tap/manifest.json` is unpinned, build scripts skip it automatically. If you have a local `verge-tapd` binary, point `VERGE_TAPD_PATH` to it before running the build script to bundle it (see [Traffic Capture (MitM)](/en/docs/capture/) for usage).
+- **Bundling `verge-tapd`**: Builds use the version in `assets/tap/manifest.json`. To test a local build, set `VERGE_TAPD_PATH` to its executable. See [Traffic Capture](/en/docs/capture/) for usage.
 - **Run local checks**: Run `./scripts/check-rust-workspaces.sh` to run the Rust test suite and Clippy checks after source edits.
 - **Next step**: Once built and installed, head to [Quick Start](/en/docs/) to import your first profile and verify connectivity.

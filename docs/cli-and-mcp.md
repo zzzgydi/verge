@@ -159,7 +159,7 @@ This repository ships a ready-to-use Agent Skill at `skills/verge-mcp/SKILL.md` 
 ### Testing capture and MCP locally
 
 Run `make test-tap-e2e` from the repository root with Cargo, Python 3 and curl.
-The script uses the development sidecars. To test a specific build, pass absolute
+The script uses the pinned Verge Tap and Mihomo binaries by default. To test a specific build, pass absolute
 paths, for example:
 
 ```sh

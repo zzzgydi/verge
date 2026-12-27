@@ -127,6 +127,7 @@ jobs:
         env:
           VERGE_CODESIGN_IDENTITY: ${{ steps.apple.outputs.has_signing == 'true' && secrets.APPLE_SIGNING_IDENTITY || '-' }}
         run: |
+          export RUSTFLAGS="--remap-path-prefix=$HOME=/build"
           ./apps/verge/scripts/build-macos-app.sh
           ./scripts/release-size.sh
 
@@ -280,7 +281,9 @@ jobs:
           echo "version=${cargo_version}" >> "$GITHUB_OUTPUT"
 
       - name: Build Linux release archive
-        run: ./scripts/build-linux-release.sh
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$HOME=/build"
+          ./scripts/build-linux-release.sh
 
       - name: Verify release asset contract and checksums
         run: |
@@ -356,7 +359,9 @@ jobs:
 
       - name: Build Windows release archive
         shell: pwsh
-        run: ./scripts/build-windows-release.ps1
+        run: |
+          $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/build"
+          ./scripts/build-windows-release.ps1
 
       - name: Verify release asset contract and checksums
         shell: pwsh
@@ -421,59 +426,38 @@ jobs:
           HAS_NOTARY: ${{ needs.build-macos-arm64.outputs.has_notary }}
         run: |
           notes_file="${RUNNER_TEMP}/release-notes.md"
-          dmg_sha=$(cat release-assets/Verge-macos-arm64.dmg.sha256)
-          zip_sha=$(cat release-assets/Verge-macos-arm64.zip.sha256)
-          linux_sha=$(cat release-assets/Verge-linux-x86_64.tar.gz.sha256)
-          windows_sha=$(cat release-assets/Verge-windows-x86_64.zip.sha256)
-
-          if [ "$HAS_NOTARY" = "true" ]; then
-            cat <<NOTES > "$notes_file"
-          ## macOS (Apple Silicon, macOS 15+)
-
-          Signed with Developer ID and notarized by Apple.
-
-          ## Linux (x86_64) & Windows (x86_64)
-
-          Portable archives bundling \`verge-gpui\` and pinned \`verge-mihomo\`.
-
-          ### SHA-256 Checksums
-          \`\`\`text
-          ${dmg_sha}
-          ${zip_sha}
-          ${linux_sha}
-          ${windows_sha}
-          \`\`\`
-          NOTES
-          else
-            cat <<NOTES > "$notes_file"
-          ## macOS (Apple Silicon, macOS 15+)
-
-          > **Gatekeeper notice**: This draft release was built with ad-hoc signing (not notarized by Apple). After dragging **Verge.app** into \`/Applications\`, clear the quarantine attribute before opening:
-          >
-          > \`\`\`bash
-          > xattr -cr /Applications/Verge.app
-          > \`\`\`
-
-          ## Linux (x86_64) & Windows (x86_64)
-
-          Portable archives bundling \`verge-gpui\` and pinned \`verge-mihomo\`.
-
-          ### SHA-256 Checksums
-          \`\`\`text
-          ${dmg_sha}
-          ${zip_sha}
-          ${linux_sha}
-          ${windows_sha}
-          \`\`\`
-          NOTES
-          fi
+          {
+            echo '## macOS (Apple Silicon, macOS 15+)'
+            echo
+            echo 'Download the DMG and drag **Verge.app** to Applications. The ZIP is for in-app updates.'
+            echo
+            if [ "$HAS_NOTARY" = "true" ]; then
+              echo 'Signed with Developer ID and notarized by Apple.'
+            elif [ "$HAS_SIGNING" = "true" ]; then
+              echo 'Signed with Developer ID. This build has not been notarized by Apple.'
+            else
+              echo 'This build is ad-hoc signed and has not been notarized by Apple. Gatekeeper may block it.'
+            fi
+            echo
+            echo '## Linux and Windows (x86_64)'
+            echo
+            echo 'Extract the entire archive and launch `verge-gpui` or `verge-gpui.exe`. Keep the included folders together.'
+            echo
+            echo 'All packages include Mihomo and the on-demand Verge Tap capture engine.'
+            echo
+            echo '### SHA-256 checksums'
+            echo
+            echo '```text'
+            cat release-assets/*.sha256
+            echo '```'
+          } > "$notes_file"
 
           gh release create "$TAG" \
             --repo "$GH_REPO" \
             --draft \
             --title "Verge ${TAG}" \
             --notes-file "$notes_file" \
-            --generate-notes \
+            --verify-tag \
             release-assets/Verge-macos-arm64.dmg \
             release-assets/Verge-macos-arm64.dmg.sha256 \
             release-assets/Verge-macos-arm64.zip \

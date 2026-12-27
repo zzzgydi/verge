@@ -53,6 +53,8 @@ contents="$bundle/Contents"
 /bin/chmod 755 "$contents/MacOS/verge-gpui" "$contents/Resources/bin/verge-mihomo"
 /bin/chmod 755 "$contents/Resources/helper/verge-helper"
 /bin/cp "$manifest" "$contents/Resources/mihomo-manifest.json"
+/bin/cp "$repo_dir/THIRD_PARTY_NOTICES.md" "$contents/Resources/THIRD_PARTY_NOTICES.md"
+/bin/cp "$repo_dir/LICENSE" "$contents/Resources/LICENSE"
 if [ -n "$tapd_bin" ]; then
     /bin/cp "$tapd_bin" "$contents/Resources/bin/verge-tapd"
     /bin/chmod 755 "$contents/Resources/bin/verge-tapd"

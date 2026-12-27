@@ -250,6 +250,8 @@ def fetch_sidecar(
         destination = base_cache / target / executable_name
 
     if not is_target_pinned(manifest, target):
+        if manifest.get("version") != "unreleased":
+            raise ValueError(f"incomplete verge-tapd release pin for {target}")
         if destination.is_file():
             print(
                 f"verge-tapd (local cache, manifest unreleased) is ready: {destination}",

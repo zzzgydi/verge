@@ -478,7 +478,11 @@ fn select_tap_release_asset<'a>(
         if !lower.contains("verge-tap") && !lower.contains("tapd") {
             continue;
         }
-        if !os_tokens.iter().any(|token| lower.contains(token)) {
+        // Match whole OS tokens so "win" cannot select a higher-scoring Darwin tarball.
+        if !lower
+            .split(['-', '_', '.'])
+            .any(|part| os_tokens.contains(&part))
+        {
             continue;
         }
         if !arch_tokens.iter().any(|token| lower.contains(token)) {
@@ -1818,6 +1822,31 @@ mod tests {
             Some("dev")
         );
         assert_eq!(parse_tap_version_output("   \n  "), None);
+    }
+
+    #[test]
+    fn tap_release_selects_windows_zip_over_darwin_tarball() {
+        let assets = [
+            "verge-tapd-0.1.0-darwin-amd64.tar.gz",
+            "verge-tapd-0.1.0-darwin-arm64.tar.gz",
+            "verge-tapd-0.1.0-windows-386.zip",
+            "verge-tapd-0.1.0-windows-amd64.zip",
+            "verge-tapd-0.1.0-windows-arm64.zip",
+            "SHA256SUMS.txt",
+        ]
+        .map(|name| TapReleaseAssetJson {
+            name: name.into(),
+            browser_download_url: format!("{TAP_RELEASE_DOWNLOAD_PREFIX}v0.1.0/{name}"),
+        });
+        for (arch, expected) in [("x86_64", "amd64"), ("aarch64", "arm64")] {
+            let asset = select_tap_release_asset(&assets, "windows", arch).unwrap();
+            assert_eq!(
+                asset.name,
+                format!("verge-tapd-0.1.0-windows-{expected}.zip")
+            );
+            assert_eq!(find_checksum_asset(&assets, &asset.name), Some(&assets[5]));
+            assert!(select_tap_release_asset(&assets[..2], "windows", arch).is_none());
+        }
     }
 
     #[test]

@@ -12,7 +12,7 @@ git clone https://github.com/zzzgydi/verge.git
 cd verge
 ```
 
-所有平台都需要 **Rust `1.100+`**（`stable` 工具链，包含 `rustfmt` 和 `clippy`）和 **Python 3**。构建脚本会自动下载并校验与当前版本匹配的 `verge-mihomo` 代理内核（SHA-256 校验），无需手动放置。
+所有平台都需要 **Rust `1.100+`**（`stable` 工具链，包含 `rustfmt` 和 `clippy`）和 **Python 3**。构建脚本会自动下载对应平台的 `verge-mihomo` 和 `verge-tapd`，并校验 SHA-256。
 
 ## macOS（Apple Silicon，macOS 15+）
 
@@ -33,7 +33,7 @@ make release
 
 完成后会在 `dist/`（可通过环境变量 `VERGE_DIST_DIR` 指定其他绝对路径）生成以下产物：
 
-- `Verge.app`：完整桌面应用包，内置校验后的 `verge-mihomo`、`verge-helper`（以及配置了抓包内核时的 `verge-tapd`）。
+- `Verge.app`：完整桌面应用包，内置校验后的 `verge-mihomo`、`verge-helper` 和 `verge-tapd`。
 - `Verge-macos-arm64.dmg` 与 `.sha256`：拖拽安装镜像及校验文件。
 - `Verge-macos-arm64.zip` 与 `.sha256`：应用内自更新压缩包及校验文件。
 
@@ -60,7 +60,7 @@ sudo apt-get install -y --no-install-recommends \
 
 构建产物位于 `dist/`：
 
-- `Verge-linux-x86_64.tar.gz` 与 `.sha256`：便携压缩包，内含 `verge-gpui`、`sidecar/verge-mihomo` 和 `helper/verge-helper`。
+- `Verge-linux-x86_64.tar.gz` 与 `.sha256`：便携压缩包，内含 `verge-gpui`、`sidecar/verge-mihomo`、`bin/verge-tapd` 和 `helper/verge-helper`。
 
 解压后保留压缩包里的目录结构，在解压目录运行 `./verge-gpui`。
 
@@ -76,12 +76,12 @@ sudo apt-get install -y --no-install-recommends \
 
 构建产物位于 `dist/`：
 
-- `Verge-windows-x86_64.zip` 与 `.sha256`：便携压缩包，内含 `verge-gpui.exe`、`sidecar/verge-mihomo.exe` 和 `helper/verge-helper.exe`（在 Windows ARM64 环境构建时产物为 `Verge-windows-arm64.zip`）。
+- `Verge-windows-x86_64.zip` 与 `.sha256`：便携压缩包，内含 `verge-gpui.exe`、`sidecar/verge-mihomo.exe`、`bin/verge-tapd.exe` 和 `helper/verge-helper.exe`（在 Windows ARM64 环境构建时产物为 `Verge-windows-arm64.zip`）。
 
 解压后保留同目录的组件，在 Windows 上运行 `verge-gpui.exe`。
 
-## 可选抓包内核与验证
+## 抓包内核与验证
 
-- **捆绑 `verge-tapd`**：抓包内核是可选组件。如果尚未在 `assets/tap/manifest.json` 固定公开版本，构建脚本会自动跳过它；若你本机已有对应的 `verge-tapd` 可执行文件，可在构建前将 `VERGE_TAPD_PATH` 指向该文件（使用说明见 [流量抓包（MitM）](/docs/capture/)）。
+- **捆绑 `verge-tapd`**：构建时默认使用 `assets/tap/manifest.json` 固定的版本。测试本地内核时，可将 `VERGE_TAPD_PATH` 指向对应的可执行文件。用法见[流量抓包](/docs/capture/)。
 - **运行本地检查**：改过源码后可以运行 `./scripts/check-rust-workspaces.sh` 执行测试和 Clippy 检查。
 - **安装后开始使用**：打包完成后，回到 [快速开始](/docs/) 导入第一份配置并验证代理连通性。
