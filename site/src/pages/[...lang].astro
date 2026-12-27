@@ -1,0 +1,45 @@
+---
+import { BookOpen, Download } from 'lucide-react'
+import Site from '../components/Site.astro'
+import Routes from '../components/Routes.astro'
+import Features from '../components/Features.tsx'
+import Questions from '../components/Questions.astro'
+import GetVerge from '../components/GetVerge.astro'
+
+export function getStaticPaths() {
+  return [{params: {lang: undefined}}, {params: {lang: 'en'}}]
+}
+const zh = !Astro.params.lang
+const docs = zh ? '/docs/' : '/en/docs/'
+const title = zh ? 'Verge — 原生桌面代理客户端' : 'Verge — Native desktop proxy client'
+const description = zh
+  ? 'Verge 是一款基于 Mihomo 的开源桌面代理客户端。在一个窗口里管理节点、测试路由、调试网络请求。'
+  : 'Verge is an open-source desktop proxy client built on Mihomo. Manage proxies, test routes and debug requests in one native app.'
+---
+<Site {zh} {title} {description}>
+  <div class="stage">
+    <Routes />
+    <div class="hero">
+      <img class="hero-icon" alt="" src="/app-icon.svg" width="116" height="116" fetchpriority="high" />
+      <h1>{zh ? '掌控' : 'Take control of '}<span>{zh ? '每一条连接' : 'every connection'}</span></h1>
+      <p>{zh ? 'Verge 是一款基于 Mihomo 的原生桌面代理客户端。' : 'A native desktop proxy client built on Mihomo.'}<br />{zh ? '管理节点、测试路由、调试请求，一个窗口就够了。' : 'Manage proxies, test routes and debug requests in one window.'}</p>
+      <div class="cta">
+        <a class="primary" href="#get"><Download size={19} />{zh ? '获取 Verge' : 'Get Verge'}</a>
+        <a class="secondary" href={docs}><BookOpen size={19} />{zh ? '阅读文档' : 'Read docs'}</a>
+      </div>
+      <div class="meta">{zh ? '免费开源' : 'Free and open source'}<i></i>macOS 15+<i></i>Windows<i></i>Linux</div>
+    </div>
+    <a class="showcase" href="/overview-light.webp" aria-label={zh ? '放大查看 Verge 概览截图' : 'Enlarge the Verge overview screenshot'}>
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="/overview-dark.webp" />
+        <img width="2000" height="1309" src="/overview-light.webp" fetchpriority="high"
+          alt={zh ? 'Verge 概览，展示示例流量、节点延迟、当前配置和代理组' : 'Verge overview in Chinese with sample traffic, node latency, active profile and proxy groups'} />
+      </picture>
+    </a>
+  </div>
+  <div class="below">
+    <Features {zh} {docs} />
+    <Questions {zh} {docs} />
+    <GetVerge {zh} {docs} />
+  </div>
+</Site>

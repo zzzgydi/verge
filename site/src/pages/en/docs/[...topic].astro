@@ -1,0 +1,6 @@
+---
+import Guide from '../../../components/Guide.astro'
+import { guidePaths } from '../../../guides'
+export function getStaticPaths() { return guidePaths() }
+---
+<Guide topic={Astro.props.topic} zh={false} />

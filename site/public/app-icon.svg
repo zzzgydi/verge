@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     viewBox="0 0 256 256" width="1024" height="1024">
+  <defs>
+    <linearGradient id="porcelain" x2="6%" y2="100%">
+      <stop stop-color="#FFFDF7"/>
+      <stop offset=".5" stop-color="#F6F2E9"/>
+      <stop offset="1" stop-color="#ECE6DA"/>
+    </linearGradient>
+    <linearGradient id="violet" x2="8%" y2="100%">
+      <stop stop-color="#8F78A9"/>
+      <stop offset=".5" stop-color="#796295"/>
+      <stop offset="1" stop-color="#63507B"/>
+    </linearGradient>
+    <linearGradient id="rim" x2="0" y2="1">
+      <stop stop-color="white" stop-opacity=".5"/>
+      <stop offset=".35" stop-color="white" stop-opacity=".05"/>
+      <stop offset="1" stop-color="#161938" stop-opacity=".18"/>
+    </linearGradient>
+    <filter id="contact" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="1.65"/>
+    </filter>
+    <filter id="under" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="3.5"/>
+    </filter>
+    <path id="tile" d="M128 16C166 16 187 15 201 20C218 25 231 38 236 55C241 69 240 90 240 128
+      C240 166 241 187 236 201C231 218 218 231 201 236C187 241 166 240 128 240
+      C90 240 69 241 55 236C38 231 25 218 20 201C15 187 16 166 16 128
+      C16 90 15 69 20 55C25 38 38 25 55 20C69 15 90 16 128 16Z"/>
+    <g id="wolf" stroke-width="8.9" stroke-linejoin="round" stroke-linecap="round" fill="none">
+      <path d="M128 211.5 55 165 77 112.5 121 46.5 128 74 150.5 46.5 150.5 87 163 94.5
+        172 113 203 131.5 194.4 150Q193 153 189 153H146L158 187Z
+        M128 74 150.5 87 M73 122 125 153H146 M55 165 125 153"/>
+      <path stroke="none" fill="currentColor" d="M151 112Q151 110 153 111L166 117Q167 117.8 165 118.5
+        Q158 121.6 152 120.8Q151 120.8 151 119Z"/>
+    </g>
+  </defs>
+  <g transform="translate(7.68 7.68) scale(.94)">
+    <use xlink:href="#tile" fill="#0E1732" opacity=".18" transform="translate(0 3)" filter="url(#under)"/>
+    <use xlink:href="#tile" fill="url(#porcelain)" stroke="#D8D6CE" stroke-width="1"/>
+    <use xlink:href="#tile" transform="translate(1 1) scale(.9922)" fill="none" stroke="url(#rim)" stroke-width="1.8"/>
+    <g transform="translate(128 129) scale(.956) translate(-129 -129)">
+      <use xlink:href="#wolf" stroke="#101435" color="#101435" opacity=".09"
+           transform="translate(0 1.8)" filter="url(#contact)"/>
+      <use xlink:href="#wolf" stroke="url(#violet)" color="#796295"/>
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,29 @@
+---
+import { ArrowRight, ChevronDown } from 'lucide-react'
+const { zh, docs } = Astro.props
+const questions = zh ? [
+  ['安装后就能直接使用吗？', '你还需要一份可用的 Mihomo 配置。Verge 不提供代理节点。拿到订阅链接或 YAML 文件后，先在「配置」里导入并启用，再到「代理」选择节点。'],
+  ['为什么关掉窗口后，代理还在运行？', '在 macOS 上，关闭窗口后 Verge 仍可在菜单栏运行。想临时停用代理，可以在菜单栏关闭系统代理。如果还启用了 TUN，也要单独关闭。'],
+  ['节点测速很快，为什么网页还是打不开？', '节点测速只反映它到测试地址的表现。打开「连接」，刷新出问题的网页，查看该域名实际走了哪个出口。再到「测试」对比这个站点的直连和代理结果。'],
+  ['需要打开抓包或 MCP 吗？', '日常使用代理不需要这两项。调试请求时再开启抓包。只有需要 AI 助手访问 Verge 时才启用 MCP，并先用只读权限。'],
+] : [
+  ['Does Verge include proxy nodes?', 'Bring your own Mihomo subscription or YAML file. Import and activate it in Profiles, then select a node in Proxies. Verge does not supply proxy service.'],
+  ['Why is my proxy still running after I close the window?', 'On macOS, Verge can keep running in the menu bar. To pause proxying, switch off System Proxy there. Turn off TUN separately if you enabled it.'],
+  ['Why is a site slow when the node tests well?', 'A latency test measures access to the test target. Reload the site with Connections open and check which outbound it used. Then compare direct and proxied access to that site in Test.'],
+  ['Do I need capture or MCP?', 'Neither is required for everyday proxy use. Enable capture when debugging requests. If you want an AI assistant to access Verge, start with read-only MCP access.'],
+]
+---
+<section id="faq" class="split">
+  <div>
+    <h2>{zh ? '常见问题' : 'Common questions'}</h2>
+    <a class="inline-link" href={docs}>{zh ? '第一次使用 Verge' : 'Get started with Verge'} <ArrowRight size={16} /></a>
+  </div>
+  <div>
+    {questions.map(([question, answer]) => (
+      <details>
+        <summary>{question}<ChevronDown size={18} /></summary>
+        <p>{answer}</p>
+      </details>
+    ))}
+  </div>
+</section>

@@ -1,0 +1,32 @@
+# Verge website
+
+The site at [useverge.app](https://useverge.app) uses Astro static output, React and TypeScript. The Chinese home page is at `/`, English at `/en/`. Both languages include a user guide at `/docs/` and `/en/docs/`. The site renders React components at build time. It never connects to the desktop client.
+
+## Develop
+
+Run from `site/` with pnpm 11.21.0. The project pins Node 24.24.0 through pnpm's runtime support.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm dev
+```
+
+Run `pnpm check` for type diagnostics, `pnpm build` to generate `dist/` and `pnpm preview` to serve the production build locally.
+
+## Cloudflare Pages
+
+Publish only **site/dist/**. The repository's top-level `dist/` is for the desktop app. The website needs no Cloudflare adapter, server runtime, Pages Functions, Workers, database, API keys or environment secrets.
+
+Choose one project setup. A Direct Upload project cannot later be switched to Git integration in place.
+
+- [Direct Upload](https://developers.cloudflare.com/pages/get-started/direct-upload/). Build locally, then upload the contents of `site/dist/` to a Pages project. The folder or an archive should have `index.html` at its root.
+- [Git integration](https://developers.cloudflare.com/pages/configuration/build-configuration/). Select Pages, set the root directory to `site`, build command to `pnpm build`, and output directory to `dist`. Set `PNPM_VERSION=11.21.0` and `NODE_VERSION=24.24.0` in the build environment. Limit automatic builds to changes in `site/*` if desired.
+
+Verify the Pages preview, including `/en/`, a guide deep link, the theme switch and a missing URL. Then add `useverge.app` under [Custom domains](https://developers.cloudflare.com/pages/configuration/custom-domains/) on the Pages project in the account holding the zone. The apex domain must be associated with the project before directing traffic to it.
+
+## Content
+
+- Keep platform commands in `src/components/GetVerge.astro` in sync with the desktop build scripts. Link to the releases index until real packages are available.
+- Brand files in `public/` are snapshots of `../assets/branding/{app-icon,logo}.svg`. To refresh the social and touch icon, run `rsvg-convert -w 512 -h 512 public/app-icon.svg > public/app-icon.png`.
+- The light and dark screenshots in `public/overview-*.webp` use example values. Sanitize the underlying image before adding it to the project. Remove identifying data, connection details and metadata from both variants.
+- Edit the paired Markdown files in `src/guides/zh/` and `src/guides/en/`. The order in `src/guides.ts` drives the navigation, page routes and sitemap. Use a short `title` and a one-sentence `description` in frontmatter. Level-two headings populate the page outline.

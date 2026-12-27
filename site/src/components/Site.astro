@@ -1,0 +1,101 @@
+---
+import { ArrowUp, Languages, Moon, Sun } from 'lucide-react'
+import Brand from './Brand.astro'
+import GitHub from './GitHub.astro'
+import '../site.css'
+
+interface Props {
+  zh: boolean
+  title: string
+  description: string
+  path?: string
+}
+const { zh, title, description, path = '/' } = Astro.props
+const home = zh ? '/' : '/en/'
+const docs = home + 'docs/'
+const repo = 'https://github.com/zzzgydi/verge'
+const canonical = new URL(zh ? path : '/en' + path, Astro.site)
+---
+<!doctype html>
+<html lang={zh ? 'zh-CN' : 'en'}>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <link rel="icon" type="image/svg+xml" href="/app-icon.svg" />
+    <link rel="apple-touch-icon" href="/app-icon.png" />
+    <link rel="canonical" href={canonical} />
+    <link rel="alternate" hreflang="zh-CN" href={new URL(path, Astro.site)} />
+    <link rel="alternate" hreflang="en" href={new URL('/en' + path, Astro.site)} />
+    <link rel="alternate" hreflang="x-default" href={new URL(path, Astro.site)} />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={canonical} />
+    <meta property="og:image" content={new URL('/app-icon.png', Astro.site)} />
+    <script is:inline>
+      const systemTheme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+      document.documentElement.dataset.theme = systemTheme
+      try {
+        const saved = sessionStorage.getItem('verge-theme')
+        if (saved === 'light' || saved === 'dark') document.documentElement.dataset.theme = saved
+      } catch {
+        // Storage can be unavailable in a restricted tab. Keep the system appearance.
+      }
+    </script>
+  </head>
+  <body id="top">
+    <a class="skip" href="#main">{zh ? '跳到正文' : 'Skip to content'}</a>
+    <header class="mast">
+      <Brand href={home} />
+      <nav aria-label={zh ? '主导航' : 'Main'}>
+        <a href={home + '#features'}>{zh ? '功能' : 'Features'}</a>
+        <a class="nav-docs" href={docs} aria-current={path.startsWith('/docs/') ? 'true' : undefined}>{zh ? '文档' : 'Docs'}</a>
+        <a href={home + '#faq'}>{zh ? '常见问题' : 'FAQ'}</a>
+      </nav>
+      <div class="actions">
+        <a class="nav-github" href={repo} aria-label="GitHub"><GitHub /></a>
+        <a href={zh ? '/en' + path : path} lang={zh ? 'en' : 'zh-CN'} class="language">
+          <Languages size={17} />{zh ? 'English' : '中文'}
+        </a>
+        <button id="theme" type="button" aria-label={zh ? '深色模式' : 'Dark mode'} aria-pressed="false" hidden>
+          <Moon size={18} className="moon" /><Sun size={18} className="sun" />
+        </button>
+        <a class="nav-get" href={home + '#get'}>{zh ? '获取 Verge' : 'Get Verge'}</a>
+      </div>
+    </header>
+    <main id="main"><slot /></main>
+    <footer>
+      <Brand href={home} />
+      <span>GPL-3.0+</span>
+      <a href={docs}>{zh ? '文档' : 'Docs'}</a>
+      <a href={repo}>GitHub</a>
+      <a href="#top" aria-label={zh ? '返回顶部' : 'Back to top'}><ArrowUp size={18}/></a>
+    </footer>
+    <script>
+      const root = document.documentElement
+      const button = document.querySelector<HTMLButtonElement>('#theme')!
+      function updateAppearance() {
+        const dark = root.dataset.theme === 'dark'
+        button.setAttribute('aria-pressed', String(dark))
+        const shot = document.querySelector<HTMLAnchorElement>('.showcase')
+        if (shot) {
+          shot.href = dark ? '/overview-dark.webp' : '/overview-light.webp'
+          shot.querySelector('source')!.media = dark ? 'all' : 'not all'
+        }
+      }
+      updateAppearance()
+      button.hidden = false
+      button.addEventListener('click', () => {
+        root.dataset.theme = root.dataset.theme === 'light' ? 'dark' : 'light'
+        updateAppearance()
+        try {
+          sessionStorage.setItem('verge-theme', root.dataset.theme)
+        } catch {
+          // The switch still works for the current page when storage is blocked.
+        }
+      })
+    </script>
+  </body>
+</html>

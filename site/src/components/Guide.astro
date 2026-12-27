@@ -1,0 +1,56 @@
+---
+import type { MarkdownInstance } from 'astro'
+import { ArrowLeft, ArrowRight, BookOpen, ChevronDown, FileCode2, List, Route, ScanSearch, SlidersHorizontal, SquareTerminal, Wrench } from 'lucide-react'
+import { guidePath, topics, type Topic } from '../guides'
+import Site from './Site.astro'
+import '../guides.css'
+
+interface Props { zh: boolean; topic: Topic }
+const { zh, topic } = Astro.props
+const pages = import.meta.glob<MarkdownInstance<{ title: string; description: string }>>('../guides/*/*.md', { eager: true })
+const icons = { start: BookOpen, profiles: SlidersHorizontal, routing: Route, diagnostics: Wrench, capture: ScanSearch, automation: SquareTerminal, build: FileCode2 }
+const chapters = topics.map(id => {
+  const page = pages[`../guides/${zh ? 'zh' : 'en'}/${id}.md`]
+  return { id, page, title: page.frontmatter.title, href: (zh ? '' : '/en') + guidePath(id) }
+})
+const index = topics.indexOf(topic)
+const { page, title } = chapters[index]
+const { Content } = page
+const headings = page.getHeadings().filter(({depth}) => depth === 2)
+const previous = chapters[index - 1]
+const next = chapters[index + 1]
+const guide = zh ? '使用指南' : 'User guide'
+---
+<Site {zh} title={`${title} — Verge ${guide}`} description={page.frontmatter.description} path={guidePath(topic)}>
+  <div class="manual">
+    <nav class="chapters" aria-label={guide}>
+      <details open>
+        <summary><List size={17} />{guide}<ChevronDown size={16} /></summary>
+        {chapters.map(({ id, href, title }) => {
+          const Icon = icons[id]
+          return <a href={href} aria-current={id === topic ? 'page' : undefined}><Icon size={16} strokeWidth={1.7} />{title}</a>
+        })}
+      </details>
+    </nav>
+    <article class="chapter">
+      <h1>{title}</h1>
+      <p class="lead">{page.frontmatter.description}</p>
+      <div class="prose"><Content /></div>
+      <nav class="siblings" aria-label={zh ? '相邻章节' : 'Adjacent chapters'}>
+        {previous && <a href={previous.href} rel="prev"><ArrowLeft size={16} />{previous.title}</a>}
+        {next && <a href={next.href} rel="next">{next.title}<ArrowRight size={16} /></a>}
+      </nav>
+    </article>
+    <nav class="outline" aria-label={zh ? '本页目录' : 'On this page'}>
+      <strong>{zh ? '本页目录' : 'On this page'}</strong>
+      {headings.map(({slug, text}) => <a href={'#' + slug}>{text}</a>)}
+    </nav>
+  </div>
+</Site>
+<script>
+  const chapters = document.querySelector<HTMLDetailsElement>('.chapters details')!
+  const narrow = matchMedia('(max-width: 760px)')
+  function adapt() { chapters.open = !narrow.matches }
+  adapt()
+  narrow.addEventListener('change', adapt)
+</script>

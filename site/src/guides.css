@@ -1,0 +1,82 @@
+.manual {
+  display: grid;
+  grid-template-columns: 198px minmax(0, 1fr) 164px;
+  gap: 46px;
+  align-items: start;
+  width: min(100% - 96px, 1080px);
+  margin: 0 auto;
+  border-top: 1px solid var(--line);
+  padding-block: 52px 84px;
+}
+.chapters, .outline {
+  position: sticky;
+  top: 28px;
+  font-size: 14px;
+  color: var(--muted);
+}
+.chapters summary, .outline strong {
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 24px;
+  display: flex;
+  align-items: center;
+  padding: 0 0 13px;
+}
+.chapters summary { padding-inline: 10px; gap: 8px }
+.chapters summary svg:last-child { margin-left: auto }
+.chapters a {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  margin: 2px 0;
+  border-radius: 7px;
+}
+.chapters svg, .siblings svg { flex: none }
+.chapters a:hover { background: color-mix(in srgb, var(--accent) 6%, transparent) }
+.chapters [aria-current] { color: var(--accent); background: var(--accent-soft); font-weight: 600 }
+.outline a {
+  display: block;
+  border-left: 1px solid var(--line);
+  padding: 6px 0 6px 14px;
+  font-size: 13px;
+}
+.outline a:hover { color: var(--accent); border-color: var(--accent) }
+.chapter { min-width: 0; overflow-wrap: anywhere }
+.chapter h1 { font-size: clamp(32px, 3vw, 40px); line-height: 1.27; letter-spacing: -.036em }
+.chapter .lead { color: var(--muted); margin: 14px 0 34px; font-size: 18px; line-height: 1.75 }
+.prose { line-height: 1.85 }
+.prose h2 { font-size: 23px; margin: 38px 0 14px; line-height: 1.45; letter-spacing: -.024em; scroll-margin-top: 26px }
+.prose h3 { font-size: 18px; margin: 28px 0 10px }
+.prose p { margin-bottom: 14px }
+.prose ol, .prose ul { padding-left: 1.45em; margin: 0 0 18px }
+.prose li { padding-left: 4px; margin-bottom: 8px }
+.prose li::marker { color: var(--accent); font-weight: 600 }
+.prose :not(pre) > code { background: var(--accent-soft); padding: 2px 5px; border-radius: 4px; font-size: .89em }
+.prose code { font-family: ui-monospace, Menlo, Consolas, monospace }
+.prose pre { line-height: 1.7; border: 1px solid var(--line); margin: 14px 0 20px }
+.prose blockquote { margin: 20px 0; border-left: 3px solid var(--accent); padding-left: 16px; color: var(--muted) }
+.prose a, .siblings a { color: var(--accent); text-underline-offset: 4px }
+.prose a { text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--accent) 55%, transparent) }
+.prose a:hover, .siblings a:hover { text-decoration: underline }
+.siblings { margin-top: 50px; padding-top: 22px; border-top: 1px solid var(--line); display: flex; gap: 18px; font-size: 15px }
+.siblings a { display: flex; gap: 8px; align-items: center }
+.siblings [rel="next"] { margin-left: auto; text-align: right }
+@media (max-width: 1060px) {
+  .manual { grid-template-columns: 190px minmax(0, 1fr); gap: 36px; width: calc(100% - 56px) }
+  .outline { display: none }
+}
+@media (max-width: 760px) {
+  .manual { display: block; width: calc(100% - 40px); padding: 0 0 54px }
+  .chapters { position: static; border-bottom: 1px solid var(--line); margin-bottom: 30px }
+  .chapters summary { padding: 12px 0 }
+  .chapters details[open] { padding-bottom: 12px }
+  .chapter .lead { font-size: 16px; margin-bottom: 25px }
+  .prose h2 { font-size: 21px; margin-top: 30px }
+  .siblings { font-size: 14px }
+}
+.prose table { width: 100%; border-collapse: collapse; margin-block: 18px 24px; font-size: 15px }
+.prose th, .prose td { padding: 10px 12px; border-bottom: 1px solid var(--line); text-align: left }
+.prose th { background: var(--accent-soft) }
+.prose td:last-child { white-space: nowrap }

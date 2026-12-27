@@ -1,0 +1,24 @@
+---
+// Vary both control points and endpoints so individual routes fan out at the edges.
+const lines = Array.from({length: 28}, (_, i) => {
+  const y = i * 8
+  return `M-40 ${90+y} C230 ${80+y*1.6} 270 ${520-y*.68} 710 465 S1230 ${-105+y*2} 1580 ${165-y*.40}`
+})
+---
+<svg class="routes" viewBox="0 0 1440 580" fill="none" preserveAspectRatio="none" aria-hidden="true">
+  <defs>
+    <linearGradient id="fade">
+      <stop stop-color="currentColor" stop-opacity=".34"/>
+      <stop offset=".32" stop-color="currentColor" stop-opacity=".05"/>
+      <stop offset=".68" stop-color="currentColor" stop-opacity=".05"/>
+      <stop offset="1" stop-color="currentColor" stop-opacity=".36"/>
+    </linearGradient>
+  </defs>
+  <g stroke="url(#fade)" stroke-width=".85">
+    {lines.map(d => <path d={d} />)}
+  </g>
+  {[3, 14, 23].map((i, k) => (
+    <path d={lines[i]} pathLength="1560" stroke="currentColor" stroke-linecap="round" stroke-width={k === 1 ? 6 : 4}
+      stroke-dasharray={`0 ${102+k*97} .01 ${1120+k*38} .01 1560`} />
+  ))}
+</svg>
