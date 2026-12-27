@@ -38,9 +38,9 @@ const MAX_VISIBLE_AUDIT_ENTRIES: usize = 20;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum McpClientSnippetKind {
     OAuthUrl,
-    Cursor,
-    Claude,
     Codex,
+    Claude,
+    Cursor,
     OpenCode,
     DeepSeekHarness,
     KimiCode,
@@ -51,9 +51,9 @@ pub(crate) enum McpClientSnippetKind {
 }
 
 pub(crate) const MCP_CLIENTS: [McpClientSnippetKind; 10] = [
-    McpClientSnippetKind::Cursor,
-    McpClientSnippetKind::Claude,
     McpClientSnippetKind::Codex,
+    McpClientSnippetKind::Claude,
+    McpClientSnippetKind::Cursor,
     McpClientSnippetKind::OpenCode,
     McpClientSnippetKind::DeepSeekHarness,
     McpClientSnippetKind::KimiCode,
@@ -67,9 +67,9 @@ impl McpClientSnippetKind {
     pub(crate) fn display_name(self) -> &'static str {
         match self {
             Self::OAuthUrl => "OAuth URL",
-            Self::Cursor => "Cursor",
-            Self::Claude => "Claude Code",
             Self::Codex => "Codex",
+            Self::Claude => "Claude Code",
+            Self::Cursor => "Cursor",
             Self::OpenCode => "OpenCode",
             Self::DeepSeekHarness => "DeepSeek Harness",
             Self::KimiCode => "Kimi Code",
@@ -83,9 +83,9 @@ impl McpClientSnippetKind {
     pub(crate) fn config_hint(self) -> &'static str {
         match self {
             Self::OAuthUrl => "Streamable HTTP URL",
-            Self::Cursor => ".cursor/mcp.json (JSON)",
-            Self::Claude => ".mcp.json / ~/.claude.json (JSON)",
             Self::Codex => "~/.codex/config.toml (TOML)",
+            Self::Claude => ".mcp.json / ~/.claude.json (JSON)",
+            Self::Cursor => ".cursor/mcp.json (JSON)",
             Self::OpenCode => "opencode.json (JSON)",
             Self::DeepSeekHarness => "mcp.json (JSON)",
             Self::KimiCode => "~/.kimi/mcp.json (JSON)",
@@ -111,7 +111,7 @@ impl McpForm {
             port: cx.new(|cx| InputState::new(window, cx).placeholder(default_port)),
             applied_port: None,
             reveal_static_token: false,
-            selected_client: McpClientSnippetKind::Cursor,
+            selected_client: McpClientSnippetKind::Codex,
         }
     }
 
@@ -1839,7 +1839,7 @@ pub(super) fn render(
                                 .debug_selector(|| "mcp-copy-client-config".into())
                                 .small()
                                 .h(control_height)
-                                .primary()
+                                .outline()
                                 .cursor_pointer()
                                 .icon(IconName::Copy)
                                 .label(tr(lang, "mcp.quick_copy.copy_config"))
@@ -2171,9 +2171,9 @@ mod tests {
         let url = "http://127.0.0.1:31415/mcp";
         let token = "vrg_secret";
         let expected_names = [
-            "Cursor",
-            "Claude Code",
             "Codex",
+            "Claude Code",
+            "Cursor",
             "OpenCode",
             "DeepSeek Harness",
             "Kimi Code",
@@ -2184,6 +2184,19 @@ mod tests {
         ];
         let actual_names: Vec<&str> = MCP_CLIENTS.iter().map(|c| c.display_name()).collect();
         assert_eq!(actual_names, expected_names);
+        assert_eq!(MCP_CLIENTS[0], McpClientSnippetKind::Codex);
+        assert_eq!(
+            McpClientSnippetKind::Codex.config_hint(),
+            "~/.codex/config.toml (TOML)"
+        );
+        assert_eq!(
+            McpClientSnippetKind::Claude.config_hint(),
+            ".mcp.json / ~/.claude.json (JSON)"
+        );
+        assert_eq!(
+            McpClientSnippetKind::Cursor.config_hint(),
+            ".cursor/mcp.json (JSON)"
+        );
 
         for client in MCP_CLIENTS {
             assert!(!client.config_hint().is_empty());

@@ -6723,21 +6723,10 @@ fn settings_mcp_s1_rail_search_controls_and_actions(cx: &mut TestAppContext) {
         Some("http://127.0.0.1:31415/mcp")
     );
 
-    let copy_btn = cx.debug_bounds("mcp-copy-client-config").unwrap();
-    cx.simulate_click(copy_btn.center(), Modifiers::default());
-    cx.run_until_parked();
-    let cursor_text = cx
-        .read_from_clipboard()
-        .and_then(|item| item.text())
-        .unwrap();
-    assert!(cursor_text.contains("\"mcpServers\""));
-    assert!(cursor_text.contains("Bearer vrg_test_token_123456"));
-
-    view.update(cx, |v, cx| {
-        v.mcp_form.selected_client = crate::pages::settings::mcp::McpClientSnippetKind::Codex;
-        cx.notify();
-    });
-    cx.run_until_parked();
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.mcp_form.selected_client),
+        crate::pages::settings::mcp::McpClientSnippetKind::Codex
+    );
     let copy_btn = cx.debug_bounds("mcp-copy-client-config").unwrap();
     cx.simulate_click(copy_btn.center(), Modifiers::default());
     cx.run_until_parked();
@@ -6746,7 +6735,24 @@ fn settings_mcp_s1_rail_search_controls_and_actions(cx: &mut TestAppContext) {
         .and_then(|item| item.text())
         .unwrap();
     assert!(codex_text.contains("[mcp_servers.verge]"));
+    assert!(codex_text.contains("http://127.0.0.1:31415/mcp"));
     assert!(codex_text.contains("Bearer vrg_test_token_123456"));
+
+    view.update(cx, |v, cx| {
+        v.mcp_form.selected_client = crate::pages::settings::mcp::McpClientSnippetKind::Cursor;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let copy_btn = cx.debug_bounds("mcp-copy-client-config").unwrap();
+    cx.simulate_click(copy_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    let cursor_text = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap();
+    assert!(cursor_text.contains("\"mcpServers\""));
+    assert!(cursor_text.contains("http://127.0.0.1:31415/mcp"));
+    assert!(cursor_text.contains("Bearer vrg_test_token_123456"));
 
     // 4) Reveal token toggle flips retained state; revoke & clear dispatch expected commands.
     let toggle_btn = cx.debug_bounds("mcp-toggle-token").unwrap();
