@@ -457,7 +457,8 @@ fn event_topic(event: &RealtimeEvent) -> Option<RealtimeTopic> {
         RealtimeEvent::Reconnecting { .. }
         | RealtimeEvent::McpActivity(_)
         | RealtimeEvent::McpAuthPending(_)
-        | RealtimeEvent::McpClientsUpdated(_) => return None,
+        | RealtimeEvent::McpClientsUpdated(_)
+        | RealtimeEvent::TunFailureAlert(_) => return None,
     })
 }
 

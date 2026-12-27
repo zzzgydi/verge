@@ -8804,3 +8804,140 @@ fn global_error_overlay_never_shifts_overview_layout_and_startup_probes_do_not_f
         "floating global error overlay must not displace home-body"
     );
 }
+
+#[gpui_kit::test]
+fn tun_failure_banner_persists_across_pages_copies_redacted_diagnostics_and_dismisses(
+    cx: &mut TestAppContext,
+) {
+    use crate::{
+        domain::{
+            AppCommand, ApplicationSettings, ApplicationSettingsSnapshot, NetworkSettings,
+            TunFailureAlert, TunFailureReason,
+        },
+        i18n::{Lang, tr},
+        ipc::InitialSnapshot,
+        ui::{Page, UiRequest},
+        view::format_tun_alert_summary,
+    };
+
+    cx.update(gpui_kit::init);
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder = Rc::new(RefCell::new(None));
+    let copy = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *copy.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1160.), gpui_kit::px(700.)));
+
+    let diagnostics = concat!(
+        "Verge TUN Recovery Failure Diagnostics (Redacted)\n",
+        "reason: managed_core_exited\n",
+        "recovery_attempts: 3 (backoff_seconds: 1, 3, 5)\n",
+        "traffic_notice: TUN stopped after automatic recovery failed; system traffic may go direct (no Kill Switch).\n",
+    )
+    .to_owned();
+    let alert = TunFailureAlert {
+        id: 42,
+        reason: TunFailureReason::ManagedCoreExited,
+        initial_detail: "TUN-managed Mihomo core exited with code 1".into(),
+        last_error: "Elevated Mihomo core exited before becoming healthy".into(),
+        attempts: 3,
+        backoff_seconds: vec![1, 3, 5],
+        occurred_at: 1_735_280_000,
+        diagnostics: diagnostics.clone(),
+    };
+
+    // Bilingual summary & suggestion formatting cover both zh-CN and en.
+    let zh_summary = format_tun_alert_summary(Lang::ZhCn, &alert);
+    let en_summary = format_tun_alert_summary(Lang::En, &alert);
+    assert!(zh_summary.contains("TUN 托管内核异常退出"));
+    assert!(zh_summary.contains("3"));
+    assert!(zh_summary.contains("Kill Switch"));
+    assert!(en_summary.contains("TUN-managed Mihomo core exited unexpectedly"));
+    assert!(en_summary.contains("3"));
+    assert!(en_summary.contains("direct"));
+    assert!(!tr(Lang::ZhCn, alert.reason.suggestion_key()).is_empty());
+    assert!(!tr(Lang::En, alert.reason.suggestion_key()).is_empty());
+
+    // Hydrate via InitialSnapshot (simulating opening the GUI after recovery already failed).
+    let initial = InitialSnapshot {
+        application_settings: ApplicationSettingsSnapshot {
+            settings: ApplicationSettings {
+                language: "zh-CN".into(),
+                ..Default::default()
+            },
+            data_directory: "/tmp/verge".into(),
+            app_version: None,
+            network_scene_status: Default::default(),
+        },
+        tun_failure_alert: Some(alert),
+        ..Default::default()
+    };
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.apply_initial_snapshot(initial, window, cx);
+            v.state.network_settings = Some(NetworkSettings {
+                tun_enabled: false,
+                dns_enabled: true,
+                ipv6_enabled: false,
+            });
+            v.state.page = Page::Home;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let pane = cx.debug_bounds("content-pane").unwrap();
+    let banner = cx
+        .debug_bounds("tun-failure-banner")
+        .expect("persistent TUN failure banner must be visible on Home");
+    let header = cx.debug_bounds("page-header").unwrap();
+    let body = cx.debug_bounds("home-body").unwrap();
+    assert!(banner.top() >= pane.top());
+    assert!(
+        header.top() >= banner.bottom(),
+        "TUN failure banner must sit above PageHeader without overlapping it"
+    );
+    assert!(body.top() >= header.bottom());
+
+    // Banner persists across page navigation (Home -> Proxies -> Settings).
+    for page in [Page::Proxies, Page::Settings, Page::Home] {
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate(page, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("tun-failure-banner").is_some(),
+            "TUN failure banner must persist on {page:?}"
+        );
+    }
+
+    // Clicking "Copy Diagnostics" writes the redacted diagnostics to clipboard.
+    let copy_btn = cx
+        .debug_bounds("tun-alert-copy-diagnostics")
+        .expect("copy diagnostics button");
+    cx.simulate_click(copy_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let copied = cx.update(|_, app| app.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied.as_deref(), Some(diagnostics.as_str()));
+
+    // Clicking "Dismiss" clears the banner and dispatches DismissTunFailureAlert to daemon.
+    let dismiss_btn = cx
+        .debug_bounds("tun-alert-dismiss")
+        .expect("dismiss button");
+    cx.simulate_click(dismiss_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("tun-failure-banner").is_none());
+    let dispatched: Vec<_> = rx.try_iter().collect();
+    assert!(
+        dispatched
+            .iter()
+            .any(|env| env.request == UiRequest::Profile(AppCommand::DismissTunFailureAlert)),
+        "dismissing banner must notify daemon to clear persistent alert"
+    );
+}

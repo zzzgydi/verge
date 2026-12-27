@@ -1,11 +1,23 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::*;
 use crate::{
     application::{CoreControl as _, RuntimeControl as _},
-    domain::{NetworkSettings, ProxyGroup, ProxySnapshot, RunMode, RuntimeCommandResult},
+    domain::{
+        HelperStatus, NetworkSettings, ProxyGroup, ProxySnapshot, RunMode, RuntimeCommandResult,
+        TunFailureAlert, TunFailureReason,
+    },
 };
 
+/// Non-blocking backoff schedule for quiet TUN automatic recovery: 1s, 3s, 5s.
+pub(super) const TUN_RECOVERY_BACKOFFS: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(5),
+];
+
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct RuntimeBaseline {
+pub(super) struct RuntimeBaseline {
     mode: RunMode,
     network: NetworkSettings,
     groups: Vec<ProxyGroup>,
@@ -25,6 +37,59 @@ impl RuntimeBaseline {
             groups,
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct TunSessionContext {
+    settings: NetworkSettings,
+    baseline: Option<RuntimeBaseline>,
+    device: String,
+}
+
+#[derive(Debug)]
+pub(super) enum TunRecoveryPhase {
+    Scheduled {
+        attempt_index: usize,
+        retry_at: Instant,
+    },
+    InFlight {
+        cancel: Arc<AtomicBool>,
+    },
+}
+
+#[derive(Debug)]
+pub(super) struct ActiveTunRecovery {
+    generation: u64,
+    reason: TunFailureReason,
+    initial_detail: String,
+    last_error: String,
+    context: TunSessionContext,
+    phase: TunRecoveryPhase,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TunPollAction {
+    None,
+    RecoveryScheduled,
+    LaunchRecoveryAttempt,
+}
+
+pub(super) struct TunRecoveryCompletion {
+    pub generation: u64,
+    pub attempt_index: usize,
+    pub engine: Option<Engine>,
+    pub result: Result<(crate::platform::TunLease, NetworkSettings, Option<RuntimeBaseline>), AppError>,
+}
+
+#[derive(Debug)]
+pub(super) enum TunRecoveryOutcome {
+    None,
+    RetryScheduled,
+    Recovered(NetworkSettings),
+    Exhausted {
+        alert: TunFailureAlert,
+        network_settings: Option<NetworkSettings>,
+    },
 }
 
 fn runtime_matches(engine: &mut Engine, baseline: &RuntimeBaseline) -> Result<(), AppError> {
@@ -64,7 +129,1097 @@ fn localize_tun_config_error(lang: crate::i18n::Lang, error: AppError) -> AppErr
     error
 }
 
+fn sanitize_single_line(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+pub(super) fn helper_status_for_config(config: &BackendConfig) -> HelperStatus {
+    let client = MacHelperClient::new(&config.helper_socket);
+    match client.status() {
+        status @ HelperStatus::Ready { protocol_version }
+            if protocol_version == verge_helper_protocol::PROTOCOL_VERSION =>
+        {
+            match client.capabilities() {
+                Ok(c)
+                    if c.protocol_version == verge_helper_protocol::PROTOCOL_VERSION
+                        && c.supports_platform_tun() =>
+                {
+                    #[cfg(windows)]
+                    {
+                        let expected_core_sha = SidecarManifest::load(&config.manifest)
+                            .ok()
+                            .and_then(|manifest| {
+                                sidecar_target()
+                                    .ok()
+                                    .and_then(|id| manifest.target(id).ok())
+                                    .map(|entry| entry.executable_sha256.to_ascii_lowercase())
+                            });
+                        if let Some(expected) = expected_core_sha {
+                            let installed = c
+                                .managed_core_sha256
+                                .as_deref()
+                                .map(str::to_ascii_lowercase);
+                            if installed.as_deref() != Some(expected.as_str()) {
+                                return HelperStatus::Incompatible {
+                                    message: "Repair the Windows privileged helper service to update its pinned Mihomo core".into(),
+                                };
+                            }
+                        }
+                        if !crate::platform::windows_data_dirs_match(
+                            &config.data_dir,
+                            c.managed_data_dir.as_deref(),
+                        ) {
+                            return HelperStatus::Incompatible {
+                                message: "Repair the Windows privileged helper service to authorize this Verge data directory".into(),
+                            };
+                        }
+                    }
+                    status
+                }
+                _ => HelperStatus::Incompatible {
+                    message: if cfg!(windows) {
+                        "Repair the Windows privileged helper service to enable TUN mode".into()
+                    } else {
+                        "Repair the helper to upgrade protocol and enable TUN descriptor leases"
+                            .into()
+                    },
+                },
+            }
+        }
+        HelperStatus::Ready { protocol_version } => HelperStatus::Incompatible {
+            message: format!(
+                "helper protocol version {protocol_version} is outdated (expected {}); repair to upgrade",
+                verge_helper_protocol::PROTOCOL_VERSION
+            ),
+        },
+        status => status,
+    }
+}
+
+pub(super) fn format_tun_failure_notification(
+    language: &str,
+    alert: &TunFailureAlert,
+) -> (String, String) {
+    let lang = crate::i18n::Lang::from_code(language);
+    let reason = crate::i18n::tr(lang, alert.reason.label_key());
+    let attempts = alert.attempts.to_string();
+    let title = sanitize_single_line(&format!(
+        "{} — {}",
+        crate::identity::AppChannel::current().name(),
+        crate::i18n::tr(lang, "tun.alert.title")
+    ));
+    let body = sanitize_single_line(&crate::i18n::fmt(
+        lang,
+        "tun.alert.notification_body",
+        &[("reason", reason), ("attempts", &attempts)],
+    ));
+    (truncate_chars(&title, 63), truncate_chars(&body, 240))
+}
+
+pub(super) fn notify_tun_failure(
+    notify: impl FnOnce(&str, &str) -> Result<(), AppError>,
+    language: &str,
+    alert: &TunFailureAlert,
+) -> Result<(), AppError> {
+    let (title, body) = format_tun_failure_notification(language, alert);
+    notify(&title, &body)
+}
+
+/// Returns true if an incoming daemon event represents an explicit user/lifecycle
+/// stop or config replacement that must immediately cancel an in-flight TUN recovery.
+pub(super) fn cancels_in_flight_recovery(event: &DaemonEvent) -> bool {
+    match event {
+        DaemonEvent::Tray(
+            TrayCommand::Quit
+            | TrayCommand::RestartApplication
+            | TrayCommand::SelectProfile(_)
+            | TrayCommand::RestartCore,
+        ) => true,
+        DaemonEvent::Ipc(IpcServerEvent::Request { envelope, .. }) => matches!(
+            envelope.request,
+            UiRequest::Profile(
+                AppCommand::QuitApplication
+                    | AppCommand::RestartApplication
+                    | AppCommand::UninstallHelper
+                    | AppCommand::SelectProfile { .. }
+                    | AppCommand::UpdateCoreNetworkSettings { .. }
+            ) | UiRequest::Runtime(RuntimeCommand::SetNetworkSettings { .. })
+        ),
+        _ => false,
+    }
+}
+
+/// While a background TUN recovery worker owns `Backend::engine`, keep realtime ticks,
+/// window activation, quit, and read-only queries responsive, and defer mutations
+/// until `TunRecoveryAttemptDone` hands `Engine` back.
+pub(super) fn deferred_while_in_flight(event: &DaemonEvent) -> bool {
+    match event {
+        DaemonEvent::TunRecoveryAttemptDone(_)
+        | DaemonEvent::ProxyCompleted(_)
+        | DaemonEvent::RealtimeTick
+        | DaemonEvent::TrayRefreshed(_)
+        | DaemonEvent::WorkerDone { .. }
+        | DaemonEvent::ProviderUpdateDone { .. }
+        | DaemonEvent::McpActivity(_)
+        | DaemonEvent::McpAuthPending(_)
+        | DaemonEvent::McpClientsUpdated(_)
+        | DaemonEvent::Ipc(
+            IpcServerEvent::Connected { .. } | IpcServerEvent::Disconnected { .. },
+        )
+        | DaemonEvent::Tray(TrayCommand::ShowMainWindow | TrayCommand::Quit) => false,
+        #[cfg(target_os = "macos")]
+        DaemonEvent::HotkeyPressed => false,
+        DaemonEvent::Ipc(IpcServerEvent::Request { envelope, .. }) => !matches!(
+            envelope.request,
+            UiRequest::Profile(
+                AppCommand::QuitApplication
+                    | AppCommand::DismissTunFailureAlert
+                    | AppCommand::GetRecentLogs { .. }
+                    | AppCommand::GetApplicationSettings
+                    | AppCommand::GetHelperStatus
+                    | AppCommand::ListProfiles
+                    | AppCommand::GetRuntimeSettings
+                    | AppCommand::GetCoreNetworkSettings
+                    | AppCommand::GetMcpSnapshot
+                    | AppCommand::GetNetworkTestCache
+            ) | UiRequest::Optimization(crate::optimization::Command::GetState)
+                | UiRequest::Runtime(
+                    RuntimeCommand::StartRealtime { .. }
+                        | RuntimeCommand::StopRealtime
+                        | RuntimeCommand::DrainRealtime
+                )
+        ),
+        _ => true,
+    }
+}
+
+fn check_cancelled(cancel: &AtomicBool) -> Result<(), AppError> {
+    if cancel.load(Ordering::SeqCst) {
+        Err(AppError::new(
+            ErrorCode::Conflict,
+            "TUN recovery cancelled",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn run_tun_recovery_attempt(
+    mut engine: Engine,
+    mut profiles: FileProfileStore,
+    config: BackendConfig,
+    selected: ProfileId,
+    settings: NetworkSettings,
+    baseline: Option<RuntimeBaseline>,
+    lang: crate::i18n::Lang,
+    cancel: Arc<AtomicBool>,
+) -> (
+    Engine,
+    Result<(crate::platform::TunLease, NetworkSettings, Option<RuntimeBaseline>), AppError>,
+) {
+    let result = (|| {
+        check_cancelled(&cancel)?;
+        match helper_status_for_config(&config) {
+            HelperStatus::Ready { .. } => {}
+            HelperStatus::NotInstalled => {
+                return Err(AppError::new(
+                    ErrorCode::PlatformFailed,
+                    crate::i18n::tr(lang, "tun.error.helper_not_installed"),
+                ));
+            }
+            HelperStatus::Incompatible { message } => {
+                return Err(AppError::new(
+                    ErrorCode::PlatformFailed,
+                    crate::i18n::fmt(
+                        lang,
+                        "tun.error.helper_incompatible",
+                        &[("message", &message)],
+                    ),
+                ));
+            }
+        }
+        check_cancelled(&cancel)?;
+        let probe_device = if cfg!(windows) { "Verge" } else { "utun0" };
+        profiles.set_tun_device(Some((probe_device.into(), settings.ipv6_enabled)));
+        let candidate = profiles.yaml(&selected).and_then(|yaml| {
+            profiles.prepare_runtime_candidate(
+                &selected,
+                &yaml,
+                config.controller,
+                &config.secret,
+            )
+        });
+        profiles.set_tun_device(None);
+        let candidate = candidate.map_err(|error| localize_tun_config_error(lang, error))?;
+        engine.supervisor.validate_candidate(candidate.path())?;
+        check_cancelled(&cancel)?;
+
+        #[cfg(windows)]
+        let (lease, applied) = {
+            let helper_pipe = config.helper_socket.clone();
+            let lease = crate::platform::TunLease::managed_marker("Verge");
+            profiles.set_tun_device(Some((lease.device.clone(), settings.ipv6_enabled)));
+            let applied = (|| {
+                let candidate =
+                    profiles.materialize_runtime(&selected, config.controller, &config.secret)?;
+                engine.supervisor.set_managed_helper_pipe(Some(helper_pipe));
+                let mut core =
+                    SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(8));
+                core.validate_candidate(&candidate)?;
+                core.apply_config(&candidate)?;
+                let deadline = Instant::now() + Duration::from_secs(8);
+                let mut last_tun_error: Option<AppError> = None;
+                loop {
+                    check_cancelled(&cancel)?;
+                    let _ = engine.supervisor.poll(Instant::now());
+                    if !matches!(
+                        engine.supervisor.state(),
+                        crate::mihomo::SupervisorState::Running { .. }
+                    ) {
+                        return Err(AppError::new(
+                            ErrorCode::CoreUnavailable,
+                            "Elevated Mihomo core exited before becoming healthy",
+                        ));
+                    }
+                    if engine.runtime.version().is_ok() {
+                        match engine.runtime.verify_tun(&lease.device) {
+                            Ok(()) => break,
+                            Err(err) => last_tun_error = Some(err),
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(last_tun_error.unwrap_or_else(|| {
+                            AppError::new(
+                                ErrorCode::RequestTimeout,
+                                "Timed out waiting for elevated Mihomo TUN core",
+                            )
+                        }));
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                check_cancelled(&cancel)?;
+                if let Some(mut saved) = baseline.clone() {
+                    saved.network.tun_enabled = true;
+                    restore_selections(&mut engine, &saved)?;
+                }
+                engine.runtime.verify_tun(&lease.device)?;
+                let actual = engine.runtime.network_settings()?;
+                if !actual.tun_enabled {
+                    return Err(AppError::new(
+                        ErrorCode::PlatformFailed,
+                        "TUN state verification failed after recovery",
+                    ));
+                }
+                let updated_baseline = engine.runtime.mode().ok().and_then(|mode| {
+                    engine
+                        .runtime
+                        .proxy_groups()
+                        .ok()
+                        .map(|groups| RuntimeBaseline::new(mode, actual.clone(), groups))
+                });
+                Ok((actual, updated_baseline))
+            })();
+            (lease, applied)
+        };
+
+        #[cfg(unix)]
+        let (lease, applied) = {
+            let mut lease =
+                crate::platform::TunLease::prepare(&config.helper_socket, settings.ipv6_enabled)?;
+            if let Err(err) = check_cancelled(&cancel) {
+                let _ = lease.release();
+                return Err(err);
+            }
+            let fd = match lease.fd.try_clone() {
+                Ok(fd) => fd,
+                Err(_) => {
+                    let _ = lease.release();
+                    return Err(AppError::new(
+                        ErrorCode::PlatformFailed,
+                        "Cannot inherit TUN descriptor",
+                    ));
+                }
+            };
+            engine.supervisor.set_tun_fd(Some(fd));
+            profiles.set_tun_device(Some((lease.device.clone(), settings.ipv6_enabled)));
+            let applied = (|| {
+                let candidate =
+                    profiles.materialize_runtime(&selected, config.controller, &config.secret)?;
+                let mut core =
+                    SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
+                core.validate_candidate(&candidate)?;
+                core.apply_config(&candidate)?;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    check_cancelled(&cancel)?;
+                    let _ = engine.supervisor.poll(Instant::now());
+                    if !matches!(
+                        engine.supervisor.state(),
+                        crate::mihomo::SupervisorState::Running { .. }
+                    ) {
+                        return Err(AppError::new(
+                            ErrorCode::CoreUnavailable,
+                            "TUN-managed Mihomo core exited before becoming healthy",
+                        ));
+                    }
+                    let last_error = match engine.supervisor.health(Duration::from_millis(250)) {
+                        Ok(_) => break,
+                        Err(err) => err,
+                    };
+                    if Instant::now() >= deadline {
+                        return Err(last_error);
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                check_cancelled(&cancel)?;
+                if let Some(mut saved) = baseline.clone() {
+                    saved.network.tun_enabled = true;
+                    restore_selections(&mut engine, &saved)?;
+                }
+                engine.runtime.verify_tun(&lease.device)?;
+                lease.activate()?;
+                check_cancelled(&cancel)?;
+                let actual = engine.runtime.network_settings()?;
+                if !actual.tun_enabled {
+                    return Err(AppError::new(
+                        ErrorCode::PlatformFailed,
+                        "TUN state verification failed after recovery",
+                    ));
+                }
+                let updated_baseline = engine.runtime.mode().ok().and_then(|mode| {
+                    engine
+                        .runtime
+                        .proxy_groups()
+                        .ok()
+                        .map(|groups| RuntimeBaseline::new(mode, actual.clone(), groups))
+                });
+                Ok((actual, updated_baseline))
+            })();
+            (lease, applied)
+        };
+
+        #[cfg(all(not(unix), not(windows)))]
+        let (lease, applied): (
+            crate::platform::TunLease,
+            Result<(NetworkSettings, Option<RuntimeBaseline>), AppError>,
+        ) = (
+            crate::platform::TunLease {
+                device: String::new(),
+            },
+            Err(AppError::new(
+                ErrorCode::PlatformFailed,
+                "TUN recovery is unsupported on this platform",
+            )),
+        );
+
+        match applied {
+            Ok((actual, updated_baseline)) => Ok((lease, actual, updated_baseline)),
+            Err(cause) => {
+                let _ = engine.supervisor.stop();
+                #[cfg(unix)]
+                engine.supervisor.set_tun_fd(None);
+                #[cfg(windows)]
+                engine.supervisor.set_managed_helper_pipe(None);
+                let _ = lease.release();
+                Err(cause)
+            }
+        }
+    })();
+
+    (engine, result)
+}
+
 impl Backend {
+    pub(super) fn tun_recovery_active(&self) -> bool {
+        self.tun_recovery.is_some()
+    }
+
+    pub(super) fn tun_recovery_in_flight(&self) -> bool {
+        matches!(
+            self.tun_recovery.as_ref().map(|r| &r.phase),
+            Some(TunRecoveryPhase::InFlight { .. })
+        )
+    }
+
+    /// Cancels any scheduled or in-flight automatic TUN recovery so explicit
+    /// user disable, helper uninstall, profile switch, or app shutdown never
+    /// restarts TUN behind the user's back.
+    pub(super) fn cancel_tun_recovery(&mut self) {
+        if let Some(active) = self.tun_recovery.take() {
+            if let TunRecoveryPhase::InFlight { cancel, .. } = active.phase {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            self.tun_recovery_generation = self.tun_recovery_generation.wrapping_add(1);
+            self.log_app("info", "已取消待执行的 TUN 自动恢复");
+        }
+        self.tun_session = None;
+    }
+
+    pub(super) fn dismiss_tun_failure_alert(&mut self) -> bool {
+        self.tun_failure_alert.take().is_some()
+    }
+
+    pub(super) fn record_tun_runtime_selection(&mut self, request: &RuntimeCommand) {
+        let Some(session) = self.tun_session.as_mut() else {
+            return;
+        };
+        let Some(baseline) = session.baseline.as_mut() else {
+            return;
+        };
+        match request {
+            RuntimeCommand::SetMode { mode } => {
+                baseline.mode = *mode;
+            }
+            RuntimeCommand::SelectProxy { group, proxy } => {
+                if let Some(entry) = baseline.groups.iter_mut().find(|g| g.name == *group) {
+                    entry.selected = Some(proxy.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn poll_tun_at(&mut self, now: Instant) -> Result<TunPollAction, AppError> {
+        if self.quit_requested || self.restart_requested {
+            return Ok(TunPollAction::None);
+        }
+
+        if let Some(active) = &self.tun_recovery {
+            return match &active.phase {
+                TunRecoveryPhase::Scheduled { retry_at, .. } if now >= *retry_at => {
+                    Ok(TunPollAction::LaunchRecoveryAttempt)
+                }
+                _ => Ok(TunPollAction::None),
+            };
+        }
+
+        if self.tun_lease.is_none() {
+            if let Some(engine) = &mut self.engine {
+                let previous = engine.supervisor.state().clone();
+                engine.supervisor.poll(now)?;
+                if *engine.supervisor.state() != previous {
+                    self.optimization.invalidate();
+                }
+            }
+            return Ok(TunPollAction::None);
+        }
+
+        // TUN is supposed to be active: detect helper disconnect, managed core exit,
+        // or runtime TUN state verification failure and begin quiet auto-recovery.
+        let mut detected: Option<(TunFailureReason, String)> = None;
+
+        if self
+            .tun_lease
+            .as_ref()
+            .is_some_and(|lease| !lease.connected())
+        {
+            detected = Some((
+                TunFailureReason::HelperDisconnected,
+                "Privileged helper lease disconnected".into(),
+            ));
+        }
+
+        if detected.is_none()
+            && let Some(engine) = &mut self.engine
+        {
+            let previous = engine.supervisor.state().clone();
+            match engine.supervisor.poll(now) {
+                Ok(()) => {
+                    if *engine.supervisor.state() != previous {
+                        self.optimization.invalidate();
+                    }
+                }
+                Err(error) => {
+                    detected = Some((self.classify_core_or_helper_failure(), error.message));
+                }
+            }
+        }
+
+        if detected.is_none()
+            && self.engine.as_ref().is_none_or(|e| {
+                !matches!(
+                    e.supervisor.state(),
+                    crate::mihomo::SupervisorState::Running { .. }
+                )
+            })
+        {
+            let helper = self.helper_status();
+            let reason = match helper {
+                HelperStatus::Ready { .. } => TunFailureReason::ManagedCoreExited,
+                HelperStatus::NotInstalled | HelperStatus::Incompatible { .. } => {
+                    TunFailureReason::HelperDisconnected
+                }
+            };
+            let detail = self.describe_managed_core_exit(&helper);
+            detected = Some((reason, detail));
+        }
+
+        if detected.is_none()
+            && let Some(lease) = &self.tun_lease
+        {
+            let device = lease.device.clone();
+            match self.engine.as_mut() {
+                Some(engine) => {
+                    if let Err(error) = engine.runtime.verify_tun(&device) {
+                        detected = Some((TunFailureReason::StateVerificationFailed, error.message));
+                    }
+                }
+                None => {
+                    detected = Some((
+                        TunFailureReason::ManagedCoreExited,
+                        "Mihomo engine is not running".into(),
+                    ));
+                }
+            }
+        }
+
+        if let Some((reason, detail)) = detected {
+            self.begin_tun_recovery(reason, detail, now);
+            return Ok(TunPollAction::RecoveryScheduled);
+        }
+
+        Ok(TunPollAction::None)
+    }
+
+    fn classify_core_or_helper_failure(&self) -> TunFailureReason {
+        match self.helper_status() {
+            HelperStatus::Ready { .. } => TunFailureReason::ManagedCoreExited,
+            HelperStatus::NotInstalled | HelperStatus::Incompatible { .. } => {
+                TunFailureReason::HelperDisconnected
+            }
+        }
+    }
+
+    fn describe_managed_core_exit(&mut self, helper: &HelperStatus) -> String {
+        let mut exit_code: Option<i32> = None;
+        let mut last_stderr: Option<String> = None;
+        if let Some(engine) = &mut self.engine {
+            for event in engine.supervisor.drain_events() {
+                match event {
+                    crate::mihomo::SupervisorEvent::Exited { code } => exit_code = code,
+                    crate::mihomo::SupervisorEvent::Failed { last_code, .. } => {
+                        exit_code = last_code
+                    }
+                    _ => {}
+                }
+            }
+            if exit_code.is_none()
+                && let crate::mihomo::SupervisorState::Failed { last_code, .. } =
+                    engine.supervisor.state()
+            {
+                exit_code = *last_code;
+            }
+            last_stderr = engine
+                .supervisor
+                .logs()
+                .into_iter()
+                .rev()
+                .find(|line| !line.message.trim().is_empty())
+                .map(|line| line.message);
+        }
+        let helper_note = match helper {
+            HelperStatus::Ready { .. } => None,
+            HelperStatus::NotInstalled => Some("Privileged helper service is unavailable".into()),
+            HelperStatus::Incompatible { message } => {
+                Some(format!("Privileged helper incompatible: {message}"))
+            }
+        };
+        if let Some(note) = helper_note {
+            return note;
+        }
+        match (exit_code, last_stderr) {
+            (Some(code), Some(stderr)) => {
+                format!("TUN-managed Mihomo core exited with code {code}: {stderr}")
+            }
+            (Some(code), None) => format!("TUN-managed Mihomo core exited with code {code}"),
+            (None, Some(stderr)) => {
+                format!("TUN-managed Mihomo core exited unexpectedly: {stderr}")
+            }
+            (None, None) => "TUN-managed Mihomo core exited unexpectedly".into(),
+        }
+    }
+
+    fn begin_tun_recovery(&mut self, reason: TunFailureReason, raw_detail: String, now: Instant) {
+        let latest_baseline = self.tun_baseline().ok();
+        let device = self
+            .tun_lease
+            .as_ref()
+            .map(|lease| lease.device.clone())
+            .or_else(|| self.tun_session.as_ref().map(|ctx| ctx.device.clone()))
+            .unwrap_or_else(|| if cfg!(windows) { "Verge" } else { "utun0" }.into());
+        let mut context = self.tun_session.clone().unwrap_or_else(|| {
+            let ipv6_enabled = self
+                .profiles
+                .network_override_ref()
+                .is_some_and(|n| n.ipv6);
+            TunSessionContext {
+                settings: NetworkSettings {
+                    tun_enabled: true,
+                    dns_enabled: true,
+                    ipv6_enabled,
+                },
+                baseline: None,
+                device: device.clone(),
+            }
+        });
+        context.device = device;
+        if let Some(baseline) = latest_baseline {
+            context.settings.dns_enabled = baseline.network.dns_enabled;
+            context.settings.ipv6_enabled = baseline.network.ipv6_enabled;
+            context.baseline = Some(baseline);
+        }
+
+        // Tear down the broken lease and stop the broken TUN core immediately so
+        // CoreSupervisor's own backoff does not race our 1/3/5s recovery schedule
+        // and no stale descriptor or route lease remains open.
+        self.optimization.invalidate();
+        if let Some(engine) = &mut self.engine {
+            let _ = engine.supervisor.stop();
+            #[cfg(unix)]
+            engine.supervisor.set_tun_fd(None);
+            #[cfg(windows)]
+            engine.supervisor.set_managed_helper_pipe(None);
+        }
+        self.profiles.set_tun_device(None);
+        if let Some(lease) = self.tun_lease.take() {
+            let _ = lease.release();
+        }
+
+        self.tun_recovery_generation = self.tun_recovery_generation.wrapping_add(1);
+        let generation = self.tun_recovery_generation;
+        let initial_detail = sanitize_single_line(&self.redact_tun_text(&raw_detail));
+        let delay = TUN_RECOVERY_BACKOFFS[0];
+        self.tun_recovery = Some(ActiveTunRecovery {
+            generation,
+            reason,
+            initial_detail: initial_detail.clone(),
+            last_error: initial_detail.clone(),
+            context,
+            phase: TunRecoveryPhase::Scheduled {
+                attempt_index: 0,
+                retry_at: now + delay,
+            },
+        });
+        self.log_app(
+            "warning",
+            format!(
+                "TUN 异常（{}）：{}；将在 {}s 后静默尝试自动恢复 (1/{})",
+                reason.as_str(),
+                initial_detail,
+                delay.as_secs(),
+                TUN_RECOVERY_BACKOFFS.len()
+            ),
+        );
+    }
+
+    pub(super) fn spawn_tun_recovery_attempt(&mut self, events: &Sender<DaemonEvent>) {
+        if self.quit_requested || self.restart_requested {
+            self.cancel_tun_recovery();
+            return;
+        }
+        let Some(active) = self.tun_recovery.as_mut() else {
+            return;
+        };
+        let TunRecoveryPhase::Scheduled { attempt_index, .. } = active.phase else {
+            return;
+        };
+        let generation = active.generation;
+        let settings = active.context.settings.clone();
+        let baseline = active.context.baseline.clone();
+
+        let Some(selected) = self.profiles.selected().cloned() else {
+            let _ = events.send(DaemonEvent::TunRecoveryAttemptDone(Box::new(
+                TunRecoveryCompletion {
+                    generation,
+                    attempt_index,
+                    engine: self.engine.take(),
+                    result: Err(AppError::new(
+                        ErrorCode::NotFound,
+                        "No active profile selected for TUN recovery",
+                    )),
+                },
+            )));
+            return;
+        };
+        let Some(engine) = self.engine.take() else {
+            let _ = events.send(DaemonEvent::TunRecoveryAttemptDone(Box::new(
+                TunRecoveryCompletion {
+                    generation,
+                    attempt_index,
+                    engine: None,
+                    result: Err(AppError::new(
+                        ErrorCode::CoreUnavailable,
+                        "Core is not available for TUN recovery",
+                    )),
+                },
+            )));
+            return;
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        active.phase = TunRecoveryPhase::InFlight {
+            cancel: Arc::clone(&cancel),
+        };
+        let profiles = self.profiles.clone();
+        let config = self.config.clone();
+        let lang = crate::i18n::Lang::from_code(&self.settings.get().language);
+        let events = events.clone();
+
+        self.log_app(
+            "info",
+            format!(
+                "正在静默自动恢复 TUN（第 {}/{} 次）",
+                attempt_index + 1,
+                TUN_RECOVERY_BACKOFFS.len()
+            ),
+        );
+
+        let spawned = std::thread::Builder::new()
+            .name("verge-tun-recovery".into())
+            .spawn(move || {
+                let (engine, result) = run_tun_recovery_attempt(
+                    engine, profiles, config, selected, settings, baseline, lang, cancel,
+                );
+                let _ = events.send(DaemonEvent::TunRecoveryAttemptDone(Box::new(
+                    TunRecoveryCompletion {
+                        generation,
+                        attempt_index,
+                        engine: Some(engine),
+                        result,
+                    },
+                )));
+            });
+        if let Err(error) = spawned {
+            // Unlikely thread spawn failure: record via error path without panicking.
+            self.log_app(
+                "error",
+                format!("无法启动 TUN 恢复后台线程: {error}"),
+            );
+        }
+    }
+
+    pub(super) fn finish_tun_recovery_attempt(
+        &mut self,
+        completion: TunRecoveryCompletion,
+        now: Instant,
+    ) -> TunRecoveryOutcome {
+        if let Some(engine) = completion.engine {
+            self.engine = Some(engine);
+        }
+
+        let stale = self.quit_requested
+            || self.restart_requested
+            || self
+                .tun_recovery
+                .as_ref()
+                .is_none_or(|active| active.generation != completion.generation);
+
+        if stale {
+            if let Ok((lease, _, _)) = completion.result {
+                if let Some(engine) = &mut self.engine {
+                    let _ = engine.supervisor.stop();
+                    #[cfg(unix)]
+                    engine.supervisor.set_tun_fd(None);
+                    #[cfg(windows)]
+                    engine.supervisor.set_managed_helper_pipe(None);
+                }
+                self.profiles.set_tun_device(None);
+                let _ = lease.release();
+            }
+            return TunRecoveryOutcome::None;
+        }
+
+        match completion.result {
+            Ok((lease, actual_settings, updated_baseline)) => {
+                let active = self
+                    .tun_recovery
+                    .take()
+                    .expect("checked active recovery above");
+                let mut context = active.context;
+                context.device = lease.device.clone();
+                context.settings = actual_settings.clone();
+                if let Some(baseline) = updated_baseline {
+                    context.baseline = Some(baseline);
+                }
+                self.profiles
+                    .set_tun_device(Some((lease.device.clone(), actual_settings.ipv6_enabled)));
+                self.tun_lease = Some(lease);
+                self.tun_session = Some(context);
+                self.tun_failure_alert = None;
+                self.optimization.invalidate();
+                self.log_app(
+                    "info",
+                    format!(
+                        "TUN 静默自动恢复成功（第 {}/{} 次尝试）",
+                        completion.attempt_index + 1,
+                        TUN_RECOVERY_BACKOFFS.len()
+                    ),
+                );
+                TunRecoveryOutcome::Recovered(actual_settings)
+            }
+            Err(error) => {
+                let redacted_error = sanitize_single_line(&self.redact_tun_text(&error.message));
+                self.log_app(
+                    "warning",
+                    format!(
+                        "TUN 静默自动恢复第 {}/{} 次失败: {}",
+                        completion.attempt_index + 1,
+                        TUN_RECOVERY_BACKOFFS.len(),
+                        redacted_error
+                    ),
+                );
+                let next_index = completion.attempt_index + 1;
+                if next_index < TUN_RECOVERY_BACKOFFS.len() {
+                    let delay = TUN_RECOVERY_BACKOFFS[next_index];
+                    if let Some(active) = self.tun_recovery.as_mut() {
+                        active.last_error = redacted_error;
+                        active.phase = TunRecoveryPhase::Scheduled {
+                            attempt_index: next_index,
+                            retry_at: now + delay,
+                        };
+                    }
+                    self.log_app(
+                        "info",
+                        format!(
+                            "将在 {}s 后进行第 {}/{} 次 TUN 自动恢复",
+                            delay.as_secs(),
+                            next_index + 1,
+                            TUN_RECOVERY_BACKOFFS.len()
+                        ),
+                    );
+                    TunRecoveryOutcome::RetryScheduled
+                } else {
+                    let mut active = self
+                        .tun_recovery
+                        .take()
+                        .expect("checked active recovery above");
+                    active.last_error = redacted_error;
+                    self.tun_session = None;
+                    self.finalize_tun_recovery_failure(active)
+                }
+            }
+        }
+    }
+
+    fn finalize_tun_recovery_failure(&mut self, active: ActiveTunRecovery) -> TunRecoveryOutcome {
+        self.optimization.invalidate();
+        self.profiles.set_tun_device(None);
+        if let Some(engine) = &mut self.engine {
+            let _ = engine.supervisor.stop();
+            #[cfg(unix)]
+            engine.supervisor.set_tun_fd(None);
+            #[cfg(windows)]
+            engine.supervisor.set_managed_helper_pipe(None);
+        }
+
+        // Fall back to standard non-TUN core (no Kill Switch; traffic may go direct).
+        let fallback_error = self.restore_non_tun_core(active.context.baseline.clone()).err();
+        let redacted_fallback_error = fallback_error
+            .as_ref()
+            .map(|err| sanitize_single_line(&self.redact_tun_text(&err.message)));
+
+        let network_settings = self
+            .engine
+            .as_mut()
+            .and_then(|engine| engine.runtime.network_settings().ok())
+            .or_else(|| {
+                Some(NetworkSettings {
+                    tun_enabled: false,
+                    dns_enabled: active.context.settings.dns_enabled,
+                    ipv6_enabled: active.context.settings.ipv6_enabled,
+                })
+            });
+
+        let alert = self.build_tun_failure_alert(&active, redacted_fallback_error.as_deref());
+        self.tun_failure_alert = Some(alert.clone());
+        self.log_app(
+            "error",
+            format!(
+                "TUN 自动恢复在 {} 次重试后失败（{}），已回退为普通模式，流量可能直连: {}",
+                alert.attempts,
+                alert.reason.as_str(),
+                alert.last_error
+            ),
+        );
+        TunRecoveryOutcome::Exhausted {
+            alert,
+            network_settings,
+        }
+    }
+
+    fn restore_non_tun_core(&mut self, baseline: Option<RuntimeBaseline>) -> Result<(), AppError> {
+        let Some(selected) = self.profiles.selected().cloned() else {
+            return Ok(());
+        };
+        let path = self.profiles.materialize_runtime(
+            &selected,
+            self.config.controller,
+            &self.config.secret,
+        )?;
+        if let Some(engine) = &mut self.engine {
+            let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
+            core.apply_config(&path)?;
+            core.health()?;
+            if let Some(mut baseline) = baseline {
+                baseline.network.tun_enabled = false;
+                let _ = restore_selections(engine, &baseline);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn redact_tun_text(&self, text: &str) -> String {
+        let mut redacted = self.redact_text(text);
+        let data_dir = self.config.data_dir.display().to_string();
+        if !data_dir.is_empty() && redacted.contains(&data_dir) {
+            redacted = redacted.replace(&data_dir, "[REDACTED_DATA_DIR]");
+        }
+        let helper_socket = self.config.helper_socket.display().to_string();
+        if !helper_socket.is_empty() && redacted.contains(&helper_socket) {
+            redacted = redacted.replace(&helper_socket, "[REDACTED_HELPER_ENDPOINT]");
+        }
+        redacted
+    }
+
+    fn build_tun_failure_alert(
+        &mut self,
+        active: &ActiveTunRecovery,
+        fallback_error: Option<&str>,
+    ) -> TunFailureAlert {
+        self.tun_alert_seq = self.tun_alert_seq.wrapping_add(1);
+        let occurred_at = unix_timestamp().unwrap_or(0);
+        let attempts = TUN_RECOVERY_BACKOFFS.len() as u32;
+        let backoff_seconds: Vec<u64> = TUN_RECOVERY_BACKOFFS
+            .iter()
+            .map(Duration::as_secs)
+            .collect();
+        let helper_summary = match self.helper_status() {
+            HelperStatus::Ready { protocol_version } => format!("ready(v{protocol_version})"),
+            HelperStatus::NotInstalled => "not_installed".into(),
+            HelperStatus::Incompatible { message } => {
+                format!(
+                    "incompatible({})",
+                    sanitize_single_line(&self.redact_tun_text(&message))
+                )
+            }
+        };
+        let system_proxy_enabled = self
+            .system_proxy
+            .state()
+            .ok()
+            .is_some_and(|s| s.unified_enabled());
+        let fallback_status = match fallback_error {
+            None => "restored_non_tun".to_owned(),
+            Some(err) => format!("failed({err})"),
+        };
+        let recent_logs: Vec<String> = self
+            .recent_logs
+            .iter()
+            .rev()
+            .filter(|entry| matches!(entry.level.as_str(), "error" | "warning"))
+            .take(8)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|entry| {
+                format!(
+                    "  - [{}] {}",
+                    entry.level,
+                    truncate_chars(&sanitize_single_line(&self.redact_tun_text(&entry.payload)), 200)
+                )
+            })
+            .collect();
+
+        let suggestion_en = crate::i18n::tr(crate::i18n::Lang::En, active.reason.suggestion_key());
+        let suggestion_zh =
+            crate::i18n::tr(crate::i18n::Lang::ZhCn, active.reason.suggestion_key());
+        let backoff_list = backoff_seconds
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let mut diagnostics = format!(
+            concat!(
+                "Verge TUN Recovery Failure Diagnostics (Redacted)\n",
+                "app_version: {app_version}\n",
+                "platform: {os} ({arch})\n",
+                "occurred_at_unix: {occurred_at}\n",
+                "reason: {reason}\n",
+                "recovery_attempts: {attempts} (backoff_seconds: {backoff_list})\n",
+                "helper_status: {helper_summary}\n",
+                "system_proxy_enabled: {system_proxy_enabled}\n",
+                "fallback_core_status: {fallback_status}\n",
+                "traffic_notice: TUN stopped after automatic recovery failed; system traffic may go direct (no Kill Switch).\n",
+                "initial_failure: {initial_detail}\n",
+                "last_recovery_error: {last_error}\n",
+                "suggested_action_en: {suggestion_en}\n",
+                "suggested_action_zh: {suggestion_zh}\n"
+            ),
+            app_version = env!("CARGO_PKG_VERSION"),
+            os = std::env::consts::OS,
+            arch = std::env::consts::ARCH,
+            occurred_at = occurred_at,
+            reason = active.reason.as_str(),
+            attempts = attempts,
+            backoff_list = backoff_list,
+            helper_summary = helper_summary,
+            system_proxy_enabled = system_proxy_enabled,
+            fallback_status = fallback_status,
+            initial_detail = active.initial_detail,
+            last_error = active.last_error,
+            suggestion_en = suggestion_en,
+            suggestion_zh = suggestion_zh,
+        );
+        if !recent_logs.is_empty() {
+            diagnostics.push_str("recent_logs:\n");
+            for line in recent_logs {
+                diagnostics.push_str(&line);
+                diagnostics.push('\n');
+            }
+        }
+
+        TunFailureAlert {
+            id: self.tun_alert_seq,
+            reason: active.reason,
+            initial_detail: active.initial_detail.clone(),
+            last_error: active.last_error.clone(),
+            attempts,
+            backoff_seconds,
+            occurred_at,
+            diagnostics,
+        }
+    }
+
+    pub(super) fn notify_tun_recovery_failed(&self, alert: &TunFailureAlert) {
+        let language = self.settings.get().language.clone();
+        let alert = alert.clone();
+        std::thread::spawn(move || {
+            if let Err(error) = notify_tun_failure(
+                |title, body| {
+                    crate::platform::MacNotifier::new(ProcessRunner).notify(title, body)
+                },
+                &language,
+                &alert,
+            ) {
+                eprintln!("[verge] TUN recovery failure notification: {}", error.message);
+            }
+        });
+    }
+
     pub(super) fn set_tun_network(
         &mut self,
         settings: &NetworkSettings,
@@ -72,25 +1227,54 @@ impl Backend {
         if self.config.channel.is_dev() && settings.tun_enabled {
             return Err(crate::identity::dev_restriction());
         }
-        // Turning off must remain possible when the controller is already dead.
-        if !settings.tun_enabled && self.tun_lease.is_some() {
+        // Turning off must remain possible when the controller is already dead or
+        // while quiet auto-recovery is waiting between backoff attempts.
+        if !settings.tun_enabled && (self.tun_lease.is_some() || self.tun_recovery.is_some()) {
+            let saved_baseline = self
+                .tun_recovery
+                .as_ref()
+                .and_then(|active| active.context.baseline.clone());
+            self.cancel_tun_recovery();
+            self.tun_failure_alert = None;
+            if let Some(baseline) = saved_baseline {
+                self.tun_session = Some(TunSessionContext {
+                    settings: settings.clone(),
+                    baseline: Some(baseline),
+                    device: String::new(),
+                });
+            }
             self.disable_tun()?;
         } else {
-            let engine = self
-                .engine
-                .as_mut()
-                .ok_or_else(|| AppError::new(ErrorCode::CoreUnavailable, "Core is not running"))?;
-            let current = engine.runtime.network_settings()?;
+            let saved_recovery_baseline = if settings.tun_enabled && self.tun_recovery.is_some() {
+                let baseline = self
+                    .tun_recovery
+                    .as_ref()
+                    .and_then(|active| active.context.baseline.clone());
+                self.cancel_tun_recovery();
+                baseline
+            } else {
+                None
+            };
             if settings.tun_enabled && self.tun_lease.is_none() {
-                self.enable_tun(settings)?;
-            } else if settings != &current {
-                if self.tun_lease.is_some() {
-                    return Err(AppError::new(
-                        ErrorCode::Conflict,
-                        "Disable TUN before changing DNS or IPv6",
-                    ));
+                self.enable_tun_with_baseline(settings, saved_recovery_baseline)?;
+                self.tun_failure_alert = None;
+            } else {
+                let engine = self.engine.as_mut().ok_or_else(|| {
+                    AppError::new(ErrorCode::CoreUnavailable, "Core is not running")
+                })?;
+                let current = engine.runtime.network_settings()?;
+                if settings != &current {
+                    if self.tun_lease.is_some() {
+                        return Err(AppError::new(
+                            ErrorCode::Conflict,
+                            "Disable TUN before changing DNS or IPv6",
+                        ));
+                    }
+                    engine.runtime.set_network_settings(settings)?;
                 }
-                engine.runtime.set_network_settings(settings)?;
+                if !settings.tun_enabled {
+                    self.tun_failure_alert = None;
+                }
             }
         }
         let actual_result = self
@@ -110,6 +1294,11 @@ impl Backend {
                 }));
             }
         };
+        if actual.tun_enabled
+            && let Some(session) = self.tun_session.as_mut()
+        {
+            session.settings = actual.clone();
+        }
         Ok(RuntimeCommandResult {
             output: RuntimeCommandOutput::NetworkSettings(actual),
             summary: "Network settings changed and verified".into(),
@@ -128,17 +1317,21 @@ impl Backend {
         ))
     }
 
-    fn enable_tun(&mut self, settings: &NetworkSettings) -> Result<(), AppError> {
+    fn enable_tun_with_baseline(
+        &mut self,
+        settings: &NetworkSettings,
+        fallback_baseline: Option<RuntimeBaseline>,
+    ) -> Result<(), AppError> {
         let lang = crate::i18n::Lang::from_code(&self.settings.get().language);
         match self.helper_status() {
-            crate::domain::HelperStatus::Ready { .. } => {}
-            crate::domain::HelperStatus::NotInstalled => {
+            HelperStatus::Ready { .. } => {}
+            HelperStatus::NotInstalled => {
                 return Err(AppError::new(
                     ErrorCode::PlatformFailed,
                     crate::i18n::tr(lang, "tun.error.helper_not_installed"),
                 ));
             }
-            crate::domain::HelperStatus::Incompatible { message } => {
+            HelperStatus::Incompatible { message } => {
                 return Err(AppError::new(
                     ErrorCode::PlatformFailed,
                     crate::i18n::fmt(
@@ -154,7 +1347,10 @@ impl Backend {
             .selected()
             .cloned()
             .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Select a profile first"))?;
-        let mut baseline = self.tun_baseline()?;
+        let mut baseline = match self.tun_baseline() {
+            Ok(baseline) => baseline,
+            Err(error) => fallback_baseline.ok_or(error)?,
+        };
         if settings.ipv6_enabled != baseline.network.ipv6_enabled
             || settings.dns_enabled != baseline.network.dns_enabled
         {
@@ -313,12 +1509,27 @@ impl Backend {
                 ),
             ));
         }
+        let device = lease.device.clone();
         self.tun_lease = Some(lease);
+        self.tun_session = Some(TunSessionContext {
+            settings: NetworkSettings {
+                tun_enabled: true,
+                dns_enabled: settings.dns_enabled,
+                ipv6_enabled: settings.ipv6_enabled,
+            },
+            baseline: Some(baseline),
+            device,
+        });
         Ok(())
     }
 
     fn disable_tun(&mut self) -> Result<(), AppError> {
-        let baseline = self.tun_baseline().ok();
+        let saved_baseline = self
+            .tun_session
+            .as_ref()
+            .and_then(|session| session.baseline.clone());
+        let baseline = self.tun_baseline().ok().or(saved_baseline);
+        self.tun_session = None;
         // Cleanup is unconditional. A missing profile, dead controller or stop error
         // must never prevent closing both fd copies and the helper connection.
         let stopped = self
@@ -364,7 +1575,9 @@ impl Backend {
         restarted
     }
 
+    #[cfg(test)]
     pub(super) fn stop_tun_after_failure(&mut self) -> Result<(), AppError> {
+        self.cancel_tun_recovery();
         self.optimization.invalidate();
         let result = self.disable_tun();
         self.log_app(
@@ -375,9 +1588,860 @@ impl Backend {
     }
 
     pub(super) fn stop_tun_for_helper_uninstall(&mut self) -> Result<(), AppError> {
+        self.cancel_tun_recovery();
+        self.tun_failure_alert = None;
         self.optimization.invalidate();
         let result = self.disable_tun();
         self.log_app("info", "TUN stopped before uninstalling privileged helper");
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    struct FakeTun {
+        fd: std::os::fd::OwnedFd,
+        calls: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+
+    #[cfg(unix)]
+    impl verge_helper::TunBackend for FakeTun {
+        fn tun_lifecycle_supported(&self) -> bool {
+            true
+        }
+        fn tun_fd_lease_supported(&self) -> bool {
+            true
+        }
+        fn descriptor(
+            &self,
+            _: &str,
+        ) -> Result<std::os::fd::OwnedFd, verge_helper::HelperFailure> {
+            use std::os::fd::AsFd as _;
+            Ok(self.fd.as_fd().try_clone_to_owned().unwrap())
+        }
+        fn enable_tun(
+            &mut self,
+            _: &verge_helper::ValidatedTun,
+        ) -> Result<String, verge_helper::HelperFailure> {
+            self.calls.lock().unwrap().push("prepare");
+            Ok("utun7".into())
+        }
+        fn activate(&mut self, _: &str, _: bool) -> Result<(), verge_helper::HelperFailure> {
+            self.calls.lock().unwrap().push("activate");
+            Ok(())
+        }
+        fn disable_tun(&mut self, _: Option<&str>) -> Result<(), verge_helper::HelperFailure> {
+            self.calls.lock().unwrap().push("release");
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    fn bind_fake_helper(
+        socket: &std::path::Path,
+        connections: usize,
+    ) -> (
+        Arc<std::sync::Mutex<Vec<&'static str>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::os::unix::net::{UnixListener, UnixStream};
+        let _ = fs::remove_file(socket);
+        let listener = UnixListener::bind(socket).unwrap();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (fd, _peer) = UnixStream::pair().unwrap();
+        let helper = verge_helper::shared_tun_backend(FakeTun {
+            fd: fd.into(),
+            calls: Arc::clone(&calls),
+        });
+        let worker = std::thread::spawn(move || {
+            let mut handlers = Vec::with_capacity(connections);
+            for _ in 0..connections {
+                let (stream, _) = listener.accept().unwrap();
+                let helper = Arc::clone(&helper);
+                handlers.push(std::thread::spawn(move || {
+                    let _ = verge_helper::serve_connection(
+                        stream,
+                        verge_helper::current_uid(),
+                        &helper,
+                    );
+                }));
+            }
+            for handler in handlers {
+                handler.join().unwrap();
+            }
+        });
+        (calls, worker)
+    }
+
+    #[cfg(unix)]
+    fn prepare_active_lease(socket: &std::path::Path) -> crate::platform::TunLease {
+        let mut lease = crate::platform::TunLease::prepare(socket, false).unwrap();
+        lease.activate().unwrap();
+        lease
+    }
+
+    #[cfg(unix)]
+    fn prepare_disconnected_lease(socket: &std::path::Path) -> crate::platform::TunLease {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        let _ = fs::remove_file(socket);
+        let listener = UnixListener::bind(socket).unwrap();
+        let worker = std::thread::spawn(move || {
+            // 1. Capabilities check
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = String::new();
+            BufReader::new(&stream).read_line(&mut req).unwrap();
+            stream
+                .write_all(
+                    format!(
+                        "{{\"type\":\"capabilities\",\"protocol_version\":{},\"tun_lifecycle\":true,\"tun_fd_lease\":true}}\n",
+                        verge_helper_protocol::PROTOCOL_VERSION
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            // 2. LeaseTun -> send fd + TunEnabled, then immediately drop socket to simulate helper crash/disconnect.
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = String::new();
+            BufReader::new(&stream).read_line(&mut req).unwrap();
+            let (fd, _peer) = UnixStream::pair().unwrap();
+            use std::os::fd::AsFd as _;
+            verge_helper_protocol::descriptor::send(&stream, Some(fd.as_fd())).unwrap();
+            stream
+                .write_all(b"{\"type\":\"tun_enabled\",\"device\":\"utun8\"}\n")
+                .unwrap();
+            drop(stream);
+        });
+        let lease = crate::platform::TunLease::prepare(socket, false).unwrap();
+        worker.join().unwrap();
+        let _ = fs::remove_file(socket);
+        lease
+    }
+
+    fn simulate_in_flight_attempt(backend: &mut Backend) -> (u64, usize, Arc<AtomicBool>) {
+        let active = backend
+            .tun_recovery
+            .as_mut()
+            .expect("expected active TUN recovery");
+        let TunRecoveryPhase::Scheduled { attempt_index, .. } = active.phase else {
+            panic!("expected Scheduled phase, got {:?}", active.phase);
+        };
+        let generation = active.generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        active.phase = TunRecoveryPhase::InFlight {
+            cancel: Arc::clone(&cancel),
+        };
+        (generation, attempt_index, cancel)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tun_quiet_recovery_follows_1_3_5_second_nonblocking_backoff_and_succeeds_quietly() {
+        let (mut backend, dir) = super::super::tests::test_backend("tun-backoff-succeed");
+        backend.config.helper_socket =
+            super::super::tests::temp_socket_dir().join(format!(
+                "verge-tun-backoff-ok-{}.sock",
+                std::process::id()
+            ));
+        backend.tun_lease = Some(prepare_disconnected_lease(&backend.config.helper_socket));
+
+        let t0 = Instant::now();
+        assert_eq!(backend.poll_at(t0).unwrap(), TunPollAction::RecoveryScheduled);
+        assert!(backend.tun_lease.is_none(), "broken lease must be released");
+        assert!(
+            backend.tun_failure_alert.is_none(),
+            "first detection must stay quiet"
+        );
+        assert!(backend.tun_recovery_active());
+
+        // Attempt 1 is due after exactly 1s.
+        assert_eq!(
+            backend.poll_at(t0 + Duration::from_millis(999)).unwrap(),
+            TunPollAction::None
+        );
+        assert_eq!(
+            backend.poll_at(t0 + Duration::from_secs(1)).unwrap(),
+            TunPollAction::LaunchRecoveryAttempt
+        );
+        let (generation, attempt_index, _) = simulate_in_flight_attempt(&mut backend);
+        assert_eq!(attempt_index, 0);
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(matches!(
+            backend.finish_tun_recovery_attempt(
+                TunRecoveryCompletion {
+                    generation,
+                    attempt_index: 0,
+                    engine: None,
+                    result: Err(AppError::new(
+                        ErrorCode::PlatformFailed,
+                        "helper restarting"
+                    )),
+                },
+                t1,
+            ),
+            TunRecoveryOutcome::RetryScheduled
+        ));
+        assert!(
+            backend.tun_failure_alert.is_none(),
+            "failed attempt 1 must stay quiet"
+        );
+
+        // Attempt 2 is due after exactly 3s.
+        assert_eq!(
+            backend.poll_at(t1 + Duration::from_millis(2_999)).unwrap(),
+            TunPollAction::None
+        );
+        assert_eq!(
+            backend.poll_at(t1 + Duration::from_secs(3)).unwrap(),
+            TunPollAction::LaunchRecoveryAttempt
+        );
+        let (generation, attempt_index, _) = simulate_in_flight_attempt(&mut backend);
+        assert_eq!(attempt_index, 1);
+        let t2 = t1 + Duration::from_secs(3);
+        assert!(matches!(
+            backend.finish_tun_recovery_attempt(
+                TunRecoveryCompletion {
+                    generation,
+                    attempt_index: 1,
+                    engine: None,
+                    result: Err(AppError::new(
+                        ErrorCode::PlatformFailed,
+                        "helper still starting"
+                    )),
+                },
+                t2,
+            ),
+            TunRecoveryOutcome::RetryScheduled
+        ));
+        assert!(
+            backend.tun_failure_alert.is_none(),
+            "failed attempt 2 must stay quiet"
+        );
+
+        // Attempt 3 is due after exactly 5s and succeeds quietly.
+        assert_eq!(
+            backend.poll_at(t2 + Duration::from_millis(4_999)).unwrap(),
+            TunPollAction::None
+        );
+        assert_eq!(
+            backend.poll_at(t2 + Duration::from_secs(5)).unwrap(),
+            TunPollAction::LaunchRecoveryAttempt
+        );
+        let (generation, attempt_index, _) = simulate_in_flight_attempt(&mut backend);
+        assert_eq!(attempt_index, 2);
+        let (calls, worker) = bind_fake_helper(&backend.config.helper_socket, 2);
+        let recovered_lease = prepare_active_lease(&backend.config.helper_socket);
+        let recovered_settings = NetworkSettings {
+            tun_enabled: true,
+            dns_enabled: true,
+            ipv6_enabled: false,
+        };
+        let outcome = backend.finish_tun_recovery_attempt(
+            TunRecoveryCompletion {
+                generation,
+                attempt_index: 2,
+                engine: None,
+                result: Ok((recovered_lease, recovered_settings.clone(), None)),
+            },
+            t2 + Duration::from_secs(5),
+        );
+        assert!(matches!(
+            outcome,
+            TunRecoveryOutcome::Recovered(actual) if actual == recovered_settings
+        ));
+        assert!(!backend.tun_recovery_active());
+        assert!(backend.tun_lease.is_some());
+        assert!(
+            backend.tun_failure_alert.is_none(),
+            "successful recovery must never raise a failure alert"
+        );
+
+        // Clean up active fake lease before joining worker.
+        backend.tun_lease.take().unwrap().release().unwrap();
+        worker.join().unwrap();
+        assert_eq!(*calls.lock().unwrap(), ["prepare", "activate", "release"]);
+        let _ = fs::remove_file(&backend.config.helper_socket);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tun_recovery_classifies_helper_disconnect_core_exit_and_state_verification_failure() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::net::UnixListener;
+
+        // 1. HelperDisconnected
+        {
+            let (mut backend, dir) = super::super::tests::test_backend("tun-reason-helper");
+            backend.config.helper_socket = super::super::tests::temp_socket_dir().join(format!(
+                "verge-tun-reason-helper-{}.sock",
+                std::process::id()
+            ));
+            backend.tun_lease = Some(prepare_disconnected_lease(&backend.config.helper_socket));
+            assert_eq!(
+                backend.poll_at(Instant::now()).unwrap(),
+                TunPollAction::RecoveryScheduled
+            );
+            assert_eq!(
+                backend.tun_recovery.as_ref().unwrap().reason,
+                TunFailureReason::HelperDisconnected
+            );
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        // 2. ManagedCoreExited (helper is Ready, lease connected, but supervisor is Stopped/not Running)
+        {
+            let (mut backend, dir) = super::super::tests::test_backend("tun-reason-core");
+            backend.config.helper_socket = super::super::tests::temp_socket_dir().join(format!(
+                "verge-tun-reason-core-{}.sock",
+                std::process::id()
+            ));
+            // 2 calls for prepare_active_lease (capabilities + lease) + 2 calls for helper_status (status + capabilities)
+            let (_calls, worker) = bind_fake_helper(&backend.config.helper_socket, 4);
+            backend.tun_lease = Some(prepare_active_lease(&backend.config.helper_socket));
+            // Engine is None (not Running), while helper answers Ready -> ManagedCoreExited.
+            assert_eq!(
+                backend.poll_at(Instant::now()).unwrap(),
+                TunPollAction::RecoveryScheduled
+            );
+            assert_eq!(
+                backend.tun_recovery.as_ref().unwrap().reason,
+                TunFailureReason::ManagedCoreExited
+            );
+            worker.join().unwrap();
+            let _ = fs::remove_file(&backend.config.helper_socket);
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        // 3. StateVerificationFailed (lease connected, supervisor Running, controller reports tun.enable=false)
+        {
+            let (mut backend, dir) = super::super::tests::test_backend("tun-reason-verify");
+            let short_dir = super::super::tests::temp_socket_dir().join(format!(
+                "verge-tun-v-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&short_dir);
+            fs::create_dir_all(&short_dir).unwrap();
+            backend.config.data_dir = short_dir.clone();
+            backend.config.helper_socket = super::super::tests::temp_socket_dir().join(format!(
+                "verge-tun-reason-verify-{}.sock",
+                std::process::id()
+            ));
+            let (_calls, helper_worker) = bind_fake_helper(&backend.config.helper_socket, 2);
+            backend.tun_lease = Some(prepare_active_lease(&backend.config.helper_socket));
+
+            // Create a running sleep child via CoreSupervisor and a mock Unix controller returning tun.enable=false.
+            let script = dir.join("sleep-core.sh");
+            fs::write(&script, "#!/bin/sh\ntrap 'exit 0' TERM\nwhile true; do sleep 1; done\n")
+                .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let dummy_cfg = dir.join("runtime.yaml");
+            fs::write(&dummy_cfg, "mode: rule\n").unwrap();
+            let mut supervisor = crate::mihomo::CoreSupervisor::new(
+                crate::mihomo::MihomoConfig {
+                    binary: script,
+                    working_dir: dir.clone(),
+                    controller: backend.config.controller,
+                    secret: backend.config.secret.clone(),
+                    max_restarts: 0,
+                    restart_backoff: Duration::from_millis(50),
+                    stop_timeout: Duration::from_millis(500),
+                    log_capacity: 16,
+                },
+                dummy_cfg,
+            )
+            .unwrap();
+            supervisor.start().unwrap();
+            let internal_sock = backend.config.internal_socket();
+            fs::create_dir_all(internal_sock.parent().unwrap()).unwrap();
+            let _ = fs::remove_file(&internal_sock);
+            let ctrl_listener = UnixListener::bind(&internal_sock).unwrap();
+            let ctrl_worker = std::thread::spawn(move || {
+                // Accept up to 4 requests (verify_tun + best-effort tun_baseline calls)
+                ctrl_listener.set_nonblocking(true).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let mut handled = 0;
+                while Instant::now() < deadline && handled < 4 {
+                    match ctrl_listener.accept() {
+                        Ok((mut stream, _)) => {
+                            handled += 1;
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut line = String::new();
+                            let _ = reader.read_line(&mut line);
+                            loop {
+                                let mut hdr = String::new();
+                                if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr == "\r\n" {
+                                    break;
+                                }
+                            }
+                            let body = if line.starts_with("GET /proxies") {
+                                r#"{"proxies":{}}"#
+                            } else {
+                                r#"{"mode":"rule","ipv6":false,"dns":{"enable":true},"tun":{"enable":false,"device":"utun7"}}"#
+                            };
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            let runtime = backend.config.build_runtime().unwrap();
+            backend.engine = Some(Engine {
+                supervisor,
+                runtime,
+            });
+
+            assert_eq!(
+                backend.poll_at(Instant::now()).unwrap(),
+                TunPollAction::RecoveryScheduled
+            );
+            assert_eq!(
+                backend.tun_recovery.as_ref().unwrap().reason,
+                TunFailureReason::StateVerificationFailed
+            );
+
+            backend.cancel_tun_recovery();
+            let _ = backend.engine.take();
+            ctrl_worker.join().unwrap();
+            helper_worker.join().unwrap();
+            let _ = fs::remove_file(&backend.config.helper_socket);
+            let _ = fs::remove_dir_all(&short_dir);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tun_recovery_exhaustion_redacts_secrets_and_notifies_bilingually() {
+        let (mut backend, dir) = super::super::tests::test_backend("tun-exhaust-redact");
+        backend.config.secret = "ctrl-top-secret-xyz".into();
+        backend.config.helper_socket =
+            super::super::tests::temp_socket_dir().join(format!(
+                "verge-tun-exhaust-{}.sock",
+                std::process::id()
+            ));
+
+        let remote_url = "https://sub.example.invalid/feed?token=sub-secret-999";
+        let pid = ProfileId::parse("remote-sub").unwrap();
+        backend
+            .profiles
+            .import(
+                Profile::new(
+                    pid.clone(),
+                    "Remote Sub",
+                    crate::domain::ProfileSource::Remote {
+                        url: remote_url.into(),
+                    },
+                    crate::domain::UpdatePolicy::Manual,
+                    100,
+                    None,
+                )
+                .unwrap(),
+                "mode: rule\n",
+            )
+            .unwrap();
+        backend.profiles.select(&pid).unwrap();
+
+        let mut net = crate::domain::CoreNetworkSettings::default();
+        net.external_controller.secret = "ext-ctrl-secret-777".into();
+        backend.profiles.set_network_override(Some(net)).unwrap();
+
+        backend.tun_lease = Some(prepare_disconnected_lease(&backend.config.helper_socket));
+
+        let home = env::var("HOME").unwrap_or_else(|_| "/Users/example".into());
+        let data_dir_str = backend.config.data_dir.display().to_string();
+        let leaky_error = format!(
+            "connect failed at {data_dir_str}/helper.sock for {home}/Library secret=ctrl-top-secret-xyz ext=ext-ctrl-secret-777 url={remote_url} Authorization: Bearer bearer-leak-555\nmultiline\ttrace"
+        );
+        backend.log_app("error", leaky_error.clone());
+
+        let t0 = Instant::now();
+        assert_eq!(backend.poll_at(t0).unwrap(), TunPollAction::RecoveryScheduled);
+
+        // Exhaust all 3 attempts: 1s, 3s, 5s.
+        let mut cursor = t0;
+        let mut exhausted_alert = None;
+        for (idx, expected_delay) in TUN_RECOVERY_BACKOFFS.iter().enumerate() {
+            cursor += *expected_delay;
+            assert_eq!(
+                backend.poll_at(cursor).unwrap(),
+                TunPollAction::LaunchRecoveryAttempt
+            );
+            let (generation, attempt_index, _) = simulate_in_flight_attempt(&mut backend);
+            assert_eq!(attempt_index, idx);
+            let outcome = backend.finish_tun_recovery_attempt(
+                TunRecoveryCompletion {
+                    generation,
+                    attempt_index: idx,
+                    engine: None,
+                    result: Err(AppError::new(
+                        ErrorCode::PlatformFailed,
+                        leaky_error.clone(),
+                    )),
+                },
+                cursor,
+            );
+            if idx + 1 < TUN_RECOVERY_BACKOFFS.len() {
+                assert!(matches!(outcome, TunRecoveryOutcome::RetryScheduled));
+                assert!(backend.tun_failure_alert.is_none());
+            } else {
+                let TunRecoveryOutcome::Exhausted {
+                    alert,
+                    network_settings,
+                } = outcome
+                else {
+                    panic!("expected Exhausted after 3rd failure, got {outcome:?}");
+                };
+                assert!(
+                    network_settings.is_some_and(|s| !s.tun_enabled),
+                    "fallback network settings must report tun_enabled=false"
+                );
+                exhausted_alert = Some(alert);
+            }
+        }
+
+        let alert = exhausted_alert.expect("exhausted alert");
+        assert_eq!(backend.tun_failure_alert.as_ref(), Some(&alert));
+        assert_eq!(alert.reason, TunFailureReason::HelperDisconnected);
+        assert_eq!(alert.attempts, 3);
+        assert_eq!(alert.backoff_seconds, vec![1, 3, 5]);
+
+        // Initial snapshot must carry the persistent alert so reopening GUI shows it.
+        let snapshot = backend.initial_snapshot();
+        assert_eq!(snapshot.tun_failure_alert.as_ref(), Some(&alert));
+        assert!(
+            snapshot
+                .capabilities
+                .iter()
+                .any(|cap| cap == crate::ipc::protocol::TUN_RECOVERY_V1)
+        );
+
+        // Verify thorough redaction in diagnostics and alert fields.
+        for field in [&alert.initial_detail, &alert.last_error, &alert.diagnostics] {
+            assert!(!field.contains("ctrl-top-secret-xyz"), "leaked controller secret: {field}");
+            assert!(!field.contains("ext-ctrl-secret-777"), "leaked ext secret: {field}");
+            assert!(!field.contains("sub-secret-999"), "leaked sub token: {field}");
+            assert!(!field.contains(remote_url), "leaked remote URL: {field}");
+            assert!(!field.contains("bearer-leak-555"), "leaked bearer token: {field}");
+            assert!(!field.contains(&data_dir_str), "leaked data_dir: {field}");
+            if !home.is_empty() && home != "/" {
+                assert!(!field.contains(&home), "leaked HOME path: {field}");
+            }
+        }
+        assert!(alert.diagnostics.contains("reason: helper_disconnected"));
+        assert!(alert.diagnostics.contains("recovery_attempts: 3 (backoff_seconds: 1, 3, 5)"));
+        assert!(alert.diagnostics.contains("no Kill Switch"));
+        assert!(alert.diagnostics.contains("suggested_action_en:"));
+        assert!(alert.diagnostics.contains("suggested_action_zh:"));
+
+        // Verify bilingual notifications are single-line (no control chars) and mention reason + direct traffic.
+        for (lang, expected_reason, expected_direct) in [
+            ("en", "Privileged helper disconnected", "direct"),
+            ("zh-CN", "特权 Helper 连接已断开", "直连"),
+        ] {
+            let mut captured = None;
+            notify_tun_failure(
+                |title, body| {
+                    assert!(!title.chars().any(char::is_control));
+                    assert!(!body.chars().any(char::is_control));
+                    captured = Some((title.to_owned(), body.to_owned()));
+                    Ok(())
+                },
+                lang,
+                &alert,
+            )
+            .unwrap();
+            let (_title, body) = captured.unwrap();
+            assert!(body.contains(expected_reason), "missing reason in {lang}: {body}");
+            assert!(body.contains(expected_direct), "missing direct warning in {lang}: {body}");
+            assert!(body.contains('3'), "missing attempt count in {lang}: {body}");
+        }
+
+        // Dismissing clears the persistent alert in Backend and InitialSnapshot.
+        assert!(backend.dismiss_tun_failure_alert());
+        assert!(backend.tun_failure_alert.is_none());
+        assert!(backend.initial_snapshot().tun_failure_alert.is_none());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn explicit_disable_uninstall_and_quit_never_restart_tun_and_reject_stale_worker() {
+        // 1. Helper uninstall during scheduled backoff cancels recovery and never restarts.
+        {
+            let (mut backend, dir) = super::super::tests::test_backend("tun-cancel-uninstall");
+            backend.config.helper_socket = super::super::tests::temp_socket_dir().join(format!(
+                "verge-tun-cancel-uninstall-{}.sock",
+                std::process::id()
+            ));
+            backend.tun_lease = Some(prepare_disconnected_lease(&backend.config.helper_socket));
+            let t0 = Instant::now();
+            assert_eq!(backend.poll_at(t0).unwrap(), TunPollAction::RecoveryScheduled);
+            assert!(backend.tun_recovery_active());
+
+            backend.stop_tun_for_helper_uninstall().unwrap();
+            assert!(!backend.tun_recovery_active());
+            assert!(backend.tun_lease.is_none());
+            assert_eq!(
+                backend.poll_at(t0 + Duration::from_secs(60)).unwrap(),
+                TunPollAction::None
+            );
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        // 2. QuitApplication during scheduled backoff cancels recovery and poll never launches.
+        {
+            let (mut backend, dir) = super::super::tests::test_backend("tun-cancel-quit");
+            backend.config.helper_socket = super::super::tests::temp_socket_dir().join(format!(
+                "verge-tun-cancel-quit-{}.sock",
+                std::process::id()
+            ));
+            backend.tun_lease = Some(prepare_disconnected_lease(&backend.config.helper_socket));
+            let t0 = Instant::now();
+            assert_eq!(backend.poll_at(t0).unwrap(), TunPollAction::RecoveryScheduled);
+
+            backend
+                .execute_profile(AppCommand::QuitApplication)
+                .unwrap();
+            assert!(backend.quit_requested);
+            assert!(!backend.tun_recovery_active());
+            assert_eq!(
+                backend.poll_at(t0 + Duration::from_secs(60)).unwrap(),
+                TunPollAction::None
+            );
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        // 3. Explicit disable during in-flight attempt flips cancel flag AND rejects a late Ok(lease),
+        //    immediately releasing that lease without restarting TUN.
+        {
+            let (mut backend, dir) = super::super::tests::test_backend("tun-cancel-inflight");
+            backend.config.helper_socket = super::super::tests::temp_socket_dir().join(format!(
+                "verge-tun-cancel-inflight-{}.sock",
+                std::process::id()
+            ));
+            backend.tun_lease = Some(prepare_disconnected_lease(&backend.config.helper_socket));
+            let t0 = Instant::now();
+            assert_eq!(backend.poll_at(t0).unwrap(), TunPollAction::RecoveryScheduled);
+            assert_eq!(
+                backend.poll_at(t0 + Duration::from_secs(1)).unwrap(),
+                TunPollAction::LaunchRecoveryAttempt
+            );
+            let (generation, attempt_index, cancel) = simulate_in_flight_attempt(&mut backend);
+            assert!(backend.tun_recovery_in_flight());
+
+            // User explicitly disables / cancels while attempt is in flight.
+            backend.cancel_tun_recovery();
+            assert!(cancel.load(Ordering::SeqCst), "cancel flag must be set");
+            assert!(!backend.tun_recovery_active());
+
+            // Even if the worker had already obtained a lease before seeing cancel,
+            // finish_tun_recovery_attempt MUST release it and NOT install it.
+            let (calls, worker) = bind_fake_helper(&backend.config.helper_socket, 2);
+            let late_lease = prepare_active_lease(&backend.config.helper_socket);
+            let outcome = backend.finish_tun_recovery_attempt(
+                TunRecoveryCompletion {
+                    generation,
+                    attempt_index,
+                    engine: None,
+                    result: Ok((
+                        late_lease,
+                        NetworkSettings {
+                            tun_enabled: true,
+                            dns_enabled: true,
+                            ipv6_enabled: false,
+                        },
+                        None,
+                    )),
+                },
+                t0 + Duration::from_secs(2),
+            );
+            assert!(matches!(outcome, TunRecoveryOutcome::None));
+            assert!(backend.tun_lease.is_none());
+            assert!(backend.tun_failure_alert.is_none());
+            worker.join().unwrap();
+            assert_eq!(*calls.lock().unwrap(), ["prepare", "activate", "release"]);
+            let _ = fs::remove_file(&backend.config.helper_socket);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn in_flight_recovery_event_routing_cancels_on_explicit_stop_and_keeps_realtime_unblocked() {
+        let make_ipc = |request: UiRequest| {
+            DaemonEvent::Ipc(IpcServerEvent::Request {
+                conn_id: 1,
+                envelope: UiRequestEnvelope {
+                    request_id: 1,
+                    operation_id: 1,
+                    operation_index: 0,
+                    operation_len: 1,
+                    context: crate::domain::CommandContext {
+                        actor: crate::domain::CommandActor::UserInterface,
+                        approval: None,
+                    },
+                    request,
+                },
+            })
+        };
+
+        assert!(!deferred_while_in_flight(&DaemonEvent::RealtimeTick));
+        assert!(!deferred_while_in_flight(&DaemonEvent::Tray(
+            TrayCommand::ShowMainWindow
+        )));
+        assert!(!deferred_while_in_flight(&DaemonEvent::Tray(
+            TrayCommand::Quit
+        )));
+        assert!(deferred_while_in_flight(&DaemonEvent::PollTick));
+
+        let disable_tun = make_ipc(UiRequest::Runtime(RuntimeCommand::SetNetworkSettings {
+            settings: NetworkSettings {
+                tun_enabled: false,
+                dns_enabled: true,
+                ipv6_enabled: false,
+            },
+        }));
+        assert!(cancels_in_flight_recovery(&disable_tun));
+        assert!(deferred_while_in_flight(&disable_tun));
+
+        let uninstall = make_ipc(UiRequest::Profile(AppCommand::UninstallHelper));
+        assert!(cancels_in_flight_recovery(&uninstall));
+        assert!(deferred_while_in_flight(&uninstall));
+
+        let quit = make_ipc(UiRequest::Profile(AppCommand::QuitApplication));
+        assert!(cancels_in_flight_recovery(&quit));
+        assert!(!deferred_while_in_flight(&quit));
+
+        assert!(cancels_in_flight_recovery(&DaemonEvent::Tray(
+            TrayCommand::Quit
+        )));
+        assert!(!cancels_in_flight_recovery(&DaemonEvent::RealtimeTick));
+    }
+
+    #[test]
+    fn tun_recovery_state_machine_redaction_and_bilingual_notifications_work_on_all_platforms() {
+        let (mut backend, dir) = super::super::tests::test_backend("tun-cross-platform");
+        backend.config.secret = "win-ctrl-secret-123".into();
+        let remote_url = "https://sub.example.invalid/clash?token=win-sub-456";
+        let pid = ProfileId::parse("cross-sub").unwrap();
+        backend
+            .profiles
+            .import(
+                Profile::new(
+                    pid.clone(),
+                    "Cross Sub",
+                    crate::domain::ProfileSource::Remote {
+                        url: remote_url.into(),
+                    },
+                    crate::domain::UpdatePolicy::Manual,
+                    100,
+                    None,
+                )
+                .unwrap(),
+                "mode: rule\n",
+            )
+            .unwrap();
+        backend.profiles.select(&pid).unwrap();
+
+        let data_dir_str = backend.config.data_dir.display().to_string();
+        let t0 = Instant::now();
+        backend.begin_tun_recovery(
+            TunFailureReason::ManagedCoreExited,
+            format!("core exited in {data_dir_str} secret=win-ctrl-secret-123 {remote_url}"),
+            t0,
+        );
+        assert!(backend.tun_recovery_active());
+        assert!(backend.tun_failure_alert.is_none());
+
+        // Verify 1s -> 3s -> 5s backoff schedule without any Unix-only helper socket.
+        let mut cursor = t0;
+        let mut final_alert = None;
+        for (idx, delay) in TUN_RECOVERY_BACKOFFS.iter().enumerate() {
+            assert_eq!(
+                backend.poll_at(cursor + *delay - Duration::from_millis(1)).unwrap(),
+                TunPollAction::None
+            );
+            cursor += *delay;
+            assert_eq!(
+                backend.poll_at(cursor).unwrap(),
+                TunPollAction::LaunchRecoveryAttempt
+            );
+            let (generation, attempt_index, _) = simulate_in_flight_attempt(&mut backend);
+            assert_eq!(attempt_index, idx);
+            let outcome = backend.finish_tun_recovery_attempt(
+                TunRecoveryCompletion {
+                    generation,
+                    attempt_index: idx,
+                    engine: None,
+                    result: Err(AppError::new(
+                        ErrorCode::CoreUnavailable,
+                        format!("attempt {} failed: Authorization: Bearer tok-789\nline2", idx + 1),
+                    )),
+                },
+                cursor,
+            );
+            if idx + 1 < TUN_RECOVERY_BACKOFFS.len() {
+                assert!(matches!(outcome, TunRecoveryOutcome::RetryScheduled));
+                assert!(backend.tun_failure_alert.is_none());
+            } else {
+                let TunRecoveryOutcome::Exhausted { alert, .. } = outcome else {
+                    panic!("expected Exhausted after final attempt");
+                };
+                final_alert = Some(alert);
+            }
+        }
+
+        let alert = final_alert.unwrap();
+        assert_eq!(alert.reason, TunFailureReason::ManagedCoreExited);
+        assert_eq!(alert.attempts, 3);
+        assert_eq!(alert.backoff_seconds, vec![1, 3, 5]);
+        assert!(!alert.diagnostics.contains("win-ctrl-secret-123"));
+        assert!(!alert.diagnostics.contains("win-sub-456"));
+        assert!(!alert.diagnostics.contains("tok-789"));
+        assert!(!alert.diagnostics.contains(&data_dir_str));
+        assert!(alert.diagnostics.contains("no Kill Switch"));
+
+        let (en_title, en_body) = format_tun_failure_notification("en", &alert);
+        let (zh_title, zh_body) = format_tun_failure_notification("zh-CN", &alert);
+        for text in [&en_title, &en_body, &zh_title, &zh_body] {
+            assert!(!text.is_empty());
+            assert!(!text.chars().any(char::is_control));
+        }
+        assert!(en_body.contains("direct"));
+        assert!(zh_body.contains("直连"));
+
+        // Explicit cancel via QuitApplication prevents any scheduled retry from launching.
+        backend.begin_tun_recovery(
+            TunFailureReason::StateVerificationFailed,
+            "verify failed".into(),
+            cursor,
+        );
+        assert!(backend.tun_recovery_active());
+        backend
+            .execute_profile(AppCommand::QuitApplication)
+            .unwrap();
+        assert!(!backend.tun_recovery_active());
+        assert_eq!(
+            backend.poll_at(cursor + Duration::from_secs(30)).unwrap(),
+            TunPollAction::None
+        );
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

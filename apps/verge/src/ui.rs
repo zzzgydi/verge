@@ -11,7 +11,7 @@ use crate::domain::{
     RuntimeCommand, RuntimeCommandOutput, RuntimeCommandResult, RuntimeSettings,
     SettingsImportPreview, SettingsScope, SystemProxyCommand, SystemProxyCommandResult,
     SystemProxyState, TapCaptureConfig, TapCommand, TapCommandOutput, TapRuleset, TapSessionStatus,
-    TrafficEvent, UpdatePolicy,
+    TrafficEvent, TunFailureAlert, UpdatePolicy,
 };
 use crate::tap::{TapCoreUpdateResult, TapLogEntry};
 use serde::{Deserialize, Serialize};
@@ -435,6 +435,7 @@ pub enum UiAction {
     RotateMcpStaticToken,
     RevokeMcpClient(String),
     ClearMcpAuditLog,
+    DismissTunFailureAlert,
     ResolveMcpAuthRequest {
         request_id: String,
         approved: bool,
@@ -782,6 +783,9 @@ impl UiAction {
                 })]
             }
             Self::ClearMcpAuditLog => vec![UiRequest::Profile(AppCommand::ClearMcpAuditLog)],
+            Self::DismissTunFailureAlert => {
+                vec![UiRequest::Profile(AppCommand::DismissTunFailureAlert)]
+            }
             Self::ResolveMcpAuthRequest {
                 request_id,
                 approved,
@@ -833,6 +837,9 @@ pub struct UiState {
     pub daemon_capabilities: Vec<String>,
     /// Present while the daemon connection is unavailable; independent of command errors.
     pub connection_notice: Option<String>,
+    /// Persistent TUN auto-recovery failure alert; stays visible across pages and window reopens
+    /// until explicitly dismissed or TUN is toggled.
+    pub tun_failure_alert: Option<TunFailureAlert>,
     discarded_request_id: u64,
     highest_request_id: u64,
     discarded_all_delay_request_id: u64,
@@ -1281,6 +1288,10 @@ impl UiState {
                 self.apply_realtime(RealtimeEvent::Connections(snapshot));
             }
             RuntimeCommandOutput::NetworkSettings(settings) => {
+                if settings.tun_enabled || matches!(request, RuntimeCommand::SetNetworkSettings { .. })
+                {
+                    self.tun_failure_alert = None;
+                }
                 self.network_settings = Some(settings);
             }
             RuntimeCommandOutput::Delay(delay) => {
@@ -1464,6 +1475,9 @@ impl UiState {
                 self.network_test_cache_revision = self.network_test_cache_revision.wrapping_add(1);
             }
             AppCommandOutput::None => {
+                if matches!(request, AppCommand::DismissTunFailureAlert) {
+                    self.tun_failure_alert = None;
+                }
                 // SelectProfile 本身已经是事务提交点；不要依赖后续 ListProfiles
                 // 才更新选中态，否则跟随读取失败时会出现“成功但界面未启用”。
                 if let AppCommand::SelectProfile { id } = request {
@@ -1695,6 +1709,9 @@ impl UiState {
                     snapshot.clients = clients;
                 }
             }
+            RealtimeEvent::TunFailureAlert(alert) => {
+                self.tun_failure_alert = alert;
+            }
         }
     }
 
@@ -1908,6 +1925,7 @@ fn request_key(request: &UiRequest) -> &'static str {
         UiRequest::Profile(AppCommand::InstallHelper | AppCommand::UninstallHelper) => {
             "helper_write"
         }
+        UiRequest::Profile(AppCommand::DismissTunFailureAlert) => "tun_alert_write",
         UiRequest::Profile(
             AppCommand::UpdateApplicationSettings { .. }
             | AppCommand::UpdateSystemProxySettings { .. }
@@ -3580,5 +3598,66 @@ mod tests {
         assert!(!state.tap_busy);
         assert!(!state.pending.contains("tap_write"));
         assert_eq!(state.tap_status, next_status);
+    }
+
+    #[test]
+    fn tun_failure_alert_persists_across_events_and_clears_on_dismiss_or_tun_toggle() {
+        let mut state = UiState::default();
+        let alert = TunFailureAlert {
+            id: 1,
+            reason: crate::domain::TunFailureReason::StateVerificationFailed,
+            initial_detail: "Mihomo did not start the leased TUN listener".into(),
+            last_error: "TUN state verification failed".into(),
+            attempts: 3,
+            backoff_seconds: vec![1, 3, 5],
+            occurred_at: 1_735_280_000,
+            diagnostics: "Verge TUN Recovery Failure Diagnostics (Redacted)\n".into(),
+        };
+        state.apply_realtime(RealtimeEvent::TunFailureAlert(Some(alert.clone())));
+        assert_eq!(state.tun_failure_alert.as_ref(), Some(&alert));
+
+        // Ordinary realtime traffic/log events must not clear the persistent alert.
+        state.apply_realtime(RealtimeEvent::Traffic(TrafficEvent { up: 100, down: 200 }));
+        state.apply_realtime(RealtimeEvent::Log(LogEvent {
+            level: "info".into(),
+            payload: "still running".into(),
+        }));
+        assert_eq!(state.tun_failure_alert.as_ref(), Some(&alert));
+
+        // DismissTunFailureAlert maps cleanly and clears the alert.
+        assert_eq!(
+            UiAction::DismissTunFailureAlert.requests(),
+            vec![UiRequest::Profile(AppCommand::DismissTunFailureAlert)]
+        );
+        state.apply_response(UiResponse::Profile {
+            request: AppCommand::DismissTunFailureAlert,
+            result: Ok(AppCommandResult {
+                output: AppCommandOutput::None,
+                summary: "TUN failure alert dismissed".into(),
+            }),
+        });
+        assert!(state.tun_failure_alert.is_none());
+
+        // Re-applying alert and toggling TUN clears the alert when SetNetworkSettings succeeds.
+        state.apply_realtime(RealtimeEvent::TunFailureAlert(Some(alert)));
+        assert!(state.tun_failure_alert.is_some());
+        state.apply_response(UiResponse::Runtime {
+            request: RuntimeCommand::SetNetworkSettings {
+                settings: NetworkSettings {
+                    tun_enabled: true,
+                    dns_enabled: true,
+                    ipv6_enabled: false,
+                },
+            },
+            result: Ok(RuntimeCommandResult {
+                output: RuntimeCommandOutput::NetworkSettings(NetworkSettings {
+                    tun_enabled: true,
+                    dns_enabled: true,
+                    ipv6_enabled: false,
+                }),
+                summary: "TUN enabled".into(),
+            }),
+        });
+        assert!(state.tun_failure_alert.is_none());
     }
 }

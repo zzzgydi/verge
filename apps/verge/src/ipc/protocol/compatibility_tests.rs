@@ -538,3 +538,82 @@ fn initial_snapshot_and_merge_toggle_commands_stay_compatible_for_merge_toggle_v
         }
     );
 }
+
+#[test]
+fn initial_snapshot_and_tun_recovery_events_stay_backward_and_forward_compatible() {
+    let legacy_snapshot = json!({
+        "capabilities": [TAP_OFFLINE_RULES_V1],
+        "profiles": [],
+        "selected_profile": null,
+        "application_settings": {
+            "settings": {},
+            "data_directory": "/tmp/verge"
+        },
+        "runtime_settings": null
+    });
+    let decoded_legacy: InitialSnapshot = serde_json::from_value(legacy_snapshot).unwrap();
+    assert_eq!(decoded_legacy.tun_failure_alert, None);
+    assert!(
+        !decoded_legacy
+            .capabilities
+            .iter()
+            .any(|cap| cap == TUN_RECOVERY_V1)
+    );
+
+    let alert = crate::domain::TunFailureAlert {
+        id: 7,
+        reason: crate::domain::TunFailureReason::HelperDisconnected,
+        initial_detail: "Privileged helper lease disconnected".into(),
+        last_error: "Privileged helper is not installed".into(),
+        attempts: 3,
+        backoff_seconds: vec![1, 3, 5],
+        occurred_at: 1_735_280_000,
+        diagnostics: "Verge TUN Recovery Failure Diagnostics (Redacted)\n".into(),
+    };
+    let newer_snapshot = json!({
+        "capabilities": [TAP_OFFLINE_RULES_V1, TUN_RECOVERY_V1],
+        "profiles": [],
+        "selected_profile": null,
+        "application_settings": {
+            "settings": {},
+            "data_directory": "/tmp/verge"
+        },
+        "runtime_settings": null,
+        "tun_failure_alert": alert,
+        "future_tun_field": true
+    });
+    let decoded_newer: InitialSnapshot = serde_json::from_value(newer_snapshot).unwrap();
+    assert_eq!(decoded_newer.tun_failure_alert.as_ref(), Some(&alert));
+    assert!(
+        decoded_newer
+            .capabilities
+            .iter()
+            .any(|cap| cap == TUN_RECOVERY_V1)
+    );
+
+    let event_set = RealtimeEvent::TunFailureAlert(Some(alert.clone()));
+    let event_set_wire = serde_json::to_value(&event_set).unwrap();
+    assert_eq!(
+        serde_json::from_value::<RealtimeEvent>(event_set_wire).unwrap(),
+        event_set
+    );
+    let event_clear = RealtimeEvent::TunFailureAlert(None);
+    let event_clear_wire = serde_json::to_value(&event_clear).unwrap();
+    assert_eq!(
+        serde_json::from_value::<RealtimeEvent>(event_clear_wire).unwrap(),
+        event_clear
+    );
+
+    let dismiss_cmd = crate::domain::AppCommand::DismissTunFailureAlert;
+    let dismiss_wire = serde_json::to_value(&dismiss_cmd).unwrap();
+    assert_eq!(
+        serde_json::from_value::<crate::domain::AppCommand>(dismiss_wire).unwrap(),
+        dismiss_cmd
+    );
+
+    assert_eq!(
+        serde_json::from_value::<crate::domain::TunFailureReason>(json!("future_tun_reason"))
+            .unwrap(),
+        crate::domain::TunFailureReason::Unknown
+    );
+}

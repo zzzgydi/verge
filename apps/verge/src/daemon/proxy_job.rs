@@ -264,6 +264,7 @@ pub(super) fn deferred(event: &DaemonEvent, operation: Option<(u64, u64)>) -> bo
     }
     match event {
         DaemonEvent::ProxyCompleted(_)
+        | DaemonEvent::TunRecoveryAttemptDone(_)
         | DaemonEvent::RealtimeTick
         | DaemonEvent::TrayRefreshed(_)
         | DaemonEvent::WorkerDone { .. }

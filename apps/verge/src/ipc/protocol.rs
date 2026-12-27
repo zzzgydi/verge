@@ -6,7 +6,7 @@
 
 use crate::domain::{
     ApplicationSettingsSnapshot, ClosedConnectionEntry, LogEvent, Profile, ProfileId,
-    RealtimeEvent, RuntimeSettings, TrafficEvent,
+    RealtimeEvent, RuntimeSettings, TrafficEvent, TunFailureAlert,
 };
 use crate::ui::{UiRequestEnvelope, UiResponseEnvelope};
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,7 @@ pub const TAP_MITM_V1: &str = "tap_mitm_v1";
 pub const PROFILE_MERGE_V1: &str = "profile_merge_v1";
 pub const MERGE_TOGGLE_V1: &str = "merge_toggle_v1";
 pub const TAP_OFFLINE_RULES_V1: &str = "tap_offline_rules_v1";
+pub const TUN_RECOVERY_V1: &str = "tun_recovery_v1";
 
 #[cfg(test)]
 mod compatibility_tests;
@@ -112,6 +113,8 @@ pub struct InitialSnapshot {
     pub closed_connections: Vec<ClosedConnectionEntry>,
     #[serde(default)]
     pub recent_logs: Vec<LogEvent>,
+    #[serde(default)]
+    pub tun_failure_alert: Option<TunFailureAlert>,
 }
 
 impl Default for InitialSnapshot {
@@ -139,6 +142,7 @@ impl Default for InitialSnapshot {
             traffic_total_down: 0,
             closed_connections: Vec::new(),
             recent_logs: Vec::new(),
+            tun_failure_alert: None,
         }
     }
 }

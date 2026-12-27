@@ -9,7 +9,8 @@ use crate::domain::{
 };
 use crate::ui::{Page, UiAction, UiRequestEnvelope, UiState};
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, StyledExt as _, TitleBar, VirtualListScrollHandle,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, TitleBar,
+    VirtualListScrollHandle,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -1098,6 +1099,7 @@ impl MainView {
                     true
                 }
                 crate::domain::RealtimeEvent::McpClientsUpdated(_) => true,
+                crate::domain::RealtimeEvent::TunFailureAlert(_) => true,
                 _ => false,
             };
             self.state.apply_realtime(event);
@@ -1370,6 +1372,7 @@ impl MainView {
         self.state.selected_profile = initial.selected_profile;
         self.state.application_settings = Some(initial.application_settings);
         self.state.runtime_settings = initial.runtime_settings;
+        self.state.tun_failure_alert = initial.tun_failure_alert;
         if let Some(enabled) = initial.global_script_enabled {
             self.profiles_page.script_enabled.insert(None, enabled);
         }
@@ -1739,6 +1742,202 @@ impl MainView {
     }
 }
 
+pub(crate) fn format_tun_alert_summary(
+    lang: Lang,
+    alert: &crate::domain::TunFailureAlert,
+) -> String {
+    let reason = tr(lang, alert.reason.label_key());
+    let attempts = alert.attempts.to_string();
+    i18n::fmt(
+        lang,
+        "tun.alert.summary",
+        &[("reason", reason), ("attempts", &attempts)],
+    )
+}
+
+impl MainView {
+    fn render_tun_failure_banner(
+        &self,
+        alert: crate::domain::TunFailureAlert,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let lang = self.lang();
+        let summary = format_tun_alert_summary(lang, &alert);
+        let suggestion = tr(lang, alert.reason.suggestion_key()).to_owned();
+        let detail = (!alert.last_error.trim().is_empty()).then(|| {
+            i18n::fmt(lang, "tun.alert.detail", &[("error", &alert.last_error)])
+        });
+        let diagnostics = alert.diagnostics.clone();
+        let tun_busy = self.is_pending(&["network_settings_write"]);
+        let can_retry_directly = !crate::identity::AppChannel::current().is_dev()
+            && self.state.network_settings.is_some()
+            && !matches!(
+                self.state.helper_status,
+                Some(
+                    crate::domain::HelperStatus::NotInstalled
+                        | crate::domain::HelperStatus::Incompatible { .. }
+                )
+            );
+        let danger = cx.theme().danger;
+        let banner_bg = danger.opacity(0.08);
+        let banner_border = danger.opacity(0.32);
+
+        div()
+            .id("tun-failure-banner")
+            .debug_selector(|| "tun-failure-banner".into())
+            .px(px(16.))
+            .py(px(10.))
+            .border_b_1()
+            .border_color(banner_border)
+            .bg(banner_bg)
+            .child(
+                v_flex()
+                    .gap(px(4.))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        Icon::new(IconName::TriangleAlert)
+                                            .size(px(15.))
+                                            .text_color(danger)
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(danger)
+                                            .truncate()
+                                            .child(tr(lang, "tun.alert.title")),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .flex_shrink_0()
+                                    .child(
+                                        Button::new("tun-alert-copy-diagnostics")
+                                            .debug_selector(|| {
+                                                "tun-alert-copy-diagnostics".into()
+                                            })
+                                            .icon(IconName::Copy)
+                                            .label(tr(lang, "tun.alert.action.copy_diagnostics"))
+                                            .xsmall()
+                                            .outline()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    diagnostics.clone(),
+                                                ));
+                                                gpui_kit::component::WindowExt::push_notification(
+                                                    window,
+                                                    gpui_kit::component::notification::Notification::info(
+                                                        tr(
+                                                            this.lang(),
+                                                            "tun.alert.diagnostics_copied",
+                                                        ),
+                                                    ),
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .when(can_retry_directly, |row| {
+                                        row.child(
+                                            Button::new("tun-alert-retry")
+                                                .debug_selector(|| "tun-alert-retry".into())
+                                                .icon(IconName::RotateCw)
+                                                .label(tr(lang, "tun.alert.action.retry"))
+                                                .xsmall()
+                                                .outline()
+                                                .loading(tun_busy)
+                                                .disabled(tun_busy)
+                                                .when(!tun_busy, |b| b.cursor_pointer())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(mut settings) =
+                                                        this.state.network_settings.clone()
+                                                    {
+                                                        settings.tun_enabled = true;
+                                                        this.dispatch(
+                                                            UiAction::UpdateNetworkSettings(
+                                                                settings,
+                                                            ),
+                                                            cx,
+                                                        );
+                                                    }
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("tun-alert-open-settings")
+                                            .debug_selector(|| "tun-alert-open-settings".into())
+                                            .label(tr(lang, "tun.alert.action.open_settings"))
+                                            .xsmall()
+                                            .ghost()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.navigate_to_settings_category(
+                                                    pages::settings::SettingsCategory::Network,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("tun-alert-dismiss")
+                                            .debug_selector(|| "tun-alert-dismiss".into())
+                                            .accessibility_label(tr(
+                                                lang,
+                                                "tun.alert.action.dismiss",
+                                            ))
+                                            .tooltip(tr(lang, "tun.alert.action.dismiss"))
+                                            .icon(IconName::Close)
+                                            .xsmall()
+                                            .ghost()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.state.tun_failure_alert = None;
+                                                this.dispatch(
+                                                    UiAction::DismissTunFailureAlert,
+                                                    cx,
+                                                );
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child(summary),
+                    )
+                    .when_some(detail, |col, detail| {
+                        col.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(detail),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(suggestion),
+                    ),
+            )
+    }
+}
+
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.kubai_icons.update(cx, |icons, cx| {
@@ -1901,6 +2100,9 @@ impl Render for MainView {
                                 .border_color(cx.theme().border)
                                 .child(Alert::warning("daemon-connection", message)),
                         )
+                    })
+                    .when_some(self.state.tun_failure_alert.clone(), |this, alert| {
+                        this.child(self.render_tun_failure_banner(alert, window, cx))
                     })
                     .child(content_area)
                     .when_some(error, |this, error| {

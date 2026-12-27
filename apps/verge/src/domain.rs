@@ -10,7 +10,10 @@ pub use tailscale::{
 };
 pub(crate) use tailscale::{is_tailnet_ip, tailremote_display, tailremote_url};
 mod network;
-pub use network::{CoreNetworkSettings, ExternalControllerSettings, TunConfigSettings, TunStack};
+pub use network::{
+    CoreNetworkSettings, ExternalControllerSettings, TunConfigSettings, TunFailureAlert,
+    TunFailureReason, TunStack,
+};
 mod network_test;
 pub use network_test::{
     BUILTIN_IP_PROVIDERS, CustomIpFieldMapping, CustomIpProviderConfig, CustomIpResponseFormat,
@@ -314,6 +317,7 @@ pub enum AppCommand {
     SaveNetworkTestCache {
         snapshot: Box<NetworkTestCacheSnapshot>,
     },
+    DismissTunFailureAlert,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -991,6 +995,7 @@ pub enum RealtimeEvent {
     McpActivity(McpAuditEntry),
     McpAuthPending(PendingMcpAuthRequest),
     McpClientsUpdated(Vec<McpClientGrant>),
+    TunFailureAlert(Option<TunFailureAlert>),
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1232,7 +1237,8 @@ impl AppCommand {
             | Self::RevokeMcpClient { .. }
             | Self::ClearMcpAuditLog
             | Self::ResolveMcpAuthRequest { .. }
-            | Self::SaveNetworkTestCache { .. } => CommandRisk::LowRiskWrite,
+            | Self::SaveNetworkTestCache { .. }
+            | Self::DismissTunFailureAlert => CommandRisk::LowRiskWrite,
             Self::UpdateNetworkScenes { scenes } => {
                 if scenes.iter().any(|rule| rule.action.system_proxy.is_some()) {
                     CommandRisk::PrivilegedWrite

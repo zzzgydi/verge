@@ -3018,7 +3018,8 @@ impl<'a, C: CoreControl> ProfileCommandHandler<'a, C> {
             | AppCommand::CheckAppUpdate
             | AppCommand::UpdateApplication
             | AppCommand::RestartApplication
-            | AppCommand::QuitApplication => {
+            | AppCommand::QuitApplication
+            | AppCommand::DismissTunFailureAlert => {
                 return Err(no_recovery(AppError::new(
                     ErrorCode::InvalidInput,
                     "application settings are owned by the application backend",

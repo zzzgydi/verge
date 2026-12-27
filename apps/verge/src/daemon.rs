@@ -296,6 +296,11 @@ struct Backend {
     provider_update_jobs: usize,
     pending_provider_ops: std::collections::HashMap<(u64, u64), Vec<UiRequestEnvelope>>,
     tun_lease: Option<crate::platform::TunLease>,
+    tun_session: Option<tun::TunSessionContext>,
+    tun_recovery: Option<tun::ActiveTunRecovery>,
+    tun_recovery_generation: u64,
+    tun_alert_seq: u64,
+    tun_failure_alert: Option<crate::domain::TunFailureAlert>,
     last_pinned_rule: Option<PinnedRuleUndo>,
     network_context: Box<dyn crate::platform::NetworkContextProvider>,
     scene_engine: scenes::SceneEngine,
@@ -415,6 +420,11 @@ impl Backend {
             provider_update_jobs: 0,
             pending_provider_ops: Default::default(),
             tun_lease: None,
+            tun_session: None,
+            tun_recovery: None,
+            tun_recovery_generation: 0,
+            tun_alert_seq: 0,
+            tun_failure_alert: None,
             last_pinned_rule: None,
             network_context,
             scene_engine: scenes::SceneEngine::new(
@@ -569,6 +579,7 @@ impl Backend {
                 phase.elapsed().as_millis()
             ),
         );
+        self.cancel_tun_recovery();
         self.proxy_session.target = None;
         let mut errors = Vec::new();
         if let Some(mut engine) = self.engine.take() {
@@ -629,44 +640,12 @@ impl Backend {
         self.runtime_error = Some(error);
     }
 
-    fn poll(&mut self) -> Result<(), AppError> {
+    fn poll_at(&mut self, now: Instant) -> Result<tun::TunPollAction, AppError> {
         self.reap_tap_if_exited();
         if self.optimization.verifying() {
-            return Ok(());
+            return Ok(tun::TunPollAction::None);
         }
-        if self
-            .tun_lease
-            .as_ref()
-            .is_some_and(|lease| !lease.connected())
-        {
-            self.stop_tun_after_failure()?;
-        }
-        if let Some(engine) = &mut self.engine {
-            let previous = engine.supervisor.state().clone();
-            engine.supervisor.poll(Instant::now())?;
-            if *engine.supervisor.state() != previous {
-                self.optimization.invalidate();
-            }
-        }
-        if self.tun_lease.is_some()
-            && self.engine.as_ref().is_none_or(|e| {
-                !matches!(
-                    e.supervisor.state(),
-                    crate::mihomo::SupervisorState::Running { .. }
-                )
-            })
-        {
-            self.stop_tun_after_failure()?;
-        }
-        if let Some(lease) = &self.tun_lease
-            && self
-                .engine
-                .as_mut()
-                .is_none_or(|engine| engine.runtime.verify_tun(&lease.device).is_err())
-        {
-            self.stop_tun_after_failure()?;
-        }
-        Ok(())
+        self.poll_tun_at(now)
     }
 
     /// 检查到期订阅并标记 `in_flight`；无到期项时直接早退，避免空跑全量哈希与代理同步。
@@ -898,6 +877,9 @@ impl Backend {
                     }
                     None => Err(unavailable),
                 };
+                if result.is_ok() {
+                    self.record_tun_runtime_selection(&request);
+                }
                 UiResponse::Runtime { request, result }
             }
             UiRequest::SystemProxy(request) => {
@@ -1122,10 +1104,18 @@ impl Backend {
             }
             AppCommand::QuitApplication => {
                 self.log_app("info", "收到退出请求，正在清理系统状态");
+                self.cancel_tun_recovery();
                 self.quit_requested = true;
                 return Ok(AppCommandResult {
                     output: AppCommandOutput::None,
                     summary: "Application quit initiated".into(),
+                });
+            }
+            AppCommand::DismissTunFailureAlert => {
+                self.dismiss_tun_failure_alert();
+                return Ok(AppCommandResult {
+                    output: AppCommandOutput::None,
+                    summary: "TUN failure alert dismissed".into(),
                 });
             }
             AppCommand::ListProfiles => {
@@ -1805,6 +1795,9 @@ impl Backend {
             AppCommand::SelectProfile { .. }
             | AppCommand::UpdateProfileYaml { .. }
             | AppCommand::UpdateMergeConfig { .. } => {
+                if self.tun_recovery_active() {
+                    self.cancel_tun_recovery();
+                }
                 let engine = self.engine.as_mut().expect("engine was checked above");
                 let mut core =
                     SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
@@ -2168,6 +2161,9 @@ impl Backend {
     ) -> Result<(), AppError> {
         settings.validate()?;
         let lang = crate::i18n::Lang::from_code(&self.settings.get().language);
+        if self.tun_recovery_active() {
+            self.cancel_tun_recovery();
+        }
         let Some(engine) = &mut self.engine else {
             // If a profile is already selected (e.g. initial startup failed due to a
             // proxy port conflict), changing the port in Settings → Network should
@@ -2298,68 +2294,7 @@ impl Backend {
     }
 
     fn helper_status(&self) -> crate::domain::HelperStatus {
-        let client = MacHelperClient::new(&self.config.helper_socket);
-        match client.status() {
-            status @ crate::domain::HelperStatus::Ready { protocol_version }
-                if protocol_version == verge_helper_protocol::PROTOCOL_VERSION =>
-            {
-                match client.capabilities() {
-                    Ok(c)
-                        if c.protocol_version == verge_helper_protocol::PROTOCOL_VERSION
-                            && c.supports_platform_tun() =>
-                    {
-                        #[cfg(windows)]
-                        {
-                            let expected_core_sha = SidecarManifest::load(&self.config.manifest)
-                                .ok()
-                                .and_then(|manifest| {
-                                    sidecar_target()
-                                        .ok()
-                                        .and_then(|id| manifest.target(id).ok())
-                                        .map(|entry| entry.executable_sha256.to_ascii_lowercase())
-                                });
-                            if let Some(expected) = expected_core_sha {
-                                let installed = c
-                                    .managed_core_sha256
-                                    .as_deref()
-                                    .map(str::to_ascii_lowercase);
-                                if installed.as_deref() != Some(expected.as_str()) {
-                                    return crate::domain::HelperStatus::Incompatible {
-                                        message: "Repair the Windows privileged helper service to update its pinned Mihomo core".into(),
-                                    };
-                                }
-                            }
-                            if !crate::platform::windows_data_dirs_match(
-                                &self.config.data_dir,
-                                c.managed_data_dir.as_deref(),
-                            ) {
-                                return crate::domain::HelperStatus::Incompatible {
-                                    message: "Repair the Windows privileged helper service to authorize this Verge data directory".into(),
-                                };
-                            }
-                        }
-                        status
-                    }
-                    _ => crate::domain::HelperStatus::Incompatible {
-                        message: if cfg!(windows) {
-                            "Repair the Windows privileged helper service to enable TUN mode".into()
-                        } else {
-                            "Repair the helper to upgrade protocol and enable TUN descriptor leases"
-                                .into()
-                        },
-                    },
-                }
-            }
-            crate::domain::HelperStatus::Ready { protocol_version } => {
-                crate::domain::HelperStatus::Incompatible {
-                    message: format!(
-                        "helper protocol version {protocol_version} is outdated (expected {}); repair to upgrade",
-                        verge_helper_protocol::PROTOCOL_VERSION
-                    ),
-                }
-            }
-            status => status,
-        }
+        tun::helper_status_for_config(&self.config)
     }
 
     /// 安装/修复特权 helper：只在非就绪状态时执行；非 .app 运行给可读错误。
@@ -2412,7 +2347,7 @@ impl Backend {
 
     /// 卸载特权 helper：若 TUN 正在运行则先安全停用，再单次提权移除 LaunchDaemon、二进制与 socket。
     fn uninstall_helper(&mut self) -> Result<crate::domain::HelperStatus, AppError> {
-        if self.tun_lease.is_some() {
+        if self.tun_lease.is_some() || self.tun_recovery_active() {
             self.stop_tun_for_helper_uninstall()?;
         }
         let mut installer =
@@ -2590,6 +2525,7 @@ impl Backend {
             "core_running": self.engine.is_some(),
             "runtime_error": self.runtime_error.as_ref().map(|error| self.redact_text(&error.message)),
             "helper_status": helper_status,
+            "tun_failure_alert": self.tun_failure_alert,
             "system_proxy": system_proxy,
             "mihomo_version": mihomo_version,
             "merge_config": {
@@ -2834,6 +2770,7 @@ impl Backend {
             }
         }
         self.log_app("info", "准备重启，先清理旧实例再拉起新窗口");
+        self.cancel_tun_recovery();
         self.restart_requested = true;
         Ok(())
     }
@@ -3142,6 +3079,7 @@ impl Backend {
                 crate::ipc::protocol::PROFILE_MERGE_V1.into(),
                 crate::ipc::protocol::MERGE_TOGGLE_V1.into(),
                 crate::ipc::protocol::TAP_OFFLINE_RULES_V1.into(),
+                crate::ipc::protocol::TUN_RECOVERY_V1.into(),
                 crate::script::CAPABILITY.into(),
                 crate::optimization::CAPABILITY.into(),
             ],
@@ -3179,6 +3117,7 @@ impl Backend {
             traffic_total_down: self.traffic_total_down,
             closed_connections: self.closed_connections.iter().cloned().collect(),
             recent_logs: self.recent_logs.iter().cloned().collect(),
+            tun_failure_alert: self.tun_failure_alert.clone(),
         };
         if self.config.channel.is_dev() {
             snapshot.capabilities.push("dev_instance_v1".into());
@@ -3485,8 +3424,8 @@ fn run_daemon_backend(
     let mut isolated_jobs = 0_usize;
     let mut quit = false;
     let mut deferred = std::collections::VecDeque::new();
-    while !quit || backend.proxy_job_running {
-        let next = if !backend.proxy_job_running {
+    while !quit || backend.proxy_job_running || backend.tun_recovery_in_flight() {
+        let next = if !backend.proxy_job_running && !backend.tun_recovery_in_flight() {
             deferred.pop_front()
         } else {
             None
@@ -3503,6 +3442,19 @@ fn run_daemon_backend(
                 deferred.push_back(event);
             }
             continue;
+        }
+        if backend.tun_recovery_in_flight() {
+            if tun::cancels_in_flight_recovery(&event) {
+                backend.cancel_tun_recovery();
+            }
+            if tun::deferred_while_in_flight(&event) {
+                if !matches!(event, DaemonEvent::PollTick)
+                    || !deferred.iter().any(|e| matches!(e, DaemonEvent::PollTick))
+                {
+                    deferred.push_back(event);
+                }
+                continue;
+            }
         }
         match event {
             DaemonEvent::ProxyCompleted(completed) => {
@@ -3914,6 +3866,7 @@ fn run_daemon_backend(
             }
             DaemonEvent::Tray(TrayCommand::Quit) => {
                 backend.log_app("info", "收到托盘退出请求，正在清理系统状态");
+                backend.cancel_tun_recovery();
                 quit = true;
             }
             DaemonEvent::Tray(TrayCommand::SetSystemProxy {
@@ -3980,6 +3933,48 @@ fn run_daemon_backend(
             }
             DaemonEvent::McpClientsUpdated(clients) => {
                 server.broadcast_gui_realtime(RealtimeEvent::McpClientsUpdated(clients));
+            }
+            DaemonEvent::TunRecoveryAttemptDone(completion) => {
+                match backend.finish_tun_recovery_attempt(*completion, Instant::now()) {
+                    tun::TunRecoveryOutcome::None
+                    | tun::TunRecoveryOutcome::RetryScheduled => {}
+                    tun::TunRecoveryOutcome::Recovered(settings) => {
+                        tray_state.invalidate();
+                        tray::send_response(
+                            &server,
+                            UiResponse::Runtime {
+                                request: RuntimeCommand::GetNetworkSettings,
+                                result: Ok(crate::domain::RuntimeCommandResult {
+                                    output: RuntimeCommandOutput::NetworkSettings(settings),
+                                    summary: "TUN recovered".into(),
+                                }),
+                            },
+                        );
+                        server.broadcast_gui_realtime(RealtimeEvent::TunFailureAlert(None));
+                    }
+                    tun::TunRecoveryOutcome::Exhausted {
+                        alert,
+                        network_settings,
+                    } => {
+                        tray_state.invalidate();
+                        if let Some(settings) = network_settings {
+                            tray::send_response(
+                                &server,
+                                UiResponse::Runtime {
+                                    request: RuntimeCommand::GetNetworkSettings,
+                                    result: Ok(crate::domain::RuntimeCommandResult {
+                                        output: RuntimeCommandOutput::NetworkSettings(settings),
+                                        summary: "TUN disabled after recovery failure".into(),
+                                    }),
+                                },
+                            );
+                        }
+                        server.broadcast_gui_realtime(RealtimeEvent::TunFailureAlert(Some(
+                            alert.clone(),
+                        )));
+                        backend.notify_tun_recovery_failed(&alert);
+                    }
+                }
             }
             DaemonEvent::RealtimeTick => {
                 let revision = backend.optimization.revision();
@@ -4057,10 +4052,19 @@ fn run_daemon_backend(
                         tray::send_response(&server, proxy_response);
                     }
                 }
-                if let Some(error) = backend.poll().err() {
-                    backend.log_app("error", format!("内核轮询失败: {}", error.message));
-                    backend.fail_runtime(error);
-                    tray_state.invalidate();
+                match backend.poll_at(Instant::now()) {
+                    Ok(tun::TunPollAction::None) => {}
+                    Ok(tun::TunPollAction::RecoveryScheduled) => {
+                        tray_state.invalidate();
+                    }
+                    Ok(tun::TunPollAction::LaunchRecoveryAttempt) => {
+                        backend.spawn_tun_recovery_attempt(&event_tx);
+                    }
+                    Err(error) => {
+                        backend.log_app("error", format!("内核轮询失败: {}", error.message));
+                        backend.fail_runtime(error);
+                        tray_state.invalidate();
+                    }
                 }
                 match backend.claim_due_profile_updates() {
                     Ok(jobs) => {
@@ -4832,9 +4836,13 @@ fn handle_daemon_request(
         }
         return None;
     }
+    let had_tun_alert = backend.tun_failure_alert.is_some();
     let response = match command_bus.authorize(envelope.operation_id, envelope.context, risk) {
         Ok(()) => {
             let response = backend.execute_with_context(request, envelope.context);
+            if had_tun_alert && backend.tun_failure_alert.is_none() {
+                server.broadcast_gui_realtime(RealtimeEvent::TunFailureAlert(None));
+            }
             // 实时订阅由 StartRealtime/StopRealtime 命令驱动，同步维护订阅表。
             if let UiResponse::Runtime {
                 request: RuntimeCommand::StartRealtime { topics },
@@ -5132,6 +5140,7 @@ fn spawn_remote_profile_fetch(
 /// 守护进程事件队列的统一事件。
 enum DaemonEvent {
     ProxyCompleted(Box<proxy_job::Completion>),
+    TunRecoveryAttemptDone(Box<tun::TunRecoveryCompletion>),
     GeoDownloaded {
         conn_id: u64,
         envelope: UiRequestEnvelope,

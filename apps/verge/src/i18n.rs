@@ -395,4 +395,36 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn tun_alert_keys_exist_in_all_locales() {
+        const TUN_ALERT_KEYS: &[&str] = &[
+            "tun.alert.title",
+            "tun.alert.reason.helper_disconnected",
+            "tun.alert.reason.managed_core_exited",
+            "tun.alert.reason.state_verification_failed",
+            "tun.alert.reason.unknown",
+            "tun.alert.summary",
+            "tun.alert.detail",
+            "tun.alert.suggestion.helper_disconnected",
+            "tun.alert.suggestion.managed_core_exited",
+            "tun.alert.suggestion.state_verification_failed",
+            "tun.alert.suggestion.unknown",
+            "tun.alert.action.copy_diagnostics",
+            "tun.alert.action.retry",
+            "tun.alert.action.open_settings",
+            "tun.alert.action.dismiss",
+            "tun.alert.diagnostics_copied",
+            "tun.alert.notification_body",
+        ];
+        for locale in LOCALES {
+            for &key in TUN_ALERT_KEYS {
+                assert!(
+                    lookup(locale, key).is_some(),
+                    "missing TUN alert i18n key {key:?} in locale {}",
+                    locale.code
+                );
+            }
+        }
+    }
 }

@@ -190,6 +190,61 @@ impl CoreNetworkSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunFailureReason {
+    HelperDisconnected,
+    ManagedCoreExited,
+    StateVerificationFailed,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl TunFailureReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HelperDisconnected => "helper_disconnected",
+            Self::ManagedCoreExited => "managed_core_exited",
+            Self::StateVerificationFailed => "state_verification_failed",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::HelperDisconnected => "tun.alert.reason.helper_disconnected",
+            Self::ManagedCoreExited => "tun.alert.reason.managed_core_exited",
+            Self::StateVerificationFailed => "tun.alert.reason.state_verification_failed",
+            Self::Unknown => "tun.alert.reason.unknown",
+        }
+    }
+
+    pub const fn suggestion_key(self) -> &'static str {
+        match self {
+            Self::HelperDisconnected => "tun.alert.suggestion.helper_disconnected",
+            Self::ManagedCoreExited => "tun.alert.suggestion.managed_core_exited",
+            Self::StateVerificationFailed => "tun.alert.suggestion.state_verification_failed",
+            Self::Unknown => "tun.alert.suggestion.unknown",
+        }
+    }
+}
+
+/// Persistent, redacted failure alert emitted only after quiet TUN auto-recovery
+/// exhausts all retry attempts.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TunFailureAlert {
+    pub id: u64,
+    pub reason: TunFailureReason,
+    pub initial_detail: String,
+    pub last_error: String,
+    pub attempts: u32,
+    #[serde(default)]
+    pub backoff_seconds: Vec<u64>,
+    pub occurred_at: i64,
+    pub diagnostics: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
