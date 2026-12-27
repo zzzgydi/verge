@@ -86,6 +86,7 @@ pub(super) enum DaemonMcpTask {
     },
     RulesSummary(oneshot::Sender<Result<McpRulesSummaryOutput, AppError>>),
     Logs {
+        source: Option<crate::domain::LogSource>,
         level: Option<String>,
         limit: usize,
         reply: oneshot::Sender<Result<McpLogsOutput, AppError>>,
@@ -440,8 +441,14 @@ impl McpBackend for DaemonMcpBackend {
         self.dispatch(DaemonMcpTask::RulesSummary)
     }
 
-    fn logs(&self, level: Option<String>, limit: usize) -> BoxFutureResult<McpLogsOutput> {
+    fn logs(
+        &self,
+        source: Option<crate::domain::LogSource>,
+        level: Option<String>,
+        limit: usize,
+    ) -> BoxFutureResult<McpLogsOutput> {
         self.dispatch(|reply| DaemonMcpTask::Logs {
+            source,
             level,
             limit,
             reply,
@@ -1133,23 +1140,27 @@ pub(super) fn handle_task(
             });
         }
         DaemonMcpTask::Logs {
+            source,
             level,
             limit,
             reply,
         } => {
-            let result = backend.recent_logs(level.as_deref(), limit).map(|logs| {
-                let items: Vec<McpLogItem> = logs
-                    .into_iter()
-                    .map(|entry| McpLogItem {
-                        level: entry.level,
-                        payload: entry.payload,
-                    })
-                    .collect();
-                McpLogsOutput {
-                    count: items.len(),
-                    logs: items,
-                }
-            });
+            let result = backend
+                .recent_logs(source, level.as_deref(), limit)
+                .map(|logs| {
+                    let items: Vec<McpLogItem> = logs
+                        .into_iter()
+                        .map(|entry| McpLogItem {
+                            source: entry.source,
+                            level: entry.level,
+                            payload: entry.payload,
+                        })
+                        .collect();
+                    McpLogsOutput {
+                        count: items.len(),
+                        logs: items,
+                    }
+                });
             let _ = reply.send(result);
         }
         DaemonMcpTask::Doctor(reply) => {
@@ -5828,6 +5839,7 @@ fn probe_system_proxy_state<P: crate::platform::SystemProxyPlatform>(
 fn isolated_platform_system_proxy(
     recovery_path: &std::path::Path,
     helper_socket: &std::path::Path,
+    log_tx: std::sync::mpsc::SyncSender<crate::domain::LogEvent>,
     services: Vec<String>,
 ) -> Result<
     crate::application::PlatformSystemProxy<
@@ -5836,7 +5848,8 @@ fn isolated_platform_system_proxy(
     AppError,
 > {
     crate::application::PlatformSystemProxy::new(
-        crate::platform::MacSystemProxy::system_with_helper(recovery_path, helper_socket),
+        crate::platform::MacSystemProxy::system_with_helper(recovery_path, helper_socket)
+            .with_log_sender(log_tx),
         services,
     )
 }
@@ -5851,9 +5864,15 @@ fn spawn_get_system_proxy(
     let services = backend.system_proxy.managed_services().to_vec();
     let recovery_path = backend.config.recovery_path.clone();
     let helper_socket = backend.config.helper_socket.clone();
+    let log_tx = backend.proxy_log_tx.clone();
     let settings = summarize_system_proxy_settings(&sp, pac_script_redacted);
     thread::spawn(move || {
-        let state = match isolated_platform_system_proxy(&recovery_path, &helper_socket, services) {
+        let state = match isolated_platform_system_proxy(
+            &recovery_path,
+            &helper_socket,
+            log_tx,
+            services,
+        ) {
             Ok(mut proxy) => probe_system_proxy_state(&mut proxy, persisted_enabled),
             Err(_) => McpSystemProxyStateSummary {
                 enabled: persisted_enabled,
@@ -6089,6 +6108,7 @@ fn start_revert_system_proxy_job(
     let mut managed_services = backend.system_proxy.managed_services().to_vec();
     let recovery_path = backend.config.recovery_path.clone();
     let helper_socket = backend.config.helper_socket.clone();
+    let log_tx = backend.proxy_log_tx.clone();
     let data_dir = backend.config.data_dir.clone();
     let mcp_state = backend.mcp.shared_state();
     let commit_tx = event_tx.clone();
@@ -6100,6 +6120,7 @@ fn start_revert_system_proxy_job(
             let mut proxy = isolated_platform_system_proxy(
                 &recovery_path,
                 &helper_socket,
+                log_tx,
                 managed_services.clone(),
             )?;
             let current_state_summary =
@@ -6353,17 +6374,22 @@ fn handle_update_system_proxy_task(
         let services = backend.system_proxy.managed_services().to_vec();
         let recovery_path = backend.config.recovery_path.clone();
         let helper_socket = backend.config.helper_socket.clone();
+        let log_tx = backend.proxy_log_tx.clone();
         let needs_confirmation = is_high_impact && !confirmed;
         thread::spawn(move || {
-            let state =
-                match isolated_platform_system_proxy(&recovery_path, &helper_socket, services) {
-                    Ok(mut proxy) => probe_system_proxy_state(&mut proxy, persisted_enabled),
-                    Err(_) => McpSystemProxyStateSummary {
-                        enabled: persisted_enabled,
-                        recovery_pending: false,
-                        services: Vec::new(),
-                    },
-                };
+            let state = match isolated_platform_system_proxy(
+                &recovery_path,
+                &helper_socket,
+                log_tx,
+                services,
+            ) {
+                Ok(mut proxy) => probe_system_proxy_state(&mut proxy, persisted_enabled),
+                Err(_) => McpSystemProxyStateSummary {
+                    enabled: persisted_enabled,
+                    recovery_pending: false,
+                    services: Vec::new(),
+                },
+            };
             let current = McpSystemProxyOutput {
                 settings: settings_summary,
                 state,
@@ -6432,6 +6458,7 @@ fn handle_update_system_proxy_task(
     let mut managed_services = backend.system_proxy.managed_services().to_vec();
     let recovery_path = backend.config.recovery_path.clone();
     let helper_socket = backend.config.helper_socket.clone();
+    let log_tx = backend.proxy_log_tx.clone();
     let data_dir = backend.config.data_dir.clone();
     let mcp_state = backend.mcp.shared_state();
     let commit_tx = event_tx.clone();
@@ -6452,8 +6479,12 @@ fn handle_update_system_proxy_task(
                     refreshed_services = Some(active);
                 }
             }
-            let mut proxy =
-                isolated_platform_system_proxy(&recovery_path, &helper_socket, managed_services)?;
+            let mut proxy = isolated_platform_system_proxy(
+                &recovery_path,
+                &helper_socket,
+                log_tx,
+                managed_services,
+            )?;
             mcp_state.revalidate_write(&auth)?;
             apply_system_proxy_worker(
                 &mut proxy,

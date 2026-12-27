@@ -1075,6 +1075,7 @@ pub struct MacSystemProxy<R> {
     recovery_path: PathBuf,
     native_snapshot: bool,
     helper: Option<MacHelperClient>,
+    log_tx: Option<std::sync::mpsc::SyncSender<crate::domain::LogEvent>>,
 }
 
 #[cfg(target_os = "macos")]
@@ -1103,6 +1104,29 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
             read_only: false,
             native_snapshot: false,
             helper: None,
+            log_tx: None,
+        }
+    }
+
+    pub(crate) fn with_log_sender(
+        mut self,
+        tx: std::sync::mpsc::SyncSender<crate::domain::LogEvent>,
+    ) -> Self {
+        self.log_tx = Some(tx);
+        self
+    }
+
+    // Only fixed phase, backend and reason labels go to disk and the daemon.
+    // A full diagnostics queue must never block a proxy write.
+    fn log_proxy(&self, level: &str, message: impl std::fmt::Display) {
+        let payload = format!("[{level}] {message}");
+        eprintln!("[verge] {payload}");
+        if let Some(tx) = &self.log_tx {
+            let _ = tx.try_send(crate::domain::LogEvent {
+                source: crate::domain::LogSource::App,
+                level: level.to_owned(),
+                payload,
+            });
         }
     }
 
@@ -1138,8 +1162,9 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
                         recovery_pending: self.recovery_pending(),
                     });
                 }
-                Err(_) => eprintln!(
-                    "[verge] [info] Native proxy snapshot unavailable; using networksetup"
+                Err(_) => self.log_proxy(
+                    "warning",
+                    "Native proxy snapshot unavailable; using networksetup",
                 ),
             }
         }
@@ -1549,18 +1574,21 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
                 ProxyWrite::Helper => ("helper", "reply_timeout"),
                 ProxyWrite::Networksetup(reason) => ("networksetup", reason),
             };
-            eprintln!(
-                "[verge] [info] System proxy phase={phase}, elapsed_ms={}, backend={backend}, reason={reason}, success={success}",
+            self.log_proxy(if success { "info" } else { "error" }, format_args!(
+                "System proxy phase={phase}, elapsed_ms={}, backend={backend}, reason={reason}, success={success}",
                 started.elapsed().as_millis()
-            );
+            ));
         }
     }
 
     fn log_proxy_phase(&self, phase: &str, started: std::time::Instant) {
         if self.native_snapshot {
-            eprintln!(
-                "[verge] [info] System proxy phase={phase}, elapsed_ms={}",
-                started.elapsed().as_millis()
+            self.log_proxy(
+                "info",
+                format_args!(
+                    "System proxy phase={phase}, elapsed_ms={}",
+                    started.elapsed().as_millis()
+                ),
             );
         }
     }
@@ -1895,6 +1923,13 @@ impl MacSystemProxy<SystemProxyRunner> {
         _helper_socket: impl Into<PathBuf>,
     ) -> Self {
         Self::system(recovery_path)
+    }
+
+    pub(crate) fn with_log_sender(
+        self,
+        _tx: std::sync::mpsc::SyncSender<crate::domain::LogEvent>,
+    ) -> Self {
+        self
     }
 
     pub fn set_read_only(&mut self) {

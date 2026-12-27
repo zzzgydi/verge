@@ -1063,8 +1063,21 @@ pub struct MemoryEvent {
     pub oslimit: u64,
 }
 
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum LogSource {
+    #[default]
+    Mihomo,
+    App,
+    Tap,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct LogEvent {
+    #[serde(default)]
+    pub source: LogSource,
     #[serde(rename = "type")]
     pub level: String,
     pub payload: String,

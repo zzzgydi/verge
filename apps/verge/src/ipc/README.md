@@ -3,6 +3,9 @@
 `PROTOCOL_VERSION` identifies an incompatible wire generation, not an application
 release or feature revision. Generation **12** requires a confirmed version for application and core installs.
 Update checks are separate read-only commands. Restart the GUI and daemon together.
+Log entries optionally include `source` (`mihomo`, `app`, or `tap`). Readers
+default untagged entries to the legacy Mihomo stream. Older readers ignore
+the new field. Tap snapshots still use their separate request.
 Generation 11 adds Tailscale settings and the GUI-only
 connection probe. Older clients reject unknown fields in `CoreNetworkSettings`.
 Restart both the daemon and GUI after updating. Existing network settings load

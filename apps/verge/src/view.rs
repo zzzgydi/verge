@@ -1130,9 +1130,8 @@ impl MainView {
         let lang = self.lang();
         for event in events {
             redraw |= match &event {
-                crate::domain::RealtimeEvent::Log(_) => {
-                    self.state.page == Page::Logs
-                        && self.log_source == pages::logs::LogSource::Mihomo
+                crate::domain::RealtimeEvent::Log(log) => {
+                    self.state.page == Page::Logs && self.log_source == log.source
                 }
                 crate::domain::RealtimeEvent::Connections(_) => {
                     connections_updated = true;
@@ -1470,9 +1469,7 @@ impl MainView {
         {
             self.state.profile_merge_enabled.insert(id, enabled);
         }
-        if !initial.recent_logs.is_empty() {
-            self.state.seed_recent_logs(initial.recent_logs);
-        }
+        self.state.seed_recent_logs(initial.recent_logs);
         self.state.closed_connections = initial.closed_connections;
         if !self.state.closed_connections.is_empty() {
             let closed = self.state.closed_connections.clone();

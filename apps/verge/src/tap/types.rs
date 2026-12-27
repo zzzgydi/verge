@@ -172,6 +172,16 @@ pub struct TapLogEntry {
     pub payload: String,
 }
 
+impl From<TapLogEntry> for crate::domain::LogEvent {
+    fn from(entry: TapLogEntry) -> Self {
+        Self {
+            source: crate::domain::LogSource::Tap,
+            level: entry.level,
+            payload: entry.payload,
+        }
+    }
+}
+
 #[derive(
     Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema,
 )]

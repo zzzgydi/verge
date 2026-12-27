@@ -322,8 +322,14 @@ impl McpBackend for MockBackend {
         })
     }
 
-    fn logs(&self, _level: Option<String>, limit: usize) -> BoxFutureResult<McpLogsOutput> {
+    fn logs(
+        &self,
+        source: Option<crate::domain::LogSource>,
+        _level: Option<String>,
+        limit: usize,
+    ) -> BoxFutureResult<McpLogsOutput> {
         let mut logs = vec![McpLogItem {
+            source: source.unwrap_or_default(),
             level: "info".into(),
             payload: "Mihomo ready (token=[REDACTED])".into(),
         }];
@@ -2504,6 +2510,61 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     let cleared = handle.clear_audit_log();
     assert!(cleared.recent_calls.is_empty());
 
+    handle.shutdown();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn verge_logs_read_only_accepts_known_sources_and_rejects_unknown_ones() {
+    let dir = temp_data_dir("mcp-log-source");
+    let store = FileMcpStore::open(&dir).unwrap();
+    let backend = Arc::new(MockBackend::new());
+    let mut handle = McpServerHandle::new_for_test(
+        store,
+        Arc::new(|_, _| Err("not used".into())),
+        backend,
+        None,
+        None,
+        None,
+    );
+    let port = handle.start_on_port(0).unwrap();
+    handle
+        .shared_state()
+        .update_settings(McpSettings {
+            enabled: true,
+            port,
+            access_mode: McpAccessMode::ReadOnly,
+            static_token_enabled: true,
+        })
+        .unwrap();
+    let token = handle
+        .shared_state()
+        .ensure_static_token()
+        .unwrap()
+        .expect("static token");
+    let client = http_client();
+
+    let logs = |id: u32, args: Value| {
+        resp_json(post_mcp(
+            &client,
+            port,
+            &token,
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": { "name": "verge_logs", "arguments": args }
+            }),
+        ))
+    };
+    for (id, source) in [(1, "app"), (2, "mihomo"), (3, "tap")] {
+        let result = logs(id, json!({ "source": source }));
+        assert_eq!(result["result"]["isError"], false);
+        assert_eq!(
+            result["result"]["structuredContent"]["logs"][0]["source"],
+            source
+        );
+    }
+    let invalid = logs(4, json!({ "source": "unknown" }));
+    assert_eq!(invalid["result"]["isError"], true);
     handle.shutdown();
     let _ = fs::remove_dir_all(dir);
 }

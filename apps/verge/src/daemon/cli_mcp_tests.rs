@@ -833,6 +833,49 @@ fn daemon_mcp_commands_validate_ports_rotate_tokens_and_handle_port_conflicts() 
 }
 
 #[test]
+fn daemon_mcp_logs_filter_source_before_limit_and_preserve_default_order() {
+    use crate::domain::LogSource;
+    let (mut backend, dir) = super::tests::test_backend("mcp-log-sources");
+    backend.recent_logs.clear();
+    backend.log_app("info", "System proxy phase=write, backend=helper");
+    backend.push_recent_log(LogEvent {
+        source: LogSource::Mihomo,
+        level: "warning".into(),
+        payload: "core ready".into(),
+    });
+    let socket = unique_sock("log-src");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let mut tray_state = tray::TrayState::new();
+    let (event_tx, _event_rx) = mpsc::channel();
+    let mut fetch = |source, limit| {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        super::mcp::handle_task(
+            &mut backend,
+            &server,
+            &mut tray_state,
+            &event_tx,
+            super::mcp::DaemonMcpTask::Logs {
+                source,
+                level: None,
+                limit,
+                reply,
+            },
+        );
+        rx.blocking_recv().unwrap().unwrap()
+    };
+    let both = fetch(None, 2);
+    assert_eq!(both.count, 2);
+    assert_eq!(both.logs[0].source, LogSource::App);
+    assert_eq!(both.logs[1].source, LogSource::Mihomo);
+    assert_eq!(fetch(Some(LogSource::App), 1).logs, both.logs[..1]);
+    assert_eq!(fetch(Some(LogSource::Mihomo), 1).logs, both.logs[1..]);
+    assert_eq!(fetch(Some(LogSource::Tap), 1).count, 0);
+    drop(server);
+    let _ = fs::remove_file(socket);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn daemon_mcp_profiles_redacts_subscription_url_and_merge_apply_blocks_sensitive_keys() {
     let (mut backend, dir) = super::tests::test_backend("mcp-daemon-redaction");
     let remote_id = ProfileId::parse("remote_sub").unwrap();

@@ -233,8 +233,7 @@ impl TapManager {
         self.last_error = error;
     }
 
-    pub(crate) fn logs(&mut self) -> Vec<TapLogEntry> {
-        self.reap_if_exited();
+    fn logs(&self) -> Vec<TapLogEntry> {
         if let Some(process) = &self.process {
             process.logs()
         } else {
@@ -309,6 +308,38 @@ impl TapRulesHandle {
 }
 
 impl Backend {
+    /// Both the GUI and MCP read only the bounded, sanitized sidecar log window.
+    pub(super) fn redacted_tap_logs(&self) -> Vec<TapLogEntry> {
+        let mut logs = self.tap.logs();
+        let sensitive = self.sensitive_values();
+        let refs: Vec<_> = sensitive.iter().map(String::as_str).collect();
+        for entry in &mut logs {
+            // Sidecar stderr can include free-form HTTP headers. Do not try to parse
+            // and partially expose a credential-bearing line.
+            let lower = entry.payload.to_ascii_lowercase();
+            if [
+                "authorization:",
+                "cookie:",
+                "x-api-key:",
+                "bearer ",
+                "password=",
+                "token=",
+            ]
+            .iter()
+            .any(|key| lower.contains(key))
+            {
+                entry.payload = "[REDACTED]".into();
+            } else if let std::borrow::Cow::Owned(clean) = crate::application::redact_sensitive_text(
+                &entry.payload,
+                &self.config.secret,
+                &refs,
+            ) {
+                entry.payload = clean;
+            }
+        }
+        logs
+    }
+
     pub(super) fn reap_tap_if_exited(&mut self) {
         let expired = self
             .tap
@@ -419,7 +450,7 @@ impl Backend {
             TapCommand::GetStatus => Ok(TapCommandOutput::Status(Box::new(self.tap_status()))),
             TapCommand::GetLogs => {
                 self.reap_tap_if_exited();
-                Ok(TapCommandOutput::Logs(self.tap.logs()))
+                Ok(TapCommandOutput::Logs(self.redacted_tap_logs()))
             }
             TapCommand::ClearLogs => {
                 self.reap_tap_if_exited();
@@ -995,5 +1026,57 @@ impl Backend {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+    use crate::domain::LogSource;
+
+    #[test]
+    fn stopped_tap_logs_are_explicit_filtered_and_redacted() {
+        let (mut backend, dir) = super::super::tests::test_backend("tap-log-source");
+        backend.tap.retained_logs = vec![
+            TapLogEntry {
+                level: "warning".into(),
+                payload: "Cookie: session=fixture".into(),
+            },
+            TapLogEntry {
+                level: "error".into(),
+                payload: format!("connection failed {}", backend.config.secret),
+            },
+            TapLogEntry {
+                level: "info".into(),
+                payload: "last line".into(),
+            },
+        ];
+        let logs = backend
+            .recent_logs(Some(LogSource::Tap), Some("warning"), 2)
+            .unwrap();
+        assert_eq!(logs.len(), 2);
+        assert!(logs.iter().all(|v| v.source == LogSource::Tap));
+        assert_eq!(logs[0].payload, "[REDACTED]");
+        assert!(logs[1].payload.contains("[REDACTED_SECRET]"));
+        assert_eq!(backend.redacted_tap_logs()[1].payload, logs[1].payload);
+        assert_eq!(
+            backend
+                .recent_logs(Some(LogSource::Tap), Some("warning"), 1)
+                .unwrap(),
+            logs[1..]
+        );
+        assert!(
+            backend
+                .recent_logs(None, None, 500)
+                .unwrap()
+                .iter()
+                .all(|v| v.source != LogSource::Tap)
+        );
+        assert!(
+            backend
+                .recent_logs(Some(LogSource::Tap), None, 501)
+                .is_err()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

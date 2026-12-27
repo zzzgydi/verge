@@ -643,3 +643,32 @@ fn expanding_managed_services_merges_new_service_into_existing_recovery_record()
     assert_eq!(restored.services, original[..2]);
     assert!(!proxy.recovery_path.exists());
 }
+
+#[test]
+fn proxy_log_sink_forwards_batch_and_fallback_details_without_network_values() {
+    let (tx, rx) = std::sync::mpsc::sync_channel(4);
+    let (_dir, proxy, _, _) = fixture(7897, false);
+    let mut proxy = proxy.with_log_sender(tx);
+    proxy.native_snapshot = true;
+    let start = std::time::Instant::now();
+    proxy.log_proxy_phase("snapshot", start);
+    proxy.log_proxy_write("write", start, ProxyWrite::Helper, true);
+    proxy.log_proxy_write(
+        "restore_write",
+        start,
+        ProxyWrite::Networksetup("not_installed"),
+        true,
+    );
+    proxy.log_proxy_write("write", start, ProxyWrite::Helper, false);
+    let logs: Vec<_> = rx.try_iter().collect();
+    assert_eq!(logs.len(), 4);
+    assert!(logs.iter().all(|l| l.source == crate::domain::LogSource::App && l.payload.contains("elapsed_ms=")));
+    assert!(logs[1].payload.contains("backend=helper"));
+    assert!(
+        logs[2]
+            .payload
+            .contains("backend=networksetup, reason=not_installed")
+    );
+    assert_eq!(logs[3].level, "error");
+    assert!(logs[3].payload.contains("reason=reply_timeout"));
+}

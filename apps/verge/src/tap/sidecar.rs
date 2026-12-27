@@ -1516,7 +1516,17 @@ impl TapdProcess {
         let Ok(guard) = self.logs.lock() else {
             return Vec::new();
         };
-        guard.iter().cloned().collect()
+        let mut entries: Vec<_> = guard.iter().cloned().collect();
+        drop(guard);
+        // Also scrub snapshots retained after the process and its credentials are gone.
+        if !self.ready.ui_token.is_empty() {
+            for entry in &mut entries {
+                if entry.payload.contains(&self.ready.ui_token) {
+                    entry.payload = entry.payload.replace(&self.ready.ui_token, "[REDACTED]");
+                }
+            }
+        }
+        entries
     }
 
     pub fn clear_logs(&self) {

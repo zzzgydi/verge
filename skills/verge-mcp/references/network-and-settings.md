@@ -41,6 +41,7 @@ For **High** risk operations, call first without `confirmed: true`, show the ret
 
 ## 3. Fast Troubleshooting Recipes
 
+- For slow system proxy changes, call `verge_logs(source="app", level="info", limit=50)`. Look for `System proxy` entries with `phase`, `elapsed_ms`, `backend`, and `reason`. Use `source="mihomo"` for core logs or `source="tap"` for capture service logs. Omitting `source` combines App and Mihomo.
 - **Website unreachable**: `verge_status` -> `verge_doctor` -> `verge_explain_rule` -> `verge_connections(host=...)` -> `verge_logs(level="warning")` -> `verge_delay_test`.
 - **TUN unavailable**: check `verge_status.helper_status` first (`not_installed` / `incompatible` -> user must install or repair Helper in Verge Settings).
 - **System proxy bypass issue**: `verge_get_system_proxy` -> inspect `effective_bypass` and per-service `services[]` (`partial_enabled`) -> `verge_update_system_proxy(add_bypass=[...])`.

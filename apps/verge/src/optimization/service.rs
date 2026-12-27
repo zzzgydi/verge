@@ -1065,6 +1065,7 @@ mod tests {
         for _ in 0..3 {
             service.observe(&crate::domain::RealtimeEvent::Log(
                 crate::domain::LogEvent {
+                    source: crate::domain::LogSource::Mihomo,
                     level: "warning".into(),
                     payload: "[TCP] dial Proxy error: timeout".into(),
                 },

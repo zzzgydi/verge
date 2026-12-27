@@ -583,6 +583,7 @@ mod tests {
         // 通过真实连接不可行，这里只验证订阅表与事件分类的组合逻辑）。
         let traffic = RealtimeEvent::Traffic(TrafficEvent { up: 1, down: 2 });
         let logs = RealtimeEvent::Log(crate::domain::LogEvent {
+            source: crate::domain::LogSource::Mihomo,
             level: "info".into(),
             payload: "x".into(),
         });

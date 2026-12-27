@@ -7,6 +7,23 @@ use crate::{
 use serde_json::json;
 
 #[test]
+fn log_source_is_additive_for_existing_clients_and_daemons() {
+    use crate::domain::{LogEvent, LogSource};
+    let legacy = json!({"type":"info","payload":"ready"});
+    let mut event: LogEvent = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(event.source, LogSource::Mihomo);
+    event.source = LogSource::App;
+    let mut wire = serde_json::to_value(&event).unwrap();
+    assert_eq!(wire["source"], "app");
+    assert_eq!(
+        serde_json::from_value::<LogEvent>(wire.clone()).unwrap(),
+        event
+    );
+    wire.as_object_mut().unwrap().remove("source");
+    assert_eq!(wire, legacy);
+}
+
+#[test]
 fn hello_requires_channel_and_maintenance_fields() {
     let message: DaemonMessage = serde_json::from_value(json!({"Hello": {
         "protocol_version": 7, "app_version": "0.1.0", "maintenance": false,

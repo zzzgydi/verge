@@ -49,7 +49,8 @@ pub(super) fn start(
         MacSystemProxy::system_with_helper(
             &backend.config.recovery_path,
             &backend.config.helper_socket,
-        ),
+        )
+        .with_log_sender(backend.proxy_log_tx.clone()),
         backend.system_proxy.managed_services().to_vec(),
     )
     .expect("validated services");

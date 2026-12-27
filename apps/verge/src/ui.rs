@@ -6,13 +6,14 @@ use std::sync::Arc;
 use crate::domain::{
     AppCommand, AppCommandOutput, AppCommandResult, AppError, AppUpdateStatus, ApplicationSettings,
     ApplicationSettingsSnapshot, CommandContext, CommandRisk, ConnectionSnapshot, ErrorCode,
-    HelperStatus, LogEvent, MemoryEvent, NetworkSettings, Profile, ProfileId, ProfileSource,
-    ProviderKind, ProviderSummary, ProxySnapshot, RealtimeEvent, RealtimeTopic, RuleEntry, RunMode,
-    RuntimeCommand, RuntimeCommandOutput, RuntimeCommandResult, RuntimeSettings,
-    SettingsImportPreview, SettingsScope, SystemProxyCommand, SystemProxyCommandResult,
-    SystemProxyState, TapCaptureConfig, TapCommand, TapCommandOutput, TapRuleset, TapSessionStatus,
-    TrafficEvent, TunFailureAlert, UpdatePolicy, UpdateTarget,
+    HelperStatus, LogEvent, LogSource, MemoryEvent, NetworkSettings, Profile, ProfileId,
+    ProfileSource, ProviderKind, ProviderSummary, ProxySnapshot, RealtimeEvent, RealtimeTopic,
+    RuleEntry, RunMode, RuntimeCommand, RuntimeCommandOutput, RuntimeCommandResult,
+    RuntimeSettings, SettingsImportPreview, SettingsScope, SystemProxyCommand,
+    SystemProxyCommandResult, SystemProxyState, TapCaptureConfig, TapCommand, TapCommandOutput,
+    TapRuleset, TapSessionStatus, TrafficEvent, TunFailureAlert, UpdatePolicy, UpdateTarget,
 };
+#[cfg(test)]
 use crate::tap::TapLogEntry;
 use serde::{Deserialize, Serialize};
 
@@ -844,6 +845,52 @@ impl UiAction {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct LogBuffer {
+    pub entries: VecDeque<LogEvent>,
+    pub revision: u64,
+    pub epoch: u64,
+    bytes: usize,
+}
+
+impl LogBuffer {
+    pub fn first_id(&self) -> u64 {
+        self.revision.saturating_sub(self.entries.len() as u64)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn push(&mut self, mut log: LogEvent, limit: usize) {
+        // Both limits matter: a single noisy message may contain a large body.
+        const MAX_LOG_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_LINE_BYTES: usize = 16 * 1024;
+        if log.payload.len() > MAX_LINE_BYTES {
+            let mut end = MAX_LINE_BYTES;
+            while !log.payload.is_char_boundary(end) {
+                end -= 1;
+            }
+            log.payload.truncate(end);
+            log.payload.push_str(" …");
+            log.payload.shrink_to_fit();
+        }
+        let bytes = log.level.len() + log.payload.len();
+        while self.entries.len() >= limit || self.bytes + bytes > MAX_LOG_BYTES {
+            let Some(old) = self.entries.pop_front() else {
+                break;
+            };
+            self.bytes -= old.level.len() + old.payload.len();
+        }
+        self.bytes += bytes;
+        self.entries.push_back(log);
+        self.revision += 1;
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct UiState {
     pub optimization: crate::optimization::Snapshot,
     pub daemon_capabilities: Vec<String>,
@@ -912,17 +959,11 @@ pub struct UiState {
     pub tap_status: TapSessionStatus,
     pub tap_busy: bool,
     pub tap_last_exported_path: Option<String>,
-    pub tap_logs: Vec<TapLogEntry>,
-    pub tap_log_revision: u64,
     pub connections: Option<Arc<ConnectionSnapshot>>,
     /// 从 daemon 初始快照加载的近期已关闭连接历史（最新在前）。
     pub closed_connections: Vec<crate::domain::ClosedConnectionEntry>,
-    pub logs: VecDeque<LogEvent>,
-    /// Monotonic sequence for incremental log layout, including buffer eviction.
-    pub log_revision: u64,
-    /// Invalidates dimensions when filtering removes entries from the middle.
-    pub log_layout_epoch: u64,
-    log_bytes: usize,
+    // Independent eviction, layout and clear state per LogSource.
+    logs: [LogBuffer; 3],
     pub delays: HashMap<String, u32>,
     pub delay_errors: HashMap<String, AppError>,
     /// 正在测速的节点名，用于按节点渲染加载态。
@@ -1379,17 +1420,19 @@ impl UiState {
                         self.proxy_revision = self.proxy_revision.wrapping_add(1);
                     }
                 }
-                let before = self.logs.len();
-                self.logs
+                let buffer = &mut self.logs[LogSource::Mihomo as usize];
+                let before = buffer.entries.len();
+                buffer
+                    .entries
                     .retain(|log| log_meets_level(&log.level, &settings.log_level));
-                if before != self.logs.len() {
-                    self.log_layout_epoch = self.log_layout_epoch.wrapping_add(1);
-                    self.log_bytes = self
-                        .logs
+                if before != buffer.entries.len() {
+                    buffer.epoch = buffer.epoch.wrapping_add(1);
+                    buffer.bytes = buffer
+                        .entries
                         .iter()
                         .map(|log| log.level.len() + log.payload.len())
                         .sum();
-                    self.log_revision += 1;
+                    buffer.revision += 1;
                 }
                 self.core_network_settings = Some(settings);
                 if is_update {
@@ -1598,9 +1641,17 @@ impl UiState {
                 self.tap_status = *status;
             }
             TapCommandOutput::Logs(logs) => {
-                if self.tap_logs != logs {
-                    self.tap_logs = logs;
-                    self.tap_log_revision = self.tap_log_revision.wrapping_add(1);
+                let buffer = &mut self.logs[LogSource::Tap as usize];
+                let changed = buffer.entries.len() != logs.len()
+                    || buffer
+                        .entries
+                        .iter()
+                        .zip(&logs)
+                        .any(|(a, b)| a.level != b.level || a.payload != b.payload);
+                if changed {
+                    // Tap supplies a complete snapshot bounded by the sidecar.
+                    buffer.clear();
+                    buffer.entries = logs.into_iter().map(LogEvent::from).collect();
                 }
             }
             TapCommandOutput::Rules(_) => {}
@@ -1626,20 +1677,20 @@ impl UiState {
         }
     }
 
-    pub fn clear_mihomo_logs(&mut self) {
-        if !self.logs.is_empty() {
-            self.logs.clear();
-            self.log_bytes = 0;
-            self.log_layout_epoch = self.log_layout_epoch.wrapping_add(1);
-            self.log_revision += 1;
-        }
+    pub fn logs_for(&self, source: LogSource) -> &LogBuffer {
+        &self.logs[source as usize]
     }
 
-    fn push_log(&mut self, mut log: LogEvent) {
-        if self
-            .core_network_settings
-            .as_ref()
-            .is_some_and(|settings| !log_meets_level(&log.level, &settings.log_level))
+    pub fn clear_logs(&mut self, source: LogSource) {
+        self.logs[source as usize].clear();
+    }
+
+    fn push_log(&mut self, log: LogEvent) {
+        if log.source == LogSource::Mihomo
+            && self
+                .core_network_settings
+                .as_ref()
+                .is_some_and(|settings| !log_meets_level(&log.level, &settings.log_level))
         {
             return;
         }
@@ -1647,52 +1698,16 @@ impl UiState {
             .application_settings
             .as_ref()
             .map_or(500, |snapshot| usize::from(snapshot.settings.log_limit));
-        // Both limits matter: a single noisy message may contain a large body.
-        const MAX_LOG_BYTES: usize = 4 * 1024 * 1024;
-        const MAX_LINE_BYTES: usize = 16 * 1024;
-        if log.payload.len() > MAX_LINE_BYTES {
-            let mut end = MAX_LINE_BYTES;
-            while !log.payload.is_char_boundary(end) {
-                end -= 1;
-            }
-            log.payload.truncate(end);
-            log.payload.push_str(" …");
-            log.payload.shrink_to_fit();
-        }
-        let bytes = log.level.len() + log.payload.len();
-        while self.logs.len() >= limit || self.log_bytes + bytes > MAX_LOG_BYTES {
-            let Some(old) = self.logs.pop_front() else {
-                break;
-            };
-            self.log_bytes -= old.level.len() + old.payload.len();
-        }
-        self.log_bytes += bytes;
-        self.logs.push_back(log);
-        self.log_revision += 1;
+        self.logs[log.source as usize].push(log, limit);
     }
 
-    /// Hydrates `logs` from the daemon's sliding-window snapshot on GUI startup / reconnect.
+    /// Replace both streams on reconnect. Tap is hydrated by its own polling request.
     pub fn seed_recent_logs(&mut self, logs: Vec<LogEvent>) {
-        if logs.is_empty() {
-            return;
+        for source in [LogSource::Mihomo, LogSource::App] {
+            self.clear_logs(source);
         }
-        let had_logs = !self.logs.is_empty();
-        self.logs.clear();
-        self.log_bytes = 0;
-        self.log_layout_epoch = self.log_layout_epoch.wrapping_add(1);
-        let rev_before = self.log_revision;
         for log in logs {
             self.push_log(log);
-        }
-        if had_logs && self.log_revision == rev_before {
-            self.log_revision += 1;
-        }
-    }
-
-    pub fn clear_tap_logs(&mut self) {
-        if !self.tap_logs.is_empty() {
-            self.tap_logs.clear();
-            self.tap_log_revision = self.tap_log_revision.wrapping_add(1);
         }
     }
 
@@ -2069,6 +2084,7 @@ mod tests {
         let mut state = UiState::default();
         for level in ["debug", "info", "warning", "error"] {
             state.apply_realtime(RealtimeEvent::Log(LogEvent {
+                source: crate::domain::LogSource::Mihomo,
                 level: level.into(),
                 payload: "entry".into(),
             }));
@@ -2080,16 +2096,18 @@ mod tests {
                 summary: String::new(),
             },
         );
-        assert_eq!(state.logs.len(), 3);
+        assert_eq!(state.logs_for(LogSource::Mihomo).entries.len(), 3);
         state.apply_realtime(RealtimeEvent::Log(LogEvent {
+            source: crate::domain::LogSource::Mihomo,
             level: "debug".into(),
             payload: "late".into(),
         }));
-        assert_eq!(state.logs.len(), 3);
+        assert_eq!(state.logs_for(LogSource::Mihomo).entries.len(), 3);
         assert_eq!(
-            state.log_bytes,
+            state.logs_for(LogSource::Mihomo).bytes,
             state
-                .logs
+                .logs_for(LogSource::Mihomo)
+                .entries
                 .iter()
                 .map(|l| l.level.len() + l.payload.len())
                 .sum::<usize>()
@@ -2105,8 +2123,8 @@ mod tests {
                 summary: String::new(),
             },
         );
-        assert!(state.logs.is_empty());
-        assert_eq!(state.log_bytes, 0);
+        assert!(state.logs_for(LogSource::Mihomo).entries.is_empty());
+        assert_eq!(state.logs_for(LogSource::Mihomo).bytes, 0);
     }
 
     #[test]
@@ -2203,14 +2221,31 @@ mod tests {
         }));
         for index in 0..501 {
             state.apply_realtime(RealtimeEvent::Log(LogEvent {
+                source: crate::domain::LogSource::Mihomo,
                 level: "info".into(),
                 payload: index.to_string(),
             }));
         }
         assert_eq!(state.connections.as_ref().unwrap().connection_count, 2);
-        assert_eq!(state.logs.len(), 500);
-        assert_eq!(state.logs.front().unwrap().payload, "1");
-        assert_eq!(state.logs.back().unwrap().payload, "500");
+        assert_eq!(state.logs_for(LogSource::Mihomo).entries.len(), 500);
+        assert_eq!(
+            state
+                .logs_for(LogSource::Mihomo)
+                .entries
+                .front()
+                .unwrap()
+                .payload,
+            "1"
+        );
+        assert_eq!(
+            state
+                .logs_for(LogSource::Mihomo)
+                .entries
+                .back()
+                .unwrap()
+                .payload,
+            "500"
+        );
     }
 
     #[test]
@@ -2218,18 +2253,26 @@ mod tests {
         let mut state = UiState::default();
         for _ in 0..1000 {
             state.apply_realtime(RealtimeEvent::Log(LogEvent {
+                source: crate::domain::LogSource::Mihomo,
                 level: "info".into(),
                 payload: "日".repeat(20_000),
             }));
         }
         let bytes: usize = state
-            .logs
+            .logs_for(LogSource::Mihomo)
+            .entries
             .iter()
             .map(|log| log.level.len() + log.payload.len())
             .sum();
         assert!(bytes <= 4 * 1024 * 1024);
-        assert_eq!(bytes, state.log_bytes);
-        assert!(state.logs.iter().all(|log| log.payload.ends_with(" …")));
+        assert_eq!(bytes, state.logs_for(LogSource::Mihomo).bytes);
+        assert!(
+            state
+                .logs_for(LogSource::Mihomo)
+                .entries
+                .iter()
+                .all(|log| log.payload.ends_with(" …"))
+        );
         // Lowering the configured count must evict the old excess on the next event.
         state.application_settings = Some(ApplicationSettingsSnapshot {
             settings: ApplicationSettings {
@@ -2241,11 +2284,20 @@ mod tests {
             network_scene_status: Default::default(),
         });
         state.apply_realtime(RealtimeEvent::Log(LogEvent {
+            source: crate::domain::LogSource::Mihomo,
             level: "info".into(),
             payload: "latest".into(),
         }));
-        assert_eq!(state.logs.len(), 100);
-        assert_eq!(state.logs.back().unwrap().payload, "latest");
+        assert_eq!(state.logs_for(LogSource::Mihomo).entries.len(), 100);
+        assert_eq!(
+            state
+                .logs_for(LogSource::Mihomo)
+                .entries
+                .back()
+                .unwrap()
+                .payload,
+            "latest"
+        );
     }
 
     #[test]
@@ -3316,6 +3368,7 @@ mod tests {
         );
 
         state.apply_realtime(RealtimeEvent::Log(LogEvent {
+            source: crate::domain::LogSource::Mihomo,
             level: "info".into(),
             payload: "mihomo line".into(),
         }));
@@ -3326,9 +3379,9 @@ mod tests {
                 payload: "tapd line".into(),
             }]),
         );
-        let tap_rev = state.tap_log_revision;
-        assert_eq!(state.tap_logs.len(), 1);
-        assert_eq!(state.logs.len(), 1);
+        let tap_rev = state.logs_for(LogSource::Tap).revision;
+        assert_eq!(state.logs_for(LogSource::Tap).entries.len(), 1);
+        assert_eq!(state.logs_for(LogSource::Mihomo).entries.len(), 1);
         // Identical snapshot does not bump tap_log_revision.
         state.apply_tap(
             &TapCommand::GetLogs,
@@ -3337,11 +3390,11 @@ mod tests {
                 payload: "tapd line".into(),
             }]),
         );
-        assert_eq!(state.tap_log_revision, tap_rev);
+        assert_eq!(state.logs_for(LogSource::Tap).revision, tap_rev);
         // Clearing Tap logs never touches Mihomo logs, and vice versa.
-        state.clear_tap_logs();
-        assert!(state.tap_logs.is_empty());
-        assert_eq!(state.logs.len(), 1);
+        state.clear_logs(LogSource::Tap);
+        assert!(state.logs_for(LogSource::Tap).entries.is_empty());
+        assert_eq!(state.logs_for(LogSource::Mihomo).entries.len(), 1);
         state.apply_tap(
             &TapCommand::GetLogs,
             TapCommandOutput::Logs(vec![TapLogEntry {
@@ -3349,9 +3402,9 @@ mod tests {
                 payload: "tapd err".into(),
             }]),
         );
-        state.clear_mihomo_logs();
-        assert!(state.logs.is_empty());
-        assert_eq!(state.tap_logs.len(), 1);
+        state.clear_logs(LogSource::Mihomo);
+        assert!(state.logs_for(LogSource::Mihomo).entries.is_empty());
+        assert_eq!(state.logs_for(LogSource::Tap).entries.len(), 1);
 
         let export_req = req_envelope(
             2,
@@ -3574,29 +3627,75 @@ mod tests {
     }
 
     #[test]
+    fn app_log_window_survives_core_filtering_and_eviction() {
+        let mut state = UiState::default();
+        let entry = |source| LogEvent {
+            source,
+            level: "info".into(),
+            payload: "same payload".into(),
+        };
+        state.seed_recent_logs(vec![entry(LogSource::App), entry(LogSource::Mihomo)]);
+        for _ in 0..510 {
+            state.apply_realtime(RealtimeEvent::Log(entry(LogSource::Mihomo)));
+        }
+        state.apply_profile(
+            &AppCommand::GetCoreNetworkSettings,
+            AppCommandResult {
+                output: AppCommandOutput::CoreNetworkSettings(crate::domain::CoreNetworkSettings {
+                    log_level: "silent".into(),
+                    ..Default::default()
+                }),
+                summary: String::new(),
+            },
+        );
+        state.apply_realtime(RealtimeEvent::Log(entry(LogSource::App)));
+        assert!(state.logs_for(LogSource::Mihomo).entries.is_empty());
+        assert_eq!(state.logs_for(LogSource::App).entries.len(), 2);
+        state.seed_recent_logs(Vec::new());
+        assert!(state.logs_for(LogSource::App).entries.is_empty());
+    }
+
+    #[test]
     fn seed_recent_logs_hydrates_sliding_window_and_survives_page_navigation() {
         let mut state = UiState::default();
         let initial_logs: Vec<LogEvent> = (0..520)
             .map(|i| LogEvent {
+                source: crate::domain::LogSource::Mihomo,
                 level: "info".into(),
                 payload: format!("line-{i}"),
             })
             .collect();
         state.seed_recent_logs(initial_logs);
-        assert_eq!(state.logs.len(), 500);
-        assert_eq!(state.logs.front().unwrap().payload, "line-20");
-        assert_eq!(state.logs.back().unwrap().payload, "line-519");
-        assert_eq!(state.log_layout_epoch, 1);
+        assert_eq!(state.logs_for(LogSource::Mihomo).entries.len(), 500);
+        assert_eq!(
+            state
+                .logs_for(LogSource::Mihomo)
+                .entries
+                .front()
+                .unwrap()
+                .payload,
+            "line-20"
+        );
+        assert_eq!(
+            state
+                .logs_for(LogSource::Mihomo)
+                .entries
+                .back()
+                .unwrap()
+                .payload,
+            "line-519"
+        );
+        assert_eq!(state.logs_for(LogSource::Mihomo).epoch, 1);
 
         // Navigating away from Logs and back preserves retained logs.
         state.page = Page::Logs;
         state.page = Page::Connections;
         state.page = Page::Logs;
-        assert_eq!(state.logs.len(), 500);
+        assert_eq!(state.logs_for(LogSource::Mihomo).entries.len(), 500);
 
         // Explicit clear wipes GUI buffer cleanly.
-        state.clear_mihomo_logs();
-        assert!(state.logs.is_empty());
+        state.clear_logs(LogSource::Mihomo);
+        assert!(state.logs_for(LogSource::Mihomo).entries.is_empty());
     }
 
     #[test]
@@ -3671,6 +3770,7 @@ mod tests {
         // Ordinary realtime traffic/log events must not clear the persistent alert.
         state.apply_realtime(RealtimeEvent::Traffic(TrafficEvent { up: 100, down: 200 }));
         state.apply_realtime(RealtimeEvent::Log(LogEvent {
+            source: crate::domain::LogSource::Mihomo,
             level: "info".into(),
             payload: "still running".into(),
         }));

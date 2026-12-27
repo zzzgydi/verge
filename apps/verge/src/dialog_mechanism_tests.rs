@@ -5434,15 +5434,18 @@ fn logs_l3_drawer_toggle_and_zero_frame_convergence(cx: &mut TestAppContext) {
         view.update(app, |v, cx| {
             v.state.page = Page::Logs;
             v.state.apply_realtime(RealtimeEvent::Log(LogEvent {
+                source: crate::domain::LogSource::Mihomo,
                 level: "error".into(),
                 payload: "[TCP] 127.0.0.1:51234 --> api.github.com:443 match RuleSet(github) using ProxyGroup"
                     .into(),
             }));
             v.state.apply_realtime(RealtimeEvent::Log(LogEvent {
+                source: crate::domain::LogSource::Mihomo,
                 level: "warning".into(),
                 payload: "multiline warning\nsecond detail line".into(),
             }));
             v.state.apply_realtime(RealtimeEvent::Log(LogEvent {
+                source: crate::domain::LogSource::Mihomo,
                 level: "info".into(),
                 payload: "routine info message".into(),
             }));
@@ -5591,10 +5594,12 @@ fn logs_l3_drawer_opens_switches_and_closes_under_reduce_motion_and_inactive_win
         view.update(app, |v, cx| {
             v.state.page = Page::Logs;
             v.state.apply_realtime(RealtimeEvent::Log(LogEvent {
+                source: crate::domain::LogSource::Mihomo,
                 level: "error".into(),
                 payload: "first reduce-motion log".into(),
             }));
             v.state.apply_realtime(RealtimeEvent::Log(LogEvent {
+                source: crate::domain::LogSource::Mihomo,
                 level: "warning".into(),
                 payload: "second reduce-motion log".into(),
             }));

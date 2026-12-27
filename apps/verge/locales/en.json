@@ -1041,6 +1041,8 @@
   "logs.detail.copy_full": "Copy full log",
   "logs.detail.copied": "Copied",
   "logs.detail.close": "Close details",
+  "logs.source.app": "App",
+  "logs.app.empty": "Verge application logs will appear here.",
   "logs.source.mihomo": "Mihomo",
   "logs.source.tap": "Tap",
   "logs.clear_logs": "Clear Logs",

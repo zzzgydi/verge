@@ -26,16 +26,19 @@ fn multiline_logs_fit_and_longest_log_scrolls_both_axes(cx: &mut TestAppContext)
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
             view.state.apply_realtime(RealtimeEvent::Log(LogEvent {
+                source: crate::domain::LogSource::Mihomo,
                 level: "debug".into(),
                 payload: "short first line".into(),
             }));
             view.state.apply_realtime(RealtimeEvent::Log(LogEvent {
+                source: crate::domain::LogSource::Mihomo,
                 level: "warning".into(),
                 payload: "[Update padding failed]\r\nsecond response\n\n🇬🇧 节点详情\tEND".into(),
             }));
             // The longest line isn't the first or initially visible item.
             for i in 2..120 {
                 view.state.apply_realtime(RealtimeEvent::Log(LogEvent {
+                    source: crate::domain::LogSource::Mihomo,
                     level: "debug".into(),
                     payload: if i == 100 {
                         format!("{} END-OF-LONG-LOG", "long payload 中文 / ".repeat(100))
@@ -127,6 +130,7 @@ fn multiline_logs_fit_and_longest_log_scrolls_both_axes(cx: &mut TestAppContext)
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
             view.state.apply_realtime(RealtimeEvent::Log(LogEvent {
+                source: crate::domain::LogSource::Mihomo,
                 level: "info".into(),
                 payload: "new event while scrolled".into(),
             }));
@@ -178,6 +182,7 @@ fn multiline_logs_fit_and_longest_log_scrolls_both_axes(cx: &mut TestAppContext)
             view.filters.logs.level = None;
             for _ in 0..510 {
                 view.state.apply_realtime(RealtimeEvent::Log(LogEvent {
+                    source: crate::domain::LogSource::Mihomo,
                     level: "info".into(),
                     payload: "short replacement".into(),
                 }));
@@ -214,6 +219,7 @@ fn log_level_pruning_invalidates_cached_dimensions(cx: &mut TestAppContext) {
                 ("error", "last"),
             ] {
                 view.state.apply_realtime(RealtimeEvent::Log(LogEvent {
+                    source: crate::domain::LogSource::Mihomo,
                     level: level.into(),
                     payload: text.into(),
                 }));
@@ -257,6 +263,7 @@ fn selected_log_recomputes_live_line_number_after_front_eviction() {
         epoch: 3,
         line_number: 13,
         event: LogEvent {
+            source: crate::domain::LogSource::Mihomo,
             level: "info".into(),
             payload: "retained event".into(),
         },
@@ -292,6 +299,7 @@ fn logs_source_switcher_decouples_mihomo_and_tap_logs_clear_and_polling(cx: &mut
         view.update(app, |v, cx| {
             v.state.page = Page::Logs;
             v.state.apply_realtime(RealtimeEvent::Log(LogEvent {
+                source: crate::domain::LogSource::Mihomo,
                 level: "info".into(),
                 payload: "mihomo runtime message".into(),
             }));
@@ -303,6 +311,53 @@ fn logs_source_switcher_decouples_mihomo_and_tap_logs_clear_and_polling(cx: &mut
     assert!(cx.debug_bounds("logs-source-group").is_some());
     assert!(cx.debug_bounds("log-row-0").is_some());
     assert!(!cx.read_entity(&view, |v, _| v.has_tap_logs_poll_task()));
+
+    // App has its own history and selection, even at the same revision as Mihomo.
+    cx.simulate_resize(size(px(960.), px(640.)));
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.state.apply_realtime(RealtimeEvent::Log(LogEvent {
+                source: super::LogSource::App,
+                level: "info".into(),
+                payload: "System proxy phase=write\nbackend=helper".into(),
+            }));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let app_btn = cx.debug_bounds("logs-source-app").unwrap();
+    let group = cx.debug_bounds("logs-source-group").unwrap();
+    let search = cx.debug_bounds("logs-search").unwrap();
+    assert!(group.right() <= search.left());
+    let first_height = cx.debug_bounds("log-row-0").unwrap().size.height;
+    cx.simulate_click(app_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.log_source),
+        super::LogSource::App
+    );
+    assert!(cx.debug_bounds("log-row-0").unwrap().size.height > first_height);
+    assert!(!cx.read_entity(&view, |v, _| v.has_tap_logs_poll_task()));
+    let clear = cx.debug_bounds("logs-clear-entries").unwrap();
+    assert!(clear.right() <= px(960.));
+    cx.simulate_click(clear.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("log-row-0").is_none());
+    assert!(cx.read_entity(&view, |v, _| {
+        v.state.logs_for(super::LogSource::App).entries.is_empty()
+    }));
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v
+            .state
+            .logs_for(super::LogSource::Mihomo)
+            .entries
+            .len()),
+        1
+    );
+    assert!(
+        !rx.try_iter()
+            .any(|e| matches!(e.request, UiRequest::Tap(_)))
+    );
 
     // Switch to Tap while stopped with no logs -> shows empty state with quick jump to MitM.
     let tap_btn = cx.debug_bounds("logs-source-tap").unwrap();
@@ -368,8 +423,17 @@ fn logs_source_switcher_decouples_mihomo_and_tap_logs_clear_and_polling(cx: &mut
     let clear_btn = cx.debug_bounds("logs-clear-entries").unwrap();
     cx.simulate_click(clear_btn.center(), Modifiers::default());
     cx.run_until_parked();
-    assert!(cx.read_entity(&view, |v, _| v.state.tap_logs.is_empty()));
-    assert_eq!(cx.read_entity(&view, |v, _| v.state.logs.len()), 1);
+    assert!(cx.read_entity(&view, |v, _| {
+        v.state.logs_for(super::LogSource::Tap).entries.is_empty()
+    }));
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v
+            .state
+            .logs_for(super::LogSource::Mihomo)
+            .entries
+            .len()),
+        1
+    );
     let mut saw_clear_tap = false;
     while let Ok(envelope) = rx.try_recv() {
         if matches!(envelope.request, UiRequest::Tap(TapCommand::ClearLogs)) {

@@ -160,6 +160,7 @@ fn logs_combine_severity_include_and_exclude_without_changing_events() {
         level: Some("problems".into()),
     };
     let row = |level: &str, payload: &str| LogEvent {
+        source: crate::domain::LogSource::Mihomo,
         level: level.into(),
         payload: payload.into(),
     };
@@ -335,6 +336,7 @@ fn rule_and_log_inputs_filter_real_rows_and_clear_all_conditions(cx: &mut TestAp
             v.state.page = Page::Logs;
             for payload in ["DNS timeout", "DNS healthcheck timeout", "TCP connected"] {
                 v.state.apply_realtime(RealtimeEvent::Log(LogEvent {
+                    source: crate::domain::LogSource::Mihomo,
                     level: "warning".into(),
                     payload: payload.into(),
                 }));

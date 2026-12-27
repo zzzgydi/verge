@@ -1041,6 +1041,8 @@
   "logs.detail.copy_full": "复制完整日志",
   "logs.detail.copied": "已复制",
   "logs.detail.close": "收起详情",
+  "logs.source.app": "App",
+  "logs.app.empty": "Verge 的运行日志会显示在这里",
   "logs.source.mihomo": "Mihomo",
   "logs.source.tap": "Tap",
   "logs.clear_logs": "清空日志",

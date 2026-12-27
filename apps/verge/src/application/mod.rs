@@ -4390,6 +4390,7 @@ mod tests {
     #[test]
     fn realtime_logs_redact_secrets_subscriptions_headers_and_home_paths() {
         let event = RealtimeEvent::Log(crate::domain::LogEvent {
+            source: crate::domain::LogSource::Mihomo,
             level: "info".into(),
             payload: "secret-value https://example.com/sub Authorization: Bearer token /Users/alice/config"
                 .into(),

@@ -400,9 +400,21 @@ fn parse_event(topic: RealtimeTopic, text: &str) -> Result<RealtimeEvent, AppErr
         RealtimeTopic::Memory => serde_json::from_str(text)
             .map(RealtimeEvent::Memory)
             .map_err(realtime_error),
-        RealtimeTopic::Logs => serde_json::from_str(text)
-            .map(RealtimeEvent::Log)
-            .map_err(realtime_error),
+        RealtimeTopic::Logs => {
+            // Attribution belongs to the producer boundary, not to the message body.
+            #[derive(serde::Deserialize)]
+            struct CoreLog {
+                #[serde(rename = "type")]
+                level: String,
+                payload: String,
+            }
+            let CoreLog { level, payload } = serde_json::from_str(text).map_err(realtime_error)?;
+            Ok(RealtimeEvent::Log(crate::domain::LogEvent {
+                source: crate::domain::LogSource::Mihomo,
+                level,
+                payload,
+            }))
+        }
         RealtimeTopic::Connections => parse_connections(text).map(RealtimeEvent::Connections),
     }
 }
@@ -752,8 +764,13 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_event(RealtimeTopic::Logs, r#"{"type":"info","payload":"ready"}"#).unwrap(),
+            parse_event(
+                RealtimeTopic::Logs,
+                r#"{"type":"info","payload":"ready","source":"app"}"#
+            )
+            .unwrap(),
             RealtimeEvent::Log(LogEvent {
+                source: crate::domain::LogSource::Mihomo,
                 level: "info".into(),
                 payload: "ready".into(),
             })

@@ -555,6 +555,7 @@ fn default_is_off_and_interrupted_intent_is_not_replayed() {
     assert!(!service.snapshot().observe);
     service.observe(&crate::domain::RealtimeEvent::Log(
         crate::domain::LogEvent {
+            source: crate::domain::LogSource::Mihomo,
             level: "error".into(),
             payload: "private".into(),
         },
@@ -828,6 +829,7 @@ fn warning_dial_failures_reach_observer_without_retaining_payloads() {
     ] {
         service.observe(&crate::domain::RealtimeEvent::Log(
             crate::domain::LogEvent {
+                source: crate::domain::LogSource::Mihomo,
                 level: level.into(),
                 payload: payload.into(),
             },

@@ -137,6 +137,7 @@ pub struct McpRulesSummaryOutput {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct McpLogItem {
+    pub source: crate::domain::LogSource,
     pub level: String,
     pub payload: String,
 }
@@ -1353,7 +1354,12 @@ pub trait McpBackend: Send + Sync + 'static {
     ) -> BoxFutureResult<McpConnectionsOutput>;
     fn rules(&self, query: Option<String>, limit: usize) -> BoxFutureResult<McpRulesOutput>;
     fn rules_summary(&self) -> BoxFutureResult<McpRulesSummaryOutput>;
-    fn logs(&self, level: Option<String>, limit: usize) -> BoxFutureResult<McpLogsOutput>;
+    fn logs(
+        &self,
+        source: Option<crate::domain::LogSource>,
+        level: Option<String>,
+        limit: usize,
+    ) -> BoxFutureResult<McpLogsOutput>;
     fn doctor(&self) -> BoxFutureResult<McpDoctorOutput>;
     fn tailscale_status(&self) -> BoxFutureResult<McpTailscaleStatusOutput>;
     fn profiles(&self) -> BoxFutureResult<McpProfilesOutput>;

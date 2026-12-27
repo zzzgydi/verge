@@ -160,6 +160,8 @@ struct RulesArgs {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct LogsArgs {
+    /// app (Verge), mihomo (proxy core), or tap (capture service). Omit for App + Mihomo.
+    source: Option<crate::domain::LogSource>,
     /// Minimum log level: debug, info, warning, or error.
     level: Option<String>,
     /// Maximum number of recent redacted log entries (1..=500, default 50).
@@ -643,7 +645,7 @@ fn build_tools() -> Vec<Tool> {
         .annotate(read_annotations("Verge Rules", false)),
         Tool::new(
             "verge_logs",
-            "Read recent redacted logs from the Verge daemon ring buffer.",
+            "Read recent redacted logs. Set source to app, mihomo, or tap. Omit source for App and Mihomo together.",
             schema_for_type::<LogsArgs>(),
         )
         .with_output_schema::<McpLogsOutput>()
@@ -1548,7 +1550,10 @@ impl VergeMcpHandler {
             "verge_logs" => {
                 let parsed: LogsArgs = parse_args(args)?;
                 let limit = parsed.limit.unwrap_or(DEFAULT_LOGS_LIMIT);
-                let out = self.backend.logs(parsed.level, limit).await?;
+                let out = self
+                    .backend
+                    .logs(parsed.source, parsed.level, limit)
+                    .await?;
                 let count = out.count;
                 Ok((to_json_value(out)?, format!("Loaded {count} redacted logs")))
             }

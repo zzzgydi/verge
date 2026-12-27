@@ -355,6 +355,8 @@ struct Backend {
     /// 应用自身运行事件的有界缓冲（引擎状态、IPC、错误等），
     /// 经实时流发给 GUI 日志页显示（与 Mihomo 内核日志并列）。
     app_log_buffer: std::collections::VecDeque<LogEvent>,
+    proxy_log_tx: mpsc::SyncSender<LogEvent>,
+    proxy_log_rx: Receiver<LogEvent>,
     /// 供 CLI / MCP 只读查询的脱敏近期日志环形缓冲（最多 500 条）。
     recent_logs: std::collections::VecDeque<LogEvent>,
     supervisor_log_cursor: u64,
@@ -396,10 +398,12 @@ impl Backend {
         }
         let settings = FileSettingsStore::open(&config.data_dir)?;
         let mcp_store = crate::config::FileMcpStore::open(&config.data_dir)?;
+        let (proxy_log_tx, proxy_log_rx) = mpsc::sync_channel(DAEMON_LOG_WINDOW_CAPACITY);
         let mut platform = MacSystemProxy::system_with_helper(
             config.recovery_path.clone(),
             config.helper_socket.clone(),
-        );
+        )
+        .with_log_sender(proxy_log_tx.clone());
         if config.channel.is_dev() {
             platform.set_read_only();
         }
@@ -481,6 +485,8 @@ impl Backend {
             network_test_cache: None,
             hotkey_sync: None,
             app_log_buffer: std::collections::VecDeque::new(),
+            proxy_log_tx,
+            proxy_log_rx,
             recent_logs: std::collections::VecDeque::with_capacity(DAEMON_LOG_WINDOW_CAPACITY),
             supervisor_log_cursor: 0,
             last_supervisor_generation: 0,
@@ -1382,7 +1388,7 @@ impl Backend {
                 });
             }
             AppCommand::GetRecentLogs { level, limit } => {
-                let logs = self.recent_logs(level.as_deref(), *limit)?;
+                let logs = self.recent_logs(None, level.as_deref(), *limit)?;
                 return Ok(AppCommandResult {
                     output: AppCommandOutput::RecentLogs(logs),
                     summary: "Recent logs loaded".into(),
@@ -2230,7 +2236,8 @@ impl Backend {
         let mut proxy = MacSystemProxy::system_with_helper(
             self.config.recovery_path.clone(),
             self.config.helper_socket.clone(),
-        );
+        )
+        .with_log_sender(self.proxy_log_tx.clone());
         if self.config.channel.is_dev() {
             proxy.set_read_only();
         }
@@ -2856,20 +2863,31 @@ impl Backend {
         self.config.build_runtime()
     }
 
-    /// 拉取实时事件缓冲（守护进程事件循环在 RealtimeTick 时调用）。
-    /// 返回的事件已经过脱敏；同时记录最近流量供托盘速度文字使用。
     /// 记录一条应用运行事件：写 stderr（已重定向到日志文件），并推入有界缓冲
     /// 以便经实时流显示在 GUI 日志页。
     fn log_app(&mut self, level: &'static str, message: impl std::fmt::Display) {
+        self.drain_proxy_logs();
         let line = self.redact_log_text(&format!("[{level}] {message}"));
         eprintln!("[verge] {line}");
         let event = LogEvent {
+            source: crate::domain::LogSource::App,
             level: level.to_owned(),
             payload: line,
         };
+        self.buffer_app_log(event);
+    }
+
+    fn drain_proxy_logs(&mut self) {
+        while let Ok(mut event) = self.proxy_log_rx.try_recv() {
+            // The platform already emitted its disk copy, including during shutdown.
+            event.payload = self.redact_log_text(&event.payload);
+            self.buffer_app_log(event);
+        }
+    }
+
+    fn buffer_app_log(&mut self, event: LogEvent) {
         self.app_log_buffer.push_back(event.clone());
-        const APP_LOG_CAP: usize = 500;
-        while self.app_log_buffer.len() > APP_LOG_CAP {
+        while self.app_log_buffer.len() > DAEMON_LOG_WINDOW_CAPACITY {
             self.app_log_buffer.pop_front();
         }
         self.push_recent_log(event);
@@ -2993,6 +3011,7 @@ impl Backend {
             {
                 let payload = self.redact_log_text(&line.message);
                 self.push_recent_log(LogEvent {
+                    source: crate::domain::LogSource::Mihomo,
                     level: inferred.to_owned(),
                     payload,
                 });
@@ -3002,6 +3021,7 @@ impl Backend {
 
     fn recent_logs(
         &mut self,
+        source: Option<crate::domain::LogSource>,
         level: Option<&str>,
         limit: usize,
     ) -> Result<Vec<LogEvent>, AppError> {
@@ -3029,18 +3049,36 @@ impl Backend {
                 }
             },
         };
-        self.sync_supervisor_logs();
-        let mut combined: Vec<LogEvent> = self.recent_logs.iter().cloned().collect();
-        if let Some(min_level) = min_level {
-            combined.retain(|entry| daemon_log_meets_level(&entry.level, min_level));
-        }
-        if combined.len() > limit {
-            combined.drain(..combined.len() - limit);
-        }
-        Ok(combined)
+        self.drain_proxy_logs();
+        let mut logs: Vec<LogEvent> = if source == Some(crate::domain::LogSource::Tap) {
+            self.redacted_tap_logs()
+                .into_iter()
+                .rev()
+                .filter(|entry| {
+                    min_level.is_none_or(|level| daemon_log_meets_level(&entry.level, level))
+                })
+                .take(limit)
+                .map(LogEvent::from)
+                .collect()
+        } else {
+            self.sync_supervisor_logs();
+            self.recent_logs
+                .iter()
+                .rev()
+                .filter(|entry| source.is_none_or(|wanted| entry.source == wanted))
+                .filter(|entry| {
+                    min_level.is_none_or(|level| daemon_log_meets_level(&entry.level, level))
+                })
+                .take(limit)
+                .cloned()
+                .collect()
+        };
+        logs.reverse();
+        Ok(logs)
     }
 
     fn drain_realtime_events(&mut self) -> Vec<RealtimeEvent> {
+        self.drain_proxy_logs();
         // 先把应用自身事件带出去（不依赖引擎）。
         let app_logs: Vec<RealtimeEvent> = self
             .app_log_buffer
@@ -3085,6 +3123,7 @@ impl Backend {
 
     /// 组装 IPC 握手快照：一次拉全可重建的领域态。
     fn initial_snapshot(&mut self) -> InitialSnapshot {
+        self.drain_proxy_logs();
         let mut snapshot = InitialSnapshot {
             capabilities: vec![
                 crate::ipc::protocol::CLOSE_ALL_CONNECTIONS.into(),
@@ -4260,6 +4299,11 @@ fn handle_daemon_connected(
     }
     backend.sync_supervisor_logs();
     let initial = backend.initial_snapshot();
+    // The primary GUI just received these App events in its welcome snapshot.
+    // Agent and maintenance connections must not consume the GUI's live queue.
+    if !agent && !maintenance {
+        backend.app_log_buffer.clear();
+    }
     let _ = server.send(
         conn_id,
         ClientMessage::Welcome {
@@ -7375,6 +7419,62 @@ mod tests {
     }
 
     #[test]
+    fn app_proxy_events_reach_snapshot_realtime_and_filtered_logs_once() {
+        use crate::domain::LogSource;
+        let (mut backend, data_dir) = test_backend("proxy-log-stream");
+        backend.app_log_buffer.clear();
+        backend.recent_logs.clear();
+        let detail = "System proxy phase=write, backend=helper";
+        backend
+            .proxy_log_tx
+            .send(LogEvent {
+                source: LogSource::App,
+                level: "info".into(),
+                payload: format!("{detail} {}", backend.config.secret),
+            })
+            .unwrap();
+        backend.log_app("warning", "proxy warning");
+        backend.push_recent_log(LogEvent {
+            source: LogSource::Mihomo,
+            level: "error".into(),
+            payload: detail.into(),
+        });
+        let snapshot = backend.initial_snapshot();
+        assert_eq!(snapshot.recent_logs.len(), 3);
+        assert_eq!(snapshot.recent_logs[0].source, LogSource::App);
+        assert!(
+            snapshot.recent_logs[0]
+                .payload
+                .contains("[REDACTED_SECRET]")
+        );
+        let app = backend.recent_logs(Some(LogSource::App), None, 5).unwrap();
+        assert_eq!(app.len(), 2);
+        assert!(app[0].payload.starts_with(detail));
+        assert!(!app[0].payload.contains(&backend.config.secret));
+        assert_eq!(
+            backend
+                .recent_logs(Some(LogSource::App), Some("warn"), 1)
+                .unwrap(),
+            app[1..]
+        );
+        assert_eq!(
+            backend
+                .recent_logs(Some(LogSource::Mihomo), None, 5)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(backend.recent_logs(None, None, 5).unwrap().len(), 3);
+        let events = backend.drain_realtime_events();
+        assert_eq!(
+            events,
+            app.into_iter().map(RealtimeEvent::Log).collect::<Vec<_>>()
+        );
+        assert!(backend.drain_realtime_events().is_empty());
+        fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[test]
     fn daemon_log_sliding_window_evicts_oldest_at_capacity_and_populates_initial_snapshot() {
         let (mut backend, data_dir) = test_backend("log-sliding-window");
         backend.recent_logs.clear();
@@ -7382,6 +7482,7 @@ mod tests {
         let total = DAEMON_LOG_WINDOW_CAPACITY + 75;
         for i in 0..total {
             backend.push_recent_log(LogEvent {
+                source: crate::domain::LogSource::Mihomo,
                 level: if i % 2 == 0 { "info" } else { "warning" }.into(),
                 payload: format!("log-entry-{i}"),
             });
