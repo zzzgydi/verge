@@ -1,6 +1,6 @@
 SHELL := /bin/sh
 
-.PHONY: dev dev-build dev-stop mihomo mihomo-check mihomo-upgrade tapd tapd-check tapd-upgrade release release-run release-size
+.PHONY: dev dev-build dev-stop mihomo mihomo-check mihomo-upgrade tapd tapd-check tapd-upgrade test-tap-e2e release release-run release-size
 
 dev:
 	@./scripts/dev.sh
@@ -27,6 +27,9 @@ tapd:
 
 tapd-check:
 	@python3 ./scripts/tap-release.py check
+
+test-tap-e2e:
+	@./scripts/test-tap-e2e.sh
 
 # Explicitly advance the verified pin and refresh the repository's local cache.
 tapd-upgrade:

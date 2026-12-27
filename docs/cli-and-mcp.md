@@ -154,3 +154,30 @@ This repository ships a ready-to-use Agent Skill at `skills/verge-mcp/SKILL.md` 
 - author Boa-safe `function main(config, profileName, context)` scripts and preview them with `verge_preview_script` before saving,
 - surface connectivity/destructive impact previews for user confirmation in chat, and
 - summarize changes concisely with `verge_revert_last_change` rollback instructions.
+
+### Testing capture and MCP locally
+
+Run `make test-tap-e2e` from the repository root with Cargo, Python 3 and curl.
+The script uses the development sidecars. To test a specific build, pass absolute
+paths, for example:
+
+```sh
+VERGE_TAPD_PATH=/path/to/verge-tapd \
+VERGE_TEST_MIHOMO_PATH=/path/to/verge-mihomo \
+make test-tap-e2e
+```
+
+Use a tapd build with diagnostics and temporary capture support. The tests use
+temporary data directories and synthetic loopback traffic. They do not change
+the system proxy or install a CA.
+
+- The HTTPS route test sends curl through Mihomo, tapd and the Mihomo return
+  listener. Only the curl invocation trusts the temporary CA. Set
+  `VERGE_TEST_TAP_PROCESS=1` to also require a process **and** domain match on
+  hosts where Mihomo can resolve loopback client processes.
+- The MCP tests exercise the start confirmation gate, then attach a real
+  temporary tapd to a test backend in place of requiring a trusted CA and
+  reloading a user's running engine. HTTP tool calls exercise event waiting,
+  selective reads, redaction, audit, ownership, expiry and takeover.
+- GPUI tests check timing and per-flow audit views separately. This suite
+  does not automate the installed desktop app.
