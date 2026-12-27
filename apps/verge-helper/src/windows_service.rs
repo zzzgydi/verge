@@ -40,9 +40,10 @@ use verge_helper_protocol::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_PIPE_BUSY,
-        ERROR_PIPE_CONNECTED, ERROR_SERVICE_DOES_NOT_EXIST, HANDLE, INVALID_HANDLE_VALUE,
-        LocalFree,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE, ERROR_PIPE_BUSY,
+        ERROR_PIPE_CONNECTED, ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_DOES_NOT_EXIST,
+        ERROR_SERVICE_NOT_ACTIVE, ERROR_SHARING_VIOLATION, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Security::{
         ACL,
@@ -70,14 +71,16 @@ use windows_sys::Win32::{
         },
         Services::{
             CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
-            OpenServiceW, RegisterServiceCtrlHandlerExW, SC_MANAGER_ALL_ACCESS,
-            SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
+            OpenServiceW, QueryServiceStatusEx, RegisterServiceCtrlHandlerExW, SC_HANDLE,
+            SC_MANAGER_ALL_ACCESS, SC_STATUS_PROCESS_INFO, SERVICE_ACCEPT_SHUTDOWN,
+            SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
             SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
             SERVICE_ERROR_NORMAL, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
-            SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
-            SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
-            StartServiceW,
+            SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS, SERVICE_STOP_PENDING, SERVICE_STOPPED,
+            SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
+            StartServiceCtrlDispatcherW, StartServiceW,
         },
+        Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
     },
 };
 
@@ -93,6 +96,11 @@ const ERROR_SERVICE_MARKED_FOR_DELETE: i32 = 1072;
 const DISPLAY_NAME: &str = "Verge Privileged Helper";
 const MAX_CONCURRENT_PIPES: u32 = 8;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const SERVICE_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+const SERVICE_PROCESS_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+const SERVICE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const FILE_REMOVE_TIMEOUT: Duration = Duration::from_secs(3);
+const FILE_REMOVE_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 struct ServiceConfig {
     allowed_sid: String,
@@ -411,13 +419,34 @@ fn run_install(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std
     Ok(())
 }
 
-fn run_uninstall() -> Result<(), Box<dyn std::error::Error>> {
-    stop_and_delete_service()?;
-    for target in [install_target_path(), installed_core_path()] {
-        if target.exists() {
-            let _ = fs::remove_file(&target);
+fn remove_installed_file(path: &Path, timeout: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err)
+                if matches!(err.raw_os_error(), Some(code)
+                if code == ERROR_ACCESS_DENIED as i32 || code == ERROR_SHARING_VIOLATION as i32)
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(FILE_REMOVE_RETRY_INTERVAL)
+            }
+            Err(err) => {
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("failed to remove {}: {err}", path.display()),
+                ));
+            }
         }
     }
+}
+
+fn run_uninstall() -> Result<(), Box<dyn std::error::Error>> {
+    stop_and_delete_service()?;
+    let core = remove_installed_file(&installed_core_path(), FILE_REMOVE_TIMEOUT);
+    let helper = remove_installed_file(&install_target_path(), FILE_REMOVE_TIMEOUT);
+    core.and(helper)?;
     Ok(())
 }
 
@@ -479,6 +508,55 @@ fn create_and_start_service(cmdline: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn query_service_status_process(service: SC_HANDLE) -> io::Result<SERVICE_STATUS_PROCESS> {
+    let mut status: SERVICE_STATUS_PROCESS = unsafe { std::mem::zeroed() };
+    let mut needed: u32 = 0;
+    let ok = unsafe {
+        QueryServiceStatusEx(
+            service,
+            SC_STATUS_PROCESS_INFO,
+            (&raw mut status).cast::<u8>(),
+            std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+            &raw mut needed,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(status)
+    }
+}
+
+fn open_service_process_for_wait(pid: u32) -> Option<OwnedHandle> {
+    if pid == 0 {
+        return None;
+    }
+    let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: `raw` is a newly opened valid process handle owned by us.
+    Some(unsafe { OwnedHandle::from_raw_handle(raw as _) })
+}
+
+fn wait_for_process_exit(process: &OwnedHandle, timeout: Duration) -> io::Result<()> {
+    let timeout_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+    let waited = unsafe { WaitForSingleObject(process.as_raw_handle() as HANDLE, timeout_ms) };
+    if waited == WAIT_OBJECT_0 {
+        Ok(())
+    } else if waited == WAIT_TIMEOUT {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "{WINDOWS_HELPER_SERVICE_NAME} service process did not exit within {}ms",
+                timeout.as_millis()
+            ),
+        ))
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 fn stop_and_delete_service() -> io::Result<()> {
     let svc_name = wide_null(WINDOWS_HELPER_SERVICE_NAME);
     unsafe {
@@ -495,29 +573,55 @@ fn stop_and_delete_service() -> io::Result<()> {
             }
             return Err(err);
         }
-        let mut status: SERVICE_STATUS = std::mem::zeroed();
-        let _ = ControlService(service, SERVICE_CONTROL_STOP, &raw mut status);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if status.dwCurrentState == SERVICE_STOPPED {
-                break;
+
+        let result = (|| -> io::Result<()> {
+            let deadline = Instant::now() + SERVICE_STOP_TIMEOUT;
+            let mut service_process = None;
+            let mut stop_sent = false;
+            loop {
+                let status = query_service_status_process(service)?;
+                if status.dwCurrentState == SERVICE_STOPPED {
+                    break;
+                }
+                if status.dwCurrentState == SERVICE_RUNNING && !stop_sent {
+                    service_process = open_service_process_for_wait(status.dwProcessId);
+                    let mut control_status: SERVICE_STATUS = std::mem::zeroed();
+                    if ControlService(service, SERVICE_CONTROL_STOP, &raw mut control_status) != 0 {
+                        stop_sent = true;
+                    } else {
+                        let err = io::Error::last_os_error();
+                        if !matches!(err.raw_os_error(), Some(code) if code == ERROR_SERVICE_NOT_ACTIVE as i32
+                            || code == ERROR_SERVICE_CANNOT_ACCEPT_CTRL as i32)
+                        {
+                            return Err(err);
+                        }
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("timed out waiting for {WINDOWS_HELPER_SERVICE_NAME} to stop"),
+                    ));
+                }
+                std::thread::sleep(SERVICE_POLL_INTERVAL);
             }
-            std::thread::sleep(Duration::from_millis(100));
-            let _ = ControlService(service, SERVICE_CONTROL_INTERROGATE, &raw mut status);
-        }
-        let deleted = DeleteService(service);
-        let del_err = if deleted == 0 {
-            Some(io::Error::last_os_error())
-        } else {
-            None
-        };
+            if let Some(process) = service_process.as_ref() {
+                wait_for_process_exit(process, SERVICE_PROCESS_EXIT_TIMEOUT)?;
+            }
+
+            if DeleteService(service) == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(ERROR_SERVICE_MARKED_FOR_DELETE) {
+                    return Err(err);
+                }
+            }
+            Ok(())
+        })();
+
         CloseServiceHandle(service);
         CloseServiceHandle(scm);
-        if let Some(err) = del_err {
-            return Err(err);
-        }
+        result
     }
-    Ok(())
 }
 
 fn run_service(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::error::Error>> {
@@ -1257,5 +1361,27 @@ mod tests {
             err.contains("not a symlink") || err.contains("outside the authorized"),
             "expected junction rejection, got {err}"
         );
+    }
+
+    #[test]
+    fn uninstall_reports_file_locks_and_tolerates_missing_files() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let root = TempTree::new("cleanup-retry");
+        let helper = root.0.join("verge-helper.exe");
+        fs::write(&helper, b"helper").unwrap();
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&helper)
+            .unwrap();
+        assert!(remove_installed_file(&helper, Duration::ZERO).is_err());
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            drop(locked);
+        });
+        remove_installed_file(&helper, FILE_REMOVE_TIMEOUT).unwrap();
+        releaser.join().unwrap();
+        assert!(!helper.exists());
+        remove_installed_file(&helper, Duration::ZERO).unwrap();
     }
 }

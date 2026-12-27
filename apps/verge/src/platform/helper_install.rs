@@ -374,6 +374,22 @@ fn normalize_sha256_hex(raw: &str) -> Result<String, AppError> {
     Ok(expected)
 }
 
+fn is_symlink_or_reparse(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn verify_bundle_source(bundle: &HelperBundle) -> Result<String, AppError> {
     let expected = normalize_sha256_hex(&bundle.expected_sha256)?;
     let metadata = fs::symlink_metadata(&bundle.binary).map_err(|error| {
@@ -385,7 +401,7 @@ fn verify_bundle_source(bundle: &HelperBundle) -> Result<String, AppError> {
             ),
         )
     })?;
-    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+    if is_symlink_or_reparse(&metadata) || !metadata.file_type().is_file() {
         return Err(AppError::new(
             ErrorCode::ValidationFailed,
             format!(
@@ -753,6 +769,7 @@ fn plist_value(path: &Path) -> Result<String, AppError> {
 /// shell 参数校验 + 单引号包裹：绝对路径、无控制字符、无单引号（有则拒绝而非转义）。
 /// 提权脚本的所有路径参数必须经过它（应用更新替换脚本同用）。
 pub fn shell_quote(path: &Path) -> Result<String, AppError> {
+
     let value = path
         .to_str()
         .ok_or_else(|| AppError::new(ErrorCode::InvalidInput, "helper path is not valid UTF-8"))?;
@@ -768,7 +785,6 @@ pub fn shell_quote(path: &Path) -> Result<String, AppError> {
     }
     Ok(format!("'{value}'"))
 }
-
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
 const LINUX_SYSTEMD_UNIT_NAME: &str = "verge-helper.service";
@@ -1044,18 +1060,53 @@ fn install_windows_helper(
     run_elevated_windows_helper(source, &params)
 }
 
+#[cfg(any(windows, test))]
+fn paths_refer_to_same_file(left: &Path, right: &Path) -> bool {
+    let left_resolved = fs::canonicalize(left).unwrap_or_else(|_| left.to_path_buf());
+    let right_resolved = fs::canonicalize(right).unwrap_or_else(|_| right.to_path_buf());
+    #[cfg(windows)]
+    {
+        let normalize = |path: &Path| {
+            dunce::simplified(path)
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_lowercase()
+        };
+        normalize(&left_resolved) == normalize(&right_resolved)
+    }
+    #[cfg(not(windows))]
+    {
+        left_resolved == right_resolved
+    }
+}
+
+// The installed service executable cannot unlink itself on Windows.
+#[cfg(any(windows, test))]
+fn resolve_windows_uninstall_helper(
+    layout: &HelperInstallLayout,
+    resources: &Path,
+) -> Result<PathBuf, AppError> {
+    let bundle = discover_bundled_helper(resources)?;
+    verify_bundle_source(&bundle)?;
+    if paths_refer_to_same_file(&bundle.binary, &layout.helper_binary()) {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "Run uninstall from a separate, complete Verge package",
+        ));
+    }
+    Ok(bundle.binary)
+}
+
 #[cfg(windows)]
 fn uninstall_windows_helper(layout: &HelperInstallLayout) -> Result<(), AppError> {
-    let installed = layout.helper_binary();
-    if installed.is_file() {
-        run_elevated_windows_helper(&installed, "uninstall")
-    } else if let Some(res) = bundled_resources_directory()
-        && let Ok(bundle) = discover_bundled_helper(&res)
-    {
-        run_elevated_windows_helper(&bundle.binary, "uninstall")
-    } else {
-        Ok(())
-    }
+    let resources = bundled_resources_directory().ok_or_else(|| {
+        AppError::new(
+            ErrorCode::PlatformFailed,
+            "Extract the complete Verge package to uninstall the helper",
+        )
+    })?;
+    let executable = resolve_windows_uninstall_helper(layout, &resources)?;
+    run_elevated_windows_helper(&executable, "uninstall")
 }
 
 #[cfg(all(test, unix))]
@@ -1754,6 +1805,124 @@ mod tests {
         assert_eq!(
             result.err().map(|error| error.code),
             Some(ErrorCode::InvalidInput)
+        );
+    }
+}
+
+#[cfg(test)]
+mod windows_uninstall_tests {
+    use std::{
+        sync::atomic::{AtomicU64, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use super::*;
+
+    struct ScratchDir(PathBuf);
+
+    static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    impl ScratchDir {
+        fn new() -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "vhi-win-uninstall-{}-{}-{}",
+                std::process::id(),
+                nonce % 1_000_000,
+                SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed),
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_bundled_helper(resources: &Path, bytes: &[u8], digest: Option<&str>) -> PathBuf {
+        let helper_dir = resources.join("helper");
+        fs::create_dir_all(&helper_dir).unwrap();
+        let binary = helper_dir.join(HELPER_BINARY_NAME);
+        fs::write(&binary, bytes).unwrap();
+        if let Some(digest) = digest {
+            fs::write(
+                helper_dir.join("verge-helper.sha256"),
+                format!("{digest}\n"),
+            )
+            .unwrap();
+        }
+        binary
+    }
+
+    fn layout_in(dir: &Path) -> HelperInstallLayout {
+        let install_dir = dir.join("installed");
+        fs::create_dir_all(&install_dir).unwrap();
+        HelperInstallLayout {
+            install_dir: install_dir.clone(),
+            daemons_dir: install_dir,
+        }
+    }
+
+    #[test]
+    fn prefers_verified_bundled_helper_over_installed_binary() {
+        let dir = ScratchDir::new();
+        let layout = layout_in(&dir.0);
+        fs::write(layout.helper_binary(), b"installed-helper").unwrap();
+
+        let resources = dir.0.join("app");
+        let bundled_bytes = b"bundled-helper";
+        let digest = hex::encode(Sha256::digest(bundled_bytes));
+        let bundled_bin = write_bundled_helper(&resources, bundled_bytes, Some(&digest));
+
+        let chosen = resolve_windows_uninstall_helper(&layout, &resources).unwrap();
+        assert_eq!(chosen, bundled_bin);
+        assert_ne!(chosen, layout.helper_binary());
+    }
+
+    #[test]
+    fn rejects_unverified_bundled_helper_without_falling_back_to_installed() {
+        let dir = ScratchDir::new();
+        let layout = layout_in(&dir.0);
+        fs::write(layout.helper_binary(), b"installed-helper").unwrap();
+
+        // Wrong SHA-256 digest must fail with ValidationFailed.
+        let bad_digest_res = dir.0.join("bad-digest");
+        write_bundled_helper(&bad_digest_res, b"tampered-helper", Some(&"0".repeat(64)));
+        let err = resolve_windows_uninstall_helper(&layout, &bad_digest_res).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+        assert!(err.message.contains("SHA-256 mismatch"));
+
+        // Missing digest file must fail with PlatformFailed.
+        let missing_digest_res = dir.0.join("missing-digest");
+        write_bundled_helper(&missing_digest_res, b"bundled-helper", None);
+        let err = resolve_windows_uninstall_helper(&layout, &missing_digest_res).unwrap_err();
+        assert_eq!(err.code, ErrorCode::PlatformFailed);
+        assert!(err.message.contains("digest missing"));
+    }
+
+    #[test]
+    fn rejects_bundled_helper_pointing_to_installed_path() {
+        let dir = ScratchDir::new();
+        let resources = dir.0.join("same-root");
+        let bytes = b"same-helper";
+        let digest = hex::encode(Sha256::digest(bytes));
+        write_bundled_helper(&resources, bytes, Some(&digest));
+        let layout = HelperInstallLayout {
+            install_dir: resources.join("helper"),
+            daemons_dir: resources.join("helper"),
+        };
+
+        let err = resolve_windows_uninstall_helper(&layout, &resources).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+        assert!(
+            err.message
+                .contains("separate, complete Verge package")
         );
     }
 }
