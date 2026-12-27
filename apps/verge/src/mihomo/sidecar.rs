@@ -190,7 +190,11 @@ pub struct SidecarTarget {
 impl SidecarManifest {
     pub fn load(path: &Path) -> Result<Self, AppError> {
         let bytes = fs::read(path).map_err(sidecar_error)?;
-        let manifest: Self = serde_json::from_slice(&bytes).map_err(sidecar_error)?;
+        Self::parse(&bytes)
+    }
+
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, AppError> {
+        let manifest: Self = serde_json::from_slice(bytes).map_err(sidecar_error)?;
         manifest.validate()?;
         Ok(manifest)
     }

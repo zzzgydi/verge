@@ -15,7 +15,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    domain::{AppError, ErrorCode},
+    domain::{AppError, AppUpdateStatus, ErrorCode},
     tap::types::{TapCaptureConfig, TapDiagnosticsCapability, TapLogEntry, TapReadyMessage},
 };
 
@@ -233,6 +233,8 @@ pub enum TapCoreDownloadOutcome {
 struct TapReleaseJson {
     tag_name: String,
     #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
     draft: bool,
     #[serde(default)]
     prerelease: bool,
@@ -244,6 +246,85 @@ struct TapReleaseJson {
 struct TapReleaseAssetJson {
     name: String,
     browser_download_url: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TapReleaseTarget {
+    latest_version: String,
+    release_notes: Option<String>,
+    asset: TapReleaseAssetJson,
+    checksum_asset: Option<TapReleaseAssetJson>,
+}
+
+trait TapReleaseTransport {
+    /// Fetch latest release JSON metadata; returns `Ok(None)` on HTTP 404.
+    fn fetch_release_metadata(&mut self, url: &str) -> Result<Option<Vec<u8>>, AppError>;
+
+    /// Download a release asset or checksum file.
+    fn download_bytes(
+        &mut self,
+        url: &str,
+        max_bytes: u64,
+        label: &str,
+    ) -> Result<Vec<u8>, AppError>;
+}
+
+#[derive(Default)]
+struct HttpTapReleaseTransport {
+    download_client: Option<reqwest::blocking::Client>,
+}
+
+impl TapReleaseTransport for HttpTapReleaseTransport {
+    fn fetch_release_metadata(&mut self, url: &str) -> Result<Option<Vec<u8>>, AppError> {
+        let meta_client = build_tap_http_client(TAP_RELEASE_METADATA_TIMEOUT)?;
+        let response = meta_client
+            .get(url)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .send()
+            .map_err(|error| {
+                AppError::new(
+                    ErrorCode::CoreUnavailable,
+                    format!("failed to check Verge Tap releases: {error}"),
+                )
+            })?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let response = response.error_for_status().map_err(|error| {
+            AppError::new(
+                ErrorCode::CoreUnavailable,
+                format!("GitHub release lookup for Verge Tap failed: {error}"),
+            )
+        })?;
+        read_bounded_response(response, TAP_RELEASE_MAX_METADATA_BYTES, "release metadata")
+            .map(Some)
+    }
+
+    fn download_bytes(
+        &mut self,
+        url: &str,
+        max_bytes: u64,
+        label: &str,
+    ) -> Result<Vec<u8>, AppError> {
+        if self.download_client.is_none() {
+            self.download_client = Some(build_tap_http_client(TAP_RELEASE_DOWNLOAD_TIMEOUT)?);
+        }
+        let download_client = self
+            .download_client
+            .as_ref()
+            .expect("download client initialized");
+        let response = download_client
+            .get(url)
+            .send()
+            .and_then(reqwest::blocking::Response::error_for_status)
+            .map_err(|error| {
+                AppError::new(
+                    ErrorCode::CoreUnavailable,
+                    format!("failed to download {label}: {error}"),
+                )
+            })?;
+        read_bounded_response(response, max_bytes, label)
+    }
 }
 
 fn build_tap_http_client(timeout: Duration) -> Result<reqwest::blocking::Client, AppError> {
@@ -307,6 +388,22 @@ fn read_bounded_response(
         ));
     }
     Ok(bytes)
+}
+
+fn normalize_tap_version(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix(['v', 'V']) {
+        if rest.is_empty() {
+            return None;
+        }
+        if rest.starts_with(|ch: char| ch.is_ascii_digit()) {
+            return Some(rest.to_owned());
+        }
+    }
+    Some(trimmed.to_owned())
 }
 
 fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
@@ -763,73 +860,35 @@ fn extract_tap_asset_to_staging(
     Ok(staged_binary)
 }
 
-/// Check GitHub Releases for `zzzgydi/verge-tap`, download + verify SHA-256 (when published),
-/// and extract the new binary into a temporary staging directory.
-pub fn prepare_tap_core_update(
-    data_dir: &Path,
-    current_version: Option<&str>,
-) -> Result<TapCoreDownloadOutcome, AppError> {
-    let meta_client = build_tap_http_client(TAP_RELEASE_METADATA_TIMEOUT)?;
-    let response = meta_client
-        .get(TAP_RELEASE_API_URL)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .send()
-        .map_err(|error| {
-            AppError::new(
-                ErrorCode::CoreUnavailable,
-                format!("failed to check Verge Tap releases: {error}"),
-            )
-        })?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(TapCoreDownloadOutcome::NoReleasePublished);
-    }
-    let response = response.error_for_status().map_err(|error| {
-        AppError::new(
-            ErrorCode::CoreUnavailable,
-            format!("GitHub release lookup for Verge Tap failed: {error}"),
-        )
-    })?;
-    let body = read_bounded_response(response, TAP_RELEASE_MAX_METADATA_BYTES, "release metadata")?;
-    let release: TapReleaseJson = serde_json::from_slice(&body).map_err(|error| {
+fn parse_tap_release_target(
+    body: &[u8],
+    target_os: &str,
+    target_arch: &str,
+) -> Result<Option<TapReleaseTarget>, AppError> {
+    let release: TapReleaseJson = serde_json::from_slice(body).map_err(|error| {
         AppError::new(
             ErrorCode::CoreUnavailable,
             format!("failed to parse Verge Tap release response: {error}"),
         )
     })?;
     if release.draft || release.prerelease || release.tag_name.trim().is_empty() {
-        return Ok(TapCoreDownloadOutcome::NoReleasePublished);
+        return Ok(None);
     }
+    let Some(latest_version) = normalize_tap_version(&release.tag_name) else {
+        return Ok(None);
+    };
 
-    let latest_version = release
-        .tag_name
-        .trim()
-        .strip_prefix(['v', 'V'])
-        .unwrap_or(release.tag_name.trim())
-        .to_owned();
-    if tap_version_is_up_to_date(current_version, &latest_version) {
-        return Ok(TapCoreDownloadOutcome::AlreadyUpToDate {
-            current_version: current_version.map(ToOwned::to_owned),
-            latest_version,
-        });
-    }
-
-    let asset = select_tap_release_asset(
-        &release.assets,
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-    )
-    .ok_or_else(|| {
-        AppError::new(
-            ErrorCode::NotFound,
-            format!(
-                "Verge Tap release {} has no {} asset for {}/{}",
-                release.tag_name,
-                TAPD_BINARY_NAME,
-                std::env::consts::OS,
-                std::env::consts::ARCH
-            ),
-        )
-    })?;
+    let asset = select_tap_release_asset(&release.assets, target_os, target_arch)
+        .ok_or_else(|| {
+            AppError::new(
+                ErrorCode::NotFound,
+                format!(
+                    "Verge Tap release {} has no {} asset for {target_os}/{target_arch}",
+                    release.tag_name, TAPD_BINARY_NAME
+                ),
+            )
+        })?
+        .clone();
     if !asset
         .browser_download_url
         .starts_with(TAP_RELEASE_DOWNLOAD_PREFIX)
@@ -840,37 +899,109 @@ pub fn prepare_tap_core_update(
         ));
     }
 
-    let download_client = build_tap_http_client(TAP_RELEASE_DOWNLOAD_TIMEOUT)?;
-    let asset_response = download_client
-        .get(&asset.browser_download_url)
-        .send()
-        .and_then(reqwest::blocking::Response::error_for_status)
-        .map_err(|error| {
-            AppError::new(
-                ErrorCode::CoreUnavailable,
-                format!("failed to download {}: {error}", asset.name),
-            )
-        })?;
-    let asset_bytes =
-        read_bounded_response(asset_response, TAP_RELEASE_MAX_ASSET_BYTES, &asset.name)?;
+    let checksum_asset = find_checksum_asset(&release.assets, &asset.name).cloned();
+    let release_notes = release.body.filter(|text| !text.trim().is_empty());
 
-    if let Some(checksum_asset) = find_checksum_asset(&release.assets, &asset.name)
+    Ok(Some(TapReleaseTarget {
+        latest_version,
+        release_notes,
+        asset,
+        checksum_asset,
+    }))
+}
+
+fn fetch_tap_release_target(
+    transport: &mut impl TapReleaseTransport,
+    target_os: &str,
+    target_arch: &str,
+) -> Result<Option<TapReleaseTarget>, AppError> {
+    let Some(body) = transport.fetch_release_metadata(TAP_RELEASE_API_URL)? else {
+        return Ok(None);
+    };
+    parse_tap_release_target(&body, target_os, target_arch)
+}
+
+fn check_tap_core_update_with(
+    transport: &mut impl TapReleaseTransport,
+    current_version: Option<&str>,
+    target_os: &str,
+    target_arch: &str,
+) -> Result<Option<AppUpdateStatus>, AppError> {
+    let Some(target) = fetch_tap_release_target(transport, target_os, target_arch)? else {
+        return Ok(None);
+    };
+    let update_available = !tap_version_is_up_to_date(current_version, &target.latest_version);
+    Ok(Some(AppUpdateStatus {
+        current_version: current_version.and_then(normalize_tap_version),
+        latest_version: target.latest_version,
+        update_available,
+        asset_url: target.asset.browser_download_url,
+        release_notes: target.release_notes,
+    }))
+}
+
+/// Read-only check against GitHub Releases for `zzzgydi/verge-tap`.
+/// Returns `Ok(None)` when no eligible release is published yet.
+pub(crate) fn check_tap_core_update(
+    current_version: Option<&str>,
+) -> Result<Option<crate::domain::AppUpdateStatus>, AppError> {
+    let mut transport = HttpTapReleaseTransport::default();
+    check_tap_core_update_with(
+        &mut transport,
+        current_version,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+}
+
+fn prepare_tap_core_update_with(
+    transport: &mut impl TapReleaseTransport,
+    data_dir: &Path,
+    current_version: Option<&str>,
+    expected_version: Option<&str>,
+    target_os: &str,
+    target_arch: &str,
+) -> Result<TapCoreDownloadOutcome, AppError> {
+    let Some(target) = fetch_tap_release_target(transport, target_os, target_arch)? else {
+        return Ok(TapCoreDownloadOutcome::NoReleasePublished);
+    };
+
+    if let Some(expected) = expected_version {
+        let matches = normalize_tap_version(expected).is_some_and(|expected_norm| {
+            expected_norm.eq_ignore_ascii_case(&target.latest_version)
+        });
+        if !matches {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "Verge Tap release changed: expected {}, found {}. Check for updates again.",
+                    expected.trim(),
+                    target.latest_version
+                ),
+            ));
+        }
+    }
+
+    if tap_version_is_up_to_date(current_version, &target.latest_version) {
+        return Ok(TapCoreDownloadOutcome::AlreadyUpToDate {
+            current_version: current_version.and_then(normalize_tap_version),
+            latest_version: target.latest_version,
+        });
+    }
+
+    let asset_bytes = transport.download_bytes(
+        &target.asset.browser_download_url,
+        TAP_RELEASE_MAX_ASSET_BYTES,
+        &target.asset.name,
+    )?;
+
+    if let Some(checksum_asset) = &target.checksum_asset
         && checksum_asset
             .browser_download_url
             .starts_with(TAP_RELEASE_DOWNLOAD_PREFIX)
     {
-        let checksum_response = download_client
-            .get(&checksum_asset.browser_download_url)
-            .send()
-            .and_then(reqwest::blocking::Response::error_for_status)
-            .map_err(|error| {
-                AppError::new(
-                    ErrorCode::CoreUnavailable,
-                    format!("failed to download {}: {error}", checksum_asset.name),
-                )
-            })?;
-        let checksum_bytes = read_bounded_response(
-            checksum_response,
+        let checksum_bytes = transport.download_bytes(
+            &checksum_asset.browser_download_url,
             TAP_RELEASE_MAX_METADATA_BYTES,
             &checksum_asset.name,
         )?;
@@ -880,14 +1011,14 @@ pub fn prepare_tap_core_update(
                 format!("checksum asset {} is not valid UTF-8", checksum_asset.name),
             )
         })?;
-        let expected_sha256 = parse_checksum_for_asset(&checksum_text, &asset.name)?;
+        let expected_sha256 = parse_checksum_for_asset(&checksum_text, &target.asset.name)?;
         let actual_sha256 = hex::encode(Sha256::digest(&asset_bytes));
         if actual_sha256 != expected_sha256 {
             return Err(AppError::new(
                 ErrorCode::ValidationFailed,
                 format!(
                     "SHA-256 verification failed for {}: expected {expected_sha256}, got {actual_sha256}",
-                    asset.name
+                    target.asset.name
                 ),
             ));
         }
@@ -900,20 +1031,38 @@ pub fn prepare_tap_core_update(
     let staging_dir = data_dir
         .join("updates")
         .join(format!("tap-{}-{nonce}", std::process::id()));
-    let staged_binary = match extract_tap_asset_to_staging(&asset.name, &asset_bytes, &staging_dir)
-    {
-        Ok(binary) => binary,
-        Err(error) => {
-            let _ = fs::remove_dir_all(&staging_dir);
-            return Err(error);
-        }
-    };
+    let staged_binary =
+        match extract_tap_asset_to_staging(&target.asset.name, &asset_bytes, &staging_dir) {
+            Ok(binary) => binary,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(error);
+            }
+        };
 
     Ok(TapCoreDownloadOutcome::Downloaded {
-        latest_version,
+        latest_version: target.latest_version,
         staged_binary,
         staging_dir,
     })
+}
+
+/// Check GitHub Releases for `zzzgydi/verge-tap`, download + verify SHA-256 (when published),
+/// and extract the new binary into a temporary staging directory.
+pub fn prepare_tap_core_update(
+    data_dir: &Path,
+    current_version: Option<&str>,
+    expected_version: Option<&str>,
+) -> Result<TapCoreDownloadOutcome, AppError> {
+    let mut transport = HttpTapReleaseTransport::default();
+    prepare_tap_core_update_with(
+        &mut transport,
+        data_dir,
+        current_version,
+        expected_version,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
 }
 
 /// Atomically install a staged `verge-tapd` executable into `<data_dir>/bin/verge-tapd[.exe]`.
@@ -1772,5 +1921,407 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    struct FakeTapReleaseTransport {
+        metadata: Result<Option<Vec<u8>>, AppError>,
+        downloads: HashMap<String, Result<Vec<u8>, AppError>>,
+        metadata_urls: Vec<String>,
+        downloaded_urls: Vec<String>,
+    }
+
+    impl FakeTapReleaseTransport {
+        fn with_metadata(metadata: Option<Vec<u8>>) -> Self {
+            Self {
+                metadata: Ok(metadata),
+                downloads: HashMap::new(),
+                metadata_urls: Vec::new(),
+                downloaded_urls: Vec::new(),
+            }
+        }
+    }
+
+    impl TapReleaseTransport for FakeTapReleaseTransport {
+        fn fetch_release_metadata(&mut self, url: &str) -> Result<Option<Vec<u8>>, AppError> {
+            self.metadata_urls.push(url.to_owned());
+            self.metadata.clone()
+        }
+
+        fn download_bytes(
+            &mut self,
+            url: &str,
+            _max_bytes: u64,
+            label: &str,
+        ) -> Result<Vec<u8>, AppError> {
+            self.downloaded_urls.push(url.to_owned());
+            self.downloads.get(url).cloned().unwrap_or_else(|| {
+                Err(AppError::new(
+                    ErrorCode::NotFound,
+                    format!("unexpected test download for {label}: {url}"),
+                ))
+            })
+        }
+    }
+
+    fn make_release_json(
+        tag_name: &str,
+        body: Option<&str>,
+        draft: bool,
+        prerelease: bool,
+        asset_url: &str,
+        include_checksum: bool,
+    ) -> Vec<u8> {
+        let mut assets = vec![serde_json::json!({
+            "name": "verge-tapd-darwin-arm64.tar.gz",
+            "browser_download_url": asset_url,
+        })];
+        if include_checksum {
+            assets.push(serde_json::json!({
+                "name": "verge-tapd-darwin-arm64.tar.gz.sha256",
+                "browser_download_url": format!("{asset_url}.sha256"),
+            }));
+        }
+        let mut value = serde_json::json!({
+            "tag_name": tag_name,
+            "draft": draft,
+            "prerelease": prerelease,
+            "assets": assets,
+        });
+        if let Some(body) = body {
+            value["body"] = serde_json::json!(body);
+        }
+        serde_json::to_vec(&value).unwrap()
+    }
+
+    fn build_test_tar_gz(entry_name: &str, payload: &[u8]) -> Vec<u8> {
+        let mut tar = Vec::new();
+        let mut header = [0u8; 512];
+        let name_bytes = entry_name.as_bytes();
+        header[..name_bytes.len()].copy_from_slice(name_bytes);
+        let size_octal = format!("{:011o}\0", payload.len());
+        header[124..136].copy_from_slice(size_octal.as_bytes());
+        header[156] = b'0';
+        tar.extend_from_slice(&header);
+        tar.extend_from_slice(payload);
+        let remainder = payload.len() % 512;
+        if remainder != 0 {
+            tar.resize(tar.len() + (512 - remainder), 0);
+        }
+        tar.resize(tar.len() + 1024, 0);
+
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&tar).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn make_temp_test_dir(label: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "verge-tap-update-{label}-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn check_tap_core_update_handles_unpublished_and_non_stable_releases() {
+        let asset_url = "https://github.com/zzzgydi/verge-tap/releases/download/v0.2.0/verge-tapd-darwin-arm64.tar.gz";
+
+        let mut not_found = FakeTapReleaseTransport::with_metadata(None);
+        assert_eq!(
+            check_tap_core_update_with(&mut not_found, Some("0.1.0"), "macos", "aarch64").unwrap(),
+            None
+        );
+        assert_eq!(not_found.metadata_urls, vec![TAP_RELEASE_API_URL]);
+        assert!(not_found.downloaded_urls.is_empty());
+
+        for (tag, draft, prerelease) in [
+            ("v0.2.0", true, false),
+            ("v0.2.0", false, true),
+            ("   ", false, false),
+            ("v", false, false),
+        ] {
+            let json = make_release_json(tag, Some("notes"), draft, prerelease, asset_url, false);
+            let mut transport = FakeTapReleaseTransport::with_metadata(Some(json));
+            assert_eq!(
+                check_tap_core_update_with(&mut transport, None, "macos", "aarch64").unwrap(),
+                None
+            );
+            assert!(transport.downloaded_urls.is_empty());
+        }
+    }
+
+    #[test]
+    fn check_tap_core_update_parses_release_notes_and_enforces_no_downgrade() {
+        let asset_url = "https://github.com/zzzgydi/verge-tap/releases/download/v0.2.0/verge-tapd-darwin-arm64.tar.gz";
+
+        // Newer release with markdown notes.
+        let json = make_release_json(
+            "v0.2.0",
+            Some("## Changes\n- Added diagnostics"),
+            false,
+            false,
+            asset_url,
+            true,
+        );
+        let mut transport = FakeTapReleaseTransport::with_metadata(Some(json));
+        let status = check_tap_core_update_with(&mut transport, Some("0.1.9"), "macos", "aarch64")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            status,
+            AppUpdateStatus {
+                current_version: Some("0.1.9".into()),
+                latest_version: "0.2.0".into(),
+                update_available: true,
+                asset_url: asset_url.into(),
+                release_notes: Some("## Changes\n- Added diagnostics".into()),
+            }
+        );
+        assert!(transport.downloaded_urls.is_empty());
+
+        // Not installed (`None`) counts as update_available; missing body becomes None.
+        let json_missing_body = make_release_json("v0.2.0", None, false, false, asset_url, false);
+        let mut transport = FakeTapReleaseTransport::with_metadata(Some(json_missing_body));
+        let status = check_tap_core_update_with(&mut transport, None, "macos", "aarch64")
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.current_version, None);
+        assert!(status.update_available);
+        assert_eq!(status.release_notes, None);
+        assert!(transport.downloaded_urls.is_empty());
+
+        // Same version: not update_available; empty body becomes None.
+        let json_empty_body = make_release_json("v0.2.0", Some(""), false, false, asset_url, false);
+        let mut transport = FakeTapReleaseTransport::with_metadata(Some(json_empty_body));
+        let status = check_tap_core_update_with(&mut transport, Some("0.2.0"), "macos", "aarch64")
+            .unwrap()
+            .unwrap();
+        assert!(!status.update_available);
+        assert_eq!(status.release_notes, None);
+        assert!(transport.downloaded_urls.is_empty());
+
+        // Installed version newer than latest: never downgrade; whitespace body becomes None.
+        let json_blank_body =
+            make_release_json("v0.2.0", Some("  \n\t "), false, false, asset_url, false);
+        let mut transport = FakeTapReleaseTransport::with_metadata(Some(json_blank_body));
+        let status = check_tap_core_update_with(&mut transport, Some("v0.2.1"), "macos", "aarch64")
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.current_version.as_deref(), Some("0.2.1"));
+        assert!(!status.update_available);
+        assert_eq!(status.release_notes, None);
+        assert!(transport.downloaded_urls.is_empty());
+    }
+
+    #[test]
+    fn check_tap_core_update_validates_platform_asset_and_official_host() {
+        // Missing matching OS/arch asset.
+        let macos_only = make_release_json(
+            "v0.2.0",
+            Some("notes"),
+            false,
+            false,
+            "https://github.com/zzzgydi/verge-tap/releases/download/v0.2.0/verge-tapd-darwin-arm64.tar.gz",
+            false,
+        );
+        let mut transport = FakeTapReleaseTransport::with_metadata(Some(macos_only));
+        let error =
+            check_tap_core_update_with(&mut transport, None, "linux", "x86_64").unwrap_err();
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert!(transport.downloaded_urls.is_empty());
+
+        // Untrusted download host.
+        let foreign_host = make_release_json(
+            "v0.2.0",
+            Some("notes"),
+            false,
+            false,
+            "https://evil.example.com/verge-tapd-darwin-arm64.tar.gz",
+            false,
+        );
+        let mut transport = FakeTapReleaseTransport::with_metadata(Some(foreign_host));
+        let error =
+            check_tap_core_update_with(&mut transport, None, "macos", "aarch64").unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationFailed);
+        assert!(transport.downloaded_urls.is_empty());
+    }
+
+    #[test]
+    fn prepare_tap_core_update_rejects_mismatched_expected_version_without_downloading() {
+        let data_dir = make_temp_test_dir("expected-mismatch");
+        let asset_url = "https://github.com/zzzgydi/verge-tap/releases/download/v0.3.0/verge-tapd-darwin-arm64.tar.gz";
+        let json = make_release_json("v0.3.0", Some("release"), false, false, asset_url, true);
+
+        let mut transport = FakeTapReleaseTransport::with_metadata(Some(json.clone()));
+        let error = prepare_tap_core_update_with(
+            &mut transport,
+            &data_dir,
+            Some("0.1.9"),
+            Some("0.2.0"),
+            "macos",
+            "aarch64",
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(transport.downloaded_urls.is_empty());
+        assert!(!data_dir.join("updates").exists());
+
+        // Blank expected_version is also rejected before downloading.
+        let mut transport = FakeTapReleaseTransport::with_metadata(Some(json));
+        let error = prepare_tap_core_update_with(
+            &mut transport,
+            &data_dir,
+            Some("0.1.9"),
+            Some("   "),
+            "macos",
+            "aarch64",
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(transport.downloaded_urls.is_empty());
+        assert!(!data_dir.join("updates").exists());
+
+        let _ = fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn prepare_tap_core_update_skips_download_for_up_to_date_downgrade_and_unpublished() {
+        let data_dir = make_temp_test_dir("no-download");
+        let asset_url = "https://github.com/zzzgydi/verge-tap/releases/download/v0.2.0/verge-tapd-darwin-arm64.tar.gz";
+        let json = make_release_json("v0.2.0", None, false, false, asset_url, false);
+
+        // Installed version newer than latest: no downgrade and no download.
+        let mut transport = FakeTapReleaseTransport::with_metadata(Some(json.clone()));
+        let outcome = prepare_tap_core_update_with(
+            &mut transport,
+            &data_dir,
+            Some("0.2.1"),
+            Some("0.2.0"),
+            "macos",
+            "aarch64",
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            TapCoreDownloadOutcome::AlreadyUpToDate {
+                current_version: Some(current),
+                latest_version,
+            } if current == "0.2.1" && latest_version == "0.2.0"
+        ));
+        assert!(transport.downloaded_urls.is_empty());
+        assert!(!data_dir.join("updates").exists());
+
+        // Same version with expected_version = None.
+        let mut transport = FakeTapReleaseTransport::with_metadata(Some(json));
+        let outcome = prepare_tap_core_update_with(
+            &mut transport,
+            &data_dir,
+            Some("0.2.0"),
+            None,
+            "macos",
+            "aarch64",
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            TapCoreDownloadOutcome::AlreadyUpToDate { .. }
+        ));
+        assert!(transport.downloaded_urls.is_empty());
+
+        // 404 returns NoReleasePublished without downloading.
+        let mut not_found = FakeTapReleaseTransport::with_metadata(None);
+        let outcome = prepare_tap_core_update_with(
+            &mut not_found,
+            &data_dir,
+            None,
+            Some("0.2.0"),
+            "macos",
+            "aarch64",
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            TapCoreDownloadOutcome::NoReleasePublished
+        ));
+        assert!(not_found.downloaded_urls.is_empty());
+
+        let _ = fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn prepare_tap_core_update_downloads_verifies_sha256_and_stages_when_expected_matches() {
+        let data_dir = make_temp_test_dir("stage-ok");
+        let asset_url = "https://github.com/zzzgydi/verge-tap/releases/download/v0.2.0/verge-tapd-darwin-arm64.tar.gz";
+        let checksum_url = format!("{asset_url}.sha256");
+        let json = make_release_json("v0.2.0", Some("notes"), false, false, asset_url, true);
+
+        let binary_payload = b"#!/bin/sh\necho verge-tapd 0.2.0\n";
+        let archive_bytes = build_test_tar_gz(TAPD_BINARY_NAME, binary_payload);
+        let valid_sha = hex::encode(Sha256::digest(&archive_bytes));
+        let checksum_body = format!("{valid_sha}  verge-tapd-darwin-arm64.tar.gz\n").into_bytes();
+
+        let mut transport = FakeTapReleaseTransport::with_metadata(Some(json.clone()));
+        transport
+            .downloads
+            .insert(asset_url.into(), Ok(archive_bytes.clone()));
+        transport
+            .downloads
+            .insert(checksum_url.clone(), Ok(checksum_body));
+
+        let outcome = prepare_tap_core_update_with(
+            &mut transport,
+            &data_dir,
+            None,
+            Some("v0.2.0"),
+            "macos",
+            "aarch64",
+        )
+        .unwrap();
+        match outcome {
+            TapCoreDownloadOutcome::Downloaded {
+                latest_version,
+                staged_binary,
+                staging_dir,
+            } => {
+                assert_eq!(latest_version, "0.2.0");
+                assert!(staging_dir.starts_with(data_dir.join("updates")));
+                assert_eq!(fs::read(&staged_binary).unwrap(), binary_payload);
+            }
+            other => panic!("expected Downloaded outcome, got {other:?}"),
+        }
+        assert_eq!(
+            transport.downloaded_urls,
+            vec![asset_url.to_owned(), checksum_url.clone()]
+        );
+
+        // Bad SHA-256 rejects before staging anything.
+        let bad_data_dir = make_temp_test_dir("stage-bad-sha");
+        let mut bad_transport = FakeTapReleaseTransport::with_metadata(Some(json));
+        bad_transport
+            .downloads
+            .insert(asset_url.into(), Ok(archive_bytes));
+        bad_transport.downloads.insert(
+            checksum_url,
+            Ok(format!("{}  verge-tapd-darwin-arm64.tar.gz\n", "0".repeat(64)).into_bytes()),
+        );
+        let error = prepare_tap_core_update_with(
+            &mut bad_transport,
+            &bad_data_dir,
+            Some("0.1.9"),
+            Some("0.2.0"),
+            "macos",
+            "aarch64",
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationFailed);
+        assert!(!bad_data_dir.join("updates").exists());
+
+        let _ = fs::remove_dir_all(data_dir);
+        let _ = fs::remove_dir_all(bad_data_dir);
     }
 }

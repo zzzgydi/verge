@@ -11,9 +11,9 @@ use crate::domain::{
     RuntimeCommand, RuntimeCommandOutput, RuntimeCommandResult, RuntimeSettings,
     SettingsImportPreview, SettingsScope, SystemProxyCommand, SystemProxyCommandResult,
     SystemProxyState, TapCaptureConfig, TapCommand, TapCommandOutput, TapRuleset, TapSessionStatus,
-    TrafficEvent, UpdatePolicy,
+    TrafficEvent, UpdatePolicy, UpdateTarget,
 };
-use crate::tap::{TapCoreUpdateResult, TapLogEntry};
+use crate::tap::TapLogEntry;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -238,7 +238,9 @@ impl UiRequest {
             Self::Tap(TapCommand::GetStatus | TapCommand::GetLogs | TapCommand::GetRules) => {
                 CommandRisk::ReadOnly
             }
-            Self::Tap(TapCommand::InstallCaCert) => CommandRisk::PrivilegedWrite,
+            Self::Tap(TapCommand::InstallCaCert | TapCommand::UpdateCore { .. }) => {
+                CommandRisk::PrivilegedWrite
+            }
             Self::Tap(_) => CommandRisk::LowRiskWrite,
         }
     }
@@ -334,16 +336,16 @@ pub enum UiAction {
     ExportDiagnostics {
         destination: String,
     },
-    UpdateMihomo,
+    UpdateMihomo(String),
     UpdateGeoData(crate::domain::GeoDataKind),
     MoveProfile {
         id: ProfileId,
         up: bool,
     },
     /// 检查应用自身更新（只读，返回当前/最新版本与是否有更新）。
-    CheckAppUpdate,
+    CheckUpdate(UpdateTarget),
     /// 下载并替换当前 .app（高权限写入，需确认弹窗 + 显式授权；重启后生效）。
-    UpdateApplication,
+    UpdateApplication(String),
     /// 重启应用使更新生效（高权限写入，需确认弹窗 + 显式授权）。
     RestartApplication,
     /// 安装/修复特权 helper（高权限写入，提权由系统授权弹窗完成）。
@@ -463,7 +465,7 @@ pub enum UiAction {
     ExportTapCaCert {
         destination: String,
     },
-    UpdateTapCore,
+    UpdateTapCore(String),
     LoadNetworkTestCache,
     SaveNetworkTestCache(Box<crate::domain::NetworkTestCacheSnapshot>),
 }
@@ -579,10 +581,18 @@ impl UiAction {
             Self::UpdateGeoData(kind) => {
                 vec![UiRequest::Profile(AppCommand::UpdateGeoData { kind })]
             }
-            Self::UpdateMihomo => vec![UiRequest::Profile(AppCommand::UpdateMihomo)],
-            Self::CheckAppUpdate => vec![UiRequest::Profile(AppCommand::CheckAppUpdate)],
+            Self::UpdateMihomo(version) => {
+                vec![UiRequest::Profile(AppCommand::UpdateMihomo { version })]
+            }
+            Self::CheckUpdate(target) => {
+                vec![UiRequest::Profile(AppCommand::CheckUpdate { target })]
+            }
             // 更新与重启是单命令事务；失败时错误 toast 已足够，不做跟随刷新。
-            Self::UpdateApplication => vec![UiRequest::Profile(AppCommand::UpdateApplication)],
+            Self::UpdateApplication(version) => {
+                vec![UiRequest::Profile(AppCommand::UpdateApplication {
+                    version,
+                })]
+            }
             Self::RestartApplication => {
                 vec![UiRequest::Profile(AppCommand::RestartApplication)]
             }
@@ -814,7 +824,9 @@ impl UiAction {
             Self::ExportTapCaCert { destination } => {
                 vec![UiRequest::Tap(TapCommand::ExportCaCert { destination })]
             }
-            Self::UpdateTapCore => vec![UiRequest::Tap(TapCommand::UpdateCore)],
+            Self::UpdateTapCore(version) => {
+                vec![UiRequest::Tap(TapCommand::UpdateCore { version })]
+            }
             Self::LoadNetworkTestCache => {
                 vec![UiRequest::Profile(AppCommand::GetNetworkTestCache)]
             }
@@ -876,7 +888,7 @@ pub struct UiState {
     pub helper_status: Option<HelperStatus>,
     pub mihomo_version: Option<String>,
     /// 最近一次应用更新检查结果（当前/最新版本与是否有更新）。
-    pub app_update: Option<AppUpdateStatus>,
+    pub update_checks: HashMap<UpdateTarget, Option<AppUpdateStatus>>,
     /// 已下载并就位、等待重启生效的应用版本。
     pub app_update_installed: Option<String>,
     pub last_diagnostic_path: Option<String>,
@@ -892,7 +904,6 @@ pub struct UiState {
     pub network_test_cache_revision: u64,
     pub tap_status: TapSessionStatus,
     pub tap_busy: bool,
-    pub tap_core_update: Option<TapCoreUpdateResult>,
     pub tap_last_exported_path: Option<String>,
     pub tap_logs: Vec<TapLogEntry>,
     pub tap_log_revision: u64,
@@ -1108,6 +1119,9 @@ impl UiState {
 
     pub fn begin(&mut self, request: &UiRequest) {
         self.pending.insert(request_key(request));
+        if let UiRequest::Profile(AppCommand::CheckUpdate { target }) = request {
+            self.update_checks.remove(target);
+        }
         if let UiRequest::Runtime(RuntimeCommand::TestProxyDelay { proxy, .. }) = request {
             self.delay_pending.insert(proxy.clone());
             self.delay_errors.remove(proxy);
@@ -1115,6 +1129,7 @@ impl UiState {
         if !matches!(
             request,
             UiRequest::Tap(TapCommand::GetLogs | TapCommand::GetRules)
+                | UiRequest::Profile(AppCommand::CheckUpdate { .. })
         ) {
             self.last_error = None;
             self.last_error_from_write = false;
@@ -1182,7 +1197,10 @@ impl UiState {
         if matches!(request, UiRequest::Tap(_)) && self.pending_tap_writes.is_empty() {
             self.tap_busy = false;
         }
-        if is_helper_user_canceled(request, &error) {
+        // Manual checks report failures in a toast. Background checks stay quiet.
+        if matches!(request, UiRequest::Profile(AppCommand::CheckUpdate { .. }))
+            || is_helper_user_canceled(request, &error)
+        {
             return;
         }
         if is_suppressed_transient_probe_error(request, &error, is_connect_refresh) {
@@ -1387,14 +1405,21 @@ impl UiState {
             }
             AppCommandOutput::MihomoUpdated { version } => {
                 self.mihomo_version = Some(version);
+                self.update_checks.remove(&UpdateTarget::Mihomo);
             }
-            AppCommandOutput::AppUpdateStatus(status) => {
-                self.app_update = Some(status);
+            AppCommandOutput::UpdateChecked(status) => {
+                if let AppCommand::CheckUpdate { target } = request {
+                    if *target == UpdateTarget::Mihomo {
+                        self.mihomo_version =
+                            status.as_ref().and_then(|s| s.current_version.clone());
+                    }
+                    self.update_checks.insert(*target, status);
+                }
             }
             AppCommandOutput::ApplicationUpdated { version, .. } => {
                 // 更新已就位：清掉检查快照，UI 改显示“重启生效”状态。
                 self.app_update_installed = Some(version);
-                self.app_update = None;
+                self.update_checks.remove(&UpdateTarget::App);
             }
             AppCommandOutput::Profiles { profiles, selected } => {
                 self.profiles = profiles;
@@ -1581,7 +1606,7 @@ impl UiState {
                         self.tap_status.binary_path = Some(path);
                     }
                 }
-                self.tap_core_update = Some(result);
+                self.update_checks.remove(&UpdateTarget::Tap);
             }
             TapCommandOutput::NavigateMitm => {}
         }
@@ -1880,6 +1905,16 @@ pub(crate) fn is_helper_user_canceled(request: &UiRequest, error: &AppError) -> 
     lower.contains("canceled") || lower.contains("cancelled") || lower.contains("-128")
 }
 
+impl UpdateTarget {
+    pub(crate) fn check_key(self) -> &'static str {
+        match self {
+            Self::App => "app_update",
+            Self::Mihomo => "mihomo_check",
+            Self::Tap => "tap_check",
+        }
+    }
+}
+
 fn request_key(request: &UiRequest) -> &'static str {
     match request {
         UiRequest::Optimization(crate::optimization::Command::GetState) => "optimization_state",
@@ -1900,10 +1935,11 @@ fn request_key(request: &UiRequest) -> &'static str {
             | AppCommand::ClearMcpAuditLog
             | AppCommand::ResolveMcpAuthRequest { .. },
         ) => "mcp_write",
-        UiRequest::Profile(AppCommand::CheckAppUpdate) => "app_update",
-        UiRequest::Profile(AppCommand::UpdateApplication | AppCommand::RestartApplication) => {
-            "app_update_write"
-        }
+        UiRequest::Profile(AppCommand::CheckUpdate { target }) => target.check_key(),
+        UiRequest::Profile(AppCommand::UpdateMihomo { .. }) => "mihomo_write",
+        UiRequest::Profile(
+            AppCommand::UpdateApplication { .. } | AppCommand::RestartApplication,
+        ) => "app_update_write",
         UiRequest::Profile(AppCommand::QuitApplication) => "application_lifecycle_write",
         UiRequest::Profile(AppCommand::InstallHelper | AppCommand::UninstallHelper) => {
             "helper_write"
@@ -1917,8 +1953,7 @@ fn request_key(request: &UiRequest) -> &'static str {
             | AppCommand::ImportApplicationSettings { .. }
             | AppCommand::ResetApplicationSettingsScope { .. }
             | AppCommand::ExportDiagnostics { .. }
-            | AppCommand::UpdateGeoData { .. }
-            | AppCommand::UpdateMihomo,
+            | AppCommand::UpdateGeoData { .. },
         ) => "application_settings_write",
         UiRequest::Profile(AppCommand::PreviewApplicationSettingsImport { .. }) => {
             "settings_import_preview"
@@ -1986,7 +2021,7 @@ fn request_key(request: &UiRequest) -> &'static str {
         UiRequest::Tap(TapCommand::ClearLogs) => "tap_clear_logs",
         UiRequest::Tap(TapCommand::GetRules) => "tap_rules",
         UiRequest::Tap(TapCommand::UpdateRules { .. }) => "tap_rules_write",
-        UiRequest::Tap(TapCommand::UpdateCore) => "tap_core_update",
+        UiRequest::Tap(TapCommand::UpdateCore { .. }) => "tap_core_update_write",
         UiRequest::Tap(_) => "tap_write",
     }
 }
@@ -2359,11 +2394,18 @@ mod tests {
     #[test]
     fn app_update_actions_map_to_typed_commands_and_update_state() {
         assert_eq!(
-            UiAction::CheckAppUpdate.requests(),
-            [UiRequest::Profile(AppCommand::CheckAppUpdate)]
+            UiAction::CheckUpdate(UpdateTarget::App).requests(),
+            [UiRequest::Profile(AppCommand::CheckUpdate {
+                target: UpdateTarget::App
+            })]
         );
-        assert!(!is_write_request(&UiAction::CheckAppUpdate.requests()[0]));
-        for action in [UiAction::UpdateApplication, UiAction::RestartApplication] {
+        assert!(!is_write_request(
+            &UiAction::CheckUpdate(UpdateTarget::App).requests()[0]
+        ));
+        for action in [
+            UiAction::UpdateApplication("0.2.0".into()),
+            UiAction::RestartApplication,
+        ] {
             let requests = action.requests();
             assert_eq!(requests.len(), 1);
             assert_eq!(request_key(&requests[0]), "app_update_write");
@@ -2372,20 +2414,28 @@ mod tests {
 
         let mut state = UiState::default();
         state.apply_profile(
-            &AppCommand::CheckAppUpdate,
+            &AppCommand::CheckUpdate { target: UpdateTarget::App },
             AppCommandResult {
-                output: AppCommandOutput::AppUpdateStatus(AppUpdateStatus {
+                output: AppCommandOutput::UpdateChecked(Some(AppUpdateStatus {
+                    release_notes: None,
                     current_version: Some("0.1.0".into()),
                     latest_version: "0.2.0".into(),
                     update_available: true,
                     asset_url: "https://github.com/zzzgydi/verge/releases/download/v0.2.0/Verge-macos-arm64.zip".into(),
-                }),
+                })),
                 summary: "checked".into(),
             },
         );
-        assert!(state.app_update.as_ref().unwrap().update_available);
+        assert!(
+            state.update_checks[&UpdateTarget::App]
+                .as_ref()
+                .unwrap()
+                .update_available
+        );
         state.apply_profile(
-            &AppCommand::UpdateApplication,
+            &AppCommand::UpdateApplication {
+                version: "0.2.0".into(),
+            },
             AppCommandResult {
                 output: AppCommandOutput::ApplicationUpdated {
                     version: "0.2.0".into(),
@@ -2395,7 +2445,7 @@ mod tests {
             },
         );
         assert_eq!(state.app_update_installed.as_deref(), Some("0.2.0"));
-        assert!(state.app_update.is_none());
+        assert!(!state.update_checks.contains_key(&UpdateTarget::App));
     }
 
     #[test]
@@ -3199,8 +3249,10 @@ mod tests {
             [UiRequest::Tap(TapCommand::SetPaused { paused: true })]
         );
         assert_eq!(
-            UiAction::UpdateTapCore.requests(),
-            [UiRequest::Tap(TapCommand::UpdateCore)]
+            UiAction::UpdateTapCore("0.2.0".into()).requests(),
+            [UiRequest::Tap(TapCommand::UpdateCore {
+                version: "0.2.0".into()
+            })]
         );
 
         let mut state = UiState::default();

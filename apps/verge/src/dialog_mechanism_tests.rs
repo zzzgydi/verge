@@ -5855,6 +5855,7 @@ fn settings_s1_full_bleed_rail_search_narrow_and_corner_mask(cx: &mut TestAppCon
         "settings-category-settings.group.automation",
         "settings-category-settings.group.mcp",
         "settings-category-settings.group.mitm",
+        "settings-category-settings.group.core",
         "settings-category-settings.group.system",
         "settings-category-settings.group.about",
     ];
@@ -5954,9 +5955,39 @@ fn settings_s1_full_bleed_rail_search_narrow_and_corner_mask(cx: &mut TestAppCon
         cx.read_entity(&view, |v, _| v.settings_category),
         SettingsCategory::About
     );
-    assert!(cx.debug_bounds("settings-core").is_some());
     assert!(cx.debug_bounds("settings-app-update").is_some());
+    assert!(cx.debug_bounds("settings-core").is_none());
+    assert!(cx.debug_bounds("settings-tap-update").is_none());
     assert!(cx.debug_bounds("settings-network").is_none());
+
+    // Core category hosts Mihomo and Verge Tap groups immediately before System.
+    let core_tab = cx
+        .debug_bounds("settings-category-settings.group.core")
+        .unwrap();
+    cx.simulate_click(core_tab.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.settings_category),
+        SettingsCategory::Core
+    );
+    assert!(cx.debug_bounds("settings-core").is_some());
+    assert!(cx.debug_bounds("settings-tap-update").is_some());
+    assert!(cx.debug_bounds("settings-app-update").is_none());
+    assert!(cx.debug_bounds("settings-network").is_none());
+
+    // Searching across categories finds Core sections with their category badge.
+    cx.update(|window, cx| {
+        let input = view.read(cx).settings_search.clone();
+        input.update(cx, |state, cx| state.set_value("Mihomo", window, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-core").is_some());
+    assert!(cx.debug_bounds("settings-core-category-badge").is_some());
+    let core_tab = cx
+        .debug_bounds("settings-category-settings.group.core")
+        .unwrap();
+    cx.simulate_click(core_tab.center(), Modifiers::default());
+    cx.run_until_parked();
 
     // 5) Narrow viewport (< 760px content width) collapses rail into horizontal strip.
     cx.simulate_resize(size(px(960.), px(640.)));
@@ -8233,8 +8264,39 @@ fn settings_topbar_github_button_and_updates_homepage_row_render(cx: &mut TestAp
         "Settings -> About must render the Verge GitHub row"
     );
     assert!(
+        cx.debug_bounds("settings-about-mihomo-github").is_none(),
+        "Settings -> About must not render the Mihomo GitHub row"
+    );
+    assert!(
+        cx.debug_bounds("settings-about-tap-github").is_none(),
+        "Settings -> About must not render the Verge Tap GitHub row"
+    );
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.settings_category = crate::pages::settings::SettingsCategory::Core;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("settings-about-mihomo-github").is_some(),
+        "Settings -> Core must render the Mihomo GitHub row"
+    );
+    assert!(
         cx.debug_bounds("settings-about-tap-github").is_some(),
-        "Settings -> About must render the Verge Tap GitHub row"
+        "Settings -> Core must render the Verge Tap GitHub row"
+    );
+    assert!(
+        cx.debug_bounds("settings-core-geo").is_some(),
+        "Settings -> Core must render the Geo data row"
+    );
+    assert!(
+        cx.debug_bounds("settings-tap-version").is_some(),
+        "Settings -> Core must render the Verge Tap version row"
+    );
+    assert!(
+        cx.debug_bounds("settings-about-verge-github").is_none(),
+        "Settings -> Core must not render the Verge GitHub row"
     );
 }
 
@@ -8838,6 +8900,253 @@ fn global_error_overlay_never_shifts_overview_layout_and_startup_probes_do_not_f
         initial_body,
         "floating global error overlay must not displace home-body"
     );
+}
+
+#[gpui_kit::test]
+fn core_checks_only_install_the_reviewed_version_after_explicit_click(cx: &mut TestAppContext) {
+    use crate::{
+        domain::*,
+        pages::settings::SettingsCategory,
+        ui::{Page, UiRequest, UiResponse, UiResponseEnvelope},
+    };
+    use gpui_kit::{Modifiers, px, size};
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder: ViewHolder = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1100.), px(720.)));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = Page::Settings;
+            v.settings_category = SettingsCategory::Core;
+            v.state.application_settings = Some(ApplicationSettingsSnapshot {
+                settings: ApplicationSettings::default(),
+                data_directory: "/tmp/verge-test".into(),
+                app_version: Some("0.1.0".into()),
+                network_scene_status: Default::default(),
+            });
+            v.check_enabled_updates(cx);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert!(rx.try_recv().is_err());
+    let target = UpdateTarget::Mihomo;
+    for (automatic, button) in [
+        (true, None),
+        (false, Some("cancel-update")),
+        (false, Some("install-update")),
+    ] {
+        if automatic {
+            let toggle = cx.debug_bounds("auto-check-mihomo").unwrap();
+            cx.simulate_click(toggle.center(), Modifiers::default());
+            cx.run_until_parked();
+            let save = rx.try_recv().unwrap();
+            let UiRequest::Profile(AppCommand::UpdateApplicationSettings { settings }) =
+                &save.request
+            else {
+                panic!("Checking for updates must be opt-in");
+            };
+            assert!(settings.auto_update_checks.mihomo);
+            assert!(!settings.auto_update_checks.app && !settings.auto_update_checks.tap);
+            let read = rx.try_recv().unwrap();
+            assert_eq!(
+                read.request,
+                UiRequest::Profile(AppCommand::GetApplicationSettings)
+            );
+            assert!(rx.try_recv().is_err());
+            cx.update(|_, cx| {
+                view.update(cx, |v, cx| {
+                    let mut snapshot = v.state.application_settings.clone().unwrap();
+                    snapshot.settings = settings.clone();
+                    for request in [&save, &read] {
+                        let UiRequest::Profile(command) = &request.request else {
+                            unreachable!()
+                        };
+                        v.state
+                            .apply_response_envelope(UiResponseEnvelope::for_request(
+                                request,
+                                UiResponse::Profile {
+                                    request: command.clone(),
+                                    result: Ok(AppCommandResult {
+                                        output: AppCommandOutput::ApplicationSettings(
+                                            snapshot.clone(),
+                                        ),
+                                        summary: String::new(),
+                                    }),
+                                },
+                            ));
+                    }
+                    v.check_enabled_updates(cx);
+                    v.check_enabled_updates(cx);
+                })
+            });
+        } else {
+            let check = cx.debug_bounds("update-mihomo").unwrap();
+            cx.simulate_click(check.center(), Modifiers::default());
+        }
+        cx.run_until_parked();
+        let request = rx.try_recv().expect("one metadata check");
+        assert_eq!(
+            request.request,
+            UiRequest::Profile(AppCommand::CheckUpdate { target })
+        );
+        assert!(request.context.approval.is_none());
+        assert!(rx.try_recv().is_err());
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                assert_eq!(v.automatic_checks.remove(&target).is_some(), automatic);
+                v.state
+                    .apply_response_envelope(UiResponseEnvelope::for_request(
+                        &request,
+                        UiResponse::Profile {
+                            request: AppCommand::CheckUpdate { target },
+                            result: Ok(AppCommandResult {
+                                output: AppCommandOutput::UpdateChecked(Some(AppUpdateStatus {
+                                    current_version: Some("1.0.0".into()),
+                                    latest_version: "2.0.0".into(),
+                                    update_available: true,
+                                    asset_url: String::new(),
+                                    release_notes: Some("Fixes\n".repeat(100)),
+                                })),
+                                summary: String::new(),
+                            }),
+                        },
+                    ));
+                v.update_check_finished(target, automatic, window, cx);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("update-release-notes").is_some(),
+            !automatic
+        );
+        assert!(rx.try_recv().is_err());
+        if automatic {
+            assert_eq!(cx.update(|window, cx| window.notifications(cx).len()), 1);
+        }
+        if let Some(button) = button {
+            let bounds = cx.debug_bounds(button).unwrap();
+            assert!(bounds.bottom() <= px(720.));
+            cx.simulate_click(bounds.center(), Modifiers::default());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("update-release-notes").is_none());
+            if button == "install-update" {
+                let install = rx.try_recv().unwrap();
+                assert_eq!(
+                    install.request,
+                    UiRequest::Profile(AppCommand::UpdateMihomo {
+                        version: "2.0.0".into()
+                    })
+                );
+                assert!(install.context.approval.is_some());
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn manual_update_feedback_never_inserts_settings_rows(cx: &mut TestAppContext) {
+    use crate::{domain::*, pages::settings::SettingsCategory, ui::Page};
+    use gpui_kit::{Modifiers, px, size};
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (tx, rx) = mpsc::sync_channel(32);
+    let holder: ViewHolder = Default::default();
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainView::new(tx, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = holder.borrow().clone().unwrap();
+    cx.simulate_resize(size(px(1100.), px(900.)));
+    for (target, category, selector) in [
+        (UpdateTarget::App, SettingsCategory::About, "auto-check-app"),
+        (
+            UpdateTarget::Mihomo,
+            SettingsCategory::Core,
+            "auto-check-mihomo",
+        ),
+        (UpdateTarget::Tap, SettingsCategory::Core, "auto-check-tap"),
+    ] {
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.state.page = Page::Settings;
+                v.settings_category = category;
+                v.state.application_settings = Some(ApplicationSettingsSnapshot {
+                    settings: ApplicationSettings::default(),
+                    data_directory: "/tmp/verge-test".into(),
+                    app_version: Some("1.0.0".into()),
+                    network_scene_status: Default::default(),
+                });
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        let before = cx.debug_bounds(selector).unwrap();
+        for release in [None, Some("1.0.0"), Some("2.0.0")] {
+            let newer = release == Some("2.0.0");
+            cx.update(|window, cx| window.clear_notifications(cx));
+            // GPUI retains dismissed notifications through their 200 ms exit.
+            cx.executor().advance_clock(std::time::Duration::from_millis(250));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                view.update(cx, |v, cx| {
+                    v.state.apply_profile(
+                        &AppCommand::CheckUpdate { target },
+                        AppCommandResult {
+                            output: AppCommandOutput::UpdateChecked(release.map(|version| {
+                                AppUpdateStatus {
+                                    current_version: Some("1.0.0".into()),
+                                    latest_version: version.into(),
+                                    update_available: newer,
+                                    asset_url: String::new(),
+                                    release_notes: None,
+                                }
+                            })),
+                            summary: String::new(),
+                        },
+                    );
+                    v.update_check_finished(target, false, window, cx);
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("update-release-notes").is_some(), newer);
+            assert_eq!(
+                cx.update(|w, cx| w.notifications(cx).len()),
+                usize::from(!newer)
+            );
+            if newer {
+                let cancel = cx.debug_bounds("cancel-update").unwrap();
+                cx.simulate_click(cancel.center(), Modifiers::default());
+                cx.run_until_parked();
+            }
+            assert_eq!(
+                cx.debug_bounds(selector),
+                Some(before),
+                "{target:?} {release:?}"
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "Checking or cancelling must not install"
+            );
+        }
+    }
 }
 
 #[gpui_kit::test]

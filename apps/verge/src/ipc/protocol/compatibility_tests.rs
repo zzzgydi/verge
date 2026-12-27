@@ -226,7 +226,7 @@ fn welcome_handles_optional_capabilities_and_unknown_additions() {
         panic!("expected welcome")
     };
     assert_eq!(initial.capabilities, ["future_unknown_capability"]);
-    assert_eq!(PROTOCOL_VERSION, 11);
+    assert_eq!(PROTOCOL_VERSION, 12);
 }
 
 #[test]

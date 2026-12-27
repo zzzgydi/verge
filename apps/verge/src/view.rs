@@ -153,6 +153,8 @@ pub struct MainView {
     pub(crate) kubai_icons: Entity<crate::kubai_icons::KubaiIcons>,
     sidebar_collapsed: bool,
     applied_theme: Option<ThemeMode>,
+    pub(crate) automatic_checks: HashMap<crate::domain::UpdateTarget, u64>,
+    update_check_task: Option<Task<()>>,
     /// 已同步进日志缓冲输入框的值；外部变更（如导入设置）与输入框不一致时回填。
     log_limit_applied: Option<u16>,
     /// 已同步进全局快捷键输入框的值，语义同 `log_limit_applied`。
@@ -463,6 +465,8 @@ impl MainView {
             kubai_icons,
             sidebar_collapsed: false,
             applied_theme: None,
+            automatic_checks: HashMap::new(),
+            update_check_task: None,
             log_limit_applied: None,
             global_hotkey_applied: None,
             placeholders_lang: Some(lang),
@@ -986,6 +990,9 @@ impl MainView {
             *state = SheetState::default();
             cx.notify();
         });
+        self.automatic_checks.clear();
+        self.update_check_task = None;
+        self.state.update_checks.clear();
         self.pending_settings_import = None;
         self.pending_proxy_settings = None;
         self.tailscale_form.pending = None;
@@ -1351,6 +1358,20 @@ impl MainView {
             self.refresh_current_page(cx);
         }
         self.state.end_connect_refresh();
+        self.check_enabled_updates(cx);
+        self.update_check_task = Some(cx.spawn(async move |view, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(24 * 60 * 60))
+                    .await;
+                if view
+                    .update(cx, |view, cx| view.check_enabled_updates(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
     }
 
     /// 用守护进程握手快照填充领域态，让首帧即具备完整流量曲线与已关闭连接历史。
@@ -1370,6 +1391,7 @@ impl MainView {
         self.state.selected_profile = initial.selected_profile;
         self.state.application_settings = Some(initial.application_settings);
         self.state.runtime_settings = initial.runtime_settings;
+        self.state.mihomo_version = initial.mihomo_version;
         if let Some(enabled) = initial.global_script_enabled {
             self.profiles_page.script_enabled.insert(None, enabled);
         }
@@ -1688,6 +1710,7 @@ impl MainView {
                 if matches!(
                     self.settings_category,
                     pages::settings::SettingsCategory::Mitm
+                        | pages::settings::SettingsCategory::Core
                         | pages::settings::SettingsCategory::Mcp
                 ) {
                     self.dispatch(UiAction::RefreshTapStatus, cx);

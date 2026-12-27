@@ -121,6 +121,22 @@ Produces `dist/Verge-windows-x86_64.zip` and `.sha256`.
 
 ---
 
+## Update behavior
+
+Use **Settings → About** for Verge and **Settings → Cores** for Mihomo and
+Verge Tap. Each component has its own automatic check, disabled by default.
+Manual checks open the release notes for a new version or briefly report
+the result without adding a settings row. Enabled background checks run at
+startup and every 24 hours while the GUI is open. Select the notification
+to review a release. Only **Update now** starts downloading.
+If the published version changes before installation, check again to review it.
+
+Mihomo follows the version pinned in `assets/mihomo/manifest.json` on the
+Verge main branch. Verge checks both the archive and executable digests.
+On restart the managed executable takes precedence only if its manifest
+is newer than the bundled one and its digest matches. Explicit
+`VERGE_MIHOMO_BIN` and `VERGE_MIHOMO_MANIFEST` overrides retain precedence.
+
 ## Testing
 
 ```bash

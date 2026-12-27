@@ -446,7 +446,9 @@ impl Backend {
                 .install_tap_ca_cert()
                 .map(|status| TapCommandOutput::Status(Box::new(status))),
             TapCommand::ExportCaCert { destination } => self.export_tap_ca_cert(&destination),
-            TapCommand::UpdateCore => self.update_tap_core().map(TapCommandOutput::CoreUpdate),
+            TapCommand::UpdateCore { version } => self
+                .update_tap_core(&version)
+                .map(TapCommandOutput::CoreUpdate),
         }
     }
 
@@ -800,11 +802,33 @@ impl Backend {
         Ok(self.tap_status())
     }
 
-    pub(super) fn update_tap_core(&mut self) -> Result<TapCoreUpdateResult, AppError> {
+    pub(super) fn update_tap_core(
+        &mut self,
+        version: &str,
+    ) -> Result<TapCoreUpdateResult, AppError> {
         self.reap_tap_if_exited();
         self.tap.require_regular()?;
         let current_status = self.tap_status();
-        match prepare_tap_core_update(&self.config.data_dir, current_status.version.as_deref())? {
+        let outcome = prepare_tap_core_update(
+            &self.config.data_dir,
+            current_status.version.as_deref(),
+            Some(version),
+        )?;
+        self.apply_tap_update(outcome)
+    }
+
+    pub(super) fn apply_tap_update(
+        &mut self,
+        outcome: TapCoreDownloadOutcome,
+    ) -> Result<TapCoreUpdateResult, AppError> {
+        let current_status = self.tap_status();
+        if let Err(error) = self.tap.require_regular() {
+            if let TapCoreDownloadOutcome::Downloaded { staging_dir, .. } = &outcome {
+                let _ = fs::remove_dir_all(staging_dir);
+            }
+            return Err(error);
+        }
+        match outcome {
             TapCoreDownloadOutcome::NoReleasePublished => Ok(TapCoreUpdateResult {
                 status: TapCoreUpdateStatus::NoReleasePublished,
                 installed_version: current_status.version.clone(),

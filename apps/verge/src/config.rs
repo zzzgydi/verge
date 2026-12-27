@@ -3630,6 +3630,11 @@ pub(crate) mod tests {
         assert_eq!(store.get(), &ApplicationSettings::default());
         let settings = ApplicationSettings {
             theme: crate::domain::ThemePreference::Dark,
+            auto_update_checks: crate::domain::AutomaticChecks {
+                app: true,
+                mihomo: false,
+                tap: true,
+            },
             language: "zh-CN".into(),
             log_limit: 1_000,
             launch_at_login: true,

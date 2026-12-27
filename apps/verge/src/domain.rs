@@ -182,11 +182,17 @@ pub enum AppCommand {
     ExportDiagnostics {
         destination: String,
     },
-    UpdateMihomo,
-    /// 检查应用自身更新（GitHub Releases），只读，不写任何系统状态。
-    CheckAppUpdate,
+    UpdateMihomo {
+        version: String,
+    },
+    /// 检查应用或内核更新，只读，不写任何系统状态。
+    CheckUpdate {
+        target: UpdateTarget,
+    },
     /// 下载、校验并替换当前 .app（高风险写入，UI 需确认；重启后生效）。
-    UpdateApplication,
+    UpdateApplication {
+        version: String,
+    },
     /// 退出守护进程并以新安装的 .app 重启（高风险写入，UI 需确认）。
     RestartApplication,
     /// 完整退出应用：守护进程先清理系统状态，再结束 GUI 与托盘。
@@ -420,7 +426,7 @@ pub enum AppCommandOutput {
     MihomoUpdated {
         version: String,
     },
-    AppUpdateStatus(AppUpdateStatus),
+    UpdateChecked(Option<AppUpdateStatus>),
     ApplicationUpdated {
         version: String,
         restart_required: bool,
@@ -528,6 +534,8 @@ pub struct ApplicationSettings {
     pub language: String,
     #[serde(default = "default_log_limit")]
     pub log_limit: u16,
+    #[serde(default)]
+    pub auto_update_checks: AutomaticChecks,
     /// 登录时自动启动（macOS SMAppService 登录项）。
     #[serde(default)]
     pub launch_at_login: bool,
@@ -552,6 +560,7 @@ impl Default for ApplicationSettings {
             theme: ThemePreference::System,
             language: default_language(),
             log_limit: default_log_limit(),
+            auto_update_checks: Default::default(),
             launch_at_login: false,
             global_hotkey: None,
             network_scenes: Vec::new(),
@@ -597,6 +606,7 @@ impl ApplicationSettings {
             SettingsScope::Network => self.system_proxy = defaults.system_proxy,
             SettingsScope::System => {
                 self.log_limit = defaults.log_limit;
+                self.auto_update_checks = AutomaticChecks::default();
                 self.launch_at_login = defaults.launch_at_login;
                 self.global_hotkey = defaults.global_hotkey.clone();
                 self.network_scenes = defaults.network_scenes;
@@ -790,17 +800,53 @@ pub struct ApplicationSettingsSnapshot {
     pub network_scene_status: NetworkSceneStatus,
 }
 
-/// 应用自身更新检查的结果快照。
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateTarget {
+    App,
+    Mihomo,
+    Tap,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutomaticChecks {
+    pub app: bool,
+    pub mihomo: bool,
+    pub tap: bool,
+}
+
+impl AutomaticChecks {
+    pub fn enabled(self, target: UpdateTarget) -> bool {
+        match target {
+            UpdateTarget::App => self.app,
+            UpdateTarget::Mihomo => self.mihomo,
+            UpdateTarget::Tap => self.tap,
+        }
+    }
+
+    pub fn set(&mut self, target: UpdateTarget, enabled: bool) {
+        match target {
+            UpdateTarget::App => self.app = enabled,
+            UpdateTarget::Mihomo => self.mihomo = enabled,
+            UpdateTarget::Tap => self.tap = enabled,
+        }
+    }
+}
+
+/// 应用或内核的只读更新快照。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AppUpdateStatus {
-    /// 当前运行实例版本；非 .app 运行（开发模式）为 None。
+    /// 当前版本，未安装 Verge Tap 或未打包的应用可能没有版本号。
     pub current_version: Option<String>,
-    /// GitHub Releases 最新正式版版本。
+    /// 当前平台可用的发布版本。
     pub latest_version: String,
-    /// 最新版是否比当前版本新（无当前版本时恒为 false，禁止盲目更新）。
+    /// 是否有可安装的新版本。
     pub update_available: bool,
-    /// 发布资产下载地址（`Verge-macos-arm64.zip`，见 application::app_update 注释）。
+    /// 对应平台的发布资产地址。
     pub asset_url: String,
+    #[serde(default)]
+    pub release_notes: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1202,7 +1248,7 @@ impl AppCommand {
             | Self::RevealRuntimeConfig
             | Self::AuditRuntimeConfig
             | Self::GetRecentLogs { .. }
-            | Self::CheckAppUpdate
+            | Self::CheckUpdate { .. }
             | Self::GetMcpSnapshot
             | Self::GetNetworkTestCache => CommandRisk::ReadOnly,
             Self::MoveProfile { .. }
@@ -1243,9 +1289,9 @@ impl AppCommand {
             Self::UpdateCoreNetworkSettings { .. }
             | Self::UpdateSystemProxySettings { .. }
             | Self::UpdateGeoData { .. }
-            | Self::UpdateMihomo
+            | Self::UpdateMihomo { .. }
             | Self::InstallHelper
-            | Self::UpdateApplication
+            | Self::UpdateApplication { .. }
             | Self::RestartApplication => CommandRisk::PrivilegedWrite,
             Self::QuitApplication | Self::UninstallHelper | Self::DeleteProfile { .. } => {
                 CommandRisk::Destructive
@@ -1322,9 +1368,18 @@ mod tests {
         );
         assert_eq!(AppCommand::UninstallHelper.risk(), CommandRisk::Destructive);
         // 应用自身更新：检查只读，替换与重启是高权限写入（UI 确认 + CommandBus 授权）。
-        assert_eq!(AppCommand::CheckAppUpdate.risk(), CommandRisk::ReadOnly);
         assert_eq!(
-            AppCommand::UpdateApplication.risk(),
+            AppCommand::CheckUpdate {
+                target: UpdateTarget::App
+            }
+            .risk(),
+            CommandRisk::ReadOnly
+        );
+        assert_eq!(
+            AppCommand::UpdateApplication {
+                version: "2.0.0".into()
+            }
+            .risk(),
             CommandRisk::PrivilegedWrite
         );
         assert_eq!(

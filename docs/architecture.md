@@ -132,4 +132,4 @@ Manage device permissions with [Tailscale Grants](https://tailscale.com/docs/fea
 | `⌘6` | **Test** | Local physical network info, Direct vs. Proxy IPv4/IPv6 & site probes, Route Probe |
 | `⌘7` | **MitM** | Live Flows (HTTP/HTTPS/SSE/WS), animated Routing canvas, Rewrite & Breakpoint Rules |
 | `⌘8` | **Logs** | Decoupled Mihomo and MitM log streams with dynamic level filtering |
-| `⌘9` / `⌘,` | **Settings** | General, Network, Tailscale, Automation, MCP, MitM, System, and About |
+| `⌘9` / `⌘,` | **Settings** | General, Network, Tailscale, Automation, MCP, MitM, Cores, System, and About |

@@ -39,37 +39,6 @@ impl MainView {
         });
     }
 
-    /// 应用更新的确认弹窗（替换当前 .app，重启后生效；失败自动还原现有安装）。
-    pub fn confirm_update_application(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let lang = self.lang();
-        let view = cx.entity();
-        let latest = self
-            .state
-            .app_update
-            .as_ref()
-            .map(|status| status.latest_version.clone())
-            .unwrap_or_default();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let view = view.clone();
-            alert
-                .confirm()
-                .title(i18n::fmt_update_app_title(lang, &latest))
-                .description(tr(lang, "dialog.update_app.desc"))
-                .button_props(
-                    DialogButtonProps::default()
-                        .ok_text(tr(lang, "settings.app.update.download"))
-                        .cancel_text(tr(lang, "common.cancel"))
-                        .show_cancel(true),
-                )
-                .on_ok(move |_, _, cx| {
-                    view.update(cx, |this, cx| {
-                        this.dispatch_confirmed(UiAction::UpdateApplication, cx);
-                    });
-                    true
-                })
-        });
-    }
-
     /// 重启应用的确认弹窗（守护进程与 GUI 都退出，新实例接管）。
     pub fn confirm_restart_application(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let lang = self.lang();

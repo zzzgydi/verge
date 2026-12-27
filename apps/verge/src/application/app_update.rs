@@ -114,6 +114,7 @@ impl fmt::Display for SemanticVersion {
 pub struct AppUpdateRelease {
     pub version: SemanticVersion,
     pub tag: String,
+    pub release_notes: Option<String>,
     pub asset_url: String,
     pub sha256_url: String,
 }
@@ -121,6 +122,7 @@ pub struct AppUpdateRelease {
 #[derive(Deserialize)]
 struct ReleaseJson {
     tag_name: String,
+    body: Option<String>,
     #[serde(default)]
     draft: bool,
     #[serde(default)]
@@ -164,6 +166,7 @@ pub fn parse_latest_release(json: &[u8]) -> Result<AppUpdateRelease, AppError> {
     Ok(AppUpdateRelease {
         version,
         tag,
+        release_notes: release.body.clone().filter(|text| !text.trim().is_empty()),
         asset_url: asset.browser_download_url.clone(),
         sha256_url: sha256.browser_download_url.clone(),
     })
@@ -204,14 +207,27 @@ pub fn check_app_update<F: ArtifactFetcher>(
     fetcher: &mut F,
     current_version: Option<&str>,
 ) -> Result<AppUpdateStatus, AppError> {
-    let release = parse_latest_release(&fetcher.fetch(APP_RELEASE_API_URL)?)?;
+    check_published_release(fetcher, current_version)?
+        .ok_or_else(|| AppError::new(ErrorCode::NotFound, "No public Verge release is available"))
+}
+
+pub(crate) fn check_published_release<F: ArtifactFetcher>(
+    fetcher: &mut F,
+    current_version: Option<&str>,
+) -> Result<Option<AppUpdateStatus>, AppError> {
+    let bytes = match fetcher.fetch(APP_RELEASE_API_URL) {
+        Err(error) if error.code == ErrorCode::NotFound => return Ok(None),
+        result => result?,
+    };
+    let release = parse_latest_release(&bytes)?;
     let current = current_version.map(SemanticVersion::parse).transpose()?;
-    Ok(AppUpdateStatus {
+    Ok(Some(AppUpdateStatus {
         current_version: current.map(|version| version.to_string()),
         update_available: current.is_some_and(|current| release.version > current),
         latest_version: release.version.to_string(),
         asset_url: release.asset_url,
-    })
+        release_notes: release.release_notes,
+    }))
 }
 
 /// bundle 文件操作抽象：解压 zip、整树拷贝、整树删除。生产实现走
@@ -374,6 +390,7 @@ pub fn stage_application_update<F, A, S>(
     signer: &mut S,
     current_bundle: &Path,
     staging_dir: &Path,
+    expected_version: Option<&str>,
 ) -> Result<StagedAppUpdate, AppError>
 where
     F: ArtifactFetcher,
@@ -382,6 +399,12 @@ where
 {
     let current_version = SemanticVersion::parse(&bundle_short_version(current_bundle)?)?;
     let release = parse_latest_release(&fetcher.fetch(APP_RELEASE_API_URL)?)?;
+    if expected_version.is_some_and(|version| version != release.version.to_string()) {
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "Release changed. Check for updates again.",
+        ));
+    }
     if release.version <= current_version {
         return Err(AppError::new(
             ErrorCode::Conflict,
@@ -483,7 +506,8 @@ where
     S: CodeSignVerifier,
     R: CommandRunner,
 {
-    let staged = stage_application_update(fetcher, archiver, signer, current_bundle, staging_dir)?;
+    let staged =
+        stage_application_update(fetcher, archiver, signer, current_bundle, staging_dir, None)?;
     install_staged_application_update(archiver, runner, current_bundle, staging_dir, &staged, uid)
 }
 
@@ -666,6 +690,7 @@ mod tests {
     fn release_json(tag: &str, draft: bool, prerelease: bool) -> Vec<u8> {
         serde_json::json!({
             "tag_name": tag,
+            "body": "Improvements and fixes",
             "draft": draft,
             "prerelease": prerelease,
             "assets": [
@@ -796,6 +821,27 @@ mod tests {
     }
 
     #[test]
+    fn unpublished_release_is_distinct_from_a_network_error() {
+        let mut fetcher = FakeArtifactFetcher {
+            responses: VecDeque::from([
+                Err(AppError::new(ErrorCode::NotFound, "no release")),
+                Err(AppError::new(ErrorCode::RequestTimeout, "offline")),
+            ]),
+            requested_urls: Vec::new(),
+        };
+        assert_eq!(
+            check_published_release(&mut fetcher, Some("0.1.0")).unwrap(),
+            None
+        );
+        assert_eq!(
+            check_published_release(&mut fetcher, Some("0.1.0"))
+                .unwrap_err()
+                .code,
+            ErrorCode::RequestTimeout
+        );
+    }
+
+    #[test]
     fn check_app_update_compares_versions() {
         let mut fetcher = FakeArtifactFetcher {
             responses: VecDeque::from([Ok(release_json("v0.2.0", false, false))]),
@@ -805,6 +851,10 @@ mod tests {
         assert_eq!(status.current_version.as_deref(), Some("0.1.0"));
         assert_eq!(status.latest_version, "0.2.0");
         assert!(status.update_available);
+        assert_eq!(
+            status.release_notes.as_deref(),
+            Some("Improvements and fixes")
+        );
         assert_eq!(fetcher.requested_urls, [APP_RELEASE_API_URL]);
 
         let mut fetcher = FakeArtifactFetcher {
@@ -969,6 +1019,21 @@ mod tests {
             runner: FakeRunner::default(),
             _dir: dir,
         }
+    }
+
+    #[test]
+    fn changed_release_requires_a_new_confirmation_before_download() {
+        let mut fixture = update_fixture("release-changed");
+        let result = stage_application_update(
+            &mut fixture.fetcher,
+            &mut fixture.archiver,
+            &mut fixture.signer,
+            &fixture.current_bundle,
+            &fixture.staging,
+            Some("0.1.1"),
+        );
+        assert!(matches!(result, Err(error) if error.code == ErrorCode::Conflict));
+        assert_eq!(fixture.fetcher.requested_urls, [APP_RELEASE_API_URL]);
     }
 
     #[test]
