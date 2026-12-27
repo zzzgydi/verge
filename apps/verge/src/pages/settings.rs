@@ -1,4 +1,5 @@
 mod about;
+mod accent;
 mod actions;
 mod automation;
 mod components;
@@ -198,7 +199,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
 
     let sections: Vec<SettingsSection> = if search_active {
         let mut all = Vec::with_capacity(14);
-        all.push(build_general_section(view, &settings, dev, lang, cx));
+        all.push(build_general_section(view, &settings, dev, lang, window, cx));
         all.push(network::render(view, cx));
         all.extend(tailscale::render(view, &search, cx));
         all.extend(automation::render(
@@ -225,7 +226,7 @@ pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) 
     } else {
         match view.settings_category {
             SettingsCategory::General => {
-                vec![build_general_section(view, &settings, dev, lang, cx)]
+                vec![build_general_section(view, &settings, dev, lang, window, cx)]
             }
             SettingsCategory::Network => vec![network::render(view, cx)],
             SettingsCategory::Tailscale => tailscale::render(view, &search, cx),
@@ -644,6 +645,7 @@ fn build_general_section(
     settings: &ApplicationSettings,
     dev: bool,
     lang: Lang,
+    window: &mut Window,
     cx: &mut Context<MainView>,
 ) -> SettingsSection {
     SettingsSection::new()
@@ -689,6 +691,7 @@ fn build_general_section(
                     ),
                 ),
         )
+        .row(accent::build_accent_row(view, settings, lang, window, cx))
         .row(
             field()
                 .label(tr(lang, "settings.language"))

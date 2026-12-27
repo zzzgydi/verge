@@ -170,6 +170,9 @@ controls and Root-owned overlay behavior. Do not duplicate global overlay layers
   in both modes. Edit `assets/branding/app-icon.svg` and regenerate both icon
   sets with `swift scripts/generate-packaging-assets.swift` on macOS with
   `rsvg-convert` installed. Normal builds use the checked-in icons.
+- General offers a single accent with preset swatches, a color picker, HEX input
+  and a reset action. Derive selection, hover, focus and pressed colors for
+  each appearance. Keep the app icon, traffic, routing and health colors fixed.
 - Light and dark themes use the same hierarchy, not identical RGB values.
   Semantic tokens live in `appearance.rs`; do not hard-code colors inside pages.
 - Purple identifies download, blue identifies upload. Labels, samples and paths

@@ -68,7 +68,7 @@ pub fn outbound_kind(
 pub fn outbound_color(kind: ConnectionOutboundKind, cx: &App) -> Hsla {
     let dark = cx.theme().is_dark();
     let hex = match kind {
-        ConnectionOutboundKind::Proxy => return cx.theme().primary,
+        ConnectionOutboundKind::Proxy => return appearance::default_accent_hsla(cx.theme().mode),
         ConnectionOutboundKind::Direct => {
             if dark {
                 0x4ade80

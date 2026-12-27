@@ -250,7 +250,34 @@ fn application_settings_without_tap_defaults_cleanly() {
     });
     let decoded: crate::domain::ApplicationSettings = serde_json::from_value(legacy).unwrap();
     assert_eq!(decoded.tap, crate::domain::TapCaptureConfig::default());
+    assert_eq!(decoded.accent_color, None);
     decoded.validate().unwrap();
+}
+
+#[test]
+fn application_settings_accent_color_round_trips_and_rejects_invalid_hex() {
+    let payload = json!({
+        "theme": "light",
+        "accent_color": "#3B6CB7",
+        "language": "en",
+        "log_limit": 500
+    });
+    let decoded: crate::domain::ApplicationSettings = serde_json::from_value(payload).unwrap();
+    assert_eq!(
+        decoded.accent_color,
+        Some(crate::domain::AccentColor::from_rgb_u32(0x3b6cb7))
+    );
+    decoded.validate().unwrap();
+    let encoded = serde_json::to_value(&decoded).unwrap();
+    assert_eq!(encoded["accent_color"], json!("#3b6cb7"));
+
+    let invalid = json!({
+        "theme": "light",
+        "accent_color": "#123",
+        "language": "en",
+        "log_limit": 500
+    });
+    assert!(serde_json::from_value::<crate::domain::ApplicationSettings>(invalid).is_err());
 }
 
 #[test]

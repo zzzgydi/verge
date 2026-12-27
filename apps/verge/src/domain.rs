@@ -58,7 +58,7 @@ pub use mcp::{
 
 use std::{error::Error, fmt, time::Duration};
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize)]
 #[serde(transparent)]
@@ -524,12 +524,83 @@ pub enum ThemePreference {
     Dark,
 }
 
+/// An opaque sRGB color, serialized as lowercase `#rrggbb`.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct AccentColor(u8, u8, u8);
+
+impl AccentColor {
+    pub const fn from_rgb_u32(rgb: u32) -> Self {
+        Self((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+    }
+
+    pub const fn from_rgb(r: u8, g: u8, b: u8) -> Self {
+        Self(r, g, b)
+    }
+
+    pub const fn rgb_u32(self) -> u32 {
+        u32::from_be_bytes([0, self.0, self.1, self.2])
+    }
+
+    pub const fn to_rgb(self) -> (u8, u8, u8) {
+        (self.0, self.1, self.2)
+    }
+
+    pub fn to_hex(self) -> String {
+        format!("#{:06x}", self.rgb_u32())
+    }
+
+    pub fn to_hex_upper(self) -> String {
+        format!("#{:06X}", self.rgb_u32())
+    }
+
+    /// Parses a normalized 6-digit hex color (`#RRGGBB` or `RRGGBB`, case-insensitive).
+    pub fn parse(raw: &str) -> Result<Self, AppError> {
+        let trimmed = raw.trim();
+        let digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
+        if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "accent color must be a 6-digit hex color like #796295",
+            ));
+        }
+        let value = u32::from_str_radix(digits, 16).map_err(|_| {
+            AppError::new(
+                ErrorCode::InvalidInput,
+                "accent color must be a 6-digit hex color like #796295",
+            )
+        })?;
+        Ok(Self::from_rgb_u32(value))
+    }
+}
+
+impl fmt::Display for AccentColor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#{:06x}", self.rgb_u32())
+    }
+}
+
+impl Serialize for AccentColor {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_hex())
+    }
+}
+
+impl<'de> Deserialize<'de> for AccentColor {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(|error| serde::de::Error::custom(error.message))
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ApplicationSettings {
     #[serde(default)]
     pub system_proxy: Box<SystemProxySettings>,
     #[serde(default)]
     pub theme: ThemePreference,
+    /// 可选自定义主题主色；`None` 时保持品牌默认配色（浅色 `#796295`，深色 `#c9abe6`）。
+    #[serde(default)]
+    pub accent_color: Option<AccentColor>,
     #[serde(default = "default_language")]
     pub language: String,
     #[serde(default = "default_log_limit")]
@@ -558,6 +629,7 @@ impl Default for ApplicationSettings {
         Self {
             system_proxy: Box::default(),
             theme: ThemePreference::System,
+            accent_color: None,
             language: default_language(),
             log_limit: default_log_limit(),
             auto_update_checks: Default::default(),
@@ -601,6 +673,7 @@ impl ApplicationSettings {
         match scope {
             SettingsScope::Appearance => {
                 self.theme = defaults.theme;
+                self.accent_color = defaults.accent_color;
                 self.language = defaults.language;
             }
             SettingsScope::Network => self.system_proxy = defaults.system_proxy,
@@ -757,7 +830,7 @@ fn normalize_hotkey_key(token: &str) -> Option<String> {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SettingsScope {
-    /// 外观:主题、语言。
+    /// 外观:主题、主题色、语言。
     Appearance,
     /// 网络:预留给持久化的网络偏好。
     Network,
@@ -1466,15 +1539,88 @@ mod tests {
     }
 
     #[test]
+    fn accent_color_storage_is_compact_for_ipc_messages() {
+        assert_eq!(std::mem::size_of::<AccentColor>(), 3);
+        assert_eq!(std::mem::size_of::<Option<AccentColor>>(), 4);
+    }
+
+    #[test]
+    fn accent_color_parse_and_serde_normalize_six_digit_hex_and_reject_invalid() {
+        let parsed = AccentColor::parse("  #3B6cB7 ").unwrap();
+        assert_eq!(parsed.rgb_u32(), 0x3b6cb7);
+        assert_eq!(parsed.to_rgb(), (0x3b, 0x6c, 0xb7));
+        assert_eq!(parsed.to_hex(), "#3b6cb7");
+        assert_eq!(parsed.to_hex_upper(), "#3B6CB7");
+        assert_eq!(parsed.to_string(), "#3b6cb7");
+        assert_eq!(AccentColor::parse("3b6cb7").unwrap(), parsed);
+
+        let black = AccentColor::parse("#000000").unwrap();
+        assert_eq!(black.rgb_u32(), 0x000000);
+        assert_eq!(black.to_hex(), "#000000");
+
+        let encoded = serde_json::to_string(&parsed).unwrap();
+        assert_eq!(encoded, "\"#3b6cb7\"");
+        assert_eq!(serde_json::from_str::<AccentColor>(&encoded).unwrap(), parsed);
+        assert_eq!(
+            serde_json::from_str::<AccentColor>("\"3B6CB7\"").unwrap(),
+            parsed
+        );
+
+        for invalid in [
+            "",
+            "#",
+            "#fff",
+            "fff",
+            "#12345",
+            "#1234567",
+            "#12345678",
+            "#gggggg",
+            "+123456",
+            "red",
+        ] {
+            assert_eq!(
+                AccentColor::parse(invalid).unwrap_err().code,
+                ErrorCode::InvalidInput,
+                "invalid accent {invalid:?}"
+            );
+            assert!(
+                serde_json::from_str::<AccentColor>(&serde_json::to_string(invalid).unwrap()).is_err(),
+                "serde should reject {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_application_settings_without_accent_color_defaults_to_none() {
+        let legacy = serde_json::json!({
+            "theme": "dark",
+            "language": "zh-CN",
+            "log_limit": 500
+        });
+        let decoded: ApplicationSettings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.accent_color, None);
+        decoded.validate().unwrap();
+    }
+
+    #[test]
     fn settings_scope_reset_only_touches_its_own_fields() {
+        let custom_accent = AccentColor::from_rgb_u32(0x3b6cb7);
         let mut settings = ApplicationSettings {
             theme: ThemePreference::Dark,
+            accent_color: Some(custom_accent),
             language: "zh-CN".into(),
             log_limit: 1_000,
             ..ApplicationSettings::default()
         };
+        settings.reset_scope(SettingsScope::Network);
+        assert_eq!(settings.accent_color, Some(custom_accent));
+        settings.reset_scope(SettingsScope::System);
+        assert_eq!(settings.accent_color, Some(custom_accent));
+
+        settings.log_limit = 1_000;
         settings.reset_scope(SettingsScope::Appearance);
         assert_eq!(settings.theme, ThemePreference::System);
+        assert_eq!(settings.accent_color, None);
         assert_eq!(settings.language, "en");
         assert_eq!(settings.log_limit, 1_000);
 
