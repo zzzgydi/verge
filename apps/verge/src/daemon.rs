@@ -5290,7 +5290,7 @@ fn generate_secret() -> Result<String, AppError> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-fn sidecar_target() -> Result<&'static str, AppError> {
+pub(crate) fn sidecar_target() -> Result<&'static str, AppError> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         Ok("aarch64-apple-darwin")

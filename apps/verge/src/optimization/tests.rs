@@ -898,41 +898,70 @@ fn configuration_or_network_change_during_confirmation_prevents_write() {
     assert!(state.lock().unwrap().writes.is_empty());
 }
 
-#[test]
-#[ignore = "requires MIHOMO_BIN pointing to the pinned sidecar"]
-fn optimization_failed_probe_restores_selection_on_pinned_mihomo() {
+fn pinned_mihomo_controller_yaml(
+    use_unix_socket: bool,
+    socket: &std::path::Path,
+    controller: std::net::SocketAddr,
+    secret: &str,
+) -> String {
+    if use_unix_socket {
+        format!("external-controller-unix: {}\n", socket.display())
+    } else {
+        format!("external-controller: {controller}\nsecret: {secret}\n")
+    }
+}
+
+fn start_pinned_mihomo_fixture(
+    active_probes: bool,
+    body_yaml: impl FnOnce(u16) -> String,
+) -> (Scratch, Context, crate::mihomo::CoreSupervisor) {
     use crate::mihomo::{CoreSupervisor, MihomoConfig, SidecarManifest};
+
     let binary = std::path::PathBuf::from(std::env::var_os("MIHOMO_BIN").expect("MIHOMO_BIN"));
     SidecarManifest::load(
         &std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../assets/mihomo/manifest.json"),
     )
     .unwrap()
-    .target("aarch64-apple-darwin")
+    .target(crate::daemon::sidecar_target().unwrap())
     .unwrap()
     .verify_executable(&binary)
     .unwrap();
+
     let directory = Scratch::new();
     let mut context = directory.context();
-    context.active_probes = true;
-    context.socket = directory.0.join("core.sock");
-    let controller = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let dead_port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    context.active_probes = active_probes;
+
+    let controller_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let controller = controller_listener.local_addr().unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop((controller_listener, dead_listener));
+
+    let secret = "isolated-contract-secret";
+    #[cfg(unix)]
+    {
+        context.socket = directory.0.join("core.sock");
+    }
+    #[cfg(not(unix))]
+    {
+        context.controller = Some((controller, secret.into()));
+    }
+
     let config_path = directory.0.join("test.yaml");
-    std::fs::write(&config_path, format!("external-controller-unix: {}\nmode: rule\nlog-level: silent\ndns:\n  enable: false\nproxies:\n- {{name: a, type: http, server: 127.0.0.1, port: {dead_port}}}\n- {{name: b, type: http, server: 127.0.0.1, port: {dead_port}}}\nproxy-groups:\n- name: group\n  type: select\n  proxies: [a, b]\nrules: ['MATCH,group']\n", context.socket.display())).unwrap();
+    let config_yaml = format!(
+        "{}{}",
+        pinned_mihomo_controller_yaml(cfg!(unix), &context.socket, controller, secret),
+        body_yaml(dead_port),
+    );
+    std::fs::write(&config_path, config_yaml).unwrap();
+
     let mut core = CoreSupervisor::new(
         MihomoConfig {
             binary,
             working_dir: directory.0.clone(),
             controller,
-            secret: "isolated-contract-secret".into(),
+            secret: secret.into(),
             max_restarts: 0,
             restart_backoff: Duration::from_millis(20),
             stop_timeout: Duration::from_secs(2),
@@ -941,6 +970,7 @@ fn optimization_failed_probe_restores_selection_on_pinned_mihomo() {
         config_path,
     )
     .unwrap();
+    #[cfg(unix)]
     core.set_internal_socket(context.socket.clone());
     core.start().unwrap();
     let ready = Instant::now() + Duration::from_secs(5);
@@ -948,6 +978,49 @@ fn optimization_failed_probe_restores_selection_on_pinned_mihomo() {
         assert!(Instant::now() < ready, "{:?}", core.logs());
         std::thread::sleep(Duration::from_millis(20));
     }
+    (directory, context, core)
+}
+
+#[test]
+fn pinned_mihomo_fixture_uses_current_target_and_platform_controller_yaml() {
+    use crate::mihomo::SidecarManifest;
+
+    let manifest = SidecarManifest::load(
+        &std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/mihomo/manifest.json"),
+    )
+    .unwrap();
+    assert!(
+        manifest.target(crate::daemon::sidecar_target().unwrap()).is_ok(),
+        "manifest must contain current build target {}",
+        crate::daemon::sidecar_target().unwrap()
+    );
+
+    let socket = std::path::Path::new("/tmp/verge-core.sock");
+    let addr: std::net::SocketAddr = "127.0.0.1:19090".parse().unwrap();
+    let unix_yaml = pinned_mihomo_controller_yaml(true, socket, addr, "test-secret");
+    assert_eq!(
+        unix_yaml,
+        "external-controller-unix: /tmp/verge-core.sock\n"
+    );
+    assert!(!unix_yaml.contains("external-controller:"));
+
+    let tcp_yaml = pinned_mihomo_controller_yaml(false, socket, addr, "test-secret");
+    assert_eq!(
+        tcp_yaml,
+        "external-controller: 127.0.0.1:19090\nsecret: test-secret\n"
+    );
+    assert!(!tcp_yaml.contains("external-controller-unix:"));
+}
+
+#[test]
+#[ignore = "requires MIHOMO_BIN pointing to the pinned sidecar"]
+fn optimization_failed_probe_restores_selection_on_pinned_mihomo() {
+    let (_directory, context, mut core) = start_pinned_mihomo_fixture(true, |dead_port| {
+        format!(
+            "mode: rule\nlog-level: silent\ndns:\n  enable: false\nproxies:\n- {{name: a, type: http, server: 127.0.0.1, port: {dead_port}}}\n- {{name: b, type: http, server: 127.0.0.1, port: {dead_port}}}\nproxy-groups:\n- name: group\n  type: select\n  proxies: [a, b]\nrules: ['MATCH,group']\n"
+        )
+    });
     let mut client = context.client().unwrap();
     let snapshot = client.proxy_groups().unwrap();
     let mut pending = pending();
@@ -970,52 +1043,11 @@ fn optimization_failed_probe_restores_selection_on_pinned_mihomo() {
 #[test]
 #[ignore = "requires MIHOMO_BIN pointing to the pinned sidecar"]
 fn optimization_default_check_does_not_probe_or_change_fallback() {
-    use crate::mihomo::{CoreSupervisor, MihomoConfig, SidecarManifest};
-    let binary = std::path::PathBuf::from(std::env::var_os("MIHOMO_BIN").expect("MIHOMO_BIN"));
-    SidecarManifest::load(
-        &std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../assets/mihomo/manifest.json"),
-    )
-    .unwrap()
-    .target("aarch64-apple-darwin")
-    .unwrap()
-    .verify_executable(&binary)
-    .unwrap();
-    let directory = Scratch::new();
-    let mut context = directory.context();
-    context.socket = directory.0.join("core.sock");
-    let controller = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let dead_port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let config_path = directory.0.join("test.yaml");
-    std::fs::write(&config_path, format!("external-controller-unix: {}\nmode: rule\nlog-level: silent\ndns:\n  enable: false\nproxies:\n- {{name: a, type: http, server: 127.0.0.1, port: {dead_port}}}\n- {{name: b, type: http, server: 127.0.0.1, port: {dead_port}}}\nproxy-groups:\n- name: AutoFallback\n  type: fallback\n  proxies: [a, b]\n  url: https://www.gstatic.com/generate_204\n  interval: 0\n  lazy: true\nrules: ['MATCH,AutoFallback']\n", context.socket.display())).unwrap();
-    let mut core = CoreSupervisor::new(
-        MihomoConfig {
-            binary,
-            working_dir: directory.0.clone(),
-            controller,
-            secret: "isolated-contract-secret".into(),
-            max_restarts: 0,
-            restart_backoff: Duration::from_millis(20),
-            stop_timeout: Duration::from_secs(2),
-            log_capacity: 20,
-        },
-        config_path,
-    )
-    .unwrap();
-    core.set_internal_socket(context.socket.clone());
-    core.start().unwrap();
-    let ready = Instant::now() + Duration::from_secs(5);
-    while core.health(Duration::from_millis(100)).is_err() {
-        assert!(Instant::now() < ready, "{:?}", core.logs());
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let (_directory, mut context, mut core) = start_pinned_mihomo_fixture(false, |dead_port| {
+        format!(
+            "mode: rule\nlog-level: silent\ndns:\n  enable: false\nproxies:\n- {{name: a, type: http, server: 127.0.0.1, port: {dead_port}}}\n- {{name: b, type: http, server: 127.0.0.1, port: {dead_port}}}\nproxy-groups:\n- name: AutoFallback\n  type: fallback\n  proxies: [a, b]\n  url: https://www.gstatic.com/generate_204\n  interval: 0\n  lazy: true\nrules: ['MATCH,AutoFallback']\n"
+        )
+    });
 
     let mut client = context.client().unwrap();
     let before = client.proxy_groups().unwrap();
