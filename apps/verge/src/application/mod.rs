@@ -964,11 +964,22 @@ impl CoreControl for SupervisorControl<'_> {
 
     fn health(&mut self) -> Result<(), AppError> {
         let deadline = Instant::now() + self.health_timeout;
+        let mut consecutive_conflicts = 0_u32;
         loop {
             match self.supervisor.health(Duration::from_millis(250)) {
                 Ok(_) => return Ok(()),
                 Err(error) if Instant::now() >= deadline => return Err(error),
-                Err(_) => thread::sleep(Duration::from_millis(50)),
+                Err(error) if error.code == ErrorCode::Conflict => {
+                    consecutive_conflicts += 1;
+                    if consecutive_conflicts >= 4 {
+                        return Err(error);
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(_) => {
+                    consecutive_conflicts = 0;
+                    thread::sleep(Duration::from_millis(50));
+                }
             }
         }
     }

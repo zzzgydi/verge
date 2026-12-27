@@ -1760,5 +1760,9 @@
   "network.log_level.desc.warning": "Logs errors along with timeouts, fallbacks, and warnings",
   "rules.route_probe": "Route Probe",
   "test.ip_provider.menu.subtitle": "Switch exit IP lookup provider",
-  "test.ip_provider.short_label": "IP Source"
+  "test.ip_provider.short_label": "IP Source",
+  "proxy.port_conflict_process": "Proxy port {port} is already in use by {process} (PID {pid}). Close the occupying program or change the proxy port in Settings → Network.",
+  "proxy.port_conflict_pid": "Proxy port {port} is already in use by another program (PID {pid}). Close the occupying program or change the proxy port in Settings → Network.",
+  "proxy.port_conflict_unknown": "Proxy port {port} is already in use by another program. Close the occupying program or change the proxy port in Settings → Network.",
+  "proxy.port_not_listening": "Current Mihomo core is not listening on proxy port {port} ({endpoint}). Check the profile port or bind-address, or change the proxy port in Settings → Network."
 }

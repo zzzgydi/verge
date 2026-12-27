@@ -6,6 +6,15 @@ impl<C: CoreControl> ConfigCommandHandler<'_, C> {
     pub fn update_network_settings(
         &mut self,
         settings: CoreNetworkSettings,
+        after_apply: impl FnMut(&FileProfileStore) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        self.update_network_settings_with_lang(settings, crate::i18n::Lang::En, after_apply)
+    }
+
+    pub fn update_network_settings_with_lang(
+        &mut self,
+        settings: CoreNetworkSettings,
+        lang: crate::i18n::Lang,
         mut after_apply: impl FnMut(&FileProfileStore) -> Result<(), AppError>,
     ) -> Result<(), AppError> {
         settings.validate()?;
@@ -13,23 +22,24 @@ impl<C: CoreControl> ConfigCommandHandler<'_, C> {
         let selected = self.profiles.selected().cloned();
         if selected.is_some() {
             let current = self.profiles.network_settings()?;
-            let available = |address: SocketAddr| {
-                std::net::TcpListener::bind(address)
-                    .map(|_| ())
-                    .map_err(|_| {
-                        AppError::new(
-                            ErrorCode::Conflict,
-                            format!("监听地址 {address} 不可用，请选择其他端口"),
-                        )
-                    })
-            };
             if settings.mixed_port != current.mixed_port {
-                available(SocketAddr::from(([127, 0, 0, 1], settings.mixed_port)))?;
+                crate::mihomo::check_proxy_port_available(
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    settings.mixed_port,
+                    lang,
+                )?;
             }
             let next = &settings.external_controller;
             let old = &current.external_controller;
             if next.enabled && (!old.enabled || old.address != next.address) {
-                available(next.address.parse().expect("validated controller address"))?;
+                let address: SocketAddr =
+                    next.address.parse().expect("validated controller address");
+                std::net::TcpListener::bind(address).map_err(|_| {
+                    AppError::new(
+                        ErrorCode::Conflict,
+                        format!("监听地址 {address} 不可用，请选择其他端口"),
+                    )
+                })?;
             }
         }
         self.profiles.set_network_override(Some(settings))?;

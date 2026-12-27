@@ -25,6 +25,8 @@ use crate::domain::{AppError, ErrorCode};
 mod controller;
 mod endpoint;
 pub use endpoint::ControllerEndpoint;
+mod port_guard;
+pub(crate) use port_guard::check_proxy_port_available;
 mod realtime;
 mod sidecar;
 mod tailscale;
@@ -358,6 +360,8 @@ pub struct CoreSupervisor {
     #[cfg(windows)]
     managed_lease: Option<crate::platform::TunLease>,
     state: SupervisorState,
+    last_stopped_pid: Option<u32>,
+    error_lang: crate::i18n::Lang,
     restart_attempts: u32,
     generation: u64,
     events: VecDeque<SupervisorEvent>,
@@ -392,6 +396,8 @@ impl CoreSupervisor {
             #[cfg(windows)]
             managed_lease: None,
             state: SupervisorState::Stopped,
+            last_stopped_pid: None,
+            error_lang: crate::i18n::Lang::En,
             restart_attempts: 0,
             generation: 0,
             events: VecDeque::new(),
@@ -419,6 +425,58 @@ impl CoreSupervisor {
 
     pub fn state(&self) -> &SupervisorState {
         &self.state
+    }
+
+    pub(crate) fn set_error_language(&mut self, lang: crate::i18n::Lang) {
+        self.error_lang = lang;
+    }
+
+    pub(crate) fn running_pid(&self) -> Option<u32> {
+        match self.state {
+            SupervisorState::Running { pid } => Some(pid),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_running_pid(&mut self, pid: u32) {
+        self.state = SupervisorState::Running { pid };
+    }
+
+    fn includes_watchdog_children(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.leased_child
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    pub(crate) fn verify_proxy_port(
+        &self,
+        host: &str,
+        port: u16,
+        lang: crate::i18n::Lang,
+    ) -> Result<(), AppError> {
+        let Some(pid) = self.running_pid() else {
+            return Err(core_error("Mihomo core is not running"));
+        };
+        port_guard::verify_proxy_listener_owned(
+            host,
+            port,
+            pid,
+            self.includes_watchdog_children(),
+            lang,
+        )
+    }
+
+    fn verify_configured_proxy_listener(&self, listener: Option<port_guard::ConfiguredProxyListener>) -> Result<(), AppError> {
+        if let Some(listener) = listener {
+            self.verify_proxy_port(&listener.bind_ip.to_string(), listener.port, self.error_lang)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn tailscale_monitor(&self) -> AuthMonitor {
@@ -510,9 +568,12 @@ impl CoreSupervisor {
                 let transport = TcpControllerTransport::unix(path.clone(), timeout)?;
                 MihomoClient::new(transport).verify_tun(device)?;
             }
+            self.verify_configured_proxy_listener(port_guard::configured_listener(&value))?;
             return Ok(health);
         }
-        probe_health(self.config.controller, &self.config.secret, timeout)
+        let health = probe_health(self.config.controller, &self.config.secret, timeout)?;
+        self.verify_configured_proxy_listener(port_guard::configured_proxy_listener_from_file(&self.config_path)?)?;
+        Ok(health)
     }
 
     pub fn start(&mut self) -> Result<(), AppError> {
@@ -525,6 +586,15 @@ impl CoreSupervisor {
                 ErrorCode::Conflict,
                 "Mihomo is already running",
             ));
+        }
+        if let Some(listener) = port_guard::configured_proxy_listener_from_file(&self.config_path)?
+        {
+            port_guard::ensure_port_available_for_start(
+                listener.bind_ip,
+                listener.port,
+                self.last_stopped_pid,
+                self.error_lang,
+            )?;
         }
         #[cfg(windows)]
         if let Some(pipe) = self.managed_helper_pipe.clone() {
@@ -641,6 +711,9 @@ impl CoreSupervisor {
     }
 
     pub fn stop(&mut self) -> Result<(), AppError> {
+        if let Some(pid) = self.running_pid() {
+            self.last_stopped_pid = Some(pid);
+        }
         #[cfg(windows)]
         if let Some(lease) = self.managed_lease.take() {
             let result = lease.release();
@@ -1063,5 +1136,108 @@ mod tests {
         supervisor.start().unwrap();
         supervisor.stop().unwrap();
         assert_eq!(supervisor.state(), &SupervisorState::Stopped);
+    }
+
+    #[test]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    fn start_rejects_occupied_mixed_port_before_spawning_core() {
+        let directory = TestDir::new("prestart-port-conflict");
+        let occupant = TcpListener::bind("127.0.0.1:0").unwrap();
+        let occupied_port = occupant.local_addr().unwrap().port();
+        let candidate = directory.0.join("config.yaml");
+        fs::write(
+            &candidate,
+            format!("mixed-port: {occupied_port}\nmode: rule\n"),
+        )
+        .unwrap();
+
+        let mut supervisor = CoreSupervisor::new(config(&directory.0), candidate).unwrap();
+        supervisor.set_error_language(crate::i18n::Lang::ZhCn);
+        let err = supervisor.start().unwrap_err();
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert!(
+            err.message.contains(&occupied_port.to_string()),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains(&std::process::id().to_string()),
+            "{}",
+            err.message
+        );
+        assert_eq!(supervisor.state(), &SupervisorState::Stopped);
+        assert!(supervisor.child.is_none());
+        drop(occupant);
+    }
+
+    #[test]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    fn health_rejects_healthy_controller_when_mixed_port_is_owned_by_another_pid() {
+        let directory = TestDir::new("health-port-conflict");
+        let occupant = TcpListener::bind("127.0.0.1:0").unwrap();
+        let occupied_port = occupant.local_addr().unwrap().port();
+        let controller = TcpListener::bind("127.0.0.1:0").unwrap();
+        let controller_addr = controller.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            // Serve two `/version` probes: one with mismatched PID, one with matching PID.
+            for _ in 0..2 {
+                let (mut stream, _) = controller.accept().unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0_u8; 128];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let size = stream.read(&mut chunk).unwrap();
+                    if size == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..size]);
+                }
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 21\r\nConnection: close\r\n\r\n{\"version\":\"1.19.36\"}",
+                    )
+                    .unwrap();
+            }
+        });
+
+        let candidate = directory.0.join("config.yaml");
+        fs::write(
+            &candidate,
+            format!("mixed-port: {occupied_port}\nmode: rule\n"),
+        )
+        .unwrap();
+        let mut settings = config(&directory.0);
+        settings.controller = controller_addr;
+        let mut supervisor = CoreSupervisor::new(settings, candidate).unwrap();
+        let self_pid = std::process::id();
+        let other_pid = if self_pid == u32::MAX {
+            self_pid - 1
+        } else {
+            self_pid + 1
+        };
+
+        // Controller is healthy, and TCP connect to occupied_port would succeed,
+        // yet another PID owns occupied_port -> health() MUST report Conflict.
+        supervisor.state = SupervisorState::Running { pid: other_pid };
+        let conflict = supervisor.health(Duration::from_secs(1)).unwrap_err();
+        assert_eq!(conflict.code, ErrorCode::Conflict);
+        assert!(
+            conflict.message.contains(&occupied_port.to_string()),
+            "{}",
+            conflict.message
+        );
+        assert!(
+            conflict.message.contains(&self_pid.to_string()),
+            "{}",
+            conflict.message
+        );
+
+        // When the supervised PID actually owns the listener -> health() passes.
+        supervisor.state = SupervisorState::Running { pid: self_pid };
+        let health = supervisor.health(Duration::from_secs(1)).unwrap();
+        assert_eq!(health.version, "1.19.36");
+
+        server.join().unwrap();
+        drop(occupant);
     }
 }

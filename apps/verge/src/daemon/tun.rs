@@ -218,10 +218,15 @@ impl Backend {
                     }
                     if engine.runtime.version().is_ok() {
                         // On Windows, Mihomo starts its REST controller before Wintun finishes
-                        // binding the TUN adapter (~300ms); wait for TUN readiness before
+                        // binding the TUN adapter (~300ms); wait for both TUN readiness and
+                        // proxy port PID ownership (against the helper-managed core PID) before
                         // checking the runtime baseline.
                         match engine.runtime.verify_tun(&lease.device) {
-                            Ok(()) => break,
+                            Ok(()) => match engine.supervisor.health(Duration::from_millis(250)) {
+                                Ok(_) => break,
+                                Err(err) if err.code == ErrorCode::Conflict => return Err(err),
+                                Err(err) => last_tun_error = Some(err),
+                            },
                             Err(err) => last_tun_error = Some(err),
                         }
                     }

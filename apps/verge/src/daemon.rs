@@ -495,6 +495,7 @@ impl Backend {
             runtime_config,
         )?;
         supervisor.set_internal_socket(config.internal_socket());
+        supervisor.set_error_language(crate::i18n::Lang::from_code(&self.settings.get().language));
         let mut runtime = config.build_runtime()?;
         runtime.set_sensitive_values(self.profiles.list().iter().filter_map(|profile| {
             match &profile.source {
@@ -2141,7 +2142,45 @@ impl Backend {
         settings: crate::domain::CoreNetworkSettings,
     ) -> Result<(), AppError> {
         settings.validate()?;
+        let lang = crate::i18n::Lang::from_code(&self.settings.get().language);
         let Some(engine) = &mut self.engine else {
+            // If a profile is already selected (e.g. initial startup failed due to a
+            // proxy port conflict), changing the port in Settings → Network should
+            // verify the new port and start the core immediately, rolling back on failure.
+            if self.profiles.selected().is_some()
+                && self
+                    .runtime_error
+                    .as_ref()
+                    .is_some_and(|err| err.code == ErrorCode::Conflict)
+            {
+                crate::mihomo::check_proxy_port_available(
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    settings.mixed_port,
+                    lang,
+                )?;
+                if settings.external_controller.enabled {
+                    let address: SocketAddr = settings
+                        .external_controller
+                        .address
+                        .parse()
+                        .expect("validated controller address");
+                    std::net::TcpListener::bind(address).map_err(|_| {
+                        AppError::new(
+                            ErrorCode::Conflict,
+                            format!("监听地址 {address} 不可用，请选择其他端口"),
+                        )
+                    })?;
+                }
+                let previous = self.profiles.network_override();
+                self.profiles.set_network_override(Some(settings))?;
+                if let Err(error) = self.start_selected() {
+                    let _ = self.profiles.set_network_override(previous);
+                    return Err(error);
+                }
+                self.refresh_pac_script();
+                self.refresh_sensitive_values();
+                return Ok(());
+            }
             // Persist even without a subscription; the next start uses the same overrides.
             return self.profiles.set_network_override(Some(settings));
         };
@@ -2180,7 +2219,7 @@ impl Backend {
             &mut core,
             credentials,
         )
-        .update_network_settings(settings, |profiles| {
+        .update_network_settings_with_lang(settings, lang, |profiles| {
             if self.config.channel.is_dev() {
                 return Ok(());
             }

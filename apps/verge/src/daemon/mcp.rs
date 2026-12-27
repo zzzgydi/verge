@@ -5888,9 +5888,11 @@ fn resolve_active_mixed_port(
         .selected()
         .ok_or_else(|| backend.runtime_unavailable())?;
     let port = backend.profiles.system_proxy_mixed_endpoint(selected)?.port;
+    target_settings.validate()?;
     if !target_settings.pac_mode {
         target_settings.endpoint(port)?;
     }
+    backend.verify_system_proxy_port(&target_settings.host, port)?;
     Ok(port)
 }
 

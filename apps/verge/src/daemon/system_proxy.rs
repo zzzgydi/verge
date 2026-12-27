@@ -43,6 +43,15 @@ impl Backend {
         }
     }
 
+    pub(super) fn verify_system_proxy_port(&self, host: &str, port: u16) -> Result<(), AppError> {
+        let engine = self
+            .engine
+            .as_ref()
+            .ok_or_else(|| self.runtime_unavailable())?;
+        let lang = crate::i18n::Lang::from_code(&self.settings.get().language);
+        engine.supervisor.verify_proxy_port(host, port, lang)
+    }
+
     pub(super) fn proxy_target(
         &mut self,
         settings: &SystemProxySettings,
@@ -55,6 +64,11 @@ impl Backend {
             .selected()
             .ok_or_else(|| self.runtime_unavailable())?;
         let port = self.profiles.system_proxy_mixed_endpoint(selected)?.port;
+        settings.validate()?;
+        if !settings.pac_mode {
+            let _ = settings.endpoint(port)?;
+        }
+        self.verify_system_proxy_port(&settings.host, port)?;
         if settings.pac_mode {
             if self.proxy_session.pac.is_none() {
                 self.proxy_session.pac = Some(PacServer::start(settings.render_pac(port))?);
@@ -149,30 +163,13 @@ impl Backend {
     }
 
     pub(super) fn synchronize_owned_proxy(&mut self) -> Result<(), AppError> {
-        let Some(previous) = self.proxy_session.target.clone() else {
+        if self.proxy_session.target.is_none() {
             return Ok(());
-        };
-        let settings = self.settings.get().system_proxy.clone();
-        let result: Result<(), AppError> = (|| {
-            let target = self.proxy_target(&settings)?;
-            if target != previous {
-                self.system_proxy.configure(&target)?;
-            }
-            self.proxy_session.target = Some(target);
-            self.refresh_pac_script();
-            Ok(())
-        })();
-        if let Err(mut error) = result {
-            // The core has already committed its new listeners. Do not keep guarding
-            // an obsolete port; restore the user's pre-Verge settings instead.
-            self.proxy_session.target = None;
-            if let Err(restore) = self.system_proxy.disable() {
-                error
-                    .message
-                    .push_str(&format!("; proxy recovery failed: {}", restore.message));
-            }
-            return Err(error);
         }
+        let settings = self.settings.get().system_proxy.clone();
+        let next_target = self.proxy_target(&settings);
+        synchronize_owned_proxy_with(&mut self.system_proxy, &mut self.proxy_session, next_target)?;
+        self.refresh_pac_script();
         Ok(())
     }
 
@@ -203,22 +200,25 @@ impl Backend {
         self.proxy_session.last_guard = Some(Instant::now());
         self.refresh_managed_services();
         let target = self.proxy_session.target.as_ref()?.clone();
-        let state = match self.system_proxy.state() {
-            Ok(state) => state,
-            Err(error) => return Some(Err(error)),
-        };
-        if target.matches(&state) {
-            return None;
+        let host = self.settings.get().system_proxy.host.clone();
+        let port = self
+            .profiles
+            .selected()
+            .ok_or_else(|| self.runtime_unavailable())
+            .and_then(|selected| self.profiles.system_proxy_mixed_endpoint(selected))
+            .map(|endpoint| endpoint.port);
+        let lang = crate::i18n::Lang::from_code(&self.settings.get().language);
+        let unavailable = self.runtime_unavailable();
+        let engine = self.engine.as_ref();
+        let outcome = guard_system_proxy_with(&mut self.system_proxy, &target, || {
+            let port = port?;
+            let engine = engine.ok_or(unavailable)?;
+            engine.supervisor.verify_proxy_port(&host, port, lang)
+        });
+        if outcome.as_ref().is_some_and(Result::is_ok) {
+            self.optimization.invalidate();
         }
-        self.optimization.invalidate();
-        Some(
-            self.system_proxy
-                .configure(&target)
-                .map(|state| SystemProxyCommandResult {
-                    state,
-                    summary: "System proxy restored by guard".into(),
-                }),
-        )
+        outcome
     }
 
     /// Shared by Settings and AI. Only the proxy section changes; no login/hotkey calls.
@@ -312,6 +312,11 @@ impl Backend {
                 ));
             }
             return Err(error);
+        }
+        if let Some(engine) = &mut self.engine {
+            engine
+                .supervisor
+                .set_error_language(crate::i18n::Lang::from_code(&settings.language));
         }
         if let Some(target) = target {
             self.proxy_session.target = Some(target);
@@ -465,6 +470,63 @@ pub(super) fn disable_and_remember<P: crate::platform::SystemProxyPlatform>(
     let state = proxy.disable()?;
     session.pac = None;
     Ok(state)
+}
+
+fn synchronize_owned_proxy_with<P: crate::platform::SystemProxyPlatform>(
+    proxy: &mut PlatformSystemProxy<P>,
+    session: &mut ProxySession,
+    next_target: Result<SystemProxyTarget, AppError>,
+) -> Result<(), AppError> {
+    let Some(previous) = session.target.clone() else {
+        return Ok(());
+    };
+    let result: Result<(), AppError> = (|| {
+        let target = next_target?;
+        if target != previous {
+            proxy.configure(&target)?;
+        }
+        session.target = Some(target);
+        Ok(())
+    })();
+    if let Err(mut error) = result {
+        // The core has already committed its new listeners or failed verification.
+        // Do not write a conflicting port or keep guarding an obsolete one; restore
+        // the user's pre-Verge system proxy settings instead.
+        session.target = None;
+        if let Err(restore) = proxy.disable() {
+            error
+                .message
+                .push_str(&format!("; proxy recovery failed: {}", restore.message));
+        }
+        session.pac = None;
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn guard_system_proxy_with<P: crate::platform::SystemProxyPlatform>(
+    proxy: &mut PlatformSystemProxy<P>,
+    target: &SystemProxyTarget,
+    verify_port: impl FnOnce() -> Result<(), AppError>,
+) -> Option<Result<SystemProxyCommandResult, AppError>> {
+    let state = match proxy.state() {
+        Ok(state) => state,
+        Err(error) => return Some(Err(error)),
+    };
+    if target.matches(&state) {
+        return None;
+    }
+    if let Err(error) = verify_port() {
+        return Some(Err(error));
+    }
+    Some(
+        proxy
+            .configure(target)
+            .map(|state| SystemProxyCommandResult {
+                state,
+                summary: "System proxy restored by guard".into(),
+            }),
+    )
 }
 
 fn guard_due(
@@ -838,5 +900,198 @@ mod tests {
         assert!(!guard_due(&settings, true, false, None));
         settings.guard_enabled = false;
         assert!(!guard_due(&settings, true, true, None));
+    }
+
+    #[test]
+    fn port_conflict_preserves_original_proxy_across_enable_resume_sync_and_guard() {
+        // Pre-existing user system proxy that Verge must preserve whenever a port conflict occurs.
+        let (mut proxy, state) = fake_proxy();
+        let original_endpoint = crate::domain::ProxyEndpoint::new("10.0.0.2", 3128).unwrap();
+        {
+            let mut guard = state.lock().unwrap();
+            let service = &mut guard.current.services[0];
+            service.web = ProxyProtocolState {
+                enabled: true,
+                endpoint: original_endpoint.clone(),
+            };
+            service.secure_web = ProxyProtocolState {
+                enabled: true,
+                endpoint: original_endpoint.clone(),
+            };
+        }
+        let original_state = proxy.state().unwrap();
+
+        // 1. Config switch (`synchronize_owned_proxy_with`) on occupied port restores pre-Verge proxy.
+        let mut settings =
+            FileSettingsStore::open(&crate::config::tests::TestDir::new("proxy-conflict-sync").0)
+                .unwrap();
+        let initial_target = SystemProxyTarget::Manual {
+            endpoint: crate::domain::ProxyEndpoint::new("127.0.0.1", 7897).unwrap(),
+            bypass: vec![],
+        };
+        enable_and_remember(&mut proxy, &mut settings, &initial_target).unwrap();
+        assert!(initial_target.matches(&proxy.state().unwrap()));
+        let mut session = ProxySession {
+            target: Some(initial_target.clone()),
+            ..Default::default()
+        };
+        let conflict = AppError::new(
+            ErrorCode::Conflict,
+            "Proxy port 7898 is already in use by python.exe (PID 4321). Close the occupying program or change the proxy port in Settings → Network.",
+        );
+        let sync_err =
+            synchronize_owned_proxy_with(&mut proxy, &mut session, Err(conflict.clone()))
+                .unwrap_err();
+        assert_eq!(sync_err.code, ErrorCode::Conflict);
+        assert!(sync_err.message.contains("7898"));
+        assert!(session.target.is_none());
+        assert_eq!(proxy.state().unwrap(), original_state);
+
+        // 2. Guard (`guard_system_proxy_with`) refuses to overwrite OS proxy when port verification fails.
+        let guard_err = guard_system_proxy_with(&mut proxy, &initial_target, || Err(conflict))
+            .expect("guard should report verification error")
+            .unwrap_err();
+        assert_eq!(guard_err.code, ErrorCode::Conflict);
+        assert_eq!(proxy.state().unwrap(), original_state);
+    }
+
+    #[test]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    fn backend_enable_and_resume_reject_occupied_mixed_port_without_mutating_proxy_or_port() {
+        let (mut backend, directory) = super::super::tests::test_backend("proxy-port-occupied");
+        let occupant = TcpListener::bind("127.0.0.1:0").unwrap();
+        let occupied_port = occupant.local_addr().unwrap().port();
+
+        let id = ProfileId::parse("conflict").unwrap();
+        let profile = Profile::new(
+            id.clone(),
+            "Conflict",
+            crate::domain::ProfileSource::Local,
+            crate::domain::UpdatePolicy::Manual,
+            100,
+            None,
+        )
+        .unwrap();
+        backend
+            .profiles
+            .import(
+                profile,
+                &format!("mixed-port: {occupied_port}\nmode: rule\n"),
+            )
+            .unwrap();
+        backend.profiles.select(&id).unwrap();
+
+        let runtime_path = directory.join("runtime-config.yaml");
+        fs::write(
+            &runtime_path,
+            format!("mixed-port: {occupied_port}\nmode: rule\n"),
+        )
+        .unwrap();
+        fs::write(&backend.config.binary, b"fixture").unwrap();
+        let mut supervisor = CoreSupervisor::new(
+            MihomoConfig {
+                binary: backend.config.binary.clone(),
+                working_dir: directory.clone(),
+                controller: backend.config.controller,
+                secret: backend.config.secret.clone(),
+                max_restarts: 0,
+                restart_backoff: Duration::from_millis(1),
+                stop_timeout: Duration::from_millis(1),
+                log_capacity: 8,
+            },
+            runtime_path,
+        )
+        .unwrap();
+        // Simulate a running Mihomo whose PID differs from the independent process holding `occupied_port`.
+        let self_pid = std::process::id();
+        let other_pid = if self_pid == u32::MAX {
+            self_pid - 1
+        } else {
+            self_pid + 1
+        };
+        // Set supervisor to a distinct Running PID via the test helper.
+        supervisor.set_test_running_pid(other_pid);
+        backend.engine = Some(Engine {
+            supervisor,
+            runtime: MihomoRuntime::new(
+                MihomoClient::new(
+                    TcpControllerTransport::new(
+                        backend.config.controller,
+                        &backend.config.secret,
+                        Duration::from_secs(1),
+                    )
+                    .unwrap(),
+                ),
+                backend.config.controller,
+                backend.config.secret.clone(),
+                RealtimeOptions::default(),
+            )
+            .unwrap(),
+        });
+
+        // 1. Manual enable (Manual and PAC) must fail before touching OS proxy or starting PAC.
+        let err = backend
+            .execute_system_proxy(SystemProxyCommand::SetEnabled { enabled: true })
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert!(
+            err.message.contains(&occupied_port.to_string()),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains(&self_pid.to_string()),
+            "{}",
+            err.message
+        );
+        assert!(backend.proxy_session.target.is_none());
+        assert!(backend.proxy_session.pac.is_none());
+        assert!(!backend.settings.system_proxy_enabled());
+        assert!(!backend.config.recovery_path.exists());
+        assert_eq!(
+            backend.profiles.network_settings().unwrap().mixed_port,
+            occupied_port,
+            "Verge must not auto-change mixed-port on conflict"
+        );
+
+        // PAC mode is also rejected before starting PacServer.
+        let mut pac_settings = (*backend.settings.get().system_proxy).clone();
+        pac_settings.pac_mode = true;
+        let pac_err = backend.proxy_target(&pac_settings).unwrap_err();
+        assert_eq!(pac_err.code, ErrorCode::Conflict);
+        assert!(backend.proxy_session.pac.is_none());
+
+        // 2. Auto-resume (`resume_system_proxy`) refuses to enable and leaves recovery/session untouched.
+        backend.settings.set_system_proxy_enabled(true).unwrap();
+        backend.resume_system_proxy();
+        assert!(backend.proxy_session.target.is_none());
+        assert!(!backend.config.recovery_path.exists());
+        assert!(
+            backend
+                .app_log_buffer
+                .iter()
+                .any(|log| log.level == "error" && log.payload.contains(&occupied_port.to_string()))
+        );
+
+        // 3. When the supervised PID actually owns `occupied_port`, `proxy_target` succeeds.
+        backend
+            .engine
+            .as_mut()
+            .unwrap()
+            .supervisor
+            .set_test_running_pid(self_pid);
+        let manual_settings = (*backend.settings.get().system_proxy).clone();
+        let target = backend.proxy_target(&manual_settings).unwrap();
+        assert_eq!(
+            target,
+            SystemProxyTarget::Manual {
+                endpoint: crate::domain::ProxyEndpoint::new("127.0.0.1", occupied_port).unwrap(),
+                bypass: manual_settings.effective_bypass(),
+            }
+        );
+
+        drop(occupant);
+        drop(backend);
+        let _ = fs::remove_dir_all(directory);
     }
 }
