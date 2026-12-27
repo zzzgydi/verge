@@ -14,6 +14,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -39,8 +41,38 @@ pub(crate) struct DesktopServiceSnapshot {
     pub linux_backend: Option<String>,
 }
 
+/// Process-scoped ownership token shared by all `DesktopSystemProxy` handles
+/// inside one daemon process so crash/logoff recovery only touches records owned
+/// by that exact daemon instance.
+pub(crate) fn process_proxy_owner_id() -> &'static str {
+    static OWNER_ID: OnceLock<String> = OnceLock::new();
+    OWNER_ID.get_or_init(|| {
+        let mut nonce = [0u8; 8];
+        let _ = getrandom::fill(&mut nonce);
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{}-{stamp}-{}", std::process::id(), hex::encode(nonce))
+    })
+}
+
+/// Outcome of an ownership-guarded desktop system proxy recovery attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OwnedRecoveryOutcome {
+    /// No pending recovery record was present on disk.
+    NoPendingRecord,
+    /// The pending record belongs to a different Verge daemon instance; left untouched.
+    OwnedByAnotherInstance,
+    /// Live OS proxy still matched this instance's applied target; restored original settings.
+    Restored(SystemProxyState),
+    /// User or another app replaced the OS proxy; kept the user's settings and removed stale record.
+    SkippedUserModified(SystemProxyState),
+}
+
 /// Backward-compatible recovery file schema that preserves `SystemProxyState`
-/// plus optional Windows `PROXY_TYPE_AUTO_DETECT` and Linux backend affinity.
+/// plus optional Windows `PROXY_TYPE_AUTO_DETECT`, Linux backend affinity, and
+/// instance ownership metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct DesktopRecoveryRecord {
     #[serde(flatten)]
@@ -49,6 +81,10 @@ struct DesktopRecoveryRecord {
     windows_auto_detect: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     linux_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    applied_target: Option<SystemProxyTarget>,
 }
 
 fn write_desktop_recovery(path: &Path, record: &DesktopRecoveryRecord) -> Result<(), AppError> {
@@ -163,6 +199,7 @@ pub(crate) struct DesktopSystemProxy<B> {
     backend: B,
     read_only: bool,
     recovery_path: PathBuf,
+    owner_id: Option<String>,
 }
 
 impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
@@ -171,7 +208,14 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
             backend,
             read_only: false,
             recovery_path: recovery_path.into(),
+            owner_id: Some(process_proxy_owner_id().to_owned()),
         }
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    pub fn with_owner_id(mut self, owner_id: impl Into<String>) -> Self {
+        self.owner_id = Some(owner_id.into());
+        self
     }
 
     pub fn set_read_only(&mut self) {
@@ -208,6 +252,8 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
             },
             windows_auto_detect: snap.auto_detect,
             linux_backend: snap.linux_backend,
+            owner_id: None,
+            applied_target: None,
         })
     }
 
@@ -257,7 +303,10 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
         let previous = self.read_record(services, None)?;
         let created_record = !self.recovery_path.exists();
         if created_record {
-            write_desktop_recovery(&self.recovery_path, &previous)?;
+            let mut initial = previous.clone();
+            initial.owner_id = self.owner_id.clone();
+            initial.applied_target = Some(effective_target.clone());
+            write_desktop_recovery(&self.recovery_path, &initial)?;
         }
 
         let service_name = services
@@ -325,7 +374,16 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
         })();
 
         match apply_result {
-            Ok(updated) => Ok((previous.state, updated)),
+            Ok(updated) => {
+                if !created_record
+                    && let Ok(mut saved) = read_desktop_recovery(&self.recovery_path)
+                {
+                    saved.owner_id = self.owner_id.clone();
+                    saved.applied_target = Some(effective_target.clone());
+                    let _ = write_desktop_recovery(&self.recovery_path, &saved);
+                }
+                Ok((previous.state, updated))
+            }
             Err(cause) => {
                 let rollback = self.restore_record_and_verify(&previous);
                 if rollback.is_ok() && created_record {
@@ -347,7 +405,13 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
         }
         validate_services(services)?;
         if self.recovery_path.is_file() {
-            return self.recover_pending();
+            let owner_id = self.owner_id.clone();
+            return match self.recover_pending_if_owned(owner_id.as_deref(), None)? {
+                OwnedRecoveryOutcome::Restored(state)
+                | OwnedRecoveryOutcome::SkippedUserModified(state) => Ok(state),
+                OwnedRecoveryOutcome::OwnedByAnotherInstance
+                | OwnedRecoveryOutcome::NoPendingRecord => self.state(services),
+            };
         }
         let current = self.read_record(services, None)?;
         let service_name = services
@@ -416,6 +480,91 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
         self.state(&services)
     }
 
+    /// Restore the saved snapshot only if the recovery record still belongs to
+    /// `expected_owner` (when supplied) AND the live OS proxy still matches one of
+    /// this instance's applied targets. If the user already replaced the proxy with
+    /// another configuration, leave the live OS proxy untouched and remove the stale
+    /// recovery file so later launches will not overwrite the user's new config.
+    pub(crate) fn recover_pending_if_owned(
+        &mut self,
+        expected_owner: Option<&str>,
+        expected_target: Option<&SystemProxyTarget>,
+    ) -> Result<OwnedRecoveryOutcome, AppError> {
+        if self.read_only {
+            return Err(crate::identity::dev_restriction());
+        }
+        let saved = match read_desktop_recovery(&self.recovery_path) {
+            Ok(saved) => saved,
+            Err(error) if error.code == crate::domain::ErrorCode::NotFound => {
+                return Ok(OwnedRecoveryOutcome::NoPendingRecord);
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(expected) = expected_owner
+            && saved.owner_id.as_deref() != Some(expected)
+        {
+            return Ok(OwnedRecoveryOutcome::OwnedByAnotherInstance);
+        }
+
+        let services: Vec<String> = saved
+            .state
+            .services
+            .iter()
+            .map(|service| service.service.clone())
+            .collect();
+        let current = self.read_record(&services, saved.linux_backend.as_deref())?;
+
+        let mut owned_targets: Vec<SystemProxyTarget> = Vec::new();
+        if let Some(target) = expected_target {
+            owned_targets.push(normalize_target_for_match(target));
+        }
+        if let Some(target) = &saved.applied_target {
+            let normalized = normalize_target_for_match(target);
+            if !owned_targets.contains(&normalized) {
+                owned_targets.push(normalized);
+            }
+        }
+
+        if !owned_targets.is_empty()
+            && !owned_targets
+                .iter()
+                .any(|target| target.matches(&current.state))
+        {
+            remove_recovery(&self.recovery_path)?;
+            let mut state = current.state;
+            state.recovery_pending = false;
+            return Ok(OwnedRecoveryOutcome::SkippedUserModified(state));
+        }
+
+        self.restore_record_and_verify(&saved)?;
+        remove_recovery(&self.recovery_path)?;
+        let restored = self.state(&services)?;
+        Ok(OwnedRecoveryOutcome::Restored(restored))
+    }
+
+    pub fn recover_owned(&mut self) -> Result<SystemProxyState, AppError> {
+        let owner_id = self.owner_id.clone();
+        match self.recover_pending_if_owned(owner_id.as_deref(), None)? {
+            OwnedRecoveryOutcome::Restored(state)
+            | OwnedRecoveryOutcome::SkippedUserModified(state) => Ok(state),
+            OwnedRecoveryOutcome::OwnedByAnotherInstance
+            | OwnedRecoveryOutcome::NoPendingRecord => {
+                self.state(&[DEFAULT_DESKTOP_SERVICE.into()])
+            }
+        }
+    }
+
+    pub fn recover_stale_on_startup(&mut self) -> Result<SystemProxyState, AppError> {
+        match self.recover_pending_if_owned(None, None)? {
+            OwnedRecoveryOutcome::Restored(state)
+            | OwnedRecoveryOutcome::SkippedUserModified(state) => Ok(state),
+            OwnedRecoveryOutcome::OwnedByAnotherInstance
+            | OwnedRecoveryOutcome::NoPendingRecord => {
+                self.state(&[DEFAULT_DESKTOP_SERVICE.into()])
+            }
+        }
+    }
+
     pub fn restore_snapshot(&mut self, state: &SystemProxyState) -> Result<(), AppError> {
         if self.read_only {
             return Err(crate::identity::dev_restriction());
@@ -431,7 +580,16 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
             service: target.clone(),
             auto_detect: live.as_ref().and_then(|snap| snap.auto_detect),
             linux_backend: live.and_then(|snap| snap.linux_backend),
-        })
+        })?;
+        if self.recovery_path.is_file()
+            && let Some(restored_target) = infer_target_from_service(target)
+            && let Ok(mut saved) = read_desktop_recovery(&self.recovery_path)
+            && (self.owner_id.is_none() || saved.owner_id == self.owner_id)
+        {
+            saved.applied_target = Some(restored_target);
+            let _ = write_desktop_recovery(&self.recovery_path, &saved);
+        }
+        Ok(())
     }
 
     fn restore_record_and_verify(&mut self, saved: &DesktopRecoveryRecord) -> Result<(), AppError> {
@@ -487,6 +645,15 @@ impl<B: DesktopProxyBackend> DesktopSystemProxy<B> {
                 auto_detect: current.windows_auto_detect,
                 linux_backend: current.linux_backend,
             })?;
+            if self.recovery_path.is_file()
+                && let Ok(mut saved) = read_desktop_recovery(&self.recovery_path)
+                && let Some(SystemProxyTarget::Manual { endpoint, .. }) =
+                    saved.applied_target.as_mut()
+                && endpoint == old_http
+            {
+                *endpoint = new.clone();
+                let _ = write_desktop_recovery(&self.recovery_path, &saved);
+            }
         }
         Ok(())
     }
@@ -532,6 +699,51 @@ impl<B: DesktopProxyBackend> SystemProxyPlatform for DesktopSystemProxy<B> {
     fn recover_pending(&mut self) -> Result<SystemProxyState, AppError> {
         DesktopSystemProxy::recover_pending(self)
     }
+
+    fn recover_owned(&mut self) -> Result<SystemProxyState, AppError> {
+        DesktopSystemProxy::recover_owned(self)
+    }
+
+    fn recover_stale_on_startup(&mut self) -> Result<SystemProxyState, AppError> {
+        DesktopSystemProxy::recover_stale_on_startup(self)
+    }
+}
+
+fn infer_target_from_service(service: &SystemProxyServiceState) -> Option<SystemProxyTarget> {
+    if service.auto_proxy.enabled
+        && !service.web.enabled
+        && !service.secure_web.enabled
+        && !service.socks.enabled
+        && let Some(url) = service.auto_proxy.url.as_ref().filter(|u| !u.is_empty())
+    {
+        return Some(SystemProxyTarget::Pac { url: url.clone() });
+    }
+    if service.web.enabled
+        && service.secure_web.enabled
+        && service.socks.enabled
+        && !service.auto_proxy.enabled
+        && service.web.endpoint == service.secure_web.endpoint
+        && service.web.endpoint == service.socks.endpoint
+    {
+        return Some(SystemProxyTarget::Manual {
+            endpoint: service.web.endpoint.clone(),
+            bypass: service.bypass.clone(),
+        });
+    }
+    None
+}
+
+fn normalize_target_for_match(target: &SystemProxyTarget) -> SystemProxyTarget {
+    #[cfg(target_os = "windows")]
+    if let SystemProxyTarget::Manual { endpoint, bypass } = target
+        && let Ok(translated) = crate::domain::translate_windows_bypass_entries(bypass)
+    {
+        return SystemProxyTarget::Manual {
+            endpoint: endpoint.clone(),
+            bypass: translated,
+        };
+    }
+    target.clone()
 }
 
 fn empty_endpoint() -> ProxyEndpoint {
@@ -1640,6 +1852,8 @@ mod tests {
             },
             windows_auto_detect: Some(true),
             linux_backend: None,
+            owner_id: None,
+            applied_target: None,
         };
         write_desktop_recovery(&dir.0.join("recovery.json"), &saved).unwrap();
         assert!(proxy.recover_pending().is_err());
@@ -1814,5 +2028,140 @@ mod tests {
             proxy.backend.snapshot.as_ref().unwrap().auto_detect,
             Some(true)
         );
+    }
+
+    #[test]
+    fn owned_recovery_restores_matching_proxy_and_never_overwrites_user_new_config() {
+        let dir = TempDir::new("owned-recovery");
+        let recovery_path = dir.0.join("recovery.json");
+        let original = DesktopServiceSnapshot {
+            service: SystemProxyServiceState {
+                service: DEFAULT_DESKTOP_SERVICE.into(),
+                web: ProxyProtocolState {
+                    enabled: true,
+                    endpoint: ProxyEndpoint {
+                        host: "10.0.0.1".into(),
+                        port: 8080,
+                    },
+                },
+                secure_web: ProxyProtocolState {
+                    enabled: true,
+                    endpoint: ProxyEndpoint {
+                        host: "10.0.0.1".into(),
+                        port: 8080,
+                    },
+                },
+                socks: ProxyProtocolState {
+                    enabled: false,
+                    endpoint: empty_endpoint(),
+                },
+                auto_proxy: AutoProxyState {
+                    enabled: false,
+                    url: None,
+                },
+                bypass: vec!["corp.local".into()],
+            },
+            auto_detect: Some(true),
+            linux_backend: None,
+        };
+        let verge_target = SystemProxyTarget::Manual {
+            endpoint: ProxyEndpoint::new("127.0.0.1", 7897).unwrap(),
+            bypass: vec!["localhost".into(), "127.0.0.1".into()],
+        };
+
+        // 1. Matching owner + matching live OS proxy restores original settings.
+        let mut proxy = DesktopSystemProxy::new(
+            FakeBackend::with_snapshot(original.clone()),
+            &recovery_path,
+        )
+        .with_owner_id("daemon-1");
+        let services = proxy.list_network_services().unwrap();
+        proxy.configure(&services, &verge_target).unwrap();
+        let outcome = proxy
+            .recover_pending_if_owned(Some("daemon-1"), Some(&verge_target))
+            .unwrap();
+        assert!(matches!(outcome, OwnedRecoveryOutcome::Restored(_)));
+        assert!(!recovery_path.exists());
+        assert_eq!(
+            proxy.backend.snapshot.as_ref().unwrap().service,
+            original.service
+        );
+        assert_eq!(
+            proxy.backend.snapshot.as_ref().unwrap().auto_detect,
+            Some(true)
+        );
+
+        // 2. User changes OS proxy to a brand-new config: owned recovery must NOT overwrite it,
+        // and must clean up the stale recovery record.
+        proxy.configure(&services, &verge_target).unwrap();
+        let user_new = DesktopServiceSnapshot {
+            service: SystemProxyServiceState {
+                service: DEFAULT_DESKTOP_SERVICE.into(),
+                web: ProxyProtocolState {
+                    enabled: true,
+                    endpoint: ProxyEndpoint {
+                        host: "192.168.10.5".into(),
+                        port: 3128,
+                    },
+                },
+                secure_web: ProxyProtocolState {
+                    enabled: true,
+                    endpoint: ProxyEndpoint {
+                        host: "192.168.10.5".into(),
+                        port: 3128,
+                    },
+                },
+                socks: ProxyProtocolState {
+                    enabled: false,
+                    endpoint: empty_endpoint(),
+                },
+                auto_proxy: AutoProxyState {
+                    enabled: false,
+                    url: None,
+                },
+                bypass: vec!["intranet.local".into()],
+            },
+            auto_detect: Some(false),
+            linux_backend: None,
+        };
+        proxy.backend.snapshot = Some(user_new.clone());
+        let outcome = proxy
+            .recover_pending_if_owned(Some("daemon-1"), Some(&verge_target))
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            OwnedRecoveryOutcome::SkippedUserModified(_)
+        ));
+        assert!(!recovery_path.exists());
+        assert_eq!(
+            proxy.backend.snapshot.as_ref().unwrap().service,
+            user_new.service
+        );
+
+        // 3. A newer daemon instance ("daemon-2") has already taken over recovery.json:
+        // stale watcher for "daemon-1" must touch neither OS proxy nor recovery.json.
+        let mut daemon2 = DesktopSystemProxy::new(
+            FakeBackend::with_snapshot(user_new.clone()),
+            &recovery_path,
+        )
+        .with_owner_id("daemon-2");
+        let daemon2_target = SystemProxyTarget::Manual {
+            endpoint: ProxyEndpoint::new("127.0.0.1", 7899).unwrap(),
+            bypass: vec!["localhost".into()],
+        };
+        daemon2.configure(&services, &daemon2_target).unwrap();
+        let outcome = daemon2
+            .recover_pending_if_owned(Some("daemon-1"), Some(&verge_target))
+            .unwrap();
+        assert_eq!(outcome, OwnedRecoveryOutcome::OwnedByAnotherInstance);
+        assert!(recovery_path.is_file());
+        assert!(daemon2_target.matches(&daemon2.state(&services).unwrap()));
+
+        // 4. Startup stale recovery (expected_owner = None) still checks applied_target so
+        // a user change after a hard power cut is also preserved.
+        daemon2.backend.snapshot = Some(user_new.clone());
+        let after_startup = daemon2.recover_stale_on_startup().unwrap();
+        assert_eq!(after_startup.services[0], user_new.service);
+        assert!(!recovery_path.exists());
     }
 }

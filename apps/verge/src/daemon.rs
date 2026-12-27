@@ -351,7 +351,21 @@ struct Backend {
 }
 
 impl Backend {
-    fn new(mut config: BackendConfig) -> Result<Self, AppError> {
+    #[cfg(test)]
+    fn new(config: BackendConfig) -> Result<Self, AppError> {
+        Self::init(
+            config,
+            #[cfg(target_os = "windows")]
+            None,
+        )
+    }
+
+    fn init(
+        mut config: BackendConfig,
+        #[cfg(target_os = "windows")] proxy_watch: Option<
+            Arc<crate::platform::WindowsProxyWatchController>,
+        >,
+    ) -> Result<Self, AppError> {
         #[cfg(unix)]
         let mut profiles =
             FileProfileStore::open_for_channel(config.data_dir.join("profiles"), config.channel)?;
@@ -386,7 +400,7 @@ impl Backend {
         config.services = services.clone();
         let mut system_proxy = PlatformSystemProxy::new(platform, services)?;
         if system_proxy.recovery_pending() {
-            system_proxy.recover_pending()?;
+            system_proxy.recover_stale_on_startup()?;
         }
         let network_context: Box<dyn crate::platform::NetworkContextProvider> =
             Box::new(crate::platform::MacNetworkContextProvider);
@@ -416,7 +430,11 @@ impl Backend {
             runtime_error: None,
             system_proxy,
             login_item: default_login_item_service(),
-            proxy_session: system_proxy::ProxySession::default(),
+            proxy_session: system_proxy::ProxySession {
+                #[cfg(target_os = "windows")]
+                recovery_watcher: proxy_watch,
+                ..Default::default()
+            },
             proxy_job_running: false,
             proxy_job_operation: None,
             update_scheduler: UpdateScheduler::default(),
@@ -567,6 +585,13 @@ impl Backend {
                 errors.push(failure.cause);
                 errors.extend(failure.cleanup_errors);
             }
+        } else if self.system_proxy.recovery_pending()
+            && let Err(error) = self.system_proxy.recover_owned()
+        {
+            errors.push(error);
+        }
+        if !self.system_proxy.recovery_pending() {
+            self.proxy_session.disarm_recovery_watcher();
         }
         self.reset_core_telemetry();
         let phase = Instant::now();
@@ -2236,6 +2261,7 @@ impl Backend {
             &mut self.proxy_session.target
         {
             endpoint.port = self.profiles.network_settings()?.mixed_port;
+            self.proxy_session.sync_recovery_watcher();
         }
         self.refresh_pac_script();
         self.refresh_sensitive_values();
@@ -3257,6 +3283,28 @@ pub fn run_daemon() {
             std::process::exit(1);
         }
     };
+    #[cfg(target_os = "windows")]
+    let (windows_proxy_watch, windows_shutdown_done) = {
+        let controller = (!config.channel.is_dev()).then(|| {
+            Arc::new(crate::platform::WindowsProxyWatchController::new(
+                config.recovery_path.clone(),
+            ))
+        });
+        let shutdown_done = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let session_controller = controller.clone();
+        let session_done = Arc::clone(&shutdown_done);
+        let session_quit_tx = tray_tx.clone();
+        tray.set_session_end_handler(move || {
+            if let Some(controller) = &session_controller {
+                controller.handle_windows_session_end();
+            }
+            let _ = session_quit_tx.send(TrayCommand::Quit);
+            let (lock, cvar) = &*session_done;
+            let guard = lock.lock().unwrap();
+            let _ = cvar.wait_timeout_while(guard, Duration::from_millis(1500), |done| !*done);
+        });
+        (controller, shutdown_done)
+    };
     let tray = tray.bind(move |command| {
         let _ = tray_tx.send(command);
     });
@@ -3269,6 +3317,8 @@ pub fn run_daemon() {
     let backend_thread = std::thread::spawn(move || {
         run_daemon_backend(
             config,
+            #[cfg(target_os = "windows")]
+            windows_proxy_watch,
             server,
             server_events,
             tray_rx,
@@ -3286,6 +3336,12 @@ pub fn run_daemon() {
                     // Never let a stuck disk or another process's log lock block quit.
                     // Do not report failure through the same possibly stalled stderr.
                     let _ = log.flush(Duration::from_millis(200));
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    let (lock, cvar) = &*windows_shutdown_done;
+                    *lock.lock().unwrap() = true;
+                    cvar.notify_all();
                 }
                 if restart {
                     std::process::exit(0);
@@ -3318,8 +3374,12 @@ fn initialize_daemon_appkit() {
 fn initialize_daemon_appkit() {}
 
 /// backend 事件循环：所有事件源投递到统一队列，单线程阻塞消费。
+#[cfg_attr(target_os = "windows", allow(clippy::too_many_arguments))]
 fn run_daemon_backend(
     config: BackendConfig,
+    #[cfg(target_os = "windows")] windows_proxy_watch: Option<
+        Arc<crate::platform::WindowsProxyWatchController>,
+    >,
     server: Arc<IpcServer>,
     server_events: Receiver<IpcServerEvent>,
     tray_rx: Receiver<TrayCommand>,
@@ -3327,7 +3387,11 @@ fn run_daemon_backend(
     hotkey_sync: Sender<Option<String>>,
     finish_shutdown: impl FnOnce(bool),
 ) {
-    let mut backend = match Backend::new(config) {
+    let mut backend = match Backend::init(
+        config,
+        #[cfg(target_os = "windows")]
+        windows_proxy_watch,
+    ) {
         Ok(backend) => backend,
         Err(error) => {
             eprintln!("Verge daemon backend failed to start: {}", error.message);
@@ -5772,8 +5836,22 @@ mod tests {
             state: state.clone(),
         });
         assert!(current_settings(&mut backend).launch_at_login);
+        assert!(
+            backend
+                .initial_snapshot()
+                .application_settings
+                .settings
+                .launch_at_login
+        );
         state.lock().unwrap().enabled = false;
         assert!(!current_settings(&mut backend).launch_at_login);
+        assert!(
+            !backend
+                .initial_snapshot()
+                .application_settings
+                .settings
+                .launch_at_login
+        );
         assert!(state.lock().unwrap().calls.is_empty());
         let _ = fs::remove_dir_all(directory);
     }

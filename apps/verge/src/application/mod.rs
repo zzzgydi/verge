@@ -171,6 +171,12 @@ pub trait SystemProxyControl {
     fn state(&mut self) -> Result<SystemProxyState, AppError>;
     fn disable(&mut self) -> Result<SystemProxyState, AppError>;
     fn recover_pending(&mut self) -> Result<SystemProxyState, AppError>;
+    fn recover_owned(&mut self) -> Result<SystemProxyState, AppError> {
+        self.recover_pending()
+    }
+    fn recover_stale_on_startup(&mut self) -> Result<SystemProxyState, AppError> {
+        self.recover_pending()
+    }
 }
 
 pub struct PlatformSystemProxy<P> {
@@ -233,6 +239,14 @@ impl<P: SystemProxyPlatform> SystemProxyControl for PlatformSystemProxy<P> {
 
     fn recover_pending(&mut self) -> Result<SystemProxyState, AppError> {
         self.platform.recover_pending()
+    }
+
+    fn recover_owned(&mut self) -> Result<SystemProxyState, AppError> {
+        self.platform.recover_owned()
+    }
+
+    fn recover_stale_on_startup(&mut self) -> Result<SystemProxyState, AppError> {
+        self.platform.recover_stale_on_startup()
     }
 }
 
@@ -1068,7 +1082,7 @@ where
         let mut errors = Vec::new();
         let started = Instant::now();
         if self.system_proxy.recovery_pending()
-            && let Err(error) = self.system_proxy.recover_pending()
+            && let Err(error) = self.system_proxy.recover_owned()
         {
             errors.push(error);
         }

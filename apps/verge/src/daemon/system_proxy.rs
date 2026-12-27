@@ -8,6 +8,24 @@ pub(super) struct ProxySession {
     pub target: Option<SystemProxyTarget>,
     pub pac: Option<PacServer>,
     pub last_guard: Option<Instant>,
+    #[cfg(target_os = "windows")]
+    pub recovery_watcher: Option<Arc<crate::platform::WindowsProxyWatchController>>,
+}
+
+impl ProxySession {
+    pub(super) fn sync_recovery_watcher(&self) {
+        #[cfg(target_os = "windows")]
+        if let Some(watcher) = &self.recovery_watcher {
+            watcher.sync_target(self.target.as_ref());
+        }
+    }
+
+    pub(super) fn disarm_recovery_watcher(&self) {
+        #[cfg(target_os = "windows")]
+        if let Some(watcher) = &self.recovery_watcher {
+            watcher.sync_target(None);
+        }
+    }
 }
 impl Backend {
     pub(super) fn refresh_managed_services(&mut self) {
@@ -135,6 +153,7 @@ impl Backend {
                     }
                 };
                 self.proxy_session.target = Some(target);
+                self.proxy_session.sync_recovery_watcher();
                 self.refresh_pac_script();
                 state
             }
@@ -151,6 +170,7 @@ impl Backend {
                 self.proxy_session.target = None;
                 let state = self.system_proxy.recover_pending()?;
                 self.proxy_session.pac = None;
+                self.proxy_session.disarm_recovery_watcher();
                 state
             }
             other => return SystemProxyCommandHandler::new(&mut self.system_proxy).execute(other),
@@ -250,6 +270,7 @@ impl Backend {
         );
         if result.is_ok() {
             self.proxy_session.target = target;
+            self.proxy_session.sync_recovery_watcher();
             self.refresh_pac_script();
             self.proxy_session.last_guard = Some(Instant::now());
             if !settings.pac_mode {
@@ -320,6 +341,7 @@ impl Backend {
         }
         if let Some(target) = target {
             self.proxy_session.target = Some(target);
+            self.proxy_session.sync_recovery_watcher();
         }
         self.refresh_pac_script();
         self.proxy_session.last_guard = Some(Instant::now());
@@ -469,6 +491,7 @@ pub(super) fn disable_and_remember<P: crate::platform::SystemProxyPlatform>(
     session.target = None;
     let state = proxy.disable()?;
     session.pac = None;
+    session.disarm_recovery_watcher();
     Ok(state)
 }
 
@@ -486,6 +509,7 @@ fn synchronize_owned_proxy_with<P: crate::platform::SystemProxyPlatform>(
             proxy.configure(&target)?;
         }
         session.target = Some(target);
+        session.sync_recovery_watcher();
         Ok(())
     })();
     if let Err(mut error) = result {
@@ -497,6 +521,8 @@ fn synchronize_owned_proxy_with<P: crate::platform::SystemProxyPlatform>(
             error
                 .message
                 .push_str(&format!("; proxy recovery failed: {}", restore.message));
+        } else {
+            session.disarm_recovery_watcher();
         }
         session.pac = None;
         return Err(error);

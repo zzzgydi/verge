@@ -31,6 +31,13 @@ pub fn run() {
         }
         return;
     }
+    if args.get(1).map(String::as_str) == Some("--proxy-watch") {
+        if let Err(error) = platform::proxy_watch_main() {
+            eprintln!("Proxy recovery watcher ended: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.get(1).map(String::as_str) == Some("--script-worker") {
         script::worker_main();
         return;

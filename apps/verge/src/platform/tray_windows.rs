@@ -7,7 +7,7 @@ use std::{
     os::windows::ffi::OsStrExt as _,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicIsize, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
         mpsc::Receiver,
     },
 };
@@ -24,6 +24,7 @@ use windows_sys::Win32::{
         DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
         LibraryLoader::GetModuleHandleW,
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+        Threading::SetProcessShutdownParameters,
     },
     UI::{
         HiDpi::{
@@ -42,8 +43,8 @@ use windows_sys::Win32::{
             PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON,
             SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
             TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY,
-            WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-            WM_SETTINGCHANGE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+            WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
+            WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
         },
     },
 };
@@ -54,6 +55,7 @@ const WM_APP_SYNC_HOTKEY: u32 = WM_APP + 3;
 const WM_APP_BALLOON: u32 = WM_APP + 4;
 const TRAY_UID: u32 = 1;
 const CF_UNICODETEXT: u32 = 13;
+const DAEMON_SHUTDOWN_LEVEL: u32 = 0x03FF;
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum TrayIndicator {
@@ -128,10 +130,13 @@ pub struct TraySnapshot {
 }
 
 type CommandCallback = Arc<dyn Fn(TrayCommand) + Send + Sync + 'static>;
+type SessionEndCallback = Arc<dyn Fn() + Send + Sync + 'static>;
 
 struct TrayRuntime {
     snapshot: Mutex<TraySnapshot>,
     callback: Mutex<Option<CommandCallback>>,
+    session_end: Mutex<Option<SessionEndCallback>>,
+    session_end_handled: AtomicBool,
     pending_hotkey: Mutex<Option<Option<String>>>,
     pending_balloon: Mutex<Option<(String, String)>>,
     hwnd: AtomicIsize,
@@ -206,6 +211,8 @@ impl TrayService {
         let runtime = Arc::new(TrayRuntime {
             snapshot: Mutex::new(TraySnapshot::default()),
             callback: Mutex::new(None),
+            session_end: Mutex::new(None),
+            session_end_handled: AtomicBool::new(false),
             pending_hotkey: Mutex::new(None),
             pending_balloon: Mutex::new(None),
             hwnd: AtomicIsize::new(0),
@@ -218,6 +225,12 @@ impl TrayService {
     pub fn bind(self, on_command: impl Fn(TrayCommand) + Send + Sync + 'static) -> Arc<Self> {
         *self.runtime.callback.lock().unwrap() = Some(Arc::new(on_command));
         Arc::new(self)
+    }
+
+    /// Register a synchronous handler invoked on `WM_ENDSESSION(TRUE)` during
+    /// Windows logoff/reboot so system proxy settings are restored as early as possible.
+    pub fn set_session_end_handler(&self, on_session_end: impl Fn() + Send + Sync + 'static) {
+        *self.runtime.session_end.lock().unwrap() = Some(Arc::new(on_session_end));
     }
 
     pub fn write_clipboard_text(text: &str) -> Result<(), AppError> {
@@ -292,6 +305,9 @@ impl TrayService {
     ) {
         unsafe {
             let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            // Notify the daemon as early as possible during Windows logoff/reboot
+            // so system proxy restoration runs while WinINet and HKCU are still live.
+            let _ = SetProcessShutdownParameters(DAEMON_SHUTDOWN_LEVEL, 0);
         }
 
         let class_name = wide_null("VergeTrayWindowClass");
@@ -664,6 +680,21 @@ unsafe extern "system" fn tray_wnd_proc(
             {
                 let snapshot = runtime.snapshot.lock().unwrap().clone();
                 add_or_update_tray_icon(hwnd, &snapshot, NIM_MODIFY);
+            }
+            0
+        }
+        WM_QUERYENDSESSION => 1,
+        WM_ENDSESSION => {
+            if wparam != 0 {
+                if let Some(runtime) = ACTIVE_RUNTIME.get()
+                    && !runtime.session_end_handled.swap(true, Ordering::SeqCst)
+                {
+                    let handler = runtime.session_end.lock().unwrap().clone();
+                    if let Some(handler) = handler {
+                        handler();
+                    }
+                }
+                remove_tray_icon(hwnd);
             }
             0
         }

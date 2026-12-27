@@ -104,6 +104,81 @@ fn add_mihomo_paths(command: &mut Command, working_dir: &Path, config: &Path) {
         .arg(dunce::simplified(config));
 }
 
+/// Normal-user Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+///
+/// The handle is non-inheritable so only the daemon owns it: if the daemon crashes or is
+/// terminated abnormally, the Windows kernel closes the handle and immediately terminates
+/// the daemon-spawned Mihomo child (and any descendants) without requiring admin or helper.
+#[cfg(windows)]
+struct WindowsProcessJob(std::os::windows::io::OwnedHandle);
+
+#[cfg(windows)]
+impl WindowsProcessJob {
+    fn create() -> io::Result<Self> {
+        use std::os::windows::io::FromRawHandle as _;
+        use windows_sys::Win32::{
+            Foundation::CloseHandle,
+            System::JobObjects::{
+                CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject,
+            },
+        };
+
+        let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let configured = unsafe {
+            SetInformationJobObject(
+                raw,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if configured == 0 {
+            let err = io::Error::last_os_error();
+            unsafe {
+                CloseHandle(raw);
+            }
+            return Err(err);
+        }
+        // SAFETY: `raw` is a newly created valid job handle owned exclusively by this process.
+        Ok(Self(unsafe {
+            std::os::windows::io::OwnedHandle::from_raw_handle(raw as _)
+        }))
+    }
+
+    fn assign(&self, child: &mut Child) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::{
+            Foundation::HANDLE,
+            System::JobObjects::AssignProcessToJobObject,
+        };
+
+        let assigned = unsafe {
+            AssignProcessToJobObject(
+                self.0.as_raw_handle() as HANDLE,
+                child.as_raw_handle() as HANDLE,
+            )
+        };
+        if assigned == 0 {
+            let err = io::Error::last_os_error();
+            // If the child already exited before assignment, there is nothing left to reap.
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return Ok(());
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
 pub fn validate_config_file(
     binary: &Path,
     working_dir: &Path,
@@ -142,7 +217,11 @@ fn validate_config_file_with_timeout(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
+    #[cfg(windows)]
+    let validation_job = WindowsProcessJob::create().map_err(core_io_error)?;
     let mut child = command.spawn().map_err(core_io_error)?;
+    #[cfg(windows)]
+    validation_job.assign(&mut child).map_err(core_io_error)?;
     let mut stderr = child.stderr.take().expect("piped validation stderr");
     let reader = thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -184,6 +263,8 @@ fn validate_config_file_with_timeout(
             }
             thread::sleep(Duration::from_millis(10));
         };
+        #[cfg(windows)]
+        drop(validation_job);
         let status = match observed {
             Ok(Some(status)) => Ok(status),
             Ok(None) => child.wait().map_err(core_io_error),
@@ -356,6 +437,8 @@ pub struct CoreSupervisor {
     #[cfg(unix)]
     leased_child: bool,
     #[cfg(windows)]
+    child_job: Option<WindowsProcessJob>,
+    #[cfg(windows)]
     managed_helper_pipe: Option<PathBuf>,
     #[cfg(windows)]
     managed_lease: Option<crate::platform::TunLease>,
@@ -391,6 +474,8 @@ impl CoreSupervisor {
             lifeline: None,
             #[cfg(unix)]
             leased_child: false,
+            #[cfg(windows)]
+            child_job: None,
             #[cfg(windows)]
             managed_helper_pipe: None,
             #[cfg(windows)]
@@ -642,12 +727,16 @@ impl CoreSupervisor {
             command
         };
         add_mihomo_paths(&mut command, &self.config.working_dir, &self.config_path);
+        #[cfg(windows)]
+        let job = WindowsProcessJob::create().map_err(core_io_error)?;
         let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(core_io_error)?;
+        #[cfg(windows)]
+        job.assign(&mut child).map_err(core_io_error)?;
         if let Some(stdout) = child.stdout.take() {
             self.log_readers
                 .push(self.logs.attach(stdout, LogStream::Stdout));
@@ -660,6 +749,10 @@ impl CoreSupervisor {
         #[cfg(unix)]
         {
             self.leased_child = self.tun_fd.is_some();
+        }
+        #[cfg(windows)]
+        {
+            self.child_job = Some(job);
         }
         self.child = Some(child);
         self.generation = self.generation.saturating_add(1);
@@ -704,6 +797,10 @@ impl CoreSupervisor {
         {
             self.leased_child = false;
             self.lifeline = None;
+        }
+        #[cfg(windows)]
+        {
+            self.child_job = None;
         }
         self.finish_log_readers();
         self.handle_exit(status.code(), now);
@@ -757,7 +854,12 @@ impl CoreSupervisor {
                     thread::sleep(Duration::from_millis(2));
                 }
             }
-            child.kill().map_err(core_io_error)?;
+            let kill_result = child.kill().map_err(core_io_error);
+            #[cfg(windows)]
+            {
+                self.child_job = None;
+            }
+            kill_result?;
             child.wait().map_err(core_io_error)?;
         }
         self.finish_stop();
@@ -772,6 +874,10 @@ impl CoreSupervisor {
         #[cfg(unix)]
         {
             self.lifeline = None;
+        }
+        #[cfg(windows)]
+        {
+            self.child_job = None;
         }
         self.finish_log_readers();
         self.restart_attempts = 0;
@@ -852,6 +958,68 @@ mod tests {
     };
 
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_process_job_reaps_child_and_descendants_when_job_closes() {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let job = WindowsProcessJob::create().unwrap();
+        let mut child = Command::new("cmd.exe")
+            .args(["/C", "echo ready & ping -n 30 127.0.0.1 >NUL"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        job.assign(&mut child).unwrap();
+
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut ready = String::new();
+        stdout.read_line(&mut ready).unwrap();
+        assert!(ready.contains("ready"));
+        assert!(child.try_wait().unwrap().is_none());
+
+        // Dropping the job closes the last handle, mirroring abnormal daemon termination.
+        drop(job);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "assigned child survived job close"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Stdout pipe must also reach EOF once descendants (ping.exe) are terminated.
+        let mut rest = Vec::new();
+        stdout.read_to_end(&mut rest).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_normal_mode_supervisor_attaches_job_and_clears_on_stop() {
+        let directory = TestDir::new("win-job-supervisor");
+        let candidate = directory.0.join("config.yaml");
+        fs::write(&candidate, "mode: rule\n").unwrap();
+        let script = directory.0.join("fake-mihomo.cmd");
+        fs::write(&script, "@echo off\r\nping -n 30 127.0.0.1 >NUL\r\n").unwrap();
+
+        let mut settings = config(&directory.0);
+        settings.binary = script;
+        let mut supervisor = CoreSupervisor::new(settings, candidate).unwrap();
+        supervisor.start().unwrap();
+        assert!(supervisor.child_job.is_some());
+        supervisor.stop().unwrap();
+        assert!(supervisor.child_job.is_none());
+        assert_eq!(supervisor.state(), &SupervisorState::Stopped);
+    }
 
     #[cfg(windows)]
     #[test]

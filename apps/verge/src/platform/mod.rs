@@ -4,6 +4,10 @@ mod network_context;
 mod pac;
 #[cfg(any(not(target_os = "macos"), test))]
 mod desktop_proxy;
+mod proxy_watch;
+#[cfg(target_os = "windows")]
+pub(crate) use proxy_watch::WindowsProxyWatchController;
+pub(crate) use proxy_watch::proxy_watch_main;
 #[cfg(target_os = "macos")]
 mod proxy_snapshot;
 pub use network_context::{MacNetworkContextProvider, NetworkContextProvider};
@@ -993,6 +997,16 @@ pub trait SystemProxyPlatform {
     fn list_network_services(&mut self) -> Result<Vec<String>, AppError>;
     fn disable(&mut self, services: &[String]) -> Result<SystemProxyState, AppError>;
     fn recover_pending(&mut self) -> Result<SystemProxyState, AppError>;
+    /// Restore only if the pending record belongs to this daemon instance and the live
+    /// OS proxy still matches what this instance configured.
+    fn recover_owned(&mut self) -> Result<SystemProxyState, AppError> {
+        self.recover_pending()
+    }
+    /// Restore a stale recovery record from a previous crashed daemon on startup only
+    /// if the live OS proxy still matches the applied target (preserving user changes).
+    fn recover_stale_on_startup(&mut self) -> Result<SystemProxyState, AppError> {
+        self.recover_pending()
+    }
 }
 
 #[derive(Default)]
@@ -1839,6 +1853,14 @@ impl SystemProxyPlatform for MacSystemProxy<SystemProxyRunner> {
 
     fn recover_pending(&mut self) -> Result<SystemProxyState, AppError> {
         self.inner.recover_pending()
+    }
+
+    fn recover_owned(&mut self) -> Result<SystemProxyState, AppError> {
+        self.inner.recover_owned()
+    }
+
+    fn recover_stale_on_startup(&mut self) -> Result<SystemProxyState, AppError> {
+        self.inner.recover_stale_on_startup()
     }
 }
 

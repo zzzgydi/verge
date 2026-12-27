@@ -285,7 +285,7 @@ pub(crate) fn translate_windows_bypass_entries(domains: &[String]) -> Result<Vec
     Ok(out)
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SystemProxyTarget {
     Manual {
         endpoint: ProxyEndpoint,

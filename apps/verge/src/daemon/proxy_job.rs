@@ -66,6 +66,7 @@ pub(super) fn start(
                     match system_proxy::enable_and_remember(&mut proxy, settings, &target) {
                         Ok(state) => {
                             session.target = Some(target);
+                            session.sync_recovery_watcher();
                             Ok(state)
                         }
                         Err(error) => {
@@ -83,6 +84,7 @@ pub(super) fn start(
                     session.target = None;
                     proxy.recover_pending().inspect(|_| {
                         session.pac = None;
+                        session.disarm_recovery_watcher();
                     })
                 }
                 SystemProxyCommand::GetState => unreachable!("reads are not proxy jobs"),
