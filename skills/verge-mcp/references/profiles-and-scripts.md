@@ -7,7 +7,7 @@ Load this reference when inspecting or editing Clash/Mihomo profiles, routing ru
 - `verge_profiles`: lists all saved profiles (active and inactive) with `id`, `name`, `source_kind` (`local` vs `remote`), and `is_active`.
 - `verge_get_profile_detail`: accepts `profile_id` or `name`. For large profiles, call once to inspect `top_level_keys`, then re-call with `section` (e.g. `"proxies"`, `"proxy-groups"`, `"rules"`, `"dns"`) to filter output. Output is still bounded by `max_chars`; raise `max_chars` up to `262144` if `yaml_truncated` is `true`.
 - `verge_get_global_layers`: returns global MergeConfig overrides, the global JS script, persisted redacted `dns_yaml` (returned even when `dns_override_enabled` is `false` so you can read before editing), non-secret network settings, and `undo_history_count`.
-- **Automatic scrubbing**: profile/config reads and previews scrub recognized sensitive fields—passwords, UUIDs, private keys, passphrases, `tuic-server`/`users`, `authentication`, controller secrets, provider headers, and subscription URLs. User-authored scripts and YAML comments are returned as written, so avoid embedding raw secrets in them.
+- **Automatic scrubbing**: profile/config reads and previews scrub recognized sensitive fields—passwords, UUIDs, private keys, passphrases, `tuic-server`/`users`, `authentication`, controller secrets, provider headers, and subscription URLs—and scripts pass through text redaction. Returned text can still retain unrecognized sensitive data, so avoid embedding raw secrets in scripts or YAML.
 
 ## 2. Editing Layers & Redaction Contract
 
