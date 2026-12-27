@@ -708,7 +708,7 @@ mod tun_dialog {
                 } else if !is_macos {
                     tr(lang, "settings.network.tun.helper.non_macos_note")
                 } else {
-                    tr(lang, "settings.system.helper.desc")
+                    tr(lang, "settings.system.helper.desc_macos")
                 };
 
                 let (

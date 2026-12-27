@@ -870,7 +870,11 @@ fn build_system_section(
             field()
                 .debug_id("settings-helper")
                 .label(tr(lang, "settings.system.helper"))
-                .description(tr(lang, "settings.system.helper.desc"))
+                .description(if cfg!(target_os = "macos") {
+                    tr(lang, "settings.system.helper.desc_macos")
+                } else {
+                    tr(lang, "settings.system.helper.desc")
+                })
                 .keywords(&[
                     "helper",
                     "daemon",
