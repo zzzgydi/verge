@@ -375,9 +375,6 @@ fn normalize_sha256_hex(raw: &str) -> Result<String, AppError> {
 }
 
 fn is_symlink_or_reparse(metadata: &fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt as _;
@@ -386,7 +383,7 @@ fn is_symlink_or_reparse(metadata: &fs::Metadata) -> bool {
     }
     #[cfg(not(windows))]
     {
-        false
+        metadata.file_type().is_symlink()
     }
 }
 
