@@ -1,4 +1,4 @@
-//! Bounded networksetup subprocesses; sysproxy still validates arguments and exit status.
+//! Bounded networksetup subprocesses. Callers validate arguments and check exit status.
 use std::{
     io::{self, Read},
     os::unix::io::AsRawFd,

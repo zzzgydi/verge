@@ -282,6 +282,55 @@ fn normal_disable_handles_empty_original_endpoints_without_rewriting_addresses()
 }
 
 #[test]
+fn two_services_use_eight_writes_without_helper_and_restore_disabled_ports() {
+    let (_dir, mut proxy, services, target) = fixture(7890, false);
+    let services = &services[..2];
+    for service in &mut proxy.runner.services {
+        service.bypass = vec!["*.local".into()];
+    }
+    let original = proxy.runner.services.clone();
+    assert!(target.matches(&proxy.configure(services, &target).unwrap()));
+    assert_eq!(proxy.runner.writes, 8);
+    assert!(!proxy.runner.calls.iter().any(|c| c[0].ends_with("state")));
+    proxy.runner.writes = 0;
+    proxy.disable(services).unwrap();
+    assert_eq!(proxy.runner.writes, 14);
+    assert_eq!(proxy.runner.services, original);
+    assert!(!proxy.recovery_path.exists());
+}
+
+#[test]
+fn failure_during_address_or_bypass_write_restores_both_services() {
+    for fail in 1..=8 {
+        let (_dir, mut proxy, services, target) = fixture(7890, false);
+        for state in &mut proxy.runner.services {
+            state.bypass.clear();
+        }
+        let original = proxy.runner.services.clone();
+        proxy.runner.fail_write = Some(fail);
+        let err = proxy.configure(&services[..2], &target).unwrap_err();
+        assert!(err.message.contains("injected write failure"));
+        assert_eq!(proxy.runner.services, original);
+        assert!(!proxy.recovery_path.exists());
+    }
+}
+
+#[test]
+fn new_pac_url_enables_once_per_service_and_restores_saved_disabled_url() {
+    let (_dir, mut proxy, services, _) = fixture(7890, false);
+    for service in &mut proxy.runner.services {
+        service.auto_proxy.url = Some("http://localhost/old.pac".into());
+    }
+    let original = proxy.runner.services.clone();
+    let target = SystemProxyTarget::Pac {
+        url: "http://localhost/new.pac".into(),
+    };
+    assert!(target.matches(&proxy.configure(&services, &target).unwrap()));
+    assert_eq!(proxy.runner.writes, services.len());
+    assert_eq!(proxy.disable(&services).unwrap().services, original);
+}
+
+#[test]
 fn changed_endpoints_are_written_and_pac_is_disabled_first() {
     let (_dir, mut proxy, services, target) = fixture(8080, false);
     for service in &mut proxy.runner.services {
@@ -290,7 +339,7 @@ fn changed_endpoints_are_written_and_pac_is_disabled_first() {
     }
     let actual = proxy.configure(&services, &target).unwrap();
     assert!(target.matches(&actual));
-    assert_eq!(proxy.runner.calls.len(), 68);
+    assert_eq!(proxy.runner.calls.len(), 56);
     for service in services {
         let writes: Vec<_> = proxy
             .runner

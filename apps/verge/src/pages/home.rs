@@ -1027,19 +1027,30 @@ fn local_proxy_column(view: &MainView, cx: &mut Context<MainView>) -> Div {
                                 .child(tr(lang, "home.system_proxy")),
                         )
                         .child(
-                            div().flex_shrink_0().child(
-                                Switch::new("system-proxy")
-                                    .accessibility_label(tr(lang, "home.system_proxy"))
-                                    .checked(view.state.system_proxy_enabled())
-                                    .disabled(system_proxy_disabled)
-                                    .when(!system_proxy_disabled, |switch| switch.cursor_pointer())
-                                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                                        this.dispatch(
-                                            UiAction::SetSystemProxy { enabled: *checked },
-                                            cx,
-                                        );
-                                    })),
-                            ),
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_2()
+                                .when(view.state.system_proxy_switching(), |row| {
+                                    row.child(super::components::proxy_switch_progress(cx))
+                                })
+                                .child(
+                                    Switch::new("system-proxy")
+                                        .accessibility_label(tr(lang, "home.system_proxy"))
+                                        .checked(view.state.system_proxy_enabled())
+                                        .disabled(system_proxy_disabled)
+                                        .when(!system_proxy_disabled, |switch| {
+                                            switch.cursor_pointer()
+                                        })
+                                        .on_click(cx.listener(
+                                            move |this, checked: &bool, _, cx| {
+                                                this.dispatch(
+                                                    UiAction::SetSystemProxy { enabled: *checked },
+                                                    cx,
+                                                );
+                                            },
+                                        )),
+                                ),
                         ),
                 )
                 .child(

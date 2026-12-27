@@ -1660,6 +1660,34 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
         Ok(restored)
     }
 
+    // networksetup enables a manual proxy or PAC as part of setting its address.
+    // sysproxy's combined setters always follow it with a second state write.
+    // Keep those setters for disabled snapshots: writing the address requires
+    // an explicit OFF afterwards, even when the old switch was already off.
+    fn write_enabled_address(
+        &mut self,
+        command: &str,
+        service: &str,
+        args: &[&str],
+    ) -> Result<(), AppError> {
+        if service.starts_with('-') || service.trim().is_empty() {
+            return Err(platform_error("invalid network service"));
+        }
+        validate_argument("network service", service)?;
+        let mut argv = vec![command, service];
+        argv.extend_from_slice(args);
+        let output = self.runner.run(&argv).map_err(platform_io_error)?;
+        if !output.status.success() {
+            return Err(platform_error(format!(
+                "networksetup {command} failed ({}): {}{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            )));
+        }
+        Ok(())
+    }
+
     fn set_protocol(
         &mut self,
         protocol: ProxyType,
@@ -1668,6 +1696,16 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
     ) -> Result<(), AppError> {
         if state.enabled {
             ProxyEndpoint::new(&state.endpoint.host, state.endpoint.port)?;
+            let command = match protocol {
+                ProxyType::Http => "-setwebproxy",
+                ProxyType::Https => "-setsecurewebproxy",
+                ProxyType::Socks => "-setsocksfirewallproxy",
+            };
+            return self.write_enabled_address(
+                command,
+                service,
+                &[&state.endpoint.host, &state.endpoint.port.to_string()],
+            );
         }
         let proxy = sysproxy::Sysproxy {
             enable: state.enabled,
@@ -1681,6 +1719,11 @@ impl<R: sysproxy::macos::CommandRunner> MacSystemProxy<R> {
     }
 
     fn apply_auto_proxy(&mut self, service: &str, state: &AutoProxyState) -> Result<(), AppError> {
+        if state.enabled {
+            let url = state.url.as_deref().unwrap_or_default();
+            validate_argument("PAC URL", url)?;
+            return self.write_enabled_address("-setautoproxyurl", service, &[url]);
+        }
         let proxy = sysproxy::Autoproxy {
             enable: state.enabled,
             url: state.url.clone().unwrap_or_default(),
@@ -2545,9 +2588,7 @@ mod tests {
                 Ok("There aren't any bypass domains set on Wi-Fi.\n".into()),
             ]);
         }
-        runner
-            .outputs
-            .extend([Ok(String::new()), Ok(String::new())]);
+        runner.outputs.push_back(Ok(String::new()));
         snapshot_outputs(&mut runner, 1);
         let mut proxy = MacSystemProxy::new(runner, &recovery);
         let old = ProxyEndpoint::new("127.0.0.1", 7890).unwrap();
@@ -2561,7 +2602,7 @@ mod tests {
             .iter()
             .filter(|call| call.get(1).is_some_and(|arg| arg.starts_with("-set")))
             .collect::<Vec<_>>();
-        assert_eq!(writes.len(), 2);
+        assert_eq!(writes.len(), 1);
         assert_eq!(writes[0][1], "-setwebproxy");
         assert_eq!(writes[0].last().unwrap(), "9000");
         assert_eq!(
@@ -2654,7 +2695,7 @@ mod tests {
         write_recovery(&recovery, &recovery_fixture()).unwrap();
         let original = fs::read(&recovery).unwrap();
         let mut runner = FakeRunner::default();
-        runner.outputs.extend((0..9).map(|_| Ok(String::new())));
+        runner.outputs.extend((0..8).map(|_| Ok(String::new())));
         runner.outputs.push_back(Err(platform_error("read failed")));
         let mut proxy = MacSystemProxy::new(runner, &recovery);
         assert!(
@@ -2668,7 +2709,7 @@ mod tests {
         proxy
             .runner
             .outputs
-            .extend((0..9).map(|_| Ok(String::new())));
+            .extend((0..8).map(|_| Ok(String::new())));
         snapshot_outputs(&mut proxy.runner, 1);
         let restored = proxy.recover_pending().unwrap();
         assert_eq!(restored, recovery_fixture());
@@ -2699,9 +2740,9 @@ mod tests {
             runner
                 .outputs
                 .push_back(Err(platform_error("initial read unavailable")));
-            runner.outputs.extend((0..9).map(|_| Ok(String::new())));
+            runner.outputs.extend((0..8).map(|_| Ok(String::new())));
             snapshot_outputs(&mut runner, 1);
-            runner.outputs[10 + index] = Ok(actual);
+            runner.outputs[9 + index] = Ok(actual);
             let mut proxy = MacSystemProxy::new(runner, &recovery);
             let error = proxy.disable(&["Wi-Fi".into()]).unwrap_err();
             assert!(error.message.contains("did not match"));
@@ -2721,7 +2762,7 @@ mod tests {
         };
         write_recovery(&recovery, &saved).unwrap();
         let mut runner = FakeRunner::default();
-        runner.outputs.extend((0..8).map(|_| Ok(String::new())));
+        runner.outputs.extend((0..7).map(|_| Ok(String::new())));
         snapshot_outputs(&mut runner, 1);
         let mut proxy = MacSystemProxy::new(runner, &recovery);
         let restored = proxy.recover_pending().unwrap();
@@ -2820,7 +2861,7 @@ mod tests {
         let recovery = directory.0.join("recovery.json");
         let mut runner = FakeRunner::default();
         snapshot_outputs(&mut runner, 1);
-        runner.outputs.extend((0..7).map(|_| Ok(String::new())));
+        runner.outputs.extend((0..4).map(|_| Ok(String::new())));
         unified_outputs(&mut runner, false);
         let mut proxy = MacSystemProxy::new(runner, &recovery);
         let services = ["Wi-Fi".into()];
@@ -2846,12 +2887,12 @@ mod tests {
             .iter()
             .filter(|c| c[1].starts_with("-set"))
             .collect();
-        assert_eq!(writes.len(), 7);
+        assert_eq!(writes.len(), 4);
         assert_eq!(writes[0][1], "-setwebproxy");
         for (index, command) in [
             (0, "-setwebproxy"),
-            (2, "-setsecurewebproxy"),
-            (4, "-setsocksfirewallproxy"),
+            (1, "-setsecurewebproxy"),
+            (2, "-setsocksfirewallproxy"),
         ] {
             assert_eq!(writes[index][1], command);
             assert_eq!(&writes[index][3..], &["127.0.0.1", "7897"]);
@@ -2860,7 +2901,7 @@ mod tests {
         proxy
             .runner
             .outputs
-            .extend((0..5).map(|_| Ok(String::new())));
+            .extend((0..4).map(|_| Ok(String::new())));
         unified_outputs(&mut proxy.runner, true);
         let pac = SystemProxyTarget::Pac {
             url: "http://127.0.0.1:1234/proxy.pac".into(),
@@ -2883,9 +2924,10 @@ mod tests {
             .iter()
             .filter(|c| c[1].starts_with("-set"))
             .collect();
-        assert_eq!(writes[7][1], "-setwebproxystate");
-        assert_eq!(writes[9][1], "-setsocksfirewallproxystate");
-        assert_eq!(writes[11][1], "-setautoproxystate");
+        assert_eq!(writes[4][1], "-setwebproxystate");
+        assert_eq!(writes[6][1], "-setsocksfirewallproxystate");
+        assert_eq!(writes[7][1], "-setautoproxyurl");
+        assert_eq!(writes.len(), 8);
     }
 
     #[cfg(target_os = "macos")]
@@ -2895,9 +2937,9 @@ mod tests {
         let recovery = directory.0.join("recovery.json");
         let mut runner = FakeRunner::default();
         snapshot_outputs(&mut runner, 1);
-        runner.outputs.extend((0..6).map(|_| Ok(String::new())));
+        runner.outputs.extend((0..3).map(|_| Ok(String::new())));
         snapshot_outputs(&mut runner, 1);
-        runner.outputs.extend((0..9).map(|_| Ok(String::new())));
+        runner.outputs.extend((0..8).map(|_| Ok(String::new())));
         snapshot_outputs(&mut runner, 1);
         let mut proxy = MacSystemProxy::new(runner, &recovery);
         let error = proxy
@@ -2924,11 +2966,11 @@ mod tests {
         let recovery = directory.0.join("recovery.json");
         let mut runner = FakeRunner::default();
         snapshot_outputs(&mut runner, 2);
-        runner.outputs.extend((0..6).map(|_| Ok(String::new())));
+        runner.outputs.extend((0..3).map(|_| Ok(String::new())));
         runner
             .outputs
             .push_back(Err(platform_error("permission denied")));
-        runner.outputs.extend((0..18).map(|_| Ok(String::new())));
+        runner.outputs.extend((0..16).map(|_| Ok(String::new())));
         snapshot_outputs(&mut runner, 2);
         let mut proxy = MacSystemProxy::new(runner, &recovery);
         let error = proxy
@@ -2955,7 +2997,7 @@ mod tests {
                         .runner
                         .calls
                         .iter()
-                        .skip(17)
+                        .skip(14)
                         .any(|call| call[1] == command && call[2] == service)
                 );
             }

@@ -70,7 +70,7 @@ Source YAML
 ## System Proxy & TUN Mode
 
 ### System Proxy
-System proxy writes use [sysproxy-rs](https://github.com/zzzgydi/sysproxy-rs) with SystemConfiguration snapshots (`networksetup` fallback), recovery records, rollback, post-write verification, and an optional proxy guard. Changing the mixed port retargets only enabled system proxy endpoints managed by Verge.
+On macOS, Verge snapshots network services through SystemConfiguration and falls back to [sysproxy-rs](https://github.com/zzzgydi/sysproxy-rs) for command-line reads. The optional Helper writes all changed services in one transaction. Without it, Verge applies only the differences using `networksetup`. Setting an HTTP, HTTPS, SOCKS or PAC address also enables it, so only restoring a disabled address needs a subsequent switch-off. If only the switch changed, Verge preserves the saved address. Both paths retain recovery records, rollback, post-write verification and the optional proxy guard. Changing the mixed port retargets only enabled system proxy endpoints managed by Verge.
 
 ### TUN Mode (`verge-helper`)
 TUN mode is managed via the narrowly scoped privileged helper `verge-helper` (protocol v2):

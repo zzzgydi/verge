@@ -3,6 +3,17 @@ use crate::appearance::{self, metrics};
 use gpui_kit::component::{ActiveTheme as _, InteractiveElementExt as _, StyledExt as _, h_flex};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
+/// Keep the switch at its confirmed value until macOS has applied the change.
+pub(super) fn proxy_switch_progress(cx: &App) -> Div {
+    use gpui_kit::component::{Sizable as _, Size, spinner::Spinner};
+    div()
+        .debug_selector(|| "system-proxy-progress".into())
+        .size(px(14.))
+        .flex_shrink_0()
+        .text_color(cx.theme().primary)
+        .child(Spinner::new().with_size(Size::Size(px(14.))))
+}
+
 struct WindowDragState {
     should_move: bool,
 }

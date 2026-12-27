@@ -5,7 +5,7 @@ Load this reference when inspecting or modifying network settings, system proxy/
 ## 1. Domain-Specific Guidance
 
 - **Runtime & TUN status**: `verge_status` returns runtime status, `app_version`, `helper_status`, `data_directory`, and redacted `external_controller` (`{ enabled, address, has_secret }`, never exposes `secret`). When TUN mode is unavailable, check `verge_status.helper_status` first (`not_installed` / `incompatible` means the user must install or repair the privileged Helper manually in Verge Settings).
-- **DNS override**: before editing `dns_yaml`, read the persisted redacted `dns_yaml` via `verge_get_global_layers` (returned even when `dns_override_enabled` is `false`).
+- **DNS override**: before editing `dns_yaml`, read the persisted redacted `dns_yaml` via `verge_get_global_layers` (returned even when `dns_override_enabled` is `false`). **Do not round-trip `[REDACTED]` placeholders back into `verge_update_network_settings(dns_yaml=...)`**: unlike `verge_update_profile_yaml`, DNS writes replace `dns_yaml` verbatim without restoring redacted resolver tokens or paths. If the existing `dns_yaml` contains `[REDACTED]` endpoints, ask the user before overwriting or have them edit it in Verge Settings.
 - **System proxy bypass & PAC**:
   - Always inspect with `verge_get_system_proxy` first (`effective_bypass`, per-service `services[]`, `partial_enabled`).
   - Prefer incremental `verge_update_system_proxy(add_bypass=[...], remove_bypass=[...])` instead of replacing `bypass` wholesale so existing user entries are never cleared (`bypass` is mutually exclusive with `add_bypass`/`remove_bypass`).

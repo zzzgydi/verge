@@ -1,4 +1,4 @@
-//! Fresh, read-only preference snapshots. Writes still use the checked sysproxy backend.
+//! Fresh, read-only SystemConfiguration snapshots for proxy transactions.
 use super::*;
 use core_foundation::{
     array::CFArray,

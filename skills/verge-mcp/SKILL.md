@@ -21,9 +21,9 @@ Use this skill when working with Verge through its local MCP server. Follow the 
 3. **Preview every JS script before saving**
    - Always call `verge_preview_script` (Boa 0.22 sandbox + `mihomo -t` + redacted diff) before `verge_set_profile_script` or `verge_set_global_script`. Do not save until `mihomo_valid` is `true` and all warnings are understood.
 
-4. **Use two-step soft confirmation for high-impact actions**
-   - For destructive or connectivity-affecting writes (and remote YAML overwrites), call once without `confirmed: true` (or `allow_remote_overwrite: true`) to receive `needs_confirmation: true` with tool-specific impact details (such as `impact_warning`, `risk`, `changes_summary`, `summary`, or `recommended_tool`) without mutating state.
-   - Show the exact changes and disconnect/irreversibility impact to the user in chat. Re-call with confirmation only after explicit approval.
+4. **Confirm high-impact actions before mutating**
+   - For tools that support a `confirmed` or `allow_remote_overwrite` gate, call once without that flag to receive `needs_confirmation: true` with tool-specific impact details (such as `impact_warning`, `risk`, `changes_summary`, `summary`, or `recommended_tool`) without mutating state. Show the exact changes and disconnect/data-loss/irreversibility impact in chat, and re-call with confirmation only after explicit approval.
+   - Direct tools without a `confirmed` parameter execute on the first call; for disruptive or state-clearing actions (such as `verge_close_connections` or `tap_control(action="clear_flows")`), obtain explicit user approval before calling if the user has not already requested it.
 
 5. **Summarize changes & rollback accurately**
    - Report what changed, whether Mihomo reloaded (`reloaded: true/false`), and retain any returned `snapshot_id`.

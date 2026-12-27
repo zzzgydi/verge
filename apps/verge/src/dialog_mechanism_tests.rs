@@ -94,6 +94,8 @@ fn system_proxy_switch_stays_in_place_and_waits_for_confirmation(cx: &mut TestAp
                 assert!(!v.state.system_proxy_enabled());
             })
         });
+        let progress = cx.debug_bounds("system-proxy-progress").unwrap();
+        assert!(progress.right() <= toggle.left());
         let initial_bounds = toggle;
         let toggle = cx.update(|window, _| {
             gpui_kit::base::test_support::snapshots(window)
@@ -140,6 +142,7 @@ fn system_proxy_switch_stays_in_place_and_waits_for_confirmation(cx: &mut TestAp
             })
         });
         cx.run_until_parked();
+        assert!(cx.debug_bounds("system-proxy-progress").is_none());
         let restored = cx.update(|window, _| {
             gpui_kit::base::test_support::snapshots(window)
                 .into_iter()
