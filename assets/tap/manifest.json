@@ -26,6 +26,12 @@
       "download_url": "",
       "archive_sha256": "",
       "executable_sha256": ""
+    },
+    "aarch64-pc-windows-msvc": {
+      "asset": "",
+      "download_url": "",
+      "archive_sha256": "",
+      "executable_sha256": ""
     }
   }
 }

@@ -26,19 +26,33 @@ def make_tar_gz(member_name, payload):
     return buf.getvalue()
 
 
+def make_zip(member_name, payload):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(member_name, payload)
+    return buf.getvalue()
+
+
 class TapReleaseTests(unittest.TestCase):
     def test_repo_manifest_has_expected_unreleased_structure(self):
         manifest_path = Path(__file__).resolve().parent.parent / "assets/tap/manifest.json"
         manifest = json.loads(manifest_path.read_text())
         self.assertEqual(manifest["schema_version"], 1)
         self.assertTrue(manifest["release_url"].startswith("https://github.com/zzzgydi/verge-tap/releases"))
-        for target in (
+        expected_targets = (
             "aarch64-apple-darwin",
             "x86_64-unknown-linux-gnu",
             "aarch64-unknown-linux-gnu",
             "x86_64-pc-windows-msvc",
-        ):
-            self.assertIn(target, manifest["targets"])
+            "aarch64-pc-windows-msvc",
+        )
+        self.assertCountEqual(manifest["targets"], expected_targets)
+        for target in expected_targets:
+            entry = manifest["targets"][target]
+            for field in ("asset", "download_url", "archive_sha256", "executable_sha256"):
+                self.assertIn(field, entry)
+            if manifest["version"] == "unreleased":
+                self.assertFalse(release.is_target_pinned(manifest, target))
 
     def test_platform_alias_resolution(self):
         self.assertEqual(release.resolve_target("darwin-arm64"), "aarch64-apple-darwin")
@@ -63,17 +77,24 @@ class TapReleaseTests(unittest.TestCase):
                     "download_url": "",
                     "archive_sha256": "",
                     "executable_sha256": "",
-                }
+                },
+                "aarch64-pc-windows-msvc": {
+                    "asset": "",
+                    "download_url": "",
+                    "archive_sha256": "",
+                    "executable_sha256": "",
+                },
             },
         }
         with tempfile.TemporaryDirectory() as directory:
-            result = release.fetch_sidecar(
-                manifest,
-                "darwin-arm64",
-                cache_dir=Path(directory) / "cache",
-                env_override="",
-            )
-            self.assertIsNone(result)
+            for platform_name in ("darwin-arm64", "windows-arm64"):
+                result = release.fetch_sidecar(
+                    manifest,
+                    platform_name,
+                    cache_dir=Path(directory) / "cache",
+                    env_override="",
+                )
+                self.assertIsNone(result)
 
     def test_unreleased_manifest_uses_local_cache_binary(self):
         manifest = {
@@ -249,6 +270,42 @@ class TapReleaseTests(unittest.TestCase):
                 updated["targets"]["x86_64-pc-windows-msvc"]["executable_sha256"],
                 hashlib.sha256(win_bin).hexdigest(),
             )
+
+    def test_default_update_and_cold_fetch_cover_all_repo_targets(self):
+        repo_manifest = Path(__file__).resolve().parent.parent / "assets/tap/manifest.json"
+        initial = json.loads(repo_manifest.read_text())
+        archives = {}
+        for target, meta in release.TARGETS.items():
+            asset = meta["asset_template"].format(tag="v0.1.0", version="0.1.0")
+            pack = make_zip if asset.endswith(".zip") else make_tar_gz
+            archives[asset] = pack(meta["executable"], target.encode())
+
+        def digest(_tag, asset):
+            return hashlib.sha256(archives[asset]).hexdigest()
+
+        def download(url, dest):
+            dest.write_bytes(archives[url.rsplit("/", 1)[-1]])
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(release, "upstream_digest", side_effect=digest), \
+                patch.object(release, "download_archive", side_effect=download):
+            manifest_path = Path(directory) / "manifest.json"
+            manifest_path.write_text(json.dumps(initial))
+            release.update_manifest(manifest_path, initial, "v0.1.0")
+            updated = json.loads(manifest_path.read_text())
+            self.assertEqual(updated["version"], "0.1.0")
+            self.assertEqual(set(updated["targets"]), set(release.TARGETS))
+            cache = Path(directory) / "cache"
+            for target, meta in release.TARGETS.items():
+                with self.subTest(target=target):
+                    binary = release.fetch_sidecar(updated, target, cache_dir=cache, env_override="")
+                    self.assertEqual(binary, cache / target / meta["executable"])
+                    self.assertEqual(binary.read_bytes(), target.encode())
+            for arch, platform in (("arm64", "aarch64"), ("amd64", "x86_64")):
+                target = f"{platform}-pc-windows-msvc"
+                entry = updated["targets"][target]
+                self.assertEqual(entry["asset"], f"verge-tapd-0.1.0-windows-{arch}.zip")
+                self.assertTrue(entry["download_url"].endswith("/v0.1.0/" + entry["asset"]))
 
 
 if __name__ == "__main__":
