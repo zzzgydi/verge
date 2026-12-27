@@ -41,7 +41,7 @@ pub fn delay_color(delay: u32, cx: &App) -> Hsla {
 }
 
 /// Graphical fill colors for non-text latency indicators (vertical pillar, gradient bar, tier tracks).
-/// Kept separate from WCAG AA text tokens so light-mode amber/emerald/rose fills stay clean and vivid.
+/// Kept separate from WCAG AA text tokens so fills stay softly muted and balanced in both themes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DelayBarColors {
     pub low: Hsla,
@@ -56,11 +56,21 @@ pub fn delay_bar_colors(cx: &App) -> DelayBarColors {
         rgb(if dark { dark_hex } else { light_hex }).into()
     };
     DelayBarColors {
-        low: pick(0x4ade80, 0x10b981),
-        slow: pick(0xfbbf24, 0xf59e0b),
-        failed: pick(0xfb7185, 0xf43f5e),
-        untested: pick(0x6e7692, 0x9aa2b8),
+        low: pick(0x62b488, 0x4b997a),
+        slow: pick(0xcfa768, 0xc39452),
+        failed: pick(0xcf7e8c, 0xc46b7b),
+        untested: pick(0x6c7282, 0x999fad),
     }
+}
+
+/// Warm amber/copper accent for Tailscale outbound indicators, distinct from brand violet and direct green.
+pub fn tailscale_outbound_color(cx: &App) -> Hsla {
+    rgb(if cx.theme().is_dark() {
+        0xe29d5b
+    } else {
+        0x9c4d18
+    })
+    .into()
 }
 
 /// Subtle Linear/Raycast micro-elevation for cards (top 1px specular sheen in dark mode).
@@ -416,7 +426,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn delay_bar_colors_stay_vivid_and_distinct_in_both_themes(cx: &mut TestAppContext) {
+    fn delay_bar_colors_stay_muted_and_distinct_in_both_themes(cx: &mut TestAppContext) {
         let hue_dist = |a: f32, b: f32| {
             let diff = (a - b).abs();
             diff.min(1.0 - diff)
@@ -429,8 +439,8 @@ mod tests {
                 let t = cx.theme();
                 let bars = delay_bar_colors(cx);
                 assert!(
-                    bars.slow.l >= 0.45 && bars.slow.s >= 0.70,
-                    "{mode:?}: slow delay bar must stay bright warm amber, got {:?}",
+                    bars.slow.l >= 0.45 && (0.30..=0.60).contains(&bars.slow.s),
+                    "{mode:?}: slow delay bar must stay softly muted warm amber, got {:?}",
                     bars.slow
                 );
                 if mode == ThemeMode::Light {
@@ -441,15 +451,15 @@ mod tests {
                 }
                 for active in [bars.low, bars.slow, bars.failed] {
                     assert!(
-                        active.s >= 0.60,
-                        "{mode:?}: active delay bar fill must remain vivid: {active:?}"
+                        (0.28..=0.60).contains(&active.s),
+                        "{mode:?}: active delay bar fill must stay softly desaturated yet clear: {active:?}"
                     );
                 }
                 assert!(hue_dist(bars.low.h, bars.slow.h) > 0.10);
                 assert!(hue_dist(bars.slow.h, bars.failed.h) > 0.10);
                 assert!(hue_dist(bars.low.h, bars.failed.h) > 0.10);
                 assert!(
-                    bars.untested.s <= 0.25,
+                    bars.untested.s <= 0.20,
                     "{mode:?}: untested delay bar fill should stay neutral: {:?}",
                     bars.untested
                 );
@@ -457,6 +467,45 @@ mod tests {
                     assert!(
                         contrast(fill, t.muted) >= 1.75,
                         "{mode:?}: {fill:?} vs muted"
+                    );
+                    assert!(
+                        contrast(fill, t.background) >= 2.0,
+                        "{mode:?}: {fill:?} vs background"
+                    );
+                }
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn tailscale_outbound_color_is_warm_copper_and_aa_readable(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                Theme::change(mode, None, cx);
+                apply(mode, cx);
+                let t = cx.theme();
+                let ts = tailscale_outbound_color(cx);
+                assert!(
+                    (0.04..=0.14).contains(&ts.h),
+                    "{mode:?}: tailscale outbound color must stay warm amber/copper, got {ts:?}"
+                );
+                let pill_alpha = if mode == ThemeMode::Dark { 0.16 } else { 0.09 };
+                for surface in [
+                    t.background,
+                    t.group_box,
+                    t.muted,
+                    t.list_active,
+                    t.list_hover,
+                ] {
+                    assert!(
+                        contrast(ts, surface) >= 4.5,
+                        "{mode:?}: {ts:?} on {surface:?}"
+                    );
+                    let tinted = Rgba::from(surface).blend(Rgba::from(ts.opacity(pill_alpha)));
+                    assert!(
+                        contrast(ts, tinted.into()) >= 4.5,
+                        "{mode:?}: {ts:?} on tinted {surface:?}"
                     );
                 }
             }

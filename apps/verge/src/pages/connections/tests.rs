@@ -2679,6 +2679,15 @@ fn outbound_category_colors_have_high_hue_separation_in_light_and_dark_themes(
             let direct = cards::outbound_color(ConnectionOutboundKind::Direct, cx);
             let tailscale = cards::outbound_color(ConnectionOutboundKind::Tailscale, cx);
 
+            assert!(
+                (0.04..=0.14).contains(&tailscale.h),
+                "{mode:?} tailscale outbound color must use warm amber/copper instead of blue, got {tailscale:?}"
+            );
+            assert!(
+                circular_hue_distance(tailscale.h, cx.theme().chart_2.h) >= 0.30,
+                "{mode:?} tailscale outbound color must stay clearly separate from upload blue ({tailscale:?} vs {:?})",
+                cx.theme().chart_2
+            );
             for (label, lhs, rhs) in [
                 ("proxy vs direct", proxy, direct),
                 ("proxy vs tailscale", proxy, tailscale),

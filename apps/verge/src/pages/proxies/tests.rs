@@ -2542,8 +2542,8 @@ fn delay_button_keeps_spinner_signal_icon_and_label_unclipped_in_both_languages(
                 .unwrap_or_else(|| panic!("{language}: missing delay label for member {member}"));
 
             assert!(
-                button.size.width <= px(66.5),
-                "{language}: member {member} delay button width {:?} must stay compact (<= 66px)",
+                button.size.width <= px(60.5),
+                "{language}: member {member} delay button width {:?} must stay compact (<= 60px)",
                 button.size.width
             );
             assert!(
@@ -2569,13 +2569,13 @@ fn delay_button_keeps_spinner_signal_icon_and_label_unclipped_in_both_languages(
                 super::rows::DELAY_BUTTON_HEIGHT
             );
             assert!(
-                content.right() <= button.right() - px(2.),
+                content.right() <= button.right() - px(0.5),
                 "{language}: member {member} content right {:?} clipped inside button right {:?}",
                 content.right(),
                 button.right()
             );
             assert!(
-                label.right() <= button.right() - px(2.),
+                label.right() <= button.right() - px(0.5),
                 "{language}: member {member} label right {:?} clipped inside button right {:?}",
                 label.right(),
                 button.right()
@@ -2588,7 +2588,7 @@ fn delay_button_keeps_spinner_signal_icon_and_label_unclipped_in_both_languages(
                         "{language}: pending delay button uses Button spinner, not static icon"
                     );
                     assert!(
-                        label.left() >= button.left() + px(18.),
+                        label.left() >= button.left() + px(16.5),
                         "{language}: pending spinner needs full left room before label ({:?} vs {:?})",
                         label.left(),
                         button.left()
@@ -2632,13 +2632,13 @@ fn delay_button_keeps_spinner_signal_icon_and_label_unclipped_in_both_languages(
                         panic!("{language}: timeout delay button must keep alert icon")
                     });
                     assert!(
-                        icon.left() >= button.left() + px(2.),
+                        icon.left() >= button.left() + px(1.5),
                         "{language}: member {member} icon left {:?} clipped inside button left {:?}",
                         icon.left(),
                         button.left()
                     );
                     assert!(
-                        icon.size.width >= px(13.5),
+                        icon.size.width >= px(12.5),
                         "{language}: member {member} icon box {:?} must include 1px horizontal breathing room",
                         icon.size.width
                     );

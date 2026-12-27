@@ -795,9 +795,9 @@ fn selection_color(cx: &App) -> Hsla {
     cx.theme().primary
 }
 
-pub(super) const DELAY_BUTTON_WIDTH: f32 = 66.0;
+pub(super) const DELAY_BUTTON_WIDTH: f32 = 60.0;
 pub(super) const DELAY_BUTTON_HEIGHT: f32 = 24.0;
-const DELAY_BUTTON_PADDING_X: f32 = 2.0;
+const DELAY_BUTTON_PADDING_X: f32 = 1.0;
 
 pub(super) fn delay_button_hover_bg(cx: &App) -> Hsla {
     let dark = cx.theme().is_dark();
@@ -884,7 +884,7 @@ impl DelayPresentation {
         h_flex()
             .debug_selector(move || format!("delay-content-{group}-{member}"))
             .flex_shrink_0()
-            .gap(px(2.))
+            .gap(px(1.5))
             .items_center()
             .justify_center()
             .when_some(self.icon.filter(|_| !pending), |row, glyph| {
@@ -897,7 +897,7 @@ impl DelayPresentation {
                         .justify_center()
                         .child(
                             Icon::new(glyph)
-                                .size(px(12.))
+                                .size(px(11.))
                                 .flex_shrink_0()
                                 .text_color(color),
                         ),
@@ -908,7 +908,7 @@ impl DelayPresentation {
                     .debug_selector(move || format!("delay-label-{group}-{member}"))
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .text_size(px(10.5))
+                    .text_size(px(10.))
                     .line_height(px(14.))
                     .font_semibold()
                     .when(numeric, |label| {
