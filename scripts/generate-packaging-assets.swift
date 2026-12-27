@@ -2,13 +2,16 @@
 import AppKit
 
 let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-func bitmap(width: Int, height: Int, draw: () -> Void) -> NSBitmapImageRep {
-    let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+func bitmap(width: Int, height: Int, scale: Int = 1, draw: () -> Void) -> NSBitmapImageRep {
+    let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width * scale, pixelsHigh: height * scale,
         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    rep.size = NSSize(width: width, height: height)
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-    draw()
+    NSAppearance(named: .aqua)?.performAsCurrentDrawingAppearance {
+        draw()
+    }
     NSGraphicsContext.restoreGraphicsState()
     return rep
 }
@@ -18,7 +21,8 @@ func text(_ value: String, x: CGFloat, y: CGFloat, size: CGFloat, bold: Bool, co
 }
 let destination = root.appendingPathComponent("assets/dmg")
 try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
-let background = bitmap(width: 640, height: 380) {
+// Render at 2x (1280x760 @ 144 DPI) so Finder displays crisp Retina text in the 640x380 pt canvas.
+let background = bitmap(width: 640, height: 380, scale: 2) {
     NSColor(calibratedWhite: 0.97, alpha: 1).setFill()
     NSRect(x: 0, y: 0, width: 640, height: 380).fill()
     text("Install Verge", x: 44, y: 306, size: 28, bold: true, color: .labelColor)
