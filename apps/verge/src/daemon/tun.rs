@@ -75,11 +75,13 @@ pub(super) enum TunPollAction {
     LaunchRecoveryAttempt,
 }
 
+type AttemptResult = Result<(crate::platform::TunLease, NetworkSettings, Option<RuntimeBaseline>), AppError>;
+
 pub(super) struct TunRecoveryCompletion {
     pub generation: u64,
     pub attempt_index: usize,
     pub engine: Option<Engine>,
-    pub result: Result<(crate::platform::TunLease, NetworkSettings, Option<RuntimeBaseline>), AppError>,
+    pub result: AttemptResult,
 }
 
 #[derive(Debug)]
@@ -323,14 +325,11 @@ fn run_tun_recovery_attempt(
     mut profiles: FileProfileStore,
     config: BackendConfig,
     selected: ProfileId,
-    settings: NetworkSettings,
-    baseline: Option<RuntimeBaseline>,
+    session: TunSessionContext,
     lang: crate::i18n::Lang,
     cancel: Arc<AtomicBool>,
-) -> (
-    Engine,
-    Result<(crate::platform::TunLease, NetworkSettings, Option<RuntimeBaseline>), AppError>,
-) {
+) -> (Engine, AttemptResult) {
+    let TunSessionContext { settings, baseline, .. } = session;
     let result = (|| {
         check_cancelled(&cancel)?;
         match helper_status_for_config(&config) {
@@ -850,8 +849,7 @@ impl Backend {
             return;
         };
         let generation = active.generation;
-        let settings = active.context.settings.clone();
-        let baseline = active.context.baseline.clone();
+        let session = active.context.clone();
 
         let Some(selected) = self.profiles.selected().cloned() else {
             let _ = events.send(DaemonEvent::TunRecoveryAttemptDone(Box::new(
@@ -889,7 +887,8 @@ impl Backend {
         let profiles = self.profiles.clone();
         let config = self.config.clone();
         let lang = crate::i18n::Lang::from_code(&self.settings.get().language);
-        let events = events.clone();
+        let done = events.clone();
+        let retry_profile = selected.clone();
 
         self.log_app(
             "info",
@@ -904,9 +903,9 @@ impl Backend {
             .name("verge-tun-recovery".into())
             .spawn(move || {
                 let (engine, result) = run_tun_recovery_attempt(
-                    engine, profiles, config, selected, settings, baseline, lang, cancel,
+                    engine, profiles, config, selected, session, lang, cancel,
                 );
-                let _ = events.send(DaemonEvent::TunRecoveryAttemptDone(Box::new(
+                let _ = done.send(DaemonEvent::TunRecoveryAttemptDone(Box::new(
                     TunRecoveryCompletion {
                         generation,
                         attempt_index,
@@ -916,11 +915,21 @@ impl Backend {
                 )));
             });
         if let Err(error) = spawned {
-            // Unlikely thread spawn failure: record via error path without panicking.
-            self.log_app(
-                "error",
-                format!("无法启动 TUN 恢复后台线程: {error}"),
-            );
+            // A failed spawn drops the moved, stopped engine. Rebuild it
+            // before completing this attempt so the daemon can still fallback.
+            let engine = self.build_engine(&retry_profile);
+            let message = match &engine {
+                Ok(_) => format!("Cannot start TUN recovery worker: {error}"),
+                Err(cause) => format!("Cannot start TUN recovery worker: {error}. {}", cause.message),
+            };
+            let _ = events.send(DaemonEvent::TunRecoveryAttemptDone(Box::new(
+                TunRecoveryCompletion {
+                    generation,
+                    attempt_index,
+                    engine: engine.ok(),
+                    result: Err(AppError::new(ErrorCode::PlatformFailed, message)),
+                },
+            )));
         }
     }
 
@@ -1058,13 +1067,11 @@ impl Backend {
             .engine
             .as_mut()
             .and_then(|engine| engine.runtime.network_settings().ok())
-            .or_else(|| {
-                Some(NetworkSettings {
-                    tun_enabled: false,
-                    dns_enabled: active.context.settings.dns_enabled,
-                    ipv6_enabled: active.context.settings.ipv6_enabled,
-                })
-            });
+            .or(Some(NetworkSettings {
+                tun_enabled: false,
+                dns_enabled: active.context.settings.dns_enabled,
+                ipv6_enabled: active.context.settings.ipv6_enabled,
+            }));
 
         let alert = self.build_tun_failure_alert(&active, redacted_fallback_error.as_deref());
         self.tun_failure_alert = Some(alert.clone());
