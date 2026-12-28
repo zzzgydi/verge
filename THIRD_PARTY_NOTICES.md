@@ -106,11 +106,11 @@ SOFTWARE.
 
 ---
 
-## create-dmg (Build-Time Packaging Tool)
+## dmgbuild (Build-Time Packaging Tool)
 
-- **Project**: [create-dmg/create-dmg](https://github.com/create-dmg/create-dmg)
+- **Project**: [dmgbuild/dmgbuild](https://github.com/dmgbuild/dmgbuild)
 - **License**: MIT License
-- **Usage in Verge**: Optional build-time tool downloaded and SHA-256 verified by `scripts/ensure-create-dmg.sh` to assemble interactive macOS DMG installers. Not distributed inside `Verge.app`.
+- **Usage in Verge**: Writes the macOS installer background and Finder layout without launching Finder. The build pins the tool and its dependencies in `scripts/dmg-requirements.txt`. They are excluded from `Verge.app`.
 
 ---
 

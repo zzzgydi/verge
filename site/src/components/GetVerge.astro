@@ -4,14 +4,14 @@ const { zh, docs } = Astro.props
 const repo = 'https://github.com/zzzgydi/verge'
 const platforms = [
   ['macOS', '15+ / Apple Silicon', 'make release'],
-  ['Windows', zh ? 'x86_64 / ARM64 源码构建' : 'x86_64 / ARM64 source build', './scripts/build-windows-release.ps1'],
+  ['Windows', 'x86_64 / ARM64', './scripts/build-windows-release.ps1'],
   ['Linux', 'x86_64', './scripts/build-linux-release.sh'],
 ]
 ---
 <section id="get" class="split" aria-labelledby="get-title">
   <div>
     <h2 id="get-title">{zh ? '获取 Verge' : 'Get Verge'}</h2>
-    <p>{zh ? '目前还没有公开安装包。Verge 主要支持 Apple Silicon Mac，选择你的平台查看源码构建命令。' : 'No prebuilt packages are available yet. Select a platform for build commands. Apple Silicon Macs are the primary target.'}</p>
+    <p>{zh ? '在发布页按系统和处理器选择安装包。需要自行构建时，展开对应平台查看命令。' : 'Choose the package for your system and CPU on the releases page. Expand a platform below for source build commands.'}</p>
     <div class="links">
       <a href={repo + '/releases'} class="inline-link">{zh ? '查看发布版本' : 'View releases'} <ArrowUpRight size={16} /></a>
       <a href={docs + 'build/'} class="inline-link">{zh ? '构建指南' : 'Build guide'} <ArrowRight size={16} /></a>

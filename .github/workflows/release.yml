@@ -31,6 +31,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
       - name: Install Rust stable with rustfmt and clippy
         run: |
           rustup toolchain install stable --component rustfmt --component clippy
@@ -302,10 +306,21 @@ jobs:
             dist/Verge-linux-x86_64.tar.gz
             dist/Verge-linux-x86_64.tar.gz.sha256
 
-  build-windows-x86_64:
-    name: Build Windows (x86_64)
-    runs-on: windows-latest
+  build-windows:
+    name: Build Windows (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
     env:
+      RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
       CARGO_TERM_COLOR: always
       CI: "true"
     steps:
@@ -315,8 +330,10 @@ jobs:
       - name: Install Rust stable with rustfmt and clippy
         shell: pwsh
         run: |
-          rustup toolchain install stable --component rustfmt --component clippy
-          rustup default stable
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install $env:RUSTUP_TOOLCHAIN" }
+          $hostTriple = (rustc -vV | Select-String '^host: (.+)$').Matches[0].Groups[1].Value
+          if ($hostTriple -ne '${{ matrix.target }}') { throw "Unexpected Rust host: $hostTriple" }
           rustc --version
           cargo --version
 
@@ -328,9 +345,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ${{ runner.os }}-release-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'apps/**/Cargo.toml', 'crates/**/Cargo.toml') }}
+          key: ${{ runner.os }}-${{ matrix.arch }}-release-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'apps/**/Cargo.toml', 'crates/**/Cargo.toml') }}
           restore-keys: |
-            ${{ runner.os }}-release-cargo-
+            ${{ runner.os }}-${{ matrix.arch }}-release-cargo-
 
       - name: Verify version matches release tag
         id: version
@@ -361,18 +378,19 @@ jobs:
         shell: pwsh
         run: |
           $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/build"
-          ./scripts/build-windows-release.ps1
+          ./scripts/build-windows-release.ps1 -Target ${{ matrix.target }}
 
       - name: Verify release asset contract and checksums
         shell: pwsh
         run: |
-          foreach ($asset in @('dist/Verge-windows-x86_64.zip', 'dist/Verge-windows-x86_64.zip.sha256')) {
+          $archive = 'dist/Verge-windows-${{ matrix.arch }}.zip'
+          foreach ($asset in @($archive, "$archive.sha256")) {
             if (-not (Test-Path -LiteralPath $asset -PathType Leaf) -or (Get-Item -LiteralPath $asset).Length -eq 0) {
               throw "Missing or empty release asset: $asset"
             }
           }
-          $expected = ((Get-Content -LiteralPath 'dist/Verge-windows-x86_64.zip.sha256' -Raw).Trim() -split '\s+')[0]
-          $actual = (Get-FileHash -LiteralPath 'dist/Verge-windows-x86_64.zip' -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expected = ((Get-Content -LiteralPath "$archive.sha256" -Raw).Trim() -split '\s+')[0]
+          $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($actual -ne $expected) {
             throw "Checksum mismatch: expected $expected, got $actual"
           }
@@ -380,14 +398,14 @@ jobs:
       - name: Upload workflow build artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: verge-windows-x86_64-${{ steps.version.outputs.tag }}
+          name: verge-windows-${{ matrix.arch }}-${{ steps.version.outputs.tag }}
           path: |
-            dist/Verge-windows-x86_64.zip
-            dist/Verge-windows-x86_64.zip.sha256
+            dist/Verge-windows-${{ matrix.arch }}.zip
+            dist/Verge-windows-${{ matrix.arch }}.zip.sha256
 
   publish-release:
     name: Publish Multi-Platform GitHub Release
-    needs: [build-macos-arm64, build-linux-x86_64, build-windows-x86_64]
+    needs: [build-macos-arm64, build-linux-x86_64, build-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     env:
@@ -410,13 +428,16 @@ jobs:
             Verge-linux-x86_64.tar.gz \
             Verge-linux-x86_64.tar.gz.sha256 \
             Verge-windows-x86_64.zip \
-            Verge-windows-x86_64.zip.sha256; do
+            Verge-windows-x86_64.zip.sha256 \
+            Verge-windows-arm64.zip \
+            Verge-windows-arm64.zip.sha256; do
             test -s "$asset"
           done
           sha256sum -c Verge-macos-arm64.dmg.sha256
           sha256sum -c Verge-macos-arm64.zip.sha256
           sha256sum -c Verge-linux-x86_64.tar.gz.sha256
           sha256sum -c Verge-windows-x86_64.zip.sha256
+          sha256sum -c Verge-windows-arm64.zip.sha256
 
       - name: Create GitHub Release
         env:
@@ -439,7 +460,9 @@ jobs:
               echo 'This build is ad-hoc signed and has not been notarized by Apple. Gatekeeper may block it.'
             fi
             echo
-            echo '## Linux and Windows (x86_64)'
+            echo '## Windows (x86_64 and ARM64) and Linux (x86_64)'
+            echo
+            echo 'Choose `Verge-windows-arm64.zip` for Windows on ARM and `Verge-windows-x86_64.zip` for Intel or AMD PCs.'
             echo
             echo 'Extract the entire archive and launch `verge-gpui` or `verge-gpui.exe`. Keep the included folders together.'
             echo
@@ -465,4 +488,6 @@ jobs:
             release-assets/Verge-linux-x86_64.tar.gz \
             release-assets/Verge-linux-x86_64.tar.gz.sha256 \
             release-assets/Verge-windows-x86_64.zip \
-            release-assets/Verge-windows-x86_64.zip.sha256
+            release-assets/Verge-windows-x86_64.zip.sha256 \
+            release-assets/Verge-windows-arm64.zip \
+            release-assets/Verge-windows-arm64.zip.sha256

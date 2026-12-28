@@ -11,8 +11,8 @@ if (-not $Target) {
     $Target = (rustc -vV | Select-String '^host: (.+)$').Matches[0].Groups[1].Value
 }
 switch ($Target) {
-    'x86_64-pc-windows-msvc' { $StageName = 'Verge-windows-x86_64' }
-    'aarch64-pc-windows-msvc' { $StageName = 'Verge-windows-arm64' }
+    'x86_64-pc-windows-msvc' { $StageName = 'Verge-windows-x86_64'; $Machine = 0x8664 }
+    'aarch64-pc-windows-msvc' { $StageName = 'Verge-windows-arm64'; $Machine = 0xAA64 }
     default { throw "Unsupported Windows target: $Target" }
 }
 $StageDir = Join-Path $DistDir $StageName
@@ -101,6 +101,20 @@ if ($TapdBin) {
 Copy-Item -LiteralPath (Join-Path $RepoDir 'LICENSE') -Destination (Join-Path $StageDir 'LICENSE')
 Copy-Item -LiteralPath (Join-Path $RepoDir 'THIRD_PARTY_NOTICES.md') -Destination (Join-Path $StageDir 'THIRD_PARTY_NOTICES.md')
 Copy-Item -LiteralPath (Join-Path $RepoDir 'README.md') -Destination (Join-Path $StageDir 'README.md')
+
+# Windows on ARM can run x64 executables, so a launch test alone cannot detect a mixed bundle.
+foreach ($Exe in Get-ChildItem -LiteralPath $StageDir -Recurse -File -Filter '*.exe') {
+    $Reader = [System.IO.BinaryReader]::new($Exe.OpenRead())
+    try {
+        $Reader.BaseStream.Position = 0x3c
+        $Reader.BaseStream.Position = $Reader.ReadUInt32()
+        if ($Reader.ReadUInt32() -ne 0x4550 -or $Reader.ReadUInt16() -ne $Machine) {
+            throw "Expected a $Target executable in $($Exe.Name)."
+        }
+    } finally {
+        $Reader.Dispose()
+    }
+}
 
 Compress-Archive -Path $StageDir -DestinationPath $ArchivePath -Force
 if (-not (Test-Path -LiteralPath $ArchivePath -PathType Leaf)) {

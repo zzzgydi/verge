@@ -50,7 +50,7 @@ xattr -cr /Applications/Verge.app
 
 ### Linux & Windows (Portable Builds)
 
-Portable `x86_64` archives (`Verge-linux-x86_64.tar.gz` and `Verge-windows-x86_64.zip`) bundling `verge-gpui`, `verge-helper`, `verge-mihomo`, and `verge-tapd` are built by the release workflow (or locally via [Development & Building](docs/development.md)). macOS 15+ (Apple Silicon) is the primary supported platform with full native tray, Keychain, System Proxy, and TUN helper integration.
+Choose `Verge-windows-arm64.zip` for Windows on ARM, `Verge-windows-x86_64.zip` for Intel or AMD PCs, or `Verge-linux-x86_64.tar.gz` for Linux x64. Extract the entire archive and keep the helper and core folders alongside `verge-gpui`. macOS 15+ (Apple Silicon) is the primary supported platform with full native tray, Keychain, System Proxy, and TUN helper integration.
 
 ---
 

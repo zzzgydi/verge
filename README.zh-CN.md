@@ -50,7 +50,7 @@ xattr -cr /Applications/Verge.app
 
 ### Linux 与 Windows（便携版）
 
-发布工作流与构建脚本同步提供内置 `verge-gpui`、`verge-helper`、`verge-mihomo` 和 `verge-tapd` 的 `x86_64` 便携包（`Verge-linux-x86_64.tar.gz` 与 `Verge-windows-x86_64.zip`，构建方式见 [开发与构建指南](docs/development.md)）。当前主力支持平台为 macOS 15+（Apple Silicon），提供完整的原生托盘、Keychain、系统代理与特权 TUN Helper 集成。
+Windows ARM 设备选 `Verge-windows-arm64.zip`，Intel 或 AMD 设备选 `Verge-windows-x86_64.zip`，Linux x64 选 `Verge-linux-x86_64.tar.gz`。请完整解压，保留主程序旁的辅助程序与内核目录。当前主力支持平台为 macOS 15+（Apple Silicon），提供完整的原生托盘、Keychain、系统代理与特权 TUN Helper 集成。
 
 ---
 

@@ -16,11 +16,11 @@ All platforms require **Rust `1.100+`** (`stable` toolchain with `rustfmt` and `
 
 ## macOS (Apple Silicon, macOS 15+)
 
-You need an Apple Silicon Mac running macOS 15 or newer, Xcode Command Line Tools, Rust `1.100+`, Python 3, and `jq`:
+You need an Apple Silicon Mac running macOS 15 or newer, Xcode Command Line Tools, Rust `1.100+`, Python 3.11+ with pip, and `jq`. The first DMG build downloads and verifies the pinned packaging tools.
 
 ```bash
 xcode-select --install
-brew install jq
+brew install jq python
 rustup update stable
 rustup component add --toolchain stable rustfmt clippy
 ```
@@ -32,7 +32,7 @@ make release
 Outputs are written to `dist/` (or an absolute path set via `VERGE_DIST_DIR`):
 
 - `Verge.app`: Standalone application bundle with verified `verge-mihomo`, `verge-helper`, and `verge-tapd`.
-- `Verge-macos-arm64.dmg` and `.sha256`: Drag-to-install disk image and checksum.
+- `Verge-macos-arm64.dmg` and `.sha256`: Drag-to-install disk image and checksum. Local and CI builds use `assets/dmg/background.png`.
 - `Verge-macos-arm64.zip` and `.sha256`: In-app updater archive and checksum.
 
 Drag `Verge.app` into Applications and open it.
@@ -74,7 +74,7 @@ Run in PowerShell:
 
 Outputs in `dist/`:
 
-- `Verge-windows-x86_64.zip` and `.sha256`: Portable archive containing `verge-gpui.exe`, `sidecar/verge-mihomo.exe`, `bin/verge-tapd.exe`, and `helper/verge-helper.exe` (building on Windows ARM64 produces `Verge-windows-arm64.zip`).
+- `Verge-windows-x86_64.zip` and `.sha256`: Portable archive containing `verge-gpui.exe`, `sidecar/verge-mihomo.exe`, `bin/verge-tapd.exe`, and `helper/verge-helper.exe` (Windows ARM64 builds produce `Verge-windows-arm64.zip` with a separate checksum).
 
 Extract the archive and run `verge-gpui.exe` on Windows. Keep the other folders alongside it.
 

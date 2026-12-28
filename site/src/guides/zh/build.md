@@ -16,11 +16,11 @@ cd verge
 
 ## macOS（Apple Silicon，macOS 15+）
 
-需要 Apple Silicon 芯片的 Mac、macOS 15 或更高版本、Xcode Command Line Tools、Rust `1.100+`、Python 3 和 `jq`：
+需要 Apple Silicon 芯片的 Mac、macOS 15 或更高版本、Xcode Command Line Tools、Rust `1.100+`、Python 3.11+（含 pip）和 `jq`。首次制作 DMG 会下载并校验固定版本的打包工具。
 
 ```bash
 xcode-select --install
-brew install jq
+brew install jq python
 rustup update stable
 rustup component add --toolchain stable rustfmt clippy
 ```
@@ -34,7 +34,7 @@ make release
 完成后会在 `dist/`（可通过环境变量 `VERGE_DIST_DIR` 指定其他绝对路径）生成以下产物：
 
 - `Verge.app`：完整桌面应用包，内置校验后的 `verge-mihomo`、`verge-helper` 和 `verge-tapd`。
-- `Verge-macos-arm64.dmg` 与 `.sha256`：拖拽安装镜像及校验文件。
+- `Verge-macos-arm64.dmg` 与 `.sha256`：拖拽安装镜像及校验文件。本地和 CI 都使用 `assets/dmg/background.png`。
 - `Verge-macos-arm64.zip` 与 `.sha256`：应用内自更新压缩包及校验文件。
 
 将 `Verge.app` 拖到「应用程序」文件夹后启动。
@@ -76,7 +76,7 @@ sudo apt-get install -y --no-install-recommends \
 
 构建产物位于 `dist/`：
 
-- `Verge-windows-x86_64.zip` 与 `.sha256`：便携压缩包，内含 `verge-gpui.exe`、`sidecar/verge-mihomo.exe`、`bin/verge-tapd.exe` 和 `helper/verge-helper.exe`（在 Windows ARM64 环境构建时产物为 `Verge-windows-arm64.zip`）。
+- `Verge-windows-x86_64.zip` 与 `.sha256`：便携压缩包，内含 `verge-gpui.exe`、`sidecar/verge-mihomo.exe`、`bin/verge-tapd.exe` 和 `helper/verge-helper.exe`（在 Windows ARM64 环境构建时产物为 `Verge-windows-arm64.zip`，两种架构分别提供校验文件）。
 
 解压后保留同目录的组件，在 Windows 上运行 `verge-gpui.exe`。
 

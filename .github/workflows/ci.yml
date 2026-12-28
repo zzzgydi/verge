@@ -24,6 +24,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
       - name: Install Rust stable with rustfmt and clippy
         run: |
           rustup toolchain install stable --component rustfmt --component clippy
@@ -50,6 +54,17 @@ jobs:
         run: |
           python3 -m unittest scripts/test_mihomo_release.py
           python3 -m unittest scripts/test_tap_release.py
+
+      - name: Verify headless DMG layout
+        run: |
+          export VERGE_DIST_DIR="$RUNNER_TEMP/dmg-test"
+          app="$VERGE_DIST_DIR/Verge.app"
+          mkdir -p "$app/Contents/MacOS"
+          cp apps/verge/macos/Info.plist "$app/Contents/"
+          echo 'fn main() {}' | rustc - -o "$app/Contents/MacOS/verge-gpui"
+          codesign --force --sign - "$app"
+          ./scripts/build-dmg.sh
+          (cd "$VERGE_DIST_DIR" && shasum -a 256 -c Verge-macos-arm64.dmg.sha256)
 
       - name: Run Rust workspace tests and clippy
         run: ./scripts/check-rust-workspaces.sh
@@ -125,9 +140,20 @@ jobs:
             dist/Verge-linux-x86_64.tar.gz.sha256
 
   windows:
-    name: Windows (x86_64)
-    runs-on: windows-latest
+    name: Windows (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
     env:
+      RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
       CARGO_TERM_COLOR: always
     steps:
       - name: Checkout repository
@@ -136,8 +162,10 @@ jobs:
       - name: Install Rust stable with rustfmt and clippy
         shell: pwsh
         run: |
-          rustup toolchain install stable --component rustfmt --component clippy
-          rustup default stable
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install $env:RUSTUP_TOOLCHAIN" }
+          $hostTriple = (rustc -vV | Select-String '^host: (.+)$').Matches[0].Groups[1].Value
+          if ($hostTriple -ne '${{ matrix.target }}') { throw "Unexpected Rust host: $hostTriple" }
           rustc --version
           cargo --version
 
@@ -149,9 +177,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'apps/**/Cargo.toml', 'crates/**/Cargo.toml') }}
+          key: ${{ runner.os }}-${{ matrix.arch }}-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'apps/**/Cargo.toml', 'crates/**/Cargo.toml') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-${{ matrix.arch }}-cargo-
 
       - name: Run sidecar release script unit tests
         shell: pwsh
@@ -171,12 +199,12 @@ jobs:
 
       - name: Build Windows release package
         shell: pwsh
-        run: ./scripts/build-windows-release.ps1
+        run: ./scripts/build-windows-release.ps1 -Target ${{ matrix.target }}
 
       - name: Upload Windows CI artifact
         uses: actions/upload-artifact@v7
         with:
-          name: verge-windows-x86_64
+          name: verge-windows-${{ matrix.arch }}
           path: |
-            dist/Verge-windows-x86_64.zip
-            dist/Verge-windows-x86_64.zip.sha256
+            dist/Verge-windows-${{ matrix.arch }}.zip
+            dist/Verge-windows-${{ matrix.arch }}.zip.sha256

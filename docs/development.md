@@ -10,11 +10,11 @@ This guide covers building Verge from source, running an isolated development in
 - **macOS 15+** (Apple Silicon for `.app` / `.dmg` packaging)
 - **Xcode Command Line Tools**
 - **Rust `1.100+`** (`stable` via `rust-toolchain.toml`, with `rustfmt` and `clippy`)
-- **Python 3** and **`jq`** (used by `scripts/dev.sh` and `scripts/ensure-mihomo.sh`)
+- **Python 3** and **`jq`** for development. DMG packaging requires Python 3.11+ with pip.
 
 ```bash
 xcode-select --install
-brew install jq
+brew install jq python
 rustup update stable
 rustup component add --toolchain stable rustfmt clippy
 ```
@@ -22,7 +22,7 @@ rustup component add --toolchain stable rustfmt clippy
 ### Linux (`x86_64`)
 Install Rust `1.100+`, Python 3, and the GPUI system libraries (`pkg-config`, `cmake`, `libasound2-dev`, `libfreetype-dev`, `libfontconfig1-dev`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`, `libwayland-dev`, `libxcb1-dev`, `libxcb-shape0-dev`, `libxcb-xfixes0-dev`, `libvulkan-dev`, `libssl-dev`). See `.github/workflows/release.yml` for the exact CI setup.
 
-### Windows (`x86_64`)
+### Windows (`x86_64` or `arm64`)
 Install Rust `1.100+` (`msvc` toolchain), PowerShell 5.1+, and Python 3.
 
 ---
@@ -87,7 +87,7 @@ make release
 Outputs in `dist/` (or `$VERGE_DIST_DIR`):
 
 - `Verge.app` — Standalone application bundle with pinned `verge-mihomo`, `verge-helper`, and `verge-tapd`
-- `Verge-macos-arm64.dmg` & `.sha256` — Drag-to-install DMG (uses `create-dmg` in interactive macOS sessions and headless `hdiutil` automatically in CI)
+- `Verge-macos-arm64.dmg` & `.sha256` — Drag-to-install DMG with the same Finder layout locally and in CI. The first build installs hash-pinned Python wheels from `scripts/dmg-requirements.txt` into `.cache/`. Packaging mounts the image read-only to verify the background, icon positions, Applications link and app contents.
 - `Verge-macos-arm64.zip` & `.sha256` — In-app updater archive
 
 With Developer ID signing:
@@ -111,13 +111,13 @@ Useful helpers:
 
 Produces `dist/Verge-linux-x86_64.tar.gz` and `.sha256`.
 
-### Windows (`x86_64`)
+### Windows (`x86_64` or `arm64`)
 
 ```powershell
 ./scripts/build-windows-release.ps1
 ```
 
-Produces `dist/Verge-windows-x86_64.zip` and `.sha256`.
+The script defaults to the Rust host. The release workflow builds `Verge-windows-x86_64.zip` and `Verge-windows-arm64.zip` on separate Windows runners. Each ZIP has its own `.sha256`. The script checks the PE architecture of every bundled executable before compression.
 
 ---
 
