@@ -160,11 +160,15 @@ button { cursor: pointer; color: inherit; font: inherit }
 details + details { border-top: 1px solid var(--line) }
 summary { padding: 18px 0; gap: 14px; font-weight: 550; cursor: pointer; list-style: none }
 summary::-webkit-details-marker { display: none }
-summary small { font-size: 13px; color: var(--muted); margin-left: auto; font-weight: 400 }
 summary:hover { color: var(--accent) }
 details[open] summary svg { transform: rotate(180deg) }
 .platforms { min-width: 0 }
-.platforms p { margin: 0 0 10px; font-size: 14px }
+.platforms a { display: flex; align-items: center; gap: 14px; padding: 14px 0; font-weight: 550 }
+.platforms a + a { border-top: 1px solid var(--line) }
+.platforms a:hover, .platforms a:focus-visible { color: var(--accent) }
+.platforms span { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 12px; margin-right: auto }
+.platforms small { font-size: 13px; color: var(--muted); font-weight: 400 }
+.platforms svg { flex: none; color: var(--accent) }
 pre {
   padding: 16px;
   border-radius: 8px;

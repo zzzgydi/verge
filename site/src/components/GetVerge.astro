@@ -1,29 +1,31 @@
 ---
-import { ArrowRight, ArrowUpRight, ChevronDown } from 'lucide-react'
+import { ArrowRight, ArrowUpRight, Download } from 'lucide-react'
 const { zh, docs } = Astro.props
-const repo = 'https://github.com/zzzgydi/verge'
-const platforms = [
-  ['macOS', '15+ / Apple Silicon', 'make release'],
-  ['Windows', 'x86_64 / ARM64', './scripts/build-windows-release.ps1'],
-  ['Linux', 'x86_64', './scripts/build-linux-release.sh'],
+const releases = 'https://github.com/zzzgydi/verge/releases'
+const packages = [
+  ['macOS 15+', 'Apple Silicon', 'DMG', 'Verge-macos-arm64.dmg'],
+  ['Windows x64', 'Intel / AMD', 'ZIP', 'Verge-windows-x86_64.zip'],
+  ['Windows ARM64', 'Windows on ARM', 'ZIP', 'Verge-windows-arm64.zip'],
+  ['Linux x64', 'glibc 2.43+', 'TAR.GZ', 'Verge-linux-x86_64.tar.gz'],
 ]
 ---
 <section id="get" class="split" aria-labelledby="get-title">
   <div>
     <h2 id="get-title">{zh ? '获取 Verge' : 'Get Verge'}</h2>
-    <p>{zh ? '在发布页按系统和处理器选择安装包。需要自行构建时，展开对应平台查看命令。' : 'Choose the package for your system and CPU on the releases page. Expand a platform below for source build commands.'}</p>
+    <p>{zh ? '按系统和处理器下载最新正式版。发布页提供更新说明和 SHA-256 校验文件。' : 'Download the latest stable build for your system and CPU. See the releases page for notes and SHA-256 checksums.'}</p>
     <div class="links">
-      <a href={repo + '/releases'} class="inline-link">{zh ? '查看发布版本' : 'View releases'} <ArrowUpRight size={16} /></a>
+      <a href={releases} class="inline-link">{zh ? '查看发布版本' : 'View releases'} <ArrowUpRight size={16} /></a>
       <a href={docs + 'build/'} class="inline-link">{zh ? '构建指南' : 'Build guide'} <ArrowRight size={16} /></a>
     </div>
   </div>
   <div class="platforms">
-    {platforms.map(([platform, arch, command]) => (
-      <details name="platform">
-        <summary>{platform}<small>{arch}</small><ChevronDown size={18} /></summary>
-        <p>{zh ? '按构建指南安装依赖后，在终端运行' : 'Follow the build guide to install prerequisites, then run'}</p>
-        <pre><code>git clone {repo}.git{'\n'}cd verge{'\n'}{command}</code></pre>
-      </details>
+    {packages.map(([platform, target, format, file]) => (
+      <a href={releases + '/latest/download/' + file}
+         aria-label={`${zh ? '下载' : 'Download'} Verge — ${platform} (${target}, ${format})`}>
+        <span>{platform}<small>{target}</small></span>
+        <small>{format}</small>
+        <Download size={18} aria-hidden="true" />
+      </a>
     ))}
   </div>
 </section>
