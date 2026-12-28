@@ -1,0 +1,747 @@
+//! Independent manual node pool (`profiles/nodes.json`), canonical proxy
+//! fingerprinting, YAML/URI importers, all-origin hidden state, and pipeline
+//! delete reference guard.
+
+use std::{collections::HashSet, io, path::PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use super::{
+    DataPaths, atomic_write_private, ensure_no_redacted_placeholders,
+    pipeline::redact::validate_proxy_placeholder_restore_binding, read_bounded, redact_yaml_value,
+    restore_redacted_yaml_value, storage_error,
+};
+use crate::domain::{AppError, ErrorCode};
+
+pub mod fingerprint;
+pub mod import;
+
+#[cfg(test)]
+mod tests;
+
+pub use fingerprint::{
+    compute_auto_name, compute_endpoint_fingerprint, compute_proxy_content_fingerprint,
+};
+pub use import::{ImportedProxy, parse_proxy_uri, parse_proxy_yaml};
+
+pub const NODES_FILE_VERSION: u32 = 1;
+pub const MAX_NODES_FILE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_MANUAL_NODES: usize = 2048;
+const MAX_HIDDEN_REFS: usize = 8192;
+const MAX_TAGS_PER_NODE: usize = 32;
+const MAX_TAG_LEN: usize = 64;
+const MAX_NODE_REF_LEN: usize = 256;
+const MAX_NODE_ID_LEN: usize = 64;
+
+/// On-disk JSON schema for `profiles/nodes.json`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodesFile {
+    pub version: u32,
+    pub revision: u64,
+    pub nodes: Vec<ManualNodeRecord>,
+    #[serde(default)]
+    pub hidden_refs: Vec<String>,
+}
+
+impl Default for NodesFile {
+    fn default() -> Self {
+        Self {
+            version: NODES_FILE_VERSION,
+            revision: 0,
+            nodes: Vec::new(),
+            hidden_refs: Vec::new(),
+        }
+    }
+}
+
+/// Persistent manual node entry stored in `profiles/nodes.json`.
+///
+/// `auto_name` is intentionally NEVER persisted: when `display_name` is `None`,
+/// [`ManualNodeRecord::effective_name`] computes `PROTO · server:port` on demand.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManualNodeRecord {
+    pub node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub proxy: serde_yaml::Value,
+    pub content_fp: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl ManualNodeRecord {
+    /// Returns the underlying Mihomo proxy mapping if valid.
+    pub fn proxy_mapping(&self) -> Option<&serde_yaml::Mapping> {
+        self.proxy.as_mapping()
+    }
+
+    /// Returns the user-assigned `display_name` when present, or computes the
+    /// runtime-only `PROTO · server:port` fallback name.
+    pub fn effective_name(&self) -> String {
+        self.display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                self.proxy
+                    .as_mapping()
+                    .map(compute_auto_name)
+                    .unwrap_or_else(|| self.node_id.clone())
+            })
+    }
+
+    /// Returns the advisory `(protocol, server, port)` endpoint grouping key.
+    pub fn endpoint_fp(&self) -> Option<String> {
+        self.proxy
+            .as_mapping()
+            .and_then(compute_endpoint_fingerprint)
+    }
+}
+
+/// Input payload for creating or updating a manual node in [`NodeStore`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct UpsertManualNodeInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    pub proxy: serde_yaml::Value,
+}
+
+impl From<ImportedProxy> for UpsertManualNodeInput {
+    fn from(imported: ImportedProxy) -> Self {
+        Self {
+            node_id: None,
+            display_name: imported.suggested_name,
+            hidden: None,
+            tags: None,
+            proxy: serde_yaml::Value::Mapping(imported.proxy),
+        }
+    }
+}
+
+/// A pipeline step reference to a manual `node_id`, passed into
+/// [`NodeStore::delete`] to enforce the delete reference guard across all
+/// enabled and disabled pipelines.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodePipelineReference {
+    pub scope: String,
+    pub step_id: String,
+    pub step_name: String,
+    pub step_enabled: bool,
+}
+
+/// Daemon-owned persistent store for `profiles/nodes.json`.
+#[derive(Clone, Debug)]
+pub struct NodeStore {
+    dir: PathBuf,
+    path: PathBuf,
+    file: NodesFile,
+}
+
+impl NodeStore {
+    /// Open `profiles/nodes.json` under `paths`. If the file does not exist yet,
+    /// returns an empty in-memory store at revision `0` without writing to disk.
+    pub fn open(paths: &DataPaths) -> Result<Self, AppError> {
+        let dir = paths.profiles_dir();
+        let path = paths.nodes_file();
+        let bytes = match read_bounded(&path, MAX_NODES_FILE_BYTES) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    dir,
+                    path,
+                    file: NodesFile::default(),
+                });
+            }
+            Err(error) => return Err(storage_error(error)),
+        };
+
+        let parsed: NodesFile = serde_json::from_slice(&bytes).map_err(storage_error)?;
+        validate_loaded_nodes_file(&parsed)?;
+        Ok(Self {
+            dir,
+            path,
+            file: parsed,
+        })
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.file.revision
+    }
+
+    pub fn list(&self) -> &[ManualNodeRecord] {
+        &self.file.nodes
+    }
+
+    pub fn get(&self, node_id: &str) -> Option<&ManualNodeRecord> {
+        self.file
+            .nodes
+            .iter()
+            .find(|record| record.node_id == node_id)
+    }
+
+    pub fn hidden_refs(&self) -> &[String] {
+        &self.file.hidden_refs
+    }
+
+    pub fn is_ref_hidden(&self, node_ref: &str) -> bool {
+        self.file.hidden_refs.iter().any(|item| item == node_ref)
+    }
+
+    /// Restore `[REDACTED]` placeholders in an agent-supplied `proxy` value from
+    /// the existing on-disk record identified by `node_id`, then fail closed if
+    /// any unresolved placeholder remains.
+    pub fn snapshot_file(&self) -> NodesFile {
+        self.file.clone()
+    }
+
+    pub(crate) fn rebind_paths(&mut self, paths: &DataPaths) {
+        self.dir = paths.profiles_dir();
+        self.path = paths.nodes_file();
+    }
+
+    /// Roll back `profiles/nodes.json` to an exact prior snapshot (preserving
+    /// revision) after a failed validation or runtime reload.
+    pub fn rollback_file(&mut self, previous: NodesFile) -> Result<(), AppError> {
+        validate_loaded_nodes_file(&previous)?;
+        if previous == NodesFile::default() && !self.path.exists() {
+            self.file = previous;
+            return Ok(());
+        }
+        self.persist_file(&previous)?;
+        self.file = previous;
+        Ok(())
+    }
+
+    /// Restore node pool contents (used by MCP UndoRing v2) while advancing
+    /// `revision` monotonically so stale CAS tokens remain rejected.
+    pub fn restore_contents(
+        &mut self,
+        nodes: Vec<ManualNodeRecord>,
+        hidden_refs: Vec<String>,
+    ) -> Result<u64, AppError> {
+        let mut next = NodesFile {
+            version: NODES_FILE_VERSION,
+            revision: next_revision(self.file.revision)?,
+            nodes,
+            hidden_refs,
+        };
+        validate_loaded_nodes_file(&next)?;
+        self.persist_file(&next)?;
+        let rev = next.revision;
+        std::mem::swap(&mut self.file, &mut next);
+        Ok(rev)
+    }
+
+    pub fn restore_proxy_placeholders(
+        &self,
+        node_id: Option<&str>,
+        proxy: &mut serde_yaml::Value,
+    ) -> Result<usize, AppError> {
+        let has_placeholders = yaml_contains_redacted_placeholder(proxy);
+        let restored = if has_placeholders {
+            if let Some(id) = node_id {
+                let existing = self.get(id).ok_or_else(|| {
+                    AppError::new(ErrorCode::NotFound, format!("manual node '{id}' not found"))
+                })?;
+                validate_proxy_placeholder_restore_binding(
+                    &existing.proxy,
+                    proxy,
+                    &format!("manual node '{id}'"),
+                )?;
+                restore_redacted_yaml_value(&existing.proxy, proxy)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        ensure_no_redacted_placeholders(proxy, "proxy")?;
+        Ok(restored)
+    }
+
+    /// Insert a new manual node (`node_id: None`) or update an existing manual
+    /// node in place (`node_id: Some(id)`).
+    ///
+    /// When updating an existing node, `node_id` and `created_at` remain
+    /// unchanged even when credentials/session parameters rotate, while
+    /// `content_fp` is recomputed from the normalized proxy mapping.
+    pub fn upsert(
+        &mut self,
+        input: UpsertManualNodeInput,
+        expected_revision: Option<u64>,
+        now: i64,
+    ) -> Result<ManualNodeRecord, AppError> {
+        self.check_revision(expected_revision)?;
+
+        let display_name = import::validate_optional_display_name(input.display_name.as_deref())?;
+        let normalized_tags = match input.tags {
+            Some(tags) => Some(normalize_tags(tags)?),
+            None => None,
+        };
+
+        let serde_yaml::Value::Mapping(raw_map) = input.proxy else {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                "manual node 'proxy' must be a YAML/JSON object mapping",
+            ));
+        };
+        let normalized_map = import::validate_and_normalize_proxy_mapping(raw_map)?;
+        let content_fp = compute_proxy_content_fingerprint(&normalized_map);
+        let proxy_value = serde_yaml::Value::Mapping(normalized_map);
+
+        let mut next = self.file.clone();
+        let saved_record = if let Some(target_id) = input.node_id {
+            let record = next
+                .nodes
+                .iter_mut()
+                .find(|node| node.node_id == target_id)
+                .ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::NotFound,
+                        format!("manual node '{target_id}' not found"),
+                    )
+                })?;
+
+            record.display_name = display_name;
+            if let Some(hidden) = input.hidden {
+                record.hidden = hidden;
+            }
+            if let Some(tags) = normalized_tags {
+                record.tags = tags;
+            }
+            record.proxy = proxy_value;
+            record.content_fp = content_fp;
+            record.updated_at = now;
+            record.clone()
+        } else {
+            if next.nodes.len() >= MAX_MANUAL_NODES {
+                return Err(AppError::new(
+                    ErrorCode::ValidationFailed,
+                    format!("manual node pool limit reached ({MAX_MANUAL_NODES} nodes)"),
+                ));
+            }
+            let node_id = allocate_unique_node_id(&next.nodes)?;
+            let record = ManualNodeRecord {
+                node_id,
+                display_name,
+                hidden: input.hidden.unwrap_or(false),
+                tags: normalized_tags.unwrap_or_default(),
+                proxy: proxy_value,
+                content_fp,
+                created_at: now,
+                updated_at: now,
+            };
+            next.nodes.push(record.clone());
+            record
+        };
+
+        next.revision = next_revision(next.revision)?;
+        self.persist_file(&next)?;
+        self.file = next;
+        Ok(saved_record)
+    }
+
+    /// Toggle the `hidden` flag on a manual node identified by `node_id`.
+    pub fn set_manual_hidden(
+        &mut self,
+        node_id: &str,
+        hidden: bool,
+        expected_revision: Option<u64>,
+        now: i64,
+    ) -> Result<ManualNodeRecord, AppError> {
+        self.check_revision(expected_revision)?;
+
+        let mut next = self.file.clone();
+        let record = next
+            .nodes
+            .iter_mut()
+            .find(|node| node.node_id == node_id)
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::NotFound,
+                    format!("manual node '{node_id}' not found"),
+                )
+            })?;
+
+        record.hidden = hidden;
+        record.updated_at = now;
+        let updated = record.clone();
+
+        next.revision = next_revision(next.revision)?;
+        self.persist_file(&next)?;
+        self.file = next;
+        Ok(updated)
+    }
+
+    /// Hide or unhide a non-manual node reference (`sub:<profile_id>:<content_fp>`
+    /// or `provider:<profile_id>:<provider>:<name>`) in `hidden_refs`.
+    ///
+    /// Returns `Ok(true)` if the persisted hidden set changed, or `Ok(false)` if
+    /// `node_ref` was already in the requested state.
+    pub fn set_ref_hidden(
+        &mut self,
+        node_ref: &str,
+        hidden: bool,
+        expected_revision: Option<u64>,
+    ) -> Result<bool, AppError> {
+        self.check_revision(expected_revision)?;
+        let normalized_ref = validate_node_ref(node_ref)?;
+
+        let mut next = self.file.clone();
+        if hidden {
+            if next.hidden_refs.iter().any(|item| item == &normalized_ref) {
+                return Ok(false);
+            }
+            if next.hidden_refs.len() >= MAX_HIDDEN_REFS {
+                return Err(AppError::new(
+                    ErrorCode::ValidationFailed,
+                    format!("hidden node references limit reached ({MAX_HIDDEN_REFS})"),
+                ));
+            }
+            next.hidden_refs.push(normalized_ref);
+        } else {
+            let before = next.hidden_refs.len();
+            next.hidden_refs.retain(|item| item != &normalized_ref);
+            if next.hidden_refs.len() == before {
+                return Ok(false);
+            }
+        }
+
+        next.revision = next_revision(next.revision)?;
+        self.persist_file(&next)?;
+        self.file = next;
+        Ok(true)
+    }
+
+    /// Delete a manual node by `node_id`.
+    ///
+    /// If `references` is non-empty, deletion is blocked with `ErrorCode::Conflict`
+    /// listing every referencing `(scope, step_id, step_name)` and suggesting
+    /// hiding the node instead (`hidden: true`).
+    pub fn delete(
+        &mut self,
+        node_id: &str,
+        references: &[NodePipelineReference],
+        expected_revision: Option<u64>,
+    ) -> Result<(), AppError> {
+        self.check_revision(expected_revision)?;
+
+        let Some(index) = self
+            .file
+            .nodes
+            .iter()
+            .position(|node| node.node_id == node_id)
+        else {
+            return Err(AppError::new(
+                ErrorCode::NotFound,
+                format!("manual node '{node_id}' not found"),
+            ));
+        };
+
+        if !references.is_empty() {
+            let details: Vec<String> = references
+                .iter()
+                .map(|r| {
+                    let state = if r.step_enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    };
+                    format!(
+                        "{}: step '{}' (\"{}\", {state})",
+                        r.scope, r.step_id, r.step_name
+                    )
+                })
+                .collect();
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "cannot delete manual node '{node_id}' because it is referenced by {} pipeline step(s): [{}]; hide the node instead (hidden: true) or remove those pipeline references first",
+                    references.len(),
+                    details.join("; ")
+                ),
+            ));
+        }
+
+        let mut next = self.file.clone();
+        next.nodes.remove(index);
+        next.revision = next_revision(next.revision)?;
+        self.persist_file(&next)?;
+        self.file = next;
+        Ok(())
+    }
+
+    fn check_revision(&self, expected_revision: Option<u64>) -> Result<(), AppError> {
+        if let Some(expected) = expected_revision
+            && expected != self.file.revision
+        {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "nodes.json revision mismatch: expected {expected}, actual {}",
+                    self.file.revision
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn persist_file(&self, file: &NodesFile) -> Result<(), AppError> {
+        let bytes = serde_json::to_vec_pretty(file).map_err(storage_error)?;
+        if bytes.len() > MAX_NODES_FILE_BYTES {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                format!(
+                    "nodes.json exceeds {} byte storage limit ({} bytes)",
+                    MAX_NODES_FILE_BYTES,
+                    bytes.len()
+                ),
+            ));
+        }
+        DataPaths::ensure_private_dir(&self.dir).map_err(storage_error)?;
+        atomic_write_private(&self.path, &bytes).map_err(storage_error)
+    }
+}
+
+/// Produce a credential-redacted JSON projection of a [`ManualNodeRecord`] safe
+/// for MCP responses.
+///
+/// Redacts all sensitive `proxy` fields via `redact_yaml_value` and exposes
+/// `effective_name` (falling back to `compute_auto_name`), `endpoint_fp`,
+/// `hidden`, `tags`, and `content_fp` without leaking plaintext secrets.
+pub fn redact_manual_node_for_mcp(node: &ManualNodeRecord) -> serde_json::Value {
+    let redacted_proxy = redact_yaml_value(&node.proxy);
+    let redacted_proxy_json =
+        serde_json::to_value(redacted_proxy).unwrap_or(serde_json::Value::Null);
+    serde_json::json!({
+        "node_id": node.node_id,
+        "display_name": node.display_name,
+        "effective_name": node.effective_name(),
+        "hidden": node.hidden,
+        "tags": node.tags,
+        "proxy": redacted_proxy_json,
+        "content_fp": node.content_fp,
+        "endpoint_fp": node.endpoint_fp(),
+        "created_at": node.created_at,
+        "updated_at": node.updated_at,
+    })
+}
+
+fn validate_loaded_nodes_file(file: &NodesFile) -> Result<(), AppError> {
+    if file.version != NODES_FILE_VERSION {
+        return Err(AppError::new(
+            ErrorCode::StorageFailed,
+            format!(
+                "unsupported nodes.json version {} (expected {NODES_FILE_VERSION})",
+                file.version
+            ),
+        ));
+    }
+    if file.nodes.len() > MAX_MANUAL_NODES {
+        return Err(AppError::new(
+            ErrorCode::StorageFailed,
+            format!(
+                "nodes.json contains {} nodes, exceeding limit {MAX_MANUAL_NODES}",
+                file.nodes.len()
+            ),
+        ));
+    }
+    if file.hidden_refs.len() > MAX_HIDDEN_REFS {
+        return Err(AppError::new(
+            ErrorCode::StorageFailed,
+            format!(
+                "nodes.json contains {} hidden_refs, exceeding limit {MAX_HIDDEN_REFS}",
+                file.hidden_refs.len()
+            ),
+        ));
+    }
+
+    let mut seen_ids = HashSet::with_capacity(file.nodes.len());
+    for record in &file.nodes {
+        if !is_valid_node_id(&record.node_id) {
+            return Err(AppError::new(
+                ErrorCode::StorageFailed,
+                format!("nodes.json contains invalid node_id '{}'", record.node_id),
+            ));
+        }
+        if !seen_ids.insert(record.node_id.as_str()) {
+            return Err(AppError::new(
+                ErrorCode::StorageFailed,
+                format!("nodes.json contains duplicate node_id '{}'", record.node_id),
+            ));
+        }
+        if !record.proxy.is_mapping() {
+            return Err(AppError::new(
+                ErrorCode::StorageFailed,
+                format!(
+                    "nodes.json record '{}' has non-mapping proxy definition",
+                    record.node_id
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_node_id(node_id: &str) -> bool {
+    node_id.starts_with("nd_")
+        && node_id.len() > 3
+        && node_id.len() <= MAX_NODE_ID_LEN
+        && node_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn allocate_unique_node_id(existing: &[ManualNodeRecord]) -> Result<String, AppError> {
+    for _ in 0..8 {
+        let mut bytes = [0u8; 8];
+        getrandom::fill(&mut bytes).map_err(storage_error)?;
+        let candidate = format!("nd_{}", hex::encode(bytes));
+        if existing.iter().all(|node| node.node_id != candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(storage_error("failed to allocate unique manual node_id"))
+}
+
+fn normalize_tags(tags: Vec<String>) -> Result<Vec<String>, AppError> {
+    let mut normalized = Vec::with_capacity(tags.len());
+    let mut seen = HashSet::with_capacity(tags.len());
+
+    for raw in tags {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > MAX_TAG_LEN {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                format!("node tag exceeds {MAX_TAG_LEN} bytes"),
+            ));
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                "node tag must not contain control characters",
+            ));
+        }
+        let owned = trimmed.to_owned();
+        if seen.insert(owned.clone()) {
+            normalized.push(owned);
+        }
+    }
+
+    if normalized.len() > MAX_TAGS_PER_NODE {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!("node cannot have more than {MAX_TAGS_PER_NODE} tags"),
+        ));
+    }
+
+    Ok(normalized)
+}
+
+fn validate_node_ref(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "node_ref must not be empty",
+        ));
+    }
+    if trimmed.len() > MAX_NODE_REF_LEN {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!("node_ref exceeds {MAX_NODE_REF_LEN} bytes"),
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "node_ref must not contain control characters",
+        ));
+    }
+    let valid_prefix = trimmed
+        .strip_prefix("sub:")
+        .or_else(|| trimmed.strip_prefix("provider:"))
+        .is_some_and(|rest| !rest.is_empty());
+    if !valid_prefix {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!(
+                "invalid hidden node_ref '{trimmed}': expected 'sub:<profile_id>:<content_fp>' or 'provider:<profile_id>:<provider>:<name>'"
+            ),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn next_revision(current: u64) -> Result<u64, AppError> {
+    current
+        .checked_add(1)
+        .ok_or_else(|| storage_error("nodes.json revision overflow"))
+}
+
+/// Reject reserved controller, dangerous inbound, or protected network keys
+/// when an untrusted Agent upserts a manual proxy node.
+pub fn validate_agent_proxy_mapping(proxy: &serde_yaml::Value) -> Result<(), AppError> {
+    let Some(map) = proxy.as_mapping() else {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "manual node 'proxy' must be a YAML/JSON object mapping",
+        ));
+    };
+    for (raw_key, val) in map {
+        let Some(key) = raw_key.as_str() else {
+            continue;
+        };
+        if super::RESERVED_PIPELINE_KEYS.contains(&key)
+            || super::DANGEROUS_AGENT_INBOUND_CONTROL_KEYS.contains(&key)
+        {
+            return Err(AppError::new(
+                ErrorCode::PermissionDenied,
+                format!("agent manual node writes cannot set reserved or dangerous key '{key}'"),
+            ));
+        }
+        if super::PROTECTED_AGENT_NETWORK_KEYS.contains(&key) {
+            if key == "port" || (key == "tls" && val.is_bool()) {
+                continue;
+            }
+            return Err(AppError::new(
+                ErrorCode::PermissionDenied,
+                format!("agent manual node writes cannot set protected network key '{key}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn yaml_contains_redacted_placeholder(value: &serde_yaml::Value) -> bool {
+    match value {
+        serde_yaml::Value::String(text) => {
+            text.contains("[REDACTED]")
+                || text.contains("[REDACTED_URL]")
+                || text.contains("[REDACTED_SECRET]")
+                || text.contains("[REDACTED TAILSCALE CREDENTIAL]")
+        }
+        serde_yaml::Value::Mapping(map) => map.iter().any(|(k, v)| {
+            yaml_contains_redacted_placeholder(k) || yaml_contains_redacted_placeholder(v)
+        }),
+        serde_yaml::Value::Sequence(items) => items.iter().any(yaml_contains_redacted_placeholder),
+        serde_yaml::Value::Tagged(tagged) => yaml_contains_redacted_placeholder(&tagged.value),
+        _ => false,
+    }
+}
