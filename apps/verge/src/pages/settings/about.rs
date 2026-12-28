@@ -75,7 +75,6 @@ fn tap_capability_hint_key(capability: TapDiagnosticsCapability) -> &'static str
 fn tap_capability_pill(
     lang: Lang,
     capability: TapDiagnosticsCapability,
-    debug_id: &'static str,
     cx: &App,
 ) -> Div {
     let color = match capability {
@@ -84,13 +83,12 @@ fn tap_capability_pill(
         TapDiagnosticsCapability::Legacy => cx.theme().warning,
     };
     semantic_pill(tr(lang, tap_capability_badge_key(capability)), color, cx)
-        .debug_selector(move || debug_id.into())
+        .debug_selector(|| "settings-mitm-capability-badge".into())
 }
 
 fn github_row(
     row_debug_id: &'static str,
     button_id: &'static str,
-    repo_label: &'static str,
     url: &'static str,
     keywords: &[&'static str],
     lang: Lang,
@@ -98,6 +96,7 @@ fn github_row(
     field()
         .debug_id(row_debug_id)
         .label(tr(lang, "settings.about.github"))
+        .description(url.trim_start_matches("https://"))
         .keywords(keywords)
         .child(
             Button::new(button_id)
@@ -110,8 +109,8 @@ fn github_row(
                     h_flex()
                         .items_center()
                         .gap_1()
-                        .child(repo_label)
-                        .child(Icon::new(IconName::ChevronRight).xsmall()),
+                        .child(tr(lang, "settings.about.open_repo"))
+                        .child(Icon::new(IconName::ExternalLink).xsmall()),
                 )
                 .on_click(move |_, _, _| {
                     crate::gui::open_external_url(url);
@@ -206,7 +205,6 @@ fn build_app_update_section(
         .row(github_row(
             "settings-about-verge-github",
             "settings-about-verge-github-link",
-            "zzzgydi/verge",
             crate::gui::VERGE_GITHUB_URL,
             &[
                 "about", "github", "homepage", "repo", "source", "zzzgydi", "主页", "仓库",
@@ -260,6 +258,7 @@ fn build_mihomo_core_section(
             field()
                 .debug_id("settings-core-geo")
                 .label(tr(lang, "settings.geo"))
+                .description(tr(lang, "settings.geo.desc"))
                 .keywords(&["geo", "geoip", "geosite", "mmdb", "country", "规则库"])
                 .child(
                     h_flex().gap_2().children(
@@ -289,7 +288,6 @@ fn build_mihomo_core_section(
         .row(github_row(
             "settings-about-mihomo-github",
             "settings-about-mihomo-github-link",
-            "MetaCubeX/mihomo",
             MIHOMO_GITHUB_URL,
             &[
                 "mihomo",
@@ -318,18 +316,17 @@ pub(super) fn tap_version_row(
     let present = status.binary_available || status.running;
     let capability = status.diagnostics_capability;
 
-    let (id, label, badge, update) = if on_core_page {
+    let show_capability = present && !on_core_page;
+    let (id, label, update) = if on_core_page {
         (
             "settings-tap-version",
             "settings.tap.update",
-            "settings-tap-capability-badge",
             "update-tap-core",
         )
     } else {
         (
             "settings-mitm-core",
             "settings.tap.core_label",
-            "settings-mitm-capability-badge",
             "mitm-legacy-update-tap-core",
         )
     };
@@ -351,7 +348,7 @@ pub(super) fn tap_version_row(
         "诊断",
         "兼容",
     ]);
-    if present {
+    if show_capability {
         row = row.description(tr(lang, tap_capability_hint_key(capability)));
     }
     row.child(
@@ -360,8 +357,8 @@ pub(super) fn tap_version_row(
             .justify_end()
             .gap_2()
             .child(muted(tap_version_label(lang, view), cx))
-            .when(present, |row| {
-                row.child(tap_capability_pill(lang, capability, badge, cx))
+            .when(show_capability, |row| {
+                row.child(tap_capability_pill(lang, capability, cx))
             })
             .when(on_core_page || capability.is_legacy(), |row| {
                 row.child(check_button(update, UpdateTarget::Tap, view, cx))
@@ -384,7 +381,6 @@ fn build_tap_core_section(
     controls(section, UpdateTarget::Tap, view, lang, cx).row(github_row(
         "settings-about-tap-github",
         "settings-about-tap-github-link",
-        "zzzgydi/verge-tap",
         TAP_GITHUB_URL,
         &[
             "core",

@@ -8281,6 +8281,8 @@ fn settings_topbar_github_button_and_updates_homepage_row_render(cx: &mut TestAp
     );
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
+            v.state.tap_status.binary_available = true;
+            v.state.tap_status.diagnostics_capability = crate::tap::TapDiagnosticsCapability::Legacy;
             v.settings_category = crate::pages::settings::SettingsCategory::Core;
             cx.notify();
         });
@@ -8306,6 +8308,17 @@ fn settings_topbar_github_button_and_updates_homepage_row_render(cx: &mut TestAp
         cx.debug_bounds("settings-about-verge-github").is_none(),
         "Settings -> Core must not render the Verge GitHub row"
     );
+    assert!(cx.debug_bounds("settings-mitm-capability-badge").is_none());
+    assert!(cx.debug_bounds("update-tap-core").is_some());
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.settings_category = crate::pages::settings::SettingsCategory::Mitm;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-mitm-capability-badge").is_some());
+    assert!(cx.debug_bounds("mitm-legacy-update-tap-core").is_some());
 }
 
 #[gpui_kit::test]
