@@ -1,7 +1,4 @@
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -99,8 +96,9 @@ pub struct FileMcpStore {
 
 impl FileMcpStore {
     pub fn open(data_directory: impl AsRef<Path>) -> Result<Self, AppError> {
-        let dir = data_directory.as_ref().join("mcp");
-        let path = dir.join("state.json");
+        let paths = super::DataPaths::new(data_directory.as_ref());
+        let dir = paths.runtime_dir();
+        let path = paths.mcp_state_file();
         let state = if path.exists() {
             let bytes = read_bounded(&path, MCP_STATE_FILE_LIMIT).map_err(storage_error)?;
             let parsed: McpStateFile = serde_json::from_slice(&bytes)
@@ -436,13 +434,7 @@ impl FileMcpStore {
                 ),
             ));
         }
-        fs::create_dir_all(&self.dir).map_err(storage_error)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))
-                .map_err(storage_error)?;
-        }
+        super::DataPaths::ensure_private_dir(&self.dir).map_err(storage_error)?;
         atomic_write_private(&self.path, &bytes).map_err(storage_error)?;
         self.state = candidate;
         Ok(())
@@ -493,6 +485,7 @@ pub fn generate_static_token() -> Result<String, AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn state_file_enforces_one_mib_write_cap_without_mutating_memory() {
@@ -552,7 +545,15 @@ mod tests {
         }
         assert!(hit_limit, "expected 1 MiB write limit to trigger");
         // Store on disk must remain readable and strictly below 1 MiB write cap (and 2 MiB read cap).
-        let disk_len = fs::metadata(dir.join("mcp/state.json")).unwrap().len() as usize;
+        let state_path = crate::config::DataPaths::new(&dir).mcp_state_file();
+        assert_eq!(state_path, dir.join("runtime/mcp-state.json"));
+        let meta = fs::metadata(&state_path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+        let disk_len = meta.len() as usize;
         assert!(disk_len <= MCP_STATE_WRITE_LIMIT);
         assert!(FileMcpStore::open(&dir).is_ok());
         let _ = fs::remove_dir_all(dir);

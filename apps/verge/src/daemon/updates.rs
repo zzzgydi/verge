@@ -17,7 +17,9 @@ fn pin_fetcher(proxy: Option<String>) -> Result<ReqwestArtifactFetcher, AppError
 }
 
 pub(super) fn active_manifest(bundled: PathBuf, data: &Path, target: &str) -> PathBuf {
-    let managed = data.join("bin/mihomo-manifest.json");
+    let managed = crate::config::DataPaths::new(data)
+        .bin_dir()
+        .join("mihomo-manifest.json");
     let newer = || -> Result<bool, AppError> {
         let installed = SidecarManifest::load(&managed)?;
         let bundled = SidecarManifest::load(&bundled)?;
@@ -132,7 +134,7 @@ pub(super) fn stage_mihomo(
     let bytes = pin_fetcher(proxy.clone())?.fetch(PIN_URL)?;
     let pin = confirmed_pin(&bytes, &current.version, version)?;
     let target = pin.target(sidecar_target()?)?;
-    let staging = config.data_dir.join("updates/mihomo");
+    let staging = config.paths().updates_dir().join("mihomo");
     let binary = download_mihomo_candidate(&mut mihomo_download_fetcher(proxy)?, target, &staging)?;
     let manifest = staging.join("manifest.json");
     crate::config::restore_runtime_artifact(&manifest, &bytes)?;

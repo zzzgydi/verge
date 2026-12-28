@@ -49,11 +49,14 @@ impl AppChannel {
         }
         #[cfg(unix)]
         {
-            if path.join("control/mihomo.sock").as_os_str().len() >= 104 {
-                return Err(AppError::new(
-                    ErrorCode::InvalidInput,
-                    "Verge data directory is too long for Unix sockets",
-                ));
+            let paths = crate::config::DataPaths::new(&path);
+            for socket in [paths.mihomo_control_socket(), paths.daemon_socket()] {
+                if socket.as_os_str().len() >= 104 {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "Verge data directory is too long for Unix sockets",
+                    ));
+                }
             }
         }
         Ok(path)
@@ -147,7 +150,6 @@ pub(crate) fn strip_windows_verbatim_prefix(raw: &str) -> String {
     raw.to_owned()
 }
 
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -224,5 +226,32 @@ mod tests {
                 .is_err()
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    #[cfg(unix)]
+    fn unix_socket_length_guard_validates_both_runtime_sockets() {
+        let home = PathBuf::from("/tmp/verge-sock-home");
+        let base = AppChannel::Stable
+            .data_directory(&home, Some(&PathBuf::from("/tmp/v")))
+            .unwrap();
+        let base_str = base.to_str().unwrap();
+        let suffix_len = "/runtime/mihomo.sock"
+            .len()
+            .max("/runtime/daemon.sock".len());
+        // Pad so the longer socket path is exactly 103 bytes (allowed) vs 104 bytes (rejected).
+        let exact_ok_pad = 103usize.saturating_sub(base_str.len() + 1 + suffix_len);
+        let ok_dir = base.join("a".repeat(exact_ok_pad));
+        let resolved_ok = AppChannel::Stable
+            .data_directory(&home, Some(&ok_dir))
+            .unwrap();
+        let ok_paths = crate::config::DataPaths::new(&resolved_ok);
+        assert!(ok_paths.mihomo_control_socket().as_os_str().len() < 104);
+        assert!(ok_paths.daemon_socket().as_os_str().len() < 104);
+
+        let too_long_dir = base.join("a".repeat(exact_ok_pad + 1));
+        let err = AppChannel::Stable
+            .data_directory(&home, Some(&too_long_dir))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
     }
 }

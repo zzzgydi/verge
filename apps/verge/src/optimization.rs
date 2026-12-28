@@ -18,6 +18,7 @@ pub use failover::{
     MAX_COOLDOWN_SECS, MAX_FAILURE_THRESHOLD, MAX_TARGET_GROUPS, MIN_COOLDOWN_SECS,
     MIN_FAILURE_THRESHOLD,
 };
+pub(crate) use service::AutomationPolicyFile;
 pub use service::Service;
 
 use crate::domain::{AppError, ErrorCode};

@@ -542,12 +542,17 @@ fn history_is_bounded_redacted_and_non_replayable() {
     });
     assert_eq!(saved.len(), 50);
     let directory = Scratch::new();
+    let paths = crate::config::DataPaths::new(&directory.0);
+    paths.ensure_private_runtime_dir().unwrap();
     std::fs::write(
-        directory.0.join("optimization.json"),
-        serde_json::to_vec(&serde_json::json!({"history": saved})).unwrap(),
+        paths.doctor_history_file(),
+        serde_json::to_vec(&serde_json::json!({"version": 1, "history": saved})).unwrap(),
     )
     .unwrap();
-    assert_eq!(Service::new(directory.0.clone()).snapshot().history.len(), 50);
+    assert_eq!(
+        Service::new(directory.0.clone()).snapshot().history.len(),
+        50
+    );
     let json = serde_json::to_string(&saved).unwrap();
     for private in ["private-", "opaque", "cloud answer"] {
         assert!(!json.contains(private));
@@ -578,7 +583,9 @@ fn default_is_off_and_interrupted_intent_is_not_replayed() {
             )
             .is_err()
     );
-    std::fs::write(directory.0.join("optimization-intent.json"), "{}").unwrap();
+    let paths = crate::config::DataPaths::new(&directory.0);
+    paths.ensure_private_runtime_dir().unwrap();
+    std::fs::write(paths.optimization_intent_file(), "{}").unwrap();
     let mut restarted = Service::new(directory.0.clone());
     assert_eq!(
         restarted.snapshot().error.as_deref(),
@@ -587,15 +594,23 @@ fn default_is_off_and_interrupted_intent_is_not_replayed() {
     restarted
         .handle(Command::ClearHistory, directory.context())
         .unwrap();
-    assert!(!directory.0.join("optimization-intent.json").exists());
+    assert!(!paths.optimization_intent_file().exists());
 }
 
 #[test]
 fn daily_budget_survives_restart_and_clear() {
     let directory = Scratch::new();
+    let paths = crate::config::DataPaths::new(&directory.0);
+    std::fs::create_dir_all(paths.config_dir()).unwrap();
+    paths.ensure_private_runtime_dir().unwrap();
     std::fs::write(
-        directory.0.join("optimization.json"),
-        serde_json::json!({"observe":true,"model_analysis":true,"day":now()/86400,"runs":144,"analyses":10}).to_string(),
+        paths.automation_file(),
+        serde_json::json!({"version": 1, "observe_enabled": true}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        paths.doctor_history_file(),
+        serde_json::json!({"version": 1, "day": now()/86400, "runs": 144}).to_string(),
     )
     .unwrap();
     let mut service = Service::new(directory.0.clone());
@@ -603,8 +618,7 @@ fn daily_budget_survives_restart_and_clear() {
         .handle(Command::ClearHistory, directory.context())
         .unwrap();
     let saved: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(directory.0.join("optimization.json")).unwrap())
-            .unwrap();
+        serde_json::from_slice(&std::fs::read(paths.doctor_history_file()).unwrap()).unwrap();
     assert_eq!(saved["runs"], 144);
     assert!(service.snapshot().observe);
     assert!(
@@ -843,8 +857,10 @@ fn warning_dial_failures_reach_observer_without_retaining_payloads() {
         ));
     }
     assert_eq!(service.observations().0, Some(3));
-    let saved = std::fs::read_to_string(directory.0.join("optimization.json")).unwrap();
+    let paths = crate::config::DataPaths::new(&directory.0);
+    let saved = std::fs::read_to_string(paths.automation_file()).unwrap();
     assert!(!saved.contains("private.test"));
+    assert!(!paths.doctor_history_file().exists());
     service
         .handle(Command::Configure { observe: false }, directory.context())
         .unwrap();
@@ -1000,7 +1016,9 @@ fn pinned_mihomo_fixture_uses_current_target_and_platform_controller_yaml() {
     )
     .unwrap();
     assert!(
-        manifest.target(crate::daemon::sidecar_target().unwrap()).is_ok(),
+        manifest
+            .target(crate::daemon::sidecar_target().unwrap())
+            .is_ok(),
         "manifest must contain current build target {}",
         crate::daemon::sidecar_target().unwrap()
     );
@@ -1443,7 +1461,11 @@ fn check_ignores_unreachable_unused_hy2_and_flags_unreachable_rule_referenced_gr
 
     // Case 1: Only MATCH,PROXY is active; hy2dead is unreferenced and MUST NOT fail the report.
     std::fs::write(
-        directory.0.join("runtime-config.yaml"),
+        {
+            let p = crate::config::DataPaths::new(&directory.0).runtime_config_yaml();
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            p
+        },
         "mode: rule\nrules:\n  - MATCH,PROXY\n",
     )
     .unwrap();
@@ -1467,7 +1489,11 @@ fn check_ignores_unreachable_unused_hy2_and_flags_unreachable_rule_referenced_gr
 
     // Case 2: Adding a rule referencing AI makes AIdead active and MUST trigger failed probes.
     std::fs::write(
-        directory.0.join("runtime-config.yaml"),
+        {
+            let p = crate::config::DataPaths::new(&directory.0).runtime_config_yaml();
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            p
+        },
         "mode: rule\nrules:\n  - DOMAIN-SUFFIX,openai.com,AI\n  - MATCH,PROXY\n",
     )
     .unwrap();
@@ -1660,12 +1686,30 @@ fn failover_cycle_switches_rule_referenced_group_and_ignores_unused_hy2() {
 #[test]
 fn clear_failover_history_persists_without_erasing_policy_or_reports() {
     let directory = Scratch::new();
+    let paths = crate::config::DataPaths::new(&directory.0);
     let ts = now();
+    std::fs::create_dir_all(paths.config_dir()).unwrap();
+    paths.ensure_private_runtime_dir().unwrap();
     std::fs::write(
-        directory.0.join("optimization.json"),
+        paths.automation_file(),
         serde_json::json!({
-            "observe": true,
-            "active_probes": true,
+            "version": 1,
+            "observe_enabled": true,
+            "active_probes_enabled": true,
+            "failover_policy": {
+                "enabled": true,
+                "target_groups": ["PROXY"],
+                "failure_threshold": 3,
+                "cooldown_secs": 600
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        paths.doctor_history_file(),
+        serde_json::json!({
+            "version": 1,
             "history": [{
                 "id": 1,
                 "captured_at": ts,
@@ -1680,12 +1724,6 @@ fn clear_failover_history_persists_without_erasing_policy_or_reports() {
                 "outcome": null,
                 "explanation": null
             }],
-            "failover_policy": {
-                "enabled": true,
-                "target_groups": ["PROXY"],
-                "failure_threshold": 3,
-                "cooldown_secs": 600
-            },
             "failover_history": [{
                 "id": "ev-1",
                 "timestamp": ts,

@@ -26,18 +26,20 @@ impl StderrLog {
     }
 }
 
-/// 守护进程 Unix socket 的固定路径（数据目录内，用户私有，权限 0600）。
+/// 守护进程 IPC 端点的固定路径（`runtime/daemon.sock`，用户私有）。
 pub fn daemon_socket_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("daemon.sock")
+    crate::config::DataPaths::new(data_dir).daemon_socket()
 }
 
-/// 把当前进程的 stderr 重定向到 `{data_dir}/logs/verge.log`。
+/// 把当前进程的 stderr 重定向到 `{data_dir}/runtime/logs/verge.log`。
 ///
 /// 守护进程与 GUI 进程都调用（双击启动时没有终端，日志必须落盘才能排查）。
 /// stderr 经有界本机 socket 交给日志线程；跨进程锁协调轮转，保留当前文件与 3 份历史，
 /// 每份最多 2 MiB。正常退出前用返回的 handle 有界等待写完；强制退出仍可能丢失末尾日志。
 pub fn redirect_stderr_to_log(data_dir: &Path) -> io::Result<StderrLog> {
-    let path = data_dir.join("logs").join("verge.log");
+    let path = crate::config::DataPaths::new(data_dir)
+        .logs_dir()
+        .join("verge.log");
     redirect_stderr(&path)
 }
 
@@ -191,6 +193,6 @@ mod tests {
     fn daemon_socket_path_is_inside_data_dir() {
         let base = std::env::temp_dir().join("verge-data");
         let path = daemon_socket_path(&base);
-        assert_eq!(path, base.join("daemon.sock"));
+        assert_eq!(path, base.join("runtime").join("daemon.sock"));
     }
 }

@@ -9,32 +9,78 @@ use std::{
     time::{Duration, Instant},
 };
 
-const REPORT_LIMIT: usize = 50;
+use crate::config::DataPaths;
 
-#[derive(Deserialize, Serialize)]
+const REPORT_LIMIT: usize = 50;
+const AUTOMATION_FILE_VERSION: u32 = 1;
+const AUTOMATION_FILE_LIMIT: usize = 128 * 1024;
+const DOCTOR_HISTORY_VERSION: u32 = 1;
+const DOCTOR_HISTORY_LIMIT: usize = 512 * 1024;
+
+const fn default_automation_version() -> u32 {
+    AUTOMATION_FILE_VERSION
+}
+
+const fn default_doctor_history_version() -> u32 {
+    DOCTOR_HISTORY_VERSION
+}
+
+/// Authoritative automation policy persisted in `config/automation.json` (`0600`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
-struct Saved {
-    observe: bool,
+pub(crate) struct AutomationPolicyFile {
+    #[serde(default = "default_automation_version")]
+    pub version: u32,
+    pub observe_enabled: bool,
+    #[serde(default = "default_active_probes")]
+    pub active_probes_enabled: bool,
+    pub failover_policy: FailoverPolicy,
+    #[serde(default)]
+    pub network_scenes: Vec<crate::domain::NetworkSceneRule>,
+}
+
+impl Default for AutomationPolicyFile {
+    fn default() -> Self {
+        Self {
+            version: AUTOMATION_FILE_VERSION,
+            observe_enabled: false,
+            active_probes_enabled: default_active_probes(),
+            failover_policy: FailoverPolicy::default(),
+            network_scenes: Vec::new(),
+        }
+    }
+}
+
+impl AutomationPolicyFile {
+    pub fn validate(&self) -> Result<(), AppError> {
+        self.failover_policy.validate()?;
+        crate::domain::validate_network_scenes(&self.network_scenes)?;
+        Ok(())
+    }
+}
+
+/// Ephemeral 7-day diagnostic/failover history and scheduling cursors persisted in
+/// `runtime/doctor-history.json` (`0600`). Safely clearable without affecting policy.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+struct DoctorHistoryFile {
+    #[serde(default = "default_doctor_history_version")]
+    version: u32,
     history: Vec<Report>,
     day: u64,
     runs: u16,
-    #[serde(default = "default_active_probes")]
-    active_probes: bool,
     sample_cursor: u64,
-    failover_policy: FailoverPolicy,
     failover_history: Vec<FailoverEvent>,
 }
 
-impl Default for Saved {
+impl Default for DoctorHistoryFile {
     fn default() -> Self {
         Self {
-            observe: false,
+            version: DOCTOR_HISTORY_VERSION,
             history: Vec::new(),
             day: 0,
             runs: 0,
-            active_probes: default_active_probes(),
             sample_cursor: 0,
-            failover_policy: FailoverPolicy::default(),
             failover_history: Vec::new(),
         }
     }
@@ -42,6 +88,7 @@ impl Default for Saved {
 
 struct State {
     snapshot: Snapshot,
+    network_scenes: Vec<crate::domain::NetworkSceneRule>,
     pending: Option<checks::Pending>,
     invalidated: bool,
     next_check: Instant,
@@ -69,12 +116,20 @@ pub struct Service {
 
 impl Service {
     pub fn new(directory: PathBuf) -> Self {
-        let saved: Saved =
-            crate::config::read_bounded(&directory.join("optimization.json"), 512 * 1024)
+        let paths = DataPaths::new(&directory);
+        let policy_file: AutomationPolicyFile =
+            crate::config::read_bounded(&paths.automation_file(), AUTOMATION_FILE_LIMIT)
                 .ok()
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .and_then(|bytes| serde_json::from_slice::<AutomationPolicyFile>(&bytes).ok())
+                .filter(|parsed| parsed.version == AUTOMATION_FILE_VERSION)
                 .unwrap_or_default();
-        let mut history = saved.history;
+        let history_file: DoctorHistoryFile =
+            crate::config::read_bounded(&paths.doctor_history_file(), DOCTOR_HISTORY_LIMIT)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<DoctorHistoryFile>(&bytes).ok())
+                .filter(|parsed| parsed.version == DOCTOR_HISTORY_VERSION)
+                .unwrap_or_default();
+        let mut history = history_file.history;
         history.retain(|r| now().saturating_sub(r.captured_at) < 7 * 86400);
         history.truncate(REPORT_LIMIT);
         // Old reports are historical; neither pending changes nor cloud context survive restart.
@@ -82,43 +137,45 @@ impl Service {
             report.plan = None;
             report.explanation = None;
         }
-        let failover_policy = if saved.failover_policy.validate().is_ok() {
-            saved.failover_policy
+        let failover_policy = if policy_file.failover_policy.validate().is_ok() {
+            policy_file.failover_policy
         } else {
             FailoverPolicy::default()
         };
-        let mut failover_history = saved.failover_history;
+        let network_scenes =
+            if crate::domain::validate_network_scenes(&policy_file.network_scenes).is_ok() {
+                policy_file.network_scenes
+            } else {
+                Vec::new()
+            };
+        let mut failover_history = history_file.failover_history;
         failover_history.retain(|event| now().saturating_sub(event.timestamp) < 7 * 86400);
         failover_history.truncate(failover::MAX_FAILOVER_HISTORY);
         let mut tracker = failover::FailoverTracker::default();
         tracker.seed_from_history(&failover_history);
+        let intent_path = paths.optimization_intent_file();
         Self {
             state: Arc::new(Mutex::new(State {
                 snapshot: Snapshot {
                     revision: 1,
-                    observe: saved.observe,
-                    active_probes: saved.active_probes,
+                    observe: policy_file.observe_enabled,
+                    active_probes: policy_file.active_probes_enabled,
                     history,
                     failover_policy,
                     failover_history,
-                    error: {
-                        let intent_path = directory.join("optimization-intent.json");
-                        (intent_path.exists() && !is_failover_intent(&intent_path))
-                            .then(|| "optimization.apply_unknown".into())
-                    },
-                    failover_error: {
-                        let intent_path = directory.join("optimization-intent.json");
-                        (intent_path.exists() && is_failover_intent(&intent_path))
-                            .then(|| "optimization.apply_unknown".into())
-                    },
+                    error: (intent_path.exists() && !is_failover_intent(&intent_path))
+                        .then(|| "optimization.apply_unknown".into()),
+                    failover_error: (intent_path.exists() && is_failover_intent(&intent_path))
+                        .then(|| "optimization.apply_unknown".into()),
                     ..Default::default()
                 },
+                network_scenes,
                 pending: None,
                 invalidated: false,
                 next_check: Instant::now() + Duration::from_secs(60),
                 day: now() / 86400,
-                runs: if saved.day == now() / 86400 {
-                    saved.runs
+                runs: if history_file.day == now() / 86400 {
+                    history_file.runs
                 } else {
                     0
                 },
@@ -127,7 +184,7 @@ impl Service {
                 last_network_check: Instant::now() - Duration::from_secs(5),
                 observed_errors: VecDeque::new(),
                 connections: None,
-                sample_cursor: saved.sample_cursor,
+                sample_cursor: history_file.sample_cursor,
                 manual_cursor: 0,
                 next_failover_check: Instant::now() + Duration::from_secs(30),
                 failover_running: false,
@@ -138,6 +195,36 @@ impl Service {
             epoch: Arc::new(AtomicU64::new(0)),
             directory,
         }
+    }
+
+    pub(crate) fn automation_policy(&self) -> AutomationPolicyFile {
+        let state = self.state.lock().unwrap();
+        policy_state(&state)
+    }
+
+    pub(crate) fn set_automation_policy(
+        &mut self,
+        mut policy: AutomationPolicyFile,
+    ) -> Result<(), AppError> {
+        policy.version = AUTOMATION_FILE_VERSION;
+        policy.validate()?;
+        let mut state = self.state.lock().unwrap();
+        if state.snapshot.busy() {
+            return Err(error("optimization.busy"));
+        }
+        persist_policy(&self.directory, &policy)?;
+        state.snapshot.observe = policy.observe_enabled;
+        state.snapshot.active_probes = policy.active_probes_enabled;
+        state.snapshot.failover_policy = policy.failover_policy;
+        state.network_scenes = policy.network_scenes;
+        state.snapshot.failover_error = None;
+        state.failover_cancel.store(true, Ordering::Relaxed);
+        state.failover_tracker.reset_failures();
+        state.pending = None;
+        state.next_check = Instant::now() + Duration::from_secs(60);
+        state.next_failover_check = Instant::now() + Duration::from_secs(15);
+        state.snapshot.revision += 1;
+        Ok(())
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -275,7 +362,7 @@ impl Service {
         }
         if old_len != state.snapshot.history.len() || expired_report {
             state.snapshot.revision += 1;
-            if persist(&self.directory, &saved_state(&state)).is_err() {
+            if persist_history(&self.directory, &history_state(&state)).is_err() {
                 state.snapshot.error = Some("optimization.storage_failed".into());
             }
         }
@@ -347,7 +434,7 @@ impl Service {
             .map(|(_, n)| n);
         state.runs += 1;
         state.next_check = Instant::now() + Duration::from_secs(600 + now() % 601);
-        if persist(&self.directory, &saved_state(&state)).is_err() {
+        if persist_history(&self.directory, &history_state(&state)).is_err() {
             state.snapshot.error = Some("optimization.storage_failed".into());
             state.snapshot.revision += 1;
             return None;
@@ -368,7 +455,9 @@ impl Service {
             || !state.snapshot.active_probes
             || state.network.is_none()
             || Instant::now() < state.next_failover_check
-            || self.directory.join("optimization-intent.json").exists()
+            || DataPaths::new(&self.directory)
+                .optimization_intent_file()
+                .exists()
         {
             return false;
         }
@@ -432,15 +521,13 @@ impl Service {
                             state.snapshot.revision += 1;
                             entered_verifying = true;
                         }
-                        crate::config::restore_runtime_artifact(
-                            &directory.join("optimization-intent.json"),
-                            &serde_json::to_vec(&serde_json::json!({
+                        write_intent(
+                            &directory,
+                            &serde_json::json!({
                                 "kind": "smart_failover",
                                 "started_at": now()
-                            }))
-                            .unwrap(),
-                        )
-                        .map_err(|_| error("optimization.storage_failed"))?;
+                            }),
+                        )?;
                         wrote_intent = true;
                         Ok(())
                     },
@@ -474,8 +561,8 @@ impl Service {
                         .truncate(failover::MAX_FAILOVER_HISTORY);
                     state.snapshot.failover_error = None;
                     state.snapshot.revision += 1;
-                    let saved = saved_state(&state);
-                    if persist(&directory, &saved).is_err()
+                    let saved = history_state(&state);
+                    if persist_history(&directory, &saved).is_err()
                         || (wrote_intent && clear_intent(&directory).is_err())
                     {
                         state.snapshot.failover_error = Some("optimization.storage_failed".into());
@@ -517,9 +604,9 @@ impl Service {
                 if state.snapshot.busy() {
                     return Err(error("optimization.busy"));
                 }
-                let mut saved = saved_state(&state);
+                let mut saved = history_state(&state);
                 saved.history.clear();
-                persist(&self.directory, &saved)?;
+                persist_history(&self.directory, &saved)?;
                 clear_intent(&self.directory)?;
                 state.snapshot.history.clear();
                 state.snapshot.report = None;
@@ -541,12 +628,12 @@ impl Service {
                     return Err(error("optimization.busy"));
                 }
                 let mut state = self.state.lock().unwrap();
-                let saved = Saved {
-                    observe,
-                    ..saved_state(&state)
+                let saved = AutomationPolicyFile {
+                    observe_enabled: observe,
+                    ..policy_state(&state)
                 };
-                persist(&self.directory, &saved)?;
-                state.snapshot.observe = saved.observe;
+                persist_policy(&self.directory, &saved)?;
+                state.snapshot.observe = saved.observe_enabled;
                 state.snapshot.revision += 1;
                 state.next_check = Instant::now() + Duration::from_secs(60);
                 state.pending = None;
@@ -563,11 +650,11 @@ impl Service {
                 if state.snapshot.busy() {
                     return Err(error("optimization.busy"));
                 }
-                let saved = Saved {
-                    active_probes: enabled,
-                    ..saved_state(&state)
+                let saved = AutomationPolicyFile {
+                    active_probes_enabled: enabled,
+                    ..policy_state(&state)
                 };
-                persist(&self.directory, &saved)?;
+                persist_policy(&self.directory, &saved)?;
                 state.snapshot.active_probes = enabled;
                 if !enabled {
                     state.failover_cancel.store(true, Ordering::Relaxed);
@@ -586,11 +673,11 @@ impl Service {
                 if state.snapshot.busy() {
                     return Err(error("optimization.busy"));
                 }
-                let saved = Saved {
+                let saved = AutomationPolicyFile {
                     failover_policy: policy.clone(),
-                    ..saved_state(&state)
+                    ..policy_state(&state)
                 };
-                persist(&self.directory, &saved)?;
+                persist_policy(&self.directory, &saved)?;
                 state.snapshot.failover_policy = policy;
                 state.snapshot.failover_error = None;
                 state.failover_cancel.store(true, Ordering::Relaxed);
@@ -626,17 +713,17 @@ impl Service {
                 }
                 state.failover_tracker.mark_switched(&event.group, now());
                 state.snapshot.revision += 1;
-                let saved = saved_state(&state);
-                persist(&self.directory, &saved)?;
+                let saved = history_state(&state);
+                persist_history(&self.directory, &saved)?;
             }
             Command::ClearFailoverHistory => {
                 let mut state = self.state.lock().unwrap();
                 if state.snapshot.busy() {
                     return Err(error("optimization.busy"));
                 }
-                let mut saved = saved_state(&state);
+                let mut saved = history_state(&state);
                 saved.failover_history.clear();
-                persist(&self.directory, &saved)?;
+                persist_history(&self.directory, &saved)?;
                 state.snapshot.failover_history.clear();
                 state.snapshot.failover_error = None;
                 state.snapshot.revision += 1;
@@ -652,7 +739,10 @@ impl Service {
                 if !context.active_probes {
                     return Err(error("optimization.probes_required"));
                 }
-                if self.directory.join("optimization-intent.json").exists() {
+                if DataPaths::new(&self.directory)
+                    .optimization_intent_file()
+                    .exists()
+                {
                     return Err(error("optimization.apply_unknown"));
                 }
                 let (pending, mut report) = {
@@ -684,14 +774,10 @@ impl Service {
                     let mut started = false;
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         checks::apply(&context, &pending, &mut report, || {
-                            crate::config::restore_runtime_artifact(
-                                &directory.join("optimization-intent.json"),
-                                &serde_json::to_vec(
-                                    &serde_json::json!({"report_id": report_id,"started_at":now()}),
-                                )
-                                .unwrap(),
-                            )
-                            .map_err(|_| error("optimization.storage_failed"))?;
+                            write_intent(
+                                &directory,
+                                &serde_json::json!({"report_id": report_id, "started_at": now()}),
+                            )?;
                             started = true;
                             Ok(())
                         })
@@ -731,11 +817,11 @@ impl Service {
                     state.manual_cursor
                 };
                 if background {
-                    let saved = Saved {
+                    let saved = DoctorHistoryFile {
                         sample_cursor: state.sample_cursor.wrapping_add(1),
-                        ..saved_state(&state)
+                        ..history_state(&state)
                     };
-                    persist(&self.directory, &saved)?;
+                    persist_history(&self.directory, &saved)?;
                     state.sample_cursor = saved.sample_cursor;
                 } else {
                     state.manual_cursor = state.manual_cursor.wrapping_add(1);
@@ -842,21 +928,65 @@ pub(super) fn persisted_history(snapshot: &Snapshot) -> Vec<Report> {
         .collect()
 }
 
-fn persist(directory: &std::path::Path, saved: &Saved) -> Result<(), AppError> {
-    let bytes = serde_json::to_vec(saved).map_err(|_| error("optimization.storage_failed"))?;
-    crate::config::restore_runtime_artifact(&directory.join("optimization.json"), &bytes)
+fn persist_policy(
+    directory: &std::path::Path,
+    policy: &AutomationPolicyFile,
+) -> Result<(), AppError> {
+    let bytes =
+        serde_json::to_vec_pretty(policy).map_err(|_| error("optimization.storage_failed"))?;
+    if bytes.len() > AUTOMATION_FILE_LIMIT {
+        return Err(error("optimization.storage_failed"));
+    }
+    let paths = DataPaths::new(directory);
+    DataPaths::ensure_private_dir(&paths.config_dir())
+        .map_err(|_| error("optimization.storage_failed"))?;
+    crate::config::restore_runtime_artifact(&paths.automation_file(), &bytes)
         .map_err(|_| error("optimization.storage_failed"))
 }
 
-fn saved_state(state: &State) -> Saved {
-    Saved {
-        observe: state.snapshot.observe,
+fn persist_history(
+    directory: &std::path::Path,
+    history: &DoctorHistoryFile,
+) -> Result<(), AppError> {
+    let bytes = serde_json::to_vec(history).map_err(|_| error("optimization.storage_failed"))?;
+    if bytes.len() > DOCTOR_HISTORY_LIMIT {
+        return Err(error("optimization.storage_failed"));
+    }
+    let paths = DataPaths::new(directory);
+    paths
+        .ensure_private_runtime_dir()
+        .map_err(|_| error("optimization.storage_failed"))?;
+    crate::config::restore_runtime_artifact(&paths.doctor_history_file(), &bytes)
+        .map_err(|_| error("optimization.storage_failed"))
+}
+
+fn write_intent(directory: &std::path::Path, payload: &serde_json::Value) -> Result<(), AppError> {
+    let bytes = serde_json::to_vec(payload).map_err(|_| error("optimization.storage_failed"))?;
+    let paths = DataPaths::new(directory);
+    paths
+        .ensure_private_runtime_dir()
+        .map_err(|_| error("optimization.storage_failed"))?;
+    crate::config::restore_runtime_artifact(&paths.optimization_intent_file(), &bytes)
+        .map_err(|_| error("optimization.storage_failed"))
+}
+
+fn policy_state(state: &State) -> AutomationPolicyFile {
+    AutomationPolicyFile {
+        version: AUTOMATION_FILE_VERSION,
+        observe_enabled: state.snapshot.observe,
+        active_probes_enabled: state.snapshot.active_probes,
+        failover_policy: state.snapshot.failover_policy.clone(),
+        network_scenes: state.network_scenes.clone(),
+    }
+}
+
+fn history_state(state: &State) -> DoctorHistoryFile {
+    DoctorHistoryFile {
+        version: DOCTOR_HISTORY_VERSION,
         history: persisted_history(&state.snapshot),
         day: state.day,
         runs: state.runs,
-        active_probes: state.snapshot.active_probes,
         sample_cursor: state.sample_cursor,
-        failover_policy: state.snapshot.failover_policy.clone(),
         failover_history: state.snapshot.failover_history.clone(),
     }
 }
@@ -880,7 +1010,7 @@ fn is_failover_intent(path: &std::path::Path) -> bool {
 }
 
 fn clear_intent(directory: &std::path::Path) -> Result<(), AppError> {
-    match std::fs::remove_file(directory.join("optimization-intent.json")) {
+    match std::fs::remove_file(DataPaths::new(directory).optimization_intent_file()) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err(error("optimization.storage_failed")),
@@ -920,8 +1050,10 @@ fn finish(
     state.snapshot.phase = Phase::Idle;
     state.snapshot.error = failure.map(|e| e.message);
     state.snapshot.revision += 1;
-    let saved = saved_state(&state);
-    if persist(directory, &saved).is_err() || (confirmed && clear_intent(directory).is_err()) {
+    let saved = history_state(&state);
+    if persist_history(directory, &saved).is_err()
+        || (confirmed && clear_intent(directory).is_err())
+    {
         state.snapshot.error = Some("optimization.storage_failed".into());
         state.snapshot.phase = Phase::Idle;
     }
@@ -988,7 +1120,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(failed(&service.snapshot().history[0]));
-        let saved = std::fs::read_to_string(directory.join("optimization.json")).unwrap();
+        let paths = DataPaths::new(&directory);
+        let saved = std::fs::read_to_string(paths.doctor_history_file()).unwrap();
+        assert!(!directory.join("optimization.json").exists());
         assert!(saved.contains("check_failed"));
         assert!(!saved.contains("private"));
         service.handle(Command::ClearHistory, context).unwrap();
@@ -1077,5 +1211,110 @@ mod tests {
         assert!(
             service.state.lock().unwrap().next_check <= Instant::now() + Duration::from_secs(60)
         );
+    }
+
+    #[test]
+    fn policy_and_history_persist_to_separate_v020_files() {
+        let mut random = [0; 8];
+        getrandom::fill(&mut random).unwrap();
+        let directory =
+            std::env::temp_dir().join(format!("verge-automation-split-{}", hex::encode(random)));
+        let paths = DataPaths::new(&directory);
+        let context = checks::Context {
+            socket: directory.join("missing.sock"),
+            controller: None,
+            data_dir: directory.clone(),
+            profiles: crate::config::FileProfileStore::open(directory.clone()).unwrap(),
+            services: Vec::new(),
+            recovery: directory.join("recovery.json"),
+            target: None,
+            helper_socket: directory.join("helper.sock"),
+            tun_connected: false,
+            errors: None,
+            connections: None,
+            epoch: Arc::new(AtomicU64::new(0)),
+            active_probes: false,
+            sample_cursor: 0,
+        };
+        let mut service = Service::new(directory.clone());
+        service
+            .handle(Command::Configure { observe: true }, context.clone())
+            .unwrap();
+        service
+            .handle(Command::SetActiveProbes { enabled: false }, context.clone())
+            .unwrap();
+        service
+            .handle(
+                Command::ConfigureFailover {
+                    policy: FailoverPolicy {
+                        enabled: true,
+                        target_groups: vec!["PROXY".into()],
+                        failure_threshold: 3,
+                        cooldown_secs: 600,
+                    },
+                },
+                context,
+            )
+            .unwrap();
+
+        assert!(paths.automation_file().is_file());
+        assert!(!paths.doctor_history_file().exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(paths.automation_file())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        let policy_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(paths.automation_file()).unwrap()).unwrap();
+        assert_eq!(policy_json["version"], 1);
+        assert_eq!(policy_json["observe_enabled"], true);
+        assert_eq!(policy_json["active_probes_enabled"], false);
+        assert_eq!(policy_json["failover_policy"]["enabled"], true);
+
+        // Recording a report writes `runtime/doctor-history.json` without losing policy.
+        finish(
+            &service.state,
+            &directory,
+            Report {
+                id: 7,
+                captured_at: now(),
+                ..Default::default()
+            },
+            None,
+            None,
+            false,
+        );
+        assert!(paths.doctor_history_file().is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(paths.doctor_history_file())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+
+        // Clearing runtime history preserves policy across restart.
+        std::fs::remove_file(paths.doctor_history_file()).unwrap();
+        let reloaded = Service::new(directory.clone());
+        let snap = reloaded.snapshot();
+        assert!(snap.observe);
+        assert!(!snap.active_probes);
+        assert!(snap.failover_policy.enabled);
+        assert_eq!(snap.failover_policy.target_groups, vec!["PROXY"]);
+        assert!(snap.history.is_empty());
+
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

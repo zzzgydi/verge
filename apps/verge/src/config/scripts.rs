@@ -2,29 +2,367 @@ use super::*;
 use crate::script::{ProfileScript, ScriptPreview};
 use sha2::{Digest, Sha256};
 
+/// Orthogonal 3-state script representation on disk:
+/// - `published`: `profiles/global-script.js` or `profiles/<id>/script.js`
+/// - `draft`: on-demand `profiles/global-script.draft.js` or `profiles/<id>/script.draft.js`
+/// - `revision`: content-addressed CAS token distinguishing absent vs empty files
+///
+/// The third orthogonal dimension (enabled toggle: `global_script_enabled` /
+/// `profile.script_enabled`) lives in `profiles/profiles.json`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ScriptState {
+    pub published: Option<String>,
+    pub draft: Option<String>,
+    pub revision: String,
+}
+
+impl ScriptState {
+    /// Returns the source shown in the script editor.
+    ///
+    /// When `.draft.js` does not exist (`draft: None`), falls back to `published`.
+    /// An explicit empty `.draft.js` (`draft: Some("")`) is preserved as `Some("")`,
+    /// distinct from an absent draft.
+    pub fn editor_source(&self) -> Option<&str> {
+        self.draft.as_deref().or(self.published.as_deref())
+    }
+
+    pub fn has_unpublished_draft(&self) -> bool {
+        self.draft.is_some()
+    }
+}
+
 pub(super) enum CompileMode<'a> {
     Runtime,
     MergePreview,
     ScriptPreview(Option<&'a ProfileId>, Option<&'a str>),
 }
 
-impl FileProfileStore {
-    fn script_path(&self, id: Option<&ProfileId>) -> Result<PathBuf, AppError> {
-        if let Some(id) = id {
-            self.require_profile(id)?;
+fn compute_script_revision(published: Option<&str>, draft: Option<&str>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"verge-script-state:v1\0");
+    match published {
+        Some(text) => {
+            hasher.update(b"P1:");
+            hasher.update((text.len() as u64).to_le_bytes());
+            hasher.update(text.as_bytes());
         }
-        Ok(self.root.join("scripts").join(match id {
-            Some(id) => format!("profile-{}.json", id.as_str()),
-            None => "global.json".into(),
-        }))
+        None => hasher.update(b"P0"),
+    }
+    hasher.update(b"\0");
+    match draft {
+        Some(text) => {
+            hasher.update(b"D1:");
+            hasher.update((text.len() as u64).to_le_bytes());
+            hasher.update(text.as_bytes());
+        }
+        None => hasher.update(b"D0"),
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn read_optional_script(path: &Path) -> Result<Option<String>, AppError> {
+    match read_bounded(path, crate::script::SOURCE_LIMIT) {
+        Ok(bytes) => {
+            let text = String::from_utf8(bytes).map_err(|_| {
+                AppError::new(
+                    ErrorCode::StorageFailed,
+                    format!("script file {} is not valid UTF-8", path.display()),
+                )
+            })?;
+            Ok(Some(text))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(storage_error(e)),
+    }
+}
+
+fn write_private_script(path: &Path, source: &str) -> Result<(), AppError> {
+    if let Some(parent) = path.parent() {
+        DataPaths::ensure_private_dir(parent).map_err(storage_error)?;
+    }
+    atomic_write_private(path, source.as_bytes()).map_err(storage_error)
+}
+
+fn remove_optional_file(path: &Path) -> Result<(), AppError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(storage_error(e)),
+    }
+}
+
+impl FileProfileStore {
+    fn published_script_path(&self, id: Option<&ProfileId>) -> Result<PathBuf, AppError> {
+        let paths = DataPaths::new(&self.root);
+        match id {
+            Some(id) => {
+                self.require_profile(id)?;
+                Ok(paths.profile_script_file(id.as_str()))
+            }
+            None => Ok(paths.global_script_file()),
+        }
+    }
+
+    fn draft_script_path(&self, id: Option<&ProfileId>) -> Result<PathBuf, AppError> {
+        let paths = DataPaths::new(&self.root);
+        match id {
+            Some(id) => {
+                self.require_profile(id)?;
+                Ok(paths.profile_script_draft_file(id.as_str()))
+            }
+            None => Ok(paths.global_script_draft_file()),
+        }
+    }
+
+    fn compiled_dir(&self, id: &ProfileId) -> PathBuf {
+        DataPaths::new(&self.root).compiled_profile_dir(id.as_str())
+    }
+
+    /// Loads the orthogonal 3-state script files (`*.js` and optional `*.draft.js`)
+    /// along with a CAS `revision` token.
+    pub fn load_script_state(&self, id: Option<&ProfileId>) -> Result<ScriptState, AppError> {
+        let published = read_optional_script(&self.published_script_path(id)?)?;
+        let draft = read_optional_script(&self.draft_script_path(id)?)?;
+        let revision = compute_script_revision(published.as_deref(), draft.as_deref());
+        Ok(ScriptState {
+            published,
+            draft,
+            revision,
+        })
+    }
+
+    /// Writes `*.draft.js` (`0600`) without touching the published `*.js` script.
+    pub fn save_draft(
+        &mut self,
+        id: Option<&ProfileId>,
+        source: &str,
+    ) -> Result<ScriptState, AppError> {
+        crate::script::validate_source(source)?;
+        let draft_path = self.draft_script_path(id)?;
+        write_private_script(&draft_path, source)?;
+        self.load_script_state(id)
+    }
+
+    /// CAS-checks `expected_revision`, trial-compiles the draft against all affected
+    /// profiles, atomically writes `*.js` (`0600`), and removes `*.draft.js` ONLY after
+    /// verified publish succeeds.
+    pub fn publish_draft(
+        &mut self,
+        id: Option<&ProfileId>,
+        expected_revision: &str,
+    ) -> Result<ScriptState, AppError> {
+        let current = self.load_script_state(id)?;
+        if current.revision != expected_revision {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                "Script state changed since last read; reload before publishing",
+            ));
+        }
+        let draft = current.draft.ok_or_else(|| {
+            AppError::new(
+                ErrorCode::InvalidInput,
+                "No unpublished script draft to publish",
+            )
+        })?;
+        crate::script::validate_source(&draft)?;
+        if draft.trim().is_empty() {
+            return Err(AppError::new(ErrorCode::InvalidInput, "Script is empty"));
+        }
+
+        let affected: Vec<ProfileId> = match id {
+            Some(profile_id) => vec![profile_id.clone()],
+            None => self.list().iter().map(|p| p.id.clone()).collect(),
+        };
+        for profile_id in &affected {
+            self.protect_compilation(profile_id)?;
+            let source = self.yaml(profile_id)?;
+            let profile_merge = self.profile_merge(profile_id);
+            let (value, _) = self.compile(
+                profile_id,
+                &source,
+                &self.merge,
+                &profile_merge,
+                CompileMode::ScriptPreview(id, Some(&draft)),
+            )?;
+            let _ = self.apply_network(value)?;
+        }
+
+        let published_path = self.published_script_path(id)?;
+        write_private_script(&published_path, &draft)?;
+        let draft_path = self.draft_script_path(id)?;
+        remove_optional_file(&draft_path)?;
+        self.load_script_state(id)
+    }
+
+    /// Restores an exact previously captured `ScriptState` (used for transactional rollback
+    /// if downstream offline validation rejects a newly published script).
+    pub fn restore_script_state(
+        &mut self,
+        id: Option<&ProfileId>,
+        state: &ScriptState,
+    ) -> Result<(), AppError> {
+        if let Some(published) = &state.published {
+            crate::script::validate_source(published)?;
+        }
+        if let Some(draft) = &state.draft {
+            crate::script::validate_source(draft)?;
+        }
+        let published_path = self.published_script_path(id)?;
+        let draft_path = self.draft_script_path(id)?;
+        match &state.published {
+            Some(src) => write_private_script(&published_path, src)?,
+            None => remove_optional_file(&published_path)?,
+        }
+        match &state.draft {
+            Some(src) => write_private_script(&draft_path, src)?,
+            None => remove_optional_file(&draft_path)?,
+        }
+        Ok(())
+    }
+
+    /// Removes `profiles/<id>/script.js`, `profiles/<id>/script.draft.js`, and
+    /// `runtime/compiled/<id>/`. Safe to call after removing `<id>` from `profiles.json`.
+    pub fn delete_profile_scripts(&mut self, id: &ProfileId) -> Result<(), AppError> {
+        let paths = DataPaths::new(&self.root);
+        remove_optional_file(&paths.profile_script_file(id.as_str()))?;
+        remove_optional_file(&paths.profile_script_draft_file(id.as_str()))?;
+        let compiled = paths.compiled_profile_dir(id.as_str());
+        match fs::remove_dir_all(&compiled) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(storage_error(e)),
+        }
+    }
+
+    /// Returns whether the orthogonal published script layer is enabled for `id`
+    /// (`None` = global script, `Some(id)` = profile script).
+    ///
+    /// A script only executes when both its manifest toggle is enabled (or unset with
+    /// an existing published `.js` file) AND `*.js` exists on disk. Never runs `.draft.js`.
+    pub fn script_enabled(&self, id: Option<&ProfileId>) -> Result<bool, AppError> {
+        let state = self.load_script_state(id)?;
+        if state.published.is_none() {
+            return Ok(false);
+        }
+        let explicit = match id {
+            None => self.manifest.global_script_enabled,
+            Some(profile_id) => self
+                .manifest
+                .profile_script_enabled
+                .get(profile_id.as_str())
+                .copied(),
+        };
+        Ok(explicit.unwrap_or(true))
+    }
+
+    pub fn script_enabled_override(&self, id: Option<&ProfileId>) -> Option<bool> {
+        match id {
+            None => self.manifest.global_script_enabled,
+            Some(profile_id) => self
+                .manifest
+                .profile_script_enabled
+                .get(profile_id.as_str())
+                .copied(),
+        }
+    }
+
+    /// Toggles the orthogonal script enable switch without modifying or deleting
+    /// either `*.js` (published) or `*.draft.js` (draft) on disk.
+    ///
+    /// Enabling requires an existing published `*.js` file (never silently runs `.draft.js`).
+    pub fn set_script_enabled(
+        &mut self,
+        id: Option<&ProfileId>,
+        enabled: bool,
+    ) -> Result<(), AppError> {
+        if let Some(profile_id) = id {
+            self.require_profile(profile_id)?;
+        }
+        if enabled {
+            let state = self.load_script_state(id)?;
+            if state.published.is_none() {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "No published script to enable; publish a draft first",
+                ));
+            }
+        }
+        for profile in self.list() {
+            if id.is_none_or(|scope_id| scope_id == &profile.id) {
+                self.protect_compilation(&profile.id)?;
+            }
+        }
+        self.set_script_enabled_override(id, Some(enabled))
+    }
+
+    pub fn set_script_enabled_override(
+        &mut self,
+        id: Option<&ProfileId>,
+        enabled: Option<bool>,
+    ) -> Result<(), AppError> {
+        if let Some(profile_id) = id {
+            self.require_profile(profile_id)?;
+        }
+        let previous = match id {
+            None => {
+                let prev = self.manifest.global_script_enabled;
+                self.manifest.global_script_enabled = enabled;
+                prev
+            }
+            Some(profile_id) => {
+                let key = profile_id.as_str().to_owned();
+                match enabled {
+                    Some(flag) => self.manifest.profile_script_enabled.insert(key, flag),
+                    None => self.manifest.profile_script_enabled.remove(&key),
+                }
+            }
+        };
+        if let Err(error) = self.save_manifest() {
+            match id {
+                None => self.manifest.global_script_enabled = previous,
+                Some(profile_id) => {
+                    let key = profile_id.as_str().to_owned();
+                    match previous {
+                        Some(prev) => {
+                            self.manifest.profile_script_enabled.insert(key, prev);
+                        }
+                        None => {
+                            self.manifest.profile_script_enabled.remove(&key);
+                        }
+                    }
+                }
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn effective_published_script(
+        &self,
+        id: Option<&ProfileId>,
+    ) -> Result<Option<String>, AppError> {
+        if !self.script_enabled(id)? {
+            return Ok(None);
+        }
+        Ok(self.load_script_state(id)?.published)
     }
 
     pub fn script(&self, id: Option<&ProfileId>) -> Result<ProfileScript, AppError> {
-        match fs::read(self.script_path(id)?) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(storage_error),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ProfileScript::default()),
-            Err(e) => Err(storage_error(e)),
-        }
+        let state = self.load_script_state(id)?;
+        let active = if self.script_enabled(id)? {
+            state.published.clone()
+        } else {
+            None
+        };
+        let has_draft = state.draft.is_some();
+        let draft = state.editor_source().unwrap_or_default().to_owned();
+        Ok(ProfileScript {
+            draft,
+            active,
+            published: state.published,
+            has_draft,
+            revision: state.revision,
+        })
     }
 
     pub fn set_script(
@@ -36,17 +374,39 @@ impl FileProfileStore {
         if let Some(active) = &script.active {
             crate::script::validate_source(active)?;
         }
-        if self.script(id)?.active != script.active {
+        let current_effective = self.effective_published_script(id)?;
+        if current_effective != script.active {
             for profile in self.list() {
-                if id.is_none_or(|id| id == &profile.id) {
+                if id.is_none_or(|scope_id| scope_id == &profile.id) {
                     self.protect_compilation(&profile.id)?;
                 }
             }
         }
-        let path = self.script_path(id)?;
-        fs::create_dir_all(path.parent().expect("script directory")).map_err(storage_error)?;
-        atomic_write_private(&path, &serde_json::to_vec(script).map_err(storage_error)?)
-            .map_err(storage_error)
+        let published_path = self.published_script_path(id)?;
+        let draft_path = self.draft_script_path(id)?;
+        match &script.active {
+            Some(active) => {
+                write_private_script(&published_path, active)?;
+                if script.draft != *active {
+                    write_private_script(&draft_path, &script.draft)?;
+                } else {
+                    remove_optional_file(&draft_path)?;
+                }
+                self.set_script_enabled_override(id, Some(true))?;
+            }
+            None => {
+                // Orthogonal 3-state semantics: disabling keeps any published `*.js`
+                // and any unpublished `*.draft.js` intact on disk while turning off execution.
+                let existing = self.load_script_state(id)?;
+                if script.draft.is_empty() && existing.published.is_none() {
+                    remove_optional_file(&draft_path)?;
+                } else if existing.published.as_deref() != Some(script.draft.as_str()) {
+                    write_private_script(&draft_path, &script.draft)?;
+                }
+                self.set_script_enabled_override(id, Some(false))?;
+            }
+        }
+        Ok(())
     }
 
     pub fn save_script_draft(
@@ -54,10 +414,8 @@ impl FileProfileStore {
         id: Option<&ProfileId>,
         draft: String,
     ) -> Result<ProfileScript, AppError> {
-        let mut script = self.script(id)?;
-        script.draft = draft;
-        self.set_script(id, &script)?;
-        Ok(script)
+        let _ = self.save_draft(id, &draft)?;
+        self.script(id)
     }
 
     pub fn preview_script(
@@ -111,31 +469,101 @@ impl FileProfileStore {
     }
 
     /// Ephemeral script compilation that reuses existing cache entries when present
-    /// but never writes or evicts any file in `compiled/`.
+    /// but never writes or evicts any file in `runtime/compiled/`.
     pub(super) fn compile_ephemeral(
         &self,
         id: &ProfileId,
         source: &str,
-        global_merge: &MergeConfig,
-        profile_merge: &MergeConfig,
+        global_merge: &PipelineConfig,
+        profile_merge: &PipelineConfig,
         override_script: Option<(Option<&ProfileId>, Option<&str>)>,
     ) -> Result<(serde_yaml::Value, Vec<String>), AppError> {
+        let (value, logs, _warnings) = self.compile_ephemeral_with_warnings(
+            id,
+            source,
+            global_merge,
+            profile_merge,
+            override_script,
+        )?;
+        Ok((value, logs))
+    }
+
+    pub(super) fn compile_ephemeral_with_warnings(
+        &self,
+        id: &ProfileId,
+        source: &str,
+        global_merge: &PipelineConfig,
+        profile_merge: &PipelineConfig,
+        override_script: Option<(Option<&ProfileId>, Option<&str>)>,
+    ) -> Result<
+        (
+            serde_yaml::Value,
+            Vec<String>,
+            Vec<pipeline::PipelineWarning>,
+        ),
+        AppError,
+    > {
+        self.compile_ephemeral_with_warnings_inner(
+            id,
+            source,
+            global_merge,
+            profile_merge,
+            override_script,
+            false,
+        )
+    }
+
+    pub(super) fn compile_ephemeral_with_warnings_inner(
+        &self,
+        id: &ProfileId,
+        source: &str,
+        global_merge: &PipelineConfig,
+        profile_merge: &PipelineConfig,
+        override_script: Option<(Option<&ProfileId>, Option<&str>)>,
+        redact_js_input: bool,
+    ) -> Result<
+        (
+            serde_yaml::Value,
+            Vec<String>,
+            Vec<pipeline::PipelineWarning>,
+        ),
+        AppError,
+    > {
         let profile = &self.manifest.profiles[self.profile_index(id)?];
         let parsed: serde_yaml::Value = serde_yaml::from_str(source).map_err(storage_error)?;
-        let after_global = apply_merge(&parsed, global_merge)?;
-        let value = apply_merge(&after_global, profile_merge)?;
+        let paths = self.paths();
+        let global_root = paths.profiles_dir();
+        let profile_root = paths.profile_dir(id.as_str());
+        let (after_global, mut pipeline_logs, mut warnings) = self.apply_pipeline_with_boa(
+            id,
+            &profile.name,
+            &parsed,
+            global_merge,
+            Some(&global_root),
+            redact_js_input,
+        )?;
+        let (value, profile_logs, profile_warnings) = self.apply_pipeline_with_boa(
+            id,
+            &profile.name,
+            &after_global,
+            profile_merge,
+            Some(&profile_root),
+            redact_js_input,
+        )?;
+        pipeline_logs.extend(profile_logs);
+        warnings.extend(profile_warnings);
         let mut scripts = Vec::new();
         for scope in [None, Some(id)] {
             let active = match override_script {
                 Some((target, draft)) if scope == target => draft.map(str::to_owned),
-                _ => self.script(scope)?.active,
+                _ => self.effective_published_script(scope)?,
             };
             if let Some(script_src) = active {
                 scripts.push(script_src);
             }
         }
         if scripts.is_empty() {
-            return Ok((value, Vec::new()));
+            return Ok((value, pipeline_logs, warnings));
         }
         let key = serde_json::to_vec(&(
             "boa-0.22-api-1",
@@ -147,24 +575,38 @@ impl FileProfileStore {
         ))
         .map_err(storage_error)?;
         let hash = hex::encode(Sha256::digest(key));
-        let directory = self.root.join("compiled").join(id.as_str());
-        let cached = fs::read(directory.join(format!("{hash}.json"))).or_else(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                fs::read(directory.join(format!("{hash}.preview")))
-            } else {
-                Err(e)
-            }
-        });
+        let directory = self.compiled_dir(id);
+        let cached = if redact_js_input {
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "redacted preview bypasses cache",
+            ))
+        } else {
+            fs::read(directory.join(format!("{hash}.json"))).or_else(|e| {
+                if e.kind() == io::ErrorKind::NotFound {
+                    fs::read(directory.join(format!("{hash}.preview")))
+                } else {
+                    Err(e)
+                }
+            })
+        };
         let result: ScriptPreview = match cached {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(storage_error)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                crate::script::transform(id, &profile.name, &value, scripts)?
+                let script_input = if redact_js_input {
+                    redact_yaml_value(&value)
+                } else {
+                    value
+                };
+                crate::script::transform(id, &profile.name, &script_input, scripts)?
             }
             Err(e) => return Err(storage_error(e)),
         };
+        pipeline_logs.extend(result.logs);
         Ok((
             serde_yaml::from_str(&result.yaml).map_err(storage_error)?,
-            result.logs,
+            pipeline_logs,
+            warnings,
         ))
     }
 
@@ -189,19 +631,34 @@ impl FileProfileStore {
         }
         let profile = &self.manifest.profiles[self.profile_index(id)?];
         let source = self.yaml(id)?;
-        let after_global = apply_merge(
-            &serde_yaml::from_str(&source).map_err(storage_error)?,
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&source).map_err(storage_error)?;
+        let paths = self.paths();
+        let global_root = paths.profiles_dir();
+        let profile_root = paths.profile_dir(id.as_str());
+        let (after_global, mut logs, _) = self.apply_pipeline_with_boa(
+            id,
+            &profile.name,
+            &parsed,
             &self.merge,
+            Some(&global_root),
+            true,
         )?;
         let profile_merge = self.profile_merge(id);
-        let merged = apply_merge(&after_global, &profile_merge)?;
+        let (merged, profile_logs, _) = self.apply_pipeline_with_boa(
+            id,
+            &profile.name,
+            &after_global,
+            &profile_merge,
+            Some(&profile_root),
+            true,
+        )?;
+        logs.extend(profile_logs);
         let mut current = redact_yaml_value(&merged);
-        let mut logs = Vec::new();
         for layer_scope in [None, Some(id)] {
             let script_src = if layer_scope == scope {
                 draft.map(str::to_owned)
             } else {
-                self.script(layer_scope)?.active
+                self.effective_published_script(layer_scope)?
             };
             if let Some(script_src) = script_src {
                 // Ensure each script layer only ever receives a fully redacted input object.
@@ -221,28 +678,46 @@ impl FileProfileStore {
         &self,
         id: &ProfileId,
         source: &str,
-        global_merge: &MergeConfig,
-        profile_merge: &MergeConfig,
+        global_merge: &PipelineConfig,
+        profile_merge: &PipelineConfig,
         mode: CompileMode<'_>,
     ) -> Result<(serde_yaml::Value, Vec<String>), AppError> {
         let profile = &self.manifest.profiles[self.profile_index(id)?];
         let parsed: serde_yaml::Value = serde_yaml::from_str(source).map_err(storage_error)?;
-        let after_global = apply_merge(&parsed, global_merge)?;
-        let value = apply_merge(&after_global, profile_merge)?;
+        let paths = self.paths();
+        let global_root = paths.profiles_dir();
+        let profile_root = paths.profile_dir(id.as_str());
+        let (after_global, mut pipeline_logs, _) = self.apply_pipeline_with_boa(
+            id,
+            &profile.name,
+            &parsed,
+            global_merge,
+            Some(&global_root),
+            false,
+        )?;
+        let (value, profile_logs, _) = self.apply_pipeline_with_boa(
+            id,
+            &profile.name,
+            &after_global,
+            profile_merge,
+            Some(&profile_root),
+            false,
+        )?;
+        pipeline_logs.extend(profile_logs);
         let mut scripts = Vec::new();
         for scope in [None, Some(id)] {
             let active = match mode {
                 CompileMode::ScriptPreview(target, source) if scope == target => {
                     source.map(str::to_owned)
                 }
-                _ => self.script(scope)?.active,
+                _ => self.effective_published_script(scope)?,
             };
             if let Some(source) = active {
                 scripts.push(source);
             }
         }
         if scripts.is_empty() {
-            return Ok((value, Vec::new()));
+            return Ok((value, pipeline_logs));
         }
         let key = serde_json::to_vec(&(
             "boa-0.22-api-1",
@@ -254,7 +729,7 @@ impl FileProfileStore {
         ))
         .map_err(storage_error)?;
         let hash = hex::encode(Sha256::digest(key));
-        let directory = self.root.join("compiled").join(id.as_str());
+        let directory = self.compiled_dir(id);
         let preview = !matches!(mode, CompileMode::Runtime);
         let extension = if preview { "preview" } else { "json" };
         let path = directory.join(format!("{hash}.{extension}"));
@@ -290,7 +765,7 @@ impl FileProfileStore {
             Err(e) => return Err(storage_error(e)),
         };
         if !path.exists() {
-            fs::create_dir_all(&directory).map_err(storage_error)?;
+            DataPaths::ensure_private_dir(&directory).map_err(storage_error)?;
             atomic_write_private(&path, &serde_json::to_vec(&result).map_err(storage_error)?)
                 .map_err(storage_error)?;
             // Preview churn cannot evict enabled artifacts needed by getters or rollback.
@@ -307,9 +782,10 @@ impl FileProfileStore {
                 let _ = fs::remove_file(entry.path());
             }
         }
+        pipeline_logs.extend(result.logs);
         Ok((
             serde_yaml::from_str(&result.yaml).map_err(storage_error)?,
-            result.logs,
+            pipeline_logs,
         ))
     }
 
@@ -317,10 +793,13 @@ impl FileProfileStore {
     /// attempts. Failed candidates must never evict the last working JS result.
     pub(super) fn protect_compilation(&self, id: &ProfileId) -> Result<(), AppError> {
         let profile = &self.manifest.profiles[self.profile_index(id)?];
-        let scripts: Vec<_> = [self.script(None)?.active, self.script(Some(id))?.active]
-            .into_iter()
-            .flatten()
-            .collect();
+        let scripts: Vec<_> = [
+            self.effective_published_script(None)?,
+            self.effective_published_script(Some(id))?,
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         if scripts.is_empty() {
             return Ok(());
         }
@@ -336,7 +815,7 @@ impl FileProfileStore {
         ))
         .map_err(storage_error)?;
         let hash = hex::encode(Sha256::digest(key));
-        let directory = self.root.join("compiled").join(id.as_str());
+        let directory = self.compiled_dir(id);
         // Do not replace a last-good pin with an uncompiled, failed version.
         if directory.join(format!("{hash}.json")).is_file() {
             atomic_write_private(&directory.join("protected"), hash.as_bytes())
@@ -433,6 +912,7 @@ mod tests {
                 &ProfileScript {
                     draft: source.into(),
                     active: Some(source.into()),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -461,6 +941,7 @@ mod tests {
     fn merge_previews_preserve_runtime_cache_and_reuse_the_accepted_preview() {
         let directory = TestDir::new("merge-script-preview-cache");
         let mut store = FileProfileStore::open(&directory.0).unwrap();
+        let paths = DataPaths::new(&directory.0);
         let id = ProfileId::parse("test").unwrap();
         store
             .import(
@@ -483,6 +964,7 @@ mod tests {
                 &ProfileScript {
                     draft: source.into(),
                     active: Some(source.into()),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -494,13 +976,13 @@ mod tests {
         let runtime_bytes = fs::read(&runtime).unwrap();
         let mut last = (String::new(), String::new());
         for i in 0..8 {
-            let merge = format!("rules:\n - key: probe\n   op: override\n   value: {i}\n");
+            let merge = format!("probe: {i}\n");
             last = (merge.clone(), store.preview_merge(&id, &merge).unwrap());
         }
         assert_eq!(store.merged_yaml(&id).unwrap(), applied);
         assert_eq!(fs::read(&runtime).unwrap(), runtime_bytes);
         let count = |extension| {
-            fs::read_dir(directory.0.join("compiled/test"))
+            fs::read_dir(paths.compiled_profile_dir("test"))
                 .unwrap()
                 .flatten()
                 .filter(|entry| {
@@ -538,9 +1020,7 @@ mod tests {
                 "mode: rule\n",
             )
             .unwrap();
-        store
-            .set_merge_yaml("rules:\n - key: stage\n   op: override\n   value: merge\n")
-            .unwrap();
+        store.set_merge_yaml("stage: merge\n").unwrap();
         let global = "function main(c){c.stage+='-global';return c}";
         let profile = "function main(c){c.stage+='-profile';c['mixed-port']=1;return c}";
         for (scope, source) in [(None, global), (Some(&id), profile)] {
@@ -550,6 +1030,7 @@ mod tests {
                     &ProfileScript {
                         draft: source.into(),
                         active: Some(source.into()),
+                        ..Default::default()
                     },
                 )
                 .unwrap();
@@ -563,5 +1044,110 @@ mod tests {
             serde_yaml::from_str(&store.merged_yaml(&id).unwrap()).unwrap();
         assert_eq!(result["stage"].as_str(), Some("merge-global-profile"));
         assert_eq!(result["mixed-port"].as_u64(), Some(7898));
+    }
+
+    #[test]
+    fn three_state_pure_js_draft_cas_publish_and_cleanup() {
+        let directory = TestDir::new("script-three-state");
+        let mut store = FileProfileStore::open(&directory.0).unwrap();
+        let paths = DataPaths::new(&directory.0);
+        let id = ProfileId::parse("daily").unwrap();
+        store
+            .import(
+                Profile::new(
+                    id.clone(),
+                    "Daily",
+                    ProfileSource::Local,
+                    UpdatePolicy::Manual,
+                    0,
+                    None,
+                )
+                .unwrap(),
+                "mode: rule\n",
+            )
+            .unwrap();
+
+        // 1. Initial absent state: no files on disk.
+        let initial = store.load_script_state(Some(&id)).unwrap();
+        assert_eq!(initial.published, None);
+        assert_eq!(initial.draft, None);
+        assert_eq!(initial.editor_source(), None);
+        assert!(!paths.profile_script_file("daily").exists());
+        assert!(!paths.profile_script_draft_file("daily").exists());
+
+        // 2. Empty `.draft.js` is distinct from absent `.draft.js` (different state and revision).
+        let empty_draft = store.save_draft(Some(&id), "").unwrap();
+        assert_eq!(empty_draft.published, None);
+        assert_eq!(empty_draft.draft.as_deref(), Some(""));
+        assert_eq!(empty_draft.editor_source(), Some(""));
+        assert_ne!(empty_draft.revision, initial.revision);
+        assert!(paths.profile_script_draft_file("daily").is_file());
+        assert!(!paths.profile_script_file("daily").exists());
+
+        // 3. Save a valid draft and publish with CAS check.
+        let v1 = "function main(c){c.tag='v1';return c}";
+        let saved_v1 = store.save_draft(Some(&id), v1).unwrap();
+        assert_eq!(saved_v1.published, None);
+        assert_eq!(saved_v1.draft.as_deref(), Some(v1));
+        assert_eq!(
+            store
+                .publish_draft(Some(&id), "stale-revision")
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+        assert!(!paths.profile_script_file("daily").exists());
+        assert!(paths.profile_script_draft_file("daily").is_file());
+
+        let published_v1 = store.publish_draft(Some(&id), &saved_v1.revision).unwrap();
+        assert_eq!(published_v1.published.as_deref(), Some(v1));
+        assert_eq!(published_v1.draft, None);
+        assert_eq!(published_v1.editor_source(), Some(v1));
+        assert!(paths.profile_script_file("daily").is_file());
+        assert!(!paths.profile_script_draft_file("daily").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(paths.profile_script_file("daily"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+
+        // 4. Saving a broken draft never touches published `.js`, and failed publish keeps both intact.
+        let broken = "function main(c){ throw new Error('boom'); }";
+        let saved_broken = store.save_draft(Some(&id), broken).unwrap();
+        assert_eq!(saved_broken.published.as_deref(), Some(v1));
+        assert_eq!(saved_broken.draft.as_deref(), Some(broken));
+        assert!(
+            store
+                .publish_draft(Some(&id), &saved_broken.revision)
+                .is_err()
+        );
+        let after_failed_publish = store.load_script_state(Some(&id)).unwrap();
+        assert_eq!(after_failed_publish.published.as_deref(), Some(v1));
+        assert_eq!(after_failed_publish.draft.as_deref(), Some(broken));
+        assert!(paths.profile_script_file("daily").is_file());
+        assert!(paths.profile_script_draft_file("daily").is_file());
+
+        // 5. Global scripts live at `profiles/global-script*.js` and survive profile deletion.
+        let global_src = "function main(c){c.global=true;return c}";
+        let global_draft = store.save_draft(None, global_src).unwrap();
+        let _ = store.publish_draft(None, &global_draft.revision).unwrap();
+        assert!(paths.global_script_file().is_file());
+        assert!(!paths.global_script_draft_file().exists());
+
+        // 6. `delete_profile_scripts` removes `<id>/script*.js` and `runtime/compiled/<id>/`.
+        let _ = store.merged_yaml(&id).unwrap();
+        assert!(paths.compiled_profile_dir("daily").is_dir());
+        store.delete_profile_scripts(&id).unwrap();
+        assert!(!paths.profile_script_file("daily").exists());
+        assert!(!paths.profile_script_draft_file("daily").exists());
+        assert!(!paths.compiled_profile_dir("daily").exists());
+        assert!(paths.global_script_file().is_file());
     }
 }

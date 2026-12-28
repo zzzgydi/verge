@@ -2,24 +2,44 @@ use super::*;
 use crate::domain::CoreNetworkSettings;
 use serde_yaml::Value;
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct NetworkFile {
-    settings: CoreNetworkSettings,
+const NETWORK_SETTINGS_VERSION: u32 = 1;
+const NETWORK_SETTINGS_FILE_LIMIT: usize = 128 * 1024;
+
+const fn default_network_settings_version() -> u32 {
+    NETWORK_SETTINGS_VERSION
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkFile {
+    #[serde(default = "default_network_settings_version")]
+    pub version: u32,
+    pub settings: CoreNetworkSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    secret_account: Option<String>,
+    pub secret_account: Option<String>,
+    /// Reserved empty list for future multi-inbound listeners (v0.2.0 keeps `[]`).
+    #[serde(default)]
+    pub listeners: Vec<serde_json::Value>,
 }
 
 pub(super) fn load(
     root: &Path,
     keychain_service: Option<&str>,
 ) -> Result<Option<CoreNetworkSettings>, AppError> {
-    let path = root.join("network-settings.yaml");
-    if !path.exists() {
-        return Ok(None);
-    }
+    let path = DataPaths::new(root).network_settings_file();
+    let bytes = match read_bounded(&path, NETWORK_SETTINGS_FILE_LIMIT) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(storage_error(error)),
+    };
     let invalid = |_| AppError::new(ErrorCode::StorageFailed, "invalid network settings file");
-    let mut file: NetworkFile =
-        serde_yaml::from_slice(&fs::read(path).map_err(storage_error)?).map_err(invalid)?;
+    let mut file: NetworkFile = serde_json::from_slice(&bytes).map_err(invalid)?;
+    if file.version != NETWORK_SETTINGS_VERSION {
+        return Err(AppError::new(
+            ErrorCode::StorageFailed,
+            "unsupported network settings file version",
+        ));
+    }
     if let Some(account) = file.secret_account {
         let service = keychain_service.ok_or_else(|| {
             AppError::new(
@@ -89,17 +109,19 @@ impl FileProfileStore {
         &mut self,
         settings: Option<CoreNetworkSettings>,
     ) -> Result<(), AppError> {
-        let path = self.root.join("network-settings.yaml");
-        let previous_account = fs::read(&path)
+        let path = DataPaths::new(&self.root).network_settings_file();
+        let previous_account = read_bounded(&path, NETWORK_SETTINGS_FILE_LIMIT)
             .ok()
-            .and_then(|bytes| serde_yaml::from_slice::<NetworkFile>(&bytes).ok())
+            .and_then(|bytes| serde_json::from_slice::<NetworkFile>(&bytes).ok())
             .and_then(|file| file.secret_account);
         let mut next_account = None;
         if let Some(settings) = &settings {
             settings.validate()?;
             let mut file = NetworkFile {
+                version: NETWORK_SETTINGS_VERSION,
                 settings: settings.clone(),
                 secret_account: None,
+                listeners: Vec::new(),
             };
             if let Some(service) = &self.keychain_service {
                 let secret = &settings.external_controller.secret;
@@ -131,9 +153,30 @@ impl FileProfileStore {
                     file.settings.external_controller.secret.clear();
                 }
             }
-            let yaml = serde_yaml::to_string(&file).map_err(storage_error)?;
+            let bytes = serde_json::to_vec_pretty(&file).map_err(storage_error)?;
             next_account = file.secret_account;
-            if let Err(error) = atomic_write_private(&path, yaml.as_bytes()) {
+            if bytes.len() > NETWORK_SETTINGS_FILE_LIMIT {
+                if next_account != previous_account {
+                    self.remove_secret_account(next_account.as_deref());
+                }
+                return Err(AppError::new(
+                    ErrorCode::ValidationFailed,
+                    format!(
+                        "network settings file exceeds {} byte storage limit ({} bytes)",
+                        NETWORK_SETTINGS_FILE_LIMIT,
+                        bytes.len()
+                    ),
+                ));
+            }
+            if let Some(parent) = path.parent()
+                && let Err(error) = DataPaths::ensure_private_dir(parent)
+            {
+                if next_account != previous_account {
+                    self.remove_secret_account(next_account.as_deref());
+                }
+                return Err(storage_error(error));
+            }
+            if let Err(error) = atomic_write_private(&path, &bytes) {
                 if next_account != previous_account {
                     self.remove_secret_account(next_account.as_deref());
                 }
@@ -233,7 +276,7 @@ impl FileProfileStore {
         apply_network: bool,
     ) -> Result<String, AppError> {
         let source = serde_yaml::to_string(value).map_err(storage_error)?;
-        let yaml = render_runtime_yaml(&source, &MergeConfig::default(), controller, secret)?;
+        let yaml = render_runtime_yaml(&source, &PipelineConfig::default(), controller, secret)?;
         let parsed: Value = serde_yaml::from_str(&yaml).map_err(storage_error)?;
         let mut value = if apply_network {
             self.apply_network(parsed)?
@@ -344,7 +387,7 @@ impl FileProfileStore {
         }
         let mapping = value.as_mapping_mut().expect("runtime root was validated");
         // Subscription files cannot add a second unprotected control listener.
-        for key in RESERVED_MERGE_KEYS {
+        for key in pipeline::RESERVED_PIPELINE_KEYS {
             mapping.remove(Value::String(key.into()));
         }
         if let Some(socket) = &self.internal_socket {
@@ -494,7 +537,9 @@ mod tests {
             .import(profile("daily", UpdatePolicy::Manual), source)
             .unwrap();
         store.select(&id).unwrap();
-        store.set_merge_yaml("rules:\n  - key: rules\n    op: prepend\n    items: ['DOMAIN,example.com,REJECT']\n").unwrap();
+        store
+            .set_merge_yaml("prepend-rules:\n  - DOMAIN,example.com,REJECT\n")
+            .unwrap();
         let mut settings = CoreNetworkSettings::default();
         store.set_network_override(Some(settings.clone())).unwrap();
         let before = store.merged_yaml(&id).unwrap();
@@ -553,9 +598,7 @@ mod tests {
         store.select(&id).unwrap();
         assert_eq!(store.network_settings().unwrap().mixed_port, 7890);
         assert!(store.network_settings().unwrap().ipv6);
-        store
-            .set_merge_yaml("rules:\n  - key: mixed-port\n    op: override\n    value: 8000\n")
-            .unwrap();
+        store.set_merge_yaml("mixed-port: 8000\n").unwrap();
         let mut settings = CoreNetworkSettings {
             mixed_port: 9000,
             dns_override: true,
@@ -915,9 +958,7 @@ rules:
             )
             .unwrap();
         store
-            .set_merge_yaml(
-                "rules:\n  - key: proxies\n    op: prepend\n    items:\n      - name: Verge-Tailscale\n        type: direct\n",
-            )
+            .set_merge_yaml("prepend-proxies:\n  - name: Verge-Tailscale\n    type: direct\n")
             .unwrap();
         assert_eq!(
             store
@@ -996,5 +1037,133 @@ rules:
         // Persisted TUN settings survive store reload.
         let reopened = FileProfileStore::open(&directory.0).unwrap();
         assert_eq!(reopened.network_settings().unwrap().tun, settings.tun);
+    }
+
+    #[test]
+    fn persists_json_at_config_settings_network_with_reserved_listeners_and_private_mode() {
+        let directory = TestDir::new("network-json-storage");
+        let mut store = FileProfileStore::open(&directory.0).unwrap();
+        let paths = DataPaths::new(&directory.0);
+        let settings = CoreNetworkSettings {
+            mixed_port: 17897,
+            allow_lan: true,
+            dns_override: false,
+            ..Default::default()
+        };
+        store.set_network_override(Some(settings.clone())).unwrap();
+
+        let json_path = paths.network_settings_file();
+        assert_eq!(json_path, directory.0.join("config/settings-network.json"));
+        assert!(json_path.is_file());
+        assert!(!directory.0.join("network-settings.yaml").exists());
+        assert!(!directory.0.join("profiles/network-settings.yaml").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&json_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(paths.config_dir())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+
+        let raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(&json_path).unwrap()).unwrap();
+        assert_eq!(raw["version"], 1);
+        assert_eq!(raw["listeners"], serde_json::json!([]));
+        assert_eq!(raw["settings"]["mixed_port"], 17897);
+
+        let loaded = load(&directory.0, None).unwrap().unwrap();
+        assert_eq!(loaded, settings);
+
+        // Unknown fields and unsupported versions are rejected.
+        let mut bad_version = raw.clone();
+        bad_version["version"] = 2.into();
+        fs::write(&json_path, serde_json::to_vec(&bad_version).unwrap()).unwrap();
+        assert_eq!(
+            load(&directory.0, None).unwrap_err().code,
+            ErrorCode::StorageFailed
+        );
+
+        let mut bad_field = raw;
+        bad_field["unexpected"] = true.into();
+        fs::write(&json_path, serde_json::to_vec(&bad_field).unwrap()).unwrap();
+        assert_eq!(
+            load(&directory.0, None).unwrap_err().code,
+            ErrorCode::StorageFailed
+        );
+    }
+
+    #[test]
+    fn dns_override_false_preserves_remote_and_local_source_dns() {
+        let directory = TestDir::new("dns-override-false-sources");
+        let mut store = FileProfileStore::open(&directory.0).unwrap();
+        let remote_id = ProfileId::parse("remote-sub").unwrap();
+        let local_id = ProfileId::parse("local-cfg").unwrap();
+        let remote_source = "mixed-port: 7890\ndns:\n  enable: true\n  nameserver: [9.9.9.9]\nrules:\n  - MATCH,DIRECT\n";
+        let local_source = "mixed-port: 7890\ndns:\n  enable: true\n  nameserver: [8.8.8.8]\nrules:\n  - MATCH,DIRECT\n";
+
+        store
+            .import(
+                Profile::new(
+                    remote_id.clone(),
+                    "Remote",
+                    ProfileSource::Remote {
+                        url: "https://example.com/sub.yaml".into(),
+                    },
+                    UpdatePolicy::Manual,
+                    0,
+                    None,
+                )
+                .unwrap(),
+                remote_source,
+            )
+            .unwrap();
+        store
+            .import(profile("local-cfg", UpdatePolicy::Manual), local_source)
+            .unwrap();
+
+        let mut settings = CoreNetworkSettings {
+            dns_override: false,
+            dns_yaml: "enable: true\nnameserver: [1.1.1.1]\n".into(),
+            ..Default::default()
+        };
+        store.set_network_override(Some(settings.clone())).unwrap();
+
+        let remote_merged: Value =
+            serde_yaml::from_str(&store.merged_yaml(&remote_id).unwrap()).unwrap();
+        let local_merged: Value =
+            serde_yaml::from_str(&store.merged_yaml(&local_id).unwrap()).unwrap();
+        assert_eq!(
+            remote_merged["dns"]["nameserver"][0].as_str(),
+            Some("9.9.9.9")
+        );
+        assert_eq!(
+            local_merged["dns"]["nameserver"][0].as_str(),
+            Some("8.8.8.8")
+        );
+
+        settings.dns_override = true;
+        store.set_network_override(Some(settings)).unwrap();
+        let remote_overridden: Value =
+            serde_yaml::from_str(&store.merged_yaml(&remote_id).unwrap()).unwrap();
+        let local_overridden: Value =
+            serde_yaml::from_str(&store.merged_yaml(&local_id).unwrap()).unwrap();
+        assert_eq!(
+            remote_overridden["dns"]["nameserver"][0].as_str(),
+            Some("1.1.1.1")
+        );
+        assert_eq!(
+            local_overridden["dns"]["nameserver"][0].as_str(),
+            Some("1.1.1.1")
+        );
     }
 }

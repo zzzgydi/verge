@@ -35,21 +35,21 @@ use std::{
 
 use sha2::{Digest as _, Sha256};
 use verge_helper_protocol::{
-    HelperRequest, HelperResponse, MAX_REQUEST_BYTES, PROTOCOL_VERSION,
-    WINDOWS_HELPER_PIPE_NAME, WINDOWS_HELPER_SERVICE_NAME, validate_frame_payload,
+    HelperRequest, HelperResponse, MAX_REQUEST_BYTES, PROTOCOL_VERSION, WINDOWS_HELPER_PIPE_NAME,
+    WINDOWS_HELPER_SERVICE_NAME, validate_frame_payload,
 };
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_PIPE_BUSY,
-        ERROR_PIPE_CONNECTED, ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_DOES_NOT_EXIST,
-        ERROR_SERVICE_NOT_ACTIVE, ERROR_SHARING_VIOLATION, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
-        WAIT_OBJECT_0, WAIT_TIMEOUT,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+        ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE,
+        ERROR_SHARING_VIOLATION, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
     },
     Security::{
         ACL,
         Authorization::{
-            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-            SE_FILE_OBJECT, SetNamedSecurityInfoW,
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
+            SetNamedSecurityInfoW,
         },
         DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
         OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
@@ -337,9 +337,7 @@ fn run_install(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std
             "--core-source" => {
                 core_source = Some(PathBuf::from(args.next().ok_or("missing --core-source")?))
             }
-            "--core-sha256" => {
-                core_sha256 = Some(args.next().ok_or("missing --core-sha256")?)
-            }
+            "--core-sha256" => core_sha256 = Some(args.next().ok_or("missing --core-sha256")?),
             "--sid" => allowed_sid = Some(args.next().ok_or("missing --sid")?),
             "--data-dir" => {
                 data_dir = Some(PathBuf::from(args.next().ok_or("missing --data-dir")?))
@@ -849,7 +847,10 @@ fn serve_named_pipe_loop(
     Ok(())
 }
 
-fn read_frame_with_deadline(file: &mut fs::File, deadline: Instant) -> Result<Vec<u8>, &'static str> {
+fn read_frame_with_deadline(
+    file: &mut fs::File,
+    deadline: Instant,
+) -> Result<Vec<u8>, &'static str> {
     let handle = file.as_raw_handle() as HANDLE;
     let mut frame = Vec::new();
     let mut byte = [0u8; 1];
@@ -993,7 +994,8 @@ fn handle_pipe_client(
                 Ok(core) => {
                     let pid = core.child.id();
                     *active_core.lock().unwrap() = Some(core);
-                    if write_pipe_response(&mut file, &HelperResponse::CoreStarted { pid }).is_ok() {
+                    if write_pipe_response(&mut file, &HelperResponse::CoreStarted { pid }).is_ok()
+                    {
                         wait_for_lease_end(&file, active_core, pid);
                     }
                     let mut guard = active_core.lock().unwrap();
@@ -1044,11 +1046,7 @@ fn finish_pipe(file: &fs::File) {
     }
 }
 
-fn wait_for_lease_end(
-    file: &fs::File,
-    active_core: &Arc<Mutex<Option<ManagedCore>>>,
-    pid: u32,
-) {
+fn wait_for_lease_end(file: &fs::File, active_core: &Arc<Mutex<Option<ManagedCore>>>, pid: u32) {
     let handle = file.as_raw_handle() as HANDLE;
     while !STOP_REQUESTED.load(Ordering::SeqCst) {
         let mut avail: u32 = 0;
@@ -1108,14 +1106,16 @@ fn authorize_core_launch_paths(
     let data_meta = fs::symlink_metadata(allowed_data_dir)
         .map_err(|e| format!("cannot inspect allowed data directory: {e}"))?;
     if is_reparse_or_symlink(&data_meta) || !data_meta.file_type().is_dir() {
-        return Err("authorized Verge data directory must be a real directory, not a symlink".into());
+        return Err(
+            "authorized Verge data directory must be a real directory, not a symlink".into(),
+        );
     }
     let canonical_data = fs::canonicalize(allowed_data_dir)
         .map_err(|e| format!("cannot resolve allowed data directory: {e}"))?;
     let canonical_data_str = canonical_data.to_string_lossy();
 
-    let work_meta = fs::symlink_metadata(work_path)
-        .map_err(|e| format!("cannot inspect working dir: {e}"))?;
+    let work_meta =
+        fs::symlink_metadata(work_path).map_err(|e| format!("cannot inspect working dir: {e}"))?;
     if is_reparse_or_symlink(&work_meta) || !work_meta.file_type().is_dir() {
         return Err("core working dir must be a real directory, not a symlink".into());
     }
@@ -1126,8 +1126,8 @@ fn authorize_core_launch_paths(
         return Err("core working dir is outside the authorized Verge data directory".into());
     }
 
-    let cfg_meta = fs::symlink_metadata(cfg_path)
-        .map_err(|e| format!("cannot inspect config: {e}"))?;
+    let cfg_meta =
+        fs::symlink_metadata(cfg_path).map_err(|e| format!("cannot inspect config: {e}"))?;
     if is_reparse_or_symlink(&cfg_meta) || !cfg_meta.file_type().is_file() {
         return Err("core config must be a regular file, not a symlink".into());
     }
@@ -1252,17 +1252,16 @@ mod tests {
     fn authorize_core_launch_paths_accepts_children_and_strips_verbatim_prefix() {
         let root = TempTree::new("ok");
         let data_dir = root.0.join("Verge");
-        let work_dir = data_dir.join("mihomo");
-        let profiles_dir = data_dir.join("profiles");
+        let runtime_dir = data_dir.join("runtime");
+        let work_dir = runtime_dir.join("mihomo");
         fs::create_dir_all(&work_dir).unwrap();
-        fs::create_dir_all(&profiles_dir).unwrap();
-        let cfg = profiles_dir.join("runtime-config.yaml");
+        let cfg = runtime_dir.join("runtime-config.yaml");
         fs::write(&cfg, b"mode: rule\n").unwrap();
 
         let (resolved_work, resolved_cfg) = authorize_core_launch_paths(
             r"C:\Program Files\Verge\sidecar\verge-mihomo.exe",
             &work_dir.to_string_lossy(),
-            &format!("{}/runtime-config.yaml", profiles_dir.display()),
+            &format!("{}/runtime-config.yaml", runtime_dir.display()),
             &data_dir,
         )
         .unwrap();
@@ -1292,7 +1291,7 @@ mod tests {
         let (resolved_work_clean, resolved_cfg_clean) = authorize_core_launch_paths(
             r"C:\Program Files\Verge\sidecar\verge-mihomo.exe",
             &work_dir.to_string_lossy(),
-            &format!("{}/runtime-config.yaml", profiles_dir.display()),
+            &format!("{}/runtime-config.yaml", runtime_dir.display()),
             &clean_data_dir,
         )
         .unwrap();
@@ -1306,11 +1305,13 @@ mod tests {
         let data_dir = root.0.join("Verge");
         let sibling_dir = root.0.join("Verge2");
         let outside_dir = root.0.join("Outside");
-        fs::create_dir_all(data_dir.join("mihomo")).unwrap();
-        fs::create_dir_all(data_dir.join("profiles")).unwrap();
-        fs::create_dir_all(sibling_dir.join("mihomo")).unwrap();
+        let runtime_dir = data_dir.join("runtime");
+        let work_dir = runtime_dir.join("mihomo");
+        let sibling_work_dir = sibling_dir.join("runtime").join("mihomo");
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&sibling_work_dir).unwrap();
         fs::create_dir_all(&outside_dir).unwrap();
-        let valid_cfg = data_dir.join("profiles").join("runtime-config.yaml");
+        let valid_cfg = runtime_dir.join("runtime-config.yaml");
         let outside_cfg = outside_dir.join("evil.yaml");
         fs::write(&valid_cfg, b"mode: rule\n").unwrap();
         fs::write(&outside_cfg, b"mode: rule\n").unwrap();
@@ -1318,25 +1319,31 @@ mod tests {
         // Sibling prefix collision (`Verge2` vs `Verge`) must be rejected.
         let err = authorize_core_launch_paths(
             r"C:\Program Files\Verge\sidecar\verge-mihomo.exe",
-            &sibling_dir.join("mihomo").to_string_lossy(),
+            &sibling_work_dir.to_string_lossy(),
             &valid_cfg.to_string_lossy(),
             &data_dir,
         )
         .unwrap_err();
-        assert!(err.contains("outside the authorized Verge data directory"), "got {err}");
+        assert!(
+            err.contains("outside the authorized Verge data directory"),
+            "got {err}"
+        );
 
         // Config outside authorized data dir must be rejected.
         let err = authorize_core_launch_paths(
             r"C:\Program Files\Verge\sidecar\verge-mihomo.exe",
-            &data_dir.join("mihomo").to_string_lossy(),
+            &work_dir.to_string_lossy(),
             &outside_cfg.to_string_lossy(),
             &data_dir,
         )
         .unwrap_err();
-        assert!(err.contains("outside the authorized Verge data directory"), "got {err}");
+        assert!(
+            err.contains("outside the authorized Verge data directory"),
+            "got {err}"
+        );
 
         // Directory junction inside authorized data dir pointing outside must be rejected.
-        let junction = data_dir.join("mihomo-junction");
+        let junction = runtime_dir.join("mihomo-junction");
         let status = Command::new("cmd")
             .args([
                 "/C",

@@ -1,9 +1,9 @@
 mod tun;
 pub(crate) use tun::TunLease;
-mod network_context;
-mod pac;
 #[cfg(any(not(target_os = "macos"), test))]
 mod desktop_proxy;
+mod network_context;
+mod pac;
 mod proxy_watch;
 #[cfg(target_os = "windows")]
 pub(crate) use proxy_watch::WindowsProxyWatchController;
@@ -258,8 +258,9 @@ impl MacHelperClient {
             }) if protocol_version == PROTOCOL_VERSION
                 && ((cfg!(windows)
                     && managed_core_tun
-                    && expected_data_dir
-                        .is_none_or(|dir| windows_data_dirs_match(dir, managed_data_dir.as_deref())))
+                    && expected_data_dir.is_none_or(|dir| {
+                        windows_data_dirs_match(dir, managed_data_dir.as_deref())
+                    }))
                     || (!cfg!(windows) && tun_fd_lease)) =>
             {
                 HelperTunReadiness::Ready
@@ -417,7 +418,8 @@ pub(crate) fn windows_data_dirs_match(expected: &Path, reported: Option<&str>) -
         let Some(reported) = reported else {
             return false;
         };
-        let expected_resolved = fs::canonicalize(expected).unwrap_or_else(|_| expected.to_path_buf());
+        let expected_resolved =
+            fs::canonicalize(expected).unwrap_or_else(|_| expected.to_path_buf());
         let expected_key = normalize_windows_dir_key(&expected_resolved.to_string_lossy());
         let reported_key = normalize_windows_dir_key(reported);
         expected_key.is_some() && expected_key == reported_key
@@ -629,8 +631,11 @@ pub struct SingleInstance {
 
 impl SingleInstance {
     pub fn acquire(data_directory: impl AsRef<Path>) -> Result<Self, AppError> {
-        fs::create_dir_all(data_directory.as_ref()).map_err(platform_io_error)?;
-        let path = data_directory.as_ref().join("verge.lock");
+        let paths = crate::config::DataPaths::new(data_directory.as_ref());
+        paths
+            .ensure_private_runtime_dir()
+            .map_err(platform_io_error)?;
+        let path = paths.daemon_lock();
         let lock = File::options()
             .create(true)
             .truncate(false)
@@ -931,8 +936,10 @@ impl<R: CommandRunner> MacNotifier<R> {
         }
         #[cfg(target_os = "linux")]
         {
-            self.runner
-                .run("notify-send", &strings(&["--app-name", "Verge", "--", title, body]))?;
+            self.runner.run(
+                "notify-send",
+                &strings(&["--app-name", "Verge", "--", title, body]),
+            )?;
             Ok(())
         }
         #[cfg(target_os = "windows")]

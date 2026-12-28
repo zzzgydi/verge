@@ -21,6 +21,15 @@ pub struct ProfileScript {
     pub draft: String,
     /// Editing or saving a draft never changes the enabled version.
     pub active: Option<String>,
+    /// Published `*.js` source on disk (preserved even while disabled).
+    #[serde(default)]
+    pub published: Option<String>,
+    /// Whether an unpublished `*.draft.js` file exists on disk.
+    #[serde(default)]
+    pub has_draft: bool,
+    /// Content-addressed CAS revision token for `PublishScriptDraft`.
+    #[serde(default)]
+    pub revision: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

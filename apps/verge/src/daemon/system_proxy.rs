@@ -785,7 +785,8 @@ mod tests {
         ));
         assert_eq!(proxy.state().unwrap(), previous_state);
         state.lock().unwrap().fail_after_configure = None;
-        state.lock().unwrap().sabotage_settings = Some(dir.0.join("settings.json"));
+        state.lock().unwrap().sabotage_settings =
+            Some(crate::config::DataPaths::new(&dir.0).settings_file());
         assert!(matches!(
             save_proxy_preferences(&mut proxy, &mut settings, &next, Some(&target), &dir.0),
             Err(PreferenceFailure::Restored(_))
@@ -797,21 +798,25 @@ mod tests {
         );
         // Unreadable settings fail before changing OS state.
         fs::rename(
-            dir.0.join("settings.json"),
+            crate::config::DataPaths::new(&dir.0).settings_file(),
             dir.0.join("saved-settings.json"),
         )
         .unwrap();
-        fs::create_dir(dir.0.join("settings.json")).unwrap();
+        {
+            let sf = crate::config::DataPaths::new(&dir.0).settings_file();
+            fs::create_dir_all(sf.parent().unwrap()).unwrap();
+            fs::create_dir(&sf).unwrap();
+        }
         assert!(
             save_proxy_preferences(&mut proxy, &mut settings, &next, Some(&target), &dir.0)
                 .is_err()
         );
         assert_eq!(proxy.state().unwrap(), previous_state);
         assert_eq!(settings.get(), &previous_settings);
-        fs::remove_dir(dir.0.join("settings.json")).unwrap();
+        fs::remove_dir(crate::config::DataPaths::new(&dir.0).settings_file()).unwrap();
         fs::rename(
             dir.0.join("saved-settings.json"),
-            dir.0.join("settings.json"),
+            crate::config::DataPaths::new(&dir.0).settings_file(),
         )
         .unwrap();
         state.lock().unwrap().fail_restore = true;
@@ -882,12 +887,16 @@ mod tests {
         assert!(enable_and_remember(&mut proxy, &mut settings, &target).is_err());
         assert!(!settings.system_proxy_enabled());
         state.lock().unwrap().fail_configure = false;
-        fs::create_dir(dir.0.join("settings.json")).unwrap();
+        {
+            let sf = crate::config::DataPaths::new(&dir.0).settings_file();
+            fs::create_dir_all(sf.parent().unwrap()).unwrap();
+            fs::create_dir(&sf).unwrap();
+        }
         assert!(enable_and_remember(&mut proxy, &mut settings, &target).is_err());
         assert!(!proxy.state().unwrap().unified_enabled());
         assert!(!proxy.recovery_pending());
         assert!(!settings.system_proxy_enabled());
-        fs::remove_dir(dir.0.join("settings.json")).unwrap();
+        fs::remove_dir(crate::config::DataPaths::new(&dir.0).settings_file()).unwrap();
         enable_and_remember(&mut proxy, &mut settings, &target).unwrap();
         state.lock().unwrap().fail_disable = true;
         let mut session = ProxySession {

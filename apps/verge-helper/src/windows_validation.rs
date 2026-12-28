@@ -254,32 +254,32 @@ mod tests {
         assert!(
             validate_core_launch_paths(
                 r"C:\Program Files\Verge\sidecar\verge-mihomo.exe",
-                r"C:\Users\demo\Verge\mihomo",
-                r"C:\Users\demo\Verge\profiles\runtime-config.yaml",
+                r"C:\Users\demo\Verge\runtime\mihomo",
+                r"C:\Users\demo\Verge\runtime\runtime-config.yaml",
             )
             .is_ok()
         );
         assert!(
             validate_core_launch_paths(
                 r"C:\Windows\System32\cmd.exe",
-                r"C:\Users\demo\Verge\mihomo",
-                r"C:\Users\demo\Verge\profiles\runtime-config.yaml",
+                r"C:\Users\demo\Verge\runtime\mihomo",
+                r"C:\Users\demo\Verge\runtime\runtime-config.yaml",
             )
             .is_err()
         );
         assert!(
             validate_core_launch_paths(
                 r"C:\Program Files\Verge\..\verge-mihomo.exe",
-                r"C:\Users\demo\Verge\mihomo",
-                r"C:\Users\demo\Verge\profiles\runtime-config.yaml",
+                r"C:\Users\demo\Verge\runtime\mihomo",
+                r"C:\Users\demo\Verge\runtime\runtime-config.yaml",
             )
             .is_err()
         );
         assert!(
             validate_core_launch_paths(
                 r"C:\Program Files\Verge\sidecar\verge-mihomo.exe",
-                r"C:\Users\demo\Verge\mihomo",
-                r"C:\Users\demo\Verge\profiles\payload.exe",
+                r"C:\Users\demo\Verge\runtime\mihomo",
+                r"C:\Users\demo\Verge\runtime\payload.exe",
             )
             .is_err()
         );
@@ -317,9 +317,9 @@ mod tests {
         let allowed = r"\\?\C:\Users\verge\Library\Application Support\Verge";
         // Valid authorized children (verbatim, plain, mixed slashes, different drive casing).
         for ok in [
-            r"\\?\C:\Users\verge\Library\Application Support\Verge\mihomo",
-            r"C:\Users\verge\Library\Application Support\Verge\profiles\runtime-config.yaml",
-            r"c:\users\verge\library\application support\verge/profiles/runtime-config.yaml",
+            r"\\?\C:\Users\verge\Library\Application Support\Verge\runtime\mihomo",
+            r"C:\Users\verge\Library\Application Support\Verge\runtime\runtime-config.yaml",
+            r"c:\users\verge\library\application support\verge/runtime/runtime-config.yaml",
         ] {
             assert!(
                 windows_canonical_path_within(ok, allowed),
@@ -329,12 +329,12 @@ mod tests {
         // Out-of-bounds: sibling prefix collision, preview dir mismatch, different drive,
         // traversal, parent dir, and bare drive root as allowed_root.
         for bad in [
-            r"\\?\C:\Users\verge\Library\Application Support\Verge2\mihomo",
-            r"\\?\C:\Users\verge\Library\Application Support\Verge-evil\mihomo",
-            r"\\?\C:\Users\verge\AppData\Local\VergePreview\d92b349\data\mihomo",
-            r"\\?\D:\Users\verge\Library\Application Support\Verge\mihomo",
+            r"\\?\C:\Users\verge\Library\Application Support\Verge2\runtime\mihomo",
+            r"\\?\C:\Users\verge\Library\Application Support\Verge-evil\runtime\mihomo",
+            r"\\?\C:\Users\verge\AppData\Local\VergePreview\d92b349\data\runtime\mihomo",
+            r"\\?\D:\Users\verge\Library\Application Support\Verge\runtime\mihomo",
             r"\\?\C:\Users\verge\Library\Application Support",
-            r"\\?\C:\Users\verge\Library\Application Support\Verge\..\other\mihomo",
+            r"\\?\C:\Users\verge\Library\Application Support\Verge\..\other\runtime\mihomo",
             r"C:\Temp\evil.yaml",
         ] {
             assert!(
@@ -343,12 +343,12 @@ mod tests {
             );
         }
         assert!(
-            !windows_canonical_path_within(r"C:\Users\verge\Verge\mihomo", r"C:\"),
+            !windows_canonical_path_within(r"C:\Users\verge\Verge\runtime\mihomo", r"C:\"),
             "bare drive root must never authorize arbitrary paths"
         );
         assert!(
             !windows_canonical_path_within(
-                r"C:\Users\runneradmin\AppData\Local\Temp\Verge\mihomo",
+                r"C:\Users\runneradmin\AppData\Local\Temp\Verge\runtime\mihomo",
                 r"C:\Users\RUNNER~1\AppData\Local\Temp\Verge",
             ),
             "uncanonicalized 8.3 aliases must not match lexically; callers must canonicalize both paths"

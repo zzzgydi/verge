@@ -13,7 +13,9 @@ pub const SIDECAR_BINARY_NAME: &str = "verge-mihomo.exe";
 pub const SIDECAR_BINARY_NAME: &str = "verge-mihomo";
 
 pub fn managed_sidecar_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("bin").join(SIDECAR_BINARY_NAME)
+    crate::config::DataPaths::new(data_dir)
+        .bin_dir()
+        .join(SIDECAR_BINARY_NAME)
 }
 
 pub fn bundled_sidecar_path(resources: &Path) -> PathBuf {
@@ -397,7 +399,7 @@ mod tests {
         let dir = test_dir("resolve-sidecar");
         let data_dir = dir.join("data");
         let resources = dir.join("Resources");
-        fs::create_dir_all(data_dir.join("bin")).unwrap();
+        fs::create_dir_all(crate::config::DataPaths::new(&data_dir).bin_dir()).unwrap();
         fs::create_dir_all(resources.join("bin")).unwrap();
 
         let payload = b"verified-mihomo-binary";
