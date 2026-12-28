@@ -84,11 +84,7 @@ pub fn preset_swatch_hsla(preset: &AccentPreset, mode: ThemeMode) -> Hsla {
     }
 }
 
-pub fn is_preset_accent(accent: Option<AccentColor>) -> bool {
-    ACCENT_PRESETS.iter().any(|preset| preset.color == accent)
-}
-
-/// High-contrast checkmark ink for circular color swatches.
+/// High-contrast checkmark ink for color swatches.
 pub fn contrasting_swatch_ink(swatch: Hsla) -> Hsla {
     let light_ink = Hsla::white();
     let dark_ink = Hsla::black();

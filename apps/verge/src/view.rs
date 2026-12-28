@@ -382,10 +382,17 @@ impl MainView {
                 }
             });
         let accent_color_picker = cx.new(|cx| {
-            ColorPickerState::new(window, cx).default_value(
-                crate::appearance::default_accent_hsla(ThemeMode::from(window.appearance())),
-            )
+            ColorPickerState::new(window, cx).default_value(crate::appearance::default_accent_hsla(
+                ThemeMode::from(window.appearance()),
+            ))
         });
+        accent_color_picker
+            .read(cx)
+            .hex_input()
+            .clone()
+            .update(cx, |input, cx| {
+                input.set_validator(|text, _| text.len() <= 7, cx);
+            });
         let accent_color_subscription = cx.subscribe_in(
             &accent_color_picker,
             window,

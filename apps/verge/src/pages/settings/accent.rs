@@ -1,213 +1,330 @@
-use crate::appearance::{
-    ACCENT_PRESETS, accent_to_hsla, contrasting_swatch_ink, is_preset_accent, metrics,
-    preset_swatch_hsla,
+use crate::{
+    appearance::{
+        self, ACCENT_PRESETS, accent_to_hsla, contrasting_swatch_ink, metrics, preset_swatch_hsla,
+    },
+    domain::AccentColor,
+    i18n::{Lang, tr},
+    view::MainView,
 };
-use crate::domain::ApplicationSettings;
-use crate::i18n::{Lang, tr};
-use crate::pages::settings::components::{SettingRow, field};
-use crate::view::MainView;
+use gpui_kit::base::{ColorSwatch, Slider, SliderIndicator, SliderThumb, SliderTrack};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, button::Button,
-    color_picker::ColorPicker, h_flex, tooltip::Tooltip,
+    ActiveTheme as _, Icon, IconName, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    color_picker::ColorPickerState,
+    h_flex,
+    input::Input,
+    popover::Popover,
+    separator::Separator,
+    slider::SliderState,
+    theme,
+    tooltip::Tooltip,
+    v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
-pub(super) fn build_accent_row(
+pub(super) fn picker(
     view: &MainView,
-    settings: &ApplicationSettings,
+    accent: Option<AccentColor>,
     lang: Lang,
     window: &mut Window,
     cx: &mut Context<MainView>,
-) -> SettingRow {
+) -> impl IntoElement + use<> {
+    let state = &view.accent_color_picker;
+    let open = state.read(cx).is_open();
     let mode = cx.theme().mode;
-    let selected_accent = settings.accent_color;
-    let custom_accent = selected_accent.filter(|_| !is_preset_accent(selected_accent));
-    let featured_colors: Vec<Hsla> = ACCENT_PRESETS
-        .iter()
-        .filter_map(|preset| preset.color)
-        .map(accent_to_hsla)
-        .collect();
-    let custom_label: SharedString = match custom_accent {
-        Some(color) => color.to_hex_upper().into(),
-        None => tr(lang, "settings.accent.custom").into(),
-    };
+    let current = accent.map_or_else(|| appearance::default_accent_hsla(mode), accent_to_hsla);
+    let trigger = Button::new("settings-accent-custom")
+        .debug_selector(|| "settings-accent-custom".into())
+        .ghost()
+        .small()
+        .size(px(metrics::TOOLBAR_CONTROL_HEIGHT))
+        .p_0()
+        .cursor_pointer()
+        .tooltip(tr(lang, "settings.accent"))
+        .accessibility_label(tr(lang, "settings.accent"))
+        .child(chip(current, cx).size(px(18.)));
+    let target = state.clone();
+    Popover::new("theme-colors")
+        .trigger(trigger)
+        .anchor(Anchor::TopRight)
+        .w(px(288.))
+        .open(open)
+        .on_open_change(move |open, window, cx| {
+            target.update(cx, |picker, cx| {
+                if *open {
+                    picker.set_value(current, window, cx);
+                }
+                picker.set_open(*open, cx);
+            });
+        })
+        .when(open, |popup| {
+            popup.child(panel(state, accent, lang, window, cx))
+        })
+}
 
-    let swatches = h_flex()
+fn chip(color: Hsla, cx: &App) -> Div {
+    div()
+        .rounded(px(5.))
+        .bg(color)
+        .border_1()
+        .border_color(cx.theme().foreground.opacity(0.18))
+}
+
+fn swatch(id: SharedString, color: Hsla, selected: bool, cx: &App) -> ColorSwatch {
+    let ink = contrasting_swatch_ink(color);
+    let outline = cx.theme().foreground;
+    ColorSwatch::new(id.clone(), color)
+        .debug_selector(move || id.to_string())
+        .selected(selected)
+        .flex()
         .items_center()
-        .gap(px(4.))
-        .children(ACCENT_PRESETS.iter().map(|preset| {
-            let swatch = preset_swatch_hsla(preset, mode);
-            let selected = selected_accent == preset.color;
-            let preset_color = preset.color;
-            let label = SharedString::from(tr(lang, preset.label_key));
-            let tooltip_text = match preset.color {
-                Some(color) => SharedString::from(format!(
-                    "{} ({})",
-                    tr(lang, preset.label_key),
-                    color.to_hex_upper()
-                )),
-                None => label.clone(),
-            };
-            let swatch_id = SharedString::from(format!("accent-preset-{}", preset.id));
-            let debug_id = swatch_id.clone();
-            let focus_handle = window
-                .use_keyed_state(swatch_id.clone(), cx, |_, cx| cx.focus_handle())
-                .read(cx)
-                .clone()
-                .tab_index(0)
-                .tab_stop(true);
-            let ring_color = if selected {
-                cx.theme().foreground
-            } else {
-                cx.theme().border
-            };
+        .justify_center()
+        .h(px(20.))
+        .flex_1()
+        .rounded(px(4.))
+        .bg(color)
+        .border_1()
+        .border_color(outline.opacity(0.12))
+        .hover(move |s| s.border_color(outline))
+        .focus_visible(move |s| s.border_2().border_color(outline))
+        .cursor_pointer()
+        .when(selected, |s| {
+            s.child(Icon::new(IconName::Check).size(px(12.)).text_color(ink))
+        })
+}
 
-            div()
-                .id(swatch_id)
-                .debug_selector(move || debug_id.to_string())
-                .role(Role::RadioButton)
-                .aria_label(label)
-                .aria_selected(selected)
-                .aria_toggled(if selected {
-                    Toggled::True
-                } else {
-                    Toggled::False
-                })
-                .track_focus(&focus_handle)
-                .focus_visible(|style| {
-                    style.shadow(vec![BoxShadow {
-                        color: cx.theme().ring,
-                        offset: point(px(0.), px(0.)),
-                        blur_radius: px(0.),
-                        spread_radius: px(2.),
-                        inset: false,
-                    }])
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(22.))
-                .rounded_full()
-                .border_1()
-                .border_color(ring_color)
-                .when(selected, |el| el.border_2().p(px(1.)))
+fn panel(
+    state: &Entity<ColorPickerState>,
+    accent: Option<AccentColor>,
+    lang: Lang,
+    window: &mut Window,
+    cx: &mut Context<MainView>,
+) -> Div {
+    let mode = cx.theme().mode;
+    let presets = h_flex()
+        .w_full()
+        .gap_1()
+        .children(ACCENT_PRESETS.iter().map(|preset| {
+            let view = cx.entity();
+            let label = tr(lang, preset.label_key);
+            swatch(
+                format!("accent-preset-{}", preset.id).into(),
+                preset_swatch_hsla(preset, mode),
+                accent == preset.color,
+                cx,
+            )
+            .h(px(24.))
+            .accessibility_label(label)
+            .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+            .on_click(move |_, _, window, cx| {
+                view.update(cx, |view, cx| {
+                    view.set_accent_color(preset.color, window, cx)
+                });
+            })
+        }));
+    let picker = state.read(cx);
+    let tab = picker.active_tab();
+    let color = picker
+        .displayed_color()
+        .unwrap_or_else(|| appearance::default_accent_hsla(mode));
+    let input = picker.hex_input().clone();
+    let sliders = picker.sliders().clone();
+    let mut tabs = super::components::segmented_group(cx).w_full();
+    for (index, (id, label)) in [
+        ("accent-palette", tr(lang, "settings.accent.palette")),
+        ("accent-hsl", "HSL"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let target = state.clone();
+        tabs = tabs.child(
+            super::components::segmented_option(id, label, tab == index, cx)
+                .debug_selector(move || id.into())
+                .flex_1()
                 .cursor_pointer()
-                .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
-                .on_mouse_down(MouseButton::Left, |_, window, _| {
-                    window.prevent_default();
-                })
-                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                    if !event.keystroke.modifiers.modified()
-                        && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                    {
-                        this.set_accent_color(preset_color, window, cx);
-                        cx.stop_propagation();
-                    }
-                }))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.set_accent_color(preset_color, window, cx);
-                }))
+                .on_click(move |_, _, cx| {
+                    target.update(cx, |picker, cx| picker.set_active_tab(index, cx))
+                }),
+        );
+    }
+    let mut panel = v_flex()
+        .debug_selector(|| "accent-panel".into())
+        .gap_3()
+        .child(presets)
+        .child(tabs);
+    if tab == 0 {
+        let rows: [fn(usize) -> Hsla; 9] = [
+            theme::stone,
+            theme::red,
+            theme::orange,
+            theme::yellow,
+            theme::green,
+            theme::cyan,
+            theme::blue,
+            theme::purple,
+            theme::pink,
+        ];
+        let grid = v_flex()
+            .gap_1()
+            .children(rows.into_iter().enumerate().map(|(row, scale)| {
+                h_flex().gap_1().children(
+                    [950, 900, 800, 700, 600, 500, 400, 300, 200, 100, 50].map(|shade| {
+                        let color = scale(shade);
+                        let target = state.clone();
+                        let hover = state.clone();
+                        swatch(
+                            format!("accent-color-{row}-{shade}").into(),
+                            color,
+                            accent == Some(appearance::hsla_to_accent(color)),
+                            cx,
+                        )
+                        .on_hover(move |color, entered, window, cx| {
+                            hover.update(cx, |picker, cx| {
+                                if entered {
+                                    picker.preview_color(color, window, cx);
+                                } else {
+                                    picker.clear_preview(window, cx);
+                                }
+                            })
+                        })
+                        .on_click(move |color, _, window, cx| {
+                            target.update(cx, |picker, cx| picker.select_color(color, window, cx))
+                        })
+                    }),
+                )
+            }));
+        panel = panel.child(grid);
+    } else {
+        let hue: [Hsla; 7] = std::array::from_fn(|i| hsla(i as f32 / 6., 1., 0.5, 1.));
+        let saturation = [
+            hsla(color.h, 0., color.l, 1.),
+            hsla(color.h, 1., color.l, 1.),
+        ];
+        let lightness = [
+            theme::black(),
+            hsla(color.h, color.s, 0.5, 1.),
+            theme::white(),
+        ];
+        for (slider, key, stops, value) in [
+            (
+                sliders.hue(),
+                "settings.accent.hue",
+                &hue[..],
+                format!("{:.0}°", color.h * 360.),
+            ),
+            (
+                sliders.saturation(),
+                "settings.accent.saturation",
+                &saturation[..],
+                format!("{:.0}%", color.s * 100.),
+            ),
+            (
+                sliders.lightness(),
+                "settings.accent.lightness",
+                &lightness[..],
+                format!("{:.0}%", color.l * 100.),
+            ),
+        ] {
+            panel = panel.child(slider_row(
+                slider,
+                key,
+                tr(lang, key),
+                stops,
+                value,
+                window,
+                cx,
+            ));
+        }
+    }
+    panel.child(Separator::horizontal()).child(
+        h_flex()
+            .items_center()
+            .gap_2()
+            .child(chip(color.opacity(1.), cx).size(px(20.)).flex_shrink_0())
+            .child(Input::new(&input).small()),
+    )
+}
+
+fn slider_row(
+    state: &Entity<SliderState>,
+    key: &'static str,
+    label: &'static str,
+    stops: &[Hsla],
+    formatted: String,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    let focus = window
+        .use_keyed_state(("accent-slider-focus", state.entity_id()), cx, |_, cx| {
+            cx.focus_handle()
+        })
+        .read(cx)
+        .clone()
+        .tab_index(0)
+        .tab_stop(true);
+    let value = state.read(cx).value().start();
+    let track = h_flex()
+        .debug_selector(move || key.into())
+        .size_full()
+        .children(stops.windows(2).enumerate().map(|(ix, pair)| {
+            div()
+                .h_full()
+                .flex_1()
+                .when(ix == 0, |s| s.rounded_l(px(4.)))
+                .when(ix + 2 == stops.len(), |s| s.rounded_r(px(4.)))
+                .bg(linear_gradient(
+                    90.,
+                    linear_color_stop(pair[0], 0.),
+                    linear_color_stop(pair[1], 1.),
+                ))
+        }));
+    let thumb = SliderThumb::new(state)
+        .absolute()
+        .left(relative(value))
+        .ml(px(-8.))
+        .top(px(-2.))
+        .size(px(16.))
+        .rounded_full()
+        .border_2()
+        .border_color(theme::white())
+        .bg(theme::gray_900())
+        .shadow_sm()
+        .when(focus.is_focused(window), |s| {
+            s.border_color(cx.theme().ring)
+        });
+    h_flex()
+        .items_center()
+        .gap_3()
+        .text_xs()
+        .child(div().w(px(64.)).child(label))
+        .child(
+            Slider::new(state)
+                .track_focus(&focus)
+                .accessibility_label(label)
+                .flex_1()
                 .child(
-                    div()
-                        .size_full()
-                        .rounded_full()
-                        .bg(swatch)
+                    SliderTrack::new(state)
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .when(selected, |inner| {
-                            inner.child(
-                                Icon::new(IconName::Check)
-                                    .size(px(10.))
-                                    .text_color(contrasting_swatch_ink(swatch)),
-                            )
-                        }),
-                )
-        }));
-
-    let divider = div()
-        .w(px(1.))
-        .h(px(14.))
-        .bg(cx.theme().border)
-        .flex_shrink_0();
-
-    let custom_picker = h_flex()
-        .debug_selector(|| "settings-accent-custom".into())
-        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-        .px(px(6.))
-        .gap(px(4.))
-        .items_center()
-        .rounded(px(6.))
-        .border_1()
-        .text_xs()
-        .when(custom_accent.is_some(), |pill| {
-            pill.bg(cx.theme().list_active)
-                .border_color(cx.theme().list_active_border)
-                .text_color(cx.theme().accent_foreground)
-                .font_weight(FontWeight::MEDIUM)
-        })
-        .when(custom_accent.is_none(), |pill| {
-            pill.bg(cx.theme().background)
-                .border_color(cx.theme().border)
-                .text_color(cx.theme().muted_foreground)
-        })
-        .when(custom_accent.is_some(), |pill| {
-            pill.child(
-                Icon::new(IconName::Check)
-                    .size(px(10.))
-                    .text_color(cx.theme().accent_foreground),
-            )
-        })
+                        .w_full()
+                        .h(px(26.))
+                        .child(
+                            SliderIndicator::new(state)
+                                .relative()
+                                .w_full()
+                                .h(px(12.))
+                                .child(track)
+                                .child(thumb),
+                        ),
+                ),
+        )
         .child(
-            ColorPicker::new(&view.accent_color_picker)
-                .xsmall()
-                .anchor(Anchor::TopRight)
-                .featured_colors(featured_colors)
-                .accessibility_label(tr(lang, "settings.accent.custom"))
-                .accessibility_id("settings-accent-custom")
-                .label(custom_label)
-                .cursor_pointer(),
-        );
-
-    let is_default = selected_accent.is_none();
-    let reset_button = Button::new("reset-accent-color")
-        .debug_selector(|| "reset-accent-color".into())
-        .label(tr(lang, "settings.accent.reset"))
-        .small()
-        .h(px(metrics::TOOLBAR_CONTROL_HEIGHT))
-        .outline()
-        .disabled(is_default)
-        .tooltip(tr(lang, "settings.accent.reset.tooltip"))
-        .when(!is_default, |button| button.cursor_pointer())
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.set_accent_color(None, window, cx);
-        }));
-
-    field()
-        .debug_id("settings-accent-color")
-        .label(tr(lang, "settings.accent"))
-        .description(tr(lang, "settings.accent.desc"))
-        .keywords(&[
-            "accent",
-            "color",
-            "theme",
-            "brand",
-            "hex",
-            "purple",
-            "主题色",
-            "配色",
-            "主色",
-            "颜色",
-        ])
-        .child(
-            h_flex()
-                .items_center()
-                .justify_end()
-                .gap(px(6.))
-                .child(swatches)
-                .child(divider)
-                .child(custom_picker)
-                .child(reset_button),
+            div()
+                .w(px(36.))
+                .text_right()
+                .font_features(appearance::tabular_nums())
+                .child(formatted),
         )
 }
 
@@ -265,12 +382,15 @@ mod tests {
             let custom = cx
                 .debug_bounds("settings-accent-custom")
                 .expect("custom color picker trigger renders");
-            let reset = cx
-                .debug_bounds("reset-accent-color")
-                .expect("reset button renders");
-            assert!(custom.right() <= row.right());
-            assert!(reset.right() <= row.right());
-            assert!(reset.right() <= px(width));
+            let modes = cx.debug_bounds("settings-theme-modes").unwrap();
+            assert!(custom.right() <= modes.left());
+            assert!(modes.right() <= row.right());
+            assert!(cx.debug_bounds("accent-preset-default").is_none());
+            cx.simulate_click(custom.center(), Modifiers::default());
+            cx.run_until_parked();
+            let panel = cx.debug_bounds("accent-panel").unwrap();
+            assert!(panel.bottom() <= px(height));
+            assert!(panel.left() >= px(0.));
             for selector in [
                 "accent-preset-default",
                 "accent-preset-blue",
@@ -283,6 +403,18 @@ mod tests {
                     .debug_bounds(selector)
                     .expect("each curated preset swatch renders");
                 assert!(bounds.right() <= px(width));
+            }
+            if width == 960. {
+                let hsl = cx.debug_bounds("accent-hsl").unwrap();
+                cx.simulate_click(hsl.center(), Modifiers::default());
+                cx.run_until_parked();
+                assert!(cx.debug_bounds("accent-color-0-950").is_none());
+                let palette = cx.debug_bounds("accent-palette").unwrap();
+                cx.simulate_click(palette.center(), Modifiers::default());
+                cx.run_until_parked();
+                assert!(cx.debug_bounds("accent-color-0-950").is_some());
+                cx.simulate_keystrokes("escape");
+                cx.run_until_parked();
             }
         }
 
@@ -405,8 +537,35 @@ mod tests {
             assert_ne!(cx.theme().primary, Hsla::from(rgb(BRAND_PURPLE_DARK)));
         });
 
-        // Clicking Reset restores None and exact Version A dark brand primary (#c9abe6).
-        let reset = cx.debug_bounds("reset-accent-color").unwrap();
+        // Exercise the real tracks, including the light end of the lightness gradient.
+        let trigger = cx.debug_bounds("settings-accent-custom").unwrap();
+        cx.simulate_click(trigger.center(), Modifiers::default());
+        cx.run_until_parked();
+        let hsl = cx.debug_bounds("accent-hsl").unwrap();
+        cx.simulate_click(hsl.center(), Modifiers::default());
+        cx.run_until_parked();
+        for key in [
+            "settings.accent.hue",
+            "settings.accent.saturation",
+            "settings.accent.lightness",
+        ] {
+            let track = cx.debug_bounds(key).unwrap();
+            assert!(track.size.width > px(80.) && track.size.height == px(12.));
+            let mut target = track.center();
+            target.x = track.left() + track.size.width * 0.8;
+            cx.simulate_click(target, Modifiers::default());
+            cx.run_until_parked();
+        }
+        let color = cx.update(|_, cx| view.read(cx).accent_color_picker.read(cx).value().unwrap());
+        assert!(
+            (color.h - 0.8).abs() < 0.02
+                && (color.s - 0.8).abs() < 0.02
+                && (color.l - 0.8).abs() < 0.02,
+            "{color:?}"
+        );
+        assert_eq!(color.a, 1.);
+        // The default preset is available in both panels and cancels pending slider saves.
+        let reset = cx.debug_bounds("accent-preset-default").unwrap();
         cx.simulate_click(reset.center(), Modifiers::default());
         cx.run_until_parked();
         cx.update(|_, cx| {
@@ -422,13 +581,18 @@ mod tests {
             );
             assert_eq!(cx.theme().primary, Hsla::from(rgb(BRAND_PURPLE_DARK)));
         });
-        let persisted_reset = std::iter::from_fn(|| rx.try_recv().ok()).any(|env| {
-            matches!(
-                env.request,
-                UiRequest::Profile(AppCommand::UpdateApplicationSettings { settings })
-                    if settings.accent_color.is_none()
-            )
-        });
-        assert!(persisted_reset, "reset button must persist default accent");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(250));
+        cx.run_until_parked();
+        let saved: Vec<_> = rx
+            .try_iter()
+            .filter_map(|env| match env.request {
+                UiRequest::Profile(AppCommand::UpdateApplicationSettings { settings }) => {
+                    Some(settings.accent_color)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(saved, [None], "no delayed slider save after resetting");
     }
 }

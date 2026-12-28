@@ -655,43 +655,73 @@ fn build_general_section(
         .subtitle(tr(lang, "settings.group.general.desc"))
         .row(
             field()
+                .debug_id("settings-accent-color")
                 .label(tr(lang, "settings.theme"))
                 .keywords(&[
                     "theme",
                     "appearance",
                     "dark",
                     "light",
+                    "accent",
+                    "color",
+                    "hex",
+                    "hsl",
+                    "brand",
+                    "purple",
+                    "主题色",
+                    "配色",
+                    "主色",
+                    "颜色",
                     "外观",
                     "深色",
                     "浅色",
                 ])
                 .child(
-                    segmented_group(cx).children(
-                        [
-                            (ThemePreference::System, tr(lang, "settings.theme.system")),
-                            (ThemePreference::Light, tr(lang, "settings.theme.light")),
-                            (ThemePreference::Dark, tr(lang, "settings.theme.dark")),
-                        ]
-                        .map(|(theme, label)| {
-                            let mut updated = settings.clone();
-                            updated.theme = theme;
-                            segmented_option(
-                                format!("theme-{theme:?}"),
-                                label,
-                                settings.theme == theme,
-                                cx,
-                            )
-                            .cursor_pointer()
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.dispatch(UiAction::UpdateSettings(updated.clone()), cx);
-                                },
-                            ))
-                        }),
-                    ),
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(accent::picker(
+                            view,
+                            settings.accent_color,
+                            lang,
+                            window,
+                            cx,
+                        ))
+                        .child(
+                            segmented_group(cx)
+                                .debug_selector(|| "settings-theme-modes".into())
+                                .children(
+                                    [
+                                        (
+                                            ThemePreference::System,
+                                            tr(lang, "settings.theme.system"),
+                                        ),
+                                        (ThemePreference::Light, tr(lang, "settings.theme.light")),
+                                        (ThemePreference::Dark, tr(lang, "settings.theme.dark")),
+                                    ]
+                                    .map(|(theme, label)| {
+                                        let mut updated = settings.clone();
+                                        updated.theme = theme;
+                                        segmented_option(
+                                            format!("theme-{theme:?}"),
+                                            label,
+                                            settings.theme == theme,
+                                            cx,
+                                        )
+                                        .cursor_pointer()
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.dispatch(
+                                                    UiAction::UpdateSettings(updated.clone()),
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                    }),
+                                ),
+                        ),
                 ),
         )
-        .row(accent::build_accent_row(view, settings, lang, window, cx))
         .row(
             field()
                 .label(tr(lang, "settings.language"))
