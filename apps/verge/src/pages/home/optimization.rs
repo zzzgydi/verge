@@ -808,19 +808,27 @@ impl Render for Panel {
             SubView::Main => &self.main_scroll,
             SubView::History => &self.history_scroll,
         };
+        // The scrollbar layer must stay fixed while the inner view moves.
         root.child(
-            v_flex()
+            div()
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .id(match self.subview {
-                    SubView::Main => "health-results",
-                    SubView::History => "health-history",
-                })
-                .debug_selector(|| "optimization-scroll-viewport".into())
-                .overflow_y_scroll()
-                .track_scroll(scroll)
-                .vertical_scrollbar(scroll)
-                .child(body),
+                .w_full()
+                .overflow_hidden()
+                .child(
+                    v_flex()
+                        .size_full()
+                        .id(match self.subview {
+                            SubView::Main => "health-results",
+                            SubView::History => "health-history",
+                        })
+                        .debug_selector(|| "optimization-scroll-viewport".into())
+                        .overflow_y_scroll()
+                        .track_scroll(scroll)
+                        .child(body),
+                )
+                .vertical_scrollbar(scroll),
         )
     }
 }

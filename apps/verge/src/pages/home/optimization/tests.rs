@@ -786,6 +786,61 @@ fn redesigned_hierarchy_prioritizes_alerts_and_places_trailing_arrows_right_of_l
 }
 
 #[gpui_kit::test]
+fn history_scrollbar_stays_in_the_viewport_as_reports_scroll(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (panel, cx) = cx.add_window_view(|_, _| Panel {
+        subview: SubView::History,
+        snapshot: Snapshot {
+            history: (1..=50)
+                .map(|id| Report {
+                    id,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    cx.simulate_resize(size(px(440.), px(640.)));
+    cx.run_until_parked();
+    let scroll = cx.read_entity(&panel, |panel, _| panel.history_scroll.clone());
+    let viewport = cx.debug_bounds("optimization-scroll-viewport").unwrap();
+    let track = cx.debug_bounds("scrollbar-overlay").unwrap();
+    assert_eq!(track, viewport);
+    let limit = scroll.max_offset().y;
+    assert!(limit > viewport.size.height);
+    for (delta, expected) in [(-180., px(-180.)), (-5000., -limit), (5000., px(0.))] {
+        cx.simulate_event(ScrollEvent {
+            position: viewport.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        cx.run_until_parked();
+        assert_eq!(scroll.offset().y, expected);
+        assert_eq!(cx.debug_bounds("scrollbar-overlay").unwrap(), track);
+    }
+
+    // Click the fixed track, then grab the thumb. Grabbing must not jump the list.
+    let middle = point(track.right() - px(5.), track.center().y);
+    cx.simulate_mouse_move(middle, None, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_click(middle, Modifiers::default());
+    cx.run_until_parked();
+    let offset = scroll.offset().y;
+    assert!((offset + limit / 2.).abs() < px(2.), "{offset:?} of {limit:?}");
+    cx.simulate_click(middle, Modifiers::default());
+    cx.run_until_parked();
+    assert!((scroll.offset().y - offset).abs() < px(1.));
+}
+
+#[gpui_kit::test]
 fn unified_topbar_aligns_history_settings_and_close_on_one_row(cx: &mut TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
