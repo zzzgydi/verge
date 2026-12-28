@@ -136,6 +136,9 @@ fn settings_link_navigates_to_automation_and_sole_report_can_be_cleared(cx: &mut
     cx.run_until_parked();
     assert!(cx.debug_bounds("health-operation-error").is_some());
     let clear = cx.debug_bounds("health-clear").unwrap();
+    let bar = cx.debug_bounds("optimization-topbar").unwrap();
+    assert!(clear.top() >= bar.top() && clear.bottom() <= bar.bottom());
+    assert!(cx.debug_bounds("health-retention").unwrap().top() >= bar.bottom());
     cx.simulate_click(clear.center(), Modifiers::default());
     cx.run_until_parked();
     let clear_request = rx.try_recv().unwrap();

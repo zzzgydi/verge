@@ -9,6 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+const REPORT_LIMIT: usize = 50;
+
 #[derive(Deserialize, Serialize)]
 #[serde(default)]
 struct Saved {
@@ -74,7 +76,7 @@ impl Service {
                 .unwrap_or_default();
         let mut history = saved.history;
         history.retain(|r| now().saturating_sub(r.captured_at) < 7 * 86400);
-        history.truncate(24);
+        history.truncate(REPORT_LIMIT);
         // Old reports are historical; neither pending changes nor cloud context survive restart.
         for report in &mut history {
             report.plan = None;
@@ -747,7 +749,7 @@ impl Service {
                     .snapshot
                     .history
                     .retain(|r| now().saturating_sub(r.captured_at) < 7 * 86400);
-                state.snapshot.history.truncate(24);
+                state.snapshot.history.truncate(REPORT_LIMIT);
             }
             state.pending = None;
             state.invalidated = false;
@@ -820,7 +822,7 @@ pub(super) fn persisted_history(snapshot: &Snapshot) -> Vec<Report> {
         .iter()
         .chain(&snapshot.history)
         .filter(|r| now().saturating_sub(r.captured_at) < 7 * 86400)
-        .take(24)
+        .take(REPORT_LIMIT)
         .cloned()
         .map(|mut r| {
             r.plan = None;

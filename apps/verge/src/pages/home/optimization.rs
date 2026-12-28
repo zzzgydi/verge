@@ -924,7 +924,9 @@ impl Panel {
                         Button::new("health-subview-back")
                             .debug_selector(|| "health-subview-back".into())
                             .icon(IconName::ArrowLeft)
-                            .label(tr(lang, "health.back_to_main"))
+                            .accessibility_label(tr(lang, "health.back_to_main"))
+                            .tooltip(tr(lang, "health.back_to_main"))
+                            .size(px(28.))
                             .xsmall()
                             .ghost()
                             .cursor_pointer()
@@ -947,8 +949,26 @@ impl Panel {
                             .text_color(cx.theme().foreground)
                             .child(subview_title),
                     );
-                bar.child(left)
-                    .when_some(close_button, |bar, btn| bar.child(btn))
+                let has_reports = self.snapshot.report.is_some() || !self.snapshot.history.is_empty();
+                let right = h_flex()
+                    .items_center()
+                    .gap_2()
+                    .when(has_reports, |row| {
+                        row.child(
+                            Button::new("health-clear")
+                                .debug_selector(|| "health-clear".into())
+                                .label(tr(lang, "health.clear_history"))
+                                .xsmall()
+                                .ghost()
+                                .disabled(self.disabled())
+                                .when(!self.disabled(), |b| b.cursor_pointer())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.send(Command::ClearHistory, cx)
+                                })),
+                        )
+                    })
+                    .when_some(close_button, |row, btn| row.child(btn));
+                bar.child(left).child(right)
             }
         }
     }

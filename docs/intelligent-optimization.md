@@ -109,7 +109,7 @@ assistant to inspect diagnostic reports or assist with troubleshooting, connect 
 through Verge's local Streamable HTTP + OAuth 2.1 MCP server
 ([Local CLI & MCP Server](cli-and-mcp.md)).
 
-`optimization.json` stores settings, budgets and up to 24 anonymized reports for
+`optimization.json` stores settings, budgets and up to 50 anonymized reports for
 seven days in the existing app data directory. An unfinished
 `optimization-intent.json` raises an uncertainty warning on restart. **Clear local
 reports** clears report history and acknowledges that warning, not daily budgets.

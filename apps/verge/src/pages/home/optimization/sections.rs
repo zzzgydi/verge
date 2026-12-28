@@ -869,6 +869,10 @@ impl Panel {
     pub(super) fn history(&self, cx: &mut Context<Self>) -> Div {
         let lang = self.lang;
         let mut body = v_flex().w_full().min_w_0().px_4().pt_4().pb(px(3.)).gap_3();
+        body = body.child(
+            note(tr(lang, "health.retention"), cx)
+                .debug_selector(|| "health-retention".into()),
+        );
         if self.snapshot.history.is_empty() {
             body = body.child(
                 card_shell(cx)
@@ -1005,26 +1009,6 @@ impl Panel {
             }
             body = body.child(list);
         }
-        let mut footer = v_flex()
-            .gap_2()
-            .px_1()
-            .child(note(tr(lang, "health.retention"), cx));
-        if self.snapshot.report.is_some() || !self.snapshot.history.is_empty() {
-            footer = footer.child(
-                h_flex().child(
-                    Button::new("health-clear")
-                        .debug_selector(|| "health-clear".into())
-                        .label(tr(lang, "health.clear_history"))
-                        .small()
-                        .outline()
-                        .disabled(self.disabled())
-                        .when(!self.disabled(), |b| b.cursor_pointer())
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.send(Command::ClearHistory, cx)),
-                        ),
-                ),
-            );
-        }
-        body.child(footer)
+        body
     }
 }

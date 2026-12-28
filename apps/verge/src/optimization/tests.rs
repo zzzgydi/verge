@@ -537,10 +537,17 @@ fn history_is_bounded_redacted_and_non_replayable() {
         ..Default::default()
     };
     let saved = service::persisted_history(&Snapshot {
-        history: vec![report; 40],
+        history: vec![report; 60],
         ..Default::default()
     });
-    assert_eq!(saved.len(), 24);
+    assert_eq!(saved.len(), 50);
+    let directory = Scratch::new();
+    std::fs::write(
+        directory.0.join("optimization.json"),
+        serde_json::to_vec(&serde_json::json!({"history": saved})).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(Service::new(directory.0.clone()).snapshot().history.len(), 50);
     let json = serde_json::to_string(&saved).unwrap();
     for private in ["private-", "opaque", "cloud answer"] {
         assert!(!json.contains(private));
