@@ -308,7 +308,14 @@ fn logs_source_switcher_decouples_mihomo_and_tap_logs_clear_and_polling(cx: &mut
     });
     cx.run_until_parked();
 
-    assert!(cx.debug_bounds("logs-source-group").is_some());
+    let app = cx.debug_bounds("logs-source-app").unwrap();
+    let mihomo = cx.debug_bounds("logs-source-mihomo").unwrap();
+    let tap = cx.debug_bounds("logs-source-tap").unwrap();
+    assert!(app.right() <= mihomo.left() && mihomo.right() <= tap.left());
+    assert_eq!(
+        cx.read_entity(&view, |v, _| v.log_source),
+        super::LogSource::Mihomo
+    );
     assert!(cx.debug_bounds("log-row-0").is_some());
     assert!(!cx.read_entity(&view, |v, _| v.has_tap_logs_poll_task()));
 

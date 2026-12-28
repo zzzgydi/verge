@@ -751,7 +751,7 @@ pub fn render(view: &mut MainView, window: &mut Window, cx: &mut Context<MainVie
     let exclude_width = if narrow { 120. } else { 184. };
     let control_height = px(metrics::TOOLBAR_CONTROL_HEIGHT);
 
-    const SOURCES: [LogSource; 3] = [LogSource::Mihomo, LogSource::App, LogSource::Tap];
+    const SOURCES: [LogSource; 3] = [LogSource::App, LogSource::Mihomo, LogSource::Tap];
     let source_switcher = h_flex()
         .id("logs-source-group")
         .debug_selector(|| "logs-source-group".into())
