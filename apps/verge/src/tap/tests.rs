@@ -14,8 +14,9 @@ use super::{
     cert::{ca_cert_path, export_ca_pem},
     client::{TapClient, parse_sse_frame},
     sidecar::{
-        TAPD_BINARY_NAME, TapdProcess, allocate_loopback_port, resolve_dev_sibling_tapd,
-        resolve_tapd_binary,
+        TAPD_BINARY_NAME, TapdProcess, allocate_loopback_port, managed_tapd_path,
+        resolve_dev_sibling_tapd, resolve_tapd_binary, tap_config_dir, tap_config_mock_dir,
+        tap_config_rules_path, tap_data_dir, tap_runtime_dir, tap_updates_dir,
     },
     types::{
         TapCaptureConfig, TapComposeRequest, TapDiagnosticsCapability, TapFlowFilter,
@@ -270,7 +271,7 @@ fn resolve_tapd_binary_follows_precedence() {
     let data_dir = dir.join("data");
     let resources = dir.join("resources");
     let env_bin = dir.join("override").join(TAPD_BINARY_NAME);
-    let managed_bin = data_dir.join("bin").join(TAPD_BINARY_NAME);
+    let managed_bin = managed_tapd_path(&data_dir);
     let bundled_bin = resources.join("bin").join(TAPD_BINARY_NAME);
     let bundled_sidecar = resources.join("sidecar").join(TAPD_BINARY_NAME);
     let bundled_flat = resources.join(TAPD_BINARY_NAME);
@@ -1084,4 +1085,548 @@ fn tap_diagnostics_capability_distinguishes_unknown_supported_and_legacy() {
         session_0_1_0.diagnostics_capability,
         TapDiagnosticsCapability::Unknown
     );
+}
+
+#[test]
+fn tap_paths_separate_authoritative_config_and_runtime_layout() {
+    let data_dir = PathBuf::from("/tmp/verge-tap-layout-check");
+
+    assert_eq!(
+        tap_config_dir(&data_dir),
+        data_dir.join("config").join("tap")
+    );
+    assert_eq!(
+        tap_config_rules_path(&data_dir),
+        data_dir.join("config").join("tap").join("rules.json")
+    );
+    assert_eq!(
+        tap_config_mock_dir(&data_dir),
+        data_dir.join("config").join("tap").join("mock")
+    );
+    assert_eq!(
+        tap_runtime_dir(&data_dir),
+        data_dir.join("runtime").join("tap")
+    );
+    assert_eq!(tap_data_dir(&data_dir), tap_runtime_dir(&data_dir));
+    assert_eq!(
+        ca_cert_path(&data_dir),
+        data_dir.join("runtime").join("tap").join("ca-cert.pem")
+    );
+    assert_eq!(
+        managed_tapd_path(&data_dir),
+        data_dir.join("runtime").join("bin").join(TAPD_BINARY_NAME)
+    );
+    assert_eq!(
+        tap_updates_dir(&data_dir),
+        data_dir.join("runtime").join("updates")
+    );
+}
+
+#[test]
+fn sync_tap_config_to_runtime_mirrors_rules_json_and_preserves_runtime_assets() {
+    use super::{TapBreakpointRule, TapRuleGroup, TapRuleset};
+
+    let data_dir = temp_test_dir("sync-rules");
+    let config_dir = tap_config_dir(&data_dir);
+    let runtime_dir = tap_runtime_dir(&data_dir);
+
+    let ruleset = TapRuleset {
+        groups: vec![TapRuleGroup {
+            id: "g-sync".into(),
+            name: "Sync Group".into(),
+            enabled: true,
+            source: "api.example.com resHeaders://x-synced=1".into(),
+        }],
+        values: std::collections::BTreeMap::from([("v1".into(), "ok".into())]),
+        breakpoints: vec![TapBreakpointRule {
+            id: "bp-sync".into(),
+            pattern: "api.example.com/pay".into(),
+            stage: "request".into(),
+            enabled: true,
+        }],
+    };
+    super::rules::write_offline_rules(&config_dir, &ruleset).expect("write authoritative rules");
+
+    // Pre-existing runtime assets (CA cert, flow store) must survive pre-start sync untouched.
+    fs::create_dir_all(&runtime_dir).unwrap();
+    let ca_path = ca_cert_path(&data_dir);
+    let flows_path = runtime_dir.join("flows.sqlite");
+    fs::write(&ca_path, b"ca-cert-fixture").unwrap();
+    fs::write(&flows_path, b"flows-fixture").unwrap();
+
+    super::rules::sync_tap_config_to_runtime(&data_dir).expect("sync should succeed");
+
+    let runtime_rules_path = super::rules::rules_file_path(&runtime_dir);
+    assert!(runtime_rules_path.is_file());
+    let mirrored = super::rules::read_offline_rules(&runtime_dir).expect("read mirrored rules");
+    assert_eq!(mirrored, ruleset);
+    assert_eq!(fs::read(&ca_path).unwrap(), b"ca-cert-fixture");
+    assert_eq!(fs::read(&flows_path).unwrap(), b"flows-fixture");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir_mode = fs::metadata(&runtime_dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = fs::metadata(&runtime_rules_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "runtime/tap dir should be 0700");
+        assert_eq!(file_mode, 0o600, "runtime/tap/rules.json should be 0600");
+    }
+
+    let _ = fs::remove_dir_all(data_dir);
+}
+
+#[test]
+fn sync_tap_config_to_runtime_resets_stale_runtime_rules_when_config_missing() {
+    use super::{TapRuleGroup, TapRuleset};
+
+    let data_dir = temp_test_dir("sync-reset-stale");
+    let runtime_dir = tap_runtime_dir(&data_dir);
+
+    let stale = TapRuleset {
+        groups: vec![TapRuleGroup {
+            id: "stale".into(),
+            name: "Stale".into(),
+            enabled: true,
+            source: "stale.example.com resDelay://50".into(),
+        }],
+        ..TapRuleset::default()
+    };
+    super::rules::write_offline_rules(&runtime_dir, &stale).expect("seed stale runtime rules");
+    assert!(!tap_config_rules_path(&data_dir).exists());
+
+    super::rules::sync_tap_config_to_runtime(&data_dir).expect("sync without config rules");
+
+    let runtime_rules_path = super::rules::rules_file_path(&runtime_dir);
+    let synced = super::rules::read_offline_rules(&runtime_dir).expect("read reset runtime rules");
+    assert_eq!(synced, TapRuleset::default());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let file_mode = fs::metadata(&runtime_rules_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600, "reset runtime rules.json should be 0600");
+    }
+
+    let _ = fs::remove_dir_all(data_dir);
+}
+
+#[test]
+fn sync_tap_config_to_runtime_mirrors_nested_mock_tree_and_prunes_deletions() {
+    let data_dir = temp_test_dir("sync-mock-tree");
+    let src_mock = tap_config_mock_dir(&data_dir);
+    let dst_mock = tap_runtime_dir(&data_dir).join("mock");
+
+    fs::create_dir_all(src_mock.join("v1").join("nested")).unwrap();
+    fs::write(src_mock.join("root.json"), br#"{"v":1}"#).unwrap();
+    fs::write(
+        src_mock.join("v1").join("nested").join("body.json"),
+        br#"{"nested":true}"#,
+    )
+    .unwrap();
+
+    super::rules::sync_tap_config_to_runtime(&data_dir).expect("initial mock sync");
+
+    assert_eq!(fs::read(dst_mock.join("root.json")).unwrap(), br#"{"v":1}"#);
+    assert_eq!(
+        fs::read(dst_mock.join("v1").join("nested").join("body.json")).unwrap(),
+        br#"{"nested":true}"#
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let file_mode = fs::metadata(dst_mock.join("v1").join("nested").join("body.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600, "mirrored mock file should be 0600");
+    }
+
+    // Mutate source mock tree and plant extra stale runtime files/dirs.
+    fs::write(src_mock.join("root.json"), br#"{"v":2}"#).unwrap();
+    fs::write(src_mock.join("added.txt"), b"fresh").unwrap();
+    fs::remove_dir_all(src_mock.join("v1")).unwrap();
+    fs::write(dst_mock.join("stale.json"), b"old").unwrap();
+    fs::create_dir_all(dst_mock.join("stale-dir")).unwrap();
+    fs::write(dst_mock.join("stale-dir").join("orphan.json"), b"orphan").unwrap();
+
+    super::rules::sync_tap_config_to_runtime(&data_dir).expect("incremental mock sync");
+
+    assert_eq!(fs::read(dst_mock.join("root.json")).unwrap(), br#"{"v":2}"#);
+    assert_eq!(fs::read(dst_mock.join("added.txt")).unwrap(), b"fresh");
+    assert!(!dst_mock.join("v1").exists());
+    assert!(!dst_mock.join("stale.json").exists());
+    assert!(!dst_mock.join("stale-dir").exists());
+
+    // Deleting the entire config/tap/mock/ directory removes runtime/tap/mock/.
+    fs::remove_dir_all(&src_mock).unwrap();
+    super::rules::sync_tap_config_to_runtime(&data_dir).expect("prune removed mock dir");
+    assert!(!dst_mock.exists());
+
+    let _ = fs::remove_dir_all(data_dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_tap_config_to_runtime_rejects_symlinks_in_mock_and_rules() {
+    use std::os::unix::fs::symlink;
+
+    let data_dir = temp_test_dir("sync-symlink-reject");
+    let outside_secret = data_dir.join("outside-secret.txt");
+    fs::write(&outside_secret, b"top-secret").unwrap();
+
+    // Seed runtime/tap/rules.json so we can verify failed sync does not overwrite it.
+    let runtime_dir = tap_runtime_dir(&data_dir);
+    let existing = super::TapRuleset {
+        groups: vec![super::TapRuleGroup {
+            id: "existing".into(),
+            name: "Existing".into(),
+            enabled: true,
+            source: "keep.example.com resDelay://10".into(),
+        }],
+        ..super::TapRuleset::default()
+    };
+    super::rules::write_offline_rules(&runtime_dir, &existing).unwrap();
+
+    // 1. Symlink nested inside config/tap/mock/ must be rejected before mutating runtime/tap/.
+    let src_mock_sub = tap_config_mock_dir(&data_dir).join("sub");
+    fs::create_dir_all(&src_mock_sub).unwrap();
+    symlink(&outside_secret, src_mock_sub.join("escape.json")).unwrap();
+
+    let err = super::rules::sync_tap_config_to_runtime(&data_dir)
+        .expect_err("nested symlink inside config/tap/mock/ must fail");
+    assert_eq!(err.code, ErrorCode::ValidationFailed);
+    assert!(
+        !runtime_dir
+            .join("mock")
+            .join("sub")
+            .join("escape.json")
+            .exists()
+    );
+    assert_eq!(
+        super::rules::read_offline_rules(&runtime_dir).unwrap(),
+        existing
+    );
+
+    // 2. Symlinked config/tap/mock/ directory itself must be rejected.
+    fs::remove_dir_all(tap_config_mock_dir(&data_dir)).unwrap();
+    let outside_dir = data_dir.join("outside-dir");
+    fs::create_dir_all(&outside_dir).unwrap();
+    symlink(&outside_dir, tap_config_mock_dir(&data_dir)).unwrap();
+
+    let err = super::rules::sync_tap_config_to_runtime(&data_dir)
+        .expect_err("symlinked config/tap/mock/ must fail");
+    assert_eq!(err.code, ErrorCode::ValidationFailed);
+
+    // 3. Symlinked config/tap/rules.json must be rejected.
+    fs::remove_file(tap_config_mock_dir(&data_dir)).unwrap();
+    symlink(&outside_secret, tap_config_rules_path(&data_dir)).unwrap();
+
+    let err = super::rules::sync_tap_config_to_runtime(&data_dir)
+        .expect_err("symlinked config/tap/rules.json must fail");
+    assert_eq!(err.code, ErrorCode::ValidationFailed);
+
+    let _ = fs::remove_dir_all(data_dir);
+}
+
+#[test]
+fn save_tap_rules_locked_dual_writes_on_live_success_and_preserves_config_on_reject() {
+    use super::{TapRuleGroup, TapRuleset};
+
+    let data_dir = temp_test_dir("live-dual-write");
+    let config_dir = tap_config_dir(&data_dir);
+
+    let first_ruleset = TapRuleset {
+        groups: vec![TapRuleGroup {
+            id: "g1".into(),
+            name: "Live Group".into(),
+            enabled: true,
+            source: "api.example.com resHeaders://x-live=1".into(),
+        }],
+        ..TapRuleset::default()
+    };
+    let rejected_ruleset = TapRuleset {
+        groups: vec![TapRuleGroup {
+            id: "g2".into(),
+            name: "Rejected Group".into(),
+            enabled: true,
+            source: "api.example.com resDelay://100".into(),
+        }],
+        ..TapRuleset::default()
+    };
+    let expected_first_body = serde_json::to_string(&first_ruleset).unwrap();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let api_addr = listener.local_addr().unwrap().to_string();
+    let token = "dual-write-test-token-123456".to_owned();
+    let server_body = expected_first_body.clone();
+
+    let server = thread::spawn(move || {
+        for attempt in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            assert!(
+                request_line.starts_with("PUT /api/rules "),
+                "unexpected request line: {request_line}"
+            );
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = trimmed.split_once(':')
+                    && name.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            if content_length > 0 {
+                let mut body = vec![0u8; content_length];
+                reader.read_exact(&mut body).unwrap();
+            }
+
+            let response = if attempt == 0 {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    server_body.len(),
+                    server_body
+                )
+            } else {
+                let err_body = r#"{"error":"sidecar rejected rule"}"#;
+                format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err_body.len(),
+                    err_body
+                )
+            };
+            stream.write_all(response.as_bytes()).unwrap();
+            let _ = stream.flush();
+        }
+    });
+
+    // 1. Live PUT succeeds -> returned ruleset is persisted to authoritative config/tap/rules.json.
+    let saved =
+        super::rules::save_tap_rules_locked(&config_dir, Some((&api_addr, &token)), &first_ruleset)
+            .expect("live dual-write should succeed");
+    assert_eq!(saved, first_ruleset);
+    assert_eq!(
+        super::rules::read_offline_rules(&config_dir).expect("read persisted config rules"),
+        first_ruleset
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(tap_config_rules_path(&data_dir))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // 2. Live PUT fails -> error is returned and config/tap/rules.json remains untouched.
+    let err = super::rules::save_tap_rules_locked(
+        &config_dir,
+        Some((&api_addr, &token)),
+        &rejected_ruleset,
+    )
+    .expect_err("sidecar rejection must fail live dual-write");
+    assert_eq!(err.code, ErrorCode::InvalidInput);
+    assert_eq!(
+        super::rules::read_offline_rules(&config_dir).expect("config rules must stay intact"),
+        first_ruleset
+    );
+
+    server.join().unwrap();
+    let _ = fs::remove_dir_all(data_dir);
+}
+
+#[test]
+fn offline_tap_rule_validation_aligns_with_tapd_pattern_and_action_checks() {
+    use super::{TapBreakpointRule, TapRuleGroup, TapRuleset};
+
+    let bad_lines = [
+        // Invalid patterns
+        "$ resDelay://10",
+        "https:// resDelay://10",
+        "/[unclosed/ resDelay://10",
+        "/(unclosed/ resDelay://10",
+        "/*bad/ resDelay://10",
+        // Invalid reqHeaders / resHeaders
+        "api.example.com reqHeaders://(Bad Header:x)",
+        "api.example.com reqHeaders://(Host:evil.example)",
+        "api.example.com resHeaders://(Content-Length:10)",
+        "api.example.com resHeaders://({\"x\":{\"nested\":true}})",
+        // Invalid http / https targets
+        "api.example.com https://user:pass@upstream.example/path",
+        "api.example.com http://upstream.example/path#frag",
+        "api.example.com http://upstream.example:0/path",
+        // Invalid proxy targets
+        "api.example.com proxy://127.0.0.1",
+        "api.example.com proxy://127.0.0.1:8080/path",
+        // Virtual /mock/ traversal
+        "api.example.com file:///mock/../../etc/passwd",
+    ];
+
+    for line in bad_lines {
+        let ruleset = TapRuleset {
+            groups: vec![TapRuleGroup {
+                id: "g-bad".into(),
+                name: "Bad".into(),
+                enabled: true,
+                source: line.into(),
+            }],
+            ..TapRuleset::default()
+        };
+        assert_eq!(
+            super::rules::validate_ruleset(&ruleset).unwrap_err().code,
+            ErrorCode::InvalidInput,
+            "expected offline validation to reject: {line}"
+        );
+    }
+
+    // Invalid breakpoint regex pattern must also be rejected offline.
+    let bad_bp = TapRuleset {
+        breakpoints: vec![TapBreakpointRule {
+            id: "bp-1".into(),
+            pattern: "/[unclosed/".into(),
+            stage: "request".into(),
+            enabled: true,
+        }],
+        ..TapRuleset::default()
+    };
+    assert_eq!(
+        super::rules::validate_ruleset(&bad_bp).unwrap_err().code,
+        ErrorCode::InvalidInput
+    );
+
+    // Valid Whistle rules matching verge-tapd continue to pass.
+    let good = TapRuleset {
+        groups: vec![TapRuleGroup {
+            id: "g-good".into(),
+            name: "Good".into(),
+            enabled: true,
+            source: concat!(
+                "/^https:\\/\\/api\\.example\\.com\\/v[0-9]+/i resHeaders://x-ok=1\n",
+                "*.example.com/v1 http://127.0.0.1:8080/new\n",
+                "/case proxy://127.0.0.1:7890\n",
+                "/mock file:///mock/sample.json\n",
+            )
+            .into(),
+        }],
+        ..TapRuleset::default()
+    };
+    super::rules::validate_ruleset(&good).expect("valid Whistle rules should pass");
+}
+
+#[test]
+fn save_tap_rules_locked_rolls_back_live_sidecar_if_atomic_rename_fails() {
+    use super::{TapRuleGroup, TapRuleset};
+
+    let data_dir = temp_test_dir("live-dual-write-rollback");
+    let config_dir = tap_config_dir(&data_dir);
+    let previous = TapRuleset {
+        groups: vec![TapRuleGroup {
+            id: "g-prev".into(),
+            name: "Prev".into(),
+            enabled: true,
+            source: "api.example.com resHeaders://x-prev=1".into(),
+        }],
+        ..TapRuleset::default()
+    };
+    super::rules::write_offline_rules(&config_dir, &previous).unwrap();
+
+    let next_ruleset = TapRuleset {
+        groups: vec![TapRuleGroup {
+            id: "g-next".into(),
+            name: "Next".into(),
+            enabled: true,
+            source: "api.example.com resHeaders://x-next=2".into(),
+        }],
+        ..TapRuleset::default()
+    };
+
+    // Simulate a live sidecar that accepts the initial PUT, then swaps config/tap/rules.json
+    // into a directory before returning 200 so the post-PUT atomic rename fails, triggering
+    // a best-effort rollback PUT with `previous`.
+    let rules_path_for_server = tap_config_rules_path(&data_dir);
+    let next_body = serde_json::to_string(&next_ruleset).unwrap();
+    let prev_body = serde_json::to_string(&previous).unwrap();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let api_addr = listener.local_addr().unwrap().to_string();
+    let token = "rollback-test-token-123456".to_owned();
+
+    let server = thread::spawn(move || {
+        let mut received_bodies = Vec::new();
+        for attempt in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            assert!(request_line.starts_with("PUT /api/rules "));
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = trimmed.split_once(':')
+                    && name.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            reader.read_exact(&mut body).unwrap();
+            received_bodies.push(serde_json::from_slice::<TapRuleset>(&body).unwrap());
+
+            if attempt == 0 {
+                // Force the upcoming fs::rename(..., rules.json) to fail with EISDIR.
+                let _ = fs::remove_file(&rules_path_for_server);
+                fs::create_dir(&rules_path_for_server).unwrap();
+            }
+
+            let resp_body = if attempt == 0 { &next_body } else { &prev_body };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            let _ = stream.flush();
+        }
+        received_bodies
+    });
+
+    let err =
+        super::rules::save_tap_rules_locked(&config_dir, Some((&api_addr, &token)), &next_ruleset)
+            .expect_err("atomic rename failure must return StorageFailed");
+    assert_eq!(err.code, ErrorCode::StorageFailed);
+
+    let received = server.join().unwrap();
+    assert_eq!(
+        received.len(),
+        2,
+        "must issue rollback PUT after rename failure"
+    );
+    assert_eq!(received[0], next_ruleset);
+    assert_eq!(received[1], previous);
+
+    let _ = fs::remove_dir_all(data_dir);
 }

@@ -6,14 +6,14 @@ use std::{
 
 use crate::{
     domain::{AppError, ErrorCode},
-    tap::sidecar::tap_data_dir,
+    tap::sidecar::tap_runtime_dir,
 };
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use std::process::Command;
 
 pub fn ca_cert_path(data_dir: &Path) -> PathBuf {
-    tap_data_dir(data_dir).join("ca-cert.pem")
+    tap_runtime_dir(data_dir).join("ca-cert.pem")
 }
 
 pub fn check_ca_trusted(cert_path: &Path) -> Option<bool> {
@@ -56,7 +56,8 @@ fn check_ca_trusted_platform(cert_path: &Path) -> Option<bool> {
         let mut found = false;
         let mut ctx = CertEnumCertificatesInStore(store, std::ptr::null());
         while !ctx.is_null() {
-            let encoded = std::slice::from_raw_parts((*ctx).pbCertEncoded, (*ctx).cbCertEncoded as usize);
+            let encoded =
+                std::slice::from_raw_parts((*ctx).pbCertEncoded, (*ctx).cbCertEncoded as usize);
             if encoded == expected_der.as_slice() {
                 found = true;
                 CertFreeCertificateContext(ctx);

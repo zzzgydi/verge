@@ -49,12 +49,43 @@ const MAX_STDERR_BYTES: usize = 16 * 1024;
 const MAX_TAP_LOG_LINES: usize = 1000;
 const MAX_TAP_PENDING_LINE_BYTES: usize = 8 * 1024;
 
-pub fn tap_data_dir(data_dir: &Path) -> PathBuf {
-    data_dir.join("tap")
+pub const MOCK_DIRNAME: &str = "mock";
+
+/// Authoritative MitM rewrite/breakpoint config directory (`<data_dir>/config/tap`).
+pub fn tap_config_dir(data_dir: &Path) -> PathBuf {
+    crate::config::DataPaths::new(data_dir).tap_config_dir()
 }
 
+/// Authoritative MitM ruleset file (`<data_dir>/config/tap/rules.json`).
+pub fn tap_config_rules_path(data_dir: &Path) -> PathBuf {
+    crate::config::DataPaths::new(data_dir).tap_rules_file()
+}
+
+/// Authoritative MitM local mock response body directory (`<data_dir>/config/tap/mock`).
+pub fn tap_config_mock_dir(data_dir: &Path) -> PathBuf {
+    crate::config::DataPaths::new(data_dir).tap_mock_dir()
+}
+
+/// Sidecar `--data-dir` runtime directory (`<data_dir>/runtime/tap`).
+pub fn tap_runtime_dir(data_dir: &Path) -> PathBuf {
+    crate::config::DataPaths::new(data_dir).tap_runtime_dir()
+}
+
+/// Compatibility alias returning the sidecar runtime directory (`<data_dir>/runtime/tap`).
+pub fn tap_data_dir(data_dir: &Path) -> PathBuf {
+    tap_runtime_dir(data_dir)
+}
+
+/// Managed sidecar binary path (`<data_dir>/runtime/bin/verge-tapd[.exe]`).
 pub fn managed_tapd_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("bin").join(TAPD_BINARY_NAME)
+    crate::config::DataPaths::new(data_dir)
+        .bin_dir()
+        .join(TAPD_BINARY_NAME)
+}
+
+/// Update staging root (`<data_dir>/runtime/updates`).
+pub fn tap_updates_dir(data_dir: &Path) -> PathBuf {
+    crate::config::DataPaths::new(data_dir).updates_dir()
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -1032,9 +1063,7 @@ fn prepare_tap_core_update_with(
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    let staging_dir = data_dir
-        .join("updates")
-        .join(format!("tap-{}-{nonce}", std::process::id()));
+    let staging_dir = tap_updates_dir(data_dir).join(format!("tap-{}-{nonce}", std::process::id()));
     let staged_binary =
         match extract_tap_asset_to_staging(&target.asset.name, &asset_bytes, &staging_dir) {
             Ok(binary) => binary,
@@ -1069,7 +1098,7 @@ pub fn prepare_tap_core_update(
     )
 }
 
-/// Atomically install a staged `verge-tapd` executable into `<data_dir>/bin/verge-tapd[.exe]`.
+/// Atomically install a staged `verge-tapd` executable into `<data_dir>/runtime/bin/verge-tapd[.exe]`.
 pub fn install_tap_core_binary(staged_binary: &Path, data_dir: &Path) -> Result<PathBuf, AppError> {
     let dest = managed_tapd_path(data_dir);
     let bin_dir = dest
@@ -1181,7 +1210,7 @@ pub fn resolve_tapd_binary(
         return Some(path);
     }
 
-    let managed = data_dir.join("bin").join(TAPD_BINARY_NAME);
+    let managed = managed_tapd_path(data_dir);
     if managed.is_file() {
         return Some(managed);
     }
@@ -1933,7 +1962,11 @@ mod tests {
         );
 
         // Replacing the binary (e.g. a new 0.1.0 binary of different length) invalidates the cache.
-        fs::write(&binary, "#!/bin/sh\n# upgraded 0.1.0\necho 'verge-tapd 0.1.0'\n").unwrap();
+        fs::write(
+            &binary,
+            "#!/bin/sh\n# upgraded 0.1.0\necho 'verge-tapd 0.1.0'\n",
+        )
+        .unwrap();
         assert_eq!(
             tap_diagnostics_capability(&binary),
             TapDiagnosticsCapability::Unknown
@@ -1951,7 +1984,11 @@ mod tests {
         // Installing over the managed path via install_tap_core_binary clears cached capability
         // even when file length and coarse mtime match.
         let staged = root.join("staged-tapd");
-        fs::write(&staged, "#!/bin/sh\n# replaced 0.1.0\necho 'verge-tapd 0.1.0'\n").unwrap();
+        fs::write(
+            &staged,
+            "#!/bin/sh\n# replaced 0.1.0\necho 'verge-tapd 0.1.0'\n",
+        )
+        .unwrap();
         let installed = install_tap_core_binary(&staged, &data_dir).unwrap();
         assert_eq!(installed, binary);
         assert_eq!(
@@ -2208,7 +2245,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.code, ErrorCode::Conflict);
         assert!(transport.downloaded_urls.is_empty());
-        assert!(!data_dir.join("updates").exists());
+        assert!(!tap_updates_dir(&data_dir).exists());
 
         // Blank expected_version is also rejected before downloading.
         let mut transport = FakeTapReleaseTransport::with_metadata(Some(json));
@@ -2223,7 +2260,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.code, ErrorCode::Conflict);
         assert!(transport.downloaded_urls.is_empty());
-        assert!(!data_dir.join("updates").exists());
+        assert!(!tap_updates_dir(&data_dir).exists());
 
         let _ = fs::remove_dir_all(data_dir);
     }
@@ -2253,7 +2290,7 @@ mod tests {
             } if current == "0.2.1" && latest_version == "0.2.0"
         ));
         assert!(transport.downloaded_urls.is_empty());
-        assert!(!data_dir.join("updates").exists());
+        assert!(!tap_updates_dir(&data_dir).exists());
 
         // Same version with expected_version = None.
         let mut transport = FakeTapReleaseTransport::with_metadata(Some(json));
@@ -2328,7 +2365,7 @@ mod tests {
                 staging_dir,
             } => {
                 assert_eq!(latest_version, "0.2.0");
-                assert!(staging_dir.starts_with(data_dir.join("updates")));
+                assert!(staging_dir.starts_with(tap_updates_dir(&data_dir)));
                 assert_eq!(fs::read(&staged_binary).unwrap(), binary_payload);
             }
             other => panic!("expected Downloaded outcome, got {other:?}"),
@@ -2358,7 +2395,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.code, ErrorCode::ValidationFailed);
-        assert!(!bad_data_dir.join("updates").exists());
+        assert!(!tap_updates_dir(&bad_data_dir).exists());
 
         let _ = fs::remove_dir_all(data_dir);
         let _ = fs::remove_dir_all(bad_data_dir);

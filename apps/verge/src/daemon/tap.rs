@@ -8,6 +8,8 @@ use super::*;
 mod diagnosis;
 use crate::mcp::state::AuthContext;
 use crate::tap::TapDiagnosisStatus;
+#[cfg(test)]
+use crate::tap::sidecar::tap_data_dir;
 use crate::{
     application::{CoreControl as _, RuntimeControl as _},
     tap::{
@@ -16,11 +18,11 @@ use crate::{
         TapRuntimeInjection, TapSessionStatus, TapSettingsPatch,
         cert::{ca_cert_path, check_ca_trusted, export_ca_pem, install_and_trust_ca},
         client::TapClient,
-        rules::{load_tap_rules_locked, save_tap_rules_locked},
+        rules::{load_tap_rules_locked, save_tap_rules_locked, sync_tap_config_to_runtime},
         sidecar::{
             TapCoreDownloadOutcome, TapdProcess, allocate_loopback_port, install_tap_core_binary,
             prepare_tap_core_update, record_tap_diagnostics_capability, resolve_tapd_binary,
-            tap_data_dir, tap_diagnostics_capability, tap_version,
+            tap_config_dir, tap_diagnostics_capability, tap_runtime_dir, tap_version,
         },
     },
 };
@@ -277,7 +279,7 @@ impl TapManager {
 
 #[derive(Clone)]
 pub(super) struct TapRulesHandle {
-    tap_dir: PathBuf,
+    tap_config_dir: PathBuf,
     live_credentials: Arc<Mutex<Option<(String, String)>>>,
 }
 
@@ -287,8 +289,8 @@ impl TapRulesHandle {
     }
 
     pub(super) fn update_rules(&self, ruleset: &TapRuleset) -> Result<TapRuleset, AppError> {
-        self.with_locked_rules(|tap_dir, live_ref| {
-            save_tap_rules_locked(tap_dir, live_ref, ruleset)
+        self.with_locked_rules(|tap_config_dir, live_ref| {
+            save_tap_rules_locked(tap_config_dir, live_ref, ruleset)
         })
     }
 
@@ -303,7 +305,7 @@ impl TapRulesHandle {
         let live_ref = guard
             .as_ref()
             .map(|(addr, token)| (addr.as_str(), token.as_str()));
-        f(&self.tap_dir, live_ref)
+        f(&self.tap_config_dir, live_ref)
     }
 }
 
@@ -555,18 +557,23 @@ impl Backend {
         )
         .ok_or_else(|| AppError::new(ErrorCode::NotFound, "verge-tapd binary not found"))?;
         let return_port = allocate_loopback_port()?;
-        let data_dir = tap_data_dir(&self.config.data_dir);
-        // Serialize sidecar startup (`rules.json` read through live process registration)
-        // against offline rule reads/writes and MCP undo operations.
+        let runtime_dir = tap_runtime_dir(&self.config.data_dir);
+        // Serialize sidecar startup (`config/tap/` -> `runtime/tap/` sync and `rules.json`
+        // read through live process registration) against offline rule reads/writes and
+        // MCP undo operations.
         let rules_lock = self.tap.rules_lock();
         let mut live_creds = rules_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        if !temporary && let Err(error) = sync_tap_config_to_runtime(&self.config.data_dir) {
+            self.tap.set_last_error(Some(error.message.clone()));
+            return Err(error);
+        }
         let instance_id = generate_secret()?;
         let mut process = if temporary {
-            TapdProcess::spawn_with_mode(&binary, &data_dir, return_port, &config, true)?
+            TapdProcess::spawn_with_mode(&binary, &runtime_dir, return_port, &config, true)?
         } else {
-            TapdProcess::spawn(&binary, &data_dir, return_port, &config)?
+            TapdProcess::spawn(&binary, &runtime_dir, return_port, &config)?
         };
 
         let client = {
@@ -786,16 +793,18 @@ impl Backend {
     pub(super) fn tap_rules_handle(&mut self) -> TapRulesHandle {
         self.reap_tap_if_exited();
         TapRulesHandle {
-            tap_dir: tap_data_dir(&self.config.data_dir),
+            tap_config_dir: tap_config_dir(&self.config.data_dir),
             live_credentials: self.tap.rules_lock(),
         }
     }
 
     pub(super) fn get_tap_rules(&mut self) -> Result<TapRuleset, AppError> {
+        self.reap_tap_if_exited();
         self.tap_rules_handle().get_rules()
     }
 
     pub(super) fn update_tap_rules(&mut self, ruleset: TapRuleset) -> Result<TapRuleset, AppError> {
+        self.reap_tap_if_exited();
         self.tap_rules_handle().update_rules(&ruleset)
     }
 
