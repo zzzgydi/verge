@@ -3935,6 +3935,9 @@ fn populated_proxy_and_rule_lists_scroll_inside_viewport(cx: &mut TestAppContext
             } else {
                 &view.rule_scroll
             };
+            if page == Page::Rules {
+                assert_eq!(scroll.bounds().right(), bounds.right());
+            }
             assert!(
                 scroll.offset().y < gpui_kit::px(-100.),
                 "{id} must move on wheel input: {:?}",
@@ -5286,7 +5289,10 @@ fn rules_r2_switcher_and_r3_spectrum_filter_toggle(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("rules-tab-band").is_some());
     assert!(cx.debug_bounds("rules-spectrum-band").is_some());
     assert!(cx.debug_bounds("rules-spectrum-bar").is_some());
-    assert!(cx.debug_bounds("rule-row-0").is_some());
+    let row = cx.debug_bounds("rule-row-0").unwrap();
+    let viewport = cx.debug_bounds("rule-list").unwrap();
+    assert_eq!(row.left(), viewport.left());
+    assert_eq!(row.right(), viewport.right());
     assert!(cx.debug_bounds("rule-row-4").is_some());
     assert!(cx.debug_bounds("provider-row-0").is_none());
 
@@ -5360,7 +5366,10 @@ fn rules_r2_switcher_and_r3_spectrum_filter_toggle(cx: &mut TestAppContext) {
             <= px(0.5),
         "Providers tab search input must match TOOLBAR_CONTROL_HEIGHT"
     );
-    assert!(cx.debug_bounds("provider-row-0").is_some());
+    let row = cx.debug_bounds("provider-row-0").unwrap();
+    let viewport = cx.debug_bounds("rule-list").unwrap();
+    assert_eq!(row.left(), viewport.left());
+    assert_eq!(row.right(), viewport.right());
     assert!(cx.debug_bounds("provider-row-1").is_some());
     // Filtering providers via shared search query remains visible and clearable on Providers tab.
     cx.update(|window, cx| {

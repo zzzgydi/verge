@@ -25,7 +25,6 @@ const PROVIDER_ROW_HEIGHT: f32 = 48.;
 const SPECTRUM_BAR_HEIGHT: f32 = 8.;
 const SPECTRUM_SEGMENT_JOINT_RADIUS: f32 = 1.;
 const RULE_LIST_BOTTOM_PAD: f32 = 12.;
-const RULE_LIST_RIGHT_PAD: f32 = 12.;
 const RULES_SEARCH_WIDTH: f32 = 140.;
 const PROVIDERS_SEARCH_WIDTH: f32 = 196.;
 const RULES_KIND_FILTER_WIDTH: f32 = 118.;
@@ -422,13 +421,7 @@ pub fn render(view: &mut MainView, cx: &mut Context<MainView>) -> AnyElement {
             .min_h_0()
             .w_full()
             .overflow_hidden()
-            .child(
-                div()
-                    .size_full()
-                    .pb(px(RULE_LIST_BOTTOM_PAD))
-                    .pr(px(RULE_LIST_RIGHT_PAD))
-                    .child(list),
-            )
+            .child(div().size_full().pb(px(RULE_LIST_BOTTOM_PAD)).child(list))
             .child(Scrollbar::vertical(&view.rule_scroll))
             .into_any_element()
     };
@@ -957,8 +950,7 @@ fn render_column_header(
         .w_full()
         .h(px(30.))
         .flex_shrink_0()
-        .pl(px(metrics::PAGE_INSET))
-        .pr(px(metrics::PAGE_INSET + RULE_LIST_RIGHT_PAD))
+        .px(px(metrics::PAGE_INSET))
         .gap_3()
         .items_center()
         .bg(cx.theme().table_head)
