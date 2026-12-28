@@ -16,8 +16,8 @@ If you haven’t installed Verge, check [how to get it](/en/#get) or [build from
 
 Go to **Profiles → Import Profile**. Choose the option that matches what you have.
 
-- **Subscription URL**. Choose the remote option and enter a display name and the URL. Leave the update interval blank for manual updates.
-- **Local file**. Choose the local option and select a YAML file or paste its contents.
+- **Remote URL**. Enter a display name, subscription URL and update interval in seconds. You can also set a custom User-Agent.
+- **Local file**. Choose a YAML file or paste its contents, check the display name and click **Import**.
 
 Click **Set as Active** on the new profile card. Open **Overview** and check that the profile name is correct and the core says **Running**.
 

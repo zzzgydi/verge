@@ -14,6 +14,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Editor, Input, InputState},
     notification::Notification,
+    tab::{Tab, TabBar},
     v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
@@ -372,18 +373,49 @@ impl MainView {
         let interval_input = self.profile_interval.clone();
         let ua_input = self.profile_user_agent.clone();
         let yaml_input = self.profile_yaml.clone();
+        let initial_focus = std::cell::Cell::new(true);
         window.open_dialog(cx, move |dialog, window, cx| {
             let _observation = &observation;
+            if initial_focus.replace(false) {
+                name_input.focus_handle(cx).focus(window, cx);
+            }
+            let local = state.read(cx).local;
+            let source = state.clone();
             let busy = state.read(cx).pending.is_some();
             let error = state.read(cx).error.clone();
             let closed_state = state.clone();
             let cancel_state = state.clone();
             let view_file = view.clone();
-            let view_local = view.clone();
-            let view_remote = view.clone();
+            let submit = view.clone();
             dialog
                 .title(tr(lang, "dialog.import.title"))
                 .width(rems(35.).to_pixels(window.rem_size()))
+                .child(
+                    TabBar::new("import-source")
+                        .segmented()
+                        .selected_index(usize::from(local))
+                        .on_click(move |ix: &usize, _, cx| {
+                            source.update(cx, |state, cx| {
+                                let local = *ix == 1;
+                                if state.pending.is_none() && state.local != local {
+                                    state.local = local;
+                                    state.error = None;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .children(
+                            [
+                                ("import-source-remote", "dialog.import.remote"),
+                                ("import-source-local", "dialog.import.local"),
+                            ]
+                            .map(|(id, key)| {
+                                Tab::new().flex_1().disabled(busy).child(
+                                    div().debug_selector(move || id.into()).child(tr(lang, key)),
+                                )
+                            }),
+                        ),
+                )
                 .child(
                     v_form()
                         .columns(2)
@@ -408,74 +440,77 @@ impl MainView {
                                         .child(Input::new(&name_input).readonly(busy)),
                                 ),
                         )
-                        .child(
-                            field()
-                                .col_span(2)
-                                .label(tr(lang, "dialog.import.url"))
-                                .description(tr(lang, "dialog.import.url.desc"))
-                                .child(
-                                    div()
-                                        .debug_selector(|| "import-profile-url".into())
-                                        .child(Input::new(&url_input).readonly(busy)),
-                                ),
-                        )
-                        .child(
-                            field()
-                                .label(tr(lang, "dialog.import.interval"))
-                                .child(
+                        .when(!local, |form| {
+                            form.child(
+                                field()
+                                    .col_span(2)
+                                    .label(tr(lang, "dialog.import.url"))
+                                    .description(tr(lang, "dialog.import.url.desc"))
+                                    .child(
+                                        div()
+                                            .debug_selector(|| "import-profile-url".into())
+                                            .child(Input::new(&url_input).readonly(busy)),
+                                    ),
+                            )
+                            .child(
+                                field().label(tr(lang, "dialog.import.interval")).child(
                                     div()
                                         .debug_selector(|| "import-profile-interval".into())
                                         .child(Input::new(&interval_input).readonly(busy)),
                                 ),
-                        )
-                        .child(
-                            field()
-                                .label("User-Agent")
-                                .description(tr(lang, "dialog.import.user_agent.desc"))
-                                .child(
-                                    div()
-                                        .debug_selector(|| "import-profile-ua".into())
-                                        .child(Input::new(&ua_input).readonly(busy)),
-                                ),
-                        )
-                        .child(
-                            field().col_span(2).label_indent(false).child(
-                                v_flex()
-                                    .w_full()
-                                    .gap_1p5()
+                            )
+                            .child(
+                                field()
+                                    .label("User-Agent")
+                                    .description(tr(lang, "dialog.import.user_agent.desc"))
                                     .child(
-                                        h_flex()
-                                            .w_full()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_medium()
-                                                    .child(tr(lang, "dialog.import.yaml")),
-                                            )
-                                            .child(
-                                                Button::new("import-choose-local-file")
-                                                    .debug_selector(|| {
-                                                        "import-choose-local-file".into()
-                                                    })
-                                                    .label(tr(lang, "profiles.choose_file"))
-                                                    .small()
-                                                    .h(px(appearance::metrics::COMPACT_CONTROL))
-                                                    .outline()
-                                                    .disabled(busy)
-                                                    .when(!busy, |b| b.cursor_pointer())
-                                                    .on_click(move |_, _, cx| {
-                                                        view_file.update(cx, |this, cx| {
-                                                            this.choose_local_profile_file(cx);
-                                                        });
-                                                    }),
-                                            ),
-                                    )
-                                    .child(Editor::new(&yaml_input).readonly(busy).h_32()),
-                            ),
-                        ),
+                                        div()
+                                            .debug_selector(|| "import-profile-ua".into())
+                                            .child(Input::new(&ua_input).readonly(busy)),
+                                    ),
+                            )
+                        })
+                        .when(local, |form| {
+                            form.child(
+                                field().col_span(2).label_indent(false).child(
+                                    v_flex()
+                                        .debug_selector(|| "import-profile-yaml".into())
+                                        .w_full()
+                                        .gap_1p5()
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_medium()
+                                                        .child(tr(lang, "dialog.import.yaml")),
+                                                )
+                                                .child(
+                                                    Button::new("import-choose-local-file")
+                                                        .debug_selector(|| {
+                                                            "import-choose-local-file".into()
+                                                        })
+                                                        .label(tr(lang, "profiles.choose_file"))
+                                                        .small()
+                                                        .h(px(appearance::metrics::COMPACT_CONTROL))
+                                                        .outline()
+                                                        .disabled(busy)
+                                                        .when(!busy, |b| b.cursor_pointer())
+                                                        .on_click(move |_, _, cx| {
+                                                            view_file.update(cx, |this, cx| {
+                                                                this.choose_local_profile_file(cx);
+                                                            });
+                                                        }),
+                                                ),
+                                        )
+                                        .child(Editor::new(&yaml_input).readonly(busy).h(px(180.))),
+                                ),
+                            )
+                        }),
                 )
                 .on_close(move |_, _, cx| {
                     closed_state.update(cx, |state, cx| {
@@ -527,26 +562,15 @@ impl MainView {
                                         }),
                                 )
                                 .child(
-                                    Button::new("import-local")
-                                        .label(tr(lang, "dialog.import.local"))
-                                        .outline()
-                                        .disabled(busy)
-                                        .when(!busy, |b| b.cursor_pointer())
-                                        .on_click(move |_, _, cx| {
-                                            view_local.update(cx, |this, cx| {
-                                                this.import_profile(false, cx)
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    Button::new("import-remote")
-                                        .label(tr(lang, "dialog.import.remote"))
+                                    Button::new("import-submit")
+                                        .debug_selector(|| "import-submit".into())
+                                        .label(tr(lang, "dialog.import.submit"))
                                         .primary()
                                         .disabled(busy)
                                         .when(!busy, |b| b.cursor_pointer())
                                         .on_click(move |_, _, cx| {
-                                            view_remote.update(cx, |this, cx| {
-                                                this.import_profile(true, cx)
+                                            submit.update(cx, |this, cx| {
+                                                this.import_profile(!local, cx)
                                             });
                                         }),
                                 ),

@@ -85,11 +85,12 @@ fn profile_import_waits_for_own_result_and_preserves_failed_drafts(cx: &mut Test
             })
         });
         cx.run_until_parked();
-        let button = if remote {
-            "import-remote"
-        } else {
-            "import-local"
-        };
+        if !remote {
+            let local = cx.debug_bounds("import-source-local").unwrap();
+            cx.simulate_click(local.center(), Default::default());
+            cx.run_until_parked();
+        }
+        let button = "import-submit";
         let bounds = cx.update(|window, _| {
             gpui_kit::base::test_support::snapshots(window)
                 .into_iter()
@@ -115,6 +116,11 @@ fn profile_import_waits_for_own_result_and_preserves_failed_drafts(cx: &mut Test
             "pending feedback stays above the fixed buttons"
         );
         let request = rx.try_recv().unwrap();
+        assert!(matches!(
+            (&request.request, remote),
+            (UiRequest::Profile(AppCommand::ImportRemoteProfile { .. }), true)
+                | (UiRequest::Profile(AppCommand::ImportProfile { .. }), false)
+        ));
         let list = rx.try_recv().unwrap();
         assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
         cx.update(|window, cx| {
@@ -2233,7 +2239,15 @@ fn import_dialog_prefills_short_random_id_and_preserves_custom_draft(cx: &mut Te
     );
     assert!(ProfileId::parse(first_id.clone()).is_ok());
     assert_ne!(first_id, existing_id.as_str());
-    assert!(cx.debug_bounds("import-choose-local-file").is_some());
+    assert!(cx.debug_bounds("import-choose-local-file").is_none());
+    assert!(cx.debug_bounds("import-profile-yaml").is_none());
+    assert!(cx.debug_bounds("import-submit").is_some());
+    cx.simulate_input("Draft name");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).profile_name.read(cx).value().to_string()),
+        "Draft name"
+    );
     let id_bounds = cx
         .debug_bounds("import-profile-id")
         .expect("import ID input must mount");
@@ -2256,6 +2270,26 @@ fn import_dialog_prefills_short_random_id_and_preserves_custom_draft(cx: &mut Te
     assert!((interval_bounds.origin.y - ua_bounds.origin.y).abs() < gpui::px(1.));
     assert!(interval_bounds.right() < ua_bounds.left());
     assert!(interval_bounds.origin.y > url_bounds.bottom());
+
+    let local = cx.debug_bounds("import-source-local").unwrap();
+    cx.simulate_click(local.center(), Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("import-profile-url").is_none());
+    assert!(cx.debug_bounds("import-profile-ua").is_none());
+    assert!(cx.debug_bounds("import-profile-interval").is_none());
+    assert!(cx.debug_bounds("import-profile-name").is_some());
+    assert!(cx.debug_bounds("import-choose-local-file").is_some());
+    assert!(cx.debug_bounds("import-profile-yaml").is_some());
+    assert!(cx.debug_bounds("import-submit").unwrap().bottom() <= gpui::px(640.));
+    let remote = cx.debug_bounds("import-source-remote").unwrap();
+    cx.simulate_click(remote.center(), Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("import-profile-url").is_some());
+    assert!(cx.debug_bounds("import-profile-yaml").is_none());
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).profile_name.read(cx).value().to_string()),
+        "Draft name"
+    );
 
     // Closing and reopening without editing regenerates an untouched auto ID.
     cx.simulate_keystrokes("escape");

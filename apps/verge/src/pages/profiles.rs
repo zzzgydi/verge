@@ -41,6 +41,7 @@ const ACTION_BAND_SINGLE_ROW_MIN_WIDTH: f32 = 480.;
 
 #[derive(Default)]
 pub(crate) struct ImportDialogState {
+    pub local: bool,
     pub pending: Option<u64>,
     pub error: Option<String>,
 }
