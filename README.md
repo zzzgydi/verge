@@ -1,17 +1,26 @@
 <div align="center">
 
+<a href="https://useverge.app/en/">
+  <img src="site/public/app-icon.png" width="112" height="112" alt="Verge website">
+</a>
+
 # Verge
 
 **Manage proxies, test routes, and inspect HTTP traffic in one native desktop app.**
 
 Built with Rust, GPUI, and Mihomo — with Light & Dark themes and English & Simplified Chinese support.
 
-[简体中文](README.zh-CN.md) · [Documentation](#documentation) · [Releases](https://github.com/zzzgydi/verge/releases) · [Security](SECURITY.md)
+[Website](https://useverge.app/en/) · [Documentation](https://useverge.app/en/docs/) · [Releases](https://github.com/zzzgydi/verge/releases) · [Security](SECURITY.md) · [简体中文](README.zh-CN.md)
 
 [![Platform](https://img.shields.io/badge/macOS-15%2B%20Apple%20Silicon-black?logo=apple)](https://github.com/zzzgydi/verge/releases)
 [![Cross-Platform](https://img.shields.io/badge/Linux%20%7C%20Windows-Portable%20Builds-4b5563)](https://github.com/zzzgydi/verge/releases)
 [![Core](https://img.shields.io/badge/Mihomo-1.19.36-6366f1)](assets/mihomo/manifest.json)
 [![License](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="site/public/overview-dark.webp">
+  <img src="site/public/overview-light.webp" width="960" alt="Verge dashboard showing sample network traffic, node latency, active connections, and proxy groups">
+</picture>
 
 </div>
 
@@ -35,7 +44,7 @@ Built with Rust, GPUI, and Mihomo — with Light & Dark themes and English & Sim
 
 Download `Verge-macos-arm64.dmg` from [GitHub Releases](https://github.com/zzzgydi/verge/releases), drag **Verge.app** into `/Applications`, and launch it.
 
-> For source builds, see [Development & Building](docs/development.md) (`make release`).
+> To build Verge yourself, see [Build from Source](https://useverge.app/en/docs/build/) (`make release`).
 
 <details>
 <summary><strong>macOS Gatekeeper notice (for unnotarized / local builds)</strong></summary>
@@ -58,6 +67,7 @@ Choose `Verge-windows-arm64.zip` for Windows on ARM, `Verge-windows-x86_64.zip` 
 
 | Guide | What's inside |
 | --- | --- |
+| [User Guide](https://useverge.app/en/docs/) | Import a profile, choose a proxy, check routing rules, and troubleshoot connections |
 | [Architecture & Runtime](docs/architecture.md) | Dual-process model, 6-stage config pipeline, TUN helper, optional MitM engine, Tailscale details, shortcuts & data paths |
 | [Development & Building](docs/development.md) | Prerequisites, `make dev`, environment overrides, release packaging, signing & self-update verification, tests |
 | [Local CLI & MCP Server](docs/cli-and-mcp.md) | All 55 MCP tools, OAuth 2.1 / Bearer token setup for 10 AI clients, local CLI reference |

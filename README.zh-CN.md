@@ -1,17 +1,26 @@
 <div align="center">
 
+<a href="https://useverge.app/">
+  <img src="site/public/app-icon.png" width="112" height="112" alt="Verge 官网">
+</a>
+
 # Verge
 
 **在一个原生桌面应用里管理代理、测试路由、调试网络请求。**
 
 基于 Rust、GPUI 与 Mihomo 构建，支持浅色 / 深色主题与中英双语。
 
-[English](README.md) · [完整文档](#文档导航) · [下载发布版](https://github.com/zzzgydi/verge/releases) · [安全策略](SECURITY.md)
+[官网](https://useverge.app/) · [使用文档](https://useverge.app/docs/) · [下载发布版](https://github.com/zzzgydi/verge/releases) · [安全策略](SECURITY.md) · [English](README.md)
 
 [![Platform](https://img.shields.io/badge/macOS-15%2B%20Apple%20Silicon-black?logo=apple)](https://github.com/zzzgydi/verge/releases)
 [![Cross-Platform](https://img.shields.io/badge/Linux%20%7C%20Windows-Portable%20Builds-4b5563)](https://github.com/zzzgydi/verge/releases)
 [![Core](https://img.shields.io/badge/Mihomo-1.19.36-6366f1)](assets/mihomo/manifest.json)
 [![License](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="site/public/overview-dark.webp">
+  <img src="site/public/overview-light.webp" width="960" alt="Verge 概览页，展示示例流量曲线、主节点延迟、活跃连接和代理组">
+</picture>
 
 </div>
 
@@ -35,7 +44,7 @@
 
 前往 [GitHub Releases](https://github.com/zzzgydi/verge/releases) 下载 `Verge-macos-arm64.dmg`，将 **Verge.app** 拖入 `/Applications` 后启动。
 
-> 如需从源码构建，请参见 [开发与构建指南](docs/development.md)（`make release`）。
+> 如需自行编译，请参见[从源码构建](https://useverge.app/docs/build/)（`make release`）。
 
 <details>
 <summary><strong>macOS Gatekeeper 提示（未公证 / 本地构建版本）</strong></summary>
@@ -58,6 +67,7 @@ Windows ARM 设备选 `Verge-windows-arm64.zip`，Intel 或 AMD 设备选 `Verge
 
 | 文档 | 内容说明 |
 | --- | --- |
+| [使用指南](https://useverge.app/docs/) | 导入配置、选择节点、检查分流规则和排查连接问题 |
 | [架构与运行时详解](docs/architecture.md) | 双进程模型、六段配置编译管线、TUN Helper、可选 MitM 内核、Tailscale 细节、快捷键与数据目录 |
 | [开发与构建指南](docs/development.md) | 开发环境要求、`make dev`、环境变量、多平台发布打包、签名与自更新校验、测试命令 |
 | [本地 CLI 与 MCP Server](docs/cli-and-mcp.md) | 55 个 MCP 工具说明、10 款 AI 客户端 OAuth / Bearer 接入方式与 CLI 用法 |
