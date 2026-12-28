@@ -3,9 +3,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
+};
+
 use super::{
-    JsOp, PipelineConfig, PipelineOp, PipelineStep, RawYamlOp, UpsertGroupOp,
-    parse_raw_yaml_mapping,
+    ChainProviderOp, JsOp, PipelineConfig, PipelineOp, PipelineStep, ProxyNodeOp, ProxyNodeTarget,
+    RawYamlOp, UpsertGroupOp, parse_raw_yaml_mapping,
 };
 use crate::{
     config::redact_yaml_value,
@@ -151,11 +156,28 @@ pub fn validate_agent_pipeline_update(
         return Err(AppError::new(ErrorCode::PermissionDenied, detail));
     }
 
+    let current_restricted_inline = collect_restricted_inline_proxy_entries(current);
+    let next_restricted_inline = collect_restricted_inline_proxy_entries(next);
+    if current_restricted_inline != next_restricted_inline {
+        let offending =
+            first_differing_restricted_key(&current_restricted_inline, &next_restricted_inline);
+        let detail = match offending {
+            Some(key) => format!(
+                "agent pipeline writes are not permitted to set or modify restricted key '{key}' inside proxy-node target.inline"
+            ),
+            None => "agent pipeline writes are not permitted to set or modify reserved or protected network keys inside proxy-node target.inline".to_owned(),
+        };
+        return Err(AppError::new(ErrorCode::PermissionDenied, detail));
+    }
+
     // Preserve exact step index and relative step ordering around every protected
-    // step (`op: js` or `op: raw-yaml` touching non-allowlisted keys) so an Agent
-    // cannot alter restricted-step execution semantics by reordering steps.
-    let current_protected = collect_protected_step_positions(current, &current_restricted);
-    let next_protected = collect_protected_step_positions(next, &next_restricted);
+    // step (`op: js`, `op: raw-yaml` touching non-allowlisted keys, or `op: proxy-node`
+    // inline steps carrying user-authored restricted keys) so an Agent cannot alter
+    // restricted-step execution semantics by reordering steps.
+    let current_protected =
+        collect_protected_step_positions(current, &current_restricted, &current_restricted_inline);
+    let next_protected =
+        collect_protected_step_positions(next, &next_restricted, &next_restricted_inline);
     if current_protected != next_protected {
         return Err(AppError::new(
             ErrorCode::PermissionDenied,
@@ -305,7 +327,7 @@ pub fn restore_pipeline_placeholders(
                     && let Some(orig_map) = parse_raw_yaml_mapping(&orig_raw.yaml)?
                 {
                     let original = serde_yaml::Value::Mapping(orig_map);
-                    restore_redacted_yaml_value(&original, &mut candidate);
+                    restore_redacted_yaml_value(&original, &mut candidate)?;
                 }
                 ensure_no_redacted_placeholders(&candidate, &step.id)?;
                 raw_op.yaml = serde_yaml::to_string(&candidate).map_err(|error| {
@@ -338,6 +360,94 @@ pub fn restore_pipeline_placeholders(
                     ));
                 }
             }
+            PipelineOp::ProxyNode(node_op) => match &mut node_op.target {
+                ProxyNodeTarget::Inline(cand_map) => {
+                    let mut cand_val = serde_yaml::Value::Mapping(cand_map.clone());
+                    if !yaml_value_contains_redacted_placeholder(&cand_val) {
+                        continue;
+                    }
+                    let Some(PipelineStep {
+                        op:
+                            PipelineOp::ProxyNode(ProxyNodeOp {
+                                target: ProxyNodeTarget::Inline(orig_map),
+                                ..
+                            }),
+                        ..
+                    }) = orig_step
+                    else {
+                        return Err(AppError::new(
+                            ErrorCode::ValidationFailed,
+                            format!(
+                                "proxy-node step '{}' contains unresolved redaction placeholder in 'target.inline'",
+                                step.id
+                            ),
+                        ));
+                    };
+                    let orig_val = serde_yaml::Value::Mapping(orig_map.clone());
+                    validate_proxy_placeholder_restore_binding(
+                        &orig_val,
+                        &cand_val,
+                        &format!("proxy-node step '{}'", step.id),
+                    )?;
+                    restore_redacted_yaml_value(&orig_val, &mut cand_val)?;
+                    ensure_no_redacted_placeholders(
+                        &cand_val,
+                        &format!("{}.target.inline", step.id),
+                    )?;
+                    if let serde_yaml::Value::Mapping(restored_map) = cand_val {
+                        *cand_map = restored_map;
+                    }
+                }
+                ProxyNodeTarget::Uri(cand_uri) => {
+                    if !is_redacted_placeholder_str(cand_uri) {
+                        continue;
+                    }
+                    let Some(PipelineStep {
+                        op:
+                            PipelineOp::ProxyNode(ProxyNodeOp {
+                                target: ProxyNodeTarget::Uri(orig_uri),
+                                ..
+                            }),
+                        ..
+                    }) = orig_step
+                    else {
+                        return Err(AppError::new(
+                            ErrorCode::ValidationFailed,
+                            format!(
+                                "proxy-node step '{}' contains unresolved redaction placeholder in 'target.uri'",
+                                step.id
+                            ),
+                        ));
+                    };
+                    restore_proxy_uri_placeholder(&step.id, orig_uri, cand_uri)?;
+                }
+                ProxyNodeTarget::NodeId(_) | ProxyNodeTarget::Proxy(_) => {}
+            },
+            PipelineOp::ChainProvider(chain_op)
+                if chain_op
+                    .override_expr
+                    .as_deref()
+                    .is_some_and(is_redacted_placeholder_str) =>
+            {
+                if chain_op.override_expr.as_deref() == Some("[REDACTED]")
+                    && let Some(PipelineStep {
+                        op: PipelineOp::ChainProvider(orig_chain),
+                        ..
+                    }) = orig_step
+                    && orig_chain.provider == chain_op.provider
+                    && let Some(orig_expr) = &orig_chain.override_expr
+                {
+                    chain_op.override_expr = Some(orig_expr.clone());
+                } else {
+                    return Err(AppError::new(
+                        ErrorCode::ValidationFailed,
+                        format!(
+                            "chain-provider step '{}' contains unresolved redaction placeholder in 'override-expr' or changed target provider",
+                            step.id
+                        ),
+                    ));
+                }
+            }
             _ => {}
         }
     }
@@ -357,6 +467,16 @@ pub fn restore_and_validate_pipeline_for_agent(
 
 fn redact_step_for_mcp(step: &PipelineStep) -> PipelineStep {
     let op = match &step.op {
+        PipelineOp::ProxyNode(node_op) => {
+            PipelineOp::ProxyNode(redact_proxy_node_op_for_mcp(node_op))
+        }
+        PipelineOp::ChainProvider(chain_op) => PipelineOp::ChainProvider(ChainProviderOp {
+            override_expr: chain_op
+                .override_expr
+                .as_ref()
+                .map(|_| "[REDACTED]".to_owned()),
+            ..chain_op.clone()
+        }),
         PipelineOp::UpsertGroup(group_op) => PipelineOp::UpsertGroup(UpsertGroupOp {
             url: group_op.url.as_deref().map(redact_healthcheck_url),
             ..group_op.clone()
@@ -427,17 +547,609 @@ fn redact_healthcheck_url(raw: &str) -> String {
 
 type RestrictedRawYamlMap = BTreeMap<String, (bool, BTreeMap<String, serde_yaml::Value>)>;
 
+fn redact_proxy_node_op_for_mcp(op: &ProxyNodeOp) -> ProxyNodeOp {
+    let target = match &op.target {
+        ProxyNodeTarget::Inline(map) => {
+            let redacted = redact_yaml_value(&serde_yaml::Value::Mapping(map.clone()));
+            let redacted_map = match redacted {
+                serde_yaml::Value::Mapping(m) => m,
+                _ => serde_yaml::Mapping::new(),
+            };
+            ProxyNodeTarget::Inline(redacted_map)
+        }
+        ProxyNodeTarget::Uri(raw_uri) => ProxyNodeTarget::Uri(redact_proxy_uri_for_mcp(raw_uri)),
+        ProxyNodeTarget::NodeId(id) => ProxyNodeTarget::NodeId(id.clone()),
+        ProxyNodeTarget::Proxy(name) => ProxyNodeTarget::Proxy(name.clone()),
+    };
+    ProxyNodeOp {
+        target,
+        alias: op.alias.clone(),
+        dialer: op.dialer.clone(),
+        groups: op.groups.clone(),
+        position: op.position,
+    }
+}
+
+/// Redact credentials and non-allowlisted query parameters inside a proxy URI
+/// (`socks5://`, `vless://`, `ss://` SIP002 or legacy full-base64, etc.) while
+/// preserving scheme, host, port, safe transport parameters, and non-sensitive
+/// display fragments. Fails closed to `"[REDACTED_URL]"` on opaque or unparseable URIs.
+pub fn redact_proxy_uri_for_mcp(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some(parts) = parse_proxy_uri_parts(trimmed) else {
+        return "[REDACTED_URL]".to_owned();
+    };
+
+    let mut out = format!("{}://", parts.scheme);
+    if parts.had_userinfo {
+        out.push_str("[REDACTED]@");
+    }
+    out.push_str(&parts.host);
+    if let Some(port) = parts.explicit_port {
+        out.push_str(&format!(":{port}"));
+    }
+    if !parts.path.is_empty() {
+        if parts.path == "/" {
+            out.push('/');
+        } else {
+            out.push_str("/[REDACTED]");
+        }
+    }
+    if let Some(raw_query) = &parts.query {
+        let redacted_pairs: Vec<String> = raw_query
+            .split('&')
+            .map(|pair| {
+                if let Some((key, val)) = pair.split_once('=') {
+                    let safe_encryption = key.trim().eq_ignore_ascii_case("encryption")
+                        && (val.trim().is_empty() || val.trim().eq_ignore_ascii_case("none"));
+                    if (safe_encryption || is_safe_proxy_uri_query_key(key))
+                        && !val.contains('@')
+                        && !is_sensitive_fragment(val)
+                    {
+                        pair.to_owned()
+                    } else {
+                        format!("{key}=[REDACTED]")
+                    }
+                } else {
+                    "[REDACTED]".to_owned()
+                }
+            })
+            .collect();
+        out.push('?');
+        out.push_str(&redacted_pairs.join("&"));
+    }
+    if let Some(fragment) = &parts.fragment
+        && !fragment.is_empty()
+    {
+        if is_sensitive_fragment(fragment) {
+            out.push_str("#[REDACTED]");
+        } else {
+            out.push('#');
+            out.push_str(fragment);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ParsedProxyUriParts {
+    scheme: String,
+    had_userinfo: bool,
+    host: String,
+    explicit_port: Option<u16>,
+    effective_port: u16,
+    path: String,
+    query: Option<String>,
+    fragment: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ProxyUriDestination {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+fn parse_proxy_uri_parts(raw: &str) -> Option<ParsedProxyUriParts> {
+    let trimmed = raw.trim();
+    let (scheme_raw, rest) = trimmed.split_once("://")?;
+    if scheme_raw.is_empty()
+        || !scheme_raw.as_bytes()[0].is_ascii_alphabetic()
+        || !scheme_raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if matches!(scheme.as_str(), "vmess" | "ssr") {
+        return None;
+    }
+
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let tail = &rest[authority_end..];
+    if authority.is_empty() {
+        return None;
+    }
+
+    let (had_userinfo, host_port_owned) = if let Some((_userinfo, hp)) = authority.rsplit_once('@')
+    {
+        (true, hp.to_owned())
+    } else if scheme == "ss" {
+        let decoded = decode_base64_utf8(authority)?;
+        let (_method_pass, hp) = decoded.rsplit_once('@')?;
+        (true, hp.to_owned())
+    } else {
+        (false, authority.to_owned())
+    };
+
+    if host_port_owned.is_empty() {
+        return None;
+    }
+
+    let (tail_no_frag, raw_fragment) = match tail.split_once('#') {
+        Some((before, frag)) => (before, Some(frag.to_owned())),
+        None => (tail, None),
+    };
+    let (raw_path, raw_query) = match tail_no_frag.split_once('?') {
+        Some((path_part, query_part)) => (path_part.to_owned(), Some(query_part.to_owned())),
+        None => (tail_no_frag.to_owned(), None),
+    };
+
+    let sanitized_url = format!("{scheme}://{host_port_owned}{raw_path}");
+    let parsed = url::Url::parse(&sanitized_url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let effective_port = parsed.port_or_known_default()?;
+    let explicit_port = parsed.port();
+
+    Some(ParsedProxyUriParts {
+        scheme,
+        had_userinfo,
+        host,
+        explicit_port,
+        effective_port,
+        path: raw_path,
+        query: raw_query,
+        fragment: raw_fragment,
+    })
+}
+
+fn decode_base64_utf8(encoded: &str) -> Option<String> {
+    let cleaned = encoded.trim();
+    for bytes in [
+        STANDARD.decode(cleaned),
+        STANDARD_NO_PAD.decode(cleaned),
+        URL_SAFE.decode(cleaned),
+        URL_SAFE_NO_PAD.decode(cleaned),
+    ] {
+        if let Ok(decoded) = bytes
+            && let Ok(text) = String::from_utf8(decoded)
+        {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn is_safe_proxy_uri_query_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "type"
+            | "security"
+            | "flow"
+            | "sni"
+            | "servername"
+            | "fp"
+            | "fingerprint"
+            | "alpn"
+            | "host"
+            | "servicename"
+            | "mode"
+            | "allowinsecure"
+            | "insecure"
+            | "udp"
+            | "obfs"
+            | "upmbps"
+            | "downmbps"
+            | "congestion_control"
+            | "udp_relay_mode"
+            | "network"
+    )
+}
+
+fn is_sensitive_fragment(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("key")
+        || lower.contains("pass")
+        || lower.contains("auth")
+}
+
+fn extract_proxy_uri_destination(raw: &str) -> Option<ProxyUriDestination> {
+    let parts = parse_proxy_uri_parts(raw)?;
+    Some(ProxyUriDestination {
+        scheme: parts.scheme,
+        host: parts.host,
+        port: parts.effective_port,
+    })
+}
+
+fn strip_uri_fragment(uri: &str) -> &str {
+    uri.split_once('#').map_or(uri, |(before, _)| before)
+}
+
+fn restore_proxy_uri_placeholder(
+    step_id: &str,
+    orig_uri: &str,
+    cand_uri: &mut String,
+) -> Result<(), AppError> {
+    let orig_redacted = redact_proxy_uri_for_mcp(orig_uri);
+    let orig_dest = extract_proxy_uri_destination(orig_uri);
+    let cand_dest = extract_proxy_uri_destination(cand_uri);
+
+    if cand_uri.as_str() == orig_redacted && (orig_dest.is_none() || orig_dest == cand_dest) {
+        *cand_uri = orig_uri.to_owned();
+        return Ok(());
+    }
+
+    if orig_dest.is_some()
+        && orig_dest == cand_dest
+        && strip_uri_fragment(cand_uri) == strip_uri_fragment(&orig_redacted)
+    {
+        let cand_fragment = cand_uri.split_once('#').map(|(_, frag)| frag);
+        if cand_fragment.is_some_and(is_redacted_placeholder_str) {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                format!(
+                    "proxy-node step '{step_id}' target.uri contains an unresolved redaction placeholder in fragment"
+                ),
+            ));
+        }
+        let orig_base = strip_uri_fragment(orig_uri);
+        *cand_uri = match cand_fragment {
+            Some(frag) if !frag.is_empty() => format!("{orig_base}#{frag}"),
+            _ => orig_base.to_owned(),
+        };
+        return Ok(());
+    }
+
+    Err(AppError::new(
+        ErrorCode::ValidationFailed,
+        format!(
+            "proxy-node step '{step_id}' cannot restore redacted credentials because target.uri destination or parameters do not match the existing step"
+        ),
+    ))
+}
+
+fn normalized_proxy_destination(map: &serde_yaml::Mapping) -> Option<(String, String, u64)> {
+    let proxy_type = mapping_str_field(map, "type")?.trim().to_ascii_lowercase();
+    let server = mapping_str_field(map, "server")?
+        .trim()
+        .to_ascii_lowercase();
+    let port_val = map
+        .get(serde_yaml::Value::String("port".into()))
+        .map(unwrap_yaml_tagged)?;
+    let port = port_val
+        .as_u64()
+        .or_else(|| port_val.as_str().and_then(|s| s.trim().parse::<u64>().ok()))?;
+    if proxy_type.is_empty() || server.is_empty() || !(1..=65535).contains(&port) {
+        return None;
+    }
+    Some((proxy_type, server, port))
+}
+
+fn is_safe_top_level_proxy_metadata_key(key: &str) -> bool {
+    matches!(
+        key,
+        "name" | "udp" | "tfo" | "mptcp" | "ip-version" | "client-fingerprint"
+    )
+}
+
+fn is_endpoint_or_url_key(key: &str) -> bool {
+    let compact: String = key
+        .bytes()
+        .filter(|byte| !matches!(byte, b'-' | b'_' | b' '))
+        .map(|byte| byte.to_ascii_lowercase() as char)
+        .collect();
+    compact == "url"
+        || compact == "urls"
+        || compact.ends_with("url")
+        || compact.ends_with("urls")
+        || compact.contains("host")
+        || compact.contains("server")
+        || compact.contains("endpoint")
+        || compact.contains("address")
+        || compact.contains("addr")
+        || compact == "sni"
+        || compact == "ip"
+        || compact == "ipv6"
+        || compact == "port"
+        || compact == "ports"
+        || compact == "mport"
+        || compact == "path"
+        || compact == "headers"
+        || compact == "header"
+        || compact.ends_with("headers")
+}
+
+fn validate_nested_proxy_binding(
+    key_name: &str,
+    path: &str,
+    orig_val: &serde_yaml::Value,
+    redacted_val: &serde_yaml::Value,
+    cand_val: &serde_yaml::Value,
+    context: &str,
+) -> Result<(), AppError> {
+    let orig_u = unwrap_yaml_tagged(orig_val);
+    let redacted_u = unwrap_yaml_tagged(redacted_val);
+    let cand_u = unwrap_yaml_tagged(cand_val);
+
+    if cand_u == orig_u || cand_u == redacted_u {
+        return Ok(());
+    }
+    if is_redacted_placeholder_value(redacted_u) {
+        if is_redacted_placeholder_value(cand_u) {
+            return Ok(());
+        }
+        if !yaml_value_contains_redacted_placeholder(cand_u) && !is_endpoint_or_url_key(key_name) {
+            return Ok(());
+        }
+    }
+
+    match (orig_u, redacted_u, cand_u) {
+        (
+            serde_yaml::Value::Mapping(orig_map),
+            serde_yaml::Value::Mapping(redacted_map),
+            serde_yaml::Value::Mapping(cand_map),
+        ) => {
+            if orig_map.len() != cand_map.len() {
+                return Err(AppError::new(
+                    ErrorCode::ValidationFailed,
+                    format!(
+                        "{context} cannot restore redacted credentials because nested connection mapping '{path}' added or removed fields"
+                    ),
+                ));
+            }
+            for (child_key, orig_child) in orig_map {
+                let child_key_str = yaml_key_as_str(child_key).unwrap_or("<key>");
+                let child_path = format!("{path}.{child_key_str}");
+                let Some(cand_child) = cand_map.get(child_key) else {
+                    return Err(AppError::new(
+                        ErrorCode::ValidationFailed,
+                        format!(
+                            "{context} cannot restore redacted credentials because nested connection field '{child_path}' was removed"
+                        ),
+                    ));
+                };
+                let redacted_child = redacted_map.get(child_key).unwrap_or(orig_child);
+                validate_nested_proxy_binding(
+                    child_key_str,
+                    &child_path,
+                    orig_child,
+                    redacted_child,
+                    cand_child,
+                    context,
+                )?;
+            }
+            Ok(())
+        }
+        (
+            serde_yaml::Value::Sequence(orig_seq),
+            serde_yaml::Value::Sequence(redacted_seq),
+            serde_yaml::Value::Sequence(cand_seq),
+        ) => {
+            if orig_seq.len() != cand_seq.len() {
+                return Err(AppError::new(
+                    ErrorCode::ValidationFailed,
+                    format!(
+                        "{context} cannot restore redacted credentials because nested connection list '{path}' changed length"
+                    ),
+                ));
+            }
+            for (idx, (orig_item, cand_item)) in orig_seq.iter().zip(cand_seq.iter()).enumerate() {
+                let redacted_item = redacted_seq.get(idx).unwrap_or(orig_item);
+                let item_path = format!("{path}[{idx}]");
+                validate_nested_proxy_binding(
+                    key_name,
+                    &item_path,
+                    orig_item,
+                    redacted_item,
+                    cand_item,
+                    context,
+                )?;
+            }
+            Ok(())
+        }
+        _ => Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!(
+                "{context} cannot restore redacted credentials because endpoint/connection field '{path}' changed"
+            ),
+        )),
+    }
+}
+
+/// Fail-closed verification that a proxy mapping carrying `[REDACTED]` /
+/// `[REDACTED_URL]` placeholders has NOT altered its destination `(type, server, port)`
+/// or any non-redacted endpoint/connection/transport field (including nested
+/// `realm-opts`, `ws-opts`, `grpc-opts`, `h2-opts`, `http-opts`, `sni`, `servername`,
+/// etc.). Only safe top-level metadata (`name`, `udp`, `tfo`, `mptcp`, `ip-version`,
+/// `client-fingerprint`) or explicit non-URL credential replacement may differ.
+pub(crate) fn validate_proxy_placeholder_restore_binding(
+    original: &serde_yaml::Value,
+    candidate: &serde_yaml::Value,
+    context: &str,
+) -> Result<(), AppError> {
+    let Some(orig_map) = unwrap_yaml_tagged(original).as_mapping() else {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!("{context} cannot restore redacted credentials from non-mapping proxy"),
+        ));
+    };
+    let Some(cand_map) = unwrap_yaml_tagged(candidate).as_mapping() else {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!("{context} cannot restore redacted credentials into non-mapping proxy"),
+        ));
+    };
+    let orig_dest = normalized_proxy_destination(orig_map);
+    let cand_dest = normalized_proxy_destination(cand_map);
+    if orig_dest.is_none() || orig_dest != cand_dest {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!(
+                "{context} cannot restore redacted credentials because proxy destination (type, server, port) changed or is invalid"
+            ),
+        ));
+    }
+
+    let redacted_orig = redact_yaml_value(original);
+    let redacted_map = redacted_orig.as_mapping();
+
+    for (key, cand_val) in cand_map {
+        let Some(key_str) = yaml_key_as_str(key) else {
+            if orig_map.get(key) != Some(cand_val) {
+                return Err(AppError::new(
+                    ErrorCode::ValidationFailed,
+                    format!(
+                        "{context} cannot restore redacted credentials because non-string proxy key changed"
+                    ),
+                ));
+            }
+            continue;
+        };
+        if matches!(key_str, "type" | "server" | "port") {
+            continue;
+        }
+        if is_safe_top_level_proxy_metadata_key(key_str) {
+            if yaml_value_contains_redacted_placeholder(cand_val) {
+                return Err(AppError::new(
+                    ErrorCode::ValidationFailed,
+                    format!(
+                        "{context} contains unresolved redaction placeholder in metadata field '{key_str}'"
+                    ),
+                ));
+            }
+            continue;
+        }
+        let Some(orig_val) = orig_map.get(key) else {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                format!(
+                    "{context} cannot restore redacted credentials because new connection field '{key_str}' was added while keeping redacted placeholders"
+                ),
+            ));
+        };
+        let redacted_val = redacted_map.and_then(|m| m.get(key)).unwrap_or(orig_val);
+        validate_nested_proxy_binding(key_str, key_str, orig_val, redacted_val, cand_val, context)?;
+    }
+
+    for key in orig_map.keys() {
+        let Some(key_str) = yaml_key_as_str(key) else {
+            if !cand_map.contains_key(key) {
+                return Err(AppError::new(
+                    ErrorCode::ValidationFailed,
+                    format!(
+                        "{context} cannot restore redacted credentials because a proxy key was removed"
+                    ),
+                ));
+            }
+            continue;
+        };
+        if matches!(key_str, "type" | "server" | "port")
+            || is_safe_top_level_proxy_metadata_key(key_str)
+        {
+            continue;
+        }
+        if !cand_map.contains_key(key) {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                format!(
+                    "{context} cannot restore redacted credentials because connection field '{key_str}' was removed while keeping redacted placeholders"
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn yaml_value_contains_redacted_placeholder(value: &serde_yaml::Value) -> bool {
+    match value {
+        serde_yaml::Value::String(text) => is_redacted_placeholder_str(text),
+        serde_yaml::Value::Mapping(map) => map.iter().any(|(k, v)| {
+            yaml_value_contains_redacted_placeholder(k)
+                || yaml_value_contains_redacted_placeholder(v)
+        }),
+        serde_yaml::Value::Sequence(items) => {
+            items.iter().any(yaml_value_contains_redacted_placeholder)
+        }
+        serde_yaml::Value::Tagged(tagged) => {
+            yaml_value_contains_redacted_placeholder(&tagged.value)
+        }
+        _ => false,
+    }
+}
+
+fn is_restricted_inline_proxy_key(key: &str, value: &serde_yaml::Value) -> bool {
+    if RESERVED_PIPELINE_KEYS.contains(&key) || DANGEROUS_AGENT_INBOUND_CONTROL_KEYS.contains(&key)
+    {
+        return true;
+    }
+    if PROTECTED_AGENT_NETWORK_KEYS.contains(&key) {
+        if key == "port" {
+            return false;
+        }
+        if key == "tls" {
+            return !value.is_bool();
+        }
+        return true;
+    }
+    false
+}
+
+fn collect_restricted_inline_proxy_entries(config: &PipelineConfig) -> RestrictedRawYamlMap {
+    let mut restricted_by_step = BTreeMap::new();
+    for step in &config.steps {
+        let PipelineOp::ProxyNode(ProxyNodeOp {
+            target: ProxyNodeTarget::Inline(map),
+            ..
+        }) = &step.op
+        else {
+            continue;
+        };
+        let mut restricted_keys = BTreeMap::new();
+        for (raw_key, val) in map {
+            let Some(key) = raw_key.as_str() else {
+                continue;
+            };
+            if is_restricted_inline_proxy_key(key, val) {
+                restricted_keys.insert(key.to_owned(), val.clone());
+            }
+        }
+        if !restricted_keys.is_empty() {
+            restricted_by_step.insert(step.id.clone(), (step.enabled, restricted_keys));
+        }
+    }
+    restricted_by_step
+}
+
 fn collect_protected_step_positions<'a>(
     config: &'a PipelineConfig,
-    restricted: &RestrictedRawYamlMap,
+    restricted_raw: &RestrictedRawYamlMap,
+    restricted_inline: &RestrictedRawYamlMap,
 ) -> Vec<(usize, &'a str)> {
     config
         .steps
         .iter()
         .enumerate()
         .filter_map(|(idx, step)| {
-            let is_protected =
-                matches!(step.op, PipelineOp::Js(_)) || restricted.contains_key(&step.id);
+            let is_protected = matches!(step.op, PipelineOp::Js(_))
+                || restricted_raw.contains_key(&step.id)
+                || restricted_inline.contains_key(&step.id);
             is_protected.then_some((idx, step.id.as_str()))
         })
         .collect()
@@ -603,10 +1315,10 @@ fn mapping_seq_item_key(map: &serde_yaml::Mapping) -> Option<SeqItemKey> {
 fn restore_redacted_yaml_value(
     original: &serde_yaml::Value,
     candidate: &mut serde_yaml::Value,
-) -> usize {
+) -> Result<usize, AppError> {
     if is_redacted_placeholder_value(candidate) {
         *candidate = original.clone();
-        return 1;
+        return Ok(1);
     }
     let original_unwrapped = unwrap_yaml_tagged(original);
     match (original_unwrapped, candidate) {
@@ -623,10 +1335,10 @@ fn restore_redacted_yaml_value(
                     *cand_val = orig_val.clone();
                     restored += 1;
                 } else {
-                    restored += restore_redacted_yaml_value(orig_val, cand_val);
+                    restored += restore_redacted_yaml_value(orig_val, cand_val)?;
                 }
             }
-            restored
+            Ok(restored)
         }
         (serde_yaml::Value::Sequence(orig_seq), serde_yaml::Value::Sequence(cand_seq)) => {
             // `None` marks an ambiguous duplicate identity in `orig_seq`, which must fail closed.
@@ -651,18 +1363,34 @@ fn restore_redacted_yaml_value(
             }
             let mut restored = 0;
             for cand_item in cand_seq.iter_mut() {
-                let matched_orig = unwrap_yaml_tagged(cand_item)
+                let seq_key = unwrap_yaml_tagged(cand_item)
                     .as_mapping()
-                    .and_then(mapping_seq_item_key)
-                    .filter(|key| cand_counts.get(key).copied().unwrap_or(0) == 1)
-                    .and_then(|key| orig_by_key.get(&key).copied().flatten());
+                    .and_then(mapping_seq_item_key);
+                let matched_orig = seq_key
+                    .as_ref()
+                    .filter(|key| cand_counts.get(*key).copied().unwrap_or(0) == 1)
+                    .and_then(|key| orig_by_key.get(key).copied().flatten());
                 if let Some(orig_item) = matched_orig {
-                    restored += restore_redacted_yaml_value(orig_item, cand_item);
+                    if yaml_value_contains_redacted_placeholder(cand_item)
+                        && seq_key.as_ref().is_some_and(|key| {
+                            matches!(
+                                key,
+                                SeqItemKey::ProxyIdentity { .. } | SeqItemKey::ServerPort { .. }
+                            )
+                        })
+                    {
+                        validate_proxy_placeholder_restore_binding(
+                            orig_item,
+                            cand_item,
+                            "raw-yaml proxy entry",
+                        )?;
+                    }
+                    restored += restore_redacted_yaml_value(orig_item, cand_item)?;
                 }
             }
-            restored
+            Ok(restored)
         }
-        _ => 0,
+        _ => Ok(0),
     }
 }
 

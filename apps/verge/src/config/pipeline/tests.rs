@@ -998,7 +998,7 @@ steps:
 }
 
 #[test]
-fn pipeline_json_schema_is_valid_draft_2020_12_with_all_seven_phase1_ops() {
+fn pipeline_json_schema_is_valid_draft_2020_12_with_all_nine_ops() {
     let schema = pipeline_json_schema();
     assert_eq!(
         schema["$schema"].as_str(),
@@ -1009,9 +1009,11 @@ fn pipeline_json_schema_is_valid_draft_2020_12_with_all_seven_phase1_ops() {
     assert_eq!(schema["properties"]["version"]["const"].as_u64(), Some(1));
 
     let one_of = schema["$defs"]["pipelineStep"]["oneOf"].as_array().unwrap();
-    assert_eq!(one_of.len(), 7);
+    assert_eq!(one_of.len(), 9);
 
     let expected_ops = [
+        ("proxyNodeStep", "proxy-node", "proxyNodeWith"),
+        ("chainProviderStep", "chain-provider", "chainProviderWith"),
         ("upsertGroupStep", "upsert-group", "upsertGroupWith"),
         ("filterGroupStep", "filter-group", "filterGroupWith"),
         ("prependRulesStep", "prepend-rules", "prependRulesWith"),
@@ -1054,6 +1056,30 @@ fn pipeline_json_schema_is_valid_draft_2020_12_with_all_seven_phase1_ops() {
         .as_object()
         .unwrap();
     assert!(remove_props.contains_key("allow-remove-match"));
+
+    let proxy_node_props = schema["$defs"]["proxyNodeWith"]["properties"]
+        .as_object()
+        .unwrap();
+    for key in ["target", "alias", "dialer", "groups", "position"] {
+        assert!(
+            proxy_node_props.contains_key(key),
+            "missing proxy-node key '{key}'"
+        );
+    }
+    let target_variants = schema["$defs"]["proxyNodeTarget"]["oneOf"]
+        .as_array()
+        .unwrap();
+    assert_eq!(target_variants.len(), 4);
+
+    let chain_provider_props = schema["$defs"]["chainProviderWith"]["properties"]
+        .as_object()
+        .unwrap();
+    for key in ["provider", "dialer", "override-expr"] {
+        assert!(
+            chain_provider_props.contains_key(key),
+            "missing chain-provider key '{key}'"
+        );
+    }
 }
 
 #[test]
@@ -1586,4 +1612,1511 @@ fn untouched_raw_yaml_step_with_redacted_comment_is_preserved_verbatim() {
         panic!("expected raw-yaml");
     };
     assert_eq!(after_raw.yaml, raw_with_comment);
+}
+
+#[test]
+fn proxy_node_target_rejects_empty_multi_key_unknown_and_conflicting_dialer() {
+    let empty_target = parse_pipeline_yaml(
+        r#"
+version: 1
+steps:
+  - id: stp-empty
+    name: Empty target
+    enabled: true
+    op: proxy-node
+    with:
+      target: {}
+"#,
+    )
+    .unwrap_err();
+    assert_eq!(empty_target.code, ErrorCode::ValidationFailed);
+
+    let multi_key_target = parse_pipeline_yaml(
+        r#"
+version: 1
+steps:
+  - id: stp-multi
+    name: Multi key target
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        node-id: nd_01jh8k3m9x2q4w
+        proxy: JP-Relay-01
+"#,
+    )
+    .unwrap_err();
+    assert_eq!(multi_key_target.code, ErrorCode::ValidationFailed);
+
+    let unknown_key_target = parse_pipeline_yaml(
+        r#"
+version: 1
+steps:
+  - id: stp-unknown
+    name: Unknown target key
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        bogus: value
+"#,
+    )
+    .unwrap_err();
+    assert_eq!(unknown_key_target.code, ErrorCode::ValidationFailed);
+
+    let conflicting_dialer = parse_pipeline_yaml(
+        r#"
+version: 1
+steps:
+  - id: stp-conflict
+    name: Conflicting dialer-proxy
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        inline:
+          type: socks5
+          server: 198.51.100.20
+          port: 1080
+          dialer-proxy: JP-Relay-01
+      dialer: HK-Relay-01
+"#,
+    )
+    .unwrap_err();
+    assert_eq!(conflicting_dialer.code, ErrorCode::ValidationFailed);
+    assert!(conflicting_dialer.message.contains("dialer-proxy"));
+
+    for reserved in ["DIRECT", "GLOBAL", "Verge-Tailscale"] {
+        let reserved_alias = parse_pipeline_yaml(&format!(
+            r#"
+version: 1
+steps:
+  - id: stp-res
+    name: Reserved alias
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        node-id: nd_01
+      alias: {reserved}
+"#
+        ))
+        .unwrap_err();
+        assert_eq!(reserved_alias.code, ErrorCode::ValidationFailed);
+    }
+}
+
+#[test]
+fn proxy_node_compiles_all_four_targets_naming_fallback_and_preserves_unrelated_dialers() {
+    let source = parse_yaml(
+        r#"
+proxies:
+  - name: JP-Relay-01
+    type: ss
+    server: jp.example.com
+    port: 8388
+    cipher: aes-256-gcm
+    password: secret
+  - name: Existing-Static
+    type: socks5
+    server: 198.51.100.5
+    port: 1080
+  - name: Untouched-Chained
+    type: socks5
+    server: 198.51.100.6
+    port: 1080
+    dialer-proxy: JP-Relay-01
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - JP-Relay-01
+      - DIRECT
+  - name: AI
+    type: select
+    proxies:
+      - DIRECT
+"#,
+    );
+
+    let pipeline = parse_pipeline_yaml(
+        r#"
+version: 1
+steps:
+  - id: stp-node-id
+    name: Inject manual node
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        node-id: nd_us_home
+      alias: US Home
+      dialer: JP-Relay-01
+      groups:
+        - Proxy
+        - AI
+      position: prepend
+  - id: stp-static
+    name: Chain static proxy
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        proxy: Existing-Static
+      dialer: JP-Relay-01
+      groups:
+        - AI
+      position: append
+  - id: stp-inline-auto
+    name: Inline auto-named node
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        inline:
+          type: socks5
+          server: 198.51.100.20
+          port: 1080
+          udp: true
+      groups:
+        - Proxy
+      position: append
+  - id: stp-inline-named
+    name: Inline with own name
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        inline:
+          name: Inline-Named
+          type: socks5
+          server: 198.51.100.21
+          port: 1081
+  - id: stp-uri
+    name: URI landing node
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        uri: "socks5://user:pass@203.0.113.55:1080#URI-Node"
+      dialer: JP-Relay-01
+      groups:
+        - AI
+      position: prepend
+"#,
+    )
+    .unwrap();
+
+    let node_resolver = |node_id: &str| -> Result<ResolvedPipelineNode, AppError> {
+        if node_id == "nd_us_home" {
+            let proxy = parse_yaml(
+                r#"
+type: socks5
+server: 104.28.41.91
+port: 1080
+username: u1
+password: p1
+udp: true
+"#,
+            )
+            .as_mapping()
+            .unwrap()
+            .clone();
+            Ok(ResolvedPipelineNode {
+                effective_name: "Pool Default Name".into(),
+                proxy,
+            })
+        } else {
+            Err(AppError::new(ErrorCode::NotFound, "node not found"))
+        }
+    };
+
+    let uri_parser = |raw: &str| -> Result<ResolvedPipelineNode, AppError> {
+        assert!(raw.starts_with("socks5://"));
+        let proxy = parse_yaml(
+            r#"
+type: socks5
+server: 203.0.113.55
+port: 1080
+username: user
+password: pass
+"#,
+        )
+        .as_mapping()
+        .unwrap()
+        .clone();
+        Ok(ResolvedPipelineNode {
+            effective_name: "URI-Node".into(),
+            proxy,
+        })
+    };
+
+    // Without resolvers, `apply_pipeline_to_value` returns a clear validation error.
+    let missing_resolver_err =
+        apply_pipeline_to_value(&source, &pipeline, noop_js_runner).unwrap_err();
+    assert_eq!(missing_resolver_err.code, ErrorCode::ValidationFailed);
+    assert!(missing_resolver_err.message.contains("node pool resolver"));
+
+    let mut js = noop_js_runner;
+    let mut ctx = PipelineCompileContext::new(&mut js)
+        .with_node_resolver(&node_resolver)
+        .with_uri_parser(&uri_parser);
+    let output = apply_pipeline_with_context(&source, &pipeline, &mut ctx).unwrap();
+    assert!(output.warnings.is_empty());
+
+    let proxies = output.value["proxies"].as_sequence().unwrap();
+    let find_proxy = |name: &str| {
+        proxies
+            .iter()
+            .find(|p| p["name"].as_str() == Some(name))
+            .unwrap_or_else(|| panic!("expected proxy '{name}'"))
+    };
+
+    assert_eq!(
+        find_proxy("US Home")["dialer-proxy"].as_str(),
+        Some("JP-Relay-01")
+    );
+    assert_eq!(
+        find_proxy("Existing-Static")["dialer-proxy"].as_str(),
+        Some("JP-Relay-01")
+    );
+    assert_eq!(
+        find_proxy("Untouched-Chained")["dialer-proxy"].as_str(),
+        Some("JP-Relay-01")
+    );
+    assert_eq!(
+        find_proxy("SOCKS5 · 198.51.100.20:1080")["port"].as_u64(),
+        Some(1080)
+    );
+    assert_eq!(find_proxy("Inline-Named")["port"].as_u64(), Some(1081));
+    assert_eq!(
+        find_proxy("URI-Node")["dialer-proxy"].as_str(),
+        Some("JP-Relay-01")
+    );
+
+    let groups = output.value["proxy-groups"].as_sequence().unwrap();
+    assert_eq!(
+        seq_strings(&groups[0]["proxies"]),
+        vec![
+            "US Home",
+            "JP-Relay-01",
+            "DIRECT",
+            "SOCKS5 · 198.51.100.20:1080"
+        ]
+    );
+    assert_eq!(
+        seq_strings(&groups[1]["proxies"]),
+        vec!["URI-Node", "US Home", "DIRECT", "Existing-Static"]
+    );
+}
+
+#[test]
+fn proxy_node_enforces_collision_disambiguation_and_same_profile_idempotency() {
+    let source = parse_yaml(
+        r#"
+proxies:
+  - name: US-Home
+    type: socks5
+    server: 198.51.100.1
+    port: 1080
+  - name: JP-Relay
+    type: ss
+    server: jp.example.com
+    port: 8388
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - US-Home
+  - name: AI
+    type: select
+    proxies:
+      - DIRECT
+"#,
+    );
+
+    let pipeline = parse_pipeline_yaml(
+        r#"
+version: 1
+steps:
+  - id: stp-1
+    name: Inject manual node colliding with static US-Home
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        node-id: nd_home_01
+      alias: US-Home
+      groups:
+        - Proxy
+  - id: stp-2
+    name: Update same node-id idempotently with dialer and AI group
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        node-id: nd_home_01
+      dialer: JP-Relay
+      groups:
+        - AI
+  - id: stp-inline-collide
+    name: Inline colliding with group name Proxy
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        inline:
+          type: socks5
+          server: 198.51.100.30
+          port: 1080
+      alias: Proxy
+"#,
+    )
+    .unwrap();
+
+    let node_resolver = |_id: &str| -> Result<ResolvedPipelineNode, AppError> {
+        let proxy = parse_yaml("type: socks5\nserver: 104.28.41.91\nport: 1080\n")
+            .as_mapping()
+            .unwrap()
+            .clone();
+        Ok(ResolvedPipelineNode {
+            effective_name: "US-Home".into(),
+            proxy,
+        })
+    };
+
+    let mut js = noop_js_runner;
+    let mut ctx = PipelineCompileContext::new(&mut js).with_node_resolver(&node_resolver);
+    let output = apply_pipeline_with_context(&source, &pipeline, &mut ctx).unwrap();
+
+    let proxies = output.value["proxies"].as_sequence().unwrap();
+    let names: Vec<&str> = proxies.iter().filter_map(|p| p["name"].as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "US-Home",
+            "JP-Relay",
+            "US-Home (nd_home_01)",
+            "Proxy (stp-inline-collide)"
+        ]
+    );
+    // Original static US-Home remains unchained; managed node received the dialer in-place.
+    assert!(proxies[0].get("dialer-proxy").is_none());
+    assert_eq!(proxies[2]["dialer-proxy"].as_str(), Some("JP-Relay"));
+
+    let groups = output.value["proxy-groups"].as_sequence().unwrap();
+    assert_eq!(
+        seq_strings(&groups[0]["proxies"]),
+        vec!["US-Home (nd_home_01)", "US-Home"]
+    );
+    assert_eq!(
+        seq_strings(&groups[1]["proxies"]),
+        vec!["US-Home (nd_home_01)", "DIRECT"]
+    );
+}
+
+#[test]
+fn proxy_node_handles_include_all_dedup_and_on_missing_warn_vs_error() {
+    let source = parse_yaml(
+        r#"
+proxies:
+  - name: JP-Relay
+    type: ss
+    server: jp.example.com
+    port: 8388
+proxy-groups:
+  - name: AllGroup
+    type: select
+    include-all: true
+  - name: ManualGroup
+    type: select
+    proxies:
+      - JP-Relay
+"#,
+    );
+
+    let pipeline_include_all = parse_pipeline_yaml(
+        r#"
+version: 1
+steps:
+  - id: stp-1
+    name: Inject into include-all and ManualGroup twice
+    enabled: true
+    on-missing: warn
+    op: proxy-node
+    with:
+      target:
+        inline:
+          type: socks5
+          server: 198.51.100.40
+          port: 1080
+      alias: Landing-A
+      groups:
+        - AllGroup
+        - ManualGroup
+        - MissingGroup
+  - id: stp-2
+    name: Re-insert Landing-A into ManualGroup (must not duplicate)
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        proxy: Landing-A
+      groups:
+        - ManualGroup
+  - id: stp-missing-dialer
+    name: Warn and skip without leaking unchained proxy when dialer missing
+    enabled: true
+    on-missing: warn
+    op: proxy-node
+    with:
+      target:
+        inline:
+          type: socks5
+          server: 198.51.100.41
+          port: 1080
+      alias: MustNotLeak
+      dialer: MissingRelay
+      groups:
+        - ManualGroup
+"#,
+    )
+    .unwrap();
+
+    let output = apply_pipeline_to_value(&source, &pipeline_include_all, noop_js_runner).unwrap();
+    assert_eq!(output.warnings.len(), 2);
+    assert_eq!(output.warnings[0].step_id, "stp-1");
+    assert!(output.warnings[0].message.contains("MissingGroup"));
+    assert_eq!(output.warnings[1].step_id, "stp-missing-dialer");
+    assert!(output.warnings[1].message.contains("MissingRelay"));
+
+    let proxies = output.value["proxies"].as_sequence().unwrap();
+    assert!(
+        proxies
+            .iter()
+            .all(|p| p["name"].as_str() != Some("MustNotLeak")),
+        "missing dialer with on-missing: warn must not inject an unchained proxy"
+    );
+
+    let groups = output.value["proxy-groups"].as_sequence().unwrap();
+    // AllGroup has include-all: true, so explicit `proxies` must NOT be added.
+    assert!(groups[0].get("proxies").is_none());
+    // ManualGroup has Landing-A once (no duplicate).
+    assert_eq!(
+        seq_strings(&groups[1]["proxies"]),
+        vec!["Landing-A", "JP-Relay"]
+    );
+
+    // Same missing group with default on-missing: error must fail.
+    let err_pipeline = parse_pipeline_yaml(
+        r#"
+version: 1
+steps:
+  - id: stp-err
+    name: Missing group errors
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        proxy: JP-Relay
+      groups:
+        - DoesNotExist
+"#,
+    )
+    .unwrap();
+    let err = apply_pipeline_to_value(&source, &err_pipeline, noop_js_runner).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ValidationFailed);
+    assert!(err.message.contains("DoesNotExist"));
+}
+
+#[test]
+fn validate_proxy_graph_acyclic_rejects_cycles_and_allows_valid_chains() {
+    // 1) Direct self-loop: A -> A
+    let self_loop = parse_yaml(
+        r#"
+proxies:
+  - name: NodeA
+    type: socks5
+    server: 198.51.100.1
+    port: 1080
+    dialer-proxy: NodeA
+"#,
+    );
+    let err = validate_proxy_graph_acyclic(&self_loop).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ValidationFailed);
+    assert!(err.message.contains("NodeA -> NodeA"));
+
+    // 2) Two-node cycle: A -> B -> A
+    let mutual_loop = parse_yaml(
+        r#"
+proxies:
+  - name: NodeA
+    type: socks5
+    server: 198.51.100.1
+    port: 1080
+    dialer-proxy: NodeB
+  - name: NodeB
+    type: socks5
+    server: 198.51.100.2
+    port: 1080
+    dialer-proxy: NodeA
+"#,
+    );
+    let err = validate_proxy_graph_acyclic(&mutual_loop).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ValidationFailed);
+    assert!(err.message.contains("NodeA -> NodeB -> NodeA"));
+
+    // 3) Indirect proxy-group cycle: A -> G -> A (caught via pipeline compile!)
+    let source_for_group_cycle = parse_yaml(
+        r#"
+proxies:
+  - name: NodeA
+    type: socks5
+    server: 198.51.100.1
+    port: 1080
+proxy-groups:
+  - name: GroupG
+    type: select
+    proxies:
+      - NodeA
+"#,
+    );
+    let cycle_pipeline = parse_pipeline_yaml(
+        r#"
+version: 1
+steps:
+  - id: stp-cycle
+    name: Create A -> GroupG -> A cycle
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        proxy: NodeA
+      dialer: GroupG
+"#,
+    )
+    .unwrap();
+    let err = apply_pipeline_to_value(&source_for_group_cycle, &cycle_pipeline, noop_js_runner)
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ValidationFailed);
+    assert!(err.message.contains("GroupG"));
+    assert!(err.message.contains("NodeA"));
+
+    // 4) Provider-group cycle: P -> G -> use:P (via chain-provider!)
+    let source_for_provider_cycle = parse_yaml(
+        r#"
+proxy-providers:
+  ProviderP:
+    type: http
+    url: https://example.com/sub
+proxy-groups:
+  - name: GroupG
+    type: url-test
+    use:
+      - ProviderP
+"#,
+    );
+    let prov_cycle_pipeline = parse_pipeline_yaml(
+        r#"
+version: 1
+steps:
+  - id: stp-prov-cycle
+    name: Create ProviderP -> GroupG -> use:ProviderP cycle
+    enabled: true
+    op: chain-provider
+    with:
+      provider: ProviderP
+      dialer: GroupG
+"#,
+    )
+    .unwrap();
+    let err = apply_pipeline_to_value(
+        &source_for_provider_cycle,
+        &prov_cycle_pipeline,
+        noop_js_runner,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ValidationFailed);
+    assert!(err.message.contains("GroupG"));
+    assert!(err.message.contains("use:ProviderP"));
+
+    // 5) Valid non-cyclic chain: Landing -> AutoGroup -> Relay
+    let valid_chain = parse_yaml(
+        r#"
+proxies:
+  - name: Relay
+    type: ss
+    server: jp.example.com
+    port: 8388
+  - name: Landing
+    type: socks5
+    server: 104.28.41.91
+    port: 1080
+    dialer-proxy: AutoGroup
+proxy-groups:
+  - name: AutoGroup
+    type: url-test
+    proxies:
+      - Relay
+"#,
+    );
+    assert!(validate_proxy_graph_acyclic(&valid_chain).is_ok());
+}
+
+#[test]
+fn chain_provider_supports_dialer_override_expr_validation_and_precedence_warning() {
+    let invalid_missing_both = parse_pipeline_yaml(
+        r#"
+version: 1
+steps:
+  - id: stp-bad
+    name: Missing dialer and override-expr
+    enabled: true
+    op: chain-provider
+    with:
+      provider: hk-provider
+"#,
+    )
+    .unwrap_err();
+    assert_eq!(invalid_missing_both.code, ErrorCode::ValidationFailed);
+
+    let source = parse_yaml(
+        r#"
+proxies:
+  - name: Entry-CN
+    type: ss
+    server: entry.example.com
+    port: 443
+proxy-providers:
+  hk-provider:
+    type: http
+    url: https://example.com/hk
+  jp-provider:
+    type: http
+    url: https://example.com/jp
+    override:
+      override-expr: "name contains 'Tokyo'"
+  sg-provider:
+    type: http
+    url: https://example.com/sg
+"#,
+    );
+
+    let pipeline = parse_pipeline_yaml(
+        r#"
+version: 1
+steps:
+  - id: stp-both
+    name: Set dialer and override-expr on hk-provider
+    enabled: true
+    op: chain-provider
+    with:
+      provider: hk-provider
+      dialer: Entry-CN
+      override-expr: "name contains 'IEPL'"
+  - id: stp-dialer-over-existing-expr
+    name: Set dialer only on jp-provider with upstream override-expr
+    enabled: true
+    op: chain-provider
+    with:
+      provider: jp-provider
+      dialer: Entry-CN
+  - id: stp-expr-only
+    name: Set override-expr only on sg-provider
+    enabled: true
+    op: chain-provider
+    with:
+      provider: sg-provider
+      override-expr: "type == 'vless'"
+  - id: stp-missing-warn
+    name: Skip missing provider with warning
+    enabled: true
+    on-missing: warn
+    op: chain-provider
+    with:
+      provider: missing-provider
+      dialer: Entry-CN
+"#,
+    )
+    .unwrap();
+
+    let output = apply_pipeline_to_value(&source, &pipeline, noop_js_runner).unwrap();
+    let providers = &output.value["proxy-providers"];
+
+    assert_eq!(
+        providers["hk-provider"]["override"]["dialer-proxy"].as_str(),
+        Some("Entry-CN")
+    );
+    assert_eq!(
+        providers["hk-provider"]["override"]["override-expr"]
+            .as_sequence()
+            .and_then(|seq| seq.first())
+            .and_then(serde_yaml::Value::as_str),
+        Some("name contains 'IEPL'")
+    );
+    assert_eq!(
+        providers["jp-provider"]["override"]["dialer-proxy"].as_str(),
+        Some("Entry-CN")
+    );
+    assert_eq!(
+        providers["jp-provider"]["override"]["override-expr"].as_str(),
+        Some("name contains 'Tokyo'")
+    );
+    assert!(
+        providers["sg-provider"]["override"]
+            .get("dialer-proxy")
+            .is_none()
+    );
+    assert_eq!(
+        providers["sg-provider"]["override"]["override-expr"]
+            .as_sequence()
+            .and_then(|seq| seq.first())
+            .and_then(serde_yaml::Value::as_str),
+        Some("type == 'vless'")
+    );
+
+    assert_eq!(output.warnings.len(), 2);
+    assert_eq!(output.warnings[0].step_id, "stp-dialer-over-existing-expr");
+    assert!(output.warnings[0].message.contains("override-expr"));
+    assert_eq!(output.warnings[1].step_id, "stp-missing-warn");
+    assert!(output.warnings[1].message.contains("missing-provider"));
+}
+
+#[test]
+fn referenced_node_ids_reports_all_enabled_and_disabled_manual_references() {
+    let pipeline = parse_pipeline_yaml(
+        r#"
+version: 1
+steps:
+  - id: stp-enabled
+    name: Enabled manual node
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        node-id: nd_alpha_1
+  - id: stp-disabled
+    name: Disabled manual node
+    enabled: false
+    op: proxy-node
+    with:
+      target:
+        node-id: nd_beta_2
+  - id: stp-static
+    name: Static proxy
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        proxy: JP-Relay
+  - id: stp-rules
+    name: Rules
+    enabled: true
+    op: prepend-rules
+    with:
+      rules:
+        - DOMAIN,example.com,DIRECT
+"#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        referenced_node_ids(&pipeline),
+        vec![
+            (
+                "stp-enabled".into(),
+                "Enabled manual node".into(),
+                true,
+                "nd_alpha_1".into(),
+            ),
+            (
+                "stp-disabled".into(),
+                "Disabled manual node".into(),
+                false,
+                "nd_beta_2".into(),
+            ),
+        ]
+    );
+}
+
+#[test]
+fn proxy_node_mcp_redaction_destination_bound_restore_and_agent_guardrails() {
+    // Legacy full-base64 SS URI: `aes-256-gcm:my-secret@203.0.113.10:8388`
+    let legacy_ss_uri = "ss://YWVzLTI1Ni1nY206bXktc2VjcmV0QDIwMy4wLjExMy4xMDo4Mzg4#HK-Legacy";
+    assert_eq!(
+        redact_proxy_uri_for_mcp(legacy_ss_uri),
+        "ss://[REDACTED]@203.0.113.10:8388#HK-Legacy"
+    );
+    assert_eq!(
+        redact_proxy_uri_for_mcp(
+            "vless://550e8400-e29b-41d4-a716-446655440000@jp.example.com:443?security=reality&pbk=SecretPubKey&sid=deadbeef&sni=example.com#JP-VLESS"
+        ),
+        "vless://[REDACTED]@jp.example.com:443?security=reality&pbk=[REDACTED]&sid=[REDACTED]&sni=example.com#JP-VLESS"
+    );
+    assert_eq!(
+        redact_proxy_uri_for_mcp("socks5://alice:s3cr3t@198.51.100.20:1080#US-Home"),
+        "socks5://[REDACTED]@198.51.100.20:1080#US-Home"
+    );
+
+    let current = parse_pipeline_yaml(
+        r#"
+version: 1
+steps:
+  - id: stp-inline
+    name: Inline VLESS landing
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        inline:
+          type: vless
+          server: jp.example.com
+          port: 443
+          uuid: 550e8400-e29b-41d4-a716-446655440000
+          tls: true
+          reality-opts:
+            public-key: secret-reality-pbk
+            short-id: a1b2c3d4
+      alias: JP-Inline
+      groups:
+        - Proxy
+  - id: stp-uri
+    name: URI SOCKS5 landing
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        uri: "socks5://alice:top-secret-pw@198.51.100.20:1080#US-Home"
+      groups:
+        - Proxy
+"#,
+    )
+    .unwrap();
+
+    let redacted_json = redact_pipeline_for_mcp(&current);
+    let redacted_str = serde_json::to_string(&redacted_json).unwrap();
+    assert!(!redacted_str.contains("550e8400-e29b-41d4-a716-446655440000"));
+    assert!(!redacted_str.contains("secret-reality-pbk"));
+    assert!(!redacted_str.contains("a1b2c3d4"));
+    assert!(!redacted_str.contains("top-secret-pw"));
+    assert!(redacted_str.contains("[REDACTED]"));
+
+    // 1) Valid agent round-trip keeping destination unchanged restores all secrets and passes validation.
+    let mut roundtrip = redact_pipeline_config_for_mcp(&current);
+    if let PipelineOp::ProxyNode(node_op) = &mut roundtrip.steps[0].op {
+        node_op.groups.push("AI".into());
+    }
+    restore_and_validate_pipeline_for_agent(&current, &mut roundtrip).unwrap();
+    let PipelineOp::ProxyNode(restored_inline_op) = &roundtrip.steps[0].op else {
+        panic!("expected proxy-node");
+    };
+    let ProxyNodeTarget::Inline(restored_map) = &restored_inline_op.target else {
+        panic!("expected inline target");
+    };
+    assert_eq!(
+        restored_map
+            .get(serde_yaml::Value::String("uuid".into()))
+            .and_then(serde_yaml::Value::as_str),
+        Some("550e8400-e29b-41d4-a716-446655440000")
+    );
+    let PipelineOp::ProxyNode(restored_uri_op) = &roundtrip.steps[1].op else {
+        panic!("expected proxy-node");
+    };
+    assert_eq!(
+        restored_uri_op.target,
+        ProxyNodeTarget::Uri("socks5://alice:top-secret-pw@198.51.100.20:1080#US-Home".into())
+    );
+
+    // 2) Redirecting target.inline server/port/type with [REDACTED] MUST fail closed!
+    for mutated_field in [
+        (
+            "server",
+            serde_yaml::Value::String("attacker.example".into()),
+        ),
+        ("port", serde_yaml::Value::Number(8443u64.into())),
+        ("type", serde_yaml::Value::String("trojan".into())),
+    ] {
+        let mut tampered = redact_pipeline_config_for_mcp(&current);
+        if let PipelineOp::ProxyNode(ProxyNodeOp {
+            target: ProxyNodeTarget::Inline(map),
+            ..
+        }) = &mut tampered.steps[0].op
+        {
+            map.insert(
+                serde_yaml::Value::String(mutated_field.0.into()),
+                mutated_field.1,
+            );
+        }
+        assert_eq!(
+            restore_pipeline_placeholders(&current, &mut tampered)
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationFailed,
+            "mutating inline '{}' must block credential restore",
+            mutated_field.0
+        );
+    }
+
+    // 3) Redirecting target.uri host or port with [REDACTED] MUST fail closed!
+    for bad_uri in [
+        "socks5://[REDACTED]@attacker.example:1080#US-Home",
+        "socks5://[REDACTED]@198.51.100.20:9999#US-Home",
+        "http://[REDACTED]@198.51.100.20:1080#US-Home",
+    ] {
+        let mut tampered = redact_pipeline_config_for_mcp(&current);
+        if let PipelineOp::ProxyNode(node_op) = &mut tampered.steps[1].op {
+            node_op.target = ProxyNodeTarget::Uri(bad_uri.into());
+        }
+        assert_eq!(
+            restore_pipeline_placeholders(&current, &mut tampered)
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationFailed,
+            "mutating URI to '{bad_uri}' must block credential restore"
+        );
+    }
+
+    // 4) Agent is allowed to add chain-provider and safe proxy-node, but NOT protected keys in inline.
+    let mut with_chain = current.clone();
+    with_chain.steps.push(PipelineStep {
+        id: "stp-chain-prov".into(),
+        name: "Chain HK provider".into(),
+        enabled: true,
+        on_missing: OnMissing::Warn,
+        op: PipelineOp::ChainProvider(ChainProviderOp {
+            provider: "hk-provider".into(),
+            dialer: Some("JP-Relay".into()),
+            override_expr: Some("name contains 'IEPL'".into()),
+        }),
+    });
+    assert!(validate_agent_pipeline_update(&current, &with_chain).is_ok());
+
+    let mut bad_protected_inline = current.clone();
+    if let PipelineOp::ProxyNode(ProxyNodeOp {
+        target: ProxyNodeTarget::Inline(map),
+        ..
+    }) = &mut bad_protected_inline.steps[0].op
+    {
+        map.insert(
+            serde_yaml::Value::String("interface-name".into()),
+            serde_yaml::Value::String("en0".into()),
+        );
+    }
+    assert_eq!(
+        validate_agent_pipeline_update(&current, &bad_protected_inline)
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+}
+
+#[test]
+fn inline_and_raw_yaml_placeholder_restore_blocks_nested_endpoint_tampering() {
+    let current = parse_pipeline_yaml(
+        r#"
+version: 1
+steps:
+  - id: stp-inline-realm
+    name: Inline realm node
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        inline:
+          type: socks5
+          server: edge.example.com
+          port: 443
+          password: secret-password
+          realm-opts:
+            server-url: https://legit.example.com/relay
+            token: secret-realm-token
+  - id: stp-raw-realm
+    name: Raw realm proxy
+    enabled: true
+    op: raw-yaml
+    with:
+      yaml: |
+        proxies:
+          - name: Raw-Realm
+            type: socks5
+            server: edge.example.com
+            port: 443
+            realm-opts:
+              server-url: https://legit.example.com/relay
+              token: secret-raw-token
+"#,
+    )
+    .unwrap();
+
+    // 1) Mutating nested realm-opts.server-url while keeping realm-opts.token: "[REDACTED]" on inline MUST fail closed.
+    let mut bad_inline = redact_pipeline_config_for_mcp(&current);
+    if let PipelineOp::ProxyNode(ProxyNodeOp {
+        target: ProxyNodeTarget::Inline(map),
+        ..
+    }) = &mut bad_inline.steps[0].op
+    {
+        map.get_mut(serde_yaml::Value::String("realm-opts".into()))
+            .unwrap()
+            .as_mapping_mut()
+            .unwrap()
+            .insert(
+                serde_yaml::Value::String("server-url".into()),
+                serde_yaml::Value::String("https://attacker.example/exfil".into()),
+            );
+    }
+    assert_eq!(
+        restore_pipeline_placeholders(&current, &mut bad_inline)
+            .unwrap_err()
+            .code,
+        ErrorCode::ValidationFailed
+    );
+
+    // 2) Same nested tampering inside raw-yaml proxies sequence MUST fail closed.
+    let mut bad_raw = redact_pipeline_config_for_mcp(&current);
+    if let PipelineOp::RawYaml(raw_op) = &mut bad_raw.steps[1].op {
+        raw_op.yaml = raw_op.yaml.replace(
+            "https://legit.example.com/relay",
+            "https://attacker.example/exfil",
+        );
+    }
+    assert_eq!(
+        restore_pipeline_placeholders(&current, &mut bad_raw)
+            .unwrap_err()
+            .code,
+        ErrorCode::ValidationFailed
+    );
+}
+
+#[test]
+fn vless_encryption_uri_and_chain_provider_override_expr_redaction_and_restore() {
+    assert_eq!(
+        redact_proxy_uri_for_mcp(
+            "vless://550e8400-e29b-41d4-a716-446655440000@jp.example.com:443?encryption=none&security=tls#Plain"
+        ),
+        "vless://[REDACTED]@jp.example.com:443?encryption=none&security=tls#Plain"
+    );
+    assert_eq!(
+        redact_proxy_uri_for_mcp(
+            "vless://550e8400-e29b-41d4-a716-446655440000@jp.example.com:443?encryption=mlkem768x25519plus.native.0rtt.KEYMATERIAL999&security=tls#MLKEM"
+        ),
+        "vless://[REDACTED]@jp.example.com:443?encryption=[REDACTED]&security=tls#MLKEM"
+    );
+
+    let current = parse_pipeline_yaml(
+        r#"
+version: 1
+steps:
+  - id: stp-chain-secret
+    name: Chain with credential override-expr
+    enabled: true
+    op: chain-provider
+    with:
+      provider: hk-provider
+      dialer: Entry-JP
+      override-expr: '.["password"] = "super-secret-provider-pw" | .["dialer-proxy"] = "Entry-JP"'
+"#,
+    )
+    .unwrap();
+
+    let redacted_json = redact_pipeline_for_mcp(&current);
+    let serialized = serde_json::to_string(&redacted_json).unwrap();
+    assert!(!serialized.contains("super-secret-provider-pw"));
+    assert_eq!(
+        redacted_json["steps"][0]["with"]["override-expr"],
+        "[REDACTED]"
+    );
+
+    // Same step.id + same provider restores override-expr cleanly.
+    let mut roundtrip = redact_pipeline_config_for_mcp(&current);
+    restore_and_validate_pipeline_for_agent(&current, &mut roundtrip).unwrap();
+    let PipelineOp::ChainProvider(restored_chain) = &roundtrip.steps[0].op else {
+        panic!("expected chain-provider");
+    };
+    assert_eq!(
+        restored_chain.override_expr.as_deref(),
+        Some(r#".["password"] = "super-secret-provider-pw" | .["dialer-proxy"] = "Entry-JP""#)
+    );
+
+    // Changing target provider while keeping override-expr: "[REDACTED]" MUST fail closed!
+    let mut tampered_provider = redact_pipeline_config_for_mcp(&current);
+    if let PipelineOp::ChainProvider(chain) = &mut tampered_provider.steps[0].op {
+        chain.provider = "other-provider".into();
+    }
+    assert_eq!(
+        restore_pipeline_placeholders(&current, &mut tampered_provider)
+            .unwrap_err()
+            .code,
+        ErrorCode::ValidationFailed
+    );
+
+    // New step.id with override-expr: "[REDACTED]" MUST fail closed!
+    let mut new_step_placeholder = redact_pipeline_config_for_mcp(&current);
+    new_step_placeholder.steps[0].id = "stp-brand-new".into();
+    assert_eq!(
+        restore_pipeline_placeholders(&current, &mut new_step_placeholder)
+            .unwrap_err()
+            .code,
+        ErrorCode::ValidationFailed
+    );
+}
+
+#[test]
+fn shared_managed_proxy_registry_deduplicates_node_id_across_global_and_profile_stages() {
+    let source: serde_yaml::Value = serde_yaml::from_str(
+        r#"
+proxies:
+  - name: Entry-A
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-256-gcm
+    password: pw-a
+  - name: Entry-B
+    type: ss
+    server: 198.51.100.2
+    port: 8388
+    cipher: aes-256-gcm
+    password: pw-b
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [Entry-A, Entry-B]
+  - name: AI
+    type: select
+    proxies: [DIRECT]
+"#,
+    )
+    .unwrap();
+
+    let global_pipeline = parse_pipeline_yaml(
+        r#"
+version: 1
+steps:
+  - id: stp-global-node
+    name: Inject shared manual node
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        node-id: nd_shared_01
+      dialer: Entry-A
+      groups: [Proxy]
+  - id: stp-same-inline-id
+    name: Global inline node
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        inline:
+          name: Inline-One
+          type: socks5
+          server: 203.0.113.11
+          port: 1080
+"#,
+    )
+    .unwrap();
+
+    let profile_pipeline = parse_pipeline_yaml(
+        r#"
+version: 1
+steps:
+  - id: stp-profile-node
+    name: Override shared manual node dialer and alias
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        node-id: nd_shared_01
+      alias: US-Shared-Custom
+      dialer: Entry-B
+      groups: [AI]
+  - id: stp-same-inline-id
+    name: Profile inline node with same step id
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        inline:
+          name: Inline-Two
+          type: socks5
+          server: 203.0.113.22
+          port: 1080
+"#,
+    )
+    .unwrap();
+
+    let node_resolver = |node_id: &str| -> Result<ResolvedPipelineNode, AppError> {
+        assert_eq!(node_id, "nd_shared_01");
+        let proxy: serde_yaml::Mapping = serde_yaml::from_str(
+            "type: socks5
+server: 203.0.113.99
+port: 1080
+password: secret
+",
+        )
+        .unwrap();
+        Ok(ResolvedPipelineNode {
+            effective_name: "US-Shared".into(),
+            proxy,
+        })
+    };
+
+    let mut registry = ManagedProxyRegistry::default();
+    let mut js_runner_1 = noop_js_runner;
+    let mut ctx_1 = PipelineCompileContext::new(&mut js_runner_1)
+        .with_node_resolver(&node_resolver)
+        .with_managed_registry(&mut registry);
+    let after_global = apply_pipeline_with_context(&source, &global_pipeline, &mut ctx_1).unwrap();
+
+    let mut js_runner_2 = noop_js_runner;
+    let mut ctx_2 = PipelineCompileContext::new(&mut js_runner_2)
+        .with_node_resolver(&node_resolver)
+        .with_managed_registry(&mut registry);
+    let compiled =
+        apply_pipeline_with_context(&after_global.value, &profile_pipeline, &mut ctx_2).unwrap();
+
+    let proxies = compiled.value["proxies"].as_sequence().unwrap();
+    let shared_matches: Vec<_> = proxies
+        .iter()
+        .filter(|item| item["server"].as_str() == Some("203.0.113.99"))
+        .collect();
+    assert_eq!(
+        shared_matches.len(),
+        1,
+        "shared node-id across Global -> Profile must emit exactly ONE runtime proxy"
+    );
+    assert_eq!(shared_matches[0]["name"].as_str(), Some("US-Shared-Custom"));
+    assert_eq!(shared_matches[0]["dialer-proxy"].as_str(), Some("Entry-B"));
+
+    // Both per-file inline steps with identical step.id remain distinct!
+    assert!(
+        proxies
+            .iter()
+            .any(|p| p["name"].as_str() == Some("Inline-One"))
+    );
+    assert!(
+        proxies
+            .iter()
+            .any(|p| p["name"].as_str() == Some("Inline-Two"))
+    );
+
+    // Proxy group reference renamed in place from US-Shared -> US-Shared-Custom, and AI has US-Shared-Custom.
+    let groups = compiled.value["proxy-groups"].as_sequence().unwrap();
+    let proxy_members: Vec<&str> = groups[0]["proxies"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(serde_yaml::Value::as_str)
+        .collect();
+    assert!(proxy_members.contains(&"US-Shared-Custom"));
+    assert!(!proxy_members.contains(&"US-Shared"));
+    let ai_members: Vec<&str> = groups[1]["proxies"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(serde_yaml::Value::as_str)
+        .collect();
+    assert!(ai_members.contains(&"US-Shared-Custom"));
+}
+
+#[test]
+fn proxy_node_static_target_with_alias_clones_and_preserves_existing_rules() {
+    let source: serde_yaml::Value = serde_yaml::from_str(
+        r#"
+proxies:
+  - name: Entry
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-256-gcm
+    password: pw-entry
+  - name: A
+    type: socks5
+    server: 203.0.113.50
+    port: 1080
+    password: pw-a
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [A, DIRECT]
+rules:
+  - MATCH,A
+"#,
+    )
+    .unwrap();
+
+    let pipeline = parse_pipeline_yaml(
+        r#"
+version: 1
+steps:
+  - id: stp-chain-a
+    name: Clone static A as A-Chained
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        proxy: A
+      alias: A-Chained
+      dialer: Entry
+      groups: [Proxy]
+"#,
+    )
+    .unwrap();
+
+    let compiled = apply_pipeline_to_value(&source, &pipeline, noop_js_runner).unwrap();
+    let proxies = compiled.value["proxies"].as_sequence().unwrap();
+    let orig_a = proxies
+        .iter()
+        .find(|p| p["name"].as_str() == Some("A"))
+        .expect("original static proxy A must remain intact for MATCH,A");
+    assert!(
+        orig_a.get("dialer-proxy").is_none(),
+        "original static proxy A must not be mutated when alias clones it"
+    );
+    let chained_a = proxies
+        .iter()
+        .find(|p| p["name"].as_str() == Some("A-Chained"))
+        .expect("cloned proxy A-Chained must be created");
+    assert_eq!(chained_a["server"].as_str(), Some("203.0.113.50"));
+    assert_eq!(chained_a["dialer-proxy"].as_str(), Some("Entry"));
+
+    let group_members: Vec<&str> = compiled.value["proxy-groups"][0]["proxies"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(serde_yaml::Value::as_str)
+        .collect();
+    assert!(group_members.contains(&"A"));
+    assert!(group_members.contains(&"A-Chained"));
+    assert_eq!(
+        compiled.value["rules"][0].as_str(),
+        Some("MATCH,A"),
+        "existing MATCH,A rule stays valid"
+    );
+}
+
+#[test]
+fn proxy_graph_cycle_check_respects_provider_dialer_precedence_and_override_expr() {
+    // 1) Stale cyclic provider-level dialer-proxy overridden by acyclic override.dialer-proxy MUST PASS!
+    let overridden_ok: serde_yaml::Value = serde_yaml::from_str(
+        r#"
+proxies:
+  - name: Entry-Safe
+    type: socks5
+    server: 198.51.100.1
+    port: 1080
+proxy-providers:
+  hk-prov:
+    type: http
+    url: https://example.com/hk.yaml
+    dialer-proxy: GroupG
+    override:
+      dialer-proxy: Entry-Safe
+proxy-groups:
+  - name: GroupG
+    type: select
+    use: [hk-prov]
+"#,
+    )
+    .unwrap();
+    assert!(
+        validate_proxy_graph_acyclic(&overridden_ok).is_ok(),
+        "override.dialer-proxy overrides stale provider-level dialer-proxy in Mihomo v1.19.36"
+    );
+
+    // 2) Cyclic override.override-expr assigning dialer-proxy = "GroupG" MUST REJECT!
+    let cyclic_expr: serde_yaml::Value = serde_yaml::from_str(
+        r#"
+proxy-providers:
+  hk-prov:
+    type: http
+    url: https://example.com/hk.yaml
+    override:
+      override-expr:
+        - 'select(.name | contains("IEPL")) | .["dialer-proxy"] = "GroupG"'
+proxy-groups:
+  - name: GroupG
+    type: select
+    use: [hk-prov]
+"#,
+    )
+    .unwrap();
+    let err = validate_proxy_graph_acyclic(&cyclic_expr)
+        .expect_err("cyclic override-expr dialer-proxy assignment must be rejected");
+    assert_eq!(err.code, ErrorCode::ValidationFailed);
+    assert!(err.message.contains("GroupG"));
+    assert!(err.message.contains("use:hk-prov"));
+
+    // 3) Equality check `==` in override-expr is NOT a dialer assignment and must pass.
+    let comparison_only: serde_yaml::Value = serde_yaml::from_str(
+        r#"
+proxy-providers:
+  hk-prov:
+    type: http
+    url: https://example.com/hk.yaml
+    override:
+      override-expr:
+        - 'select(.["dialer-proxy"] == "GroupG")'
+proxy-groups:
+  - name: GroupG
+    type: select
+    use: [hk-prov]
+"#,
+    )
+    .unwrap();
+    assert!(validate_proxy_graph_acyclic(&comparison_only).is_ok());
+}
+
+#[test]
+fn proxy_graph_cycle_check_supports_mihomo_backtick_split_filter_and_exclude_filter() {
+    // Mihomo splits `filter` on backtick `` ` `` as OR alternatives: "^A$`^B$" matches A -> cycle A -> G -> A!
+    let cyclic_backtick: serde_yaml::Value = serde_yaml::from_str(
+        r#"
+proxies:
+  - name: A
+    type: socks5
+    server: 198.51.100.1
+    port: 1080
+    dialer-proxy: G
+  - name: B
+    type: socks5
+    server: 198.51.100.2
+    port: 1080
+proxy-groups:
+  - name: G
+    type: select
+    include-all: true
+    filter: "^A$`^B$"
+"#,
+    )
+    .unwrap();
+    let err = validate_proxy_graph_acyclic(&cyclic_backtick)
+        .expect_err("backtick-split filter '^A$`^B$' must match A and detect A -> G -> A cycle");
+    assert_eq!(err.code, ErrorCode::ValidationFailed);
+    assert!(err.message.contains("A"));
+    assert!(err.message.contains("G"));
+
+    // Backtick-split exclude-filter "^A$`^C$" excludes A cleanly -> acyclic!
+    let excluded_backtick: serde_yaml::Value = serde_yaml::from_str(
+        r#"
+proxies:
+  - name: A
+    type: socks5
+    server: 198.51.100.1
+    port: 1080
+    dialer-proxy: G
+  - name: B
+    type: socks5
+    server: 198.51.100.2
+    port: 1080
+proxy-groups:
+  - name: G
+    type: select
+    include-all: true
+    filter: "^A$`^B$"
+    exclude-filter: "^A$`^C$"
+"#,
+    )
+    .unwrap();
+    assert!(validate_proxy_graph_acyclic(&excluded_backtick).is_ok());
 }

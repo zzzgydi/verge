@@ -9,7 +9,7 @@ use std::{
     path::{Component, Path},
 };
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 
 use crate::domain::{AppError, ErrorCode, rule_identity_key};
 
@@ -21,14 +21,16 @@ pub mod schema;
 mod tests;
 
 pub use compile::{
-    PipelineCompileOutput, PipelineWarning, apply_pipeline_to_value,
-    apply_pipeline_to_value_with_root, canonical_full_rule_key, is_match_rule,
+    JsRunnerFn, ManagedProxyRegistry, NodeResolverFn, PipelineCompileContext,
+    PipelineCompileOutput, PipelineWarning, ResolvedPipelineNode, UriParserFn,
+    apply_pipeline_to_value, apply_pipeline_to_value_with_root, apply_pipeline_with_context,
+    canonical_full_rule_key, compute_auto_proxy_name, is_match_rule, validate_proxy_graph_acyclic,
 };
 pub use redact::{
     AGENT_ALLOWED_PIPELINE_KEYS, DANGEROUS_AGENT_INBOUND_CONTROL_KEYS,
     PROTECTED_AGENT_NETWORK_KEYS, RESERVED_PIPELINE_KEYS, ensure_no_dangerous_inbound_keys_mutated,
     ensure_protected_network_keys_unchanged, raw_yaml_effective_target_key,
-    redact_pipeline_config_for_mcp, redact_pipeline_for_mcp,
+    redact_pipeline_config_for_mcp, redact_pipeline_for_mcp, redact_proxy_uri_for_mcp,
     restore_and_validate_pipeline_for_agent, restore_pipeline_placeholders,
     validate_agent_pipeline_update,
 };
@@ -43,6 +45,9 @@ pub const PIPELINE_GROUP_NAME_LIMIT: usize = 128;
 pub const PIPELINE_RAW_YAML_LIMIT: usize = 256 * 1024;
 pub const PIPELINE_JS_CODE_LIMIT: usize = crate::script::SOURCE_LIMIT;
 pub const PIPELINE_JS_FILE_PATH_LIMIT: usize = 256;
+pub const PIPELINE_NODE_ID_LIMIT: usize = 128;
+pub const PIPELINE_PROXY_URI_LIMIT: usize = 4096;
+pub const PIPELINE_OVERRIDE_EXPR_LIMIT: usize = 2048;
 
 /// Reserved step ID exclusively used by Connections page Pin Route and MCP rule pinning.
 pub const PINNED_ROUTES_STEP_ID: &str = "verge-pinned-routes";
@@ -50,6 +55,19 @@ pub const PINNED_ROUTES_STEP_NAME: &str = "Pinned Routes";
 
 /// Reserved built-in proxy/policy names that cannot be used as custom proxy group names.
 const RESERVED_GROUP_NAMES: [&str; 5] = ["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"];
+
+/// Reserved built-in and system-managed proxy/policy names that managed `proxy-node`
+/// entries must never collide with or target directly.
+pub(crate) const RESERVED_PROXY_NAMES: [&str; 8] = [
+    "DIRECT",
+    "REJECT",
+    "REJECT-DROP",
+    "PASS",
+    "COMPATIBLE",
+    "GLOBAL",
+    "Verge-Tailscale",
+    "Verge-Tap",
+];
 
 /// Top-level `pipeline.yaml` v1 document (`global-pipeline.yaml` or `<profile_id>/pipeline.yaml`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -134,13 +152,27 @@ impl ProxyGroupType {
     }
 }
 
-/// Phase-1 orthogonal `kebab-case` pipeline operations.
-///
-/// Phase 2 extends this enum with `ProxyNode` (`proxy-node`) and
-/// `ChainProvider` (`chain-provider`) using the same `op` + `with` layout.
+/// Insertion position when adding an entry to a list (such as `proxy-node` `with.groups`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RulePosition {
+    #[default]
+    Prepend,
+    Append,
+}
+
+impl RulePosition {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Prepend)
+    }
+}
+
+/// Complete set of 9 orthogonal `kebab-case` `pipeline.yaml` v1 operations.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", content = "with", rename_all = "kebab-case")]
 pub enum PipelineOp {
+    ProxyNode(ProxyNodeOp),
+    ChainProvider(ChainProviderOp),
     UpsertGroup(UpsertGroupOp),
     FilterGroup(FilterGroupOp),
     PrependRules(PrependRulesOp),
@@ -153,6 +185,8 @@ pub enum PipelineOp {
 impl PipelineOp {
     pub fn kind_name(&self) -> &'static str {
         match self {
+            Self::ProxyNode(_) => "proxy-node",
+            Self::ChainProvider(_) => "chain-provider",
             Self::UpsertGroup(_) => "upsert-group",
             Self::FilterGroup(_) => "filter-group",
             Self::PrependRules(_) => "prepend-rules",
@@ -165,6 +199,8 @@ impl PipelineOp {
 
     pub fn validate(&self) -> Result<(), AppError> {
         match self {
+            Self::ProxyNode(op) => op.validate(),
+            Self::ChainProvider(op) => op.validate(),
             Self::UpsertGroup(op) => op.validate(),
             Self::FilterGroup(op) => op.validate(),
             Self::PrependRules(op) => op.validate(),
@@ -173,6 +209,185 @@ impl PipelineOp {
             Self::RawYaml(op) => op.validate(),
             Self::Js(op) => op.validate(),
         }
+    }
+}
+
+/// Mutually-exclusive 4-way target union for `op: proxy-node`.
+///
+/// Custom `Deserialize` explicitly rejects empty or multi-key `target` mappings
+/// with a clear error message mapped to `ErrorCode::ValidationFailed`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProxyNodeTarget {
+    NodeId(String),
+    Proxy(String),
+    Inline(serde_yaml::Mapping),
+    Uri(String),
+}
+
+impl Serialize for ProxyNodeTarget {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(1))?;
+        match self {
+            Self::NodeId(node_id) => map.serialize_entry("node-id", node_id)?,
+            Self::Proxy(proxy) => map.serialize_entry("proxy", proxy)?,
+            Self::Inline(inline) => map.serialize_entry("inline", inline)?,
+            Self::Uri(uri) => map.serialize_entry("uri", uri)?,
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for ProxyNodeTarget {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ProxyNodeTargetVisitor;
+
+        impl<'de> de::Visitor<'de> for ProxyNodeTargetVisitor {
+            type Value = ProxyNodeTarget;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str(
+                    "a mapping with exactly one of 'node-id', 'proxy', 'inline', or 'uri'",
+                )
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: de::MapAccess<'de>,
+            {
+                let Some(key) = map.next_key::<String>()? else {
+                    return Err(de::Error::custom(
+                        "proxy-node target must specify exactly one of 'node-id', 'proxy', 'inline', or 'uri'",
+                    ));
+                };
+                let target = match key.as_str() {
+                    "node-id" => ProxyNodeTarget::NodeId(map.next_value()?),
+                    "proxy" => ProxyNodeTarget::Proxy(map.next_value()?),
+                    "inline" => ProxyNodeTarget::Inline(map.next_value()?),
+                    "uri" => ProxyNodeTarget::Uri(map.next_value()?),
+                    other => {
+                        return Err(de::Error::custom(format!(
+                            "unknown proxy-node target key '{other}' (expected one of 'node-id', 'proxy', 'inline', or 'uri')"
+                        )));
+                    }
+                };
+                if let Some(extra_key) = map.next_key::<String>()? {
+                    return Err(de::Error::custom(format!(
+                        "proxy-node target must specify only one key, found both '{key}' and '{extra_key}'"
+                    )));
+                }
+                Ok(target)
+            }
+        }
+
+        deserializer.deserialize_map(ProxyNodeTargetVisitor)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ProxyNodeOp {
+    pub target: ProxyNodeTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialer: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "RulePosition::is_default")]
+    pub position: RulePosition,
+}
+
+impl ProxyNodeOp {
+    pub fn validate(&self) -> Result<(), AppError> {
+        match &self.target {
+            ProxyNodeTarget::NodeId(node_id) => validate_node_id(node_id)?,
+            ProxyNodeTarget::Proxy(proxy_name) => {
+                validate_non_reserved_proxy_name("proxy-node target.proxy", proxy_name)?;
+            }
+            ProxyNodeTarget::Inline(map) => {
+                validate_inline_proxy_mapping(map, self.dialer.is_some())?;
+            }
+            ProxyNodeTarget::Uri(uri) => validate_proxy_uri_shape(uri)?,
+        }
+        if let Some(alias) = &self.alias {
+            validate_non_reserved_proxy_name("proxy-node alias", alias)?;
+        }
+        if let Some(dialer) = &self.dialer {
+            validate_dialer_name("proxy-node", dialer)?;
+        }
+        for group in &self.groups {
+            validate_group_name(group)?;
+            if group.eq_ignore_ascii_case("GLOBAL") {
+                return Err(AppError::new(
+                    ErrorCode::ValidationFailed,
+                    "proxy-node groups cannot target reserved built-in group 'GLOBAL'",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ChainProviderOp {
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_expr: Option<String>,
+}
+
+impl ChainProviderOp {
+    pub fn validate(&self) -> Result<(), AppError> {
+        let trimmed_provider = self.provider.trim();
+        if trimmed_provider.is_empty()
+            || trimmed_provider != self.provider
+            || self.provider.chars().count() > PIPELINE_GROUP_NAME_LIMIT
+            || self.provider.chars().any(|ch| ch.is_control())
+        {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                "chain-provider 'provider' must be a non-empty single-line string without leading/trailing whitespace",
+            ));
+        }
+        if self.dialer.is_none() && self.override_expr.is_none() {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                format!(
+                    "chain-provider '{}' must specify at least one of 'dialer' or 'override-expr'",
+                    self.provider
+                ),
+            ));
+        }
+        if let Some(dialer) = &self.dialer {
+            validate_dialer_name("chain-provider", dialer)?;
+        }
+        if let Some(expr) = &self.override_expr
+            && (expr.trim().is_empty()
+                || expr.len() > PIPELINE_OVERRIDE_EXPR_LIMIT
+                || expr.chars().any(|ch| ch.is_control()))
+        {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                format!(
+                    "chain-provider '{}' field 'override-expr' must be a non-empty single-line expression (<= {PIPELINE_OVERRIDE_EXPR_LIMIT} bytes)",
+                    self.provider
+                ),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -802,6 +1017,28 @@ pub fn remove_pinned_rule_from_pipeline(
     Ok(true)
 }
 
+/// Return `(step_id, step_name, step_enabled, node_id)` for every `proxy-node`
+/// step referencing a manual pool node via `target.node-id` (regardless of
+/// whether the step is currently enabled or disabled).
+pub fn referenced_node_ids(config: &PipelineConfig) -> Vec<(String, String, bool, String)> {
+    config
+        .steps
+        .iter()
+        .filter_map(|step| match &step.op {
+            PipelineOp::ProxyNode(ProxyNodeOp {
+                target: ProxyNodeTarget::NodeId(node_id),
+                ..
+            }) => Some((
+                step.id.clone(),
+                step.name.clone(),
+                step.enabled,
+                node_id.clone(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
 pub fn validate_step_id(id: &str) -> Result<(), AppError> {
     let valid = !id.is_empty()
         && id.len() <= PIPELINE_STEP_ID_LIMIT
@@ -1020,6 +1257,226 @@ fn validate_raw_yaml_rule_sequence(field: &str, val: &serde_yaml::Value) -> Resu
         };
         validate_clash_rule_entry(&format!("raw-yaml.{field}"), rule_str)?;
     }
+    Ok(())
+}
+
+pub(crate) fn is_reserved_proxy_name(name: &str) -> bool {
+    RESERVED_PROXY_NAMES
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(name))
+}
+
+fn validate_node_id(node_id: &str) -> Result<(), AppError> {
+    let valid = !node_id.is_empty()
+        && node_id.len() <= PIPELINE_NODE_ID_LIMIT
+        && node_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+    if !valid {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!(
+                "proxy-node target.node-id must be 1..={PIPELINE_NODE_ID_LIMIT} ASCII characters ([A-Za-z0-9_-])"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_non_reserved_proxy_name(field: &str, name: &str) -> Result<(), AppError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed != name
+        || name.chars().count() > PIPELINE_GROUP_NAME_LIMIT
+        || name.chars().any(|ch| ch.is_control())
+    {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!(
+                "{field} must be a non-empty single-line string without leading/trailing whitespace"
+            ),
+        ));
+    }
+    if is_reserved_proxy_name(name) {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!("{field} '{name}' uses a reserved built-in or system proxy name"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_dialer_name(op_name: &str, dialer: &str) -> Result<(), AppError> {
+    let trimmed = dialer.trim();
+    if trimmed.is_empty()
+        || trimmed != dialer
+        || dialer.chars().count() > PIPELINE_GROUP_NAME_LIMIT
+        || dialer.chars().any(|ch| ch.is_control())
+    {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!(
+                "{op_name} 'dialer' must be a non-empty single-line string without leading/trailing whitespace"
+            ),
+        ));
+    }
+    if RESERVED_GROUP_NAMES
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(dialer))
+        || dialer.eq_ignore_ascii_case("GLOBAL")
+    {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!("{op_name} 'dialer' cannot reference built-in policy '{dialer}'"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_proxy_uri_shape(uri: &str) -> Result<(), AppError> {
+    let trimmed = uri.trim();
+    let before_fragment = uri.split('#').next().unwrap_or(uri);
+    if trimmed.is_empty()
+        || trimmed != uri
+        || uri.len() > PIPELINE_PROXY_URI_LIMIT
+        || uri.chars().any(|ch| ch.is_control())
+        || before_fragment.chars().any(|ch| ch.is_whitespace())
+    {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!(
+                "proxy-node target.uri must be a non-empty single-line URI without whitespace before '#' (<= {PIPELINE_PROXY_URI_LIMIT} bytes)"
+            ),
+        ));
+    }
+    let Some((scheme, rest)) = uri.split_once("://") else {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "proxy-node target.uri must include a scheme prefix (e.g. 'socks5://', 'vless://', 'ss://')",
+        ));
+    };
+    let valid_scheme = !scheme.is_empty()
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'));
+    if !valid_scheme || rest.is_empty() {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "proxy-node target.uri has an invalid scheme or empty authority",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_inline_proxy_mapping(
+    map: &serde_yaml::Mapping,
+    has_with_dialer: bool,
+) -> Result<(), AppError> {
+    if map.is_empty() {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "proxy-node target.inline must be a non-empty Mihomo proxy mapping",
+        ));
+    }
+    for raw_key in map.keys() {
+        let Some(key) = raw_key.as_str() else {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                "proxy-node target.inline keys must be strings",
+            ));
+        };
+        if key.is_empty() || key.chars().any(|ch| ch.is_control()) {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                "proxy-node target.inline keys must be non-empty single-line strings",
+            ));
+        }
+        if RESERVED_PIPELINE_KEYS.contains(&key)
+            || DANGEROUS_AGENT_INBOUND_CONTROL_KEYS.contains(&key)
+        {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                format!("proxy-node target.inline key '{key}' is reserved and not permitted"),
+            ));
+        }
+    }
+
+    let proxy_type = map
+        .get(serde_yaml::Value::String("type".into()))
+        .and_then(serde_yaml::Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if proxy_type.is_empty() || proxy_type.chars().any(|ch| ch.is_control()) {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "proxy-node target.inline requires a non-empty string 'type' field",
+        ));
+    }
+
+    let server = map
+        .get(serde_yaml::Value::String("server".into()))
+        .and_then(serde_yaml::Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if server.is_empty() || server.chars().any(|ch| ch.is_control()) {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "proxy-node target.inline requires a non-empty string 'server' field",
+        ));
+    }
+
+    let port = map
+        .get(serde_yaml::Value::String("port".into()))
+        .and_then(|val| {
+            val.as_u64()
+                .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        });
+    if !port.is_some_and(|p| (1..=65535).contains(&p)) {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "proxy-node target.inline requires a valid 'port' in 1..=65535",
+        ));
+    }
+
+    if let Some(name_val) = map.get(serde_yaml::Value::String("name".into()))
+        && !name_val.is_null()
+    {
+        let Some(name_str) = name_val.as_str() else {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                "proxy-node target.inline 'name' must be a string",
+            ));
+        };
+        if name_str.trim().is_empty()
+            || name_str.trim() != name_str
+            || name_str.chars().any(|ch| ch.is_control())
+        {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                "proxy-node target.inline 'name' must be a non-empty single-line string without leading/trailing whitespace",
+            ));
+        }
+    }
+
+    if let Some(inline_dialer) = map.get(serde_yaml::Value::String("dialer-proxy".into())) {
+        if has_with_dialer {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                "proxy-node cannot specify both 'target.inline.dialer-proxy' and 'with.dialer'",
+            ));
+        }
+        if !inline_dialer.is_null() {
+            let Some(dialer_str) = inline_dialer.as_str() else {
+                return Err(AppError::new(
+                    ErrorCode::ValidationFailed,
+                    "proxy-node target.inline 'dialer-proxy' must be a string",
+                ));
+            };
+            validate_dialer_name("proxy-node target.inline", dialer_str)?;
+        }
+    }
+
     Ok(())
 }
 
