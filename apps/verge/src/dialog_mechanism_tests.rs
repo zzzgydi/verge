@@ -9046,7 +9046,9 @@ fn core_checks_only_install_the_reviewed_version_after_explicit_click(cx: &mut T
                                     latest_version: "2.0.0".into(),
                                     update_available: true,
                                     asset_url: String::new(),
-                                    release_notes: Some("Fixes\n".repeat(100)),
+                                    release_notes: Some(
+                                        "## Changes\n\n- **Fixes** for `rules`\n\n".repeat(100),
+                                    ),
                                 })),
                                 summary: String::new(),
                             }),

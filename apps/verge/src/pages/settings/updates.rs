@@ -13,6 +13,7 @@ use gpui_kit::component::{
     notification::Notification,
     scroll::ScrollableElement as _,
     switch::Switch,
+    text::{SelectionFormat, TextView, TextViewState, TextViewStyle},
     v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
@@ -120,6 +121,14 @@ pub(super) fn controls(
                 ),
             ),
     )
+}
+
+fn release_notes(markdown: Option<&str>, lang: Lang, cx: &mut App) -> Entity<TextViewState> {
+    let source = markdown
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(tr(lang, "updates.no_notes"));
+    cx.new(|cx| TextViewState::markdown(source, cx))
 }
 
 impl MainView {
@@ -243,14 +252,22 @@ impl MainView {
                 UpdateTarget::Tap => "updates.tap.impact",
             },
         );
-        let notes: SharedString = status
-            .release_notes
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(tr(lang, "updates.no_notes"))
-            .to_owned()
-            .into();
+        let document = release_notes(status.release_notes.as_deref(), lang, cx);
+        let notes = TextView::new(&document)
+            .w_full()
+            .selection_format(SelectionFormat::Plain)
+            .style(
+                TextViewStyle::default()
+                    .paragraph_gap(rems(0.5))
+                    .heading_font_size(|level, _| match level {
+                        1 => px(18.),
+                        2 => px(16.),
+                        _ => px(14.),
+                    }),
+            )
+            // Don't load images or launch non-web URLs from upstream release notes.
+            .image_source(|_| ImageSource::Custom(std::sync::Arc::new(|_, _| None)))
+            .link(|link, _| link.url.starts_with("https://").then(|| link.clone()));
         let view = cx.entity();
         window.open_dialog(cx, move |dialog, _, cx| {
             let owner = view.clone();
@@ -279,7 +296,9 @@ impl MainView {
                             div()
                                 .id("release-notes-scroll")
                                 .max_h(px(240.))
+                                .min_w_0()
                                 .overflow_y_scrollbar()
+                                .pr_3()
                                 .text_sm()
                                 .child(notes.clone()),
                         ),
@@ -318,6 +337,49 @@ impl MainView {
 mod tests {
     use super::{UiAction, UpdateTarget};
     use crate::domain::{ApplicationSettings, CommandRisk, SettingsScope};
+
+    #[gpui_kit::test]
+    fn release_notes_render_markdown_and_fall_back_for_empty_bodies(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::i18n::{Lang, tr};
+        use gpui_kit::AppContext as _;
+
+        cx.update(gpui_kit::init);
+        let source = concat!(
+            "## Changes\n\n- **Windows** on ARM\n- [Guide](https://example.org)\n\n",
+            "| Platform | File |\n| --- | --- |\n| macOS | `app.dmg` |\n\n",
+            "```text\nabc  package.zip\n```",
+        );
+        let notes = cx.update(|cx| super::release_notes(Some(source), Lang::En, cx));
+        cx.run_until_parked();
+        cx.read_entity(&notes, |notes, _| {
+            let text = notes.rendered_text();
+            let text = text.as_str();
+            for expected in [
+                "Changes",
+                "Windows on ARM",
+                "Guide",
+                "app.dmg",
+                "abc  package.zip",
+            ] {
+                assert!(text.contains(expected), "{text:?}");
+            }
+            for syntax in ["##", "**", "](https:", "| ---", "`app.dmg`", "```"] {
+                assert!(!text.contains(syntax), "{text:?}");
+            }
+        });
+        for body in [None, Some("  \n ")] {
+            let empty = cx.update(|cx| super::release_notes(body, Lang::ZhCn, cx));
+            cx.run_until_parked();
+            cx.read_entity(&empty, |notes, _| {
+                assert_eq!(
+                    notes.rendered_text().as_str().trim(),
+                    tr(Lang::ZhCn, "updates.no_notes")
+                );
+            });
+        }
+    }
 
     #[test]
     fn update_preferences_are_independent_and_legacy_settings_default_to_off() {
