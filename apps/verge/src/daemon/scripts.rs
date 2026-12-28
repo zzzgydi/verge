@@ -52,7 +52,7 @@ impl Backend {
             self.config.controller,
             &self.config.secret,
         )?;
-        let working_dir = self.config.data_dir.join("mihomo");
+        let working_dir = self.config.paths().mihomo_work_dir();
         fs::create_dir_all(&working_dir)
             .map_err(|e| AppError::new(ErrorCode::StorageFailed, e.to_string()))?;
         crate::mihomo::validate_config_file(&self.config.binary, &working_dir, candidate.path())
@@ -88,15 +88,61 @@ impl Backend {
                 "Import a profile before enabling a script",
             ));
         }
-        let previous = self.profiles.script(scope)?;
+        let previous_state = self.profiles.load_script_state(scope)?;
+        let previous_enabled = self.profiles.script_enabled_override(scope);
         let mut runtime = None;
         self.profiles.set_script(scope, &next)?;
         if let Err(cause) = self.apply_profile_changes(scope, &mut runtime) {
-            let _ = self.profiles.set_script(scope, &previous);
+            let _ = self.profiles.restore_script_state(scope, &previous_state);
+            let _ = self
+                .profiles
+                .set_script_enabled_override(scope, previous_enabled);
             let _ = self.restore_script_runtime(runtime);
             return Err(cause);
         }
-        Ok(next)
+        self.profiles.script(scope)
+    }
+
+    /// Transactionally restores an exact orthogonal 3-state script snapshot
+    /// (`published`, `draft`, `enabled_override`) with full rollback if runtime
+    /// validation or hot-reload fails.
+    pub(super) fn restore_profile_script_state_atomically(
+        &mut self,
+        scope: Option<&ProfileId>,
+        published: Option<String>,
+        draft: Option<String>,
+        enabled_override: Option<bool>,
+    ) -> Result<crate::script::ProfileScript, AppError> {
+        let effective_enabled = published.is_some() && enabled_override.unwrap_or(true);
+        if effective_enabled && self.profiles.list().is_empty() {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "Import a profile before enabling a script",
+            ));
+        }
+        let previous_state = self.profiles.load_script_state(scope)?;
+        let previous_enabled = self.profiles.script_enabled_override(scope);
+        let mut runtime = None;
+        let target_state = crate::config::ScriptState {
+            published,
+            draft,
+            revision: String::new(),
+        };
+        let apply_result = (|| -> Result<(), AppError> {
+            self.profiles.restore_script_state(scope, &target_state)?;
+            self.profiles
+                .set_script_enabled_override(scope, enabled_override)?;
+            self.apply_profile_changes(scope, &mut runtime)
+        })();
+        if let Err(cause) = apply_result {
+            let _ = self.profiles.restore_script_state(scope, &previous_state);
+            let _ = self
+                .profiles
+                .set_script_enabled_override(scope, previous_enabled);
+            let _ = self.restore_script_runtime(runtime);
+            return Err(cause);
+        }
+        self.profiles.script(scope)
     }
 
     pub(super) fn validate_profiles_offline(&self) -> Result<(), AppError> {
@@ -127,6 +173,82 @@ impl Backend {
                 &profile,
                 &source,
             )?),
+            AppCommand::SetScriptEnabled { id, enabled } => {
+                if enabled && self.profiles.list().is_empty() {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "Import a profile before enabling a script",
+                    ));
+                }
+                let scope = id.as_ref();
+                let previous_enabled = self.profiles.script_enabled_override(scope);
+                let mut runtime = None;
+                let apply_result = (|| -> Result<(), AppError> {
+                    // Orthogonal 3-state switch: ONLY toggles `enabled` against the
+                    // already-published `*.js`; never modifies or publishes `*.draft.js`.
+                    self.profiles.set_script_enabled(scope, enabled)?;
+                    self.apply_profile_changes(scope, &mut runtime)
+                })();
+                if let Err(cause) = apply_result {
+                    self.profiles
+                        .set_script_enabled_override(scope, previous_enabled)?;
+                    self.restore_script_runtime(runtime)?;
+                    return Err(cause);
+                }
+                AppCommandOutput::ProfileScript(self.profiles.script(scope)?)
+            }
+            AppCommand::PublishScriptDraft {
+                id,
+                source,
+                expected_revision,
+            } => {
+                let scope = id.as_ref();
+                let previous_state = self.profiles.load_script_state(scope)?;
+                let previous_enabled = self.profiles.script_enabled_override(scope);
+                let was_enabled = self.profiles.script_enabled(scope)?;
+                if previous_state.revision != expected_revision {
+                    return Err(AppError::new(
+                        ErrorCode::Conflict,
+                        "Script state changed since last read; reload before publishing",
+                    ));
+                }
+                let mut runtime = None;
+                let apply_result = (|| -> Result<(), AppError> {
+                    match &source {
+                        Some(src) => {
+                            if src.trim().is_empty() {
+                                return Err(AppError::new(
+                                    ErrorCode::InvalidInput,
+                                    "Script is empty",
+                                ));
+                            }
+                            let saved = self.profiles.save_draft(scope, src)?;
+                            let _ = self.profiles.publish_draft(scope, &saved.revision)?;
+                        }
+                        None => {
+                            let _ = self.profiles.publish_draft(scope, &expected_revision)?;
+                        }
+                    }
+                    // Keep `enabled` orthogonal: publishing a draft on a disabled/new script
+                    // must not silently flip execution from Off to On.
+                    if !was_enabled && previous_enabled.is_none() {
+                        self.profiles
+                            .set_script_enabled_override(scope, Some(false))?;
+                    }
+                    if was_enabled {
+                        self.apply_profile_changes(scope, &mut runtime)?;
+                    }
+                    Ok(())
+                })();
+                if let Err(cause) = apply_result {
+                    self.profiles.restore_script_state(scope, &previous_state)?;
+                    self.profiles
+                        .set_script_enabled_override(scope, previous_enabled)?;
+                    self.restore_script_runtime(runtime)?;
+                    return Err(cause);
+                }
+                AppCommandOutput::ProfileScript(self.profiles.script(scope)?)
+            }
             AppCommand::SetProfileScript { id, source } => {
                 if source.is_some() && self.profiles.list().is_empty() {
                     return Err(AppError::new(
@@ -134,23 +256,43 @@ impl Backend {
                         "Import a profile before enabling a script",
                     ));
                 }
-                let previous = self.profiles.script(id.as_ref())?;
-                let mut next = previous.clone();
-                if let Some(source) = &source {
-                    if source.trim().is_empty() {
-                        return Err(AppError::new(ErrorCode::InvalidInput, "Script is empty"));
-                    }
-                    next.draft = source.clone();
-                }
-                next.active = source;
+                let scope = id.as_ref();
+                let previous_state = self.profiles.load_script_state(scope)?;
+                let previous_enabled = self.profiles.script_enabled_override(scope);
                 let mut runtime = None;
-                self.profiles.set_script(id.as_ref(), &next)?;
-                if let Err(cause) = self.apply_profile_changes(id.as_ref(), &mut runtime) {
-                    self.profiles.set_script(id.as_ref(), &previous)?;
+                let apply_result = (|| -> Result<(), AppError> {
+                    match &source {
+                        None => {
+                            // Orthogonal 3-state switch: keep both `*.js` and `*.draft.js` untouched.
+                            self.profiles.set_script_enabled(scope, false)?;
+                        }
+                        Some(src) => {
+                            if src.trim().is_empty() {
+                                return Err(AppError::new(
+                                    ErrorCode::InvalidInput,
+                                    "Script is empty",
+                                ));
+                            }
+                            if previous_state.published.as_deref() == Some(src.as_str()) {
+                                // Enabling an already-published script without altering any draft.
+                                self.profiles.set_script_enabled(scope, true)?;
+                            } else {
+                                let saved = self.profiles.save_draft(scope, src)?;
+                                let _ = self.profiles.publish_draft(scope, &saved.revision)?;
+                                self.profiles.set_script_enabled(scope, true)?;
+                            }
+                        }
+                    }
+                    self.apply_profile_changes(scope, &mut runtime)
+                })();
+                if let Err(cause) = apply_result {
+                    self.profiles.restore_script_state(scope, &previous_state)?;
+                    self.profiles
+                        .set_script_enabled_override(scope, previous_enabled)?;
                     self.restore_script_runtime(runtime)?;
                     return Err(cause);
                 }
-                AppCommandOutput::ProfileScript(next)
+                AppCommandOutput::ProfileScript(self.profiles.script(scope)?)
             }
             AppCommand::UpdateProfileDetails {
                 id,
@@ -335,5 +477,93 @@ mod tests {
                 .is_err()
         );
         assert_eq!(backend.profiles.yaml(&id).unwrap(), "mode: global\n");
+    }
+
+    #[test]
+    fn orthogonal_enable_toggle_never_publishes_draft_and_publish_enforces_cas() {
+        let directory = crate::config::tests::TestDir::new("daemon-script-3state");
+        let (mut backend, _) = super::super::tests::test_backend("daemon-script-3state");
+        backend.config.binary = super::super::tests::test_validator_binary(&directory.0, true);
+        let id = ProfileId::parse("main").unwrap();
+        backend
+            .execute_profile(AppCommand::ImportProfile {
+                id: id.clone(),
+                name: "Main".into(),
+                yaml: "mode: rule\n".into(),
+                source: ProfileSource::Local,
+                update_policy: UpdatePolicy::Manual,
+            })
+            .unwrap();
+
+        // 1. Save a draft without publishing: Enable toggle MUST fail instead of publishing draft.
+        let v1 = "function main(c){c.tag='v1';return c}";
+        backend
+            .execute_profile(AppCommand::SaveScriptDraft {
+                id: Some(id.clone()),
+                source: v1.into(),
+            })
+            .unwrap();
+        let enable_without_published = backend
+            .execute_profile(AppCommand::SetScriptEnabled {
+                id: Some(id.clone()),
+                enabled: true,
+            })
+            .unwrap_err();
+        assert_eq!(enable_without_published.code, ErrorCode::InvalidInput);
+        let st = backend.profiles.load_script_state(Some(&id)).unwrap();
+        assert_eq!(st.published, None);
+        assert_eq!(st.draft.as_deref(), Some(v1));
+
+        // 2. Stale CAS revision is rejected with Conflict.
+        let stale_err = backend
+            .execute_profile(AppCommand::PublishScriptDraft {
+                id: Some(id.clone()),
+                source: None,
+                expected_revision: "stale-rev".into(),
+            })
+            .unwrap_err();
+        assert_eq!(stale_err.code, ErrorCode::Conflict);
+
+        // 3. Valid CAS publish writes script.js and keeps disabled state orthogonal.
+        backend
+            .execute_profile(AppCommand::PublishScriptDraft {
+                id: Some(id.clone()),
+                source: None,
+                expected_revision: st.revision.clone(),
+            })
+            .unwrap();
+        assert!(!backend.profiles.script_enabled(Some(&id)).unwrap());
+        assert_eq!(
+            backend
+                .profiles
+                .load_script_state(Some(&id))
+                .unwrap()
+                .published
+                .as_deref(),
+            Some(v1)
+        );
+
+        // 4. Save an unpublished v2 draft while disabled, then toggle Enable ON:
+        // MUST run published v1 and NEVER publish v2 draft!
+        let v2_draft = "function main(c){c.tag='v2-draft';return c}";
+        backend
+            .execute_profile(AppCommand::SaveScriptDraft {
+                id: Some(id.clone()),
+                source: v2_draft.into(),
+            })
+            .unwrap();
+        backend
+            .execute_profile(AppCommand::SetScriptEnabled {
+                id: Some(id.clone()),
+                enabled: true,
+            })
+            .unwrap();
+        let after_enable = backend.profiles.load_script_state(Some(&id)).unwrap();
+        assert_eq!(after_enable.published.as_deref(), Some(v1));
+        assert_eq!(after_enable.draft.as_deref(), Some(v2_draft));
+        assert!(backend.profiles.script_enabled(Some(&id)).unwrap());
+        let merged = backend.profiles.merged_yaml(&id).unwrap();
+        assert!(merged.contains("tag: v1"));
+        assert!(!merged.contains("v2-draft"));
     }
 }

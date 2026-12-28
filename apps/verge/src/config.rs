@@ -1,5 +1,8 @@
 mod transfer;
-pub use transfer::{export_portable_settings, parse_portable_settings, portable_settings_preview};
+pub use transfer::{
+    PortableAutomation, PortableSettingsBundle, TRANSFER_FILE_VERSION, export_portable_settings,
+    parse_portable_settings, portable_settings_preview,
+};
 mod mcp;
 pub use mcp::{
     FileMcpStore, MAX_CLIENT_METADATA_BYTES, MAX_CLIENT_NAME_CHARS, MAX_CLIENT_REDIRECT_URIS,
@@ -9,9 +12,15 @@ pub use mcp::{
 mod network;
 pub mod network_test;
 pub mod paths;
+pub mod pipeline;
 mod preview;
 pub use paths::DataPaths;
+pub use pipeline::{
+    AGENT_ALLOWED_PIPELINE_KEYS, DANGEROUS_AGENT_INBOUND_CONTROL_KEYS, PINNED_ROUTES_STEP_ID,
+    PROTECTED_AGENT_NETWORK_KEYS, PipelineConfig, PipelineOp, PipelineStep, RESERVED_PIPELINE_KEYS,
+};
 mod scripts;
+pub use scripts::ScriptState;
 mod tailscale;
 mod tap;
 pub use preview::ConfigPreview;
@@ -43,495 +52,137 @@ pub struct ProxySnapshotMetadata {
 
 const MANIFEST_VERSION: u32 = 1;
 const SETTINGS_VERSION: u32 = 1;
+const PROFILE_LOCK_VERSION: u32 = 1;
 // Includes JSON escaping of the permitted 64 KiB PAC script.
 const SETTINGS_FILE_LIMIT: usize = 1024 * 1024;
-const MERGE_RULE_LIMIT: usize = 64;
-const MERGE_KEY_LIMIT: usize = 128;
-/// 由运行物化注入的私有字段不允许出现在 merge 配置中,避免被误导为可覆盖。
-const RESERVED_MERGE_KEYS: [&str; 5] = [
-    "external-controller",
-    "external-controller-unix",
-    "external-controller-pipe",
-    "external-controller-tls",
-    "secret",
-];
+pub const EMPTY_PIPELINE_YAML: &str = "version: 1\nsteps: []\n";
 
-/// Top-level Mihomo keys that CLI/MCP agent merge writes may add, modify, or remove.
-/// Network listeners, DNS, TUN, IPv6, LAN binding, and auth/controller settings are excluded.
-const AGENT_ALLOWED_MERGE_KEYS: [&str; 13] = [
-    "rules",
-    "rule-providers",
-    "proxy-groups",
-    "proxies",
-    "proxy-providers",
-    "mode",
-    "log-level",
-    "tcp-concurrent",
-    "unified-delay",
-    "find-process-mode",
-    "keep-alive-interval",
-    "keep-alive-idle",
-    "global-client-fingerprint",
-];
-
-/// Effective compiled keys that must never change as a result of an agent merge write.
-const PROTECTED_AGENT_NETWORK_KEYS: [&str; 33] = [
-    "mixed-port",
-    "port",
-    "socks-port",
-    "redir-port",
-    "tproxy-port",
-    "listeners",
-    "tuic-server",
-    "ss-config",
-    "vmess-config",
-    "bind-address",
-    "allow-lan",
-    "lan-allowed-ips",
-    "lan-disallowed-ips",
-    "authentication",
-    "skip-auth-prefixes",
-    "ipv6",
-    "dns",
-    "tun",
-    "interface-name",
-    "routing-mark",
-    "external-controller",
-    "external-controller-unix",
-    "external-controller-pipe",
-    "external-controller-tls",
-    "external-controller-secret",
-    "secret",
-    "external-ui",
-    "external-ui-url",
-    "external-ui-name",
-    "external-doh-server",
-    "tls",
-    "ebpf",
-    "sniffer",
-];
-
-/// High-risk inbound/control-plane keys that agents must never introduce or mutate
-/// on any profile (active or inactive).
-const DANGEROUS_AGENT_INBOUND_CONTROL_KEYS: [&str; 14] = [
-    "external-controller",
-    "external-controller-unix",
-    "external-controller-pipe",
-    "external-controller-tls",
-    "external-controller-secret",
-    "secret",
-    "external-ui",
-    "external-ui-url",
-    "external-ui-name",
-    "external-doh-server",
-    "tuic-server",
-    "ss-config",
-    "vmess-config",
-    "listeners",
-];
-
-/// 应用级 Merge 配置(全局一份):对源配置顶层键做受控的结构化深合并,
-/// 在物化私有运行配置之前应用。首版不做任意脚本增强。
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct MergeConfig {
-    pub rules: Vec<MergeRule>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct MergeRule {
-    pub key: String,
-    #[serde(flatten)]
-    pub op: MergeOp,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum MergeOp {
-    /// 用 value 整体替换顶层键;键不存在时写入。
-    Override { value: serde_yaml::Value },
-    /// 深合并:mapping 递归合并,序列按 `name` 归并(无 `name` 的项追加),标量等同 override。
-    Merge { value: serde_yaml::Value },
-    /// 在目标序列前插入;目标键缺失时视为空序列。
-    Prepend { items: Vec<serde_yaml::Value> },
-    /// 在目标序列后追加;目标键缺失时视为空序列。
-    Append { items: Vec<serde_yaml::Value> },
-    /// 删除顶层键;键不存在时为空操作。
-    Remove,
-}
-
-impl MergeConfig {
-    pub fn validate(&self) -> Result<(), AppError> {
-        if self.rules.len() > MERGE_RULE_LIMIT {
-            return Err(AppError::new(
-                ErrorCode::InvalidInput,
-                format!("merge config allows at most {MERGE_RULE_LIMIT} rules"),
-            ));
-        }
-        for rule in &self.rules {
-            validate_merge_key(&rule.key)?;
-        }
-        Ok(())
-    }
-}
-
-pub fn parse_merge_yaml(yaml: &str) -> Result<MergeConfig, AppError> {
+/// Parse either a `pipeline.yaml` v1 document (`version: 1` + `steps: [...]`) OR
+/// plain Clash/Mihomo YAML overrides (automatically wrapped into a single `raw-yaml`
+/// step preserving 100% of `# comments` and formatting verbatim).
+///
+/// Legacy `0.1.x` Format A (`rules: [{key, op, items}]`) is rejected.
+/// Returns `(parsed_pipeline, verbatim_yaml_to_persist)`.
+pub fn parse_pipeline_or_clash_yaml(yaml: &str) -> Result<(PipelineConfig, String), AppError> {
     let cleaned = yaml.strip_prefix('\u{FEFF}').unwrap_or(yaml);
-    let merge = if cleaned.trim().is_empty() {
-        MergeConfig::default()
-    } else {
-        let value: serde_yaml::Value = serde_yaml::from_str(cleaned).map_err(|error| {
-            AppError::new(
-                ErrorCode::ValidationFailed,
-                format!("invalid merge config YAML: {error}"),
-            )
-        })?;
-        parse_merge_value(cleaned, value)?
-    };
-    merge.validate()?;
-    Ok(merge)
-}
-
-fn parse_merge_value(cleaned: &str, value: serde_yaml::Value) -> Result<MergeConfig, AppError> {
+    if cleaned.trim().is_empty() {
+        return Ok((PipelineConfig::default(), EMPTY_PIPELINE_YAML.to_owned()));
+    }
+    let value: serde_yaml::Value = serde_yaml::from_str(cleaned).map_err(|error| {
+        AppError::new(
+            ErrorCode::ValidationFailed,
+            format!("invalid pipeline YAML: {error}"),
+        )
+    })?;
     if value.is_null() {
-        return Ok(MergeConfig::default());
+        let verbatim = if cleaned.contains('#') {
+            cleaned.to_owned()
+        } else {
+            EMPTY_PIPELINE_YAML.to_owned()
+        };
+        return Ok((PipelineConfig::default(), verbatim));
     }
     let serde_yaml::Value::Mapping(mapping) = value else {
         return Err(AppError::new(
             ErrorCode::ValidationFailed,
-            "invalid merge config YAML: root must be a YAML mapping",
+            "invalid pipeline YAML: root must be a YAML mapping",
         ));
     };
     if mapping.is_empty() {
-        return Ok(MergeConfig::default());
+        let verbatim = if cleaned.contains('#') {
+            cleaned.to_owned()
+        } else {
+            EMPTY_PIPELINE_YAML.to_owned()
+        };
+        return Ok((PipelineConfig::default(), verbatim));
     }
 
-    // Format A (Legacy/Structured Verge MergeConfig):
-    // Root mapping with ONLY key "rules" where "rules" is empty, null, or a sequence of mappings.
+    let has_pipeline_root = mapping.contains_key(serde_yaml::Value::String("version".into()))
+        || mapping.contains_key(serde_yaml::Value::String("steps".into()));
+    if has_pipeline_root {
+        let parsed = pipeline::parse_pipeline_yaml(cleaned)?;
+        // Preserve exact raw pipeline.yaml text verbatim on disk so comments both
+        // inside and outside `raw-yaml` steps round-trip 100% byte-for-byte.
+        return Ok((parsed, cleaned.to_owned()));
+    }
+
+    // Empty `rules: []` / `rules: null` with no other keys is treated as an empty pipeline.
     if mapping.len() == 1
         && let Some(rules_val) = mapping.get(serde_yaml::Value::String("rules".into()))
     {
         match rules_val {
-            serde_yaml::Value::Null => return Ok(MergeConfig::default()),
-            serde_yaml::Value::Sequence(items) => {
-                if items.is_empty() {
-                    return Ok(MergeConfig::default());
-                }
-                let has_mapping = items.iter().any(serde_yaml::Value::is_mapping);
-                let all_mapping = items.iter().all(serde_yaml::Value::is_mapping);
-                if all_mapping {
-                    return serde_yaml::from_str::<MergeConfig>(cleaned).map_err(|error| {
-                        AppError::new(
-                            ErrorCode::ValidationFailed,
-                            format!("invalid merge config YAML: {error}"),
-                        )
-                    });
-                }
-                if has_mapping {
-                    return Err(AppError::new(
-                        ErrorCode::ValidationFailed,
-                        "invalid merge config YAML: 'rules' cannot mix structured MergeRule objects with Clash rule strings",
-                    ));
-                }
-            }
-            _ => {
-                return Err(AppError::new(
-                    ErrorCode::ValidationFailed,
-                    "invalid merge config YAML: 'rules' must be a sequence",
-                ));
-            }
-        }
-    }
-
-    // Format B (Standard Clash/Mihomo YAML Override):
-    parse_clash_merge_mapping(mapping)
-}
-
-fn parse_clash_merge_mapping(mapping: serde_yaml::Mapping) -> Result<MergeConfig, AppError> {
-    let mut base_rules = Vec::with_capacity(mapping.len());
-    let mut list_modifier_rules = Vec::new();
-    for (raw_key, val) in mapping {
-        let Some(key) = raw_key.as_str() else {
-            return Err(AppError::new(
-                ErrorCode::ValidationFailed,
-                "invalid merge config YAML: top-level keys must be strings",
-            ));
-        };
-        match key {
-            "rules" => {
-                let items = parse_clash_rule_sequence("rules", val)?;
-                if !items.is_empty() {
-                    list_modifier_rules.push(MergeRule {
-                        key: "rules".into(),
-                        op: MergeOp::Prepend { items },
-                    });
-                }
-            }
-            "prepend-rules" => {
-                let items = parse_clash_rule_sequence("prepend-rules", val)?;
-                if !items.is_empty() {
-                    list_modifier_rules.push(MergeRule {
-                        key: "rules".into(),
-                        op: MergeOp::Prepend { items },
-                    });
-                }
-            }
-            "append-rules" => {
-                let items = parse_clash_rule_sequence("append-rules", val)?;
-                if !items.is_empty() {
-                    list_modifier_rules.push(MergeRule {
-                        key: "rules".into(),
-                        op: MergeOp::Append { items },
-                    });
-                }
-            }
-            "prepend-proxies" => {
-                let items = parse_clash_sequence_override("prepend-proxies", val)?;
-                if !items.is_empty() {
-                    list_modifier_rules.push(MergeRule {
-                        key: "proxies".into(),
-                        op: MergeOp::Prepend { items },
-                    });
-                }
-            }
-            "append-proxies" => {
-                let items = parse_clash_sequence_override("append-proxies", val)?;
-                if !items.is_empty() {
-                    list_modifier_rules.push(MergeRule {
-                        key: "proxies".into(),
-                        op: MergeOp::Append { items },
-                    });
-                }
-            }
-            "prepend-proxy-groups" => {
-                let items = parse_clash_sequence_override("prepend-proxy-groups", val)?;
-                if !items.is_empty() {
-                    list_modifier_rules.push(MergeRule {
-                        key: "proxy-groups".into(),
-                        op: MergeOp::Prepend { items },
-                    });
-                }
-            }
-            "append-proxy-groups" => {
-                let items = parse_clash_sequence_override("append-proxy-groups", val)?;
-                if !items.is_empty() {
-                    list_modifier_rules.push(MergeRule {
-                        key: "proxy-groups".into(),
-                        op: MergeOp::Append { items },
-                    });
-                }
-            }
-            _ => {
-                let op = if val.is_mapping() {
-                    MergeOp::Merge { value: val }
+            serde_yaml::Value::Null => {
+                let verbatim = if cleaned.contains('#') {
+                    cleaned.to_owned()
                 } else {
-                    MergeOp::Override { value: val }
+                    EMPTY_PIPELINE_YAML.to_owned()
                 };
-                base_rules.push(MergeRule {
-                    key: key.to_owned(),
-                    op,
-                });
+                return Ok((PipelineConfig::default(), verbatim));
             }
+            serde_yaml::Value::Sequence(items) if items.is_empty() => {
+                let verbatim = if cleaned.contains('#') {
+                    cleaned.to_owned()
+                } else {
+                    EMPTY_PIPELINE_YAML.to_owned()
+                };
+                return Ok((PipelineConfig::default(), verbatim));
+            }
+            _ => {}
         }
     }
-    base_rules.extend(list_modifier_rules);
-    Ok(MergeConfig { rules: base_rules })
-}
 
-fn parse_clash_rule_sequence(
-    field: &str,
-    val: serde_yaml::Value,
-) -> Result<Vec<serde_yaml::Value>, AppError> {
-    if val.is_null() {
-        return Ok(Vec::new());
-    }
-    let serde_yaml::Value::Sequence(items) = val else {
-        return Err(AppError::new(
-            ErrorCode::ValidationFailed,
-            format!("invalid merge config YAML: '{field}' must be a sequence of rule strings"),
-        ));
+    // Plain Clash/Mihomo YAML override: wrap verbatim into a single `raw-yaml` step.
+    // `RawYamlOp::validate` rejects Format A (`rules: [{key, op, ...}]`) and reserved keys.
+    let wrapped = PipelineConfig {
+        version: pipeline::PIPELINE_SCHEMA_VERSION,
+        steps: vec![PipelineStep {
+            id: "raw-yaml".to_owned(),
+            name: "Raw YAML".to_owned(),
+            enabled: true,
+            on_missing: pipeline::OnMissing::Error,
+            op: PipelineOp::RawYaml(pipeline::RawYamlOp {
+                yaml: cleaned.to_owned(),
+            }),
+        }],
     };
-    if items.iter().any(serde_yaml::Value::is_mapping) {
-        return Err(AppError::new(
-            ErrorCode::ValidationFailed,
-            format!(
-                "invalid merge config YAML: '{field}' cannot mix structured MergeRule objects with Clash rule strings"
-            ),
-        ));
-    }
-    for item in &items {
-        let Some(rule_str) = item.as_str() else {
-            return Err(AppError::new(
-                ErrorCode::ValidationFailed,
-                format!("invalid merge config YAML: '{field}' entries must be strings"),
-            ));
-        };
-        if crate::domain::rule_identity_key(rule_str).is_none() {
-            return Err(AppError::new(
-                ErrorCode::ValidationFailed,
-                format!(
-                    "invalid merge config YAML: '{field}' entry '{rule_str}' must follow Clash rule syntax (e.g. DOMAIN,example.com,DIRECT)"
-                ),
-            ));
-        }
-    }
-    Ok(items)
+    wrapped.validate()?;
+    let serialized = pipeline::serialize_pipeline_yaml(&wrapped)?;
+    Ok((wrapped, serialized))
 }
 
-fn parse_clash_sequence_override(
-    field: &str,
-    val: serde_yaml::Value,
-) -> Result<Vec<serde_yaml::Value>, AppError> {
-    if val.is_null() {
-        return Ok(Vec::new());
-    }
-    let serde_yaml::Value::Sequence(items) = val else {
-        return Err(AppError::new(
-            ErrorCode::ValidationFailed,
-            format!("invalid merge config YAML: '{field}' must be a sequence"),
-        ));
-    };
-    Ok(items)
+/// Parse a `pipeline.yaml` v1 or plain Clash YAML override into a validated `PipelineConfig`.
+pub fn parse_merge_yaml(yaml: &str) -> Result<PipelineConfig, AppError> {
+    parse_pipeline_or_clash_yaml(yaml).map(|(config, _)| config)
 }
 
-fn validate_merge_key(key: &str) -> Result<(), AppError> {
-    let valid = !key.is_empty()
-        && key.len() <= MERGE_KEY_LIMIT
-        && key
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
-    if !valid {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "merge key must contain only ASCII letters, numbers, '-' or '_'",
-        ));
-    }
-    if RESERVED_MERGE_KEYS.contains(&key) {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            format!("merge key '{key}' is reserved for runtime injection"),
-        ));
-    }
-    Ok(())
-}
-
-/// 纯函数:源配置 + merge 配置 → 候选配置。类型冲突返回 ValidationFailed。
+/// Apply a `PipelineConfig` onto a Clash/Mihomo YAML value without JS support (for pure YAML paths).
 pub fn apply_merge(
     source: &serde_yaml::Value,
-    merge: &MergeConfig,
+    pipeline_cfg: &PipelineConfig,
 ) -> Result<serde_yaml::Value, AppError> {
-    merge.validate()?;
-    let mut mapping = source.as_mapping().cloned().ok_or_else(|| {
-        AppError::new(
+    let out = pipeline::apply_pipeline_to_value(source, pipeline_cfg, |_code, _val, step_id| {
+        Err(AppError::new(
             ErrorCode::ValidationFailed,
-            "profile YAML root must be a mapping",
-        )
+            format!("js step '{step_id}' requires Boa sandbox context"),
+        ))
     })?;
-    for rule in &merge.rules {
-        let key = serde_yaml::Value::String(rule.key.clone());
-        match &rule.op {
-            MergeOp::Override { value } => {
-                mapping.insert(key, value.clone());
-            }
-            MergeOp::Remove => {
-                mapping.remove(&key);
-            }
-            MergeOp::Prepend { items } => {
-                let target = take_sequence(&mut mapping, &key, &rule.key, "prepend")?;
-                let mut merged = items.clone();
-                merged.extend(target);
-                mapping.insert(key, serde_yaml::Value::Sequence(merged));
-            }
-            MergeOp::Append { items } => {
-                let mut target = take_sequence(&mut mapping, &key, &rule.key, "append")?;
-                target.extend(items.clone());
-                mapping.insert(key, serde_yaml::Value::Sequence(target));
-            }
-            MergeOp::Merge { value } => match mapping.remove(&key) {
-                None => {
-                    mapping.insert(key, value.clone());
-                }
-                Some(existing) => {
-                    let merged = merge_values(existing, value, &rule.key)?;
-                    mapping.insert(key, merged);
-                }
-            },
-        }
-    }
-    Ok(serde_yaml::Value::Mapping(mapping))
+    Ok(out.value)
 }
 
-/// 在全局 MergeConfig 的 `rules` 序列前部置顶一条分流规则：
-/// 自动去重并替换同 `(rule_type, pattern)` 的已有置顶项，使其始终位于最终规则列表最前部。
-pub fn upsert_pinned_rule(merge_yaml: &str, rule: &str) -> Result<String, AppError> {
-    let identity = crate::domain::rule_identity_key(rule).ok_or_else(|| {
-        AppError::new(
-            ErrorCode::InvalidInput,
-            "pinned rule must follow TYPE,PATTERN,TARGET format",
-        )
-    })?;
-    let mut merge = parse_merge_yaml(merge_yaml)?;
-
-    // 清理已有 `rules` prepend 块中同键规则，避免重复堆叠或旧目标残留在前部。
-    for entry in &mut merge.rules {
-        if entry.key == "rules"
-            && let MergeOp::Prepend { items } = &mut entry.op
-        {
-            items.retain(|item| {
-                item.as_str()
-                    .and_then(crate::domain::rule_identity_key)
-                    .is_none_or(|existing| existing != identity)
-            });
-        }
-    }
-    let new_item = serde_yaml::Value::String(rule.to_owned());
-    // Merge rules execute sequentially: only the very last `rules` operation guarantees
-    // top precedence over earlier Prepend/Override/Remove operations.
-    let last_rules_index = merge.rules.iter().rposition(|entry| entry.key == "rules");
-    if let Some(index) = last_rules_index
-        && let MergeOp::Prepend { items } = &mut merge.rules[index].op
-    {
-        items.insert(0, new_item);
-    } else {
-        merge.rules.push(MergeRule {
-            key: "rules".into(),
-            op: MergeOp::Prepend {
-                items: vec![new_item],
-            },
-        });
-    }
-    merge.validate()?;
-    serde_yaml::to_string(&merge).map_err(storage_error)
+/// Insert or replace a pinned routing rule inside the reserved `id: "verge-pinned-routes"`
+/// (`op: prepend-rules`) step of a `pipeline.yaml` document.
+pub fn upsert_pinned_rule(pipeline_yaml: &str, rule: &str) -> Result<String, AppError> {
+    let (mut config, _) = parse_pipeline_or_clash_yaml(pipeline_yaml)?;
+    pipeline::upsert_pinned_rule_in_pipeline(&mut config, rule)?;
+    pipeline::serialize_pipeline_yaml(&config)
 }
 
-/// 从 MergeConfig 的 `rules` prepend 块中移除与 `rule` 同 `(rule_type, pattern)` 的置顶项。
-/// 当用户在当前配置上先固定了某代理组规则、随后又改将同一域名/网段全局固定到内置策略时，
-/// 用于清理旧的配置专属置顶项，避免其继续遮蔽更新的全局规则。
-pub fn remove_pinned_rule_identity(merge_yaml: &str, rule: &str) -> Result<String, AppError> {
-    let identity = crate::domain::rule_identity_key(rule).ok_or_else(|| {
-        AppError::new(
-            ErrorCode::InvalidInput,
-            "pinned rule must follow TYPE,PATTERN,TARGET format",
-        )
-    })?;
-    let mut merge = parse_merge_yaml(merge_yaml)?;
-    for entry in &mut merge.rules {
-        if entry.key == "rules"
-            && let MergeOp::Prepend { items } = &mut entry.op
-        {
-            items.retain(|item| {
-                item.as_str()
-                    .and_then(crate::domain::rule_identity_key)
-                    .is_none_or(|existing| existing != identity)
-            });
-        }
-    }
-    merge.rules.retain(|entry| {
-        !(entry.key == "rules"
-            && matches!(&entry.op, MergeOp::Prepend { items } if items.is_empty()))
-    });
-    merge.validate()?;
-    serde_yaml::to_string(&merge).map_err(storage_error)
+/// Remove any rule matching `(RULE_TYPE, normalized_pattern)` from the reserved
+/// `id: "verge-pinned-routes"` step of a `pipeline.yaml` document.
+pub fn remove_pinned_rule_identity(pipeline_yaml: &str, rule: &str) -> Result<String, AppError> {
+    let (mut config, _) = parse_pipeline_or_clash_yaml(pipeline_yaml)?;
+    pipeline::remove_pinned_rule_from_pipeline(&mut config, rule)?;
+    pipeline::serialize_pipeline_yaml(&config)
 }
 
 const MAX_PREVIEW_CHANGE_BYTES: usize = 4096;
@@ -608,18 +259,6 @@ fn yaml_key_as_str(key: &serde_yaml::Value) -> Option<&str> {
         serde_yaml::Value::Tagged(tagged) => yaml_key_as_str(&tagged.value),
         _ => None,
     }
-}
-
-fn is_merge_rule_for_sensitive_key(map: &serde_yaml::Mapping) -> bool {
-    let has_op_or_payload = map.contains_key(serde_yaml::Value::String("op".into()))
-        || map.contains_key(serde_yaml::Value::String("value".into()))
-        || map.contains_key(serde_yaml::Value::String("items".into()));
-    if !has_op_or_payload {
-        return false;
-    }
-    map.get(serde_yaml::Value::String("key".into()))
-        .and_then(yaml_key_as_str)
-        .is_some_and(is_sensitive_preview_key)
 }
 
 fn is_dns_url_scheme(scheme: &str) -> bool {
@@ -718,27 +357,14 @@ pub(crate) fn redact_yaml_value(value: &serde_yaml::Value) -> serde_yaml::Value 
 fn redact_yaml_value_in_context(value: &serde_yaml::Value, dns_context: bool) -> serde_yaml::Value {
     match value {
         serde_yaml::Value::Mapping(map) => {
-            let sensitive_merge_rule = is_merge_rule_for_sensitive_key(map);
             let mut redacted = serde_yaml::Mapping::with_capacity(map.len());
             for (key, val) in map {
                 let key_name = yaml_key_as_str(key);
                 let next_key = redact_yaml_value_in_context(key, dns_context);
                 let child_dns_context =
                     dns_context || key_name.is_some_and(|name| name.eq_ignore_ascii_case("dns"));
-                let next_val = if key_name.is_some_and(is_sensitive_preview_key)
-                    || (sensitive_merge_rule && key_name == Some("value"))
-                {
+                let next_val = if key_name.is_some_and(is_sensitive_preview_key) {
                     serde_yaml::Value::String("[REDACTED]".into())
-                } else if sensitive_merge_rule && key_name == Some("items") {
-                    match val {
-                        serde_yaml::Value::Sequence(items) => serde_yaml::Value::Sequence(
-                            items
-                                .iter()
-                                .map(|_| serde_yaml::Value::String("[REDACTED]".into()))
-                                .collect(),
-                        ),
-                        _ => serde_yaml::Value::String("[REDACTED]".into()),
-                    }
                 } else {
                     redact_yaml_value_in_context(val, child_dns_context)
                 };
@@ -1057,8 +683,19 @@ pub(crate) fn redact_merge_yaml_str(
     ) {
         return Ok(String::new());
     }
-    let (redacted, _, _, _) = redact_yaml_str(cleaned, secret, extra_sensitive, None, max_chars)?;
-    Ok(redacted)
+    let (parsed, _) = parse_pipeline_or_clash_yaml(cleaned)?;
+    let redacted_cfg = pipeline::redact_pipeline_config_for_mcp(&parsed);
+    let rendered = serde_yaml::to_string(&redacted_cfg).map_err(storage_error)?;
+    let scrubbed =
+        crate::application::redact_sensitive_text(&rendered, secret, extra_sensitive).into_owned();
+    let total_chars = scrubbed.chars().count();
+    if total_chars <= max_chars {
+        return Ok(scrubbed);
+    }
+    let truncated: String = scrubbed.chars().take(max_chars).collect();
+    Ok(format!(
+        "{truncated}\n# ... (truncated at {max_chars} of {total_chars} chars)"
+    ))
 }
 
 pub(crate) fn redact_dns_yaml_str(
@@ -1270,93 +907,6 @@ fn render_redacted_preview_value(
     format!("{}\n... (truncated)", &scrubbed[..end])
 }
 
-fn take_sequence(
-    mapping: &mut serde_yaml::Mapping,
-    key: &serde_yaml::Value,
-    name: &str,
-    op: &str,
-) -> Result<Vec<serde_yaml::Value>, AppError> {
-    match mapping.remove(key) {
-        None => Ok(Vec::new()),
-        Some(serde_yaml::Value::Sequence(items)) => Ok(items),
-        Some(_) => Err(AppError::new(
-            ErrorCode::ValidationFailed,
-            format!("merge {op} on '{name}' requires a sequence target"),
-        )),
-    }
-}
-
-fn merge_values(
-    existing: serde_yaml::Value,
-    incoming: &serde_yaml::Value,
-    key: &str,
-) -> Result<serde_yaml::Value, AppError> {
-    match (existing, incoming) {
-        (serde_yaml::Value::Mapping(mut base), serde_yaml::Value::Mapping(patch)) => {
-            for (patch_key, patch_value) in patch {
-                match base.remove(patch_key) {
-                    Some(old) => {
-                        let merged = merge_values(old, patch_value, key)?;
-                        base.insert(patch_key.clone(), merged);
-                    }
-                    None => {
-                        base.insert(patch_key.clone(), patch_value.clone());
-                    }
-                }
-            }
-            Ok(serde_yaml::Value::Mapping(base))
-        }
-        (serde_yaml::Value::Sequence(mut base), serde_yaml::Value::Sequence(patch)) => {
-            for item in patch {
-                let name = item.get("name").and_then(serde_yaml::Value::as_str);
-                let position = name.and_then(|name| {
-                    base.iter().position(|candidate| {
-                        candidate.get("name").and_then(serde_yaml::Value::as_str) == Some(name)
-                    })
-                });
-                match position {
-                    Some(index) => {
-                        base[index] = merge_values(base[index].clone(), item, key)?;
-                    }
-                    None => base.push(item.clone()),
-                }
-            }
-            Ok(serde_yaml::Value::Sequence(base))
-        }
-        (existing, incoming)
-            if !matches!(
-                existing,
-                serde_yaml::Value::Mapping(_) | serde_yaml::Value::Sequence(_)
-            ) && !matches!(
-                incoming,
-                serde_yaml::Value::Mapping(_) | serde_yaml::Value::Sequence(_)
-            ) =>
-        {
-            Ok(incoming.clone())
-        }
-        (existing, incoming) => Err(AppError::new(
-            ErrorCode::ValidationFailed,
-            format!(
-                "merge key '{key}' type conflict: cannot merge {} into {}",
-                yaml_kind(incoming),
-                yaml_kind(&existing),
-            ),
-        )),
-    }
-}
-
-fn yaml_kind(value: &serde_yaml::Value) -> &'static str {
-    match value {
-        serde_yaml::Value::Null => "null",
-        serde_yaml::Value::Bool(_) => "boolean",
-        serde_yaml::Value::Number(_) => "number",
-        serde_yaml::Value::String(_) => "string",
-        serde_yaml::Value::Sequence(_) => "sequence",
-        serde_yaml::Value::Mapping(_) => "mapping",
-        serde_yaml::Value::Tagged(_) => "tagged",
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 pub(crate) struct SettingsFile {
     version: u32,
@@ -1406,24 +956,13 @@ impl SettingsFile {
     }
 }
 
-/// Serialize read-modify-write operations on `settings.json`.
-/// The stable lock file must not be renamed with settings.json.
+/// Single-writer atomic read-modify-write on `config/settings.json` (no `settings.lock`).
 pub(crate) fn with_settings_file<T>(
-    directory: &Path,
+    data_directory: &Path,
     update: impl FnOnce(&mut SettingsFile, &Path) -> Result<T, AppError>,
 ) -> Result<T, AppError> {
-    use fs2::FileExt;
-    fs::create_dir_all(directory).map_err(storage_error)?;
-    let mut options = fs::OpenOptions::new();
-    options.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let paths = DataPaths::new(directory);
-    let lock = options.open(paths.settings_lock()).map_err(storage_error)?;
-    lock.lock_exclusive().map_err(storage_error)?;
+    let paths = DataPaths::new(data_directory);
+    DataPaths::ensure_private_dir(&paths.config_dir()).map_err(storage_error)?;
     let path = paths.settings_file();
     let mut file = SettingsFile::load(&path)?;
     update(&mut file, &path)
@@ -1464,17 +1003,18 @@ fn render_json_value(value: &serde_json::Value) -> String {
 
 #[derive(Clone, Debug)]
 pub struct FileSettingsStore {
-    path: PathBuf,
+    data_dir: PathBuf,
     settings: ApplicationSettings,
     system_proxy_enabled: bool,
 }
 
 impl FileSettingsStore {
     pub fn open(data_directory: impl AsRef<Path>) -> Result<Self, AppError> {
-        let path = DataPaths::new(data_directory.as_ref()).settings_file();
+        let data_dir = data_directory.as_ref().to_path_buf();
+        let path = DataPaths::new(&data_dir).settings_file();
         let file = SettingsFile::load(&path)?;
         Ok(Self {
-            path,
+            data_dir,
             settings: file.settings,
             system_proxy_enabled: file.system_proxy_enabled.unwrap_or(false),
         })
@@ -1486,7 +1026,7 @@ impl FileSettingsStore {
 
     pub fn update(&mut self, settings: ApplicationSettings) -> Result<(), AppError> {
         settings.validate()?;
-        with_settings_file(self.path.parent().unwrap(), |file, path| {
+        with_settings_file(&self.data_dir, |file, path| {
             file.settings = settings.clone();
             file.persist(path)
         })?;
@@ -1500,7 +1040,7 @@ impl FileSettingsStore {
 
     pub(crate) fn set_system_proxy_enabled(&mut self, enabled: bool) -> Result<(), AppError> {
         if self.system_proxy_enabled != enabled {
-            with_settings_file(self.path.parent().unwrap(), |file, path| {
+            with_settings_file(&self.data_dir, |file, path| {
                 file.system_proxy_enabled = Some(enabled);
                 file.persist(path)
             })?;
@@ -1511,14 +1051,33 @@ impl FileSettingsStore {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct ProfileLockFile {
+    version: u32,
+    source_sha256: String,
+    refreshed_at: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct Manifest {
     version: u32,
     selected: Option<ProfileId>,
     profiles: Vec<Profile>,
+    #[serde(
+        default,
+        alias = "global_merge_enabled",
+        skip_serializing_if = "Option::is_none"
+    )]
+    global_pipeline_enabled: Option<bool>,
+    #[serde(
+        default,
+        alias = "profile_merge_enabled",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    profile_pipeline_enabled: BTreeMap<String, bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    global_merge_enabled: Option<bool>,
+    global_script_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    profile_merge_enabled: BTreeMap<String, bool>,
+    profile_script_enabled: BTreeMap<String, bool>,
 }
 
 impl Default for Manifest {
@@ -1527,8 +1086,10 @@ impl Default for Manifest {
             version: MANIFEST_VERSION,
             selected: None,
             profiles: Vec::new(),
-            global_merge_enabled: None,
-            profile_merge_enabled: BTreeMap::new(),
+            global_pipeline_enabled: None,
+            profile_pipeline_enabled: BTreeMap::new(),
+            global_script_enabled: None,
+            profile_script_enabled: BTreeMap::new(),
         }
     }
 }
@@ -1537,10 +1098,12 @@ impl Default for Manifest {
 pub struct FileProfileStore {
     root: PathBuf,
     manifest: Manifest,
-    merge: MergeConfig,
-    merge_draft: MergeConfig,
-    profile_merges: BTreeMap<String, MergeConfig>,
-    profile_merge_drafts: BTreeMap<String, MergeConfig>,
+    merge: PipelineConfig,
+    merge_draft: PipelineConfig,
+    merge_raw: Option<String>,
+    profile_merges: BTreeMap<String, PipelineConfig>,
+    profile_merge_drafts: BTreeMap<String, PipelineConfig>,
+    profile_merge_raws: BTreeMap<String, String>,
     network: Option<crate::domain::CoreNetworkSettings>,
     internal_socket: Option<PathBuf>,
     keychain_service: Option<String>,
@@ -1570,11 +1133,16 @@ impl FileProfileStore {
         Ok(store)
     }
 
+    pub(crate) fn paths(&self) -> DataPaths {
+        DataPaths::new(&self.root)
+    }
+
     fn open_inner(root: PathBuf, keychain_service: Option<String>) -> Result<Self, AppError> {
-        fs::create_dir_all(root.join("profiles")).map_err(storage_error)?;
-        fs::create_dir_all(root.join("snapshots")).map_err(storage_error)?;
-        fs::create_dir_all(root.join("candidates")).map_err(storage_error)?;
-        let path = root.join("profiles.json");
+        let paths = DataPaths::new(&root);
+        DataPaths::ensure_private_dir(&paths.config_dir()).map_err(storage_error)?;
+        DataPaths::ensure_private_dir(&paths.profiles_dir()).map_err(storage_error)?;
+        DataPaths::ensure_private_dir(&paths.compiled_dir()).map_err(storage_error)?;
+        let path = paths.profiles_manifest_file();
         let manifest = if path.exists() {
             let bytes = fs::read(&path).map_err(storage_error)?;
             let manifest: Manifest = serde_json::from_slice(&bytes).map_err(storage_error)?;
@@ -1583,54 +1151,54 @@ impl FileProfileStore {
         } else {
             Manifest::default()
         };
-        let merge_path = root.join("merge.yaml");
-        let merge_draft = if merge_path.exists() {
-            let bytes = fs::read_to_string(&merge_path).map_err(storage_error)?;
-            parse_merge_yaml(&bytes).map_err(|error| {
+        let global_pipeline_path = paths.global_pipeline_file();
+        let (merge_draft, merge_raw) = if global_pipeline_path.exists() {
+            let raw = fs::read_to_string(&global_pipeline_path).map_err(storage_error)?;
+            let (parsed, _) = parse_pipeline_or_clash_yaml(&raw).map_err(|error| {
                 AppError::new(
                     ErrorCode::StorageFailed,
-                    format!("invalid merge config: {}", error.message),
+                    format!("invalid global pipeline config: {}", error.message),
                 )
-            })?
+            })?;
+            (parsed, Some(raw))
         } else {
-            MergeConfig::default()
+            (PipelineConfig::default(), None)
         };
         let global_enabled = manifest
-            .global_merge_enabled
-            .unwrap_or(!merge_draft.rules.is_empty());
+            .global_pipeline_enabled
+            .unwrap_or(!merge_draft.steps.is_empty());
         let merge = if global_enabled {
             merge_draft.clone()
         } else {
-            MergeConfig::default()
+            PipelineConfig::default()
         };
         let mut profile_merges = BTreeMap::new();
         let mut profile_merge_drafts = BTreeMap::new();
+        let mut profile_merge_raws = BTreeMap::new();
         for profile in &manifest.profiles {
-            let merge_file = root
-                .join("profile-merges")
-                .join(format!("{}.yaml", profile.id.as_str()));
-            let profile_merge = if merge_file.exists() {
-                let content = fs::read_to_string(&merge_file).map_err(storage_error)?;
-                parse_merge_yaml(&content).map_err(|error| {
-                    AppError::new(
-                        ErrorCode::StorageFailed,
-                        format!("invalid profile merge config: {}", error.message),
-                    )
-                })?
-            } else {
-                MergeConfig::default()
-            };
-            if !profile_merge.rules.is_empty() {
+            let pipeline_file = paths.profile_pipeline_file(profile.id.as_str());
+            if pipeline_file.exists() {
+                let content = fs::read_to_string(&pipeline_file).map_err(storage_error)?;
+                let (profile_pipeline, _) =
+                    parse_pipeline_or_clash_yaml(&content).map_err(|error| {
+                        AppError::new(
+                            ErrorCode::StorageFailed,
+                            format!("invalid profile pipeline config: {}", error.message),
+                        )
+                    })?;
                 let key = profile.id.as_str().to_owned();
-                let enabled = manifest
-                    .profile_merge_enabled
-                    .get(&key)
-                    .copied()
-                    .unwrap_or(true);
-                if enabled {
-                    profile_merges.insert(key.clone(), profile_merge.clone());
+                if !profile_pipeline.steps.is_empty() {
+                    let enabled = manifest
+                        .profile_pipeline_enabled
+                        .get(&key)
+                        .copied()
+                        .unwrap_or(true);
+                    if enabled {
+                        profile_merges.insert(key.clone(), profile_pipeline.clone());
+                    }
+                    profile_merge_drafts.insert(key.clone(), profile_pipeline);
                 }
-                profile_merge_drafts.insert(key, profile_merge);
+                profile_merge_raws.insert(key, content);
             }
         }
         let network = network::load(&root, keychain_service.as_deref())?;
@@ -1648,8 +1216,10 @@ impl FileProfileStore {
             manifest,
             merge,
             merge_draft,
+            merge_raw,
             profile_merges,
             profile_merge_drafts,
+            profile_merge_raws,
             network,
             internal_socket: None,
             keychain_service,
@@ -1692,108 +1262,191 @@ impl FileProfileStore {
         Ok(self.profile_path(id))
     }
 
-    pub fn merge(&self) -> &MergeConfig {
+    pub fn merge(&self) -> &PipelineConfig {
         &self.merge
     }
 
-    /// 判断全局覆写（Global Merge）是否处于启用状态。
-    pub fn global_merge_enabled(&self) -> bool {
-        self.manifest
-            .global_merge_enabled
-            .unwrap_or(!self.merge_draft.rules.is_empty())
+    pub fn global_pipeline_draft(&self) -> &PipelineConfig {
+        &self.merge_draft
     }
 
-    /// 返回清单中显式记录的全局覆写启用覆盖值（`None` 表示尚未显式切换，按草稿非空默认生效）。
+    pub fn global_pipeline_revision(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let raw = self.merge_raw.as_deref().unwrap_or(EMPTY_PIPELINE_YAML);
+        let enabled = self.global_merge_enabled();
+        let override_flag = self.manifest.global_pipeline_enabled;
+        let payload = serde_json::to_vec(&("global-pipeline:v1", raw, enabled, override_flag))
+            .unwrap_or_default();
+        hex::encode(Sha256::digest(payload))
+    }
+
+    pub fn profile_pipeline_revision(&self, id: &ProfileId) -> Result<String, AppError> {
+        use sha2::{Digest, Sha256};
+        self.require_profile(id)?;
+        let raw = self
+            .profile_merge_raws
+            .get(id.as_str())
+            .map(String::as_str)
+            .unwrap_or(EMPTY_PIPELINE_YAML);
+        let enabled = self.profile_merge_enabled(id);
+        let override_flag = self.profile_merge_enabled_override(id);
+        let payload = serde_json::to_vec(&(
+            "profile-pipeline:v1",
+            id.as_str(),
+            raw,
+            enabled,
+            override_flag,
+        ))
+        .unwrap_or_default();
+        Ok(hex::encode(Sha256::digest(payload)))
+    }
+
+    /// Execute a `PipelineConfig` with Verge's Boa 0.22 sandbox for `op: js` steps.
+    pub(crate) fn apply_pipeline_with_boa(
+        &self,
+        id: &ProfileId,
+        profile_name: &str,
+        source: &serde_yaml::Value,
+        pipeline_cfg: &PipelineConfig,
+        scripts_root: Option<&Path>,
+        redact_js_input: bool,
+    ) -> Result<
+        (
+            serde_yaml::Value,
+            Vec<String>,
+            Vec<pipeline::PipelineWarning>,
+        ),
+        AppError,
+    > {
+        let mut logs = Vec::new();
+        let output = pipeline::apply_pipeline_to_value_with_root(
+            source,
+            pipeline_cfg,
+            scripts_root,
+            |code, value, _step_id| {
+                let input = if redact_js_input {
+                    redact_yaml_value(&value)
+                } else {
+                    value
+                };
+                let step =
+                    crate::script::transform(id, profile_name, &input, vec![code.to_owned()])?;
+                logs.extend(step.logs);
+                serde_yaml::from_str::<serde_yaml::Value>(&step.yaml).map_err(storage_error)
+            },
+        )?;
+        Ok((output.value, logs, output.warnings))
+    }
+
+    /// 判断全局处理链（Global Pipeline）是否处于启用状态。
+    pub fn global_merge_enabled(&self) -> bool {
+        self.manifest
+            .global_pipeline_enabled
+            .unwrap_or(!self.merge_draft.steps.is_empty())
+    }
+
+    /// 返回清单中显式记录的全局处理链启用覆盖值（`None` 表示尚未显式切换，按草稿非空默认生效）。
     pub fn global_merge_enabled_override(&self) -> Option<bool> {
-        self.manifest.global_merge_enabled
+        self.manifest.global_pipeline_enabled
     }
 
     fn sync_effective_global_merge(&mut self) {
         self.merge = if self.global_merge_enabled() {
             self.merge_draft.clone()
         } else {
-            MergeConfig::default()
+            PipelineConfig::default()
         };
     }
 
-    /// 设置或清除清单中的全局覆写启用覆盖值；禁用时保留磁盘上的 `merge.yaml` 草稿但编译跳过。
+    /// 设置或清除清单中的全局处理链启用覆盖值；禁用时保留磁盘上的 `global-pipeline.yaml` 草稿但编译跳过。
     pub fn set_merge_enabled_override(&mut self, enabled: Option<bool>) -> Result<(), AppError> {
         for profile in self.list() {
             self.protect_compilation(&profile.id)?;
         }
-        let previous_flag = self.manifest.global_merge_enabled;
+        let previous_flag = self.manifest.global_pipeline_enabled;
         let previous_effective = self.merge.clone();
-        self.manifest.global_merge_enabled = enabled;
+        self.manifest.global_pipeline_enabled = enabled;
         self.sync_effective_global_merge();
         if let Err(error) = self.save_manifest() {
-            self.manifest.global_merge_enabled = previous_flag;
+            self.manifest.global_pipeline_enabled = previous_flag;
             self.merge = previous_effective;
             return Err(error);
         }
         Ok(())
     }
 
-    /// 独立切换全局覆写启用状态；禁用时保留磁盘上的 `merge.yaml` 草稿但编译跳过。
+    /// 独立切换全局处理链启用状态；禁用时保留磁盘上的 `global-pipeline.yaml` 草稿但编译跳过。
     pub fn set_merge_enabled(&mut self, enabled: bool) -> Result<(), AppError> {
         self.set_merge_enabled_override(Some(enabled))
     }
 
-    /// 供界面编辑的 merge 配置 YAML 文本（始终返回磁盘草稿，不受启用开关影响）。
+    /// 供界面编辑的全局处理链 YAML 文本（始终返回磁盘原样草稿，100% 保留 `# 注释`）。
     pub fn merge_yaml(&self) -> Result<String, AppError> {
-        serde_yaml::to_string(&self.merge_draft).map_err(storage_error)
+        if let Some(raw) = &self.merge_raw {
+            return Ok(raw.clone());
+        }
+        if self.merge_draft.steps.is_empty() {
+            return Ok(EMPTY_PIPELINE_YAML.to_owned());
+        }
+        pipeline::serialize_pipeline_yaml(&self.merge_draft)
     }
 
-    /// 解析并校验 merge 配置 YAML,原子写入后替换内存副本;失败时保持原配置。
+    /// 解析并校验全局处理链 YAML（`pipeline.yaml` v1 或原生 Clash 覆写），原样原子写入磁盘；失败时保持原配置。
     pub fn set_merge_yaml(&mut self, yaml: &str) -> Result<(), AppError> {
-        let merge = parse_merge_yaml(yaml)?;
-        let bytes = serde_yaml::to_string(&merge).map_err(storage_error)?;
+        let (pipeline_cfg, verbatim) = parse_pipeline_or_clash_yaml(yaml)?;
         for profile in self.list() {
             self.protect_compilation(&profile.id)?;
         }
-        let previous_draft = std::mem::replace(&mut self.merge_draft, merge);
+        let path = self.paths().global_pipeline_file();
+        let previous_draft = std::mem::replace(&mut self.merge_draft, pipeline_cfg);
+        let previous_raw = self.merge_raw.clone();
         let previous_effective = self.merge.clone();
+        self.merge_raw = Some(verbatim.clone());
         self.sync_effective_global_merge();
-        if let Err(error) = atomic_write(&self.root.join("merge.yaml"), bytes.as_bytes()) {
+        let write_result = DataPaths::ensure_private_dir(&self.paths().profiles_dir())
+            .and_then(|()| atomic_write_private(&path, verbatim.as_bytes()));
+        if let Err(error) = write_result {
             self.merge_draft = previous_draft;
+            self.merge_raw = previous_raw;
             self.merge = previous_effective;
             return Err(storage_error(error));
         }
         Ok(())
     }
 
-    /// 读取单个配置的生效中专属覆写（Profile Merge）；未配置或已禁用时返回空 MergeConfig。
-    pub fn profile_merge(&self, id: &ProfileId) -> MergeConfig {
+    /// 读取单个配置的生效中专属处理链（Profile Pipeline）；未配置或已禁用时返回空 `PipelineConfig`。
+    pub fn profile_merge(&self, id: &ProfileId) -> PipelineConfig {
         self.profile_merges
             .get(id.as_str())
             .cloned()
             .unwrap_or_default()
     }
 
-    /// 读取单个配置保存在磁盘上的专属覆写草稿（不受启用开关影响）。
-    pub fn profile_merge_draft(&self, id: &ProfileId) -> MergeConfig {
+    /// 读取单个配置保存在磁盘上的专属处理链草稿（不受启用开关影响）。
+    pub fn profile_merge_draft(&self, id: &ProfileId) -> PipelineConfig {
         self.profile_merge_drafts
             .get(id.as_str())
             .cloned()
             .unwrap_or_default()
     }
 
-    /// 判断单个配置是否启用了专属覆写（Profile Merge）。
+    /// 判断单个配置是否启用了专属处理链（Profile Pipeline）。
     pub fn profile_merge_enabled(&self, id: &ProfileId) -> bool {
         self.manifest
-            .profile_merge_enabled
+            .profile_pipeline_enabled
             .get(id.as_str())
             .copied()
             .unwrap_or_else(|| {
                 self.profile_merge_drafts
                     .get(id.as_str())
-                    .is_some_and(|merge| !merge.rules.is_empty())
+                    .is_some_and(|cfg| !cfg.steps.is_empty())
             })
     }
 
-    /// 返回清单中显式记录的单配置覆写启用覆盖值（`None` 表示尚未显式切换）。
+    /// 返回清单中显式记录的单配置处理链启用覆盖值（`None` 表示尚未显式切换）。
     pub fn profile_merge_enabled_override(&self, id: &ProfileId) -> Option<bool> {
         self.manifest
-            .profile_merge_enabled
+            .profile_pipeline_enabled
             .get(id.as_str())
             .copied()
     }
@@ -1802,7 +1455,7 @@ impl FileProfileStore {
         let key = id.as_str();
         if self.profile_merge_enabled(id)
             && let Some(draft) = self.profile_merge_drafts.get(key)
-            && !draft.rules.is_empty()
+            && !draft.steps.is_empty()
         {
             self.profile_merges.insert(key.to_owned(), draft.clone());
         } else {
@@ -1810,7 +1463,7 @@ impl FileProfileStore {
         }
     }
 
-    /// 设置或清除清单中单个配置专属覆写的启用覆盖值；禁用时保留磁盘草稿但编译跳过。
+    /// 设置或清除清单中单个配置专属处理链的启用覆盖值；禁用时保留磁盘草稿但编译跳过。
     pub fn set_profile_merge_enabled_override(
         &mut self,
         id: &ProfileId,
@@ -1822,9 +1475,9 @@ impl FileProfileStore {
         let previous_flag = match enabled {
             Some(flag) => self
                 .manifest
-                .profile_merge_enabled
+                .profile_pipeline_enabled
                 .insert(key.clone(), flag),
-            None => self.manifest.profile_merge_enabled.remove(&key),
+            None => self.manifest.profile_pipeline_enabled.remove(&key),
         };
         let previous_effective = self.profile_merges.get(&key).cloned();
         self.sync_effective_profile_merge(id);
@@ -1832,11 +1485,11 @@ impl FileProfileStore {
             match previous_flag {
                 Some(prev) => {
                     self.manifest
-                        .profile_merge_enabled
+                        .profile_pipeline_enabled
                         .insert(key.clone(), prev);
                 }
                 None => {
-                    self.manifest.profile_merge_enabled.remove(&key);
+                    self.manifest.profile_pipeline_enabled.remove(&key);
                 }
             }
             match previous_effective {
@@ -1852,7 +1505,7 @@ impl FileProfileStore {
         Ok(())
     }
 
-    /// 独立切换单个配置专属覆写的启用状态；禁用时保留磁盘上的 YAML 草稿但编译跳过。
+    /// 独立切换单个配置专属处理链的启用状态；禁用时保留磁盘上的 YAML 草稿但编译跳过。
     pub fn set_profile_merge_enabled(
         &mut self,
         id: &ProfileId,
@@ -1861,45 +1514,89 @@ impl FileProfileStore {
         self.set_profile_merge_enabled_override(id, Some(enabled))
     }
 
-    /// 读取单个配置的专属覆写（Profile Merge）YAML 文本（始终返回磁盘草稿）。
+    /// 读取单个配置的专属处理链（Profile Pipeline）YAML 文本（始终返回磁盘原样草稿，100% 保留 `# 注释`）。
     pub fn profile_merge_yaml(&self, id: &ProfileId) -> Result<String, AppError> {
         self.require_profile(id)?;
-        serde_yaml::to_string(&self.profile_merge_draft(id)).map_err(storage_error)
+        if let Some(raw) = self.profile_merge_raws.get(id.as_str()) {
+            return Ok(raw.clone());
+        }
+        let draft = self.profile_merge_draft(id);
+        if draft.steps.is_empty() {
+            return Ok(EMPTY_PIPELINE_YAML.to_owned());
+        }
+        pipeline::serialize_pipeline_yaml(&draft)
     }
 
-    /// 校验并原子持久化单个配置的专属覆写（Profile Merge）；规则列表为空时清理磁盘文件。
+    /// 校验并原子持久化单个配置的专属处理链（Profile Pipeline）；空且无注释时清理磁盘文件。
     pub fn set_profile_merge(
         &mut self,
         id: &ProfileId,
-        merge: MergeConfig,
+        pipeline_cfg: PipelineConfig,
+    ) -> Result<(), AppError> {
+        let verbatim = if pipeline_cfg.steps.is_empty() {
+            EMPTY_PIPELINE_YAML.to_owned()
+        } else {
+            pipeline::serialize_pipeline_yaml(&pipeline_cfg)?
+        };
+        self.set_profile_pipeline_inner(id, pipeline_cfg, verbatim)
+    }
+
+    /// 解析 YAML 并原样持久化单个配置的专属处理链（Profile Pipeline）。
+    pub fn set_profile_merge_yaml(&mut self, id: &ProfileId, yaml: &str) -> Result<(), AppError> {
+        let (pipeline_cfg, verbatim) = parse_pipeline_or_clash_yaml(yaml)?;
+        self.set_profile_pipeline_inner(id, pipeline_cfg, verbatim)
+    }
+
+    fn set_profile_pipeline_inner(
+        &mut self,
+        id: &ProfileId,
+        pipeline_cfg: PipelineConfig,
+        verbatim: String,
     ) -> Result<(), AppError> {
         self.require_profile(id)?;
-        merge.validate()?;
+        pipeline_cfg.validate()?;
         self.protect_compilation(id)?;
         let path = self.profile_merge_path(id);
         let key = id.as_str().to_owned();
-        if merge.rules.is_empty() {
+        let has_comments = verbatim.contains('#');
+        if pipeline_cfg.steps.is_empty() && !has_comments {
             match fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(storage_error(error)),
             }
             self.profile_merge_drafts.remove(&key);
+            self.profile_merge_raws.remove(&key);
             self.sync_effective_profile_merge(id);
             return Ok(());
         }
-        fs::create_dir_all(self.root.join("profile-merges")).map_err(storage_error)?;
-        let bytes = serde_yaml::to_string(&merge).map_err(storage_error)?;
-        let previous_draft = self.profile_merge_drafts.insert(key.clone(), merge);
+        DataPaths::ensure_private_dir(&self.paths().profile_dir(id.as_str()))
+            .map_err(storage_error)?;
+        let previous_draft = if pipeline_cfg.steps.is_empty() {
+            self.profile_merge_drafts.remove(&key)
+        } else {
+            self.profile_merge_drafts.insert(key.clone(), pipeline_cfg)
+        };
+        let previous_raw = self
+            .profile_merge_raws
+            .insert(key.clone(), verbatim.clone());
         let previous_effective = self.profile_merges.get(&key).cloned();
         self.sync_effective_profile_merge(id);
-        if let Err(error) = atomic_write(&path, bytes.as_bytes()) {
+        if let Err(error) = atomic_write_private(&path, verbatim.as_bytes()) {
             match previous_draft {
                 Some(prev) => {
                     self.profile_merge_drafts.insert(key.clone(), prev);
                 }
                 None => {
                     self.profile_merge_drafts.remove(&key);
+                }
+            }
+            match previous_raw {
+                Some(prev) => {
+                    self.profile_merge_raws.insert(key.clone(), prev);
+                }
+                None => {
+                    self.profile_merge_raws.remove(&key);
                 }
             }
             match previous_effective {
@@ -1913,12 +1610,6 @@ impl FileProfileStore {
             return Err(storage_error(error));
         }
         Ok(())
-    }
-
-    /// 解析 YAML 并持久化单个配置的专属覆写（Profile Merge）。
-    pub fn set_profile_merge_yaml(&mut self, id: &ProfileId, yaml: &str) -> Result<(), AppError> {
-        let merge = parse_merge_yaml(yaml)?;
-        self.set_profile_merge(id, merge)
     }
 
     /// 源配置 → 全局覆写 → 配置覆写 → 全局脚本 → 配置脚本 → 网络/系统注入，供界面预览。
@@ -1972,74 +1663,101 @@ impl FileProfileStore {
         Ok((post_script, rendered))
     }
 
-    /// 计算脚本执行前的合并结果（Subscription Source → Global Merge → candidate Profile Merge）。
+    /// 计算脚本执行前的合并结果（Subscription Source → Global Pipeline → candidate Profile Pipeline）。
     pub(crate) fn preview_profile_merge_pre_script(
         &self,
         id: &ProfileId,
         yaml: &str,
     ) -> Result<serde_yaml::Value, AppError> {
-        self.require_profile(id)?;
-        let profile_merge = parse_merge_yaml(yaml)?;
+        let profile = &self.manifest.profiles[self.profile_index(id)?];
+        let profile_pipeline = parse_merge_yaml(yaml)?;
         let source: serde_yaml::Value =
             serde_yaml::from_str(&self.yaml(id)?).map_err(storage_error)?;
-        let after_global = apply_merge(&source, &self.merge)?;
-        apply_merge(&after_global, &profile_merge)
+        let paths = self.paths();
+        let global_root = paths.profiles_dir();
+        let profile_root = paths.profile_dir(id.as_str());
+        let (after_global, _, _) = self.apply_pipeline_with_boa(
+            id,
+            &profile.name,
+            &source,
+            &self.merge,
+            Some(&global_root),
+            false,
+        )?;
+        let (after_profile, _, _) = self.apply_pipeline_with_boa(
+            id,
+            &profile.name,
+            &after_global,
+            &profile_pipeline,
+            Some(&profile_root),
+            false,
+        )?;
+        Ok(after_profile)
     }
 
-    /// Enforce agent-connection restrictions on `UpdateMergeConfig` (both structured Verge
-    /// `MergeConfig` and standard Clash/Mihomo override YAML): blocks adding/modifying/removing
-    /// non-allowlisted network/core merge rules, enforces reserved-key checks, and verifies
-    /// effective network/listener/DNS/TUN fields do not change for any profile.
+    /// Enforce agent-connection restrictions on Global Pipeline mutations:
+    /// blocks `op: js` changes, enforces the 12-key `AGENT_ALLOWED_PIPELINE_KEYS` allowlist
+    /// (excluding removed `global-client-fingerprint`), enforces reserved-key checks, and verifies
+    /// effective network/listener/DNS/TUN/inbound fields do not change for any profile.
     pub fn validate_agent_merge_update(&self, yaml: &str) -> Result<(), AppError> {
-        let next_merge = parse_merge_yaml(yaml)?;
-        let current_restricted: Vec<&MergeRule> = self
-            .merge_draft
-            .rules
-            .iter()
-            .filter(|rule| !AGENT_ALLOWED_MERGE_KEYS.contains(&rule.key.as_str()))
-            .collect();
-        let next_restricted: Vec<&MergeRule> = next_merge
-            .rules
-            .iter()
-            .filter(|rule| !AGENT_ALLOWED_MERGE_KEYS.contains(&rule.key.as_str()))
-            .collect();
-        if current_restricted != next_restricted {
-            return Err(AppError::new(
-                ErrorCode::PermissionDenied,
-                "agent merge writes may only add, modify, or remove safe routing/runtime keys; network, listener, DNS, TUN, and core settings are restricted",
-            ));
-        }
+        let next_pipeline = parse_merge_yaml(yaml)?;
+        self.validate_agent_global_pipeline_config(&next_pipeline, "agent pipeline write")
+    }
+
+    pub(crate) fn validate_agent_global_pipeline_config(
+        &self,
+        next_pipeline: &PipelineConfig,
+        action: &str,
+    ) -> Result<(), AppError> {
+        pipeline::validate_agent_pipeline_update(&self.merge_draft, next_pipeline)?;
         for profile in self.list() {
-            let current_value = self.effective_value(&profile.id)?;
+            let current_value = self.effective_value_ephemeral(&profile.id)?;
             let profile_merge = self.profile_merge(&profile.id);
             let next_value = self.apply_network(
-                self.compile(
+                self.compile_ephemeral(
                     &profile.id,
                     &self.yaml(&profile.id)?,
-                    &next_merge,
+                    next_pipeline,
                     &profile_merge,
-                    CompileMode::MergePreview,
+                    None,
                 )?
                 .0,
             )?;
-            ensure_protected_network_keys_unchanged(
+            pipeline::ensure_no_dangerous_inbound_keys_mutated(
                 &current_value,
                 &next_value,
-                "agent merge write",
+                action,
+                &profile.name,
+            )?;
+            pipeline::ensure_protected_network_keys_unchanged(
+                &current_value,
+                &next_value,
+                action,
                 &profile.name,
             )?;
         }
         Ok(())
     }
 
-    /// Enforce agent-connection restrictions on per-profile `Profile Merge` mutations
-    /// (including Agent `PinConnectionRule`, `PreviewPinConnectionRule`, and MCP `ProfileMergeConfig` undo):
-    /// blocks adding/modifying/removing non-allowlisted keys and verifies that effective protected
-    /// network/listener/DNS/TUN/inbound fields do not change even when JS scripts are enabled.
+    /// Enforce agent-connection restrictions on per-profile `Profile Pipeline` mutations
+    /// (including Agent `PinConnectionRule`, `PreviewPinConnectionRule`, MCP pipeline tools,
+    /// and undo): blocks `op: js` mutations, enforces 12-key allowlist, and verifies that
+    /// effective protected network/listener/DNS/TUN/inbound fields do not change even when
+    /// JS scripts are enabled.
     pub fn validate_agent_profile_merge_update(
         &self,
         id: &ProfileId,
         yaml: &str,
+        action: &str,
+    ) -> Result<(), AppError> {
+        let next_pipeline = parse_merge_yaml(yaml)?;
+        self.validate_agent_profile_pipeline_config(id, &next_pipeline, action)
+    }
+
+    pub(crate) fn validate_agent_profile_pipeline_config(
+        &self,
+        id: &ProfileId,
+        next_pipeline: &PipelineConfig,
         action: &str,
     ) -> Result<(), AppError> {
         let profile = self
@@ -2047,42 +1765,81 @@ impl FileProfileStore {
             .iter()
             .find(|p| &p.id == id)
             .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Profile not found"))?;
-        let current_merge = self.profile_merge_draft(id);
-        let next_merge = parse_merge_yaml(yaml)?;
-        let current_restricted: Vec<&MergeRule> = current_merge
-            .rules
-            .iter()
-            .filter(|rule| !AGENT_ALLOWED_MERGE_KEYS.contains(&rule.key.as_str()))
-            .collect();
-        let next_restricted: Vec<&MergeRule> = next_merge
-            .rules
-            .iter()
-            .filter(|rule| !AGENT_ALLOWED_MERGE_KEYS.contains(&rule.key.as_str()))
-            .collect();
-        if current_restricted != next_restricted {
-            return Err(AppError::new(
-                ErrorCode::PermissionDenied,
-                "agent profile merge writes may only add, modify, or remove safe routing/runtime keys; network, listener, DNS, TUN, and core settings are restricted",
-            ));
-        }
+        let current_pipeline = self.profile_merge_draft(id);
+        pipeline::validate_agent_pipeline_update(&current_pipeline, next_pipeline)?;
         let current_value = self.effective_value_ephemeral(id)?;
         let next_value = self.apply_network(
-            self.compile_ephemeral(id, &self.yaml(id)?, &self.merge, &next_merge, None)?
+            self.compile_ephemeral(id, &self.yaml(id)?, &self.merge, next_pipeline, None)?
                 .0,
         )?;
-        ensure_no_dangerous_inbound_keys_mutated(
+        pipeline::ensure_no_dangerous_inbound_keys_mutated(
             &current_value,
             &next_value,
             action,
             &profile.name,
         )?;
-        ensure_protected_network_keys_unchanged(
+        pipeline::ensure_protected_network_keys_unchanged(
             &current_value,
             &next_value,
             action,
             &profile.name,
         )?;
         Ok(())
+    }
+
+    /// Zero-write ephemeral preview of a candidate Global or Profile `PipelineConfig`,
+    /// returning `(redacted_diff, compiled_effective_value, pipeline_warnings)`.
+    pub(crate) fn preview_pipeline_diff_ephemeral(
+        &self,
+        scope: Option<&ProfileId>,
+        target_id: &ProfileId,
+        candidate: &PipelineConfig,
+        secret: &str,
+        extra_sensitive: &[&str],
+    ) -> Result<
+        (
+            crate::domain::MergePreviewDiff,
+            serde_yaml::Value,
+            Vec<pipeline::PipelineWarning>,
+        ),
+        AppError,
+    > {
+        let current_value = self.effective_value_ephemeral(target_id)?;
+        let source = self.yaml(target_id)?;
+        let profile_pipeline_owned = self.profile_merge(target_id);
+        let (global_cfg, profile_cfg) = match scope {
+            None => (candidate, &profile_pipeline_owned),
+            Some(scoped_id) => {
+                if scoped_id != target_id {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "Preview target must match the scoped profile",
+                    ));
+                }
+                (&self.merge, candidate)
+            }
+        };
+        let redact_js_input = candidate
+            .steps
+            .iter()
+            .any(|step| step.enabled && matches!(step.op, PipelineOp::Js(_)));
+        let (compiled, _logs, warnings) = self.compile_ephemeral_with_warnings_inner(
+            target_id,
+            &source,
+            global_cfg,
+            profile_cfg,
+            None,
+            redact_js_input,
+        )?;
+        let next_value = self.apply_network(compiled)?;
+        let diff = build_redacted_merge_diff(
+            target_id,
+            &current_value,
+            &next_value,
+            secret,
+            extra_sensitive,
+        );
+        Ok((diff, next_value, warnings))
     }
 
     /// Enforce agent-connection restrictions on switching active profiles:
@@ -2159,14 +1916,28 @@ impl FileProfileStore {
     ) -> Result<serde_yaml::Value, AppError> {
         let parsed = parse_yaml_mapping(yaml)?;
         ensure_no_dangerous_inbound_keys_present(&parsed, "agent local profile creation", name)?;
-        let mut merged = apply_merge(&parsed, &self.merge)?;
+        let global_root = self.paths().profiles_dir();
+        let (mut merged, _, _) = self.apply_pipeline_with_boa(
+            id,
+            name,
+            &parsed,
+            &self.merge,
+            Some(&global_root),
+            false,
+        )?;
         if let Some(global_script) = self.script(None)?.active {
             let transformed = crate::script::transform(id, name, &merged, vec![global_script])?;
             merged = serde_yaml::from_str(&transformed.yaml).map_err(storage_error)?;
         }
         let compiled = self.apply_network(merged)?;
-        let empty_merged =
-            apply_merge(&serde_yaml::Value::Mapping(Default::default()), &self.merge)?;
+        let (empty_merged, _, _) = self.apply_pipeline_with_boa(
+            id,
+            name,
+            &serde_yaml::Value::Mapping(Default::default()),
+            &self.merge,
+            Some(&global_root),
+            false,
+        )?;
         let baseline_after_network = self.apply_network(empty_merged)?;
         ensure_no_dangerous_inbound_keys_mutated(
             &baseline_after_network,
@@ -2454,11 +2225,10 @@ impl FileProfileStore {
     pub fn prepare_merge_candidate(&self, id: &ProfileId) -> Result<CandidateConfig, AppError> {
         self.require_profile(id)?;
         let yaml = self.merged_yaml(id)?;
-        let path = self
-            .root
-            .join("candidates")
-            .join(format!("{}.merge.yaml", id.as_str()));
-        atomic_write(&path, yaml.as_bytes()).map_err(storage_error)?;
+        let compiled_dir = self.paths().compiled_dir();
+        DataPaths::ensure_private_dir(&compiled_dir).map_err(storage_error)?;
+        let path = compiled_dir.join(format!("{}.merge.yaml", id.as_str()));
+        atomic_write_private(&path, yaml.as_bytes()).map_err(storage_error)?;
         Ok(CandidateConfig {
             id: id.clone(),
             path,
@@ -2499,7 +2269,9 @@ impl FileProfileStore {
             )?
             .0;
         let runtime = self.render_compiled_runtime(&compiled, controller, secret)?;
-        let path = self.runtime_config_path();
+        let paths = self.paths();
+        paths.ensure_private_runtime_dir().map_err(storage_error)?;
+        let path = paths.runtime_config_yaml();
         atomic_write_private(&path, runtime.as_bytes()).map_err(storage_error)?;
         Ok(path)
     }
@@ -2592,10 +2364,9 @@ impl FileProfileStore {
             .compile(id, yaml, &self.merge, &profile_merge, CompileMode::Runtime)?
             .0;
         let runtime = self.render_compiled_runtime(&compiled, controller, secret)?;
-        let path = self
-            .root
-            .join("candidates")
-            .join(format!("{}.runtime.yaml", id.as_str()));
+        let compiled_dir = self.paths().compiled_dir();
+        DataPaths::ensure_private_dir(&compiled_dir).map_err(storage_error)?;
+        let path = compiled_dir.join(format!("{}.runtime.yaml", id.as_str()));
         atomic_write_private(&path, runtime.as_bytes()).map_err(storage_error)?;
         Ok(CandidateConfig {
             id: id.clone(),
@@ -2622,11 +2393,10 @@ impl FileProfileStore {
         self.require_profile(id)?;
         validate_yaml(yaml)?;
         self.protect_compilation(id)?;
-        let path = self
-            .root
-            .join("candidates")
-            .join(format!("{}.yaml", id.as_str()));
-        atomic_write(&path, yaml.as_bytes()).map_err(storage_error)?;
+        let compiled_dir = self.paths().compiled_dir();
+        DataPaths::ensure_private_dir(&compiled_dir).map_err(storage_error)?;
+        let path = compiled_dir.join(format!("{}.yaml", id.as_str()));
+        atomic_write_private(&path, yaml.as_bytes()).map_err(storage_error)?;
         Ok(CandidateConfig {
             id: id.clone(),
             path,
@@ -2642,6 +2412,18 @@ impl FileProfileStore {
         self.replace_yaml(candidate.id(), &yaml, now)
     }
 
+    fn write_profile_lock(&self, id: &ProfileId, yaml: &str, now: i64) -> Result<(), AppError> {
+        use sha2::{Digest, Sha256};
+        let lock = ProfileLockFile {
+            version: PROFILE_LOCK_VERSION,
+            source_sha256: hex::encode(Sha256::digest(yaml.as_bytes())),
+            refreshed_at: now,
+        };
+        let bytes = serde_json::to_vec_pretty(&lock).map_err(storage_error)?;
+        atomic_write_private(&self.paths().profile_lock_file(id.as_str()), &bytes)
+            .map_err(storage_error)
+    }
+
     pub fn import(&mut self, profile: Profile, yaml: &str) -> Result<(), AppError> {
         validate_yaml(yaml)?;
         if self
@@ -2652,6 +2434,10 @@ impl FileProfileStore {
         {
             return Err(AppError::new(ErrorCode::Conflict, "profile already exists"));
         }
+
+        let paths = self.paths();
+        let profile_dir = paths.profile_dir(profile.id.as_str());
+        DataPaths::ensure_private_dir(&profile_dir).map_err(storage_error)?;
 
         let snapshot_path = self.snapshot_path(&profile.id);
         match fs::remove_file(snapshot_path) {
@@ -2666,11 +2452,18 @@ impl FileProfileStore {
         }
         self.profile_merges.remove(profile.id.as_str());
         self.profile_merge_drafts.remove(profile.id.as_str());
+        self.profile_merge_raws.remove(profile.id.as_str());
         let previous_merge_flag = self
             .manifest
-            .profile_merge_enabled
+            .profile_pipeline_enabled
             .remove(profile.id.as_str());
-        atomic_write(&self.profile_path(&profile.id), yaml.as_bytes()).map_err(storage_error)?;
+        let previous_script_flag = self
+            .manifest
+            .profile_script_enabled
+            .remove(profile.id.as_str());
+        atomic_write_private(&self.profile_path(&profile.id), yaml.as_bytes())
+            .map_err(storage_error)?;
+        self.write_profile_lock(&profile.id, yaml, profile.updated_at)?;
         let profile_id = profile.id.clone();
         let created_at = profile.updated_at;
         self.manifest.profiles.push(profile);
@@ -2682,10 +2475,15 @@ impl FileProfileStore {
                 .expect("profile was just pushed");
             if let Some(prev) = previous_merge_flag {
                 self.manifest
-                    .profile_merge_enabled
+                    .profile_pipeline_enabled
                     .insert(profile.id.as_str().to_owned(), prev);
             }
-            let _ = fs::remove_file(self.profile_path(&profile.id));
+            if let Some(prev) = previous_script_flag {
+                self.manifest
+                    .profile_script_enabled
+                    .insert(profile.id.as_str().to_owned(), prev);
+            }
+            let _ = fs::remove_dir_all(paths.profile_dir(profile.id.as_str()));
             return Err(error);
         }
         self.next_profile_instance = self.next_profile_instance.saturating_add(1);
@@ -2700,18 +2498,23 @@ impl FileProfileStore {
         validate_yaml(yaml)?;
         let index = self.profile_index(id)?;
         let old_yaml = self.yaml(id)?;
-        atomic_write(&self.snapshot_path(id), old_yaml.as_bytes()).map_err(storage_error)?;
-        atomic_write(&self.profile_path(id), yaml.as_bytes()).map_err(storage_error)?;
+        DataPaths::ensure_private_dir(&self.paths().profile_dir(id.as_str()))
+            .map_err(storage_error)?;
+        atomic_write_private(&self.snapshot_path(id), old_yaml.as_bytes())
+            .map_err(storage_error)?;
+        atomic_write_private(&self.profile_path(id), yaml.as_bytes()).map_err(storage_error)?;
 
         let old_profile = self.manifest.profiles[index].clone();
+        self.write_profile_lock(id, yaml, now)?;
         self.manifest.profiles[index].updated_at = now;
         self.manifest.profiles[index].next_update_at =
             next_run(&self.manifest.profiles[index].update_policy, now)?;
         self.manifest.profiles[index].consecutive_failures = 0;
         self.manifest.profiles[index].last_error = None;
         if let Err(error) = self.save_manifest() {
-            self.manifest.profiles[index] = old_profile;
-            let _ = atomic_write(&self.profile_path(id), old_yaml.as_bytes());
+            self.manifest.profiles[index] = old_profile.clone();
+            let _ = atomic_write_private(&self.profile_path(id), old_yaml.as_bytes());
+            let _ = self.write_profile_lock(id, &old_yaml, old_profile.updated_at);
             return Err(error);
         }
         Ok(())
@@ -2727,7 +2530,8 @@ impl FileProfileStore {
             }
         })?;
         validate_yaml(&snapshot)?;
-        atomic_write(&self.profile_path(id), snapshot.as_bytes()).map_err(storage_error)?;
+        atomic_write_private(&self.profile_path(id), snapshot.as_bytes()).map_err(storage_error)?;
+        self.write_profile_lock(id, &snapshot, now)?;
 
         let index = self.profile_index(id)?;
         let previous = self.manifest.profiles[index].clone();
@@ -2762,17 +2566,10 @@ impl FileProfileStore {
 
     pub fn delete(&mut self, id: &ProfileId) -> Result<(), AppError> {
         let index = self.profile_index(id)?;
-        let profile_path = self.profile_path(id);
-        let deleted_path = profile_path.with_extension("deleted");
-        match fs::rename(&profile_path, &deleted_path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(storage_error(error)),
-        }
-
         let profile = self.manifest.profiles.remove(index);
         let previous_selected = self.manifest.selected.clone();
-        let previous_merge_flag = self.manifest.profile_merge_enabled.remove(id.as_str());
+        let previous_merge_flag = self.manifest.profile_pipeline_enabled.remove(id.as_str());
+        let previous_script_flag = self.manifest.profile_script_enabled.remove(id.as_str());
         if self.manifest.selected.as_ref() == Some(id) {
             self.manifest.selected = None;
         }
@@ -2781,24 +2578,23 @@ impl FileProfileStore {
             self.manifest.selected = previous_selected;
             if let Some(prev) = previous_merge_flag {
                 self.manifest
-                    .profile_merge_enabled
+                    .profile_pipeline_enabled
                     .insert(id.as_str().to_owned(), prev);
             }
-            let _ = fs::rename(&deleted_path, &profile_path);
+            if let Some(prev) = previous_script_flag {
+                self.manifest
+                    .profile_script_enabled
+                    .insert(id.as_str().to_owned(), prev);
+            }
             return Err(error);
         }
-        let _ = fs::remove_file(deleted_path);
-        let _ = fs::remove_file(self.snapshot_path(id));
-        let _ = fs::remove_file(self.profile_merge_path(id));
         self.profile_merges.remove(id.as_str());
         self.profile_merge_drafts.remove(id.as_str());
-        let _ = fs::remove_file(
-            self.root
-                .join("scripts")
-                .join(format!("profile-{}.json", id.as_str())),
-        );
+        self.profile_merge_raws.remove(id.as_str());
         self.profile_instances.remove(id.as_str());
-        let _ = fs::remove_dir_all(self.root.join("compiled").join(id.as_str()));
+        let paths = self.paths();
+        let _ = fs::remove_dir_all(paths.profile_dir(id.as_str()));
+        let _ = fs::remove_dir_all(paths.compiled_profile_dir(id.as_str()));
         Ok(())
     }
 
@@ -2894,21 +2690,15 @@ impl FileProfileStore {
     }
 
     fn profile_path(&self, id: &ProfileId) -> PathBuf {
-        self.root
-            .join("profiles")
-            .join(format!("{}.yaml", id.as_str()))
+        self.paths().profile_source_file(id.as_str())
     }
 
     fn snapshot_path(&self, id: &ProfileId) -> PathBuf {
-        self.root
-            .join("snapshots")
-            .join(format!("{}.yaml", id.as_str()))
+        self.paths().profile_previous_file(id.as_str())
     }
 
     fn profile_merge_path(&self, id: &ProfileId) -> PathBuf {
-        self.root
-            .join("profile-merges")
-            .join(format!("{}.yaml", id.as_str()))
+        self.paths().profile_pipeline_file(id.as_str())
     }
 
     pub fn move_profile(&mut self, id: &ProfileId, up: bool) -> Result<(), AppError> {
@@ -2935,8 +2725,10 @@ impl FileProfileStore {
     }
 
     fn save_manifest(&self) -> Result<(), AppError> {
+        let paths = self.paths();
+        DataPaths::ensure_private_dir(&paths.profiles_dir()).map_err(storage_error)?;
         let bytes = serde_json::to_vec_pretty(&self.manifest).map_err(storage_error)?;
-        atomic_write(&self.root.join("profiles.json"), &bytes).map_err(storage_error)
+        atomic_write_private(&paths.profiles_manifest_file(), &bytes).map_err(storage_error)
     }
 }
 
@@ -3201,7 +2993,7 @@ fn build_redacted_merge_diff(
 
 fn render_runtime_yaml(
     yaml: &str,
-    merge: &MergeConfig,
+    merge: &PipelineConfig,
     controller: SocketAddr,
     secret: &str,
 ) -> Result<String, AppError> {
@@ -3233,10 +3025,6 @@ fn render_runtime_yaml(
         serde_yaml::Value::String(secret.to_owned()),
     );
     serde_yaml::to_string(&value).map_err(storage_error)
-}
-
-fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_atomic(path, bytes, false)
 }
 
 fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -3299,7 +3087,9 @@ pub(crate) mod tests {
             let value: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
             assert_eq!(value["tun"]["enable"], serde_yaml::Value::Bool(false));
         }
-        store.set_merge_yaml("rules:\n  - key: tun\n    op: override\n    value: {enable: true, auto-route: true}\n").unwrap();
+        store
+            .set_merge_yaml("tun:\n  enable: true\n  auto-route: true\n")
+            .unwrap();
         let yaml = store
             .render_runtime(
                 "mixed-port: 7890\n",
@@ -3365,6 +3155,9 @@ pub(crate) mod tests {
         let exported = export_portable_settings(
             reopened.get(),
             &crate::domain::CoreNetworkSettings::default(),
+            &[],
+            &crate::domain::IpProviderSettings::default(),
+            &crate::config::PortableAutomation::default(),
         )
         .unwrap();
         assert!(
@@ -3375,8 +3168,8 @@ pub(crate) mod tests {
                 .contains_key("system_proxy_enabled")
         );
         // Importing portable settings must not replace the local proxy intent.
-        let (imported, _) = parse_portable_settings(&exported).unwrap();
-        reopened.update(imported).unwrap();
+        let imported = parse_portable_settings(&exported).unwrap();
+        reopened.update(imported.settings).unwrap();
         assert!(
             FileSettingsStore::open(&directory.0)
                 .unwrap()
@@ -3388,8 +3181,9 @@ pub(crate) mod tests {
                 .unwrap()
                 .system_proxy_enabled()
         );
-        fs::remove_file(directory.0.join("settings.json")).unwrap();
-        fs::create_dir(directory.0.join("settings.json")).unwrap();
+        let settings_file = DataPaths::new(&directory.0).settings_file();
+        fs::remove_file(&settings_file).unwrap();
+        fs::create_dir(&settings_file).unwrap();
         assert!(reopened.set_system_proxy_enabled(true).is_err());
         assert!(!reopened.system_proxy_enabled());
     }
@@ -3664,7 +3458,11 @@ pub(crate) mod tests {
     fn rejects_manifest_with_path_traversal_profile_id() {
         let directory = TestDir::new("unsafe-manifest");
         fs::write(
-            directory.0.join("profiles.json"),
+            {
+                let p = DataPaths::new(&directory.0).profiles_manifest_file();
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                p
+            },
             r#"{
                 "version": 1,
                 "selected": null,
@@ -3689,7 +3487,11 @@ pub(crate) mod tests {
     fn rejects_manifest_with_missing_selected_profile() {
         let directory = TestDir::new("missing-selected");
         fs::write(
-            directory.0.join("profiles.json"),
+            {
+                let p = DataPaths::new(&directory.0).profiles_manifest_file();
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                p
+            },
             r#"{
                 "version": 1,
                 "selected": "missing",
@@ -3824,9 +3626,7 @@ pub(crate) mod tests {
                 expected
             );
         }
-        store
-            .set_merge_yaml("rules:\n  - key: mixed-port\n    op: override\n    value: 7899\n")
-            .unwrap();
+        store.set_merge_yaml("mixed-port: 7899\n").unwrap();
         assert_eq!(
             store
                 .system_proxy_mixed_endpoint(&ProfileId::parse("http").unwrap())
@@ -3874,103 +3674,83 @@ pub(crate) mod tests {
         assert_eq!(store.system_proxy_socks_endpoint(&http_only).unwrap(), None);
     }
 
-    fn merge_config(yaml: &str) -> MergeConfig {
-        serde_yaml::from_str(yaml).unwrap()
-    }
-
     fn source_value(yaml: &str) -> serde_yaml::Value {
         serde_yaml::from_str(yaml).unwrap()
     }
 
     #[test]
-    fn merge_override_merge_and_remove_top_level_keys() {
+    fn pipeline_raw_yaml_override_and_deep_merge_top_level_keys() {
         let source =
             source_value("mode: rule\nlog-level: info\ndns:\n  enable: false\n  ipv6: false\n");
-        let merge = merge_config(
-            "rules:\n  - key: mode\n    op: override\n    value: global\n  - key: dns\n    op: merge\n    value:\n      enable: true\n  - key: log-level\n    op: remove\n",
-        );
+        let merge = parse_merge_yaml(
+            "version: 1\nsteps:\n  - id: stp-raw\n    name: Raw\n    enabled: true\n    op: raw-yaml\n    with:\n      yaml: |\n        # keep comment verbatim\n        mode: global\n        dns:\n          enable: true\n",
+        )
+        .unwrap();
         let merged = apply_merge(&source, &merge).unwrap();
         assert_eq!(merged["mode"], "global");
         assert_eq!(merged["dns"]["enable"], true);
         assert_eq!(merged["dns"]["ipv6"], false);
-        assert!(merged.get("log-level").is_none());
     }
 
     #[test]
-    fn merge_sequence_ops_prepend_append_and_name_merge() {
-        let source = source_value(
-            "rules:\n  - DOMAIN,example.com,DIRECT\nproxies:\n  - name: a\n    server: old\n    port: 1\n",
-        );
-        let merge = merge_config(
-            "rules:\n  - key: rules\n    op: prepend\n    items:\n      - DOMAIN,first.example.com,REJECT\n  - key: rules\n    op: append\n    items:\n      - MATCH,PROXY\n  - key: proxies\n    op: merge\n    value:\n      - name: a\n        server: new\n      - name: b\n        server: added\n",
-        );
+    fn pipeline_sequence_ops_prepend_and_append_rules() {
+        let source = source_value("rules:\n  - DOMAIN,example.com,DIRECT\n");
+        let merge = parse_merge_yaml(
+            "version: 1\nsteps:\n  - id: stp-pre\n    name: Pre\n    enabled: true\n    op: prepend-rules\n    with:\n      rules:\n        - DOMAIN,first.example.com,REJECT\n  - id: stp-app\n    name: App\n    enabled: true\n    op: append-rules\n    with:\n      rules:\n        - MATCH,PROXY\n",
+        )
+        .unwrap();
         let merged = apply_merge(&source, &merge).unwrap();
         let rules = merged["rules"].as_sequence().unwrap();
         assert_eq!(rules[0], "DOMAIN,first.example.com,REJECT");
         assert_eq!(rules[1], "DOMAIN,example.com,DIRECT");
         assert_eq!(rules[2], "MATCH,PROXY");
-        let proxies = merged["proxies"].as_sequence().unwrap();
-        assert_eq!(proxies.len(), 2);
-        assert_eq!(proxies[0]["server"], "new");
-        assert_eq!(proxies[0]["port"], 1);
-        assert_eq!(proxies[1]["name"], "b");
     }
 
     #[test]
-    fn merge_sequence_ops_accept_missing_target_as_empty() {
+    fn pipeline_sequence_ops_accept_missing_target_as_empty() {
         let source = source_value("mode: rule\n");
-        let merge = merge_config(
-            "rules:\n  - key: rules\n    op: append\n    items:\n      - MATCH,DIRECT\n  - key: new-key\n    op: merge\n    value: true\n",
-        );
+        let merge = parse_merge_yaml(
+            "version: 1\nsteps:\n  - id: stp-app\n    name: App\n    enabled: true\n    op: append-rules\n    with:\n      rules:\n        - MATCH,DIRECT\n  - id: stp-raw\n    name: Raw\n    enabled: true\n    op: raw-yaml\n    with:\n      yaml: |\n        new-key: true\n",
+        )
+        .unwrap();
         let merged = apply_merge(&source, &merge).unwrap();
         assert_eq!(merged["rules"].as_sequence().unwrap().len(), 1);
         assert_eq!(merged["new-key"], true);
     }
 
     #[test]
-    fn merge_rejects_type_conflicts_and_reserved_keys() {
-        let source = source_value("mode: rule\nrules:\n  - MATCH,DIRECT\n");
-        let conflict =
-            merge_config("rules:\n  - key: rules\n    op: merge\n    value:\n      nested: true\n");
-        let error = apply_merge(&source, &conflict).unwrap_err();
-        assert_eq!(error.code, ErrorCode::ValidationFailed);
-        assert!(error.message.contains("type conflict"));
-
-        let prepend_scalar =
-            merge_config("rules:\n  - key: mode\n    op: prepend\n    items:\n      - x\n");
+    fn pipeline_rejects_format_a_and_reserved_keys() {
         assert_eq!(
-            apply_merge(&source, &prepend_scalar).unwrap_err().code,
+            parse_merge_yaml("rules:\n  - key: mode\n    op: override\n    value: global\n")
+                .unwrap_err()
+                .code,
             ErrorCode::ValidationFailed
         );
-
         for reserved in ["external-controller", "secret"] {
-            let merge = merge_config(&format!(
-                "rules:\n  - key: {reserved}\n    op: override\n    value: x\n"
-            ));
             assert_eq!(
-                apply_merge(&source, &merge).unwrap_err().code,
+                parse_merge_yaml(&format!("{reserved}: x\n"))
+                    .unwrap_err()
+                    .code,
                 ErrorCode::InvalidInput
             );
         }
-        let bad_key = merge_config("rules:\n  - key: dns.servers\n    op: remove\n");
         assert_eq!(
-            apply_merge(&source, &bad_key).unwrap_err().code,
+            parse_merge_yaml("dns.servers: []\n").unwrap_err().code,
             ErrorCode::InvalidInput
         );
     }
 
     #[test]
-    fn merge_config_persists_and_round_trips() {
+    fn merge_config_persists_and_round_trips_comments_verbatim() {
         let directory = TestDir::new("merge-persistence");
         let mut store = FileProfileStore::open(&directory.0).unwrap();
-        assert_eq!(store.merge(), &MergeConfig::default());
-        store
-            .set_merge_yaml("rules:\n  - key: mode\n    op: override\n    value: global\n")
-            .unwrap();
+        assert_eq!(store.merge(), &PipelineConfig::default());
+        let raw_with_comments = "version: 1\nsteps:\n  - id: stp-mode\n    name: Mode\n    enabled: true\n    op: raw-yaml\n    with:\n      yaml: |\n        # IMPORTANT COMMENT: preserve verbatim\n        mode: global\n";
+        store.set_merge_yaml(raw_with_comments).unwrap();
 
         let reopened = FileProfileStore::open(&directory.0).unwrap();
-        assert_eq!(reopened.merge().rules.len(), 1);
-        assert!(reopened.merge_yaml().unwrap().contains("override"));
+        assert_eq!(reopened.merge().steps.len(), 1);
+        assert_eq!(reopened.merge_yaml().unwrap(), raw_with_comments);
 
         assert_eq!(
             store
@@ -3980,25 +3760,24 @@ pub(crate) mod tests {
             ErrorCode::ValidationFailed
         );
         assert_eq!(
-            store
-                .set_merge_yaml("rules:\n  - key: secret\n    op: remove\n")
-                .unwrap_err()
-                .code,
+            store.set_merge_yaml("secret: x\n").unwrap_err().code,
             ErrorCode::InvalidInput
         );
-        assert_eq!(store.merge().rules.len(), 1);
+        assert_eq!(store.merge().steps.len(), 1);
         // 清空文本回到默认空配置。
         store.set_merge_yaml("\n").unwrap();
-        assert_eq!(store.merge(), &MergeConfig::default());
+        assert_eq!(store.merge(), &PipelineConfig::default());
     }
 
     #[test]
     fn corrupt_merge_file_fails_open() {
         let directory = TestDir::new("merge-corrupt");
-        fs::write(directory.0.join("merge.yaml"), "rules: 1\n").unwrap();
+        let gp = DataPaths::new(&directory.0).global_pipeline_file();
+        fs::create_dir_all(gp.parent().unwrap()).unwrap();
+        fs::write(&gp, "rules: 1\n").unwrap();
         let error = FileProfileStore::open(&directory.0).unwrap_err();
         assert_eq!(error.code, ErrorCode::StorageFailed);
-        assert!(error.message.contains("merge config"));
+        assert!(error.message.contains("global pipeline"));
     }
 
     #[test]
@@ -4011,9 +3790,7 @@ pub(crate) mod tests {
             .import(profile("daily", UpdatePolicy::Manual), source)
             .unwrap();
         store
-            .set_merge_yaml(
-                "rules:\n  - key: rules\n    op: prepend\n    items:\n      - DOMAIN,example.com,REJECT\n",
-            )
+            .set_merge_yaml("prepend-rules:\n  - DOMAIN,example.com,REJECT\n")
             .unwrap();
 
         let path = store
@@ -4121,9 +3898,7 @@ pub(crate) mod tests {
         store
             .import(profile("daily", UpdatePolicy::Manual), "mixed-port: 7890\n")
             .unwrap();
-        store
-            .set_merge_yaml("rules:\n  - key: mixed-port\n    op: override\n    value: 7899\n")
-            .unwrap();
+        store.set_merge_yaml("mixed-port: 7899\n").unwrap();
         assert_eq!(
             store.system_proxy_endpoint(&id).unwrap(),
             ProxyEndpoint::new("127.0.0.1", 7899).unwrap()
@@ -4190,7 +3965,7 @@ pub(crate) mod tests {
         let second = upsert_pinned_rule(&first, "DOMAIN,api.github.com,DIRECT").unwrap();
         // Re-pinning github.com to DIRECT replaces the older PROXY entry and moves it to index 0.
         let replaced = upsert_pinned_rule(&second, "DOMAIN-SUFFIX,github.com,DIRECT").unwrap();
-        let merge: MergeConfig = serde_yaml::from_str(&replaced).unwrap();
+        let merge: PipelineConfig = pipeline::parse_pipeline_yaml(&replaced).unwrap();
         let source: serde_yaml::Value =
             serde_yaml::from_str("rules:\n  - DOMAIN-SUFFIX,example.com,PROXY\n  - MATCH,PROXY\n")
                 .unwrap();
@@ -4211,48 +3986,20 @@ pub(crate) mod tests {
             ]
         );
 
-        // Existing rules Override must not wipe a newly pinned rule.
-        let with_override =
-            "rules:\n  - key: rules\n    op: override\n    value:\n      - MATCH,PROXY\n";
-        let after_override =
-            upsert_pinned_rule(with_override, "IP-CIDR,1.1.1.1/32,DIRECT,no-resolve").unwrap();
-        let override_merge: MergeConfig = serde_yaml::from_str(&after_override).unwrap();
-        let override_applied = apply_merge(&source, &override_merge).unwrap();
-        let override_rules: Vec<&str> = override_applied["rules"]
+        // Existing raw-yaml step must not wipe a newly pinned rule in verge-pinned-routes.
+        let with_raw = "version: 1\nsteps:\n  - id: stp-raw\n    name: Raw\n    enabled: true\n    op: raw-yaml\n    with:\n      yaml: |\n        rules:\n          - DOMAIN,other.example,PROXY\n";
+        let after_raw =
+            upsert_pinned_rule(with_raw, "IP-CIDR,1.1.1.1/32,DIRECT,no-resolve").unwrap();
+        let raw_merge: PipelineConfig = pipeline::parse_pipeline_yaml(&after_raw).unwrap();
+        let raw_applied = apply_merge(&source, &raw_merge).unwrap();
+        let raw_rules: Vec<&str> = raw_applied["rules"]
             .as_sequence()
             .unwrap()
             .iter()
             .filter_map(serde_yaml::Value::as_str)
             .collect();
-        assert_eq!(
-            override_rules,
-            vec!["IP-CIDR,1.1.1.1/32,DIRECT,no-resolve", "MATCH,PROXY"]
-        );
-
-        // Multiple Prepend blocks or a trailing Remove must not shadow or wipe the pin.
-        let complex = "\
-rules:
-  - key: rules
-    op: prepend
-    items:
-      - DOMAIN,first.example,PROXY
-  - key: rules
-    op: prepend
-    items:
-      - DOMAIN,second.example,PROXY
-  - key: rules
-    op: remove
-";
-        let after_complex = upsert_pinned_rule(complex, "DOMAIN,first.example,DIRECT").unwrap();
-        let complex_merge: MergeConfig = serde_yaml::from_str(&after_complex).unwrap();
-        let complex_applied = apply_merge(&source, &complex_merge).unwrap();
-        let complex_rules: Vec<&str> = complex_applied["rules"]
-            .as_sequence()
-            .unwrap()
-            .iter()
-            .filter_map(serde_yaml::Value::as_str)
-            .collect();
-        assert_eq!(complex_rules, vec!["DOMAIN,first.example,DIRECT"]);
+        assert_eq!(raw_rules[0], "IP-CIDR,1.1.1.1/32,DIRECT,no-resolve");
+        assert!(raw_rules.contains(&"DOMAIN,other.example,PROXY"));
     }
 
     #[test]
@@ -4337,16 +4084,28 @@ rules:
         .unwrap();
         store.set_profile_merge_yaml(&active_id, &cleared).unwrap();
         assert!(!store.profile_merge_enabled(&active_id));
-        assert!(!directory.0.join("profile-merges/dog1.yaml").exists());
+        assert!(
+            !DataPaths::new(&directory.0)
+                .profile_pipeline_file("dog1")
+                .exists()
+        );
 
         // Deleting a profile also removes its persisted profile-merges file.
         store
             .set_profile_merge_yaml(&active_id, &pinned_yaml)
             .unwrap();
-        assert!(directory.0.join("profile-merges/dog1.yaml").exists());
+        assert!(
+            DataPaths::new(&directory.0)
+                .profile_pipeline_file("dog1")
+                .exists()
+        );
         store.select(&other_id).unwrap();
         store.delete(&active_id).unwrap();
-        assert!(!directory.0.join("profile-merges/dog1.yaml").exists());
+        assert!(
+            !DataPaths::new(&directory.0)
+                .profile_pipeline_file("dog1")
+                .exists()
+        );
     }
 
     #[test]
@@ -4373,15 +4132,13 @@ rules:
 
         // 1. Global Merge prepends global-merge rule.
         store
-            .set_merge_yaml(
-                "rules:\n  - key: rules\n    op: prepend\n    items:\n      - DOMAIN,global-merge.example,DIRECT\n",
-            )
+            .set_merge_yaml("prepend-rules:\n  - DOMAIN,global-merge.example,DIRECT\n")
             .unwrap();
         // 2. Profile Merge prepends profile-merge rule (runs AFTER Global Merge, BEFORE scripts).
         store
             .set_profile_merge_yaml(
                 &id,
-                "rules:\n  - key: rules\n    op: prepend\n    items:\n      - DOMAIN,profile-merge.example,DIRECT\n",
+                "prepend-rules:\n  - DOMAIN,profile-merge.example,DIRECT\n",
             )
             .unwrap();
         // 3. Global Script prepends global-script rule (runs AFTER Profile Merge).
@@ -4392,6 +4149,7 @@ rules:
                 &crate::script::ProfileScript {
                     draft: global_js.into(),
                     active: Some(global_js.into()),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -4403,6 +4161,7 @@ rules:
                 &crate::script::ProfileScript {
                     draft: profile_js.into(),
                     active: Some(profile_js.into()),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -4494,29 +4253,18 @@ rules:
             .import(profile("daily", UpdatePolicy::Manual), base_yaml)
             .unwrap();
 
-        let merge_yaml = "\
-rules:
-  - key: proxies
-    op: append
-    items:
-      - name: extra-node
-        type: trojan
-        server: extra.example.com
-        port: 443
-        private-key-passphrase: EXTRA_SECRET_PASSPHRASE
-  - key: listeners
-    op: append
-    items:
-      - name: tuic-in-2
-        type: tuic
-        port: 8444
-        users:
-          99999999-8888-7777-6666-555555555555: EXTRA_TUIC_USER_PW
-  - key: tuic-server
-    op: merge
-    value:
-      listen: 127.0.0.1:9444
-";
+        let merge_yaml = r#"
+prepend-proxies:
+  - name: extra-tuic
+    type: tuic
+    server: 1.2.3.4
+    port: 8444
+    private-key-passphrase: EXTRA_SECRET_PASSPHRASE
+    users:
+      99999999-8888-7777-6666-555555555555: EXTRA_TUIC_USER_PW
+tuic-server:
+  listen: 127.0.0.1:9444
+"#;
         let diff = store.preview_merge_diff(&id, merge_yaml, "", &[]).unwrap();
         let rendered = serde_json::to_string(&diff).unwrap();
         for secret in [
@@ -4753,15 +4501,8 @@ nameserver:
     fn parse_merge_yaml_supports_clash_rules_prepend_ahead_of_subscription() {
         let source = source_value("rules:\n  - DOMAIN-SUFFIX,example.com,PROXY\n  - MATCH,PROXY\n");
         let merge = parse_merge_yaml("rules:\n  - DOMAIN,shop.example.net,DIRECT\n").unwrap();
-        assert_eq!(
-            merge.rules,
-            vec![MergeRule {
-                key: "rules".into(),
-                op: MergeOp::Prepend {
-                    items: vec![serde_yaml::Value::String("DOMAIN,shop.example.net,DIRECT".into())],
-                },
-            }]
-        );
+        assert_eq!(merge.steps.len(), 1);
+        assert!(matches!(merge.steps[0].op, PipelineOp::RawYaml(_)));
         let applied = apply_merge(&source, &merge).unwrap();
         let rules: Vec<&str> = applied["rules"]
             .as_sequence()
@@ -4779,18 +4520,18 @@ nameserver:
         );
 
         // Empty, whitespace-only, and comment-only YAML parse to empty MergeConfig.
-        assert_eq!(parse_merge_yaml("").unwrap(), MergeConfig::default());
+        assert_eq!(parse_merge_yaml("").unwrap(), PipelineConfig::default());
         assert_eq!(
             parse_merge_yaml("   \n\t\n").unwrap(),
-            MergeConfig::default()
+            PipelineConfig::default()
         );
         assert_eq!(
             parse_merge_yaml("# comment only\n").unwrap(),
-            MergeConfig::default()
+            PipelineConfig::default()
         );
         assert_eq!(
             parse_merge_yaml("rules: []\n").unwrap(),
-            MergeConfig::default()
+            PipelineConfig::default()
         );
     }
 
@@ -4871,15 +4612,8 @@ proxies:
     type: ss
 "#;
         let merge = parse_merge_yaml(clash_yaml).unwrap();
-        assert_eq!(merge.rules.len(), 5);
-        assert!(matches!(merge.rules[0].op, MergeOp::Override { .. }));
-        assert_eq!(merge.rules[0].key, "tcp-concurrent");
-        assert!(matches!(merge.rules[2].op, MergeOp::Merge { .. }));
-        assert_eq!(merge.rules[2].key, "hosts");
-        assert!(matches!(merge.rules[3].op, MergeOp::Merge { .. }));
-        assert_eq!(merge.rules[3].key, "sniffer");
-        assert!(matches!(merge.rules[4].op, MergeOp::Override { .. }));
-        assert_eq!(merge.rules[4].key, "proxies");
+        assert_eq!(merge.steps.len(), 1);
+        assert!(matches!(merge.steps[0].op, PipelineOp::RawYaml(_)));
 
         let applied = apply_merge(&source, &merge).unwrap();
         assert_eq!(applied["tcp-concurrent"], true);
@@ -4959,17 +4693,17 @@ proxies:
     }
 
     #[test]
-    fn parse_merge_yaml_rejects_mixed_rules_and_preserves_structured_format() {
-        let mixed_single_key = r#"
+    fn parse_merge_yaml_rejects_legacy_format_a_and_accepts_pipeline_v1() {
+        let format_a = r#"
 rules:
-  - DOMAIN,shop.example.net,DIRECT
   - key: mode
     op: override
     value: global
 "#;
-        let err = parse_merge_yaml(mixed_single_key).unwrap_err();
-        assert_eq!(err.code, ErrorCode::ValidationFailed);
-        assert!(err.message.contains("cannot mix"));
+        assert_eq!(
+            parse_merge_yaml(format_a).unwrap_err().code,
+            ErrorCode::ValidationFailed
+        );
 
         let mixed_multi_key = r#"
 tcp-concurrent: true
@@ -4978,8 +4712,10 @@ rules:
     op: override
     value: global
 "#;
-        let err_multi = parse_merge_yaml(mixed_multi_key).unwrap_err();
-        assert_eq!(err_multi.code, ErrorCode::ValidationFailed);
+        assert_eq!(
+            parse_merge_yaml(mixed_multi_key).unwrap_err().code,
+            ErrorCode::ValidationFailed
+        );
 
         let non_string_rule = "rules:\n  - 12345\n";
         assert_eq!(
@@ -4987,27 +4723,28 @@ rules:
             ErrorCode::ValidationFailed
         );
 
-        // Structured Verge MergeConfig remains 100% backwards-compatible.
         let structured = r#"
-rules:
-  - key: mode
-    op: override
-    value: global
-  - key: rules
-    op: prepend
-    items:
-      - DOMAIN,structured.example,DIRECT
-  - key: log-level
-    op: remove
+version: 1
+steps:
+  - id: stp-mode
+    name: Mode
+    enabled: true
+    op: raw-yaml
+    with:
+      yaml: |
+        mode: global
+  - id: stp-rules
+    name: Prepend
+    enabled: true
+    op: prepend-rules
+    with:
+      rules:
+        - DOMAIN,structured.example,DIRECT
 "#;
         let parsed = parse_merge_yaml(structured).unwrap();
-        assert_eq!(parsed.rules.len(), 3);
-        assert_eq!(parsed.rules[0].key, "mode");
-        assert!(matches!(parsed.rules[0].op, MergeOp::Override { .. }));
-        assert_eq!(parsed.rules[1].key, "rules");
-        assert!(matches!(parsed.rules[1].op, MergeOp::Prepend { .. }));
-        assert_eq!(parsed.rules[2].key, "log-level");
-        assert!(matches!(parsed.rules[2].op, MergeOp::Remove));
+        assert_eq!(parsed.steps.len(), 2);
+        assert!(matches!(parsed.steps[0].op, PipelineOp::RawYaml(_)));
+        assert!(matches!(parsed.steps[1].op, PipelineOp::PrependRules(_)));
     }
 
     #[test]
@@ -5087,7 +4824,8 @@ rules:
             ]
         );
 
-        // Re-pinning an existing Clash rule replaces its target and moves it to index 0.
+        // Re-pinning shop.example.net to PROXY places it at index 0 inside verge-pinned-routes
+        // without mutating the user's raw-yaml step, so PROXY wins ahead of DIRECT.
         let replaced = upsert_pinned_rule(&after_pin, "DOMAIN,shop.example.net,PROXY").unwrap();
         let replaced_applied = apply_merge(&source, &parse_merge_yaml(&replaced).unwrap()).unwrap();
         let replaced_rules: Vec<&str> = replaced_applied["rules"]
@@ -5096,18 +4834,12 @@ rules:
             .iter()
             .filter_map(serde_yaml::Value::as_str)
             .collect();
-        assert_eq!(
-            replaced_rules,
-            vec![
-                "DOMAIN,shop.example.net,PROXY",
-                "DOMAIN,api.github.com,PROXY",
-                "MATCH,PROXY",
-            ]
-        );
+        assert_eq!(replaced_rules[0], "DOMAIN,shop.example.net,PROXY");
+        assert_eq!(replaced_rules[1], "DOMAIN,api.github.com,PROXY");
 
-        // Removing a pinned rule directly from Format B YAML preserves other Clash overrides.
+        // Removing a pinned rule from verge-pinned-routes preserves raw-yaml overrides untouched.
         let after_remove =
-            remove_pinned_rule_identity(clash_yaml, "DOMAIN,shop.example.net,PROXY").unwrap();
+            remove_pinned_rule_identity(&replaced, "DOMAIN,shop.example.net,PROXY").unwrap();
         let removed_parsed = parse_merge_yaml(&after_remove).unwrap();
         let removed_applied = apply_merge(&source, &removed_parsed).unwrap();
         assert_eq!(removed_applied["tcp-concurrent"], true);
@@ -5117,7 +4849,14 @@ rules:
             .iter()
             .filter_map(serde_yaml::Value::as_str)
             .collect();
-        assert_eq!(removed_rules, vec!["MATCH,PROXY"]);
+        assert_eq!(
+            removed_rules,
+            vec![
+                "DOMAIN,api.github.com,PROXY",
+                "DOMAIN,shop.example.net,DIRECT",
+                "MATCH,PROXY",
+            ]
+        );
     }
 
     #[test]

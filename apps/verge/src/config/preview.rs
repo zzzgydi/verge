@@ -30,19 +30,18 @@ impl Drop for ConfigPreview {
 impl FileProfileStore {
     fn preview_files(&self) -> Vec<PathBuf> {
         let mut paths = vec![
-            "profiles.json".into(),
-            "merge.yaml".into(),
-            "network-settings.yaml".into(),
-            "scripts/global.json".into(),
+            PathBuf::from("profiles/profiles.json"),
+            PathBuf::from("profiles/global-pipeline.yaml"),
+            PathBuf::from("profiles/global-script.js"),
+            PathBuf::from("profiles/global-script.draft.js"),
+            PathBuf::from("config/settings-network.json"),
         ];
         for profile in self.list() {
-            paths.push(PathBuf::from("profiles").join(format!("{}.yaml", profile.id.as_str())));
-            paths.push(
-                PathBuf::from("profile-merges").join(format!("{}.yaml", profile.id.as_str())),
-            );
-            paths.push(
-                PathBuf::from("scripts").join(format!("profile-{}.json", profile.id.as_str())),
-            );
+            let dir = PathBuf::from("profiles").join(profile.id.as_str());
+            paths.push(dir.join("source.yaml"));
+            paths.push(dir.join("pipeline.yaml"));
+            paths.push(dir.join("script.js"));
+            paths.push(dir.join("script.draft.js"));
         }
         paths
     }
@@ -55,8 +54,10 @@ impl FileProfileStore {
                 &self.manifest,
                 &self.merge,
                 &self.merge_draft,
+                &self.merge_raw,
                 &self.profile_merges,
                 &self.profile_merge_drafts,
+                &self.profile_merge_raws,
                 &self.network,
                 &self.internal_socket,
                 self.runtime_tun,
@@ -119,8 +120,13 @@ impl FileProfileStore {
                 Err(e) => return Err(storage_error(e)),
             }
         }
-        for path in ["profiles", "snapshots", "candidates"] {
-            fs::create_dir_all(preview.store.root.join(path)).map_err(storage_error)?;
+        let preview_paths = preview.store.paths();
+        for dir in [
+            preview_paths.config_dir(),
+            preview_paths.profiles_dir(),
+            preview_paths.compiled_dir(),
+        ] {
+            DataPaths::ensure_private_dir(&dir).map_err(storage_error)?;
         }
         // Reuse prior random/deterministic script output when inputs have not changed.
         preview.store.copy_compilation_cache_from(self)?;
@@ -133,7 +139,7 @@ impl FileProfileStore {
     }
 
     pub(crate) fn runtime_config_path(&self) -> PathBuf {
-        DataPaths::runtime_config_yaml_in_profiles_dir(&self.root)
+        self.paths().runtime_config_yaml()
     }
 
     pub(crate) fn runtime_bytes(&self) -> Result<Vec<u8>, AppError> {
@@ -169,9 +175,12 @@ impl FileProfileStore {
     /// Only compiler artifacts are copied back; source, scripts, settings and runtime stay untouched.
     pub fn copy_compilation_cache_from(&self, source: &Self) -> Result<(), AppError> {
         let mut total = 0;
+        let src_paths = source.paths();
+        let dst_paths = self.paths();
         for profile in self.list() {
-            let relative = PathBuf::from("compiled").join(profile.id.as_str());
-            let entries = match fs::read_dir(source.root.join(&relative)) {
+            let src_dir = src_paths.compiled_profile_dir(profile.id.as_str());
+            let dst_dir = dst_paths.compiled_profile_dir(profile.id.as_str());
+            let entries = match fs::read_dir(&src_dir) {
                 Ok(entries) => entries,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(storage_error(e)),
@@ -195,8 +204,8 @@ impl FileProfileStore {
                 if total > 64 * 1024 * 1024 {
                     return Err(storage_error("AI compilation cache exceeds 64 MiB"));
                 }
-                let target = self.root.join(&relative).join(name.as_ref());
-                fs::create_dir_all(target.parent().unwrap()).map_err(storage_error)?;
+                let target = dst_dir.join(name.as_ref());
+                DataPaths::ensure_private_dir(&dst_dir).map_err(storage_error)?;
                 atomic_write_private(&target, &bytes).map_err(storage_error)?;
             }
         }
@@ -250,6 +259,7 @@ mod tests {
                     active: Some(
                         "function main(c){c['test-random']=Math.random();return c}".into(),
                     ),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -261,17 +271,12 @@ mod tests {
         let preview_path = dir.0.join("isolated");
         let mut preview = store.isolated_preview(preview_path.clone()).unwrap();
         assert_eq!(preview.store.merged_yaml(&id).unwrap(), baseline);
-        preview
-            .store
-            .set_merge_yaml("rules: [{key: log-level, op: override, value: debug}]")
-            .unwrap();
+        preview.store.set_merge_yaml("log-level: debug\n").unwrap();
         assert!(preview.store.merged_yaml(&id).unwrap().contains("debug"));
         assert_eq!(store.preview_digest().unwrap(), preview.baseline);
         assert_eq!(fs::read(runtime).unwrap(), bytes);
-        assert_eq!(store.merge(), &MergeConfig::default());
-        store
-            .set_merge_yaml("rules: [{key: log-level, op: override, value: info}]")
-            .unwrap();
+        assert_eq!(store.merge(), &PipelineConfig::default());
+        store.set_merge_yaml("log-level: info\n").unwrap();
         assert_ne!(store.preview_digest().unwrap(), preview.baseline);
         drop(preview);
         assert!(!preview_path.exists());

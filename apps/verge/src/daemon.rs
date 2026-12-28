@@ -297,6 +297,7 @@ struct PinnedRuleUndo {
     previous_profile_merge_yaml: String,
     previous_merge_enabled_override: Option<bool>,
     applied_profile_merge_yaml: String,
+    applied_merge_enabled: bool,
     rule: String,
 }
 
@@ -392,18 +393,14 @@ impl Backend {
     ) -> Result<Self, AppError> {
         let paths = config.paths();
         #[cfg(unix)]
-        let mut profiles =
-            FileProfileStore::open_for_channel(paths.profiles_dir(), config.channel)?;
+        let mut profiles = FileProfileStore::open_for_channel(&config.data_dir, config.channel)?;
         #[cfg(not(unix))]
-        let profiles = FileProfileStore::open_for_channel(paths.profiles_dir(), config.channel)?;
-        let control_dir = paths.mihomo_control_dir();
-        fs::create_dir_all(&control_dir)
+        let profiles = FileProfileStore::open_for_channel(&config.data_dir, config.channel)?;
+        paths
+            .ensure_private_runtime_dir()
             .map_err(|e| AppError::new(ErrorCode::StorageFailed, e.to_string()))?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&control_dir, fs::Permissions::from_mode(0o700))
-                .map_err(|e| AppError::new(ErrorCode::StorageFailed, e.to_string()))?;
             profiles.set_internal_socket(config.internal_socket());
         }
         let settings = FileSettingsStore::open(&config.data_dir)?;
@@ -537,7 +534,11 @@ impl Backend {
         let manifest = SidecarManifest::load(&config.manifest)?;
         let target = manifest.target(sidecar_target()?)?;
         target.verify_executable(&config.binary)?;
-        let working_dir = config.paths().mihomo_work_dir();
+        let paths = config.paths();
+        paths
+            .ensure_private_runtime_dir()
+            .map_err(|error| AppError::new(ErrorCode::StorageFailed, error.to_string()))?;
+        let working_dir = paths.mihomo_work_dir();
         fs::create_dir_all(&working_dir)
             .map_err(|error| AppError::new(ErrorCode::StorageFailed, error.to_string()))?;
         let runtime_config =
@@ -1026,6 +1027,8 @@ impl Backend {
             | AppCommand::SaveScriptDraft { .. }
             | AppCommand::PreviewProfileScript { .. }
             | AppCommand::SetProfileScript { .. }
+            | AppCommand::SetScriptEnabled { .. }
+            | AppCommand::PublishScriptDraft { .. }
             | AppCommand::UpdateProfileDetails { .. } => {
                 return self.execute_script_command(command, now);
             }
@@ -1726,11 +1729,14 @@ impl Backend {
                 )?;
                 let previous_merge_enabled_override =
                     self.profiles.profile_merge_enabled_override(&selected);
-                let next_merge_enabled_override = if self.profiles.profile_merge_enabled(&selected)
-                {
-                    previous_merge_enabled_override
-                } else {
-                    Some(true)
+                let was_pipeline_enabled = self.profiles.profile_merge_enabled(&selected);
+                // v0.2.0 invariant: pinning a rule writes `verge-pinned-routes` and NEVER
+                // auto-enables a profile pipeline that was effectively disabled (whether
+                // explicitly `Some(false)` or implicitly `None` with an empty pipeline).
+                let next_merge_enabled_override = match previous_merge_enabled_override {
+                    Some(flag) => Some(flag),
+                    None if !was_pipeline_enabled => Some(false),
+                    None => None,
                 };
                 self.apply_profile_merge_yaml_with_enabled(
                     &selected,
@@ -1738,6 +1744,7 @@ impl Backend {
                     next_merge_enabled_override,
                     now,
                 )?;
+                let pipeline_enabled = self.profiles.profile_merge_enabled(&selected);
                 if command_context.actor == crate::domain::CommandActor::Agent {
                     // Agent pins use their own MCP undo stack and must invalidate any stale UI
                     // undo slot targeting the same profile so GUI Undo can never revert a newer
@@ -1755,17 +1762,23 @@ impl Backend {
                         previous_profile_merge_yaml,
                         previous_merge_enabled_override,
                         applied_profile_merge_yaml: next_profile_merge_yaml,
+                        applied_merge_enabled: pipeline_enabled,
                         rule: rule.clone(),
                     });
                 }
                 let mut summary = if check.script_prepended_ahead {
                     format!(
-                        "Pinned connection rule to active profile merge ({})",
+                        "Pinned connection rule to active profile pipeline ({})",
                         crate::domain::SCRIPT_PRECEDENCE_NOTE
                     )
                 } else {
-                    "Pinned connection rule to active profile merge".to_owned()
+                    "Pinned connection rule to active profile pipeline".to_owned()
                 };
+                if !pipeline_enabled {
+                    summary.push_str(
+                        " (Note: this profile's pipeline is currently disabled; the rule was saved to verge-pinned-routes and will take effect once the pipeline is enabled.)",
+                    );
+                }
                 if changes_runtime && let Err(error) = self.synchronize_owned_proxy() {
                     self.log_app(
                         "error",
@@ -1774,7 +1787,7 @@ impl Backend {
                     summary = format!("{summary} (system proxy sync failed: {})", error.message);
                 }
                 self.refresh_sensitive_values();
-                let enabled = Some(self.profiles.profile_merge_enabled(&selected));
+                let enabled = Some(pipeline_enabled);
                 return Ok(AppCommandResult {
                     output: AppCommandOutput::PinnedRule {
                         rule,
@@ -1812,7 +1825,8 @@ impl Backend {
                         )
                     })?;
                 if current_merge_yaml != undo.applied_profile_merge_yaml
-                    || !self.profiles.profile_merge_enabled(&undo.profile_id)
+                    || self.profiles.profile_merge_enabled(&undo.profile_id)
+                        != undo.applied_merge_enabled
                 {
                     self.last_pinned_rule = None;
                     return Err(AppError::new(
@@ -2449,7 +2463,17 @@ impl Backend {
         Ok(self.helper_status())
     }
 
-    /// 导出明文设置文件(带版本号,不含任何 Keychain 密钥或订阅凭据)。
+    fn current_portable_automation(&self) -> crate::config::PortableAutomation {
+        let policy = self.optimization.automation_policy();
+        crate::config::PortableAutomation {
+            observe_enabled: policy.observe_enabled,
+            active_probes_enabled: policy.active_probes_enabled,
+            failover_policy: policy.failover_policy,
+            network_scenes: self.settings.get().network_scenes.clone(),
+        }
+    }
+
+    /// 导出明文设置文件(TransferFile v3,不含任何 Keychain 密钥或订阅凭据)。
     fn export_application_settings(&self, destination: &str) -> Result<String, AppError> {
         let destination = PathBuf::from(destination);
         if destination.as_os_str().is_empty() || !destination.is_absolute() {
@@ -2458,9 +2482,13 @@ impl Backend {
                 "settings export destination must be an absolute path",
             ));
         }
+        let automation = self.current_portable_automation();
         let bytes = crate::config::export_portable_settings(
             self.settings.get(),
             &self.profiles.network_settings()?,
+            &self.network_test_sites,
+            &self.ip_provider_settings,
+            &automation,
         )?;
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)
@@ -2483,30 +2511,42 @@ impl Backend {
             .map_err(|error| AppError::new(ErrorCode::StorageFailed, error.to_string()))
     }
 
-    /// 导入前预览:解析校验导入文件,并给出与当前设置的逐字段差异。
+    /// 导入前预览:解析校验 TransferFile v3,并给出与当前设置的逐字段差异。
     fn preview_settings_import(
         &self,
         source: &str,
     ) -> Result<crate::domain::SettingsImportPreview, AppError> {
         let bytes = self.read_settings_import(source)?;
+        let automation = self.current_portable_automation();
         crate::config::portable_settings_preview(
             self.settings.get(),
             &self.profiles.network_settings()?,
+            &self.network_test_sites,
+            &self.ip_provider_settings,
+            &automation,
             &bytes,
         )
     }
 
-    /// 应用导入:重新解析校验(与 UpdateApplicationSettings 相同的校验),再持久化。
+    /// 应用 TransferFile v3 导入:重新解析校验,再原子持久化 settings/network/test_sites/ip_providers/automation。
     fn import_application_settings(
         &mut self,
         source: &str,
         command_context: crate::domain::CommandContext,
     ) -> Result<crate::domain::ApplicationSettings, AppError> {
         let bytes = self.read_settings_import(source)?;
-        let (settings, portable) = crate::config::parse_portable_settings(&bytes)?;
-        if settings.network_scenes != self.settings.get().network_scenes
-            && settings
-                .network_scenes
+        let bundle = crate::config::parse_portable_settings(&bytes)?;
+        let mut settings = bundle.settings;
+        let effective_scenes = if bundle.automation.network_scenes != settings.network_scenes
+            && !bundle.automation.network_scenes.is_empty()
+        {
+            bundle.automation.network_scenes.clone()
+        } else {
+            settings.network_scenes.clone()
+        };
+        settings.network_scenes = effective_scenes.clone();
+        if effective_scenes != self.settings.get().network_scenes
+            && effective_scenes
                 .iter()
                 .any(|rule| rule.action.system_proxy.is_some())
         {
@@ -2514,7 +2554,58 @@ impl Backend {
                 .authorize(command_context, crate::domain::CommandRisk::PrivilegedWrite)?;
         }
         let current = self.profiles.network_settings()?;
-        self.persist_imported_settings(&settings, Some(portable.apply_to(&current)))?;
+        let previous_settings = self.settings.get().clone();
+        let previous_override = self.profiles.network_override();
+        let previous_sites = self.network_test_sites.clone();
+        let previous_providers = self.ip_provider_settings.clone();
+        let previous_policy = self.optimization.automation_policy();
+
+        self.persist_imported_settings(&settings, Some(bundle.network.apply_to(&current)))?;
+
+        let paths = self.config.paths();
+        let mut apply_rest = || -> Result<(), AppError> {
+            crate::config::network_test::save_custom_sites_to(
+                &paths.network_test_sites_file(),
+                &bundle.test_sites,
+            )?;
+            self.network_test_sites = bundle.test_sites.clone();
+
+            crate::config::network_test::save_ip_provider_settings_to(
+                &paths.ip_provider_file(),
+                &bundle.ip_providers,
+            )?;
+            self.ip_provider_settings = bundle.ip_providers.clone();
+
+            self.optimization
+                .set_automation_policy(crate::optimization::AutomationPolicyFile {
+                    version: 1,
+                    observe_enabled: bundle.automation.observe_enabled,
+                    active_probes_enabled: bundle.automation.active_probes_enabled,
+                    failover_policy: bundle.automation.failover_policy.clone(),
+                    network_scenes: effective_scenes.clone(),
+                })?;
+            Ok(())
+        };
+
+        if let Err(error) = apply_rest() {
+            let _ = crate::config::network_test::save_custom_sites_to(
+                &paths.network_test_sites_file(),
+                &previous_sites,
+            );
+            self.network_test_sites = previous_sites;
+            let _ = crate::config::network_test::save_ip_provider_settings_to(
+                &paths.ip_provider_file(),
+                &previous_providers,
+            );
+            self.ip_provider_settings = previous_providers;
+            let _ = self.optimization.set_automation_policy(previous_policy);
+            let _ = self.persist_settings(&previous_settings);
+            let _ = self
+                .update_core_network(current)
+                .and_then(|()| self.profiles.set_network_override(previous_override));
+            return Err(error);
+        }
+
         Ok(settings)
     }
 
@@ -2623,7 +2714,7 @@ impl Backend {
             "mihomo_version": mihomo_version,
             "merge_config": {
                 "enabled": self.profiles.global_merge_enabled(),
-                "rule_count": merge.rules.len(),
+                "rule_count": merge.steps.len(),
             },
             "selected_profile": self.profiles.selected().map(|id| id.as_str()),
             "profiles": profiles,
@@ -2729,10 +2820,13 @@ impl Backend {
             Ok(install) => install,
             Err(error) => {
                 if restart && let Err(recovery) = self.start_selected() {
-                    return Err(AppError::new(ErrorCode::CoreUnavailable, format!(
-                        "Mihomo install failed: {}. Restoring the previous core failed: {}",
-                        error.message, recovery.message
-                    )));
+                    return Err(AppError::new(
+                        ErrorCode::CoreUnavailable,
+                        format!(
+                            "Mihomo install failed: {}. Restoring the previous core failed: {}",
+                            error.message, recovery.message
+                        ),
+                    ));
                 }
                 return Err(error);
             }
@@ -3217,9 +3311,6 @@ impl Backend {
                 crate::ipc::protocol::CLI_MCP_V1.into(),
                 crate::ipc::protocol::MCP_HTTP_V1.into(),
                 crate::ipc::protocol::TAP_MITM_V1.into(),
-                crate::ipc::protocol::PROFILE_MERGE_V1.into(),
-                crate::ipc::protocol::MERGE_TOGGLE_V1.into(),
-                crate::ipc::protocol::TAP_OFFLINE_RULES_V1.into(),
                 crate::ipc::protocol::TUN_RECOVERY_V1.into(),
                 crate::script::CAPABILITY.into(),
                 crate::optimization::CAPABILITY.into(),
@@ -3706,7 +3797,9 @@ fn run_daemon_backend(
                 );
                 let _ = server.send(
                     conn_id,
-                    ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(&envelope, response))),
+                    ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(
+                        &envelope, response,
+                    ))),
                 );
             }
             DaemonEvent::TapDownloaded {
@@ -4015,7 +4108,9 @@ fn run_daemon_backend(
                 );
                 let _ = server.send(
                     conn_id,
-                    ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(&envelope, *response))),
+                    ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(
+                        &envelope, *response,
+                    ))),
                 );
             }
             DaemonEvent::ProviderUpdateDone {
@@ -4124,8 +4219,7 @@ fn run_daemon_backend(
             }
             DaemonEvent::TunRecoveryAttemptDone(completion) => {
                 match backend.finish_tun_recovery_attempt(*completion, Instant::now()) {
-                    tun::TunRecoveryOutcome::None
-                    | tun::TunRecoveryOutcome::RetryScheduled => {}
+                    tun::TunRecoveryOutcome::None | tun::TunRecoveryOutcome::RetryScheduled => {}
                     tun::TunRecoveryOutcome::Recovered(settings) => {
                         tray_state.invalidate();
                         tray::send_response(
@@ -4175,7 +4269,9 @@ fn run_daemon_backend(
                         if server
                             .send(
                                 conn,
-                                ClientMessage::Response(Box::new(UiResponseEnvelope::realtime(response))),
+                                ClientMessage::Response(Box::new(UiResponseEnvelope::realtime(
+                                    response,
+                                ))),
                             )
                             .is_ok()
                         {
@@ -4499,7 +4595,9 @@ fn handle_daemon_request(
             );
             let _ = server.send(
                 conn_id,
-                ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(&envelope, response))),
+                ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(
+                    &envelope, response,
+                ))),
             );
             return None;
         }
@@ -4509,7 +4607,9 @@ fn handle_daemon_request(
             let response = failed_response(envelope.request.clone(), error);
             let _ = server.send(
                 conn_id,
-                ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(&envelope, response))),
+                ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(
+                    &envelope, response,
+                ))),
             );
             return None;
         }
@@ -4528,7 +4628,9 @@ fn handle_daemon_request(
             );
             let _ = server.send(
                 conn_id,
-                ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(&envelope, response))),
+                ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(
+                    &envelope, response,
+                ))),
             );
             return None;
         }
@@ -4558,7 +4660,9 @@ fn handle_daemon_request(
         );
         let _ = server.send(
             conn_id,
-            ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(&envelope, response))),
+            ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(
+                &envelope, response,
+            ))),
         );
         return None;
     }
@@ -4921,7 +5025,9 @@ fn handle_daemon_request(
             command_bus.complete(envelope.operation_id, risk, false, last_in_operation);
             let _ = server.send(
                 conn_id,
-                ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(&envelope, response))),
+                ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(
+                    &envelope, response,
+                ))),
             );
             return None;
         }
@@ -4936,7 +5042,9 @@ fn handle_daemon_request(
                 command_bus.complete(envelope.operation_id, risk, false, last_in_operation);
                 let _ = server.send(
                     conn_id,
-                    ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(&envelope, response))),
+                    ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(
+                        &envelope, response,
+                    ))),
                 );
                 return None;
             }
@@ -4973,7 +5081,9 @@ fn handle_daemon_request(
             command_bus.complete(envelope.operation_id, risk, false, last_in_operation);
             let _ = server.send(
                 conn_id,
-                ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(&envelope, response))),
+                ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(
+                    &envelope, response,
+                ))),
             );
             return None;
         }
@@ -4987,7 +5097,9 @@ fn handle_daemon_request(
                 command_bus.complete(envelope.operation_id, risk, false, last_in_operation);
                 let _ = server.send(
                     conn_id,
-                    ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(&envelope, response))),
+                    ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(
+                        &envelope, response,
+                    ))),
                 );
                 return None;
             }
@@ -5116,7 +5228,9 @@ fn handle_daemon_request(
     };
     let _ = server.send(
         conn_id,
-        ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(&envelope, response))),
+        ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(
+            &envelope, response,
+        ))),
     );
     if reverted_failover && backend.engine.is_some() {
         let mut proxies_response =
@@ -5256,7 +5370,10 @@ fn run_daemon_appkit(
                 let mut notifier = MacNotifier::new(ProcessRunner);
                 while let Ok(desired) = hotkey_sync.recv() {
                     if let Err(error) = registration.sync(desired.as_deref()) {
-                        eprintln!("[verge] [error] global hotkey sync failed: {}", error.message);
+                        eprintln!(
+                            "[verge] [error] global hotkey sync failed: {}",
+                            error.message
+                        );
                         let _ = notifier.notify(
                             crate::identity::AppChannel::current().name(),
                             &error.message,
@@ -5282,7 +5399,10 @@ fn run_daemon_appkit(
             });
         }
         Err(error) => {
-            eprintln!("[verge] global hotkey unavailable on Linux: {}", error.message);
+            eprintln!(
+                "[verge] global hotkey unavailable on Linux: {}",
+                error.message
+            );
             let reason = error.message;
             std::thread::spawn(move || {
                 let mut notifier = MacNotifier::new(ProcessRunner);
@@ -5295,10 +5415,7 @@ fn run_daemon_appkit(
                         } else {
                             reason.as_str()
                         };
-                        let _ = notifier.notify(
-                            crate::identity::AppChannel::current().name(),
-                            msg,
-                        );
+                        let _ = notifier.notify(crate::identity::AppChannel::current().name(), msg);
                     }
                 }
             });
@@ -5575,7 +5692,9 @@ fn finish_queued_ipc_operation(
     );
     let _ = server.send(
         conn_id,
-        ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(&envelope, response))),
+        ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(
+            &envelope, response,
+        ))),
     );
     for follow_up in queued {
         let _ = handle_daemon_request(
@@ -5887,7 +6006,11 @@ mod tests {
             result.output,
             AppCommandOutput::CoreNetworkSettings(settings)
         );
-        assert!(dir.join("profiles/network-settings.yaml").is_file());
+        assert!(
+            crate::config::DataPaths::new(&dir)
+                .network_settings_file()
+                .is_file()
+        );
         drop(backend);
         let _ = fs::remove_dir_all(dir);
     }
@@ -6057,7 +6180,10 @@ mod tests {
         assert!(backend.persist_settings(&settings).is_err());
         assert!(state.lock().unwrap().calls.is_empty());
         settings.log_limit = 1000;
-        fs::create_dir(directory.join("settings.json")).unwrap();
+        let sf = crate::config::DataPaths::new(&directory).settings_file();
+        fs::create_dir_all(sf.parent().unwrap()).unwrap();
+        let _ = fs::remove_file(&sf);
+        fs::create_dir(&sf).unwrap();
         assert!(backend.persist_settings(&settings).is_err());
         assert_eq!(state.lock().unwrap().calls, [true, false]);
         assert!(!state.lock().unwrap().enabled);
@@ -6291,6 +6417,9 @@ mod tests {
             crate::config::export_portable_settings(
                 &incoming,
                 &crate::domain::CoreNetworkSettings::default(),
+                &[],
+                &crate::domain::IpProviderSettings::default(),
+                &crate::config::PortableAutomation::default(),
             )
             .unwrap(),
         )
@@ -6432,10 +6561,7 @@ mod tests {
                 update_policy: UpdatePolicy::Interval { seconds: 300 },
             })
             .unwrap();
-        backend
-            .profiles
-            .set_merge_yaml("rules:\n  - key: mode\n    op: override\n    value: global\n")
-            .unwrap();
+        backend.profiles.set_merge_yaml("mode: global\n").unwrap();
         let home = env::var("HOME")
             .or_else(|_| env::var("USERPROFILE"))
             .unwrap();
@@ -6581,7 +6707,12 @@ mod tests {
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{output:?}");
-            let text = fs::read_to_string(log_dir.join("logs/verge.log")).unwrap();
+            let text = fs::read_to_string(
+                crate::config::DataPaths::new(&log_dir)
+                    .logs_dir()
+                    .join("verge.log"),
+            )
+            .unwrap();
             assert!(text.contains("Shutdown cleanup failed"));
             assert!(text.contains("Shutdown Mihomo: success=false"));
             fs::remove_dir_all(log_dir).unwrap();
@@ -6671,7 +6802,11 @@ mod tests {
         } else {
             "packaged Verge Linux"
         };
-        assert!(error.message.contains(expected_hint), "got: {}", error.message);
+        assert!(
+            error.message.contains(expected_hint),
+            "got: {}",
+            error.message
+        );
 
         // 状态查询走配置的 helper socket（不存在 → NotInstalled），不触达真实系统。
         let status = backend
@@ -6727,7 +6862,11 @@ mod tests {
         } else {
             "packaged Verge Linux"
         };
-        assert!(error.message.contains(expected_hint), "got: {}", error.message);
+        assert!(
+            error.message.contains(expected_hint),
+            "got: {}",
+            error.message
+        );
 
         server.join().unwrap();
         let _ = fs::remove_file(&socket);
@@ -6828,6 +6967,10 @@ mod tests {
             )
             .unwrap();
         backend.profiles.select(&id).unwrap();
+        backend
+            .profiles
+            .set_profile_merge_enabled(&id, true)
+            .unwrap();
         let initial_global_merge = backend.profiles.merge_yaml().unwrap();
         let initial_profile_merge = backend.profiles.profile_merge_yaml(&id).unwrap();
 
@@ -6864,7 +7007,7 @@ mod tests {
             Some("DOMAIN-SUFFIX,github.com,DIRECT")
         );
 
-        // Undo restores the exact previous Profile Merge config.
+        // Undo restores the exact previous Profile Merge config and override.
         backend
             .execute_profile(AppCommand::UndoLastPinnedRule)
             .unwrap();
@@ -6872,7 +7015,10 @@ mod tests {
             backend.profiles.profile_merge_yaml(&id).unwrap(),
             initial_profile_merge
         );
-        assert!(!backend.profiles.profile_merge_enabled(&id));
+        assert_eq!(
+            backend.profiles.profile_merge_enabled_override(&id),
+            Some(true)
+        );
 
         // Pin again, then perform a manual Profile Merge edit; Undo must reject with Conflict.
         backend
@@ -6887,7 +7033,7 @@ mod tests {
         backend
             .execute_profile(AppCommand::UpdateProfileMergeConfig {
                 id: id.clone(),
-                yaml: "rules:\n  - key: rules\n    op: prepend\n    items:\n      - DOMAIN,manual.example,DIRECT\n".into(),
+                yaml: "prepend-rules:\n  - DOMAIN,manual.example,DIRECT\n".into(),
             })
             .unwrap();
         let err = backend
@@ -6999,6 +7145,7 @@ mod tests {
                 &crate::script::ProfileScript {
                     draft: global_script.into(),
                     active: Some(global_script.into()),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -7125,7 +7272,7 @@ mod tests {
             .profiles
             .set_profile_merge_yaml(
                 &id,
-                "rules:\n  - key: authentication\n    op: override\n    value:\n      - 'alice:TopSecretProfileMergePass99'\n  - key: proxies\n    op: prepend\n    items:\n      - name: PrivateNode\n        type: ss\n        server: 9.9.9.9\n        port: 443\n        cipher: aes-128-gcm\n        password: InlineNodeSecret88\n",
+                "authentication:\n  - 'alice:TopSecretProfileMergePass99'\nprepend-proxies:\n  - name: PrivateNode\n    type: ss\n    server: 9.9.9.9\n    port: 443\n    cipher: aes-128-gcm\n    password: InlineNodeSecret88\n",
             )
             .unwrap();
 
@@ -7170,6 +7317,7 @@ mod tests {
                 &crate::script::ProfileScript {
                     draft: hostile_script.into(),
                     active: Some(hostile_script.into()),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -7279,6 +7427,12 @@ mod tests {
         let bytes = crate::config::export_portable_settings(
             &imported_settings,
             &backend.profiles.network_settings().unwrap(),
+            &[],
+            &crate::domain::IpProviderSettings::default(),
+            &crate::config::PortableAutomation {
+                network_scenes: imported_settings.network_scenes.clone(),
+                ..Default::default()
+            },
         )
         .unwrap();
         fs::write(&export_path, bytes).unwrap();
@@ -7629,7 +7783,8 @@ mod tests {
             .set_profile_merge_enabled(&id, false)
             .unwrap();
 
-        // Pin auto-enables Profile Merge; Undo restores both non-empty YAML and explicit Off override.
+        // v0.2.0 invariant: Pin writes verge-pinned-routes WITHOUT auto-enabling a disabled pipeline;
+        // Undo restores both previous non-empty YAML and explicit Off override.
         let pinned = backend
             .execute_profile(AppCommand::PinConnectionRule {
                 request: crate::domain::PinRuleRequest {
@@ -7644,10 +7799,17 @@ mod tests {
             AppCommandOutput::PinnedRule {
                 rule: "DOMAIN,pinned.example,DIRECT".into(),
                 profile_id: Some(id.clone()),
-                enabled: Some(true),
+                enabled: Some(false),
             }
         );
-        assert!(backend.profiles.profile_merge_enabled(&id));
+        assert!(!backend.profiles.profile_merge_enabled(&id));
+        assert!(
+            backend
+                .profiles
+                .profile_merge_yaml(&id)
+                .unwrap()
+                .contains("verge-pinned-routes")
+        );
 
         backend
             .execute_profile(AppCommand::UndoLastPinnedRule)
@@ -7664,6 +7826,83 @@ mod tests {
                 .unwrap()
                 .contains("kept-disabled.example")
         );
+
+        // Fix 7: Pin on an effectively-Off empty pipeline (override == None) MUST stay Off
+        // by recording explicit `Some(false)`, and GUI Undo must restore exact `None` override.
+        let fresh_id = ProfileId::parse("fresh-empty").unwrap();
+        backend
+            .profiles
+            .import(
+                Profile::new(
+                    fresh_id.clone(),
+                    "Fresh Empty",
+                    crate::domain::ProfileSource::Local,
+                    crate::domain::UpdatePolicy::Manual,
+                    102,
+                    None,
+                )
+                .unwrap(),
+                "mode: rule\nrules:\n  - MATCH,DIRECT\n",
+            )
+            .unwrap();
+        backend.profiles.select(&fresh_id).unwrap();
+        assert_eq!(
+            backend.profiles.profile_merge_enabled_override(&fresh_id),
+            None
+        );
+        assert!(!backend.profiles.profile_merge_enabled(&fresh_id));
+        let empty_pinned = backend
+            .execute_profile(AppCommand::PinConnectionRule {
+                request: crate::domain::PinRuleRequest {
+                    match_kind: crate::domain::PinMatchKind::Domain,
+                    pattern: "stay-off.example".into(),
+                    target: "DIRECT".into(),
+                },
+            })
+            .unwrap();
+        assert_eq!(
+            empty_pinned.output,
+            AppCommandOutput::PinnedRule {
+                rule: "DOMAIN,stay-off.example,DIRECT".into(),
+                profile_id: Some(fresh_id.clone()),
+                enabled: Some(false),
+            }
+        );
+        assert!(!backend.profiles.profile_merge_enabled(&fresh_id));
+        assert_eq!(
+            backend.profiles.profile_merge_enabled_override(&fresh_id),
+            Some(false)
+        );
+        assert!(
+            backend
+                .profiles
+                .profile_merge_yaml(&fresh_id)
+                .unwrap()
+                .contains("stay-off.example")
+        );
+        assert!(
+            !backend
+                .profiles
+                .merged_yaml(&fresh_id)
+                .unwrap()
+                .contains("stay-off.example")
+        );
+        backend
+            .execute_profile(AppCommand::UndoLastPinnedRule)
+            .unwrap();
+        assert_eq!(
+            backend.profiles.profile_merge_enabled_override(&fresh_id),
+            None
+        );
+        assert!(!backend.profiles.profile_merge_enabled(&fresh_id));
+        assert!(
+            !backend
+                .profiles
+                .profile_merge_yaml(&fresh_id)
+                .unwrap()
+                .contains("stay-off.example")
+        );
+        backend.profiles.select(&id).unwrap();
 
         // GetProfileMergeConfig & GetMergeConfig report authoritative enabled state.
         let loaded_profile = backend

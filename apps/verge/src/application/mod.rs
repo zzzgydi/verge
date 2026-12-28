@@ -1308,10 +1308,15 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
         let check =
             verify_profile_merge_pin_precedence(self.profiles, &selected, &next_yaml, &rule)
                 .map_err(no_recovery)?;
-        let next_override = if self.profiles.profile_merge_enabled(&selected) {
-            self.profiles.profile_merge_enabled_override(&selected)
-        } else {
-            Some(true)
+        // v0.2.0 invariant: pinning a rule writes to reserved step `verge-pinned-routes`
+        // and NEVER auto-enables a profile pipeline that was effectively disabled (whether
+        // explicitly `Some(false)` or implicitly `None` with an empty pipeline).
+        let previous_override = self.profiles.profile_merge_enabled_override(&selected);
+        let was_pipeline_enabled = self.profiles.profile_merge_enabled(&selected);
+        let next_override = match previous_override {
+            Some(flag) => Some(flag),
+            None if !was_pipeline_enabled => Some(false),
+            None => None,
         };
         self.update_profile_merge_config_with_enabled(&selected, &next_yaml, next_override, now)?;
         Ok((
@@ -2525,9 +2530,12 @@ fn extract_mihomo_zip_executable(archive: &[u8], max_bytes: usize) -> Result<Vec
         ));
     }
     let cd_start = cd_offset as usize;
-    let cd_end = cd_start
-        .checked_add(cd_size as usize)
-        .ok_or_else(|| AppError::new(ErrorCode::ValidationFailed, "zip central directory overflow"))?;
+    let cd_end = cd_start.checked_add(cd_size as usize).ok_or_else(|| {
+        AppError::new(
+            ErrorCode::ValidationFailed,
+            "zip central directory overflow",
+        )
+    })?;
     if cd_end > eocd_offset {
         return Err(AppError::new(
             ErrorCode::ValidationFailed,
@@ -2903,6 +2911,8 @@ impl<'a, C: CoreControl> ProfileCommandHandler<'a, C> {
             | AppCommand::SaveScriptDraft { .. }
             | AppCommand::PreviewProfileScript { .. }
             | AppCommand::SetProfileScript { .. }
+            | AppCommand::SetScriptEnabled { .. }
+            | AppCommand::PublishScriptDraft { .. }
             | AppCommand::UpdateProfileDetails { .. }
             | AppCommand::CheckTailscale
             | AppCommand::GetCoreNetworkSettings
@@ -3037,14 +3047,19 @@ impl<'a, C: CoreControl> ProfileCommandHandler<'a, C> {
                     &rule,
                 )
                 .map_err(no_recovery)?;
-                let summary = if check.script_prepended_ahead {
+                let mut summary = if check.script_prepended_ahead {
                     format!(
-                        "Dry-run succeeded; active profile merge was not modified ({})",
+                        "Dry-run succeeded; active profile pipeline was not modified ({})",
                         crate::domain::SCRIPT_PRECEDENCE_NOTE
                     )
                 } else {
-                    "Dry-run succeeded; active profile merge was not modified".into()
+                    "Dry-run succeeded; active profile pipeline was not modified".into()
                 };
+                if !self.profiles.profile_merge_enabled(&selected) {
+                    summary.push_str(
+                        " (Note: this profile's pipeline is currently disabled; the pinned rule will take effect once the pipeline is enabled.)",
+                    );
+                }
                 return Ok(AppCommandResult {
                     output: AppCommandOutput::PinRulePreview {
                         rule,
@@ -3079,15 +3094,21 @@ impl<'a, C: CoreControl> ProfileCommandHandler<'a, C> {
             AppCommand::PinConnectionRule { request } => {
                 let (selected, rule, _, _, script_prepended_ahead) =
                     self.config().pin_connection_rule(&request, now)?;
-                let summary = if script_prepended_ahead {
+                let pipeline_enabled = self.profiles.profile_merge_enabled(&selected);
+                let mut summary = if script_prepended_ahead {
                     format!(
-                        "Pinned connection rule to active profile merge ({})",
+                        "Pinned connection rule to active profile pipeline ({})",
                         crate::domain::SCRIPT_PRECEDENCE_NOTE
                     )
                 } else {
-                    "Pinned connection rule to active profile merge".into()
+                    "Pinned connection rule to active profile pipeline".into()
                 };
-                let enabled = Some(self.profiles.profile_merge_enabled(&selected));
+                if !pipeline_enabled {
+                    summary.push_str(
+                        " (Note: this profile's pipeline is currently disabled; the rule was saved to verge-pinned-routes and will take effect once the pipeline is enabled.)",
+                    );
+                }
+                let enabled = Some(pipeline_enabled);
                 return Ok(AppCommandResult {
                     output: AppCommandOutput::PinnedRule {
                         rule,
@@ -3392,7 +3413,7 @@ mod tests {
         let directory = TestDir::new("merge-draft");
         let (store, first, _) = store_with_profiles(&directory.0);
         let saved = store.merge_yaml().unwrap();
-        let draft = "rules:\n  - key: mode\n    op: override\n    value: global\n";
+        let draft = "mode: global\n";
         let preview: serde_yaml::Value =
             serde_yaml::from_str(&store.preview_merge(&first, draft).unwrap()).unwrap();
         assert_eq!(preview["mode"].as_str(), Some("global"));
@@ -3520,6 +3541,7 @@ mod tests {
                 &crate::script::ProfileScript {
                     draft: script.into(),
                     active: Some(script.into()),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -4339,12 +4361,12 @@ mod tests {
 
         handler
             .update_merge_config(
-                "rules:\n  - key: rules\n    op: prepend\n    items:\n      - DOMAIN,example.com,REJECT\n",
+                "version: 1\nsteps:\n  - id: stp-rule\n    name: Rule\n    enabled: true\n    op: prepend-rules\n    with:\n      rules:\n        - DOMAIN,example.com,REJECT\n",
                 2_000,
             )
             .unwrap();
 
-        assert_eq!(store.merge().rules.len(), 1);
+        assert_eq!(store.merge().steps.len(), 1);
         assert_eq!(store.selected(), Some(&first));
         // 源配置不变,内核收到的是合并后的运行配置。
         assert_eq!(store.yaml(&first).unwrap(), "mode: rule\n");
@@ -4375,6 +4397,7 @@ mod tests {
             )
             .unwrap();
         store.select(&id).unwrap();
+        store.set_profile_merge_enabled(&id, true).unwrap();
         let mut core = FakeCore::default();
         let (_, rule, previous_yaml, _, script_note) =
             ConfigCommandHandler::with_runtime_credentials(&mut store, &mut core, credentials())
@@ -4478,6 +4501,7 @@ mod tests {
             )
             .unwrap();
         store.select(&active_id).unwrap();
+        store.set_profile_merge_enabled(&active_id, true).unwrap();
 
         let mut core = FakeCore::default();
         // Pinning a proxy group that exists ONLY in active profile `dog1` must succeed even though
@@ -4599,6 +4623,7 @@ mod tests {
             )
             .unwrap();
         store.select(&active_id).unwrap();
+        store.set_profile_merge_enabled(&active_id, true).unwrap();
         let global_script = "function main(config) { config.rules.unshift('DOMAIN,script-top.example,DIRECT'); return config; }";
         store
             .set_script(
@@ -4606,6 +4631,7 @@ mod tests {
                 &crate::script::ProfileScript {
                     draft: global_script.into(),
                     active: Some(global_script.into()),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -4707,7 +4733,14 @@ mod tests {
             )
             .unwrap();
 
-        assert!(store.profile_merge_enabled(&active_id));
+        // v0.2.0 invariant: Pin writes verge-pinned-routes WITHOUT flipping pipeline_enabled to true.
+        assert!(!store.profile_merge_enabled(&active_id));
+        let saved_pipeline = store.profile_merge_yaml(&active_id).unwrap();
+        assert!(saved_pipeline.contains("verge-pinned-routes"));
+        assert!(saved_pipeline.contains("DOMAIN,pinned.example.com,DIRECT"));
+        assert!(saved_pipeline.contains("DOMAIN,existing.example,DIRECT"));
+        // Once the user explicitly enables the pipeline, both rules compile cleanly.
+        store.set_profile_merge_enabled(&active_id, true).unwrap();
         let merged = store.merged_yaml(&active_id).unwrap();
         assert!(merged.contains("DOMAIN,pinned.example.com,DIRECT"));
         assert!(merged.contains("DOMAIN,existing.example,DIRECT"));
@@ -4817,21 +4850,22 @@ mod tests {
 
     #[test]
     fn merge_io_failure_restores_persisted_rules_before_core_apply() {
-        for blocker in ["candidates/first.runtime.yaml", "runtime-config.yaml"] {
+        for blocker in [
+            "runtime/compiled/first.runtime.yaml",
+            "runtime/runtime-config.yaml",
+        ] {
             let directory = TestDir::new("merge-io-failure");
             let (mut store, first, _) = store_with_profiles(&directory.0);
             let previous = store.merge_yaml().unwrap();
-            fs::create_dir(directory.0.join(blocker)).unwrap();
+            let blocker_path = directory.0.join(blocker);
+            fs::create_dir_all(&blocker_path).unwrap();
             let mut core = FakeCore::default();
             let error = ConfigCommandHandler::with_runtime_credentials(
                 &mut store,
                 &mut core,
                 credentials(),
             )
-            .update_merge_config(
-                "rules:\n- key: mode\n  op: override\n  value: global\n",
-                2_000,
-            )
+            .update_merge_config("mode: global\n", 2_000)
             .unwrap_err();
 
             assert_eq!(error.cause.code, ErrorCode::StorageFailed, "{blocker}");
@@ -4873,12 +4907,12 @@ mod tests {
 
         handler
             .update_merge_config(
-                "rules:\n  - key: mode\n    op: override\n    value: global\n",
+                "version: 1\nsteps:\n  - id: stp-mode\n    name: Mode\n    enabled: true\n    op: raw-yaml\n    with:\n      yaml: |\n        mode: global\n",
                 2_000,
             )
             .unwrap();
 
-        assert_eq!(store.merge().rules.len(), 1);
+        assert_eq!(store.merge().steps.len(), 1);
         assert!(core.validated_yaml.is_empty());
         assert!(core.applied_yaml.is_empty());
     }
@@ -4896,14 +4930,14 @@ mod tests {
 
         let error = handler
             .update_merge_config(
-                "rules:\n  - key: mode\n    op: override\n    value: global\n",
+                "version: 1\nsteps:\n  - id: stp-mode\n    name: Mode\n    enabled: true\n    op: raw-yaml\n    with:\n      yaml: |\n        mode: global\n",
                 2_000,
             )
             .unwrap_err();
 
         assert_eq!(error.cause.message, "merged config unhealthy");
         assert_eq!(error.recovery, RecoveryStatus::Restored);
-        assert_eq!(store.merge(), &crate::config::MergeConfig::default());
+        assert_eq!(store.merge(), &crate::config::PipelineConfig::default());
         assert_eq!(store.yaml(&first).unwrap(), "mode: rule\n");
         assert_eq!(core.applied_yaml.len(), 2);
         assert!(core.applied_yaml[0].contains("mode: global"));
@@ -4919,14 +4953,14 @@ mod tests {
 
         let error = handler
             .update_merge_config(
-                "rules:\n  - key: mode\n    op: prepend\n    items:\n      - x\n",
+                "version: 1\nsteps:\n  - id: stp-conflict\n    name: Conflict\n    enabled: true\n    op: filter-group\n    with:\n      group: MissingGroup\n      remove:\n        - DIRECT\n",
                 2_000,
             )
             .unwrap_err();
 
         assert_eq!(error.cause.code, ErrorCode::ValidationFailed);
         assert_eq!(error.recovery, RecoveryStatus::Restored);
-        assert_eq!(store.merge(), &crate::config::MergeConfig::default());
+        assert_eq!(store.merge(), &crate::config::PipelineConfig::default());
         assert_eq!(store.selected(), Some(&first));
         assert!(core.validated_yaml.is_empty());
         assert!(core.applied_yaml.is_empty());
@@ -4942,13 +4976,13 @@ mod tests {
         let loaded = handler.execute(AppCommand::GetMergeConfig, 100).unwrap();
         assert!(matches!(
             loaded.output,
-            AppCommandOutput::MergeConfigYaml { ref yaml, .. } if yaml.contains("rules: []")
+            AppCommandOutput::MergeConfigYaml { ref yaml, .. } if yaml.contains("steps: []")
         ));
 
         handler
             .execute(
                 AppCommand::UpdateMergeConfig {
-                    yaml: "rules:\n  - key: mode\n    op: override\n    value: global\n".into(),
+                    yaml: "mode: global\n".into(),
                 },
                 101,
             )

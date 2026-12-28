@@ -164,7 +164,8 @@ fn script_failures_only_restore_the_core_after_application() {
         },
     );
     let state = backend.engine.as_ref().unwrap().supervisor.state().clone();
-    let runtime_path = backend.config.data_dir.join("profiles/runtime-config.yaml");
+    let runtime_path =
+        crate::config::DataPaths::new(&backend.config.data_dir).runtime_config_yaml();
     let runtime = fs::read(&runtime_path).unwrap();
     for scope in [Some(active.clone()), Some(inactive.clone()), None] {
         assert!(

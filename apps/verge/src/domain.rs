@@ -1,7 +1,7 @@
 mod system_proxy;
-pub use system_proxy::{DEFAULT_PROXY_BYPASS, SystemProxySettings, SystemProxyTarget};
 #[cfg(any(target_os = "windows", test))]
 pub(crate) use system_proxy::translate_windows_bypass_entries;
+pub use system_proxy::{DEFAULT_PROXY_BYPASS, SystemProxySettings, SystemProxyTarget};
 mod tailscale;
 pub use tailscale::{
     LoginUrl, TAILSCALE_PROXY, TailRemoteTarget, TailscaleOutboundMode, TailscaleSettings,
@@ -250,6 +250,15 @@ pub enum AppCommand {
     SetProfileScript {
         id: Option<ProfileId>,
         source: Option<String>,
+    },
+    SetScriptEnabled {
+        id: Option<ProfileId>,
+        enabled: bool,
+    },
+    PublishScriptDraft {
+        id: Option<ProfileId>,
+        source: Option<String>,
+        expected_revision: String,
     },
     GetMergeConfig,
     UpdateMergeConfig {
@@ -1481,6 +1490,8 @@ impl AppCommand {
             | Self::UpdateProfileDetails { .. }
             | Self::SaveScriptDraft { .. }
             | Self::SetProfileScript { .. }
+            | Self::SetScriptEnabled { .. }
+            | Self::PublishScriptDraft { .. }
             | Self::UpdateProfileYaml { .. }
             | Self::UpdateMergeConfig { .. }
             | Self::SetMergeEnabled { .. }
@@ -1711,7 +1722,10 @@ mod tests {
 
         let encoded = serde_json::to_string(&parsed).unwrap();
         assert_eq!(encoded, "\"#3b6cb7\"");
-        assert_eq!(serde_json::from_str::<AccentColor>(&encoded).unwrap(), parsed);
+        assert_eq!(
+            serde_json::from_str::<AccentColor>(&encoded).unwrap(),
+            parsed
+        );
         assert_eq!(
             serde_json::from_str::<AccentColor>("\"3B6CB7\"").unwrap(),
             parsed
@@ -1735,7 +1749,8 @@ mod tests {
                 "invalid accent {invalid:?}"
             );
             assert!(
-                serde_json::from_str::<AccentColor>(&serde_json::to_string(invalid).unwrap()).is_err(),
+                serde_json::from_str::<AccentColor>(&serde_json::to_string(invalid).unwrap())
+                    .is_err(),
                 "serde should reject {invalid:?}"
             );
         }
