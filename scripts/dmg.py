@@ -50,14 +50,14 @@ def build(bundle, image):
     subprocess.run(["hdiutil", "verify", image], check=True)
     volume = image.parent / "mounted"
     volume.mkdir()
-    subprocess.run(["hdiutil", "attach", "-readonly", "-noautoopen", "-nobrowse",
-                    "-mountpoint", volume, image], check=True)
+    subprocess.run(["diskutil", "image", "attach", "--readOnly", "--nobrowse",
+                    "--mountPoint", volume, image], check=True)
     try:
         verify_layout(volume)
         subprocess.run(["codesign", "--verify", "--deep", "--strict", volume / "Verge.app"], check=True)
         subprocess.run(["diff", "-qr", bundle, volume / "Verge.app"], check=True)
     finally:
-        subprocess.run(["hdiutil", "detach", volume], check=True)
+        subprocess.run(["diskutil", "eject", volume], check=True)
 
 
 if __name__ == "__main__":

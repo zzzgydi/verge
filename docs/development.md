@@ -10,7 +10,7 @@ This guide covers building Verge from source, running an isolated development in
 - **macOS 15+** (Apple Silicon for `.app` / `.dmg` packaging)
 - **Xcode Command Line Tools**
 - **Rust `1.100+`** (`stable` via `rust-toolchain.toml`, with `rustfmt` and `clippy`)
-- **Python 3** and **`jq`** for development. DMG packaging requires Python 3.11+ with pip.
+- **Python 3** and **`jq`** for development. DMG packaging requires Python 3.11+ with pip. The packaging script checks `python3` on your PATH first, then looks for an installed interpreter via `uv` or Homebrew.
 
 ```bash
 xcode-select --install
