@@ -18,20 +18,8 @@ pub(super) fn load(
         return Ok(None);
     }
     let invalid = |_| AppError::new(ErrorCode::StorageFailed, "invalid network settings file");
-    let mut value: Value =
+    let mut file: NetworkFile =
         serde_yaml::from_slice(&fs::read(path).map_err(storage_error)?).map_err(invalid)?;
-    // The single-device preview never opted into tailnet-wide routing.
-    if let Some(ts) = value
-        .get_mut("settings")
-        .and_then(|s| s.get_mut("tailscale"))
-        .and_then(Value::as_mapping_mut)
-        && ts.remove("target").is_some()
-    {
-        ts.remove("ipv4");
-        ts.remove("port");
-        ts.insert(Value::String("enabled".into()), Value::Bool(false));
-    }
-    let mut file: NetworkFile = serde_yaml::from_value(value).map_err(invalid)?;
     if let Some(account) = file.secret_account {
         let service = keychain_service.ok_or_else(|| {
             AppError::new(
@@ -448,17 +436,6 @@ mod tests {
             store.set_script(None, &script).unwrap();
             assert!(store.materialize_runtime(&id, controller, "test").is_err());
         }
-    }
-
-    #[test]
-    fn tailscale_preview_does_not_silently_expand_routing() {
-        let directory = TestDir::new("tailscale-migrate");
-        fs::write(directory.0.join("network-settings.yaml"),
-            "settings:\n  tailscale: {enabled: true, hostname: work, target: mac.home.ts.net, port: 7443, ipv4: null}\n"
-        ).unwrap();
-        let settings = super::load(&directory.0, None).unwrap().unwrap();
-        assert_eq!(settings.tailscale.hostname, "work");
-        assert!(!settings.tailscale.enabled);
     }
 
     #[test]

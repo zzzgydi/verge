@@ -42,9 +42,9 @@ pub use controller::{
 };
 pub use realtime::{RealtimeOptions, RealtimeSubscription};
 pub use sidecar::{
-    ArtifactInstall, LEGACY_SIDECAR_BINARY_NAME, SIDECAR_BINARY_NAME, SidecarManifest,
-    SidecarTarget, bundled_sidecar_path, cleanup_legacy_managed_sidecar, install_verified_artifact,
-    managed_sidecar_path, resolve_bundled_manifest, resolve_sidecar_binary,
+    ArtifactInstall, SIDECAR_BINARY_NAME, SidecarManifest, SidecarTarget, bundled_sidecar_path,
+    install_verified_artifact, managed_sidecar_path, resolve_bundled_manifest,
+    resolve_sidecar_binary,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]

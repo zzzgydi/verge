@@ -41,7 +41,7 @@ pub struct ProxySnapshotMetadata {
 
 const MANIFEST_VERSION: u32 = 1;
 const SETTINGS_VERSION: u32 = 1;
-// Includes JSON escaping of the permitted 64 KiB PAC script and the AI section.
+// Includes JSON escaping of the permitted 64 KiB PAC script.
 const SETTINGS_FILE_LIMIT: usize = 1024 * 1024;
 const MERGE_RULE_LIMIT: usize = 64;
 const MERGE_KEY_LIMIT: usize = 128;
@@ -1375,18 +1375,15 @@ impl Default for SettingsFile {
 }
 
 impl SettingsFile {
-    fn load_checked(path: &Path) -> Result<(Self, bool), AppError> {
+    fn load(path: &Path) -> Result<Self, AppError> {
         let bytes = match read_bounded(path, SETTINGS_FILE_LIMIT) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok((Self::default(), false));
+                return Ok(Self::default());
             }
             Err(_) => return Err(storage_error("Cannot read application settings")),
         };
-        let raw: serde_json::Value = serde_json::from_slice(&bytes)
-            .map_err(|_| storage_error("Invalid application settings file"))?;
-        let has_legacy_ai = raw.as_object().is_some_and(|obj| obj.contains_key("ai"));
-        let file: Self = serde_json::from_value(raw)
+        let file: Self = serde_json::from_slice(&bytes)
             .map_err(|_| storage_error("Invalid application settings file"))?;
         if file.version != SETTINGS_VERSION {
             return Err(AppError::new(
@@ -1395,11 +1392,7 @@ impl SettingsFile {
             ));
         }
         file.settings.validate()?;
-        Ok((file, has_legacy_ai))
-    }
-
-    fn load(path: &Path) -> Result<Self, AppError> {
-        Self::load_checked(path).map(|(file, _)| file)
+        Ok(file)
     }
 
     pub(crate) fn persist(&self, path: &Path) -> Result<(), AppError> {
@@ -1477,18 +1470,8 @@ pub struct FileSettingsStore {
 
 impl FileSettingsStore {
     pub fn open(data_directory: impl AsRef<Path>) -> Result<Self, AppError> {
-        let directory = data_directory.as_ref();
-        let path = directory.join("settings.json");
-        let (mut file, has_legacy_ai) = SettingsFile::load_checked(&path)?;
-        if has_legacy_ai {
-            let (settings, system_proxy_enabled) =
-                with_settings_file(directory, |latest, latest_path| {
-                    latest.persist(latest_path)?;
-                    Ok((latest.settings.clone(), latest.system_proxy_enabled))
-                })?;
-            file.settings = settings;
-            file.system_proxy_enabled = system_proxy_enabled;
-        }
+        let path = data_directory.as_ref().join("settings.json");
+        let file = SettingsFile::load(&path)?;
         Ok(Self {
             path,
             settings: file.settings,
@@ -1590,7 +1573,6 @@ impl FileProfileStore {
         fs::create_dir_all(root.join("profiles")).map_err(storage_error)?;
         fs::create_dir_all(root.join("snapshots")).map_err(storage_error)?;
         fs::create_dir_all(root.join("candidates")).map_err(storage_error)?;
-        fs::create_dir_all(root.join("runtime")).map_err(storage_error)?;
         let path = root.join("profiles.json");
         let manifest = if path.exists() {
             let bytes = fs::read(&path).map_err(storage_error)?;
@@ -1626,10 +1608,7 @@ impl FileProfileStore {
             let merge_file = root
                 .join("profile-merges")
                 .join(format!("{}.yaml", profile.id.as_str()));
-            let legacy_pinned_file = root
-                .join("profile-pinned")
-                .join(format!("{}.yaml", profile.id.as_str()));
-            let mut profile_merge = if merge_file.exists() {
+            let profile_merge = if merge_file.exists() {
                 let content = fs::read_to_string(&merge_file).map_err(storage_error)?;
                 parse_merge_yaml(&content).map_err(|error| {
                     AppError::new(
@@ -1640,23 +1619,6 @@ impl FileProfileStore {
             } else {
                 MergeConfig::default()
             };
-            if legacy_pinned_file.exists() {
-                match migrate_legacy_profile_pinned_into(
-                    &root,
-                    &merge_file,
-                    &legacy_pinned_file,
-                    &mut profile_merge,
-                ) {
-                    Ok(()) => {}
-                    Err(error) => {
-                        eprintln!(
-                            "warning: skipping legacy profile-pinned migration for '{}': {}",
-                            profile.id.as_str(),
-                            error.message
-                        );
-                    }
-                }
-            }
             if !profile_merge.rules.is_empty() {
                 let key = profile.id.as_str().to_owned();
                 let enabled = manifest
@@ -2696,15 +2658,10 @@ impl FileProfileStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(storage_error(error)),
         }
-        for leftover in [
-            self.profile_merge_path(&profile.id),
-            self.profile_pinned_path(&profile.id),
-        ] {
-            match fs::remove_file(leftover) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(storage_error(error)),
-            }
+        match fs::remove_file(self.profile_merge_path(&profile.id)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(storage_error(error)),
         }
         self.profile_merges.remove(profile.id.as_str());
         self.profile_merge_drafts.remove(profile.id.as_str());
@@ -2832,7 +2789,6 @@ impl FileProfileStore {
         let _ = fs::remove_file(deleted_path);
         let _ = fs::remove_file(self.snapshot_path(id));
         let _ = fs::remove_file(self.profile_merge_path(id));
-        let _ = fs::remove_file(self.profile_pinned_path(id));
         self.profile_merges.remove(id.as_str());
         self.profile_merge_drafts.remove(id.as_str());
         let _ = fs::remove_file(
@@ -2951,12 +2907,6 @@ impl FileProfileStore {
     fn profile_merge_path(&self, id: &ProfileId) -> PathBuf {
         self.root
             .join("profile-merges")
-            .join(format!("{}.yaml", id.as_str()))
-    }
-
-    fn profile_pinned_path(&self, id: &ProfileId) -> PathBuf {
-        self.root
-            .join("profile-pinned")
             .join(format!("{}.yaml", id.as_str()))
     }
 
@@ -3190,94 +3140,6 @@ fn validate_yaml(yaml: &str) -> Result<(), AppError> {
             "profile YAML root must be a mapping",
         ));
     }
-    Ok(())
-}
-
-/// Idempotently absorb legacy `profile-pinned/<id>.yaml` rules into `profile-merges/<id>.yaml`.
-/// Deduplicates against existing rules/identities, persists `profile-merges/<id>.yaml` atomically
-/// before removing the legacy file, and returns an error instead of mutating `profile_merge` if
-/// the legacy file is corrupt or exceeds merge validation limits.
-fn migrate_legacy_profile_pinned_into(
-    root: &Path,
-    merge_file: &Path,
-    legacy_pinned_file: &Path,
-    profile_merge: &mut MergeConfig,
-) -> Result<(), AppError> {
-    let legacy_content = fs::read_to_string(legacy_pinned_file).map_err(storage_error)?;
-    let legacy_merge = parse_merge_yaml(&legacy_content)?;
-    if legacy_merge.rules.is_empty() {
-        let _ = fs::remove_file(legacy_pinned_file);
-        return Ok(());
-    }
-
-    let mut candidate = profile_merge.clone();
-    let mut existing_prepend_identities = std::collections::HashSet::new();
-    let mut existing_prepend_literals = std::collections::HashSet::new();
-    for entry in &candidate.rules {
-        if entry.key == "rules"
-            && let MergeOp::Prepend { items } = &entry.op
-        {
-            for item in items {
-                if let Some(raw) = item.as_str() {
-                    existing_prepend_literals.insert(raw.to_owned());
-                    if let Some(identity) = crate::domain::rule_identity_key(raw) {
-                        existing_prepend_identities.insert(identity);
-                    }
-                }
-            }
-        }
-    }
-
-    let mut changed = false;
-    for legacy_rule in legacy_merge.rules {
-        if candidate.rules.contains(&legacy_rule) {
-            continue;
-        }
-        if legacy_rule.key == "rules"
-            && let MergeOp::Prepend { items } = legacy_rule.op
-        {
-            let filtered: Vec<serde_yaml::Value> = items
-                .into_iter()
-                .filter(|item| match item.as_str() {
-                    Some(raw) => {
-                        if existing_prepend_literals.contains(raw) {
-                            return false;
-                        }
-                        if let Some(identity) = crate::domain::rule_identity_key(raw)
-                            && existing_prepend_identities.contains(&identity)
-                        {
-                            return false;
-                        }
-                        existing_prepend_literals.insert(raw.to_owned());
-                        if let Some(identity) = crate::domain::rule_identity_key(raw) {
-                            existing_prepend_identities.insert(identity);
-                        }
-                        true
-                    }
-                    None => true,
-                })
-                .collect();
-            if !filtered.is_empty() {
-                candidate.rules.push(MergeRule {
-                    key: "rules".into(),
-                    op: MergeOp::Prepend { items: filtered },
-                });
-                changed = true;
-            }
-            continue;
-        }
-        candidate.rules.push(legacy_rule);
-        changed = true;
-    }
-
-    if changed {
-        candidate.validate()?;
-        fs::create_dir_all(root.join("profile-merges")).map_err(storage_error)?;
-        let bytes = serde_yaml::to_string(&candidate).map_err(storage_error)?;
-        atomic_write(merge_file, bytes.as_bytes()).map_err(storage_error)?;
-        *profile_merge = candidate;
-    }
-    let _ = fs::remove_file(legacy_pinned_file);
     Ok(())
 }
 
@@ -3529,29 +3391,6 @@ pub(crate) mod tests {
         fs::create_dir(directory.0.join("settings.json")).unwrap();
         assert!(reopened.set_system_proxy_enabled(true).is_err());
         assert!(!reopened.system_proxy_enabled());
-    }
-
-    #[test]
-    fn legacy_ai_settings_field_is_ignored_without_error() {
-        let directory = TestDir::new("legacy-ai-settings");
-        let legacy = serde_json::json!({
-            "version": SETTINGS_VERSION,
-            "settings": ApplicationSettings::default(),
-            "system_proxy_enabled": true,
-            "ai": {
-                "provider": {"base_url": "https://example.invalid/v1", "api_key": "sk-legacy-secret", "model": "legacy"},
-                "unexpected": [1, 2, 3]
-            }
-        });
-        fs::write(directory.0.join("settings.json"), legacy.to_string()).unwrap();
-        let store = FileSettingsStore::open(&directory.0).unwrap();
-        assert_eq!(store.get(), &ApplicationSettings::default());
-        assert!(store.system_proxy_enabled());
-        let migrated = fs::read_to_string(directory.0.join("settings.json")).unwrap();
-        assert!(!migrated.contains("sk-legacy-secret"));
-        let parsed: serde_json::Value = serde_json::from_str(&migrated).unwrap();
-        assert!(parsed.get("ai").is_none());
-        assert_eq!(parsed["system_proxy_enabled"], true);
     }
 
     #[test]
@@ -4618,129 +4457,6 @@ rules:
                 "MATCH,DIRECT",
             ]
         );
-    }
-
-    #[test]
-    fn open_migrates_legacy_profile_pinned_rules_into_profile_merges() {
-        let directory = TestDir::new("migrate-legacy-profile-pinned");
-        let id = ProfileId::parse("legacy").unwrap();
-        {
-            let mut store = FileProfileStore::open(&directory.0).unwrap();
-            store
-                .import(
-                    Profile::new(
-                        id.clone(),
-                        "Legacy",
-                        ProfileSource::Local,
-                        UpdatePolicy::Manual,
-                        100,
-                        None,
-                    )
-                    .unwrap(),
-                    "mode: rule\nrules:\n  - MATCH,DIRECT\n",
-                )
-                .unwrap();
-            store.select(&id).unwrap();
-        }
-        let legacy_dir = directory.0.join("profile-pinned");
-        fs::create_dir_all(&legacy_dir).unwrap();
-        fs::write(
-            legacy_dir.join("legacy.yaml"),
-            "rules:\n  - key: rules\n    op: prepend\n    items:\n      - DOMAIN,migrated.example,DIRECT\n",
-        )
-        .unwrap();
-
-        let reopened = FileProfileStore::open(&directory.0).unwrap();
-        assert!(reopened.profile_merge_enabled(&id));
-        assert!(directory.0.join("profile-merges/legacy.yaml").exists());
-        assert!(!directory.0.join("profile-pinned/legacy.yaml").exists());
-        let doc: serde_yaml::Value =
-            serde_yaml::from_str(&reopened.merged_yaml(&id).unwrap()).unwrap();
-        assert_eq!(
-            doc["rules"][0].as_str(),
-            Some("DOMAIN,migrated.example,DIRECT")
-        );
-
-        // Idempotency after crash before unlink: rewriting the same legacy file and reopening
-        // must NOT duplicate the rule and must cleanly delete the legacy file.
-        fs::create_dir_all(&legacy_dir).unwrap();
-        fs::write(
-            legacy_dir.join("legacy.yaml"),
-            "rules:\n  - key: rules\n    op: prepend\n    items:\n      - DOMAIN,migrated.example,DIRECT\n",
-        )
-        .unwrap();
-        let reopened_again = FileProfileStore::open(&directory.0).unwrap();
-        assert!(!directory.0.join("profile-pinned/legacy.yaml").exists());
-        let migrated_merge = reopened_again.profile_merge(&id);
-        assert_eq!(migrated_merge.rules.len(), 1);
-        let doc2: serde_yaml::Value =
-            serde_yaml::from_str(&reopened_again.merged_yaml(&id).unwrap()).unwrap();
-        let rules: Vec<&str> = doc2["rules"]
-            .as_sequence()
-            .unwrap()
-            .iter()
-            .filter_map(serde_yaml::Value::as_str)
-            .collect();
-        assert_eq!(
-            rules,
-            vec!["DOMAIN,migrated.example,DIRECT", "MATCH,DIRECT"]
-        );
-    }
-
-    #[test]
-    fn open_skips_corrupt_legacy_profile_pinned_file_without_aborting_startup() {
-        let directory = TestDir::new("corrupt-legacy-profile-pinned");
-        let active_id = ProfileId::parse("active").unwrap();
-        let inactive_id = ProfileId::parse("inactive").unwrap();
-        {
-            let mut store = FileProfileStore::open(&directory.0).unwrap();
-            store
-                .import(
-                    Profile::new(
-                        active_id.clone(),
-                        "Active",
-                        ProfileSource::Local,
-                        UpdatePolicy::Manual,
-                        100,
-                        None,
-                    )
-                    .unwrap(),
-                    "mode: rule\nrules:\n  - MATCH,DIRECT\n",
-                )
-                .unwrap();
-            store
-                .import(
-                    Profile::new(
-                        inactive_id.clone(),
-                        "Inactive",
-                        ProfileSource::Local,
-                        UpdatePolicy::Manual,
-                        101,
-                        None,
-                    )
-                    .unwrap(),
-                    "mode: rule\nrules:\n  - MATCH,DIRECT\n",
-                )
-                .unwrap();
-            store.select(&active_id).unwrap();
-        }
-        let legacy_dir = directory.0.join("profile-pinned");
-        fs::create_dir_all(&legacy_dir).unwrap();
-        // Corrupt legacy file on inactive profile must NOT block store open.
-        fs::write(legacy_dir.join("inactive.yaml"), "rules: [{{broken yaml").unwrap();
-        // Valid legacy file on active profile still migrates cleanly.
-        fs::write(
-            legacy_dir.join("active.yaml"),
-            "rules:\n  - key: rules\n    op: prepend\n    items:\n      - DOMAIN,ok.example,DIRECT\n",
-        )
-        .unwrap();
-
-        let reopened = FileProfileStore::open(&directory.0)
-            .expect("corrupt legacy profile-pinned file must not abort FileProfileStore::open");
-        assert!(reopened.profile_merge_enabled(&active_id));
-        assert!(!reopened.profile_merge_enabled(&inactive_id));
-        assert!(!legacy_dir.join("active.yaml").exists());
-        assert!(legacy_dir.join("inactive.yaml").exists());
     }
 
     #[test]

@@ -119,7 +119,7 @@ impl FileProfileStore {
                 Err(e) => return Err(storage_error(e)),
             }
         }
-        for path in ["profiles", "snapshots", "candidates", "runtime"] {
+        for path in ["profiles", "snapshots", "candidates"] {
             fs::create_dir_all(preview.store.root.join(path)).map_err(storage_error)?;
         }
         // Reuse prior random/deterministic script output when inputs have not changed.

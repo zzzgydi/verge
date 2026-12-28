@@ -36,8 +36,8 @@ use crate::ipc::{
 };
 use crate::mihomo::{
     CoreSupervisor, MihomoClient, MihomoConfig, RealtimeOptions, SidecarManifest,
-    TcpControllerTransport, cleanup_legacy_managed_sidecar, install_verified_artifact,
-    managed_sidecar_path, resolve_bundled_manifest, resolve_sidecar_binary,
+    TcpControllerTransport, install_verified_artifact, managed_sidecar_path,
+    resolve_bundled_manifest, resolve_sidecar_binary,
 };
 use crate::platform::{
     HELPER_SOCKET_PATH, HelperInstallLayout, MacHelperInstaller, bundle_short_version,
@@ -2689,7 +2689,6 @@ impl Backend {
         }
         self.config.manifest = manifest;
         install.commit()?;
-        cleanup_legacy_managed_sidecar(&self.config.data_dir);
         let _ = fs::remove_file(candidate.binary);
         Ok(version)
     }

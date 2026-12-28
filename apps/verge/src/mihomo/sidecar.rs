@@ -11,17 +11,9 @@ use sha2::{Digest, Sha256};
 pub const SIDECAR_BINARY_NAME: &str = "verge-mihomo.exe";
 #[cfg(not(windows))]
 pub const SIDECAR_BINARY_NAME: &str = "verge-mihomo";
-#[cfg(windows)]
-pub const LEGACY_SIDECAR_BINARY_NAME: &str = "mihomo.exe";
-#[cfg(not(windows))]
-pub const LEGACY_SIDECAR_BINARY_NAME: &str = "mihomo";
 
 pub fn managed_sidecar_path(data_dir: &Path) -> PathBuf {
     data_dir.join("bin").join(SIDECAR_BINARY_NAME)
-}
-
-pub fn legacy_managed_sidecar_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("bin").join(LEGACY_SIDECAR_BINARY_NAME)
 }
 
 pub fn bundled_sidecar_path(resources: &Path) -> PathBuf {
@@ -38,15 +30,7 @@ pub fn resolve_bundled_manifest(resources: &Path) -> Option<PathBuf> {
     .find(|path| path.is_file())
 }
 
-pub fn cleanup_legacy_managed_sidecar(data_dir: &Path) {
-    let legacy = legacy_managed_sidecar_path(data_dir);
-    if legacy.is_file() {
-        let _ = fs::remove_file(legacy);
-    }
-}
-
-/// Resolve the Mihomo sidecar executable path and smoothly migrate any verified
-/// legacy `bin/mihomo` in `data_dir` to `bin/verge-mihomo`.
+/// Resolve the Mihomo sidecar executable path.
 pub fn resolve_sidecar_binary(
     env_override: Option<PathBuf>,
     data_dir: &Path,
@@ -59,22 +43,14 @@ pub fn resolve_sidecar_binary(
     }
 
     let managed = managed_sidecar_path(data_dir);
-    let legacy = legacy_managed_sidecar_path(data_dir);
     let manifest_target = SidecarManifest::load(manifest_path)
         .ok()
         .and_then(|manifest| manifest.target(target).ok().cloned());
 
-    if let Some(expected) = manifest_target.as_ref() {
-        if expected.verify_executable(&managed).is_ok() {
-            cleanup_legacy_managed_sidecar(data_dir);
-            return managed;
-        }
-        if expected.verify_executable(&legacy).is_ok() {
-            if fs::rename(&legacy, &managed).is_ok() {
-                return managed;
-            }
-            return legacy;
-        }
+    if let Some(expected) = manifest_target.as_ref()
+        && expected.verify_executable(&managed).is_ok()
+    {
+        return managed;
     }
 
     if let Some(resources) = bundled_resources {
@@ -82,7 +58,6 @@ pub fn resolve_sidecar_binary(
             bundled_sidecar_path(resources),
             resources.join("sidecar").join(SIDECAR_BINARY_NAME),
             resources.join(SIDECAR_BINARY_NAME),
-            resources.join("bin").join(LEGACY_SIDECAR_BINARY_NAME),
         ] {
             if candidate.is_file() {
                 return candidate;
@@ -418,8 +393,8 @@ mod tests {
     }
 
     #[test]
-    fn resolve_sidecar_migrates_verified_legacy_managed_binary() {
-        let dir = test_dir("migrate-legacy");
+    fn resolve_sidecar_prefers_verified_managed_bundled_and_env_override() {
+        let dir = test_dir("resolve-sidecar");
         let data_dir = dir.join("data");
         let resources = dir.join("Resources");
         fs::create_dir_all(data_dir.join("bin")).unwrap();
@@ -427,43 +402,11 @@ mod tests {
 
         let payload = b"verified-mihomo-binary";
         let manifest = write_test_manifest(&dir, "aarch64-apple-darwin", payload);
-        let legacy = legacy_managed_sidecar_path(&data_dir);
-        let managed = managed_sidecar_path(&data_dir);
-        let bundled = bundled_sidecar_path(&resources);
-        fs::write(&legacy, payload).unwrap();
-        fs::write(&bundled, payload).unwrap();
-
-        let resolved = resolve_sidecar_binary(
-            None,
-            &data_dir,
-            Some(&resources),
-            &manifest,
-            "aarch64-apple-darwin",
-        );
-
-        assert_eq!(resolved, managed);
-        assert!(managed.is_file());
-        assert!(!legacy.exists());
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn resolve_sidecar_cleans_legacy_when_managed_is_valid_and_falls_back_to_bundled() {
-        let dir = test_dir("cleanup-and-bundled");
-        let data_dir = dir.join("data");
-        let resources = dir.join("Resources");
-        fs::create_dir_all(data_dir.join("bin")).unwrap();
-        fs::create_dir_all(resources.join("bin")).unwrap();
-
-        let payload = b"verified-mihomo-binary";
-        let manifest = write_test_manifest(&dir, "aarch64-apple-darwin", payload);
-        let legacy = legacy_managed_sidecar_path(&data_dir);
         let managed = managed_sidecar_path(&data_dir);
         let bundled = bundled_sidecar_path(&resources);
         fs::write(&bundled, payload).unwrap();
-        fs::write(&legacy, b"stale-old-binary").unwrap();
 
-        // Unverified legacy binary is ignored in favor of bundled verge-mihomo.
+        // Falls back to bundled verge-mihomo when managed binary is absent.
         let resolved = resolve_sidecar_binary(
             None,
             &data_dir,
@@ -473,7 +416,7 @@ mod tests {
         );
         assert_eq!(resolved, bundled);
 
-        // Once managed verge-mihomo is valid, lingering legacy file is cleaned up.
+        // Prefers managed verge-mihomo once verified against the manifest.
         fs::write(&managed, payload).unwrap();
         let resolved = resolve_sidecar_binary(
             None,
@@ -483,7 +426,6 @@ mod tests {
             "aarch64-apple-darwin",
         );
         assert_eq!(resolved, managed);
-        assert!(!legacy.exists());
 
         // Explicit env override always wins.
         let custom = dir.join("custom-mihomo");
