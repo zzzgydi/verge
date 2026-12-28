@@ -7,7 +7,6 @@ use crate::{
         ThemePreference,
     },
     optimization::FailoverPolicy,
-    script::ProfileScript,
 };
 
 pub const MAX_UNDO_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
@@ -27,7 +26,10 @@ pub enum McpUndoPayload {
     ProfileScript {
         scope: Option<ProfileId>,
         target_name: String,
-        previous_script: ProfileScript,
+        previous_published: Option<String>,
+        previous_draft: Option<String>,
+        previous_enabled: bool,
+        previous_enabled_override: Option<bool>,
     },
     ProfileMeta {
         previous_profile: Profile,
@@ -94,12 +96,14 @@ impl McpUndoPayload {
             Self::ProfileScript {
                 scope,
                 target_name,
-                previous_script,
+                previous_published,
+                previous_draft,
+                ..
             } => {
                 scope.as_ref().map_or(0, |id| id.as_str().len())
                     + target_name.len()
-                    + previous_script.draft.len()
-                    + previous_script.active.as_ref().map_or(0, String::len)
+                    + previous_published.as_ref().map_or(0, String::len)
+                    + previous_draft.as_ref().map_or(0, String::len)
             }
             Self::ProfileMeta { previous_profile } => {
                 previous_profile.id.as_str().len() + previous_profile.name.len() + 256

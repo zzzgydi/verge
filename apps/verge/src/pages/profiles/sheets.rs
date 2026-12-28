@@ -29,7 +29,11 @@ fn copy_editor_value(lang: Lang, editor: &Entity<EditorState>, window: &mut Wind
 
 pub(crate) fn is_empty_merge_yaml(yaml: &str) -> bool {
     let trimmed = yaml.trim();
-    if trimmed.is_empty() || trimmed == "rules: []" || trimmed == "{}" {
+    if trimmed.is_empty()
+        || trimmed == "rules: []"
+        || trimmed == "{}"
+        || trimmed == crate::config::EMPTY_PIPELINE_YAML.trim()
+    {
         return true;
     }
     !trimmed
@@ -37,7 +41,7 @@ pub(crate) fn is_empty_merge_yaml(yaml: &str) -> bool {
         .any(|line| line.trim_start().starts_with('#'))
         && crate::config::parse_merge_yaml(yaml)
             .ok()
-            .is_some_and(|config| config.rules.is_empty())
+            .is_some_and(|config| config.steps.is_empty())
 }
 
 pub(crate) fn merge_editor_display_yaml(lang: Lang, yaml: &str) -> String {
@@ -394,9 +398,7 @@ impl MainView {
                         .remove(&super::ProfileDraftKey::Script(Some(id.clone())));
                 }
                 AppCommand::UndoLastPinnedRule => {
-                    if let Some(id) = self.state.last_pinned_profile.clone()
-                        && self.daemon_supports_profile_merge()
-                    {
+                    if let Some(id) = self.state.last_pinned_profile.clone() {
                         self.dispatch(UiAction::LoadProfileMergeConfig(id), cx);
                     }
                 }
@@ -632,8 +634,7 @@ impl MainView {
     ) {
         let lang = self.lang();
         let yaml = self.merge_editor.read(cx).value().to_string();
-        let preview_while_disabled =
-            self.daemon_supports_merge_toggle() && self.state.merge_config_enabled == Some(false);
+        let preview_while_disabled = self.state.merge_config_enabled == Some(false);
         self.sheet_state.update(cx, |state, cx| {
             state.pending_merged = Some(id.clone());
             state.merge_preview_dialog = true;
@@ -889,8 +890,7 @@ impl MainView {
     ) {
         let lang = self.lang();
         let yaml = self.merge_editor.read(cx).value().to_string();
-        let preview_while_disabled = self.daemon_supports_merge_toggle()
-            && self.state.profile_merge_enabled(&id) == Some(false);
+        let preview_while_disabled = self.state.profile_merge_enabled(&id) == Some(false);
         self.sheet_state.update(cx, |state, cx| {
             state.pending_merged = Some(id.clone());
             state.merge_preview_dialog = true;

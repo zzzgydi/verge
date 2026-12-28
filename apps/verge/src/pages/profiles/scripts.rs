@@ -25,6 +25,9 @@ pub(crate) struct ScriptEditor {
     request: Option<u64>,
     pub(super) loaded: bool,
     enabled: bool,
+    has_published: bool,
+    has_draft: bool,
+    revision: String,
     error: Option<String>,
     connected: bool,
 }
@@ -55,6 +58,9 @@ impl MainView {
             request: None,
             loaded: false,
             enabled: false,
+            has_published: false,
+            has_draft: false,
+            revision: String::new(),
             error: None,
             connected: true,
         });
@@ -163,6 +169,9 @@ impl MainView {
                 request: None,
                 loaded: true,
                 enabled,
+                has_published: enabled,
+                has_draft: false,
+                revision: String::new(),
                 error: None,
                 connected: self.state.connection_notice.is_none(),
             });
@@ -199,6 +208,7 @@ impl MainView {
             let busy = state.request.is_some() || !state.connected;
             let loaded = state.loaded;
             let enabled = state.enabled;
+            let has_published = state.has_published;
             let has_profile = state.profile.is_some();
             let name = state
                 .profile
@@ -294,10 +304,17 @@ impl MainView {
                                         .label_side(Side::Left)
                                         .label(tr(lang, "script.enable_toggle"))
                                         .checked(enabled)
-                                        .disabled(!loaded || busy || (!enabled && !has_profile))
-                                        .when(loaded && !busy && (enabled || has_profile), |s| {
-                                            s.cursor_pointer()
-                                        })
+                                        .disabled(
+                                            !loaded
+                                                || busy
+                                                || (!enabled && (!has_profile || !has_published)),
+                                        )
+                                        .when(
+                                            loaded
+                                                && !busy
+                                                && (enabled || (has_profile && has_published)),
+                                            |s| s.cursor_pointer(),
+                                        )
                                         .on_click({
                                             let view = view.clone();
                                             move |checked: &bool, _, cx| {
@@ -384,22 +401,26 @@ impl MainView {
         }
         let id = state.scope.clone();
         let source = state.source.read(cx).value().to_string();
+        let expected_revision = state.revision.clone();
         let command = match operation {
             "save" => {
                 if state.enabled && state.profile.is_some() {
-                    AppCommand::SetProfileScript {
+                    AppCommand::PublishScriptDraft {
                         id,
                         source: Some(source),
+                        expected_revision,
                     }
                 } else {
                     AppCommand::SaveScriptDraft { id, source }
                 }
             }
-            "enable" => AppCommand::SetProfileScript {
+            "publish" => AppCommand::PublishScriptDraft {
                 id,
                 source: Some(source),
+                expected_revision,
             },
-            "disable" => AppCommand::SetProfileScript { id, source: None },
+            "enable" => AppCommand::SetScriptEnabled { id, enabled: true },
+            "disable" => AppCommand::SetScriptEnabled { id, enabled: false },
             _ => {
                 let Some(profile) = state.profile.clone() else {
                     return;
@@ -451,6 +472,10 @@ impl MainView {
                     match &result.output {
                         AppCommandOutput::ProfileScript(script) => {
                             state.enabled = script.active.is_some();
+                            state.has_published =
+                                script.published.is_some() || script.active.is_some();
+                            state.has_draft = script.has_draft;
+                            state.revision = script.revision.clone();
                             updated_enabled = Some(state.enabled);
                             let server_text = if script.draft.is_empty() {
                                 crate::script::TEMPLATE.to_owned()
@@ -468,6 +493,10 @@ impl MainView {
                                 if matches!(
                                     request,
                                     AppCommand::SaveScriptDraft { .. }
+                                        | AppCommand::PublishScriptDraft {
+                                            source: Some(_),
+                                            ..
+                                        }
                                         | AppCommand::SetProfileScript {
                                             source: Some(_),
                                             ..
@@ -475,7 +504,7 @@ impl MainView {
                                 ) {
                                     state.baseline = state.source.read(cx).value().to_string();
                                     clear_saved_draft = true;
-                                } else {
+                                } else if !matches!(request, AppCommand::SetScriptEnabled { .. }) {
                                     state.baseline = server_text;
                                     if state.source.read(cx).value().as_str()
                                         == state.baseline.as_str()
@@ -598,6 +627,8 @@ pub(super) fn render_inline_script(
     let busy = state.request.is_some() || !state.connected;
     let loaded = state.loaded;
     let enabled = state.enabled;
+    let has_published = state.has_published;
+    let has_draft = state.has_draft;
     let dirty = loaded && state.source.read(cx).value().as_str() != state.baseline.as_str();
     let discard_scope = scope.cloned();
     let selected_profile = state.profile.clone();
@@ -737,10 +768,11 @@ pub(super) fn render_inline_script(
                         .label_side(Side::Left)
                         .label(tr(lang, "script.enable_toggle"))
                         .checked(enabled)
-                        .disabled(!loaded || busy || (!enabled && !has_profile))
-                        .when(loaded && !busy && (enabled || has_profile), |s| {
-                            s.cursor_pointer()
-                        })
+                        .disabled(!loaded || busy || (!enabled && (!has_profile || !has_published)))
+                        .when(
+                            loaded && !busy && (enabled || (has_profile && has_published)),
+                            |s| s.cursor_pointer(),
+                        )
                         .on_click(cx.listener(|this, checked: &bool, _, cx| {
                             this.submit_script(if *checked { "enable" } else { "disable" }, cx);
                         })),
@@ -778,6 +810,24 @@ pub(super) fn render_inline_script(
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.submit_script("preview", cx);
                 })),
+        )
+        .when(
+            !enabled && has_profile && (dirty || has_draft || !has_published),
+            |group| {
+                group.child(
+                    Button::new("publish-script-draft")
+                        .debug_selector(|| "publish-script-draft".into())
+                        .label(tr(lang, "script.publish"))
+                        .small()
+                        .h(control_h)
+                        .outline()
+                        .disabled(!loaded || busy)
+                        .when(loaded && !busy, |b| b.cursor_pointer())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.submit_script("publish", cx);
+                        })),
+                )
+            },
         )
         .child(
             Button::new("save-script-draft")

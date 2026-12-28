@@ -16,11 +16,14 @@ use serde::{Deserialize, Serialize};
 /// Keep this unchanged for internal/UI changes, optional fields with safe defaults, and
 /// new error codes (readers fall back to ErrorCode::Unknown and retain the message).
 /// Increment only for incompatible required fields, message shapes, or command semantics.
+/// Generation 13 adopts the v0.2.0 three-top-level storage layout (`config/`, `profiles/`,
+/// `runtime/`), `pipeline.yaml` v1, `TransferFile` v3, and promotes profile pipelines,
+/// pipeline toggles, and offline MitM rules to baseline v13 semantics.
 /// Generation 12 separates update checks from installs bound to a confirmed version.
 /// Generation 11 adds Tailscale to strict CoreNetworkSettings readers and GUI probes.
 /// Generation 10 removes built-in AI IPC variants and optimization model_analysis fields.
 /// See README.md in this module for the evolution rules and compatibility tests.
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 
 pub const MERGE_PREVIEW: &str = "merge_preview";
 pub const PROFILE_ORDER: &str = "profile_order";
@@ -31,9 +34,6 @@ pub const AUTOMATION_V1: &str = "automation_v1";
 pub const CLI_MCP_V1: &str = "cli_mcp_v1";
 pub const MCP_HTTP_V1: &str = "mcp_http_v1";
 pub const TAP_MITM_V1: &str = "tap_mitm_v1";
-pub const PROFILE_MERGE_V1: &str = "profile_merge_v1";
-pub const MERGE_TOGGLE_V1: &str = "merge_toggle_v1";
-pub const TAP_OFFLINE_RULES_V1: &str = "tap_offline_rules_v1";
 pub const TUN_RECOVERY_V1: &str = "tun_recovery_v1";
 
 #[cfg(test)]

@@ -28,7 +28,8 @@ use super::{
         McpExternalControllerSummary, McpFailoverPolicy, McpGlobalLayersOutput, McpGroupDelayItem,
         McpGroupDelayOutput, McpHelperStatus, McpLogItem, McpLogsOutput, McpMergeApplyOutput,
         McpMergeKeyChange, McpMergePreviewOutput, McpMergedProfilePreviewOutput,
-        McpNetworkSceneStatus, McpNetworkSettingsSummary, McpPreviewScriptOutput,
+        McpNetworkSceneStatus, McpNetworkSettingsSummary, McpPipelineGetOutput,
+        McpPipelineMutationOutput, McpPipelinePreviewOutput, McpPreviewScriptOutput,
         McpProfileDetailOutput, McpProfileSummary, McpProfilesOutput, McpProxiesOutput,
         McpProxyGroupSummary, McpProxyNodeSummary, McpProxyProtocolStatus, McpRevertChangeOutput,
         McpRevertFailoverOutput, McpRuleCountBucket, McpRuleItem, McpRulesOutput,
@@ -673,6 +674,7 @@ impl McpBackend for MockBackend {
                 } else {
                     "Pinned rule applied".into()
                 },
+                pipeline_disabled: false,
                 preview_profile_id: dry_run.then(|| "sub_main".into()),
                 preview_diff: dry_run.then(|| McpMergePreviewOutput {
                     profile_id: "sub_main".into(),
@@ -699,6 +701,134 @@ impl McpBackend for MockBackend {
             Ok(McpMergeApplyOutput {
                 applied: true,
                 summary: "Merge config applied".into(),
+            })
+        })
+    }
+
+    fn pipeline_get(
+        &self,
+        scope: String,
+        profile_id: Option<String>,
+    ) -> BoxFutureResult<McpPipelineGetOutput> {
+        Box::pin(async move {
+            Ok(McpPipelineGetOutput {
+                scope: scope.clone(),
+                profile_id: if scope == "profile" {
+                    Some(profile_id.unwrap_or_else(|| "sub_main".into()))
+                } else {
+                    None
+                },
+                profile_name: (scope == "profile").then(|| "Main Subscription".into()),
+                revision: "rev_mock_1".into(),
+                enabled: true,
+                enabled_override: None,
+                step_count: 0,
+                pipeline: serde_json::json!({ "version": 1, "steps": [] }),
+                pipeline_yaml: "version: 1\nsteps: []\n".into(),
+            })
+        })
+    }
+
+    fn pipeline_upsert_step(
+        &self,
+        _auth: AuthContext,
+        scope: String,
+        profile_id: Option<String>,
+        step: serde_json::Value,
+        _position: Option<usize>,
+        _expected_revision: Option<String>,
+    ) -> BoxFutureResult<McpPipelineMutationOutput> {
+        let step_id = step
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        Box::pin(async move {
+            Ok(McpPipelineMutationOutput {
+                scope,
+                profile_id,
+                applied: true,
+                action: "inserted".into(),
+                step_id,
+                revision: "rev_mock_2".into(),
+                enabled: true,
+                step_count: 1,
+                pipeline: serde_json::json!({ "version": 1, "steps": [step] }),
+                undo_snapshot_id: Some("undo_mock_1".into()),
+                summary: "Pipeline step upserted".into(),
+            })
+        })
+    }
+
+    fn pipeline_remove_step(
+        &self,
+        _auth: AuthContext,
+        scope: String,
+        profile_id: Option<String>,
+        step_id: String,
+        _expected_revision: Option<String>,
+    ) -> BoxFutureResult<McpPipelineMutationOutput> {
+        Box::pin(async move {
+            Ok(McpPipelineMutationOutput {
+                scope,
+                profile_id,
+                applied: true,
+                action: "removed".into(),
+                step_id: Some(step_id),
+                revision: "rev_mock_3".into(),
+                enabled: true,
+                step_count: 0,
+                pipeline: serde_json::json!({ "version": 1, "steps": [] }),
+                undo_snapshot_id: Some("undo_mock_2".into()),
+                summary: "Pipeline step removed".into(),
+            })
+        })
+    }
+
+    fn pipeline_reorder(
+        &self,
+        _auth: AuthContext,
+        scope: String,
+        profile_id: Option<String>,
+        _step_ids: Vec<String>,
+        _expected_revision: Option<String>,
+    ) -> BoxFutureResult<McpPipelineMutationOutput> {
+        Box::pin(async move {
+            Ok(McpPipelineMutationOutput {
+                scope,
+                profile_id,
+                applied: true,
+                action: "reordered".into(),
+                step_id: None,
+                revision: "rev_mock_4".into(),
+                enabled: true,
+                step_count: 0,
+                pipeline: serde_json::json!({ "version": 1, "steps": [] }),
+                undo_snapshot_id: Some("undo_mock_3".into()),
+                summary: "Pipeline reordered".into(),
+            })
+        })
+    }
+
+    fn pipeline_preview(
+        &self,
+        scope: String,
+        profile_id: Option<String>,
+        _pipeline_yaml: Option<String>,
+        _steps: Option<Vec<serde_json::Value>>,
+    ) -> BoxFutureResult<McpPipelinePreviewOutput> {
+        Box::pin(async move {
+            Ok(McpPipelinePreviewOutput {
+                scope,
+                profile_id: profile_id.unwrap_or_else(|| "sub_main".into()),
+                profile_name: "Main Subscription".into(),
+                revision: "rev_mock_1".into(),
+                mihomo_valid: true,
+                mihomo_validation_error: None,
+                changed_keys: vec!["rules".into()],
+                changes: vec![],
+                warnings: vec![],
+                pipeline: serde_json::json!({ "version": 1, "steps": [] }),
+                note: "Redacted preview".into(),
             })
         })
     }
@@ -1850,7 +1980,31 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     assert_eq!(tools_resp.status(), 200);
     let tools_json = resp_json(tools_resp);
     let tools = tools_json["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 55);
+    assert_eq!(tools.len(), 60);
+    for ro_pipeline_tool in ["verge_pipeline_get", "verge_pipeline_preview"] {
+        let found = tools
+            .iter()
+            .find(|tool| tool["name"] == ro_pipeline_tool)
+            .unwrap_or_else(|| panic!("missing read-only pipeline tool {ro_pipeline_tool}"));
+        assert_eq!(
+            found["annotations"]["readOnlyHint"], true,
+            "{ro_pipeline_tool} must carry readOnlyHint=true"
+        );
+    }
+    for rw_pipeline_tool in [
+        "verge_pipeline_upsert_step",
+        "verge_pipeline_remove_step",
+        "verge_pipeline_reorder",
+    ] {
+        let found = tools
+            .iter()
+            .find(|tool| tool["name"] == rw_pipeline_tool)
+            .unwrap_or_else(|| panic!("missing write pipeline tool {rw_pipeline_tool}"));
+        assert_eq!(
+            found["annotations"]["readOnlyHint"], false,
+            "{rw_pipeline_tool} must carry readOnlyHint=false"
+        );
+    }
     for tap_tool in [
         "tap_status",
         "tap_list_flows",
@@ -3310,7 +3464,7 @@ fn oauth_2_1_full_flow_pkce_csrf_scopes_refresh_revocation_and_origin_guards() {
     let ro_refresh = ro_tokens["refresh_token"].as_str().unwrap().to_owned();
 
     // Verify persisted state.json never stores plaintext OAuth tokens and has 0600 mode on Unix
-    let state_path = dir.join("mcp/state.json");
+    let state_path = crate::config::DataPaths::new(&dir).mcp_state_file();
     let disk_state = fs::read_to_string(&state_path).unwrap();
     assert!(!disk_state.contains(&ro_access));
     assert!(!disk_state.contains(&ro_refresh));
@@ -3930,7 +4084,7 @@ fn dcr_metadata_bounds_and_atomic_persistence_protect_state_consistency() {
     // Replace state.json with a directory so atomic rename fails deterministically;
     // in-memory state MUST NOT diverge and /oauth/revoke MUST return 500 instead of 200!
     {
-        let state_path = dir.join("mcp/state.json");
+        let state_path = crate::config::DataPaths::new(&dir).mcp_state_file();
         let backup_bytes = fs::read(&state_path).unwrap();
         fs::remove_file(&state_path).unwrap();
         fs::create_dir(&state_path).unwrap();
@@ -4195,7 +4349,8 @@ fn refresh_replay_detected_beyond_history_cap_and_propagates_write_errors() {
     let _ = at_second;
     assert!(state.authenticate_bearer(&at_successor).is_some());
 
-    let mcp_dir = dir.join("mcp");
+    let mcp_state = crate::config::DataPaths::new(&dir).mcp_state_file();
+    let mcp_dir = mcp_state.parent().unwrap().to_path_buf();
     fs::remove_dir_all(&mcp_dir).unwrap();
     fs::write(&mcp_dir, b"block-directory-creation").unwrap();
 

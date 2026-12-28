@@ -1082,18 +1082,12 @@ impl UiState {
             self.merge_yaml
                 .as_deref()
                 .and_then(|yaml| crate::config::parse_merge_yaml(yaml).ok())
-                .map(|config| !config.rules.is_empty())
+                .map(|config| !config.steps.is_empty())
         })
     }
 
     pub fn profile_merge_enabled(&self, id: &ProfileId) -> Option<bool> {
         self.profile_merge_enabled.get(id).copied()
-    }
-
-    pub fn supports_merge_toggle(&self) -> bool {
-        self.daemon_capabilities
-            .iter()
-            .any(|cap| cap == crate::ipc::protocol::MERGE_TOGGLE_V1)
     }
 
     pub fn has_pending_refresh(&self, request: &UiRequest) -> bool {
@@ -1385,7 +1379,8 @@ impl UiState {
                 self.apply_realtime(RealtimeEvent::Connections(snapshot));
             }
             RuntimeCommandOutput::NetworkSettings(settings) => {
-                if settings.tun_enabled || matches!(request, RuntimeCommand::SetNetworkSettings { .. })
+                if settings.tun_enabled
+                    || matches!(request, RuntimeCommand::SetNetworkSettings { .. })
                 {
                     self.tun_failure_alert = None;
                 }
@@ -1524,22 +1519,21 @@ impl UiState {
             AppCommandOutput::MergeConfigYaml { yaml, enabled } => {
                 if let Some(enabled) = enabled {
                     self.merge_config_enabled = Some(enabled);
-                } else if !self.supports_merge_toggle() || self.merge_config_enabled.is_none() {
+                } else if self.merge_config_enabled.is_none() {
                     self.merge_config_enabled = crate::config::parse_merge_yaml(&yaml)
                         .ok()
-                        .map(|config| !config.rules.is_empty());
+                        .map(|config| !config.steps.is_empty());
                 }
                 self.merge_yaml = Some(yaml);
             }
             AppCommandOutput::ProfileMergeConfigYaml { id, yaml, enabled } => {
                 if let Some(enabled) = enabled {
                     self.profile_merge_enabled.insert(id.clone(), enabled);
-                } else if (!self.supports_merge_toggle()
-                    || !self.profile_merge_enabled.contains_key(&id))
+                } else if !self.profile_merge_enabled.contains_key(&id)
                     && let Ok(config) = crate::config::parse_merge_yaml(&yaml)
                 {
                     self.profile_merge_enabled
-                        .insert(id.clone(), !config.rules.is_empty());
+                        .insert(id.clone(), !config.steps.is_empty());
                 }
                 self.profile_merge_externally_changed.remove(&id);
                 self.authoritative_profile_merge.insert(id, yaml);
@@ -1598,6 +1592,8 @@ impl UiState {
                     AppCommand::UpdateMergeConfig { .. }
                         | AppCommand::SetMergeEnabled { .. }
                         | AppCommand::SetProfileScript { .. }
+                        | AppCommand::SetScriptEnabled { .. }
+                        | AppCommand::PublishScriptDraft { .. }
                 ) || matches!(
                     request,
                     AppCommand::UpdateProfileYaml { id, .. }
@@ -1614,19 +1610,7 @@ impl UiState {
                 if let AppCommand::SetProfileMergeEnabled { id, enabled } = request {
                     self.profile_merge_enabled.insert(id.clone(), *enabled);
                 }
-                if let AppCommand::UpdateMergeConfig { yaml } = request
-                    && !self.supports_merge_toggle()
-                    && let Ok(config) = crate::config::parse_merge_yaml(yaml)
-                {
-                    self.merge_config_enabled = Some(!config.rules.is_empty());
-                }
                 if let AppCommand::UpdateProfileMergeConfig { id, yaml } = request {
-                    if !self.supports_merge_toggle()
-                        && let Ok(config) = crate::config::parse_merge_yaml(yaml)
-                    {
-                        self.profile_merge_enabled
-                            .insert(id.clone(), !config.rules.is_empty());
-                    }
                     self.profile_merge_externally_changed.remove(id);
                     self.authoritative_profile_merge
                         .insert(id.clone(), yaml.clone());
@@ -2070,7 +2054,9 @@ fn request_key(request: &UiRequest) -> &'static str {
             AppCommand::GetProfileScript { .. }
             | AppCommand::SaveScriptDraft { .. }
             | AppCommand::PreviewProfileScript { .. }
-            | AppCommand::SetProfileScript { .. },
+            | AppCommand::SetProfileScript { .. }
+            | AppCommand::SetScriptEnabled { .. }
+            | AppCommand::PublishScriptDraft { .. },
         ) => "profile_script",
         UiRequest::Profile(AppCommand::UpdateProfileDetails { .. }) => "profile_write",
         UiRequest::Profile(AppCommand::GetMergeConfig) => "merge_config",
@@ -2947,9 +2933,6 @@ mod tests {
     fn authoritative_merge_enabled_survives_non_empty_save_and_undo_after_reconnect() {
         let mut state = UiState::default();
         let prof_a = ProfileId::parse("prof_a").unwrap();
-        state
-            .daemon_capabilities
-            .push(crate::ipc::protocol::MERGE_TOGGLE_V1.into());
         // Simulated reconnect snapshot: both Global Merge and Profile Merge are explicitly Off.
         state.merge_config_enabled = Some(false);
         state.profile_merge_enabled.insert(prof_a.clone(), false);

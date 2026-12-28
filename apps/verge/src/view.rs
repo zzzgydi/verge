@@ -725,24 +725,6 @@ impl MainView {
         );
     }
 
-    pub(crate) fn daemon_supports_tap_offline_rules(&self) -> bool {
-        self.state
-            .daemon_capabilities
-            .iter()
-            .any(|c| c == crate::ipc::protocol::TAP_OFFLINE_RULES_V1)
-    }
-
-    pub(crate) fn daemon_supports_profile_merge(&self) -> bool {
-        self.state
-            .daemon_capabilities
-            .iter()
-            .any(|c| c == crate::ipc::protocol::PROFILE_MERGE_V1)
-    }
-
-    pub(crate) fn daemon_supports_merge_toggle(&self) -> bool {
-        self.state.supports_merge_toggle()
-    }
-
     fn dispatch_with_context(
         &mut self,
         action: UiAction,
@@ -845,48 +827,6 @@ impl MainView {
                 .daemon_capabilities
                 .iter()
                 .any(|c| c == crate::ipc::protocol::PROFILE_ORDER)
-        {
-            self.state.set_error(crate::domain::AppError::new(
-                crate::domain::ErrorCode::Conflict,
-                tr(self.lang(), "connection.incompatible"),
-            ));
-            cx.notify();
-            return false;
-        }
-        if matches!(
-            action,
-            UiAction::LoadProfileMergeConfig(_)
-                | UiAction::SaveProfileMergeConfig { .. }
-                | UiAction::PreviewProfileMergeConfig { .. }
-        ) && !self
-            .state
-            .daemon_capabilities
-            .iter()
-            .any(|c| c == crate::ipc::protocol::PROFILE_MERGE_V1)
-        {
-            self.state.set_error(crate::domain::AppError::new(
-                crate::domain::ErrorCode::Conflict,
-                tr(self.lang(), "connection.incompatible"),
-            ));
-            cx.notify();
-            return false;
-        }
-        if matches!(
-            action,
-            UiAction::SetMergeEnabled(_) | UiAction::SetProfileMergeEnabled { .. }
-        ) && !self.daemon_supports_merge_toggle()
-        {
-            self.state.set_error(crate::domain::AppError::new(
-                crate::domain::ErrorCode::Conflict,
-                tr(self.lang(), "connection.incompatible"),
-            ));
-            cx.notify();
-            return false;
-        }
-        if matches!(
-            action,
-            UiAction::LoadTapRules | UiAction::UpdateTapRules { .. }
-        ) && !self.daemon_supports_tap_offline_rules()
         {
             self.state.set_error(crate::domain::AppError::new(
                 crate::domain::ErrorCode::Conflict,
@@ -1921,9 +1861,8 @@ impl MainView {
         let lang = self.lang();
         let summary = format_tun_alert_summary(lang, &alert);
         let suggestion = tr(lang, alert.reason.suggestion_key()).to_owned();
-        let detail = (!alert.last_error.trim().is_empty()).then(|| {
-            i18n::fmt(lang, "tun.alert.detail", &[("error", &alert.last_error)])
-        });
+        let detail = (!alert.last_error.trim().is_empty())
+            .then(|| i18n::fmt(lang, "tun.alert.detail", &[("error", &alert.last_error)]));
         let diagnostics = alert.diagnostics.clone();
         let tun_busy = self.is_pending(&["network_settings_write"]);
         let can_retry_directly = !crate::identity::AppChannel::current().is_dev()

@@ -243,7 +243,7 @@ fn welcome_handles_optional_capabilities_and_unknown_additions() {
         panic!("expected welcome")
     };
     assert_eq!(initial.capabilities, ["future_unknown_capability"]);
-    assert_eq!(PROTOCOL_VERSION, 12);
+    assert_eq!(PROTOCOL_VERSION, 13);
 }
 
 #[test]
@@ -312,17 +312,12 @@ fn initial_snapshot_and_pinned_rule_stay_backward_and_forward_compatible_for_pro
     });
     let decoded_legacy: InitialSnapshot = serde_json::from_value(legacy_snapshot).unwrap();
     assert_eq!(decoded_legacy.active_profile_merge_enabled, None);
+    assert_eq!(PROTOCOL_VERSION, 13);
     assert_eq!(decoded_legacy.profile_merges_enabled, None);
-    assert!(
-        !decoded_legacy
-            .capabilities
-            .iter()
-            .any(|cap| cap == PROFILE_MERGE_V1)
-    );
 
-    // Newer daemon snapshot with profile_merge_v1 + optional fields + future metadata decodes cleanly.
+    // v13 daemon snapshot with optional pipeline fields + future metadata decodes cleanly.
     let newer_snapshot = json!({
-        "capabilities": ["merge_preview", "pin_route", PROFILE_MERGE_V1],
+        "capabilities": [AUTOMATION_V1, CLI_MCP_V1, MCP_HTTP_V1, TAP_MITM_V1, TUN_RECOVERY_V1],
         "profiles": [],
         "selected_profile": "dog1",
         "application_settings": {
@@ -339,12 +334,6 @@ fn initial_snapshot_and_pinned_rule_stay_backward_and_forward_compatible_for_pro
     assert_eq!(
         decoded_newer.profile_merges_enabled,
         Some(vec![ProfileId::parse("dog1").unwrap()])
-    );
-    assert!(
-        decoded_newer
-            .capabilities
-            .iter()
-            .any(|cap| cap == PROFILE_MERGE_V1)
     );
 
     // PinnedRule decodes both legacy (no profile_id) and newer (with profile_id) wire payloads.
@@ -404,16 +393,9 @@ fn initial_snapshot_and_tap_rules_commands_stay_compatible_for_tap_offline_rules
             .iter()
             .any(|cap| cap == TAP_MITM_V1)
     );
-    assert!(
-        !decoded_legacy
-            .capabilities
-            .iter()
-            .any(|cap| cap == TAP_OFFLINE_RULES_V1)
-    );
-
-    // Newer daemon snapshot with TAP_OFFLINE_RULES_V1 decodes cleanly and advertises the capability.
+    // v13 daemon snapshot with TAP_MITM_V1 natively supports offline Tap rules.
     let newer_snapshot = json!({
-        "capabilities": [TAP_MITM_V1, TAP_OFFLINE_RULES_V1],
+        "capabilities": [TAP_MITM_V1],
         "profiles": [],
         "selected_profile": null,
         "application_settings": {
@@ -427,7 +409,7 @@ fn initial_snapshot_and_tap_rules_commands_stay_compatible_for_tap_offline_rules
         decoded_newer
             .capabilities
             .iter()
-            .any(|cap| cap == TAP_OFFLINE_RULES_V1)
+            .any(|cap| cap == TAP_MITM_V1)
     );
 
     // TapCommand::GetRules, UpdateRules, and TapCommandOutput::Rules round-trip over JSON cleanly.
@@ -471,9 +453,9 @@ fn initial_snapshot_and_tap_rules_commands_stay_compatible_for_tap_offline_rules
 
 #[test]
 fn initial_snapshot_and_merge_toggle_commands_stay_compatible_for_merge_toggle_v1() {
-    // Legacy daemon snapshot without MERGE_TOGGLE_V1 or global_merge_enabled decodes cleanly.
-    let legacy_snapshot = json!({
-        "capabilities": [PROFILE_MERGE_V1],
+    // Snapshot omitting optional global_merge_enabled decodes cleanly.
+    let minimal_snapshot = json!({
+        "capabilities": [AUTOMATION_V1],
         "profiles": [],
         "selected_profile": null,
         "application_settings": {
@@ -482,18 +464,12 @@ fn initial_snapshot_and_merge_toggle_commands_stay_compatible_for_merge_toggle_v
         },
         "runtime_settings": null
     });
-    let decoded_legacy: InitialSnapshot = serde_json::from_value(legacy_snapshot).unwrap();
-    assert_eq!(decoded_legacy.global_merge_enabled, None);
-    assert!(
-        !decoded_legacy
-            .capabilities
-            .iter()
-            .any(|cap| cap == MERGE_TOGGLE_V1)
-    );
+    let decoded_minimal: InitialSnapshot = serde_json::from_value(minimal_snapshot).unwrap();
+    assert_eq!(decoded_minimal.global_merge_enabled, None);
 
-    // Newer daemon snapshot with MERGE_TOGGLE_V1 and explicit global_merge_enabled decodes cleanly.
+    // v13 daemon snapshot with explicit global_merge_enabled decodes cleanly.
     let newer_snapshot = json!({
-        "capabilities": [PROFILE_MERGE_V1, MERGE_TOGGLE_V1],
+        "capabilities": [AUTOMATION_V1, CLI_MCP_V1, MCP_HTTP_V1, TAP_MITM_V1, TUN_RECOVERY_V1],
         "profiles": [],
         "selected_profile": "dog1",
         "application_settings": {
@@ -509,12 +485,6 @@ fn initial_snapshot_and_merge_toggle_commands_stay_compatible_for_merge_toggle_v
     let decoded_newer: InitialSnapshot = serde_json::from_value(newer_snapshot).unwrap();
     assert_eq!(decoded_newer.global_merge_enabled, Some(false));
     assert_eq!(decoded_newer.active_profile_merge_enabled, Some(false));
-    assert!(
-        decoded_newer
-            .capabilities
-            .iter()
-            .any(|cap| cap == MERGE_TOGGLE_V1)
-    );
 
     // SetMergeEnabled and SetProfileMergeEnabled round-trip cleanly over JSON.
     let global_cmd = crate::domain::AppCommand::SetMergeEnabled { enabled: false };
@@ -586,7 +556,7 @@ fn initial_snapshot_and_merge_toggle_commands_stay_compatible_for_merge_toggle_v
 #[test]
 fn initial_snapshot_and_tun_recovery_events_stay_backward_and_forward_compatible() {
     let legacy_snapshot = json!({
-        "capabilities": [TAP_OFFLINE_RULES_V1],
+        "capabilities": [TAP_MITM_V1],
         "profiles": [],
         "selected_profile": null,
         "application_settings": {
@@ -615,7 +585,7 @@ fn initial_snapshot_and_tun_recovery_events_stay_backward_and_forward_compatible
         diagnostics: "Verge TUN Recovery Failure Diagnostics (Redacted)\n".into(),
     };
     let newer_snapshot = json!({
-        "capabilities": [TAP_OFFLINE_RULES_V1, TUN_RECOVERY_V1],
+        "capabilities": [TAP_MITM_V1, TUN_RECOVERY_V1],
         "profiles": [],
         "selected_profile": null,
         "application_settings": {

@@ -118,8 +118,10 @@ fn profile_import_waits_for_own_result_and_preserves_failed_drafts(cx: &mut Test
         let request = rx.try_recv().unwrap();
         assert!(matches!(
             (&request.request, remote),
-            (UiRequest::Profile(AppCommand::ImportRemoteProfile { .. }), true)
-                | (UiRequest::Profile(AppCommand::ImportProfile { .. }), false)
+            (
+                UiRequest::Profile(AppCommand::ImportRemoteProfile { .. }),
+                true
+            ) | (UiRequest::Profile(AppCommand::ImportProfile { .. }), false)
         ));
         let list = rx.try_recv().unwrap();
         assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
@@ -447,9 +449,6 @@ fn closed_merge_editor_ignores_pending_preview(cx: &mut TestAppContext) {
             view.state
                 .daemon_capabilities
                 .push(crate::ipc::protocol::MERGE_PREVIEW.into());
-            view.state
-                .daemon_capabilities
-                .push(crate::ipc::protocol::PROFILE_MERGE_V1.into());
             view.open_merge_sheet(window, cx);
             let request = rx.try_recv().unwrap();
             deliver(
@@ -666,6 +665,7 @@ fn script_entries_dispatch_and_stale_load_cannot_replace_new_draft(cx: &mut Test
                         crate::script::ProfileScript {
                             draft: "old".into(),
                             active: None,
+                            ..Default::default()
                         },
                     )),
                 ),
@@ -681,6 +681,7 @@ fn script_entries_dispatch_and_stale_load_cannot_replace_new_draft(cx: &mut Test
                         crate::script::ProfileScript {
                             draft: "fresh draft".into(),
                             active: None,
+                            ..Default::default()
                         },
                     )),
                 ),
@@ -1076,6 +1077,9 @@ fn profiles_left_pane_and_drill_in_state_machine(cx: &mut TestAppContext) {
                         crate::script::ProfileScript {
                             draft: "function main(c) { return c; }".into(),
                             active: Some("function main(c) { return c; }".into()),
+                            published: Some("function main(c) { return c; }".into()),
+                            revision: "rev-backup".into(),
+                            ..Default::default()
                         },
                     )),
                 ),
@@ -1145,12 +1149,6 @@ fn profiles_active_chain_footer_jumps_between_stages_and_reflects_independent_me
             view.state
                 .daemon_capabilities
                 .push(crate::script::CAPABILITY.into());
-            view.state
-                .daemon_capabilities
-                .push(crate::ipc::protocol::PROFILE_MERGE_V1.into());
-            view.state
-                .daemon_capabilities
-                .push(crate::ipc::protocol::MERGE_TOGGLE_V1.into());
             view.state.page = crate::ui::Page::Profiles;
             view.state.selected_profile = Some(main_id.clone());
             view.state.merge_config_enabled = Some(false);
@@ -1501,6 +1499,7 @@ fn inline_editors_keep_dirty_drafts_on_reclick_and_switch_until_saved_or_discard
                         crate::script::ProfileScript {
                             draft: "function main(c){return c;}".into(),
                             active: None,
+                            ..Default::default()
                         },
                     )),
                 ),
@@ -1549,6 +1548,9 @@ fn inline_editors_keep_dirty_drafts_on_reclick_and_switch_until_saved_or_discard
                         crate::script::ProfileScript {
                             draft: "function main(c){c.port=1;return c;}".into(),
                             active: None,
+                            has_draft: true,
+                            revision: "rev-draft-1".into(),
+                            ..Default::default()
                         },
                     )),
                 ),
@@ -1626,6 +1628,9 @@ fn inline_script_toolbar_groups_actions_and_shows_dirty_hint_only_when_modified(
                         crate::script::ProfileScript {
                             draft: "function main(c){return c;}".into(),
                             active: None,
+                            published: Some("function main(c){return c;}".into()),
+                            has_draft: false,
+                            revision: "rev-global-1".into(),
                         },
                     )),
                 ),
@@ -1641,15 +1646,16 @@ fn inline_script_toolbar_groups_actions_and_shows_dirty_hint_only_when_modified(
     assert!(cx.debug_bounds("enable-script").is_none());
     assert!(cx.debug_bounds("script-dirty-hint").is_none());
 
-    // Toggling the independent Enable Switch immediately dispatches SetProfileScript(Some(_)).
+    // Toggling the independent Enable Switch ONLY dispatches SetScriptEnabled(true),
+    // never sending or silently publishing unsaved editor text.
     cx.simulate_click(initial_switch.center(), gpui_kit::Modifiers::default());
     cx.run_until_parked();
     let enable_req = rx.try_recv().unwrap();
     assert!(matches!(
         enable_req.request,
-        UiRequest::Profile(AppCommand::SetProfileScript {
+        UiRequest::Profile(AppCommand::SetScriptEnabled {
             id: None,
-            source: Some(_),
+            enabled: true,
         })
     ));
     cx.update(|window, cx| {
@@ -1661,6 +1667,9 @@ fn inline_script_toolbar_groups_actions_and_shows_dirty_hint_only_when_modified(
                         crate::script::ProfileScript {
                             draft: "function main(c){return c;}".into(),
                             active: Some("function main(c){return c;}".into()),
+                            published: Some("function main(c){return c;}".into()),
+                            has_draft: false,
+                            revision: "rev-enabled-1".into(),
                         },
                     )),
                 ),
@@ -1806,6 +1815,9 @@ fn inline_script_toolbar_groups_actions_and_shows_dirty_hint_only_when_modified(
                         crate::script::ProfileScript {
                             draft: "function main(c){return c;}".into(),
                             active: Some("function main(c){return c;}".into()),
+                            published: Some("function main(c){return c;}".into()),
+                            has_draft: false,
+                            revision: "rev-enabled-1".into(),
                         },
                     )),
                 ),
@@ -1884,16 +1896,19 @@ fn inline_script_toolbar_groups_actions_and_shows_dirty_hint_only_when_modified(
     cx.update(|window, cx| window.clear_notifications(cx));
     cx.run_until_parked();
 
-    // Saving while enabled applies the edited source immediately via SetProfileScript(Some(_)).
+    // Saving while enabled publishes with explicit CAS expected_revision.
     cx.simulate_click(zh_prof_save.center(), gpui_kit::Modifiers::default());
     cx.run_until_parked();
     let save_enabled_req = rx.try_recv().unwrap();
     assert!(matches!(
         &save_enabled_req.request,
-        UiRequest::Profile(AppCommand::SetProfileScript {
+        UiRequest::Profile(AppCommand::PublishScriptDraft {
             id: Some(id),
             source: Some(src),
-        }) if id == &main_id && src == "function main(c){c.port=7891;return c;}"
+            expected_revision,
+        }) if id == &main_id
+            && src == "function main(c){c.port=7891;return c;}"
+            && expected_revision == "rev-enabled-1"
     ));
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
@@ -1904,6 +1919,9 @@ fn inline_script_toolbar_groups_actions_and_shows_dirty_hint_only_when_modified(
                         crate::script::ProfileScript {
                             draft: "function main(c){c.port=7891;return c;}".into(),
                             active: Some("function main(c){c.port=7891;return c;}".into()),
+                            published: Some("function main(c){c.port=7891;return c;}".into()),
+                            has_draft: false,
+                            revision: "rev-enabled-2".into(),
                         },
                     )),
                 ),
@@ -1917,16 +1935,16 @@ fn inline_script_toolbar_groups_actions_and_shows_dirty_hint_only_when_modified(
     cx.update(|window, cx| window.clear_notifications(cx));
     cx.run_until_parked();
 
-    // Toggling the Enable Switch OFF dispatches SetProfileScript(None).
+    // Toggling the Enable Switch OFF dispatches SetScriptEnabled(false).
     let zh_prof_switch = cx.debug_bounds("script-enable-switch").unwrap();
     cx.simulate_click(zh_prof_switch.center(), gpui_kit::Modifiers::default());
     cx.run_until_parked();
     let disable_req = rx.try_recv().unwrap();
     assert!(matches!(
         &disable_req.request,
-        UiRequest::Profile(AppCommand::SetProfileScript {
+        UiRequest::Profile(AppCommand::SetScriptEnabled {
             id: Some(id),
-            source: None,
+            enabled: false,
         }) if id == &main_id
     ));
 }
@@ -2034,8 +2052,7 @@ fn global_merge_status_stays_consistent_before_and_after_loading_empty_rules(
 
         // Non-empty valid rules flip both left rail status and active chain to enabled.
         view.update(cx, |v, _| {
-            v.state.merge_yaml =
-                Some("rules:\n  - key: mode\n    op: override\n    value: global\n".into());
+            v.state.merge_yaml = Some("mode: global\n".into());
         });
         let active = super::global_merge_active(view.read(cx));
         assert!(active);
@@ -2083,7 +2100,7 @@ fn navigating_to_profiles_preloads_global_merge_status_before_opening_editor(
                 response(
                     merge_req,
                     Ok(AppCommandOutput::MergeConfigYaml {
-                        yaml: "rules:\n  - key: mode\n    op: override\n    value: global\n".into(),
+                        yaml: "mode: global\n".into(),
                         enabled: None,
                     }),
                 ),
@@ -2874,9 +2891,6 @@ fn profile_merge_card_opens_inline_editor_supports_preview_save_and_chain_node(
             view.state
                 .daemon_capabilities
                 .push(crate::ipc::protocol::MERGE_PREVIEW.into());
-            view.state
-                .daemon_capabilities
-                .push(crate::ipc::protocol::PROFILE_MERGE_V1.into());
             view.state.page = crate::ui::Page::Profiles;
             view.state.selected_profile = Some(main_id.clone());
             view.state.profiles = vec![
@@ -2918,8 +2932,7 @@ fn profile_merge_card_opens_inline_editor_supports_preview_save_and_chain_node(
     assert!(cx.debug_bounds("profiles-inline-profile-merge").is_some());
 
     // Deliver loaded Profile Merge YAML -> enables active chain Profile Merge pill and populates editor.
-    let loaded_yaml =
-        "rules:\n  - key: rules\n    op: prepend\n    items:\n      - DOMAIN,pin.example,DIRECT\n";
+    let loaded_yaml = "prepend-rules:\n  - DOMAIN,pin.example,DIRECT\n";
     cx.update(|window, cx| {
         view.update(cx, |view, cx| {
             deliver(
@@ -2929,7 +2942,7 @@ fn profile_merge_card_opens_inline_editor_supports_preview_save_and_chain_node(
                     Ok(AppCommandOutput::ProfileMergeConfigYaml {
                         id: main_id.clone(),
                         yaml: loaded_yaml.into(),
-                        enabled: None,
+                        enabled: Some(true),
                     }),
                 ),
                 window,
@@ -3026,45 +3039,11 @@ fn profile_merge_actions_require_capability_and_fence_stale_save_responses(
     });
     cx.run_until_parked();
 
-    // 1) Without PROFILE_MERGE_V1 capability (legacy daemon), Profile Merge requests fail locally
-    // without sending unknown AppCommand variants over IPC.
-    cx.update(|_, cx| {
-        view.update(cx, |view, cx| {
-            assert!(
-                view.dispatch_sheet_request(
-                    crate::ui::UiAction::LoadProfileMergeConfig(main_id.clone()),
-                    cx,
-                )
-                .is_none()
-            );
-            assert!(
-                view.dispatch_sheet_request(
-                    crate::ui::UiAction::SaveProfileMergeConfig {
-                        id: main_id.clone(),
-                        yaml: "rules: []\n".into(),
-                    },
-                    cx,
-                )
-                .is_none()
-            );
-            assert_eq!(
-                view.state.last_error.as_ref().map(|err| err.code),
-                Some(crate::domain::ErrorCode::Conflict)
-            );
-        });
-    });
-    assert!(
-        rx.try_recv().is_err(),
-        "legacy daemon without PROFILE_MERGE_V1 must never receive Profile Merge IPC commands"
-    );
-
-    // 2) Enable PROFILE_MERGE_V1, load Profile Merge, initiate Save V1, immediately edit to V2 and
-    // stash draft, then deliver the stale V1 save response: V2 draft MUST NOT be wiped!
+    // IPC v13 natively supports Profile Pipeline: load Profile Merge, initiate Save V1,
+    // immediately edit to V2 and stash draft, then deliver the stale V1 save response:
+    // V2 draft MUST NOT be wiped!
     cx.update(|window, cx| {
         view.update(cx, |view, cx| {
-            view.state
-                .daemon_capabilities
-                .push(crate::ipc::protocol::PROFILE_MERGE_V1.into());
             view.open_inline_profile_merge(main_id.clone(), window, cx);
         });
     });
@@ -3159,9 +3138,6 @@ fn profiles_subpages_render_icon_only_back_button_without_text_label(cx: &mut Te
     cx.simulate_resize(gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(760.)));
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
-            view.state
-                .daemon_capabilities
-                .push(crate::ipc::protocol::PROFILE_MERGE_V1.into());
             view.state.page = crate::ui::Page::Profiles;
             view.state.selected_profile = Some(main_id.clone());
             view.state.profiles = vec![
@@ -3214,12 +3190,6 @@ fn merge_editors_provide_independent_enable_switches_and_default_prepend_append_
     cx.simulate_resize(gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(760.)));
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
-            view.state
-                .daemon_capabilities
-                .push(crate::ipc::protocol::PROFILE_MERGE_V1.into());
-            view.state
-                .daemon_capabilities
-                .push(crate::ipc::protocol::MERGE_TOGGLE_V1.into());
             view.state.page = crate::ui::Page::Profiles;
             view.state.selected_profile = Some(main_id.clone());
             view.state.merge_config_enabled = Some(false);
@@ -3382,37 +3352,6 @@ fn merge_editors_provide_independent_enable_switches_and_default_prepend_append_
             .is_some(),
         "toggling Profile Merge switch on must immediately light up the bottom pipeline dot"
     );
-
-    // 3) Legacy daemon without MERGE_TOGGLE_V1 fails locally without sending IPC commands.
-    cx.update(|_, cx| {
-        view.update(cx, |view, cx| {
-            view.state
-                .daemon_capabilities
-                .retain(|c| c != crate::ipc::protocol::MERGE_TOGGLE_V1);
-            view.state.clear_error();
-            view.dispatch(crate::ui::UiAction::SetMergeEnabled(false), cx);
-            assert_eq!(
-                view.state.last_error.as_ref().map(|e| e.code),
-                Some(crate::domain::ErrorCode::Conflict),
-            );
-            view.state.clear_error();
-            view.dispatch(
-                crate::ui::UiAction::SetProfileMergeEnabled {
-                    id: main_id.clone(),
-                    enabled: false,
-                },
-                cx,
-            );
-            assert_eq!(
-                view.state.last_error.as_ref().map(|e| e.code),
-                Some(crate::domain::ErrorCode::Conflict),
-            );
-        });
-    });
-    assert!(
-        rx.try_recv().is_err(),
-        "legacy daemon without MERGE_TOGGLE_V1 must never receive merge toggle IPC commands"
-    );
 }
 
 #[gpui_kit::test]
@@ -3426,12 +3365,6 @@ fn undo_pinned_rule_refreshes_authoritative_off_state_and_preview_while_disabled
     cx.simulate_resize(gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(760.)));
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
-            view.state
-                .daemon_capabilities
-                .push(crate::ipc::protocol::PROFILE_MERGE_V1.into());
-            view.state
-                .daemon_capabilities
-                .push(crate::ipc::protocol::MERGE_TOGGLE_V1.into());
             view.state
                 .daemon_capabilities
                 .push(crate::ipc::protocol::PIN_ROUTE.into());

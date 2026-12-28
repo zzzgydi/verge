@@ -30,8 +30,8 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
     let selected_group_id = state.selected_group_id.clone();
     let busy = state.rules_busy;
     let rules_loaded = state.rules_loaded;
-    let supports_offline_rules = view.daemon_supports_tap_offline_rules();
-    let save_disabled = busy || !rules_loaded || (!running && !supports_offline_rules);
+    let _ = running;
+    let save_disabled = busy || !rules_loaded;
     let error = state.rules_error.clone();
     let rule_editor = state.rule_editor.clone();
     let new_group_name = state.new_group_name.clone();

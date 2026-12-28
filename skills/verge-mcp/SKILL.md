@@ -10,14 +10,15 @@ Use this skill when working with Verge through its local MCP server. Follow the 
 ## Core Rules
 
 1. **Inspect redacted state first**
-   - Start with `verge_status` and the relevant read tool (`verge_profiles`, `verge_get_profile_detail`, `verge_get_global_layers`, `verge_get_system_proxy`, `verge_get_automation`, `verge_tailscale_status`, `verge_get_app_settings`, or `tap_status` / `tap_get_config`) before mutating state.
+   - Start with `verge_status` and the relevant read tool (`verge_profiles`, `verge_get_profile_detail`, `verge_get_global_layers`, `verge_pipeline_get`, `verge_get_system_proxy`, `verge_get_automation`, `verge_tailscale_status`, `verge_get_app_settings`, or `tap_status` / `tap_get_config`) before mutating state.
    - Use `verge_logs(source="app")` for Verge events and system proxy timings, `source="mihomo"` for routing and connection errors, or `source="tap"` for capture service failures. Omitting `source` combines App and Mihomo only.
    - Never ask the user to paste secrets unless they are creating a brand-new node. Read and preview outputs scrub recognized credential fields and patterns, but sanitized outputs and captured payloads may still contain sensitive data—handle them carefully.
 
 2. **Pick the right configuration layer**
    - **`local` profile**: edit YAML via `verge_update_profile_yaml` (or create one via `verge_create_local_profile`). Keep `[REDACTED]` / `[REDACTED_URL]` on unchanged existing entries so Verge restores their real credentials on disk.
    - **`remote` subscription**: prefer `verge_set_profile_script` so subscription refreshes never overwrite changes. Only pass `allow_remote_overwrite: true` to `verge_update_profile_yaml` after explicit user confirmation.
-   - **Cross-profile changes**: use `verge_add_rule` (`dry_run: true` first), `verge_merge_apply`, or `verge_set_global_script`.
+   - **Structured `pipeline.yaml` v1 transforms (global or per-profile)**: inspect via `verge_pipeline_get` (returns `revision` + comment-stripped, credential-redacted semantic view), preview via `verge_pipeline_preview`, and mutate incrementally with `verge_pipeline_upsert_step`, `verge_pipeline_remove_step`, or `verge_pipeline_reorder` passing `expected_revision` for CAS conflict protection. Agent `raw-yaml` writes are restricted to the 12-key allowlist (`rules`, `rule-providers`, `proxy-groups`, `proxies`, `proxy-providers`, `mode`, `log-level`, `tcp-concurrent`, `unified-delay`, `find-process-mode`, `keep-alive-interval`, `keep-alive-idle` — `global-client-fingerprint` is excluded), and agents cannot mutate `op: js` steps.
+   - **Quick rule pins & cross-profile overrides**: use `verge_add_rule` (`dry_run: true` first; writes reserved step `verge-pinned-routes` and never auto-enables a disabled pipeline — check `pipeline_disabled`), `verge_merge_apply`, or `verge_set_global_script`.
 
 3. **Preview every JS script before saving**
    - Always call `verge_preview_script` (Boa 0.22 sandbox + `mihomo -t` + redacted diff) before `verge_set_profile_script` or `verge_set_global_script`. Do not save until `mihomo_valid` is `true` and all warnings are understood.

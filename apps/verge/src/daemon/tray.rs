@@ -187,7 +187,8 @@ impl TrayState {
                         .runtime_settings_snapshot()
                         .is_some_and(|settings| settings.supports_system_proxy()),
                 proxy_env_command: proxy_env_command_for_backend(backend),
-                can_restart_application: cfg!(not(target_os = "macos")) || current_app_bundle().is_some(),
+                can_restart_application: cfg!(not(target_os = "macos"))
+                    || current_app_bundle().is_some(),
                 mode: self.mode,
                 profiles: backend
                     .profiles
@@ -396,11 +397,12 @@ pub(super) fn execute_inner(
         }
 
         TrayCommand::OpenDirectory(directory) => {
-            let path = backend.config.data_dir.join(match directory {
-                TrayDirectory::Data => "",
-                TrayDirectory::Profiles => "profiles",
-                TrayDirectory::Logs => "logs",
-            });
+            let paths = backend.config.paths();
+            let path = match directory {
+                TrayDirectory::Data => paths.root().to_path_buf(),
+                TrayDirectory::Profiles => paths.profiles_dir(),
+                TrayDirectory::Logs => paths.logs_dir(),
+            };
             fs::create_dir_all(&path)
                 .map_err(|e| AppError::new(ErrorCode::StorageFailed, e.to_string()))?;
             #[cfg(target_os = "macos")]
@@ -490,7 +492,9 @@ pub(super) fn changes_menu(request: &UiRequest) -> bool {
                 | RuntimeCommand::SetNetworkSettings { .. }
                 | RuntimeCommand::UpdateProvider { .. }
         ),
-        UiRequest::Profile(AppCommand::SaveNetworkTestCache { .. } | AppCommand::DismissTunFailureAlert) => false,
+        UiRequest::Profile(
+            AppCommand::SaveNetworkTestCache { .. } | AppCommand::DismissTunFailureAlert,
+        ) => false,
         UiRequest::Profile(command) => command.risk() != crate::domain::CommandRisk::ReadOnly,
         UiRequest::Tap(command) => matches!(
             command,

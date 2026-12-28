@@ -1420,55 +1420,19 @@ impl MainView {
     }
 
     pub(crate) fn load_mitm_rules(&mut self, cx: &mut Context<Self>) {
-        if self.daemon_supports_tap_offline_rules() {
-            self.mitm_page.update(cx, |page, cx| {
-                page.rules_task = None;
-                page.rules_busy = true;
-                page.rules_error = None;
-                cx.notify();
-            });
-            let request_id = self.dispatch_sheet_request(UiAction::LoadTapRules, cx);
-            self.mitm_page.update(cx, |page, cx| {
-                page.pending_rules_request_id = request_id;
-                if request_id.is_none() {
-                    page.rules_busy = false;
-                }
-                cx.notify();
-            });
-            return;
-        }
-        let lang = self.lang();
         self.mitm_page.update(cx, |page, cx| {
-            page.pending_rules_request_id = None;
             page.rules_task = None;
-            let Some(Ok(client)) = page.current_client() else {
-                page.rules_busy = false;
-                page.rules_error = Some(tr(lang, "connection.incompatible").to_owned());
-                cx.notify();
-                return;
-            };
-            let expected_session = page.session_gen;
             page.rules_busy = true;
             page.rules_error = None;
             cx.notify();
-            page.rules_task = Some(cx.spawn(async move |this, cx| {
-                let result = cx
-                    .background_executor()
-                    .spawn(async move { client.get_rules() })
-                    .await;
-                let _ = this.update(cx, |state, cx| {
-                    if state.session_gen != expected_session {
-                        return;
-                    }
-                    state.rules_task = None;
-                    state.rules_busy = false;
-                    match result {
-                        Ok(ruleset) => state.apply_loaded_ruleset(ruleset),
-                        Err(error) => state.rules_error = Some(error.message),
-                    }
-                    cx.notify();
-                });
-            }));
+        });
+        let request_id = self.dispatch_sheet_request(UiAction::LoadTapRules, cx);
+        self.mitm_page.update(cx, |page, cx| {
+            page.pending_rules_request_id = request_id;
+            if request_id.is_none() {
+                page.rules_busy = false;
+            }
+            cx.notify();
         });
     }
 
@@ -1476,76 +1440,21 @@ impl MainView {
         if !self.mitm_page.read(cx).rules_loaded {
             return;
         }
-        if self.daemon_supports_tap_offline_rules() {
-            let ruleset = self.mitm_page.update(cx, |page, cx| {
-                page.rules_task = None;
-                page.commit_active_rule_editor_to_ruleset(cx);
-                page.rules_busy = true;
-                page.rules_error = None;
-                cx.notify();
-                page.ruleset.clone()
-            });
-            let request_id = self.dispatch_sheet_request(UiAction::UpdateTapRules { ruleset }, cx);
-            self.mitm_page.update(cx, |page, cx| {
-                page.pending_rules_request_id = request_id;
-                if request_id.is_none() {
-                    page.rules_busy = false;
-                }
-                cx.notify();
-            });
-            return;
-        }
-        let lang = self.lang();
-        let legacy_save = self.mitm_page.update(cx, |page, cx| {
-            page.pending_rules_request_id = None;
+        let ruleset = self.mitm_page.update(cx, |page, cx| {
             page.rules_task = None;
-            let Some(Ok(client)) = page.current_client() else {
-                page.rules_busy = false;
-                page.rules_error = Some(tr(lang, "connection.incompatible").to_owned());
-                cx.notify();
-                return None;
-            };
             page.commit_active_rule_editor_to_ruleset(cx);
             page.rules_busy = true;
             page.rules_error = None;
             cx.notify();
-            Some((client, page.ruleset.clone(), page.session_gen()))
+            page.ruleset.clone()
         });
-        let Some((client, ruleset, expected_session)) = legacy_save else {
-            return;
-        };
-        let task = cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { client.put_rules(&ruleset) })
-                .await;
-            let _ = view.update_in(cx, |this, window, cx| {
-                if this.mitm_page.read(cx).session_gen() != expected_session {
-                    return;
-                }
-                this.mitm_page.update(cx, |page, cx| {
-                    page.rules_task = None;
-                    page.rules_busy = false;
-                    match &result {
-                        Ok(saved) => {
-                            page.apply_loaded_ruleset(saved.clone());
-                            page.flush_pending_editor_syncs(window, cx);
-                        }
-                        Err(error) => page.rules_error = Some(error.message.clone()),
-                    }
-                    cx.notify();
-                });
-                match result {
-                    Ok(_) => window
-                        .push_notification(Notification::success(tr(lang, "mitm.rules.saved")), cx),
-                    Err(error) => {
-                        window.push_notification(Notification::error(error.message), cx);
-                    }
-                }
-            });
-        });
-        self.mitm_page.update(cx, |page, _| {
-            page.rules_task = Some(task);
+        let request_id = self.dispatch_sheet_request(UiAction::UpdateTapRules { ruleset }, cx);
+        self.mitm_page.update(cx, |page, cx| {
+            page.pending_rules_request_id = request_id;
+            if request_id.is_none() {
+                page.rules_busy = false;
+            }
+            cx.notify();
         });
     }
 

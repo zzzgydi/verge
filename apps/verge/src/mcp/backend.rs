@@ -374,10 +374,68 @@ pub struct McpAddRuleOutput {
     pub rule: String,
     pub dry_run: bool,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pipeline_disabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview_profile_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview_diff: Option<McpMergePreviewOutput>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpPipelineWarning {
+    pub step_id: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpPipelineGetOutput {
+    pub scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_name: Option<String>,
+    pub revision: String,
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled_override: Option<bool>,
+    pub step_count: usize,
+    pub pipeline: serde_json::Value,
+    pub pipeline_yaml: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpPipelineMutationOutput {
+    pub scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    pub applied: bool,
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    pub revision: String,
+    pub enabled: bool,
+    pub step_count: usize,
+    pub pipeline: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undo_snapshot_id: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpPipelinePreviewOutput {
+    pub scope: String,
+    pub profile_id: String,
+    pub profile_name: String,
+    pub revision: String,
+    pub mihomo_valid: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mihomo_validation_error: Option<String>,
+    pub changed_keys: Vec<String>,
+    pub changes: Vec<McpMergeKeyChange>,
+    pub warnings: Vec<McpPipelineWarning>,
+    pub pipeline: serde_json::Value,
+    pub note: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1415,6 +1473,43 @@ pub trait McpBackend: Send + Sync + 'static {
         dry_run: bool,
     ) -> BoxFutureResult<McpAddRuleOutput>;
     fn merge_apply(&self, auth: AuthContext, yaml: String) -> BoxFutureResult<McpMergeApplyOutput>;
+    fn pipeline_get(
+        &self,
+        scope: String,
+        profile_id: Option<String>,
+    ) -> BoxFutureResult<McpPipelineGetOutput>;
+    fn pipeline_upsert_step(
+        &self,
+        auth: AuthContext,
+        scope: String,
+        profile_id: Option<String>,
+        step: serde_json::Value,
+        position: Option<usize>,
+        expected_revision: Option<String>,
+    ) -> BoxFutureResult<McpPipelineMutationOutput>;
+    fn pipeline_remove_step(
+        &self,
+        auth: AuthContext,
+        scope: String,
+        profile_id: Option<String>,
+        step_id: String,
+        expected_revision: Option<String>,
+    ) -> BoxFutureResult<McpPipelineMutationOutput>;
+    fn pipeline_reorder(
+        &self,
+        auth: AuthContext,
+        scope: String,
+        profile_id: Option<String>,
+        step_ids: Vec<String>,
+        expected_revision: Option<String>,
+    ) -> BoxFutureResult<McpPipelineMutationOutput>;
+    fn pipeline_preview(
+        &self,
+        scope: String,
+        profile_id: Option<String>,
+        pipeline_yaml: Option<String>,
+        steps: Option<Vec<serde_json::Value>>,
+    ) -> BoxFutureResult<McpPipelinePreviewOutput>;
     fn get_profile_detail(
         &self,
         profile_id: Option<String>,

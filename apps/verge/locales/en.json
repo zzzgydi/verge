@@ -408,6 +408,7 @@
   "script.enabled": "Enabled · Saving applies edits automatically",
   "script.enable_toggle": "Enabled",
   "script.no_profile": "Import a profile to preview or enable the script.",
+  "script.publish": "Publish",
   "script.preview": "Preview result",
   "script.preview_target": "Preview profile: ",
   "script.save": "Save",

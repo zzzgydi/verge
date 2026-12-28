@@ -1346,9 +1346,6 @@ fn mitm_topbar_tabs_precede_status_pill_and_rules_tab_edits_offline(
         view.update(cx, |v, cx| {
             v.state.page = Page::Mitm;
             v.state.tap_status.running = false;
-            v.state
-                .daemon_capabilities
-                .push(crate::ipc::protocol::TAP_OFFLINE_RULES_V1.into());
             cx.notify();
         });
     });
@@ -1554,45 +1551,11 @@ fn mitm_rules_save_disabled_on_failed_initial_load_and_legacy_daemon_guards_ipc(
     });
     cx.run_until_parked();
 
+    // IPC v13 natively supports offline Tap rules: switching to Rules tab dispatches GetRules.
     let rules_tab = cx
         .debug_bounds("mitm-tab-rules")
         .expect("mitm-tab-rules must render");
     cx.simulate_click(rules_tab.center(), Modifiers::default());
-    cx.run_until_parked();
-
-    while let Ok(env) = rx.try_recv() {
-        assert!(
-            !matches!(
-                env.request,
-                UiRequest::Tap(TapCommand::GetRules | TapCommand::UpdateRules { .. })
-            ),
-            "legacy daemon without TAP_OFFLINE_RULES_V1 must never receive offline rule IPC commands"
-        );
-    }
-    cx.update(|_, cx| {
-        let page = view.read(cx).mitm_page.read(cx);
-        assert!(!page.rules_loaded);
-        assert!(
-            page.rules_error.is_some(),
-            "legacy daemon stopped state should surface a clear non-crashing error notice"
-        );
-    });
-
-    // 2. Modern daemon with TAP_OFFLINE_RULES_V1: failed initial GetRules leaves Save disabled.
-    cx.update(|_, cx| {
-        view.update(cx, |v, cx| {
-            v.state
-                .daemon_capabilities
-                .push(crate::ipc::protocol::TAP_OFFLINE_RULES_V1.into());
-            cx.notify();
-        });
-    });
-    cx.run_until_parked();
-
-    let reload_btn = cx
-        .debug_bounds("mitm-rules-reload")
-        .expect("mitm-rules-reload must render");
-    cx.simulate_click(reload_btn.center(), Modifiers::default());
     cx.run_until_parked();
 
     let mut failed_req = None;

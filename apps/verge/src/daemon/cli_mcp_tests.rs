@@ -96,9 +96,7 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
     let _id = seed_profile(&mut backend);
     backend
         .profiles
-        .set_merge_yaml(
-            "rules:\n  - key: rules\n    op: prepend\n    items:\n      - DOMAIN,keep-me.example.com,DIRECT\n",
-        )
+        .set_merge_yaml("prepend-rules:\n  - DOMAIN,keep-me.example.com,DIRECT\n")
         .unwrap();
     backend.runtime_error = Some(AppError::new(
         ErrorCode::CoreRejectedConfig,
@@ -251,10 +249,10 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
             yaml: String::new(),
         }),
         UiRequest::Profile(AppCommand::UpdateMergeConfig {
-            yaml: "rules:\n  - key: mixed-port\n    op: override\n    value: 9999\n".into(),
+            yaml: "mixed-port: 9999\n".into(),
         }),
         UiRequest::Profile(AppCommand::UpdateMergeConfig {
-            yaml: "rules:\n  - key: dns\n    op: override\n    value:\n      enable: true\n".into(),
+            yaml: "dns:\n  enable: true\n".into(),
         }),
         UiRequest::SystemProxy(SystemProxyCommand::SetEnabled { enabled: true }),
         UiRequest::Runtime(RuntimeCommand::SetNetworkSettings {
@@ -328,7 +326,7 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
                 approval: None,
             },
             request: UiRequest::Profile(AppCommand::UpdateMergeConfig {
-                yaml: "rules:\n  - key: tcp-concurrent\n    op: override\n    value: true\n".into(),
+                yaml: "tcp-concurrent: true\n".into(),
             }),
         })),
     )
@@ -478,9 +476,7 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
             json: true,
             socket: Some(socket.clone()),
             command: CliCommand::MergePreview {
-                input: crate::cli::MergeInput::Inline(
-                    "rules:\n  - key: tcp-concurrent\n    op: override\n    value: true\n".into(),
-                ),
+                input: crate::cli::MergeInput::Inline("tcp-concurrent: true\n".into()),
             },
         },
         &mut preview_out,
@@ -943,9 +939,10 @@ fn daemon_mcp_profiles_redacts_subscription_url_and_merge_apply_blocks_sensitive
         .authenticate_bearer(&static_token)
         .expect("valid live write auth");
     for forbidden_yaml in [
-        "rules:\n  - key: dns\n    op: override\n    value:\n      enable: true\n",
-        "rules:\n  - key: tun\n    op: override\n    value:\n      enable: true\n",
-        "rules:\n  - key: mixed-port\n    op: override\n    value: 9999\n",
+        "dns:\n  enable: true\n",
+        "tun:\n  enable: true\n",
+        "mixed-port: 9999\n",
+        "global-client-fingerprint: chrome\n",
     ] {
         let (tx, rx) = tokio::sync::oneshot::channel();
         super::mcp::handle_task(
@@ -1838,21 +1835,28 @@ fn daemon_mcp_v3_automation_scenes_failover_revert_and_http_e2e_guards() {
     let profile_id = seed_profile(&mut backend);
     // Seed a failover event into optimization.json and reload optimization service so
     // verge_revert_failover can revert it end-to-end against a local mock Mihomo Unix socket!
-    let opt_dir = dir.join("optimization");
-    fs::create_dir_all(&opt_dir).unwrap();
+    let paths = crate::config::DataPaths::new(&dir);
+    fs::create_dir_all(paths.config_dir()).unwrap();
+    fs::create_dir_all(paths.runtime_dir()).unwrap();
     let now_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let opt_json = serde_json::json!({
-        "observe": false,
-        "active_probes": true,
+    let auto_json = serde_json::json!({
+        "version": 1,
+        "observe_enabled": false,
+        "active_probes_enabled": true,
         "failover_policy": {
             "enabled": false,
             "target_groups": [],
             "failure_threshold": 2,
             "cooldown_secs": 300
         },
+        "network_scenes": []
+    });
+    let hist_json = serde_json::json!({
+        "version": 1,
+        "reports": [],
         "failover_history": [{
             "id": "fo-evt-1",
             "timestamp": now_ts,
@@ -1865,11 +1869,16 @@ fn daemon_mcp_v3_automation_scenes_failover_revert_and_http_e2e_guards() {
         }]
     });
     fs::write(
-        opt_dir.join("optimization.json"),
-        serde_json::to_vec(&opt_json).unwrap(),
+        paths.automation_file(),
+        serde_json::to_vec(&auto_json).unwrap(),
     )
     .unwrap();
-    backend.optimization = crate::optimization::Service::new(opt_dir);
+    fs::write(
+        paths.doctor_history_file(),
+        serde_json::to_vec(&hist_json).unwrap(),
+    )
+    .unwrap();
+    backend.optimization = crate::optimization::Service::new(dir.clone());
 
     // Start a tiny mock Mihomo HTTP-over-Unix-socket server at control/mihomo.sock.
     let ctrl_sock = backend.config.internal_socket();
@@ -2519,7 +2528,8 @@ fn daemon_mcp_v3_pac_redaction_proxy_worker_atomicity_fingerprint_drift_and_stal
     {
         let mut guard = fake_state.lock().unwrap();
         guard.fail_disable = true;
-        guard.sabotage_on_disable = Some(worker_dir.join("settings.json"));
+        guard.sabotage_on_disable =
+            Some(crate::config::DataPaths::new(&worker_dir).settings_file());
     }
     let err = super::mcp::apply_system_proxy_worker(
         &mut proxy,
@@ -2930,7 +2940,7 @@ rules:
     backend
         .profiles
         .set_merge_yaml(
-            "rules:\n  - key: authentication\n    op: override\n    value:\n      - \"bob:MERGE_AUTH_SECRET_123\"\n  - key: tuic-server\n    op: override\n    value:\n      users:\n        u1: MERGE_TUIC_SECRET_456\n",
+            "authentication:\n  - \"bob:MERGE_AUTH_SECRET_123\"\ntuic-server:\n  users:\n    u1: MERGE_TUIC_SECRET_456\n",
         )
         .unwrap();
     let global_js = "function main(config) {\n  // https://sub.example.com/get?token=SCRIPT_URL_TOK_789&flag=clash\n  return config;\n}\n";
@@ -2941,15 +2951,17 @@ rules:
             &crate::script::ProfileScript {
                 draft: global_js.into(),
                 active: Some(global_js.into()),
+                ..Default::default()
             },
         )
         .unwrap();
     // Warm production script cache once so we can verify previews never write or evict it.
     let _ = backend.profiles.merged_yaml(&profile_id).unwrap();
 
-    let compiled_dir = dir.join("profiles/compiled").join(profile_id.as_str());
-    let candidates_dir = dir.join("profiles/candidates");
-    let mihomo_dir = dir.join("mihomo");
+    let paths = crate::config::DataPaths::new(&dir);
+    let compiled_dir = paths.compiled_profile_dir(profile_id.as_str());
+    let candidates_dir = paths.compiled_dir();
+    let mihomo_dir = paths.mihomo_work_dir();
     let snapshot_dir = |path: &std::path::Path| -> std::collections::BTreeMap<String, Vec<u8>> {
         let mut map = std::collections::BTreeMap::new();
         if let Ok(entries) = fs::read_dir(path) {
@@ -4227,7 +4239,7 @@ fn daemon_mcp_v2_destructive_confirmation_network_risk_and_bounded_five_undo() {
         &event_tx,
         super::mcp::DaemonMcpTask::MergeApply {
             auth: auth.clone(),
-            yaml: "rules:\n  - key: tcp-concurrent\n    op: override\n    value: true\n".into(),
+            yaml: "tcp-concurrent: true\n".into(),
             reply: tx,
         },
     );
@@ -4265,7 +4277,7 @@ fn daemon_mcp_v2_destructive_confirmation_network_risk_and_bounded_five_undo() {
         assert!(reverted.reverted);
         assert_eq!(reverted.snapshot_id, expected_id);
     }
-    assert_eq!(backend.profiles.merge().rules.len(), 0);
+    assert_eq!(backend.profiles.merge().steps.len(), 0);
     assert!(backend.profiles.script(None).unwrap().active.is_none());
     assert!(
         backend
@@ -4308,7 +4320,7 @@ fn daemon_mcp_previews_redact_top_level_authentication_and_add_rule_dry_run() {
     backend
         .profiles
         .set_merge_yaml(
-            "rules:\n  - key: proxies\n    op: prepend\n    items:\n      - name: PrivateMergeNode\n        type: ss\n        server: 9.9.9.9\n        port: 443\n        cipher: aes-128-gcm\n        password: MergeInlineSecret42\n",
+            "prepend-proxies:\n  - name: PrivateMergeNode\n    type: ss\n    server: 9.9.9.9\n    port: 443\n    cipher: aes-128-gcm\n    password: MergeInlineSecret42\n",
         )
         .unwrap();
 
@@ -4325,7 +4337,7 @@ fn daemon_mcp_previews_redact_top_level_authentication_and_add_rule_dry_run() {
         &mut tray_state,
         &event_tx,
         super::mcp::DaemonMcpTask::MergePreview {
-            yaml: "rules:\n  - key: authentication\n    op: remove\n".into(),
+            yaml: "authentication: []\n".into(),
             reply: tx,
         },
     );
@@ -4344,9 +4356,9 @@ fn daemon_mcp_previews_redact_top_level_authentication_and_add_rule_dry_run() {
         .iter()
         .find(|change| change.key == "authentication")
         .expect("authentication key should appear in diff");
-    assert_eq!(auth_change.change_kind, "removed");
+    assert_eq!(auth_change.change_kind, "modified");
     assert_eq!(auth_change.before.as_deref(), Some("[REDACTED]"));
-    assert_eq!(auth_change.after, None);
+    assert_eq!(auth_change.after.as_deref(), Some("[REDACTED]"));
 
     // 2. verge_add_rule(dry_run=true) MUST NOT return raw next_merge_yaml or leak MergeInlineSecret42!
     let dummy_auth = crate::mcp::state::AuthContext {
@@ -4665,7 +4677,11 @@ fn agent_ipc_cannot_read_tap_status_or_ui_token_and_mcp_errors_are_sanitized() {
         },
         request: UiRequest::Tap(crate::domain::TapCommand::GetStatus),
     };
-    frame::write_message(&mut agent_stream, &DaemonMessage::Request(Box::new(req_envelope))).unwrap();
+    frame::write_message(
+        &mut agent_stream,
+        &DaemonMessage::Request(Box::new(req_envelope)),
+    )
+    .unwrap();
     let IpcServerEvent::Request { conn_id, envelope } =
         incoming.recv_timeout(Duration::from_secs(3)).unwrap()
     else {
@@ -4832,10 +4848,7 @@ fn mcp_tap_scope_control_overrides_and_undo_roundtrip() {
     let updated = rx.blocking_recv().unwrap().unwrap();
     assert!(updated.applied && !updated.needs_confirmation);
     assert!(updated.snapshot_id.is_some());
-    assert_eq!(
-        updated.config.domains,
-        vec!["shop.example.com".to_owned()]
-    );
+    assert_eq!(updated.config.domains, vec!["shop.example.com".to_owned()]);
     assert_eq!(updated.config.upstream_mode, "direct");
     assert_eq!(
         updated.config.loop_guard,
@@ -5020,13 +5033,14 @@ fn tap_rules_work_offline_for_gui_ipc_and_mcp_with_undo() {
         .authenticate_bearer(&token)
         .expect("live write auth");
 
-    // 0. Daemon advertises TAP_OFFLINE_RULES_V1 capability.
+    // 0. Daemon advertises TAP_MITM_V1 capability under IPC v13 (offline rules are native in v13).
+    assert_eq!(crate::ipc::protocol::PROTOCOL_VERSION, 13);
     assert!(
         backend
             .initial_snapshot()
             .capabilities
             .iter()
-            .any(|cap| cap == crate::ipc::protocol::TAP_OFFLINE_RULES_V1)
+            .any(|cap| cap == crate::ipc::protocol::TAP_MITM_V1)
     );
 
     // 1. Daemon TapCommand::GetRules returns default empty ruleset when stopped and missing.
@@ -5064,7 +5078,7 @@ fn tap_rules_work_offline_for_gui_ipc_and_mcp_with_undo() {
         crate::domain::TapCommandOutput::Rules(updated_ruleset.clone())
     );
 
-    let rules_path = crate::tap::sidecar::tap_data_dir(&dir).join("rules.json");
+    let rules_path = crate::config::DataPaths::new(&dir).tap_rules_file();
     assert!(
         rules_path.is_file(),
         "rules.json should be persisted offline"
@@ -5336,7 +5350,8 @@ fn mcp_merge_and_pin_undo_restore_enabled_override_and_detect_toggle_conflicts()
     let conflict = rx.blocking_recv().unwrap().unwrap_err();
     assert_eq!(conflict.code, ErrorCode::Conflict);
 
-    // 4. verge_add_rule over a disabled non-empty Profile Merge auto-enables it, and revert restores BOTH YAML and Off.
+    // 4. v0.2.0 invariant: verge_add_rule over a disabled Profile Pipeline writes verge-pinned-routes
+    // WITHOUT flipping pipeline_enabled to true (and returns pipeline_disabled: true); revert restores prior YAML and Off.
     let (tx, rx) = tokio::sync::oneshot::channel();
     super::mcp::handle_task(
         &mut backend,
@@ -5350,8 +5365,9 @@ fn mcp_merge_and_pin_undo_restore_enabled_override_and_detect_toggle_conflicts()
             reply: tx,
         },
     );
-    rx.blocking_recv().unwrap().unwrap();
-    assert!(backend.profiles.profile_merge_enabled(&id));
+    let add_out = rx.blocking_recv().unwrap().unwrap();
+    assert!(add_out.pipeline_disabled);
+    assert!(!backend.profiles.profile_merge_enabled(&id));
 
     let (tx, rx) = tokio::sync::oneshot::channel();
     super::mcp::handle_task(
@@ -5405,7 +5421,7 @@ fn mcp_merge_and_pin_undo_restore_enabled_override_and_detect_toggle_conflicts()
     backend
         .execute_profile(AppCommand::SetProfileMergeEnabled {
             id: id.clone(),
-            enabled: false,
+            enabled: true,
         })
         .unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -5427,4 +5443,590 @@ fn mcp_merge_and_pin_undo_restore_enabled_override_and_detect_toggle_conflicts()
     backend.shutdown();
     let _ = fs::remove_file(&socket);
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn mcp_pipeline_tools_e2e_redaction_cas_allowlist_undo_and_phase1_invariants() {
+    use crate::config::pipeline::{AGENT_ALLOWED_PIPELINE_KEYS, PINNED_ROUTES_STEP_ID};
+
+    // Phase 1 protocol, transfer, and 12-key allowlist invariants.
+    assert_eq!(crate::ipc::protocol::PROTOCOL_VERSION, 13);
+    assert_eq!(crate::config::TRANSFER_FILE_VERSION, 3);
+    assert_eq!(AGENT_ALLOWED_PIPELINE_KEYS.len(), 12);
+    assert!(!AGENT_ALLOWED_PIPELINE_KEYS.contains(&"global-client-fingerprint"));
+
+    let (mut backend, dir) = super::tests::test_backend("mcp-pipeline-e2e");
+    backend.config.binary = super::tests::test_validator_binary(&dir, true);
+    let paths = crate::config::DataPaths::new(&dir);
+    let id = ProfileId::parse("daily").unwrap();
+    backend
+        .profiles
+        .import(
+            Profile::new(
+                id.clone(),
+                "Daily",
+                ProfileSource::Local,
+                UpdatePolicy::Manual,
+                100,
+                None,
+            )
+            .unwrap(),
+            r#"mode: rule
+mixed-port: 7890
+proxies:
+  - name: Base-SS
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-256-gcm
+    password: BASE_PROXY_SECRET_001
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - Base-SS
+      - DIRECT
+rules:
+  - DOMAIN,source.example,PROXY
+  - MATCH,PROXY
+"#,
+        )
+        .unwrap();
+    backend.profiles.select(&id).unwrap();
+
+    // Seed a profile pipeline with a raw-yaml step containing secret comments AND credentials,
+    // plus a user-authored op: js step.
+    let initial_pipeline = r#"version: 1
+steps:
+  - id: stp-raw
+    name: User Raw YAML
+    enabled: true
+    op: raw-yaml
+    with:
+      yaml: |
+        # SECRET_IN_COMMENT=ghp_never_leak_this_999
+        proxies:
+          - name: Custom-SS
+            type: ss
+            server: 198.51.100.2
+            port: 8388
+            cipher: aes-256-gcm
+            password: RAW_YAML_SECRET_PASSWORD_777
+        rules:
+          - DOMAIN,raw.example,DIRECT
+  - id: stp-user-js
+    name: User JS
+    enabled: true
+    op: js
+    with:
+      code: |
+        function main(config) {
+          return config;
+        }
+"#;
+    backend
+        .profiles
+        .set_profile_merge_yaml(&id, initial_pipeline)
+        .unwrap();
+
+    // Acceptance Criterion 1a: disk file preserves `# comments` 100% verbatim across save -> reload -> compile.
+    let disk_yaml = fs::read_to_string(paths.profile_pipeline_file(id.as_str())).unwrap();
+    assert_eq!(disk_yaml, initial_pipeline);
+    assert!(disk_yaml.contains("# SECRET_IN_COMMENT=ghp_never_leak_this_999"));
+    let reopened = crate::config::FileProfileStore::open(&dir).unwrap();
+    assert_eq!(reopened.profile_merge_yaml(&id).unwrap(), initial_pipeline);
+    let compiled_check = reopened.merged_yaml(&id).unwrap();
+    assert!(compiled_check.contains("DOMAIN,raw.example,DIRECT"));
+
+    let socket = unique_sock("mcp-pipeline-e2e");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let mut tray_state = tray::TrayState::new();
+    let (event_tx, _event_rx) = mpsc::channel();
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            event_tx.clone(),
+        )));
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port: pick_free_port(),
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let token = backend.mcp.snapshot().static_token.unwrap();
+    let auth = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token)
+        .unwrap();
+
+    // 1. verge_pipeline_get returns comment-stripped, credential-redacted semantic view + revision.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PipelineGet {
+            scope: "profile".into(),
+            profile_id: Some(id.as_str().into()),
+            reply: tx,
+        },
+    );
+    let got = rx.blocking_recv().unwrap().unwrap();
+    assert_eq!(got.scope, "profile");
+    assert_eq!(got.profile_id.as_deref(), Some("daily"));
+    assert!(got.enabled);
+    assert_eq!(got.step_count, 2);
+    let got_json = serde_json::to_string(&got).unwrap();
+    assert!(
+        !got_json.contains("SECRET_IN_COMMENT")
+            && !got_json.contains("ghp_never_leak_this_999")
+            && !got_json.contains("RAW_YAML_SECRET_PASSWORD_777")
+            && !got_json.contains("function main(config)"),
+        "verge_pipeline_get leaked comments, secrets, or raw JS: {got_json}"
+    );
+    assert!(got_json.contains("[REDACTED]"));
+    assert!(got_json.contains("[REDACTED JS:"));
+    let rev1 = got.revision.clone();
+
+    // 2. verge_pipeline_upsert_step enforces CAS expected_revision, 12-key allowlist,
+    //    verge-pinned-routes op guard, and JS mutation block.
+    // 2a. Stale revision -> Conflict.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PipelineUpsertStep {
+            auth: auth.clone(),
+            scope: "profile".into(),
+            profile_id: Some("daily".into()),
+            step: serde_json::json!({
+                "id": "stp-rules",
+                "name": "Extra Rules",
+                "enabled": true,
+                "op": "prepend-rules",
+                "with": { "rules": ["DOMAIN,extra.example,DIRECT"] }
+            }),
+            position: None,
+            expected_revision: Some("wrong-revision".into()),
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::Conflict
+    );
+
+    // 2b. Reserved `verge-pinned-routes` with wrong op -> InvalidInput.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PipelineUpsertStep {
+            auth: auth.clone(),
+            scope: "profile".into(),
+            profile_id: Some("daily".into()),
+            step: serde_json::json!({
+                "id": PINNED_ROUTES_STEP_ID,
+                "name": "Bad Pinned",
+                "enabled": true,
+                "op": "append-rules",
+                "with": { "rules": ["DOMAIN,bad.example,DIRECT"] }
+            }),
+            position: None,
+            expected_revision: Some(rev1.clone()),
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::InvalidInput
+    );
+
+    // 2c. Deprecated `global-client-fingerprint` and restricted `mixed-port` -> PermissionDenied.
+    for restricted_yaml in [
+        "global-client-fingerprint: chrome\n",
+        "mixed-port: 9999\n",
+        "dns:\n  enable: true\n",
+    ] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        super::mcp::handle_task(
+            &mut backend,
+            &server,
+            &mut tray_state,
+            &event_tx,
+            super::mcp::DaemonMcpTask::PipelineUpsertStep {
+                auth: auth.clone(),
+                scope: "profile".into(),
+                profile_id: Some("daily".into()),
+                step: serde_json::json!({
+                    "id": "stp-bad-raw",
+                    "name": "Restricted",
+                    "enabled": true,
+                    "op": "raw-yaml",
+                    "with": { "yaml": restricted_yaml }
+                }),
+                position: None,
+                expected_revision: Some(rev1.clone()),
+                reply: tx,
+            },
+        );
+        assert_eq!(
+            rx.blocking_recv().unwrap().unwrap_err().code,
+            ErrorCode::PermissionDenied,
+            "must reject restricted key in {restricted_yaml}"
+        );
+    }
+
+    // 2d. Agent cannot add or remove `op: js` steps -> PermissionDenied.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PipelineRemoveStep {
+            auth: auth.clone(),
+            scope: "profile".into(),
+            profile_id: Some("daily".into()),
+            step_id: "stp-user-js".into(),
+            expected_revision: Some(rev1.clone()),
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+
+    // 2e. Valid upsert succeeds, preserves untouched raw-yaml comments on disk, and records UndoRing v2.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PipelineUpsertStep {
+            auth: auth.clone(),
+            scope: "profile".into(),
+            profile_id: Some("daily".into()),
+            step: serde_json::json!({
+                "id": "stp-rules",
+                "name": "Extra Rules",
+                "enabled": true,
+                "op": "prepend-rules",
+                "with": { "rules": ["DOMAIN,extra.example,DIRECT"] }
+            }),
+            position: None,
+            expected_revision: Some(rev1.clone()),
+            reply: tx,
+        },
+    );
+    let upserted = rx.blocking_recv().unwrap().unwrap();
+    assert!(upserted.applied);
+    assert_eq!(upserted.action, "inserted");
+    assert_eq!(upserted.step_count, 3);
+    assert!(upserted.undo_snapshot_id.is_some());
+    assert_ne!(upserted.revision, rev1);
+    let disk_after_upsert = fs::read_to_string(paths.profile_pipeline_file(id.as_str())).unwrap();
+    assert!(
+        disk_after_upsert.contains("# SECRET_IN_COMMENT=ghp_never_leak_this_999"),
+        "upserting another step must preserve # comments in untouched raw-yaml steps"
+    );
+    let rev2 = upserted.revision.clone();
+
+    // 3. verge_pipeline_reorder refuses shifting/reordering across protected `op: js` steps,
+    //    and permits permuting allowlisted steps after `stp-user-js` with CAS guard.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PipelineReorder {
+            auth: auth.clone(),
+            scope: "profile".into(),
+            profile_id: Some("daily".into()),
+            step_ids: vec!["stp-rules".into(), "stp-raw".into(), "stp-user-js".into()],
+            expected_revision: Some(rev2.clone()),
+            reply: tx,
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().unwrap().unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PipelineUpsertStep {
+            auth: auth.clone(),
+            scope: "profile".into(),
+            profile_id: Some("daily".into()),
+            step: serde_json::json!({
+                "id": "stp-rules-2",
+                "name": "Extra Rules",
+                "enabled": true,
+                "op": "append-rules",
+                "with": { "rules": ["DOMAIN,extra.example,DIRECT"] }
+            }),
+            position: None,
+            expected_revision: Some(rev2.clone()),
+            reply: tx,
+        },
+    );
+    let rev2b = rx.blocking_recv().unwrap().unwrap().revision;
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PipelineReorder {
+            auth: auth.clone(),
+            scope: "profile".into(),
+            profile_id: Some("daily".into()),
+            step_ids: vec![
+                "stp-raw".into(),
+                "stp-user-js".into(),
+                "stp-rules-2".into(),
+                "stp-rules".into(),
+            ],
+            expected_revision: Some(rev2b),
+            reply: tx,
+        },
+    );
+    let reordered = rx.blocking_recv().unwrap().unwrap();
+    assert_eq!(reordered.action, "reordered");
+    assert_eq!(reordered.pipeline["steps"][1]["id"], "stp-user-js");
+    assert_eq!(reordered.pipeline["steps"][2]["id"], "stp-rules-2");
+    assert_eq!(reordered.pipeline["steps"][3]["id"], "stp-rules");
+    let rev3 = reordered.revision.clone();
+
+    // 4. verge_pipeline_preview returns comment-stripped redacted diff & pipeline without touching disk!
+    let disk_before_preview = fs::read_to_string(paths.profile_pipeline_file(id.as_str())).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PipelinePreview {
+            scope: "profile".into(),
+            profile_id: Some("daily".into()),
+            pipeline_yaml: Some(
+                "version: 1\nsteps:\n  - id: stp-preview\n    name: Preview\n    enabled: true\n    op: raw-yaml\n    with:\n      yaml: |\n        # PREVIEW_COMMENT_SECRET=leak_check_456\n        tcp-concurrent: true\n        proxies:\n          - name: Preview-Node\n            type: ss\n            server: 198.51.100.9\n            port: 8388\n            cipher: aes-256-gcm\n            password: PREVIEW_SECRET_PW_888\n"
+                    .into(),
+            ),
+            steps: None,
+            reply: tx,
+        },
+    );
+    let preview = rx.blocking_recv().unwrap().unwrap();
+    let preview_json = serde_json::to_string(&preview).unwrap();
+    assert!(
+        !preview_json.contains("PREVIEW_COMMENT_SECRET")
+            && !preview_json.contains("leak_check_456")
+            && !preview_json.contains("PREVIEW_SECRET_PW_888")
+            && !preview_json.contains("BASE_PROXY_SECRET_001"),
+        "verge_pipeline_preview leaked comment or secret: {preview_json}"
+    );
+    assert!(preview.mihomo_valid);
+    assert!(preview.changed_keys.contains(&"tcp-concurrent".to_owned()));
+    assert_eq!(
+        fs::read_to_string(paths.profile_pipeline_file(id.as_str())).unwrap(),
+        disk_before_preview,
+        "verge_pipeline_preview must never modify disk"
+    );
+
+    // 5. verge_pipeline_remove_step removes stp-rules and UndoRing v2 reverts cleanly.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PipelineRemoveStep {
+            auth: auth.clone(),
+            scope: "profile".into(),
+            profile_id: Some("daily".into()),
+            step_id: "stp-rules".into(),
+            expected_revision: Some(rev3),
+            reply: tx,
+        },
+    );
+    let removed = rx.blocking_recv().unwrap().unwrap();
+    assert_eq!(removed.action, "removed");
+    assert_eq!(removed.step_count, 3);
+
+    // Undo the removal via UndoRing v2 -> stp-rules comes back!
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth: auth.clone(),
+            snapshot_id: None,
+            reply: tx,
+        },
+    );
+    let reverted = rx.blocking_recv().unwrap().unwrap();
+    assert!(reverted.reverted);
+    assert_eq!(backend.profiles.profile_merge_draft(&id).steps.len(), 4);
+
+    // Acceptance Criterion 3: runtime/ is 0700 on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        paths.ensure_private_runtime_dir().unwrap();
+        let mode = fs::metadata(paths.runtime_dir())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    server.shutdown();
+    backend.shutdown();
+    let _ = fs::remove_file(&socket);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn mcp_script_undo_restores_previously_disabled_published_script_and_draft_state() {
+    let (mut backend, dir) = super::tests::test_backend("mcp-script-undo-disabled-published");
+    backend.config.binary = super::tests::test_validator_binary(&dir, true);
+    let profile_id = ProfileId::parse("daily").unwrap();
+    backend
+        .profiles
+        .import(
+            Profile::new(
+                profile_id.clone(),
+                "Daily",
+                crate::domain::ProfileSource::Local,
+                crate::domain::UpdatePolicy::Manual,
+                100,
+                None,
+            )
+            .unwrap(),
+            "mode: rule\nrules:\n  - MATCH,DIRECT\n",
+        )
+        .unwrap();
+    backend.profiles.select(&profile_id).unwrap();
+
+    // Seed an existing published script v1 that is currently DISABLED, plus an unpublished draft.
+    let v1_published = "function main(c){ c.tag = 'v1-published'; return c; }";
+    let v1_draft = "function main(c){ c.tag = 'v1-draft'; return c; }";
+    let saved = backend
+        .profiles
+        .save_draft(Some(&profile_id), v1_published)
+        .unwrap();
+    let _ = backend
+        .profiles
+        .publish_draft(Some(&profile_id), &saved.revision)
+        .unwrap();
+    backend
+        .profiles
+        .set_script_enabled(Some(&profile_id), false)
+        .unwrap();
+    let _ = backend
+        .profiles
+        .save_draft(Some(&profile_id), v1_draft)
+        .unwrap();
+    assert!(!backend.profiles.script_enabled(Some(&profile_id)).unwrap());
+
+    let socket = unique_sock("mcp-script-undo-disabled-published");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let mut tray_state = tray::TrayState::new();
+    let (event_tx, _event_rx) = mpsc::channel();
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            event_tx.clone(),
+        )));
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port: pick_free_port(),
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let token = backend.mcp.snapshot().static_token.expect("static token");
+    let auth = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token)
+        .expect("auth");
+
+    // MCP overwrites & enables a new script v2.
+    let v2_script = "function main(c){ c.tag = 'v2-enabled'; return c; }";
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::SetProfileScript {
+            auth: auth.clone(),
+            profile_id: profile_id.as_str().into(),
+            script: v2_script.into(),
+            enabled: true,
+            reply: tx,
+        },
+    );
+    let set_out = rx.blocking_recv().unwrap().unwrap();
+    let snapshot_id = set_out.snapshot_id.expect("undo snapshot id");
+    assert!(backend.profiles.script_enabled(Some(&profile_id)).unwrap());
+    assert_eq!(
+        backend
+            .profiles
+            .load_script_state(Some(&profile_id))
+            .unwrap()
+            .published
+            .as_deref(),
+        Some(v2_script)
+    );
+
+    // Undo MUST restore exact (published = v1_published, draft = v1_draft, enabled = false).
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth,
+            snapshot_id: Some(snapshot_id),
+            reply: tx,
+        },
+    );
+    rx.blocking_recv().unwrap().unwrap();
+
+    assert!(!backend.profiles.script_enabled(Some(&profile_id)).unwrap());
+    let restored = backend
+        .profiles
+        .load_script_state(Some(&profile_id))
+        .unwrap();
+    assert_eq!(restored.published.as_deref(), Some(v1_published));
+    assert_eq!(restored.draft.as_deref(), Some(v1_draft));
 }

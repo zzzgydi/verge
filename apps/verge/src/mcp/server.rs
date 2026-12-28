@@ -32,8 +32,9 @@ use super::{
         McpDelayTestOutput, McpDeleteProfileOutput, McpDiagnosticsReportOutput, McpDoctorOutput,
         McpExplainRuleOutput, McpFailoverPolicyPatch, McpGlobalLayersOutput, McpGroupDelayOutput,
         McpLogsOutput, McpMergeApplyOutput, McpMergePreviewOutput, McpMergedProfilePreviewOutput,
-        McpNetworkScene, McpPreviewScriptOutput, McpProfileDetailOutput, McpProfilesOutput,
-        McpProxiesOutput, McpRevertChangeOutput, McpRevertFailoverOutput, McpRulesOutput,
+        McpNetworkScene, McpPipelineGetOutput, McpPipelineMutationOutput, McpPipelinePreviewOutput,
+        McpPreviewScriptOutput, McpProfileDetailOutput, McpProfilesOutput, McpProxiesOutput,
+        McpRevertChangeOutput, McpRevertFailoverOutput, McpRulesOutput,
         McpSelectFastestProxyOutput, McpSelectProxyOutput, McpSetModeOutput, McpSetScriptOutput,
         McpStatusOutput, McpSwitchProfileOutput, McpSystemProxyOutput, McpTailRemoteTarget,
         McpTailscaleStatusOutput, McpTapBreakpointRule, McpTapComposeInput, McpTapComposeOutput,
@@ -73,6 +74,9 @@ pub fn is_write_tool(name: &str) -> bool {
             | "verge_update_profile"
             | "verge_add_rule"
             | "verge_merge_apply"
+            | "verge_pipeline_upsert_step"
+            | "verge_pipeline_remove_step"
+            | "verge_pipeline_reorder"
             | "verge_create_local_profile"
             | "verge_update_profile_yaml"
             | "verge_set_profile_script"
@@ -261,6 +265,69 @@ struct AddRuleArgs {
     rule: String,
     /// When true, validate and preview the resulting merge YAML without saving.
     dry_run: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PipelineGetArgs {
+    /// Pipeline scope: "global" or "profile".
+    scope: String,
+    /// Target profile ID when scope is "profile" (defaults to the active profile if omitted; must be omitted when scope is "global").
+    profile_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PipelineUpsertStepArgs {
+    /// Pipeline scope: "global" or "profile".
+    scope: String,
+    /// Target profile ID when scope is "profile" (defaults to the active profile if omitted; must be omitted when scope is "global").
+    profile_id: Option<String>,
+    /// Structured pipeline.yaml v1 step object (`{ id, name, enabled, [on-missing], op, with }`) using kebab-case ops (`upsert-group`, `filter-group`, `prepend-rules`, `append-rules`, `remove-rules`, `raw-yaml`; agents cannot mutate `js` steps).
+    step: Value,
+    /// Optional 0-based target index to insert or move the step to.
+    position: Option<usize>,
+    /// Optional optimistic-concurrency revision hash returned by `verge_pipeline_get`; write is rejected with Conflict if the pipeline changed since that revision.
+    expected_revision: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PipelineRemoveStepArgs {
+    /// Pipeline scope: "global" or "profile".
+    scope: String,
+    /// Target profile ID when scope is "profile" (defaults to the active profile if omitted; must be omitted when scope is "global").
+    profile_id: Option<String>,
+    /// Unique `id` of the step to remove.
+    step_id: String,
+    /// Optional optimistic-concurrency revision hash returned by `verge_pipeline_get`.
+    expected_revision: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PipelineReorderArgs {
+    /// Pipeline scope: "global" or "profile".
+    scope: String,
+    /// Target profile ID when scope is "profile" (defaults to the active profile if omitted; must be omitted when scope is "global").
+    profile_id: Option<String>,
+    /// Exact permutation of all existing step IDs in the desired execution order.
+    step_ids: Vec<String>,
+    /// Optional optimistic-concurrency revision hash returned by `verge_pipeline_get`.
+    expected_revision: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PipelinePreviewArgs {
+    /// Pipeline scope: "global" or "profile".
+    scope: String,
+    /// Target profile ID (when scope is "profile", defaults to active profile if omitted; when scope is "global", optionally chooses which profile to compile against).
+    profile_id: Option<String>,
+    /// Candidate `pipeline.yaml` v1 document (mutually exclusive with `steps`).
+    pipeline_yaml: Option<String>,
+    /// Candidate ordered array of `pipeline.yaml` v1 step objects (mutually exclusive with `pipeline_yaml`).
+    steps: Option<Vec<Value>>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -763,6 +830,41 @@ fn build_tools() -> Vec<Tool> {
         .with_output_schema::<McpMergeApplyOutput>()
         .annotate(write_annotations("Apply Merge Config", false, true, false)),
         Tool::new(
+            "verge_pipeline_get",
+            "Read the global or per-profile `pipeline.yaml` v1 configuration, returning its revision, enabled state, and a comment-stripped, credential-redacted semantic view (never leaks credentials or `# comments` inside `raw-yaml`).",
+            schema_for_type::<PipelineGetArgs>(),
+        )
+        .with_output_schema::<McpPipelineGetOutput>()
+        .annotate(read_annotations("Get Pipeline Config", false)),
+        Tool::new(
+            "verge_pipeline_upsert_step",
+            "Insert or update a single structured `pipeline.yaml` v1 step by `id` with optional `expected_revision` CAS guard. Enforces the 12-key `AGENT_ALLOWED_PIPELINE_KEYS` allowlist (excluding `global-client-fingerprint`), protects `verge-pinned-routes` op/uniqueness and protected network keys, blocks `js` step mutation, validates with `mihomo -t`, reloads core if active, and records an UndoRing v2 snapshot.",
+            schema_for_type::<PipelineUpsertStepArgs>(),
+        )
+        .with_output_schema::<McpPipelineMutationOutput>()
+        .annotate(write_annotations("Upsert Pipeline Step", false, true, false)),
+        Tool::new(
+            "verge_pipeline_remove_step",
+            "Remove a `pipeline.yaml` v1 step by `step_id` with optional `expected_revision` CAS guard. Blocks removing user-authored `js` or restricted `raw-yaml` steps, validates with `mihomo -t`, reloads core if active, and records an UndoRing v2 snapshot.",
+            schema_for_type::<PipelineRemoveStepArgs>(),
+        )
+        .with_output_schema::<McpPipelineMutationOutput>()
+        .annotate(write_annotations("Remove Pipeline Step", false, true, false)),
+        Tool::new(
+            "verge_pipeline_reorder",
+            "Reorder all steps in the global or per-profile `pipeline.yaml` v1 by exact step ID permutation with optional `expected_revision` CAS guard. Validates with `mihomo -t`, reloads core if active, and records an UndoRing v2 snapshot.",
+            schema_for_type::<PipelineReorderArgs>(),
+        )
+        .with_output_schema::<McpPipelineMutationOutput>()
+        .annotate(write_annotations("Reorder Pipeline Steps", false, true, false)),
+        Tool::new(
+            "verge_pipeline_preview",
+            "Zero-write ephemeral preview of a candidate `pipeline.yaml` v1 (`pipeline_yaml` or `steps`): returns a comment-stripped redacted semantic view, redacted effective diff, pipeline warnings, and offline `mihomo -t` validation without modifying disk.",
+            schema_for_type::<PipelinePreviewArgs>(),
+        )
+        .with_output_schema::<McpPipelinePreviewOutput>()
+        .annotate(read_annotations("Preview Pipeline Config", false)),
+        Tool::new(
             "verge_get_profile_detail",
             "Read any Verge profile (active or inactive): metadata, source kind (local/remote), auto-update policy, redacted YAML (optionally filtered by top-level section), and its JS transform script and enabled state. Never exposes credentials or subscription URLs.",
             schema_for_type::<ProfileDetailArgs>(),
@@ -1119,7 +1221,7 @@ impl ServerHandler for VergeMcpHandler {
             .with_instructions(
                 "Verge local proxy diagnostics and configuration MCP server. Follow these operating rules:\n\
 1. Always inspect first (`verge_status`, `verge_profiles`, `verge_get_profile_detail`, `verge_get_global_layers`, `verge_get_system_proxy`, `verge_get_automation`, `verge_get_app_settings`) to check redacted configuration and runtime state. When troubleshooting unavailable TUN mode, check `verge_status.helper_status` first. Before editing DNS overrides, read the existing persisted `dns_yaml` via `verge_get_global_layers`.\n\
-2. Choose the right editing layer: edit `local` profiles directly via `verge_update_profile_yaml` (keep `[REDACTED]` / `[REDACTED_URL]` on existing nodes/providers/keys so Verge auto-preserves their real credentials on disk, and supply real credentials only for newly added or renamed nodes/providers); for `remote` subscriptions prefer `verge_set_profile_script` so subscription refreshes never overwrite user changes; for cross-profile rules or overrides use `verge_add_rule`, `verge_merge_apply`, or `verge_set_global_script`.\n\
+2. Choose the right editing layer: edit `local` profiles directly via `verge_update_profile_yaml` (keep `[REDACTED]` / `[REDACTED_URL]` on existing nodes/providers/keys so Verge auto-preserves their real credentials on disk, and supply real credentials only for newly added or renamed nodes/providers); for `remote` subscriptions prefer `verge_set_profile_script` so subscription refreshes never overwrite user changes; for structured rule/group/YAML transforms use `verge_pipeline_get`, `verge_pipeline_preview`, `verge_pipeline_upsert_step`, `verge_pipeline_remove_step`, `verge_pipeline_reorder` (prefer `expected_revision` CAS), `verge_add_rule`, `verge_merge_apply`, or `verge_set_global_script`.\n\
 3. Prefer incremental, non-destructive tools when adjusting lists: for system proxy bypass edits, call `verge_get_system_proxy` then `verge_update_system_proxy` with `add_bypass`/`remove_bypass` so existing user entries are never accidentally cleared; for Wi-Fi network scenes and smart failover, use `verge_get_automation` + `verge_update_automation` (`upsert_scene` / `delete_scene_id`) and `verge_revert_failover`.\n\
 4. Always validate JS transforms with `verge_preview_script` (Boa sandbox + `mihomo -t` + redacted diff) before calling `verge_set_profile_script` or `verge_set_global_script`.\n\
 5. For destructive or connectivity-affecting changes (`verge_delete_profile`, high-impact `verge_update_network_settings`, high-impact `verge_update_system_proxy`, high-impact `verge_update_tailscale_settings`, `verge_update_geodata`, or remote YAML overwrite), call first without `confirmed: true` / `allow_remote_overwrite: true` to inspect the structured impact preview (`needs_confirmation: true`), explain the exact changes and potential disconnect or irreversibility risk to the user in chat, and only re-call with `confirmed: true` / `allow_remote_overwrite: true` after explicit user approval.\n\
@@ -1719,6 +1821,117 @@ impl VergeMcpHandler {
                 let parsed: MergeYamlArgs = parse_args(args)?;
                 let out = self.backend.merge_apply(auth.clone(), parsed.yaml).await?;
                 let summary = out.summary.clone();
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_pipeline_get" => {
+                let parsed: PipelineGetArgs = parse_args(args)?;
+                let (scope, profile_id) =
+                    normalize_pipeline_scope(&parsed.scope, parsed.profile_id, false)?;
+                let out = self.backend.pipeline_get(scope, profile_id).await?;
+                let summary = format!(
+                    "Loaded {} pipeline ({} steps, enabled={})",
+                    out.scope, out.step_count, out.enabled
+                );
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_pipeline_upsert_step" => {
+                let parsed: PipelineUpsertStepArgs = parse_args(args)?;
+                let (scope, profile_id) =
+                    normalize_pipeline_scope(&parsed.scope, parsed.profile_id, false)?;
+                let expected_revision = parsed
+                    .expected_revision
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let out = self
+                    .backend
+                    .pipeline_upsert_step(
+                        auth.clone(),
+                        scope,
+                        profile_id,
+                        parsed.step,
+                        parsed.position,
+                        expected_revision,
+                    )
+                    .await?;
+                let summary = out.summary.clone();
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_pipeline_remove_step" => {
+                let parsed: PipelineRemoveStepArgs = parse_args(args)?;
+                let (scope, profile_id) =
+                    normalize_pipeline_scope(&parsed.scope, parsed.profile_id, false)?;
+                let step_id = parsed.step_id.trim().to_owned();
+                if step_id.is_empty() {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "step_id must not be empty",
+                    ));
+                }
+                let expected_revision = parsed
+                    .expected_revision
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let out = self
+                    .backend
+                    .pipeline_remove_step(
+                        auth.clone(),
+                        scope,
+                        profile_id,
+                        step_id,
+                        expected_revision,
+                    )
+                    .await?;
+                let summary = out.summary.clone();
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_pipeline_reorder" => {
+                let parsed: PipelineReorderArgs = parse_args(args)?;
+                let (scope, profile_id) =
+                    normalize_pipeline_scope(&parsed.scope, parsed.profile_id, false)?;
+                let expected_revision = parsed
+                    .expected_revision
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let out = self
+                    .backend
+                    .pipeline_reorder(
+                        auth.clone(),
+                        scope,
+                        profile_id,
+                        parsed.step_ids,
+                        expected_revision,
+                    )
+                    .await?;
+                let summary = out.summary.clone();
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_pipeline_preview" => {
+                let parsed: PipelinePreviewArgs = parse_args(args)?;
+                let (scope, profile_id) =
+                    normalize_pipeline_scope(&parsed.scope, parsed.profile_id, true)?;
+                if parsed.pipeline_yaml.is_none() && parsed.steps.is_none() {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "verge_pipeline_preview requires either 'pipeline_yaml' or 'steps'",
+                    ));
+                }
+                if parsed.pipeline_yaml.is_some() && parsed.steps.is_some() {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "verge_pipeline_preview accepts either 'pipeline_yaml' or 'steps', not both",
+                    ));
+                }
+                let out = self
+                    .backend
+                    .pipeline_preview(scope, profile_id, parsed.pipeline_yaml, parsed.steps)
+                    .await?;
+                let summary = format!(
+                    "Previewed {} pipeline on {} ({} changed keys, mihomo_valid={})",
+                    out.scope,
+                    out.profile_name,
+                    out.changed_keys.len(),
+                    out.mihomo_valid
+                );
                 Ok((to_json_value(out)?, summary))
             }
             "verge_get_profile_detail" => {
@@ -2436,4 +2649,28 @@ fn redact_tap_rules(out: &mut McpTapRulesetOutput, options: TapGetRulesArgs) {
     } else {
         out.values.clear();
     }
+}
+
+fn normalize_pipeline_scope(
+    raw_scope: &str,
+    raw_profile_id: Option<String>,
+    allow_global_target_profile: bool,
+) -> Result<(String, Option<String>), AppError> {
+    let scope = raw_scope.trim().to_ascii_lowercase();
+    if !matches!(scope.as_str(), "global" | "profile") {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "scope must be 'global' or 'profile'",
+        ));
+    }
+    let profile_id = raw_profile_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if scope == "global" && !allow_global_target_profile && profile_id.is_some() {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "profile_id must be omitted when scope is 'global'",
+        ));
+    }
+    Ok((scope, profile_id))
 }

@@ -35,10 +35,11 @@ use crate::{
         McpLogsOutput, McpMergeApplyOutput, McpMergeKeyChange, McpMergePreviewOutput,
         McpMergedProfilePreviewOutput, McpNetworkScene, McpNetworkSceneAction,
         McpNetworkSceneMatcher, McpNetworkSceneStatus, McpNetworkSettingsSummary,
-        McpPreviewScriptOutput, McpProfileDetailOutput, McpProfileSummary, McpProfilesOutput,
-        McpProxiesOutput, McpProxyGroupSummary, McpProxyNodeSummary, McpProxyProtocolStatus,
-        McpRevertChangeOutput, McpRevertFailoverOutput, McpRuleItem, McpRulesOutput,
-        McpRulesSummaryOutput, McpRuntimeAuditSummary, McpScriptDiffSummary,
+        McpPipelineGetOutput, McpPipelineMutationOutput, McpPipelinePreviewOutput,
+        McpPipelineWarning, McpPreviewScriptOutput, McpProfileDetailOutput, McpProfileSummary,
+        McpProfilesOutput, McpProxiesOutput, McpProxyGroupSummary, McpProxyNodeSummary,
+        McpProxyProtocolStatus, McpRevertChangeOutput, McpRevertFailoverOutput, McpRuleItem,
+        McpRulesOutput, McpRulesSummaryOutput, McpRuntimeAuditSummary, McpScriptDiffSummary,
         McpSelectFastestProxyOutput, McpSelectProxyOutput, McpSetModeOutput, McpSetScriptOutput,
         McpStatusOutput, McpSwitchProfileOutput, McpSystemProxyOutput, McpSystemProxyServiceStatus,
         McpSystemProxySettingsSummary, McpSystemProxyStateSummary, McpTailRemoteTarget,
@@ -159,6 +160,43 @@ pub(super) enum DaemonMcpTask {
         auth: AuthContext,
         yaml: String,
         reply: oneshot::Sender<Result<McpMergeApplyOutput, AppError>>,
+    },
+    PipelineGet {
+        scope: String,
+        profile_id: Option<String>,
+        reply: oneshot::Sender<Result<McpPipelineGetOutput, AppError>>,
+    },
+    PipelineUpsertStep {
+        auth: AuthContext,
+        scope: String,
+        profile_id: Option<String>,
+        step: serde_json::Value,
+        position: Option<usize>,
+        expected_revision: Option<String>,
+        reply: oneshot::Sender<Result<McpPipelineMutationOutput, AppError>>,
+    },
+    PipelineRemoveStep {
+        auth: AuthContext,
+        scope: String,
+        profile_id: Option<String>,
+        step_id: String,
+        expected_revision: Option<String>,
+        reply: oneshot::Sender<Result<McpPipelineMutationOutput, AppError>>,
+    },
+    PipelineReorder {
+        auth: AuthContext,
+        scope: String,
+        profile_id: Option<String>,
+        step_ids: Vec<String>,
+        expected_revision: Option<String>,
+        reply: oneshot::Sender<Result<McpPipelineMutationOutput, AppError>>,
+    },
+    PipelinePreview {
+        scope: String,
+        profile_id: Option<String>,
+        pipeline_yaml: Option<String>,
+        steps: Option<Vec<serde_json::Value>>,
+        reply: oneshot::Sender<Result<McpPipelinePreviewOutput, AppError>>,
     },
     GetProfileDetail {
         profile_id: Option<String>,
@@ -595,6 +633,90 @@ impl McpBackend for DaemonMcpBackend {
 
     fn merge_apply(&self, auth: AuthContext, yaml: String) -> BoxFutureResult<McpMergeApplyOutput> {
         self.dispatch(|reply| DaemonMcpTask::MergeApply { auth, yaml, reply })
+    }
+
+    fn pipeline_get(
+        &self,
+        scope: String,
+        profile_id: Option<String>,
+    ) -> BoxFutureResult<McpPipelineGetOutput> {
+        self.dispatch(|reply| DaemonMcpTask::PipelineGet {
+            scope,
+            profile_id,
+            reply,
+        })
+    }
+
+    fn pipeline_upsert_step(
+        &self,
+        auth: AuthContext,
+        scope: String,
+        profile_id: Option<String>,
+        step: serde_json::Value,
+        position: Option<usize>,
+        expected_revision: Option<String>,
+    ) -> BoxFutureResult<McpPipelineMutationOutput> {
+        self.dispatch(|reply| DaemonMcpTask::PipelineUpsertStep {
+            auth,
+            scope,
+            profile_id,
+            step,
+            position,
+            expected_revision,
+            reply,
+        })
+    }
+
+    fn pipeline_remove_step(
+        &self,
+        auth: AuthContext,
+        scope: String,
+        profile_id: Option<String>,
+        step_id: String,
+        expected_revision: Option<String>,
+    ) -> BoxFutureResult<McpPipelineMutationOutput> {
+        self.dispatch(|reply| DaemonMcpTask::PipelineRemoveStep {
+            auth,
+            scope,
+            profile_id,
+            step_id,
+            expected_revision,
+            reply,
+        })
+    }
+
+    fn pipeline_reorder(
+        &self,
+        auth: AuthContext,
+        scope: String,
+        profile_id: Option<String>,
+        step_ids: Vec<String>,
+        expected_revision: Option<String>,
+    ) -> BoxFutureResult<McpPipelineMutationOutput> {
+        self.dispatch(|reply| DaemonMcpTask::PipelineReorder {
+            auth,
+            scope,
+            profile_id,
+            step_ids,
+            expected_revision,
+            reply,
+        })
+    }
+
+    fn pipeline_preview(
+        &self,
+        scope: String,
+        profile_id: Option<String>,
+        pipeline_yaml: Option<String>,
+        steps: Option<Vec<serde_json::Value>>,
+    ) -> BoxFutureResult<McpPipelinePreviewOutput> {
+        self.dispatch(|reply| DaemonMcpTask::PipelinePreview {
+            scope,
+            profile_id,
+            pipeline_yaml,
+            steps,
+            reply,
+        })
     }
 
     fn get_profile_detail(
@@ -1903,10 +2025,15 @@ pub(super) fn handle_task(
                     } else {
                         None
                     };
+                    let pipeline_disabled = profile_id
+                        .as_ref()
+                        .or_else(|| backend.profiles.selected())
+                        .is_some_and(|pid| !backend.profiles.profile_merge_enabled(pid));
                     return Ok(McpAddRuleOutput {
                         rule,
                         dry_run: true,
                         summary: res.summary,
+                        pipeline_disabled,
                         preview_profile_id: profile_id.map(|id| id.as_str().to_owned()),
                         preview_diff,
                     });
@@ -1925,9 +2052,16 @@ pub(super) fn handle_task(
                     backend,
                     AppCommand::PinConnectionRule { request },
                 )?;
-                let applied_rule = match res.output {
-                    AppCommandOutput::PinnedRule { rule, .. } => rule,
-                    _ => built_rule,
+                let (applied_rule, pipeline_enabled) = match res.output {
+                    AppCommandOutput::PinnedRule { rule, enabled, .. } => (
+                        rule,
+                        enabled
+                            .unwrap_or_else(|| backend.profiles.profile_merge_enabled(&selected)),
+                    ),
+                    _ => (
+                        built_rule,
+                        backend.profiles.profile_merge_enabled(&selected),
+                    ),
                 };
                 let after_fingerprint =
                     compute_profile_merge_config_fingerprint(backend, &selected)?;
@@ -1947,6 +2081,7 @@ pub(super) fn handle_task(
                     rule: applied_rule,
                     dry_run: false,
                     summary: res.summary,
+                    pipeline_disabled: !pipeline_enabled,
                     preview_profile_id: None,
                     preview_diff: None,
                 })
@@ -1956,19 +2091,36 @@ pub(super) fn handle_task(
         DaemonMcpTask::MergeApply { auth, yaml, reply } => {
             let result = (|| {
                 backend.mcp.shared_state().revalidate_write(&auth)?;
-                let parsed = crate::config::parse_merge_yaml(&yaml)?;
-                backend.profiles.validate_agent_merge_update(&yaml)?;
+                let mut parsed = crate::config::parse_merge_yaml(&yaml)?;
+                let has_placeholder = yaml.contains("[REDACTED]")
+                    || yaml.contains("[REDACTED_URL]")
+                    || yaml.contains("[REDACTED_SECRET]")
+                    || yaml.contains("[REDACTED TAILSCALE CREDENTIAL]");
+                let effective_yaml = if has_placeholder {
+                    let current_draft = backend.profiles.global_pipeline_draft().clone();
+                    crate::config::pipeline::restore_and_validate_pipeline_for_agent(
+                        &current_draft,
+                        &mut parsed,
+                    )?;
+                    crate::config::pipeline::serialize_pipeline_yaml(&parsed)?
+                } else {
+                    yaml
+                };
+                backend
+                    .profiles
+                    .validate_agent_merge_update(&effective_yaml)?;
                 backend.mcp.shared_state().revalidate_write(&auth)?;
                 let previous_merge_yaml = backend.profiles.merge_yaml()?;
                 let previous_merge_enabled_override =
                     backend.profiles.global_merge_enabled_override();
                 let next_enabled_override =
-                    if !parsed.rules.is_empty() && !backend.profiles.global_merge_enabled() {
+                    if !parsed.steps.is_empty() && !backend.profiles.global_merge_enabled() {
                         Some(true)
                     } else {
                         previous_merge_enabled_override
                     };
-                let res = backend.execute_mcp_merge_write(&yaml, next_enabled_override)?;
+                let res =
+                    backend.execute_mcp_merge_write(&effective_yaml, next_enabled_override)?;
                 let after_fingerprint = compute_merge_config_fingerprint(backend)?;
                 backend.mcp.shared_state().push_undo_snapshot(
                     "merge_config",
@@ -1985,6 +2137,86 @@ pub(super) fn handle_task(
                     summary: res.summary,
                 })
             })();
+            let _ = reply.send(result);
+        }
+        DaemonMcpTask::PipelineGet {
+            scope,
+            profile_id,
+            reply,
+        } => {
+            let result = handle_pipeline_get(backend, &scope, profile_id.as_deref());
+            let _ = reply.send(result);
+        }
+        DaemonMcpTask::PipelineUpsertStep {
+            auth,
+            scope,
+            profile_id,
+            step,
+            position,
+            expected_revision,
+            reply,
+        } => {
+            let result = handle_pipeline_upsert_step(
+                backend,
+                &auth,
+                &scope,
+                profile_id.as_deref(),
+                step,
+                position,
+                expected_revision.as_deref(),
+            );
+            let _ = reply.send(result);
+        }
+        DaemonMcpTask::PipelineRemoveStep {
+            auth,
+            scope,
+            profile_id,
+            step_id,
+            expected_revision,
+            reply,
+        } => {
+            let result = handle_pipeline_remove_step(
+                backend,
+                &auth,
+                &scope,
+                profile_id.as_deref(),
+                &step_id,
+                expected_revision.as_deref(),
+            );
+            let _ = reply.send(result);
+        }
+        DaemonMcpTask::PipelineReorder {
+            auth,
+            scope,
+            profile_id,
+            step_ids,
+            expected_revision,
+            reply,
+        } => {
+            let result = handle_pipeline_reorder(
+                backend,
+                &auth,
+                &scope,
+                profile_id.as_deref(),
+                &step_ids,
+                expected_revision.as_deref(),
+            );
+            let _ = reply.send(result);
+        }
+        DaemonMcpTask::PipelinePreview {
+            scope,
+            profile_id,
+            pipeline_yaml,
+            steps,
+            reply,
+        } => {
+            let result = handle_pipeline_preview(
+                backend,
+                &scope,
+                profile_id.as_deref(),
+                pipeline_yaml.as_deref(),
+                steps,
+            );
             let _ = reply.send(result);
         }
         DaemonMcpTask::GetProfileDetail {
@@ -2045,7 +2277,7 @@ pub(super) fn handle_task(
             let result = (|| {
                 let raw_merge = backend.profiles.merge_yaml()?;
                 let global_merge_enabled = backend.profiles.global_merge_enabled();
-                let merge_rule_count = backend.profiles.merge().rules.len();
+                let merge_rule_count = backend.profiles.merge().steps.len();
                 let sensitive = backend.sensitive_values();
                 let sensitive_refs: Vec<&str> = sensitive
                     .iter()
@@ -2407,6 +2639,11 @@ pub(super) fn handle_task(
                 let profile =
                     resolve_profile_target(backend, Some(profile_id.as_str()), None, false)?;
                 let previous_script = backend.profiles.script(Some(&profile.id))?;
+                let previous_script_state =
+                    backend.profiles.load_script_state(Some(&profile.id))?;
+                let previous_script_enabled = backend.profiles.script_enabled(Some(&profile.id))?;
+                let previous_script_enabled_override =
+                    backend.profiles.script_enabled_override(Some(&profile.id));
                 let validated = backend.profiles.validate_agent_script_write(
                     Some(&profile.id),
                     &script,
@@ -2439,6 +2676,7 @@ pub(super) fn handle_task(
                         previous_script.draft.clone()
                     },
                     active: enabled.then(|| script.clone()),
+                    ..Default::default()
                 };
                 backend.apply_profile_script_atomically(Some(&profile.id), next_script)?;
                 let reloaded =
@@ -2460,7 +2698,10 @@ pub(super) fn handle_task(
                     McpUndoPayload::ProfileScript {
                         scope: Some(profile.id.clone()),
                         target_name: profile.name.clone(),
-                        previous_script,
+                        previous_published: previous_script_state.published,
+                        previous_draft: previous_script_state.draft,
+                        previous_enabled: previous_script_enabled,
+                        previous_enabled_override: previous_script_enabled_override,
                     },
                 );
                 Ok(McpSetScriptOutput {
@@ -2501,6 +2742,10 @@ pub(super) fn handle_task(
                     ));
                 }
                 let previous_script = backend.profiles.script(None)?;
+                let previous_script_state = backend.profiles.load_script_state(None)?;
+                let previous_script_enabled = backend.profiles.script_enabled(None)?;
+                let previous_script_enabled_override =
+                    backend.profiles.script_enabled_override(None);
                 let validated = backend
                     .profiles
                     .validate_agent_script_write(None, &script, enabled)?;
@@ -2536,6 +2781,7 @@ pub(super) fn handle_task(
                         previous_script.draft.clone()
                     },
                     active: enabled.then(|| script.clone()),
+                    ..Default::default()
                 };
                 backend.apply_profile_script_atomically(None, next_script)?;
                 let reloaded = backend.engine.is_some() && backend.profiles.selected().is_some();
@@ -2555,7 +2801,10 @@ pub(super) fn handle_task(
                     McpUndoPayload::ProfileScript {
                         scope: None,
                         target_name: "global".into(),
-                        previous_script,
+                        previous_published: previous_script_state.published,
+                        previous_draft: previous_script_state.draft,
+                        previous_enabled: previous_script_enabled,
+                        previous_enabled_override: previous_script_enabled_override,
                     },
                 );
                 Ok(McpSetScriptOutput {
@@ -4761,9 +5010,22 @@ fn handle_revert_last_change(
         McpUndoPayload::ProfileScript {
             scope,
             target_name,
-            previous_script,
+            previous_published,
+            previous_draft,
+            previous_enabled,
+            previous_enabled_override,
         } => {
-            backend.apply_profile_script_atomically(scope.as_ref(), previous_script.clone())?;
+            let effective_override =
+                match (*previous_enabled_override, previous_published.is_some()) {
+                    (None, true) if !*previous_enabled => Some(false),
+                    (other, _) => other,
+                };
+            backend.restore_profile_script_state_atomically(
+                scope.as_ref(),
+                previous_published.clone(),
+                previous_draft.clone(),
+                effective_override,
+            )?;
             if scope.is_some() {
                 format!("Reverted script for profile '{target_name}'")
             } else {
@@ -4789,8 +5051,11 @@ fn handle_revert_last_change(
             previous_merge_enabled_override,
         } => {
             backend
+                .profiles
+                .validate_agent_merge_update(previous_merge_yaml)?;
+            backend
                 .execute_mcp_merge_write(previous_merge_yaml, *previous_merge_enabled_override)?;
-            "Reverted global merge configuration".into()
+            "Reverted global pipeline configuration".into()
         }
         McpUndoPayload::ProfileMergeConfig {
             profile_id,
@@ -5039,10 +5304,18 @@ fn compute_profile_script_fingerprint(
         }
         None => None,
     };
-    let script = backend.profiles.script(scope)?;
+    let state = backend.profiles.load_script_state(scope)?;
+    let enabled = backend.profiles.script_enabled(scope)?;
+    let enabled_override = backend.profiles.script_enabled_override(scope);
     sha256_json(
-        "profile_script:v1",
-        &(scope_meta, &script.active, &script.draft),
+        "profile_script:v2",
+        &(
+            scope_meta,
+            &state.published,
+            &state.draft,
+            enabled,
+            enabled_override,
+        ),
     )
     .map(Some)
 }
@@ -7762,3 +8035,524 @@ async fn wait_tap_events(
 
 #[cfg(test)]
 mod diagnosis_tests;
+
+fn parse_mcp_pipeline_step(
+    raw: serde_json::Value,
+) -> Result<crate::config::pipeline::PipelineStep, AppError> {
+    let Some(map) = raw.as_object() else {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            "pipeline step must be a JSON object with keys: id, name, enabled, [on-missing], op, with",
+        ));
+    };
+    const ALLOWED_STEP_KEYS: [&str; 6] = ["id", "name", "enabled", "on-missing", "op", "with"];
+    for key in map.keys() {
+        if !ALLOWED_STEP_KEYS.contains(&key.as_str()) {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                format!("unknown pipeline step field '{key}'"),
+            ));
+        }
+    }
+    let step: crate::config::pipeline::PipelineStep =
+        serde_json::from_value(raw).map_err(|err| {
+            AppError::new(
+                ErrorCode::ValidationFailed,
+                format!("invalid pipeline step: {err}"),
+            )
+        })?;
+    step.op.validate()?;
+    Ok(step)
+}
+
+fn scrub_json_sensitive(value: &mut serde_json::Value, secret: &str, sensitive_refs: &[&str]) {
+    match value {
+        serde_json::Value::String(text) => {
+            *text = crate::application::redact_sensitive_text(text, secret, sensitive_refs)
+                .into_owned();
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                scrub_json_sensitive(item, secret, sensitive_refs);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for val in map.values_mut() {
+                scrub_json_sensitive(val, secret, sensitive_refs);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redacted_pipeline_views(
+    backend: &Backend,
+    cfg: &crate::config::pipeline::PipelineConfig,
+) -> Result<(serde_json::Value, String), AppError> {
+    let sensitive = backend.sensitive_values();
+    let sensitive_refs: Vec<&str> = sensitive
+        .iter()
+        .filter(|v| !v.is_empty())
+        .map(String::as_str)
+        .collect();
+    let mut pipeline_json = crate::config::pipeline::redact_pipeline_for_mcp(cfg);
+    scrub_json_sensitive(&mut pipeline_json, &backend.config.secret, &sensitive_refs);
+    let redacted_cfg = crate::config::pipeline::redact_pipeline_config_for_mcp(cfg);
+    let rendered = serde_yaml::to_string(&redacted_cfg)
+        .map_err(|err| AppError::new(ErrorCode::StorageFailed, err.to_string()))?;
+    let pipeline_yaml = crate::application::redact_sensitive_text(
+        &rendered,
+        &backend.config.secret,
+        &sensitive_refs,
+    )
+    .into_owned();
+    Ok((pipeline_json, pipeline_yaml))
+}
+
+fn check_pipeline_expected_revision(expected: Option<&str>, actual: &str) -> Result<(), AppError> {
+    if let Some(expected_rev) = expected
+        && expected_rev != actual
+    {
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            format!(
+                "pipeline revision mismatch (expected '{expected_rev}', current '{actual}'); call verge_pipeline_get to reload the latest revision before retrying"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_pipeline_scope(
+    backend: &Backend,
+    scope: &str,
+    profile_id: Option<&str>,
+) -> Result<(String, Option<Profile>), AppError> {
+    let normalized = scope.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "global" => {
+            if profile_id.is_some_and(|s| !s.trim().is_empty()) {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "profile_id must be omitted when scope is 'global'",
+                ));
+            }
+            Ok(("global".to_owned(), None))
+        }
+        "profile" => {
+            let profile = resolve_profile_target(backend, profile_id, None, true)?;
+            Ok(("profile".to_owned(), Some(profile)))
+        }
+        _ => Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "scope must be 'global' or 'profile'",
+        )),
+    }
+}
+
+fn handle_pipeline_get(
+    backend: &Backend,
+    scope: &str,
+    profile_id: Option<&str>,
+) -> Result<McpPipelineGetOutput, AppError> {
+    let (scope, profile) = resolve_pipeline_scope(backend, scope, profile_id)?;
+    match profile {
+        None => {
+            let draft = backend.profiles.global_pipeline_draft().clone();
+            let revision = backend.profiles.global_pipeline_revision();
+            let enabled = backend.profiles.global_merge_enabled();
+            let enabled_override = backend.profiles.global_merge_enabled_override();
+            let step_count = draft.steps.len();
+            let (pipeline, pipeline_yaml) = redacted_pipeline_views(backend, &draft)?;
+            Ok(McpPipelineGetOutput {
+                scope,
+                profile_id: None,
+                profile_name: None,
+                revision,
+                enabled,
+                enabled_override,
+                step_count,
+                pipeline,
+                pipeline_yaml,
+            })
+        }
+        Some(profile) => {
+            let draft = backend.profiles.profile_merge_draft(&profile.id);
+            let revision = backend.profiles.profile_pipeline_revision(&profile.id)?;
+            let enabled = backend.profiles.profile_merge_enabled(&profile.id);
+            let enabled_override = backend.profiles.profile_merge_enabled_override(&profile.id);
+            let step_count = draft.steps.len();
+            let (pipeline, pipeline_yaml) = redacted_pipeline_views(backend, &draft)?;
+            Ok(McpPipelineGetOutput {
+                scope,
+                profile_id: Some(profile.id.as_str().to_owned()),
+                profile_name: Some(profile.name),
+                revision,
+                enabled,
+                enabled_override,
+                step_count,
+                pipeline,
+                pipeline_yaml,
+            })
+        }
+    }
+}
+
+struct PipelineMutationMeta<'a> {
+    scope: String,
+    profile: Option<Profile>,
+    action: &'a str,
+    step_id: Option<String>,
+    undo_summary: String,
+}
+
+fn commit_agent_pipeline_mutation(
+    backend: &mut Backend,
+    auth: &AuthContext,
+    meta: PipelineMutationMeta<'_>,
+    next_cfg: crate::config::pipeline::PipelineConfig,
+) -> Result<McpPipelineMutationOutput, AppError> {
+    let PipelineMutationMeta {
+        scope,
+        profile,
+        action,
+        step_id,
+        undo_summary,
+    } = meta;
+    let next_yaml = crate::config::pipeline::serialize_pipeline_yaml(&next_cfg)?;
+    match profile {
+        None => {
+            backend.profiles.validate_agent_global_pipeline_config(
+                &next_cfg,
+                &format!("agent pipeline {action}"),
+            )?;
+            backend.mcp.shared_state().revalidate_write(auth)?;
+            let previous_merge_yaml = backend.profiles.merge_yaml()?;
+            let previous_merge_enabled_override = backend.profiles.global_merge_enabled_override();
+            let res =
+                backend.execute_mcp_merge_write(&next_yaml, previous_merge_enabled_override)?;
+            let after_fingerprint = compute_merge_config_fingerprint(backend)?;
+            let undo_snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
+                "pipeline_config",
+                "global",
+                undo_summary,
+                after_fingerprint,
+                McpUndoPayload::MergeConfig {
+                    previous_merge_yaml,
+                    previous_merge_enabled_override,
+                },
+            );
+            let saved = backend.profiles.global_pipeline_draft().clone();
+            let revision = backend.profiles.global_pipeline_revision();
+            let enabled = backend.profiles.global_merge_enabled();
+            let step_count = saved.steps.len();
+            let (pipeline, _) = redacted_pipeline_views(backend, &saved)?;
+            Ok(McpPipelineMutationOutput {
+                scope,
+                profile_id: None,
+                applied: true,
+                action: action.to_owned(),
+                step_id,
+                revision,
+                enabled,
+                step_count,
+                pipeline,
+                undo_snapshot_id,
+                summary: res.summary,
+            })
+        }
+        Some(profile) => {
+            backend.profiles.validate_agent_profile_pipeline_config(
+                &profile.id,
+                &next_cfg,
+                &format!("agent pipeline {action}"),
+            )?;
+            backend.mcp.shared_state().revalidate_write(auth)?;
+            let previous_merge_yaml = backend.profiles.profile_merge_yaml(&profile.id)?;
+            let previous_merge_enabled_override =
+                backend.profiles.profile_merge_enabled_override(&profile.id);
+            let res = backend.execute_mcp_profile_merge_write(
+                &profile.id,
+                &next_yaml,
+                previous_merge_enabled_override,
+            )?;
+            let after_fingerprint = compute_profile_merge_config_fingerprint(backend, &profile.id)?;
+            let pid_str = profile.id.as_str().to_owned();
+            let undo_snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
+                "profile_pipeline_config",
+                pid_str.clone(),
+                undo_summary,
+                after_fingerprint,
+                McpUndoPayload::ProfileMergeConfig {
+                    profile_id: profile.id.clone(),
+                    previous_merge_yaml,
+                    previous_merge_enabled_override,
+                },
+            );
+            let saved = backend.profiles.profile_merge_draft(&profile.id);
+            let revision = backend.profiles.profile_pipeline_revision(&profile.id)?;
+            let enabled = backend.profiles.profile_merge_enabled(&profile.id);
+            let step_count = saved.steps.len();
+            let (pipeline, _) = redacted_pipeline_views(backend, &saved)?;
+            Ok(McpPipelineMutationOutput {
+                scope,
+                profile_id: Some(pid_str),
+                applied: true,
+                action: action.to_owned(),
+                step_id,
+                revision,
+                enabled,
+                step_count,
+                pipeline,
+                undo_snapshot_id,
+                summary: res.summary,
+            })
+        }
+    }
+}
+
+fn handle_pipeline_upsert_step(
+    backend: &mut Backend,
+    auth: &AuthContext,
+    scope: &str,
+    profile_id: Option<&str>,
+    raw_step: serde_json::Value,
+    position: Option<usize>,
+    expected_revision: Option<&str>,
+) -> Result<McpPipelineMutationOutput, AppError> {
+    backend.mcp.shared_state().revalidate_write(auth)?;
+    let (scope, profile) = resolve_pipeline_scope(backend, scope, profile_id)?;
+    let (current_draft, current_revision) = match &profile {
+        None => (
+            backend.profiles.global_pipeline_draft().clone(),
+            backend.profiles.global_pipeline_revision(),
+        ),
+        Some(p) => (
+            backend.profiles.profile_merge_draft(&p.id),
+            backend.profiles.profile_pipeline_revision(&p.id)?,
+        ),
+    };
+    check_pipeline_expected_revision(expected_revision, &current_revision)?;
+    let step = parse_mcp_pipeline_step(raw_step)?;
+    let step_id = step.id.clone();
+    let mut next_cfg = current_draft.clone();
+    let inserted = crate::config::pipeline::upsert_pipeline_step(&mut next_cfg, step, position)?;
+    crate::config::pipeline::restore_and_validate_pipeline_for_agent(
+        &current_draft,
+        &mut next_cfg,
+    )?;
+    let action = if inserted { "inserted" } else { "updated" };
+    let undo_summary = format!("Pipeline {action} step '{step_id}'");
+    commit_agent_pipeline_mutation(
+        backend,
+        auth,
+        PipelineMutationMeta {
+            scope,
+            profile,
+            action,
+            step_id: Some(step_id),
+            undo_summary,
+        },
+        next_cfg,
+    )
+}
+
+fn handle_pipeline_remove_step(
+    backend: &mut Backend,
+    auth: &AuthContext,
+    scope: &str,
+    profile_id: Option<&str>,
+    step_id: &str,
+    expected_revision: Option<&str>,
+) -> Result<McpPipelineMutationOutput, AppError> {
+    backend.mcp.shared_state().revalidate_write(auth)?;
+    let (scope, profile) = resolve_pipeline_scope(backend, scope, profile_id)?;
+    let (current_draft, current_revision) = match &profile {
+        None => (
+            backend.profiles.global_pipeline_draft().clone(),
+            backend.profiles.global_pipeline_revision(),
+        ),
+        Some(p) => (
+            backend.profiles.profile_merge_draft(&p.id),
+            backend.profiles.profile_pipeline_revision(&p.id)?,
+        ),
+    };
+    check_pipeline_expected_revision(expected_revision, &current_revision)?;
+    let mut next_cfg = current_draft.clone();
+    let removed = crate::config::pipeline::remove_pipeline_step(&mut next_cfg, step_id)?;
+    if !removed {
+        return Err(AppError::new(
+            ErrorCode::NotFound,
+            format!("pipeline step '{step_id}' not found"),
+        ));
+    }
+    crate::config::pipeline::validate_agent_pipeline_update(&current_draft, &next_cfg)?;
+    let undo_summary = format!("Pipeline removed step '{step_id}'");
+    commit_agent_pipeline_mutation(
+        backend,
+        auth,
+        PipelineMutationMeta {
+            scope,
+            profile,
+            action: "removed",
+            step_id: Some(step_id.to_owned()),
+            undo_summary,
+        },
+        next_cfg,
+    )
+}
+
+fn handle_pipeline_reorder(
+    backend: &mut Backend,
+    auth: &AuthContext,
+    scope: &str,
+    profile_id: Option<&str>,
+    step_ids: &[String],
+    expected_revision: Option<&str>,
+) -> Result<McpPipelineMutationOutput, AppError> {
+    backend.mcp.shared_state().revalidate_write(auth)?;
+    let (scope, profile) = resolve_pipeline_scope(backend, scope, profile_id)?;
+    let (current_draft, current_revision) = match &profile {
+        None => (
+            backend.profiles.global_pipeline_draft().clone(),
+            backend.profiles.global_pipeline_revision(),
+        ),
+        Some(p) => (
+            backend.profiles.profile_merge_draft(&p.id),
+            backend.profiles.profile_pipeline_revision(&p.id)?,
+        ),
+    };
+    check_pipeline_expected_revision(expected_revision, &current_revision)?;
+    let mut next_cfg = current_draft.clone();
+    crate::config::pipeline::reorder_pipeline_steps(&mut next_cfg, step_ids)?;
+    crate::config::pipeline::validate_agent_pipeline_update(&current_draft, &next_cfg)?;
+    let undo_summary = format!("Pipeline reordered {} steps", step_ids.len());
+    commit_agent_pipeline_mutation(
+        backend,
+        auth,
+        PipelineMutationMeta {
+            scope,
+            profile,
+            action: "reordered",
+            step_id: None,
+            undo_summary,
+        },
+        next_cfg,
+    )
+}
+
+fn handle_pipeline_preview(
+    backend: &Backend,
+    scope: &str,
+    profile_id: Option<&str>,
+    pipeline_yaml: Option<&str>,
+    raw_steps: Option<Vec<serde_json::Value>>,
+) -> Result<McpPipelinePreviewOutput, AppError> {
+    let normalized = scope.trim().to_ascii_lowercase();
+    if !matches!(normalized.as_str(), "global" | "profile") {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "scope must be 'global' or 'profile'",
+        ));
+    }
+    let target = if normalized == "profile" {
+        resolve_profile_target(backend, profile_id, None, true)?
+    } else {
+        resolve_global_script_preview_profile(backend, profile_id)?
+    };
+    let (scope_id, current_draft, revision) = if normalized == "profile" {
+        (
+            Some(&target.id),
+            backend.profiles.profile_merge_draft(&target.id),
+            backend.profiles.profile_pipeline_revision(&target.id)?,
+        )
+    } else {
+        (
+            None,
+            backend.profiles.global_pipeline_draft().clone(),
+            backend.profiles.global_pipeline_revision(),
+        )
+    };
+    let mut candidate = match (pipeline_yaml, raw_steps) {
+        (Some(yaml), None) => crate::config::parse_merge_yaml(yaml)?,
+        (None, Some(items)) => {
+            let mut steps = Vec::with_capacity(items.len());
+            for item in items {
+                steps.push(parse_mcp_pipeline_step(item)?);
+            }
+            let cfg = crate::config::pipeline::PipelineConfig {
+                version: crate::config::pipeline::PIPELINE_SCHEMA_VERSION,
+                steps,
+            };
+            cfg.validate()?;
+            cfg
+        }
+        _ => {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "verge_pipeline_preview requires exactly one of 'pipeline_yaml' or 'steps'",
+            ));
+        }
+    };
+    crate::config::pipeline::restore_pipeline_placeholders(&current_draft, &mut candidate)?;
+    let sensitive = backend.sensitive_values();
+    let sensitive_refs: Vec<&str> = sensitive
+        .iter()
+        .filter(|v| !v.is_empty())
+        .map(String::as_str)
+        .collect();
+    let (diff, effective_value, raw_warnings) = backend
+        .profiles
+        .preview_pipeline_diff_ephemeral(
+            scope_id,
+            &target.id,
+            &candidate,
+            &backend.config.secret,
+            &sensitive_refs,
+        )
+        .map_err(|err| AppError::new(err.code, backend.redact_log_text(&err.message)))?;
+    let has_enabled_js = candidate
+        .steps
+        .iter()
+        .any(|step| step.enabled && matches!(step.op, crate::config::pipeline::PipelineOp::Js(_)));
+    let mihomo_candidate = if has_enabled_js {
+        crate::config::sanitize_redacted_value_for_mihomo_check(&effective_value)
+    } else {
+        effective_value
+    };
+    let (mihomo_valid, mihomo_validation_error) =
+        match backend.validate_compiled_offline(&mihomo_candidate) {
+            Ok(()) => (true, None),
+            Err(err) => (false, Some(backend.redact_log_text(&err.message))),
+        };
+    let (pipeline, _) = redacted_pipeline_views(backend, &candidate)?;
+    let warnings = raw_warnings
+        .into_iter()
+        .map(|w| McpPipelineWarning {
+            step_id: w.step_id,
+            message: backend.redact_log_text(&w.message),
+        })
+        .collect();
+    Ok(McpPipelinePreviewOutput {
+        scope: normalized,
+        profile_id: target.id.as_str().to_owned(),
+        profile_name: target.name,
+        revision,
+        mihomo_valid,
+        mihomo_validation_error,
+        changed_keys: diff.changed_keys,
+        changes: diff
+            .changes
+            .into_iter()
+            .map(|item| McpMergeKeyChange {
+                key: item.key,
+                change_kind: item.change_kind,
+                before: item.before,
+                after: item.after,
+            })
+            .collect(),
+        warnings,
+        pipeline,
+        note: diff.note,
+    })
+}
