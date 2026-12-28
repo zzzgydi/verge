@@ -35,11 +35,13 @@ use crate::{
         McpLogsOutput, McpMergeApplyOutput, McpMergeKeyChange, McpMergePreviewOutput,
         McpMergedProfilePreviewOutput, McpNetworkScene, McpNetworkSceneAction,
         McpNetworkSceneMatcher, McpNetworkSceneStatus, McpNetworkSettingsSummary,
-        McpPipelineGetOutput, McpPipelineMutationOutput, McpPipelinePreviewOutput,
-        McpPipelineWarning, McpPreviewScriptOutput, McpProfileDetailOutput, McpProfileSummary,
-        McpProfilesOutput, McpProxiesOutput, McpProxyGroupSummary, McpProxyNodeSummary,
-        McpProxyProtocolStatus, McpRevertChangeOutput, McpRevertFailoverOutput, McpRuleItem,
-        McpRulesOutput, McpRulesSummaryOutput, McpRuntimeAuditSummary, McpScriptDiffSummary,
+        McpNodeDeleteOutput, McpNodePoolEntry, McpNodeReference, McpNodeSetHiddenOutput,
+        McpNodeUpsertInput, McpNodeUpsertOutput, McpNodesListOutput, McpPipelineGetOutput,
+        McpPipelineMutationOutput, McpPipelinePreviewOutput, McpPipelineWarning,
+        McpPreviewScriptOutput, McpProfileDetailOutput, McpProfileSummary, McpProfilesOutput,
+        McpProxiesOutput, McpProxyGroupSummary, McpProxyNodeSummary, McpProxyProtocolStatus,
+        McpRevertChangeOutput, McpRevertFailoverOutput, McpRuleItem, McpRulesOutput,
+        McpRulesSummaryOutput, McpRuntimeAuditSummary, McpScriptDiffSummary,
         McpSelectFastestProxyOutput, McpSelectProxyOutput, McpSetModeOutput, McpSetScriptOutput,
         McpStatusOutput, McpSwitchProfileOutput, McpSystemProxyOutput, McpSystemProxyServiceStatus,
         McpSystemProxySettingsSummary, McpSystemProxyStateSummary, McpTailRemoteTarget,
@@ -197,6 +199,32 @@ pub(super) enum DaemonMcpTask {
         pipeline_yaml: Option<String>,
         steps: Option<Vec<serde_json::Value>>,
         reply: oneshot::Sender<Result<McpPipelinePreviewOutput, AppError>>,
+    },
+    NodesList {
+        source: String,
+        profile_id: Option<String>,
+        include_hidden: bool,
+        reply: oneshot::Sender<Result<McpNodesListOutput, AppError>>,
+    },
+    NodeUpsert {
+        auth: AuthContext,
+        input: McpNodeUpsertInput,
+        reply: oneshot::Sender<Result<McpNodeUpsertOutput, AppError>>,
+    },
+    NodeSetHidden {
+        auth: AuthContext,
+        node_id: Option<String>,
+        node_ref: Option<String>,
+        hidden: bool,
+        expected_revision: Option<u64>,
+        reply: oneshot::Sender<Result<McpNodeSetHiddenOutput, AppError>>,
+    },
+    NodeDelete {
+        auth: AuthContext,
+        node_id: String,
+        expected_revision: Option<u64>,
+        confirmed: bool,
+        reply: oneshot::Sender<Result<McpNodeDeleteOutput, AppError>>,
     },
     GetProfileDetail {
         profile_id: Option<String>,
@@ -715,6 +743,62 @@ impl McpBackend for DaemonMcpBackend {
             profile_id,
             pipeline_yaml,
             steps,
+            reply,
+        })
+    }
+
+    fn nodes_list(
+        &self,
+        source: String,
+        profile_id: Option<String>,
+        include_hidden: bool,
+    ) -> BoxFutureResult<McpNodesListOutput> {
+        self.dispatch(|reply| DaemonMcpTask::NodesList {
+            source,
+            profile_id,
+            include_hidden,
+            reply,
+        })
+    }
+
+    fn node_upsert(
+        &self,
+        auth: AuthContext,
+        input: McpNodeUpsertInput,
+    ) -> BoxFutureResult<McpNodeUpsertOutput> {
+        self.dispatch(|reply| DaemonMcpTask::NodeUpsert { auth, input, reply })
+    }
+
+    fn node_set_hidden(
+        &self,
+        auth: AuthContext,
+        node_id: Option<String>,
+        node_ref: Option<String>,
+        hidden: bool,
+        expected_revision: Option<u64>,
+    ) -> BoxFutureResult<McpNodeSetHiddenOutput> {
+        self.dispatch(|reply| DaemonMcpTask::NodeSetHidden {
+            auth,
+            node_id,
+            node_ref,
+            hidden,
+            expected_revision,
+            reply,
+        })
+    }
+
+    fn node_delete(
+        &self,
+        auth: AuthContext,
+        node_id: String,
+        expected_revision: Option<u64>,
+        confirmed: bool,
+    ) -> BoxFutureResult<McpNodeDeleteOutput> {
+        self.dispatch(|reply| DaemonMcpTask::NodeDelete {
+            auth,
+            node_id,
+            expected_revision,
+            confirmed,
             reply,
         })
     }
@@ -2217,6 +2301,56 @@ pub(super) fn handle_task(
                 pipeline_yaml.as_deref(),
                 steps,
             );
+            let _ = reply.send(result);
+        }
+        DaemonMcpTask::NodesList {
+            source,
+            profile_id,
+            include_hidden,
+            reply,
+        } => {
+            let result = handle_nodes_list(backend, &source, profile_id.as_deref(), include_hidden);
+            let _ = reply.send(result);
+        }
+        DaemonMcpTask::NodeUpsert { auth, input, reply } => {
+            let result = handle_node_upsert(backend, &auth, input);
+            if result.is_ok() {
+                tray_state.invalidate();
+                broadcast_profiles_list(backend, server);
+            }
+            let _ = reply.send(result);
+        }
+        DaemonMcpTask::NodeSetHidden {
+            auth,
+            node_id,
+            node_ref,
+            hidden,
+            expected_revision,
+            reply,
+        } => {
+            let result = handle_node_set_hidden(
+                backend,
+                &auth,
+                node_id.as_deref(),
+                node_ref.as_deref(),
+                hidden,
+                expected_revision,
+            );
+            let _ = reply.send(result);
+        }
+        DaemonMcpTask::NodeDelete {
+            auth,
+            node_id,
+            expected_revision,
+            confirmed,
+            reply,
+        } => {
+            let result = handle_node_delete(backend, &auth, &node_id, expected_revision, confirmed);
+            if let Ok(ref out) = result
+                && out.deleted
+            {
+                tray_state.invalidate();
+            }
             let _ = reply.send(result);
         }
         DaemonMcpTask::GetProfileDetail {
@@ -4297,6 +4431,13 @@ pub(super) fn handle_commit(
                 backend
                     .profiles
                     .validate_agent_profile_yaml_update(&profile_id, &yaml)?;
+                let changes_runtime =
+                    backend.profiles.selected() == Some(&profile_id) && backend.engine.is_some();
+                let previous_selections = if changes_runtime {
+                    backend.snapshot_select_group_selections()
+                } else {
+                    std::collections::BTreeMap::new()
+                };
                 let res = execute_profile_write_via_pipeline(
                     backend,
                     AppCommand::UpdateProfileYaml {
@@ -4304,6 +4445,10 @@ pub(super) fn handle_commit(
                         yaml,
                     },
                 )?;
+                if changes_runtime {
+                    backend
+                        .apply_subscription_refresh_reselections(&profile_id, &previous_selections);
+                }
                 tray_state.invalidate();
                 let updated_at = backend
                     .profiles
@@ -5152,6 +5297,20 @@ fn handle_revert_last_change(
                 "MitM ruleset revert must run asynchronously via verge-tapd",
             ));
         }
+        McpUndoPayload::NodePool {
+            previous_nodes,
+            previous_hidden_refs,
+        } => {
+            let (revision, reloaded) = backend
+                .restore_nodes_and_reload(previous_nodes.clone(), previous_hidden_refs.clone())?;
+            if reloaded {
+                format!(
+                    "Reverted manual node pool to previous snapshot (revision {revision}, Mihomo reloaded)"
+                )
+            } else {
+                format!("Reverted manual node pool to previous snapshot (revision {revision})")
+            }
+        }
     };
 
     let remaining_snapshots = backend.mcp.shared_state().remove_undo_snapshot(&entry.id);
@@ -5455,6 +5614,7 @@ fn compute_current_undo_target_fingerprint(
             compute_tap_capture_config_fingerprint(backend).map(Some)
         }
         McpUndoPayload::TapRuleset { .. } => Ok(None),
+        McpUndoPayload::NodePool { .. } => Ok(Some(compute_node_pool_fingerprint(backend))),
     }
 }
 
@@ -8554,5 +8714,619 @@ fn handle_pipeline_preview(
         warnings,
         pipeline,
         note: diff.note,
+    })
+}
+
+fn compute_node_pool_fingerprint(backend: &Backend) -> String {
+    let snapshot = backend.profiles.nodes().snapshot_file();
+    let payload = serde_json::to_vec(&("node-pool:v1", &snapshot.nodes, &snapshot.hidden_refs))
+        .unwrap_or_default();
+    hex::encode(Sha256::digest(payload))
+}
+
+fn to_mcp_node_references(
+    refs: Vec<crate::config::DetailedNodeReference>,
+) -> Vec<McpNodeReference> {
+    refs.into_iter()
+        .map(|r| McpNodeReference {
+            scope: r.scope,
+            profile_id: r.profile_id,
+            profile_name: r.profile_name,
+            pipeline_enabled: r.pipeline_enabled,
+            step_id: r.step_id,
+            step_name: r.step_name,
+            step_enabled: r.step_enabled,
+        })
+        .collect()
+}
+
+fn handle_nodes_list(
+    backend: &mut Backend,
+    source: &str,
+    profile_id: Option<&str>,
+    include_hidden: bool,
+) -> Result<McpNodesListOutput, AppError> {
+    let normalized = source.trim().to_ascii_lowercase();
+    if !matches!(
+        normalized.as_str(),
+        "all" | "manual" | "subscription" | "provider"
+    ) {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "source must be 'all', 'manual', 'subscription', or 'provider'",
+        ));
+    }
+
+    let filter_profile = match profile_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let pid = ProfileId::parse(raw)?;
+            if !backend.profiles.list().iter().any(|p| p.id == pid) {
+                return Err(AppError::new(
+                    ErrorCode::NotFound,
+                    format!("profile '{raw}' not found"),
+                ));
+            }
+            Some(pid)
+        }
+        None => None,
+    };
+
+    let revision = backend.profiles.nodes().revision();
+    let mut nodes = Vec::new();
+    let mut hidden_filtered_count = 0usize;
+    let mut warnings = Vec::new();
+
+    if matches!(normalized.as_str(), "all" | "manual") {
+        for record in backend.profiles.nodes().list() {
+            if record.hidden && !include_hidden {
+                hidden_filtered_count += 1;
+                continue;
+            }
+            let protocol = record
+                .proxy_mapping()
+                .and_then(|map| map.get(serde_yaml::Value::String("type".to_owned())))
+                .and_then(serde_yaml::Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "unknown".to_owned());
+            let redacted_proxy = crate::config::redact_yaml_value(&record.proxy);
+            let proxy_json = serde_json::to_value(redacted_proxy).ok();
+            let references = to_mcp_node_references(
+                backend
+                    .profiles
+                    .find_detailed_node_references(&record.node_id),
+            );
+            nodes.push(McpNodePoolEntry {
+                origin: "manual".to_owned(),
+                node_id: Some(record.node_id.clone()),
+                node_ref: format!("manual:{}", record.node_id),
+                name: record.effective_name(),
+                display_name: record.display_name.clone(),
+                protocol,
+                hidden: record.hidden,
+                read_only: false,
+                tags: record.tags.clone(),
+                profile_id: None,
+                profile_name: None,
+                provider: None,
+                content_fp: Some(record.content_fp.clone()),
+                endpoint_fp: record.endpoint_fp(),
+                proxy: proxy_json,
+                delay_ms: None,
+                references,
+                created_at: Some(record.created_at),
+                updated_at: Some(record.updated_at),
+            });
+        }
+    }
+
+    if matches!(normalized.as_str(), "all" | "subscription") {
+        for entry in backend
+            .profiles
+            .subscription_nodes(filter_profile.as_ref())?
+        {
+            if entry.hidden && !include_hidden {
+                hidden_filtered_count += 1;
+                continue;
+            }
+            let redacted_proxy = crate::config::redact_yaml_value(&entry.proxy);
+            let proxy_json = serde_json::to_value(redacted_proxy).ok();
+            nodes.push(McpNodePoolEntry {
+                origin: "subscription".to_owned(),
+                node_id: None,
+                node_ref: entry.node_ref,
+                name: entry.name,
+                display_name: None,
+                protocol: entry.protocol,
+                hidden: entry.hidden,
+                read_only: true,
+                tags: Vec::new(),
+                profile_id: Some(entry.profile_id),
+                profile_name: Some(entry.profile_name),
+                provider: None,
+                content_fp: Some(entry.content_fp),
+                endpoint_fp: entry.endpoint_fp,
+                proxy: proxy_json,
+                delay_ms: None,
+                references: Vec::new(),
+                created_at: None,
+                updated_at: None,
+            });
+        }
+    }
+
+    if matches!(normalized.as_str(), "all" | "provider") {
+        let active_profile = backend.profiles.selected().and_then(|active_id| {
+            backend
+                .profiles
+                .list()
+                .iter()
+                .find(|p| &p.id == active_id)
+                .cloned()
+        });
+        let should_query_live = match (&filter_profile, &active_profile) {
+            (Some(target), Some(active)) => target == &active.id,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if let Some(active) = active_profile.filter(|_| should_query_live) {
+            match backend.live_provider_nodes() {
+                Ok(live_nodes) => {
+                    for item in live_nodes {
+                        let node_ref = format!(
+                            "provider:{}:{}:{}",
+                            active.id.as_str(),
+                            item.provider,
+                            item.name
+                        );
+                        let hidden = backend.profiles.nodes().is_ref_hidden(&node_ref);
+                        if hidden && !include_hidden {
+                            hidden_filtered_count += 1;
+                            continue;
+                        }
+                        // Strictly read-only Provider projection: NEVER fabricate
+                        // credentials, proxy mappings, endpoint_fp, or content_fp.
+                        nodes.push(McpNodePoolEntry {
+                            origin: "provider".to_owned(),
+                            node_id: None,
+                            node_ref,
+                            name: item.name,
+                            display_name: None,
+                            protocol: item.protocol,
+                            hidden,
+                            read_only: true,
+                            tags: Vec::new(),
+                            profile_id: Some(active.id.as_str().to_owned()),
+                            profile_name: Some(active.name.clone()),
+                            provider: Some(item.provider),
+                            content_fp: None,
+                            endpoint_fp: None,
+                            proxy: None,
+                            delay_ms: item.delay,
+                            references: Vec::new(),
+                            created_at: None,
+                            updated_at: None,
+                        });
+                    }
+                }
+                Err(error) => {
+                    warnings.push(format!(
+                        "live provider nodes unavailable (Mihomo runtime not ready): {}",
+                        error.message
+                    ));
+                }
+            }
+        }
+    }
+
+    let total_count = nodes.len();
+    Ok(McpNodesListOutput {
+        revision,
+        source: normalized,
+        include_hidden,
+        total_count,
+        hidden_filtered_count,
+        nodes,
+        warnings,
+    })
+}
+
+fn handle_node_upsert(
+    backend: &mut Backend,
+    auth: &AuthContext,
+    input: McpNodeUpsertInput,
+) -> Result<McpNodeUpsertOutput, AppError> {
+    backend.mcp.shared_state().revalidate_write(auth)?;
+
+    let provided_sources = usize::from(input.uri.is_some())
+        + usize::from(input.yaml.is_some())
+        + usize::from(input.proxy.is_some());
+    if provided_sources > 1 {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "verge_node_upsert accepts at most one of 'uri', 'yaml', or 'proxy'",
+        ));
+    }
+
+    let existing_record = match input.node_id.as_deref() {
+        Some(id) => Some(
+            backend
+                .profiles
+                .nodes()
+                .get(id)
+                .ok_or_else(|| {
+                    AppError::new(ErrorCode::NotFound, format!("manual node '{id}' not found"))
+                })?
+                .clone(),
+        ),
+        None => None,
+    };
+
+    if provided_sources == 0 && existing_record.is_none() {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "verge_node_upsert requires one of 'uri', 'yaml', or 'proxy' when creating a new manual node",
+        ));
+    }
+
+    let (mut proxy_val, suggested_name) = if let Some(raw_uri) = input.uri.as_deref() {
+        if raw_uri.contains("[REDACTED") {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                "proxy URI contains unresolved redaction placeholder; supply real URI credentials or update via structured 'proxy' mapping",
+            ));
+        }
+        let imported = crate::config::parse_proxy_uri(raw_uri)?;
+        (
+            serde_yaml::Value::Mapping(imported.proxy),
+            imported.suggested_name,
+        )
+    } else if let Some(raw_yaml) = input.yaml.as_deref() {
+        let mut parsed = crate::config::parse_proxy_yaml(raw_yaml)?;
+        if parsed.len() != 1 {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                format!(
+                    "verge_node_upsert 'yaml' must define exactly one proxy entry (got {})",
+                    parsed.len()
+                ),
+            ));
+        }
+        let imported = parsed.remove(0);
+        (
+            serde_yaml::Value::Mapping(imported.proxy),
+            imported.suggested_name,
+        )
+    } else if let Some(proxy_json) = input.proxy {
+        let mut yaml_val: serde_yaml::Value =
+            serde_yaml::to_value(&proxy_json).map_err(|error| {
+                AppError::new(
+                    ErrorCode::ValidationFailed,
+                    format!("invalid proxy object: {error}"),
+                )
+            })?;
+        let extracted_name = yaml_val
+            .as_mapping_mut()
+            .and_then(|map| map.remove(serde_yaml::Value::String("name".to_owned())))
+            .and_then(|v| v.as_str().map(str::to_owned));
+        (yaml_val, extracted_name)
+    } else {
+        let existing = existing_record
+            .as_ref()
+            .expect("checked existing_record is_some when provided_sources == 0");
+        (existing.proxy.clone(), None)
+    };
+
+    backend
+        .profiles
+        .nodes()
+        .restore_proxy_placeholders(input.node_id.as_deref(), &mut proxy_val)?;
+    crate::config::validate_agent_proxy_mapping(&proxy_val)?;
+
+    let effective_display_name = match input.display_name {
+        Some(explicit) => Some(explicit),
+        None => match (&suggested_name, &existing_record) {
+            (Some(name), _) => Some(name.clone()),
+            (None, Some(existing)) => existing.display_name.clone(),
+            (None, None) => None,
+        },
+    };
+
+    let created = existing_record.is_none();
+    let previous_snapshot = backend.profiles.nodes().snapshot_file();
+    let now = super::unix_timestamp()?;
+
+    let upsert_input = crate::config::UpsertManualNodeInput {
+        node_id: input.node_id,
+        display_name: effective_display_name,
+        hidden: None,
+        tags: input.tags,
+        proxy: proxy_val,
+    };
+
+    let (saved, reloaded_core) =
+        backend.upsert_manual_node_and_reload(upsert_input, input.expected_revision, now)?;
+
+    let after_fingerprint = compute_node_pool_fingerprint(backend);
+    let action_label = if created { "Created" } else { "Updated" };
+    let undo_snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
+        "node_pool",
+        saved.node_id.clone(),
+        format!(
+            "{action_label} manual node '{}' ({})",
+            saved.effective_name(),
+            saved.node_id
+        ),
+        after_fingerprint,
+        McpUndoPayload::NodePool {
+            previous_nodes: previous_snapshot.nodes,
+            previous_hidden_refs: previous_snapshot.hidden_refs,
+        },
+    );
+
+    let revision = backend.profiles.nodes().revision();
+    let node_json = crate::config::redact_manual_node_for_mcp(&saved);
+    let summary = if reloaded_core {
+        format!(
+            "{action_label} manual node '{}' ({}) and reloaded Mihomo",
+            saved.effective_name(),
+            saved.node_id
+        )
+    } else {
+        format!(
+            "{action_label} manual node '{}' ({})",
+            saved.effective_name(),
+            saved.node_id
+        )
+    };
+
+    Ok(McpNodeUpsertOutput {
+        node_id: saved.node_id,
+        revision,
+        created,
+        reloaded_core,
+        node: node_json,
+        undo_snapshot_id,
+        summary,
+    })
+}
+
+fn handle_node_set_hidden(
+    backend: &mut Backend,
+    auth: &AuthContext,
+    node_id: Option<&str>,
+    node_ref: Option<&str>,
+    hidden: bool,
+    expected_revision: Option<u64>,
+) -> Result<McpNodeSetHiddenOutput, AppError> {
+    backend.mcp.shared_state().revalidate_write(auth)?;
+    if node_id.is_some() == node_ref.is_some() {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "verge_node_set_hidden requires exactly one of 'node_id' or 'node_ref'",
+        ));
+    }
+
+    let previous_snapshot = backend.profiles.nodes().snapshot_file();
+    let now = super::unix_timestamp()?;
+
+    let (target, changed) = if let Some(id) = node_id {
+        let was_hidden = backend
+            .profiles
+            .nodes()
+            .get(id)
+            .ok_or_else(|| {
+                AppError::new(ErrorCode::NotFound, format!("manual node '{id}' not found"))
+            })?
+            .hidden;
+        if was_hidden == hidden {
+            if let Some(expected) = expected_revision
+                && expected != previous_snapshot.revision
+            {
+                return Err(AppError::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "nodes.json revision mismatch: expected {expected}, actual {}",
+                        previous_snapshot.revision
+                    ),
+                ));
+            }
+            (format!("manual:{id}"), false)
+        } else {
+            backend
+                .profiles
+                .set_manual_node_hidden(id, hidden, expected_revision, now)?;
+            (format!("manual:{id}"), true)
+        }
+    } else if let Some(raw_ref) = node_ref {
+        if let Some(manual_id) = raw_ref.strip_prefix("manual:") {
+            let was_hidden = backend
+                .profiles
+                .nodes()
+                .get(manual_id)
+                .ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::NotFound,
+                        format!("manual node '{manual_id}' not found"),
+                    )
+                })?
+                .hidden;
+            if was_hidden == hidden {
+                if let Some(expected) = expected_revision
+                    && expected != previous_snapshot.revision
+                {
+                    return Err(AppError::new(
+                        ErrorCode::Conflict,
+                        format!(
+                            "nodes.json revision mismatch: expected {expected}, actual {}",
+                            previous_snapshot.revision
+                        ),
+                    ));
+                }
+                (raw_ref.to_owned(), false)
+            } else {
+                backend.profiles.set_manual_node_hidden(
+                    manual_id,
+                    hidden,
+                    expected_revision,
+                    now,
+                )?;
+                (raw_ref.to_owned(), true)
+            }
+        } else {
+            let mutated =
+                backend
+                    .profiles
+                    .set_node_ref_hidden(raw_ref, hidden, expected_revision)?;
+            (raw_ref.to_owned(), mutated)
+        }
+    } else {
+        unreachable!("checked xor above")
+    };
+
+    let revision = backend.profiles.nodes().revision();
+    let undo_snapshot_id = if changed {
+        let after_fingerprint = compute_node_pool_fingerprint(backend);
+        backend.mcp.shared_state().push_undo_snapshot(
+            "node_pool",
+            target.clone(),
+            format!("{} node '{target}'", if hidden { "Hid" } else { "Unhid" }),
+            after_fingerprint,
+            McpUndoPayload::NodePool {
+                previous_nodes: previous_snapshot.nodes,
+                previous_hidden_refs: previous_snapshot.hidden_refs,
+            },
+        )
+    } else {
+        None
+    };
+
+    let summary = if changed {
+        format!(
+            "{} node '{target}' (revision {revision})",
+            if hidden { "Hid" } else { "Unhid" }
+        )
+    } else {
+        format!(
+            "Node '{target}' was already {} (revision {revision})",
+            if hidden { "hidden" } else { "visible" }
+        )
+    };
+
+    Ok(McpNodeSetHiddenOutput {
+        target,
+        hidden,
+        changed,
+        revision,
+        undo_snapshot_id,
+        summary,
+    })
+}
+
+fn handle_node_delete(
+    backend: &mut Backend,
+    auth: &AuthContext,
+    node_id: &str,
+    expected_revision: Option<u64>,
+    confirmed: bool,
+) -> Result<McpNodeDeleteOutput, AppError> {
+    backend.mcp.shared_state().revalidate_write(auth)?;
+    let revision = backend.profiles.nodes().revision();
+    if let Some(expected) = expected_revision
+        && expected != revision
+    {
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            format!("nodes.json revision mismatch: expected {expected}, actual {revision}"),
+        ));
+    }
+
+    let record = backend
+        .profiles
+        .nodes()
+        .get(node_id)
+        .ok_or_else(|| {
+            AppError::new(
+                ErrorCode::NotFound,
+                format!("manual node '{node_id}' not found"),
+            )
+        })?
+        .clone();
+    let effective_name = record.effective_name();
+
+    let references =
+        to_mcp_node_references(backend.profiles.find_detailed_node_references(node_id));
+    if !references.is_empty() {
+        let count = references.len();
+        return Ok(McpNodeDeleteOutput {
+            deleted: false,
+            blocked_by_references: true,
+            needs_confirmation: false,
+            node_id: node_id.to_owned(),
+            effective_name: effective_name.clone(),
+            revision,
+            references,
+            suggested_action: Some(format!(
+                "Call verge_node_set_hidden with node_id='{node_id}' and hidden=true to hide this node without breaking pipeline references, or remove the {count} referencing pipeline step(s) first."
+            )),
+            impact_warning: None,
+            undo_snapshot_id: None,
+            summary: format!(
+                "Blocked deletion of manual node '{effective_name}' ({node_id}): referenced by {count} pipeline step(s); use verge_node_set_hidden instead"
+            ),
+        });
+    }
+
+    if !confirmed {
+        return Ok(McpNodeDeleteOutput {
+            deleted: false,
+            blocked_by_references: false,
+            needs_confirmation: true,
+            node_id: node_id.to_owned(),
+            effective_name: effective_name.clone(),
+            revision,
+            references: Vec::new(),
+            suggested_action: None,
+            impact_warning: Some(format!(
+                "Will delete manual node '{effective_name}' ({node_id}) from profiles/nodes.json. Confirm with the user and re-call with confirmed: true (or use verge_node_set_hidden to hide it instead)."
+            )),
+            undo_snapshot_id: None,
+            summary: format!(
+                "Confirmation required before deleting manual node '{effective_name}' ({node_id})"
+            ),
+        });
+    }
+
+    let previous_snapshot = backend.profiles.nodes().snapshot_file();
+    backend
+        .profiles
+        .delete_manual_node(node_id, expected_revision)?;
+    let new_revision = backend.profiles.nodes().revision();
+    let after_fingerprint = compute_node_pool_fingerprint(backend);
+    let undo_snapshot_id = backend.mcp.shared_state().push_undo_snapshot(
+        "node_pool",
+        node_id.to_owned(),
+        format!("Deleted manual node '{effective_name}' ({node_id})"),
+        after_fingerprint,
+        McpUndoPayload::NodePool {
+            previous_nodes: previous_snapshot.nodes,
+            previous_hidden_refs: previous_snapshot.hidden_refs,
+        },
+    );
+
+    Ok(McpNodeDeleteOutput {
+        deleted: true,
+        blocked_by_references: false,
+        needs_confirmation: false,
+        node_id: node_id.to_owned(),
+        effective_name: effective_name.clone(),
+        revision: new_revision,
+        references: Vec::new(),
+        suggested_action: None,
+        impact_warning: None,
+        undo_snapshot_id,
+        summary: format!(
+            "Deleted manual node '{effective_name}' ({node_id}) (revision {new_revision})"
+        ),
     })
 }

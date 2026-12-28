@@ -719,6 +719,11 @@ impl Backend {
         let now = unix_timestamp()?;
         let previous_digest = self.profiles.preview_digest().ok();
         let changes_runtime = self.profiles.selected() == Some(&job.id);
+        let previous_selections = if changes_runtime {
+            self.snapshot_select_group_selections()
+        } else {
+            std::collections::BTreeMap::new()
+        };
         let update_result: Result<(), AppError> = match fetched {
             Ok(yaml) => {
                 if let Some(engine) = &mut self.engine {
@@ -758,6 +763,7 @@ impl Backend {
             self.optimization.invalidate();
         }
         if changes_runtime {
+            self.apply_subscription_refresh_reselections(&job.id, &previous_selections);
             self.synchronize_owned_proxy()?;
         }
         self.refresh_sensitive_values();
@@ -1881,22 +1887,32 @@ impl Backend {
                 self.profiles.replace_yaml(id, &yaml, now)?;
             }
             AppCommand::UpdateRemoteProfile { id } => {
-                let engine = self.engine.as_mut().expect("engine was checked above");
-                let mut core =
-                    SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
-                let credentials = RuntimeCredentials {
-                    controller: self.config.controller,
-                    secret: self.config.secret.clone(),
+                let previous_selections = if changes_runtime {
+                    self.snapshot_select_group_selections()
+                } else {
+                    std::collections::BTreeMap::new()
                 };
-                ProfileUpdateCoordinator::new(
-                    &mut self.profiles,
-                    &mut core,
-                    &mut self.update_scheduler,
-                    &mut self.profile_fetcher,
-                    Some(credentials),
-                )
-                .update_manual(id, now)
-                .map_err(|error| error.cause)?;
+                {
+                    let engine = self.engine.as_mut().expect("engine was checked above");
+                    let mut core =
+                        SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
+                    let credentials = RuntimeCredentials {
+                        controller: self.config.controller,
+                        secret: self.config.secret.clone(),
+                    };
+                    ProfileUpdateCoordinator::new(
+                        &mut self.profiles,
+                        &mut core,
+                        &mut self.update_scheduler,
+                        &mut self.profile_fetcher,
+                        Some(credentials),
+                    )
+                    .update_manual(id, now)
+                    .map_err(|error| error.cause)?;
+                }
+                if changes_runtime {
+                    self.apply_subscription_refresh_reselections(id, &previous_selections);
+                }
             }
             AppCommand::SelectProfile { .. }
             | AppCommand::UpdateProfileYaml { .. }
@@ -2976,6 +2992,261 @@ impl Backend {
         self.cancel_tun_recovery();
         self.restart_requested = true;
         Ok(())
+    }
+
+    /// Snapshot current `Selector`/`select` proxy-group `now` selections from
+    /// Mihomo before applying a refreshed subscription YAML.
+    pub(crate) fn snapshot_select_group_selections(
+        &mut self,
+    ) -> std::collections::BTreeMap<String, String> {
+        let Some(engine) = &mut self.engine else {
+            return std::collections::BTreeMap::new();
+        };
+        let Ok(snapshot) = crate::application::RuntimeControl::proxy_groups(&mut engine.runtime)
+        else {
+            return std::collections::BTreeMap::new();
+        };
+        snapshot
+            .groups
+            .into_iter()
+            .filter(|group| {
+                (group.kind.eq_ignore_ascii_case("Selector")
+                    || group.kind.eq_ignore_ascii_case("select"))
+                    && !group.name.eq_ignore_ascii_case("GLOBAL")
+            })
+            .filter_map(|group| group.selected.map(|selected| (group.name, selected)))
+            .collect()
+    }
+
+    /// After rotating `previous.yaml` -> `source.yaml` + `lock.json` and reloading
+    /// Mihomo, diff `previous.yaml` vs `source.yaml` and auto-reselect ONLY strict
+    /// 1-to-1 unique renamed proxies on affected `select` groups.
+    pub(crate) fn apply_subscription_refresh_reselections(
+        &mut self,
+        id: &ProfileId,
+        previous_selections: &std::collections::BTreeMap<String, String>,
+    ) -> Vec<crate::config::SelectorReselection> {
+        let diff = match self.profiles.profile_subscription_diff(id) {
+            Ok(Some(diff)) => diff,
+            Ok(None) => return Vec::new(),
+            Err(error) => {
+                self.log_app(
+                    "warning",
+                    format!(
+                        "subscription diff skipped for profile '{}': {}",
+                        id.as_str(),
+                        error.message
+                    ),
+                );
+                return Vec::new();
+            }
+        };
+
+        if !diff.ambiguous_fingerprints.is_empty() {
+            self.log_app(
+                "warning",
+                format!(
+                    "subscription refresh for '{}' skipped auto-reselect for {} ambiguous duplicate proxy fingerprint(s): {}",
+                    id.as_str(),
+                    diff.ambiguous_fingerprints.len(),
+                    diff.ambiguous_fingerprints.join(", ")
+                ),
+            );
+        }
+
+        if previous_selections.is_empty() || diff.renamed.is_empty() {
+            return Vec::new();
+        }
+
+        let current_group_members: std::collections::BTreeMap<String, Vec<String>> = {
+            let Some(engine) = &mut self.engine else {
+                return Vec::new();
+            };
+            let Ok(snapshot) =
+                crate::application::RuntimeControl::proxy_groups(&mut engine.runtime)
+            else {
+                return Vec::new();
+            };
+            snapshot
+                .groups
+                .into_iter()
+                .filter(|group| {
+                    (group.kind.eq_ignore_ascii_case("Selector")
+                        || group.kind.eq_ignore_ascii_case("select"))
+                        && !group.name.eq_ignore_ascii_case("GLOBAL")
+                })
+                .map(|group| (group.name, group.members))
+                .collect()
+        };
+
+        let reselections = crate::config::compute_selector_reselections(
+            previous_selections,
+            &current_group_members,
+            &diff,
+        );
+        let mut applied = Vec::new();
+        for item in reselections {
+            let select_result = {
+                let Some(engine) = &mut self.engine else {
+                    break;
+                };
+                crate::application::RuntimeControl::select_proxy(
+                    &mut engine.runtime,
+                    &item.group,
+                    &item.next_selected,
+                )
+            };
+            match select_result {
+                Ok(()) => {
+                    self.log_app(
+                        "info",
+                        format!(
+                            "auto-reselected group '{}' from '{}' to '{}' after unique subscription rename",
+                            item.group, item.previous_selected, item.next_selected
+                        ),
+                    );
+                    applied.push(item);
+                }
+                Err(error) => {
+                    self.log_app(
+                        "warning",
+                        format!(
+                            "failed to auto-reselect group '{}' to '{}': {}",
+                            item.group, item.next_selected, error.message
+                        ),
+                    );
+                }
+            }
+        }
+        applied
+    }
+
+    /// Fetch live read-only provider proxy nodes from Mihomo `/providers/proxies`
+    /// when the core engine is running.
+    pub(crate) fn live_provider_nodes(
+        &mut self,
+    ) -> Result<Vec<crate::domain::LiveProviderNode>, AppError> {
+        let Some(engine) = &mut self.engine else {
+            return Err(self.runtime_unavailable());
+        };
+        crate::application::RuntimeControl::proxy_provider_nodes(&mut engine.runtime)
+    }
+
+    /// Upsert a manual node in `NodeStore`, recompiling, validating with
+    /// `verge-mihomo -t`, and reloading Mihomo if the active profile's enabled
+    /// pipelines reference the node (rolling back `NodeStore` on failure).
+    pub(crate) fn upsert_manual_node_and_reload(
+        &mut self,
+        input: crate::config::UpsertManualNodeInput,
+        expected_revision: Option<u64>,
+        now: i64,
+    ) -> Result<(crate::config::ManualNodeRecord, bool), AppError> {
+        let previous_digest = self.profiles.preview_digest().ok();
+        let (record, reloaded) = if let Some(engine) = &mut self.engine {
+            let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
+            let credentials = RuntimeCredentials {
+                controller: self.config.controller,
+                secret: self.config.secret.clone(),
+            };
+            ConfigCommandHandler::with_runtime_credentials(
+                &mut self.profiles,
+                &mut core,
+                credentials,
+            )
+            .upsert_manual_node(input, expected_revision, now)
+            .map_err(|failure| failure.cause)?
+        } else {
+            let previous_nodes = self.profiles.nodes().snapshot_file();
+            let record = self
+                .profiles
+                .upsert_manual_node(input, expected_revision, now)?;
+            let profile_ids: Vec<ProfileId> =
+                self.profiles.list().iter().map(|p| p.id.clone()).collect();
+            for pid in &profile_ids {
+                let refs_global =
+                    crate::config::pipeline::referenced_node_ids(self.profiles.merge())
+                        .into_iter()
+                        .any(|(_, _, enabled, ref_id)| enabled && ref_id == record.node_id);
+                let refs_profile =
+                    crate::config::pipeline::referenced_node_ids(&self.profiles.profile_merge(pid))
+                        .into_iter()
+                        .any(|(_, _, enabled, ref_id)| enabled && ref_id == record.node_id);
+                if refs_global || refs_profile {
+                    let source = self.profiles.yaml(pid);
+                    let validation = source.and_then(|yaml| self.validate_offline_yaml(pid, &yaml));
+                    if let Err(error) = validation {
+                        let _ = self.profiles.rollback_nodes_file(previous_nodes);
+                        return Err(error);
+                    }
+                }
+            }
+            (record, false)
+        };
+        if self.profiles.preview_digest().ok() != previous_digest {
+            self.optimization.invalidate();
+        }
+        if reloaded && let Err(error) = self.synchronize_owned_proxy() {
+            self.log_app(
+                "warning",
+                format!(
+                    "manual node '{}' committed and Mihomo reloaded, but system proxy sync failed: {}",
+                    record.node_id, error.message
+                ),
+            );
+        }
+        self.refresh_sensitive_values();
+        Ok((record, reloaded))
+    }
+
+    /// Restore manual node pool contents (for MCP UndoRing v2) and reload Mihomo
+    /// if the active profile's compiled configuration changed.
+    pub(crate) fn restore_nodes_and_reload(
+        &mut self,
+        nodes: Vec<crate::config::ManualNodeRecord>,
+        hidden_refs: Vec<String>,
+    ) -> Result<(u64, bool), AppError> {
+        let previous_digest = self.profiles.preview_digest().ok();
+        let (revision, reloaded) = if let Some(engine) = &mut self.engine {
+            let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
+            let credentials = RuntimeCredentials {
+                controller: self.config.controller,
+                secret: self.config.secret.clone(),
+            };
+            ConfigCommandHandler::with_runtime_credentials(
+                &mut self.profiles,
+                &mut core,
+                credentials,
+            )
+            .restore_nodes_contents(nodes, hidden_refs)
+            .map_err(|failure| failure.cause)?
+        } else {
+            let previous_nodes = self.profiles.nodes().snapshot_file();
+            let rev = self.profiles.restore_nodes_contents(nodes, hidden_refs)?;
+            if let Some(selected) = self.profiles.selected().cloned() {
+                let source = self.profiles.yaml(&selected);
+                let validation =
+                    source.and_then(|yaml| self.validate_offline_yaml(&selected, &yaml));
+                if let Err(error) = validation {
+                    let _ = self.profiles.rollback_nodes_file(previous_nodes);
+                    return Err(error);
+                }
+            }
+            (rev, false)
+        };
+        if self.profiles.preview_digest().ok() != previous_digest {
+            self.optimization.invalidate();
+        }
+        if reloaded && let Err(error) = self.synchronize_owned_proxy() {
+            self.log_app(
+                "warning",
+                format!(
+                    "manual node pool restored (revision {revision}) and Mihomo reloaded, but system proxy sync failed: {}",
+                    error.message
+                ),
+            );
+        }
+        self.refresh_sensitive_values();
+        Ok((revision, reloaded))
     }
 
     fn refresh_sensitive_values(&mut self) {

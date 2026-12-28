@@ -7,8 +7,8 @@ use std::{
 };
 
 use crate::domain::{
-    AppError, ErrorCode, NetworkSettings, ProviderKind, ProviderSummary, ProxyDetails, ProxyGroup,
-    ProxySnapshot, RuleEntry, RunMode,
+    AppError, ErrorCode, LiveProviderNode, NetworkSettings, ProviderKind, ProviderSummary,
+    ProxyDetails, ProxyGroup, ProxySnapshot, RuleEntry, RunMode,
 };
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
@@ -469,6 +469,58 @@ impl<T: ControllerTransport> MihomoClient<T> {
                 .cmp(&format!("{:?}:{}", right.kind, right.name))
         });
         Ok(providers)
+    }
+
+    /// Fetch strictly read-only live proxy nodes from Mihomo `GET /providers/proxies`.
+    /// Skips Mihomo's synthetic `"Compatible"` default provider (which mirrors static
+    /// `proxies[]`) so static subscription nodes are never duplicated as provider nodes.
+    pub fn proxy_provider_nodes(&mut self) -> Result<Vec<LiveProviderNode>, AppError> {
+        let response: serde_json::Value = self.json("GET", "/providers/proxies", None)?;
+        let providers = response
+            .get("providers")
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| controller_error("Mihomo provider response has no providers object"))?;
+        let mut nodes = Vec::new();
+        for (provider_name, provider) in providers {
+            let vehicle = provider
+                .get("vehicleType")
+                .or_else(|| provider.get("type"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Unknown");
+            if vehicle.eq_ignore_ascii_case("Compatible") {
+                continue;
+            }
+            for proxy in provider
+                .get("proxies")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let Some(name) = proxy
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let details = proxy_details(proxy);
+                nodes.push(LiveProviderNode {
+                    provider: provider_name.clone(),
+                    vehicle: vehicle.to_owned(),
+                    name: name.to_owned(),
+                    protocol: details.kind,
+                    udp: details.udp,
+                    delay: details.delay,
+                });
+            }
+        }
+        nodes.sort_by(|a, b| {
+            a.provider
+                .cmp(&b.provider)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(nodes)
     }
 
     pub fn update_provider(&mut self, kind: ProviderKind, name: &str) -> Result<(), AppError> {
@@ -1253,5 +1305,34 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.code, ErrorCode::CoreUnavailable);
+    }
+
+    #[test]
+    fn proxy_provider_nodes_skips_compatible_and_returns_readonly_nodes() {
+        let transport = FakeTransport::new([response(
+            200,
+            r#"{"providers":{
+                "default":{"vehicleType":"Compatible","proxies":[{"name":"Static-HK","type":"Shadowsocks"}]},
+                "hk-provider":{"vehicleType":"HTTP","proxies":[
+                    {"name":"HK-IEPL-01","type":"Vless","udp":true,"history":[{"delay":42}]},
+                    {"name":"HK-IEPL-02","type":"Trojan","udp":false}
+                ]},
+                "local-file":{"vehicleType":"File","proxies":[
+                    {"name":"JP-File-01","type":"Shadowsocks","udp":true}
+                ]}
+            }}"#,
+        )]);
+        let mut client = MihomoClient::new(transport);
+        let nodes = client.proxy_provider_nodes().unwrap();
+        assert_eq!(nodes.len(), 3);
+        assert!(nodes.iter().all(|n| n.provider != "default"));
+        assert_eq!(nodes[0].provider, "hk-provider");
+        assert_eq!(nodes[0].name, "HK-IEPL-01");
+        assert_eq!(nodes[0].protocol, "Vless");
+        assert_eq!(nodes[0].udp, Some(true));
+        assert_eq!(nodes[0].delay, Some(42));
+        assert_eq!(nodes[1].name, "HK-IEPL-02");
+        assert_eq!(nodes[2].provider, "local-file");
+        assert_eq!(nodes[2].name, "JP-File-01");
     }
 }

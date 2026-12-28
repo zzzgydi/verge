@@ -31,6 +31,7 @@ impl FileProfileStore {
     fn preview_files(&self) -> Vec<PathBuf> {
         let mut paths = vec![
             PathBuf::from("profiles/profiles.json"),
+            PathBuf::from("profiles/nodes.json"),
             PathBuf::from("profiles/global-pipeline.yaml"),
             PathBuf::from("profiles/global-script.js"),
             PathBuf::from("profiles/global-script.draft.js"),
@@ -52,6 +53,7 @@ impl FileProfileStore {
         hash.update(
             serde_json::to_vec(&(
                 &self.manifest,
+                self.nodes.snapshot_file(),
                 &self.merge,
                 &self.merge_draft,
                 &self.merge_raw,
@@ -92,6 +94,8 @@ impl FileProfileStore {
         let baseline = self.preview_digest()?;
         let mut store = self.clone();
         store.root = root;
+        let preview_paths_init = store.paths();
+        store.nodes.rebind_paths(&preview_paths_init);
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;

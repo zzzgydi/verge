@@ -531,27 +531,14 @@ impl FileProfileStore {
     > {
         let profile = &self.manifest.profiles[self.profile_index(id)?];
         let parsed: serde_yaml::Value = serde_yaml::from_str(source).map_err(storage_error)?;
-        let paths = self.paths();
-        let global_root = paths.profiles_dir();
-        let profile_root = paths.profile_dir(id.as_str());
-        let (after_global, mut pipeline_logs, mut warnings) = self.apply_pipeline_with_boa(
+        let (value, mut pipeline_logs, warnings) = self.apply_global_and_profile_pipelines(
             id,
             &profile.name,
             &parsed,
             global_merge,
-            Some(&global_root),
-            redact_js_input,
-        )?;
-        let (value, profile_logs, profile_warnings) = self.apply_pipeline_with_boa(
-            id,
-            &profile.name,
-            &after_global,
             profile_merge,
-            Some(&profile_root),
             redact_js_input,
         )?;
-        pipeline_logs.extend(profile_logs);
-        warnings.extend(profile_warnings);
         let mut scripts = Vec::new();
         for scope in [None, Some(id)] {
             let active = match override_script {
@@ -566,8 +553,9 @@ impl FileProfileStore {
             return Ok((value, pipeline_logs, warnings));
         }
         let key = serde_json::to_vec(&(
-            "boa-0.22-api-1",
+            "boa-0.22-api-2",
             source,
+            self.nodes.list(),
             global_merge,
             profile_merge,
             &scripts,
@@ -632,27 +620,15 @@ impl FileProfileStore {
         let profile = &self.manifest.profiles[self.profile_index(id)?];
         let source = self.yaml(id)?;
         let parsed: serde_yaml::Value = serde_yaml::from_str(&source).map_err(storage_error)?;
-        let paths = self.paths();
-        let global_root = paths.profiles_dir();
-        let profile_root = paths.profile_dir(id.as_str());
-        let (after_global, mut logs, _) = self.apply_pipeline_with_boa(
+        let profile_merge = self.profile_merge(id);
+        let (merged, mut logs, _) = self.apply_global_and_profile_pipelines(
             id,
             &profile.name,
             &parsed,
             &self.merge,
-            Some(&global_root),
-            true,
-        )?;
-        let profile_merge = self.profile_merge(id);
-        let (merged, profile_logs, _) = self.apply_pipeline_with_boa(
-            id,
-            &profile.name,
-            &after_global,
             &profile_merge,
-            Some(&profile_root),
             true,
         )?;
-        logs.extend(profile_logs);
         let mut current = redact_yaml_value(&merged);
         for layer_scope in [None, Some(id)] {
             let script_src = if layer_scope == scope {
@@ -684,26 +660,14 @@ impl FileProfileStore {
     ) -> Result<(serde_yaml::Value, Vec<String>), AppError> {
         let profile = &self.manifest.profiles[self.profile_index(id)?];
         let parsed: serde_yaml::Value = serde_yaml::from_str(source).map_err(storage_error)?;
-        let paths = self.paths();
-        let global_root = paths.profiles_dir();
-        let profile_root = paths.profile_dir(id.as_str());
-        let (after_global, mut pipeline_logs, _) = self.apply_pipeline_with_boa(
+        let (value, mut pipeline_logs, _) = self.apply_global_and_profile_pipelines(
             id,
             &profile.name,
             &parsed,
             global_merge,
-            Some(&global_root),
-            false,
-        )?;
-        let (value, profile_logs, _) = self.apply_pipeline_with_boa(
-            id,
-            &profile.name,
-            &after_global,
             profile_merge,
-            Some(&profile_root),
             false,
         )?;
-        pipeline_logs.extend(profile_logs);
         let mut scripts = Vec::new();
         for scope in [None, Some(id)] {
             let active = match mode {
@@ -720,8 +684,9 @@ impl FileProfileStore {
             return Ok((value, pipeline_logs));
         }
         let key = serde_json::to_vec(&(
-            "boa-0.22-api-1",
+            "boa-0.22-api-2",
             source,
+            self.nodes.list(),
             global_merge,
             profile_merge,
             &scripts,
@@ -806,8 +771,9 @@ impl FileProfileStore {
         let source = self.yaml(id)?;
         let profile_merge = self.profile_merge(id);
         let key = serde_json::to_vec(&(
-            "boa-0.22-api-1",
+            "boa-0.22-api-2",
             &source,
+            self.nodes.list(),
             &self.merge,
             &profile_merge,
             &scripts,

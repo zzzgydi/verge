@@ -32,20 +32,21 @@ use super::{
         McpDelayTestOutput, McpDeleteProfileOutput, McpDiagnosticsReportOutput, McpDoctorOutput,
         McpExplainRuleOutput, McpFailoverPolicyPatch, McpGlobalLayersOutput, McpGroupDelayOutput,
         McpLogsOutput, McpMergeApplyOutput, McpMergePreviewOutput, McpMergedProfilePreviewOutput,
-        McpNetworkScene, McpPipelineGetOutput, McpPipelineMutationOutput, McpPipelinePreviewOutput,
-        McpPreviewScriptOutput, McpProfileDetailOutput, McpProfilesOutput, McpProxiesOutput,
-        McpRevertChangeOutput, McpRevertFailoverOutput, McpRulesOutput,
-        McpSelectFastestProxyOutput, McpSelectProxyOutput, McpSetModeOutput, McpSetScriptOutput,
-        McpStatusOutput, McpSwitchProfileOutput, McpSystemProxyOutput, McpTailRemoteTarget,
-        McpTailscaleStatusOutput, McpTapBreakpointRule, McpTapComposeInput, McpTapComposeOutput,
-        McpTapConfigOutput, McpTapControlOutput, McpTapFlowSummary, McpTapFlowsOutput,
-        McpTapInspectFlowOutput, McpTapRuleGroup, McpTapRulesetOutput, McpTapStatusOutput,
-        McpTapUpdateRulesInput, McpTapUpdateRulesOutput, McpTapUpdateScopeInput,
-        McpTapUpdateScopeOutput, McpUpdateAppSettingsInput, McpUpdateAppSettingsOutput,
-        McpUpdateAutomationInput, McpUpdateAutomationOutput, McpUpdateGeoDataOutput,
-        McpUpdateNetworkSettingsInput, McpUpdateNetworkSettingsOutput, McpUpdateProfileMetaOutput,
-        McpUpdateProfileOutput, McpUpdateProfileYamlOutput, McpUpdateSystemProxyInput,
-        McpUpdateSystemProxyOutput, McpUpdateTailscaleSettingsInput,
+        McpNetworkScene, McpNodeDeleteOutput, McpNodeSetHiddenOutput, McpNodeUpsertInput,
+        McpNodeUpsertOutput, McpNodesListOutput, McpPipelineGetOutput, McpPipelineMutationOutput,
+        McpPipelinePreviewOutput, McpPreviewScriptOutput, McpProfileDetailOutput,
+        McpProfilesOutput, McpProxiesOutput, McpRevertChangeOutput, McpRevertFailoverOutput,
+        McpRulesOutput, McpSelectFastestProxyOutput, McpSelectProxyOutput, McpSetModeOutput,
+        McpSetScriptOutput, McpStatusOutput, McpSwitchProfileOutput, McpSystemProxyOutput,
+        McpTailRemoteTarget, McpTailscaleStatusOutput, McpTapBreakpointRule, McpTapComposeInput,
+        McpTapComposeOutput, McpTapConfigOutput, McpTapControlOutput, McpTapFlowSummary,
+        McpTapFlowsOutput, McpTapInspectFlowOutput, McpTapRuleGroup, McpTapRulesetOutput,
+        McpTapStatusOutput, McpTapUpdateRulesInput, McpTapUpdateRulesOutput,
+        McpTapUpdateScopeInput, McpTapUpdateScopeOutput, McpUpdateAppSettingsInput,
+        McpUpdateAppSettingsOutput, McpUpdateAutomationInput, McpUpdateAutomationOutput,
+        McpUpdateGeoDataOutput, McpUpdateNetworkSettingsInput, McpUpdateNetworkSettingsOutput,
+        McpUpdateProfileMetaOutput, McpUpdateProfileOutput, McpUpdateProfileYamlOutput,
+        McpUpdateSystemProxyInput, McpUpdateSystemProxyOutput, McpUpdateTailscaleSettingsInput,
         McpUpdateTailscaleSettingsOutput,
     },
     state::{AuthContext, McpSharedState},
@@ -77,6 +78,9 @@ pub fn is_write_tool(name: &str) -> bool {
             | "verge_pipeline_upsert_step"
             | "verge_pipeline_remove_step"
             | "verge_pipeline_reorder"
+            | "verge_node_upsert"
+            | "verge_node_set_hidden"
+            | "verge_node_delete"
             | "verge_create_local_profile"
             | "verge_update_profile_yaml"
             | "verge_set_profile_script"
@@ -283,7 +287,7 @@ struct PipelineUpsertStepArgs {
     scope: String,
     /// Target profile ID when scope is "profile" (defaults to the active profile if omitted; must be omitted when scope is "global").
     profile_id: Option<String>,
-    /// Structured pipeline.yaml v1 step object (`{ id, name, enabled, [on-missing], op, with }`) using kebab-case ops (`upsert-group`, `filter-group`, `prepend-rules`, `append-rules`, `remove-rules`, `raw-yaml`; agents cannot mutate `js` steps).
+    /// Structured pipeline.yaml v1 step object (`{ id, name, enabled, [on-missing], op, with }`) using kebab-case ops (`proxy-node`, `chain-provider`, `upsert-group`, `filter-group`, `prepend-rules`, `append-rules`, `remove-rules`, `raw-yaml`; agents cannot mutate `js` steps).
     step: Value,
     /// Optional 0-based target index to insert or move the step to.
     position: Option<usize>,
@@ -328,6 +332,60 @@ struct PipelinePreviewArgs {
     pipeline_yaml: Option<String>,
     /// Candidate ordered array of `pipeline.yaml` v1 step objects (mutually exclusive with `pipeline_yaml`).
     steps: Option<Vec<Value>>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NodesListArgs {
+    /// Node origin filter: "all" (default), "manual", "subscription", or "provider".
+    source: Option<String>,
+    /// Optional profile ID filter for "subscription" or "provider" nodes.
+    profile_id: Option<String>,
+    /// Include hidden nodes (`hidden: true` or listed in `hidden_refs`). Defaults to false.
+    include_hidden: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NodeUpsertArgs {
+    /// Omit to create a new manual node (`nd_...`); provide an existing `node_id` to update in place (preserving `node_id` across password/session rotations).
+    node_id: Option<String>,
+    /// Optional human-readable display name. Pass empty string "" to clear and use runtime `PROTO · server:port`.
+    display_name: Option<String>,
+    /// Optional node tags (deduplicated, trimmed). Omit when updating to keep existing tags.
+    tags: Option<Vec<String>>,
+    /// Single proxy share URI (`socks5://`, `vless://`, `ss://`). Mutually exclusive with `yaml` and `proxy`.
+    uri: Option<String>,
+    /// Native Mihomo single proxy YAML snippet. Mutually exclusive with `uri` and `proxy`.
+    yaml: Option<String>,
+    /// Structured Mihomo proxy mapping object (`type`, `server`, `port`, credentials, etc.). Mutually exclusive with `uri` and `yaml`. Keep `[REDACTED]` on unchanged credentials for same destination to auto-preserve secrets.
+    proxy: Option<Value>,
+    /// Optional optimistic-concurrency revision returned by `verge_nodes_list`; write is rejected with Conflict on mismatch.
+    expected_revision: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NodeSetHiddenArgs {
+    /// Manual node ID (`nd_...`) to hide or unhide. Mutually exclusive with `node_ref`.
+    node_id: Option<String>,
+    /// Non-manual node reference (`sub:<profile_id>:<content_fp>` or `provider:<profile_id>:<provider>:<name>`) to hide or unhide. Mutually exclusive with `node_id`.
+    node_ref: Option<String>,
+    /// Target hidden state (`true` to hide, `false` to show).
+    hidden: bool,
+    /// Optional optimistic-concurrency revision returned by `verge_nodes_list`.
+    expected_revision: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NodeDeleteArgs {
+    /// Manual node ID (`nd_...`) to delete. Blocked with full reference list if referenced by any enabled or disabled pipeline.
+    node_id: String,
+    /// Optional optimistic-concurrency revision returned by `verge_nodes_list`.
+    expected_revision: Option<u64>,
+    /// Set true only after the user explicitly confirms deleting the unreferenced manual node; when omitted or false, returns a confirmation preview without deleting.
+    confirmed: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -865,6 +923,34 @@ fn build_tools() -> Vec<Tool> {
         .with_output_schema::<McpPipelinePreviewOutput>()
         .annotate(read_annotations("Preview Pipeline Config", false)),
         Tool::new(
+            "verge_nodes_list",
+            "List nodes across Verge's unified 3-origin Node Pool (`manual`, `subscription`, and live read-only `provider` nodes from Mihomo `/providers/proxies`), with credential redaction, `hidden` state, `content_fp` (never fabricated for provider nodes), and pipeline references.",
+            schema_for_type::<NodesListArgs>(),
+        )
+        .with_output_schema::<McpNodesListOutput>()
+        .annotate(read_annotations("List Node Pool", false)),
+        Tool::new(
+            "verge_node_upsert",
+            "Create or update a manual node in `profiles/nodes.json` via `uri` (`socks5://`, `vless://`, `ss://`), native Mihomo `yaml`, or structured `proxy` mapping. Updating an existing `node_id` preserves its stable ID across password/session rotations, supports destination-bound `[REDACTED]` credential restoration, validates and reloads Mihomo if referenced by the active profile, and records an UndoRing v2 snapshot.",
+            schema_for_type::<NodeUpsertArgs>(),
+        )
+        .with_output_schema::<McpNodeUpsertOutput>()
+        .annotate(write_annotations("Upsert Manual Node", false, true, false)),
+        Tool::new(
+            "verge_node_set_hidden",
+            "Toggle the `hidden` visibility flag on any node pool entry: a manual node (`node_id`) or a read-only subscription/provider node (`node_ref`: `sub:<profile_id>:<content_fp>` or `provider:<profile_id>:<provider>:<name>`). Records an UndoRing v2 snapshot.",
+            schema_for_type::<NodeSetHiddenArgs>(),
+        )
+        .with_output_schema::<McpNodeSetHiddenOutput>()
+        .annotate(write_annotations("Set Node Hidden State", false, true, false)),
+        Tool::new(
+            "verge_node_delete",
+            "Delete a manual node from `profiles/nodes.json` with a full pipeline delete reference guard across global and all per-profile pipelines (both enabled AND disabled). If referenced, blocks deletion with the full reference list and recommends `verge_node_set_hidden`. For unreferenced nodes, call without `confirmed: true` first for a confirmation preview; records an UndoRing v2 snapshot when deleted.",
+            schema_for_type::<NodeDeleteArgs>(),
+        )
+        .with_output_schema::<McpNodeDeleteOutput>()
+        .annotate(write_annotations("Delete Manual Node", true, false, false)),
+        Tool::new(
             "verge_get_profile_detail",
             "Read any Verge profile (active or inactive): metadata, source kind (local/remote), auto-update policy, redacted YAML (optionally filtered by top-level section), and its JS transform script and enabled state. Never exposes credentials or subscription URLs.",
             schema_for_type::<ProfileDetailArgs>(),
@@ -1221,7 +1307,7 @@ impl ServerHandler for VergeMcpHandler {
             .with_instructions(
                 "Verge local proxy diagnostics and configuration MCP server. Follow these operating rules:\n\
 1. Always inspect first (`verge_status`, `verge_profiles`, `verge_get_profile_detail`, `verge_get_global_layers`, `verge_get_system_proxy`, `verge_get_automation`, `verge_get_app_settings`) to check redacted configuration and runtime state. When troubleshooting unavailable TUN mode, check `verge_status.helper_status` first. Before editing DNS overrides, read the existing persisted `dns_yaml` via `verge_get_global_layers`.\n\
-2. Choose the right editing layer: edit `local` profiles directly via `verge_update_profile_yaml` (keep `[REDACTED]` / `[REDACTED_URL]` on existing nodes/providers/keys so Verge auto-preserves their real credentials on disk, and supply real credentials only for newly added or renamed nodes/providers); for `remote` subscriptions prefer `verge_set_profile_script` so subscription refreshes never overwrite user changes; for structured rule/group/YAML transforms use `verge_pipeline_get`, `verge_pipeline_preview`, `verge_pipeline_upsert_step`, `verge_pipeline_remove_step`, `verge_pipeline_reorder` (prefer `expected_revision` CAS), `verge_add_rule`, `verge_merge_apply`, or `verge_set_global_script`.\n\
+2. Choose the right editing layer: edit `local` profiles directly via `verge_update_profile_yaml` (keep `[REDACTED]` / `[REDACTED_URL]` on existing nodes/providers/keys so Verge auto-preserves their real credentials on disk, and supply real credentials only for newly added or renamed nodes/providers); for `remote` subscriptions prefer `verge_set_profile_script` so subscription refreshes never overwrite user changes; for independent residential/landing nodes use the Node Pool (`verge_nodes_list`, `verge_node_upsert`, `verge_node_set_hidden`, `verge_node_delete`); for structured 9-op transforms (`proxy-node`, `chain-provider`, `upsert-group`, `filter-group`, `prepend-rules`, `append-rules`, `remove-rules`, `raw-yaml`) use `verge_pipeline_get`, `verge_pipeline_preview`, `verge_pipeline_upsert_step`, `verge_pipeline_remove_step`, `verge_pipeline_reorder` (prefer `expected_revision` CAS), `verge_add_rule`, `verge_merge_apply`, or `verge_set_global_script`.\n\
 3. Prefer incremental, non-destructive tools when adjusting lists: for system proxy bypass edits, call `verge_get_system_proxy` then `verge_update_system_proxy` with `add_bypass`/`remove_bypass` so existing user entries are never accidentally cleared; for Wi-Fi network scenes and smart failover, use `verge_get_automation` + `verge_update_automation` (`upsert_scene` / `delete_scene_id`) and `verge_revert_failover`.\n\
 4. Always validate JS transforms with `verge_preview_script` (Boa sandbox + `mihomo -t` + redacted diff) before calling `verge_set_profile_script` or `verge_set_global_script`.\n\
 5. For destructive or connectivity-affecting changes (`verge_delete_profile`, high-impact `verge_update_network_settings`, high-impact `verge_update_system_proxy`, high-impact `verge_update_tailscale_settings`, `verge_update_geodata`, or remote YAML overwrite), call first without `confirmed: true` / `allow_remote_overwrite: true` to inspect the structured impact preview (`needs_confirmation: true`), explain the exact changes and potential disconnect or irreversibility risk to the user in chat, and only re-call with `confirmed: true` / `allow_remote_overwrite: true` after explicit user approval.\n\
@@ -1932,6 +2018,109 @@ impl VergeMcpHandler {
                     out.changed_keys.len(),
                     out.mihomo_valid
                 );
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_nodes_list" => {
+                let parsed: NodesListArgs = parse_args(args)?;
+                let source = parsed
+                    .source
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("all")
+                    .to_ascii_lowercase();
+                if !matches!(
+                    source.as_str(),
+                    "all" | "manual" | "subscription" | "provider"
+                ) {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "source must be 'all', 'manual', 'subscription', or 'provider'",
+                    ));
+                }
+                let profile_id = parsed
+                    .profile_id
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let include_hidden = parsed.include_hidden.unwrap_or(false);
+                let out = self
+                    .backend
+                    .nodes_list(source, profile_id, include_hidden)
+                    .await?;
+                let summary = format!(
+                    "Listed {} node(s) (source={}, hidden_filtered={})",
+                    out.total_count, out.source, out.hidden_filtered_count
+                );
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_node_upsert" => {
+                let parsed: NodeUpsertArgs = parse_args(args)?;
+                let input = McpNodeUpsertInput {
+                    node_id: parsed
+                        .node_id
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty()),
+                    display_name: parsed.display_name,
+                    tags: parsed.tags,
+                    uri: parsed
+                        .uri
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty()),
+                    yaml: parsed
+                        .yaml
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty()),
+                    proxy: parsed.proxy,
+                    expected_revision: parsed.expected_revision,
+                };
+                let out = self.backend.node_upsert(auth.clone(), input).await?;
+                let summary = out.summary.clone();
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_node_set_hidden" => {
+                let parsed: NodeSetHiddenArgs = parse_args(args)?;
+                let node_id = parsed
+                    .node_id
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let node_ref = parsed
+                    .node_ref
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                if node_id.is_some() == node_ref.is_some() {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "verge_node_set_hidden requires exactly one of 'node_id' or 'node_ref'",
+                    ));
+                }
+                let out = self
+                    .backend
+                    .node_set_hidden(
+                        auth.clone(),
+                        node_id,
+                        node_ref,
+                        parsed.hidden,
+                        parsed.expected_revision,
+                    )
+                    .await?;
+                let summary = out.summary.clone();
+                Ok((to_json_value(out)?, summary))
+            }
+            "verge_node_delete" => {
+                let parsed: NodeDeleteArgs = parse_args(args)?;
+                let node_id = parsed.node_id.trim().to_owned();
+                if node_id.is_empty() {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "node_id must not be empty",
+                    ));
+                }
+                let confirmed = parsed.confirmed.unwrap_or(false);
+                let out = self
+                    .backend
+                    .node_delete(auth.clone(), node_id, parsed.expected_revision, confirmed)
+                    .await?;
+                let summary = out.summary.clone();
                 Ok((to_json_value(out)?, summary))
             }
             "verge_get_profile_detail" => {

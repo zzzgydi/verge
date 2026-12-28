@@ -6030,3 +6030,1532 @@ fn mcp_script_undo_restores_previously_disabled_published_script_and_draft_state
     assert_eq!(restored.published.as_deref(), Some(v1_published));
     assert_eq!(restored.draft.as_deref(), Some(v1_draft));
 }
+
+#[test]
+fn phase2_node_pool_mcp_end_to_end_password_rotation_delete_guard_hide_and_undo() {
+    let (mut backend, dir) = super::tests::test_backend("p2-node-pool-e2e");
+    backend.config.binary = super::tests::test_validator_binary(&dir, true);
+    let profile_id = ProfileId::parse("sub_main").unwrap();
+    let base_yaml = r#"mixed-port: 7897
+proxies:
+  - name: JP-Relay
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: sub-relay-secret-xyz
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - JP-Relay
+      - DIRECT
+rules:
+  - MATCH,Proxy
+"#;
+    backend
+        .profiles
+        .import(
+            crate::domain::Profile {
+                id: profile_id.clone(),
+                name: "Main Sub".into(),
+                source: ProfileSource::Local,
+                update_policy: UpdatePolicy::Manual,
+                updated_at: 100,
+                next_update_at: None,
+                consecutive_failures: 0,
+                last_error: None,
+                user_agent: None,
+            },
+            base_yaml,
+        )
+        .unwrap();
+    backend.profiles.select(&profile_id).unwrap();
+
+    let socket = unique_sock("p2-node-pool-e2e");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let mut tray_state = tray::TrayState::new();
+    let (event_tx, _event_rx) = mpsc::channel();
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            event_tx.clone(),
+        )));
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port: pick_free_port(),
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let token = backend.mcp.snapshot().static_token.unwrap();
+    let auth = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token)
+        .unwrap();
+
+    // 1. Create a manual residential SOCKS5 node via URI.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeUpsert {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpNodeUpsertInput {
+                node_id: None,
+                display_name: None,
+                tags: Some(vec!["residential".into(), "us".into()]),
+                uri: Some(
+                    "socks5://alice:pass-v1-secret@104.28.41.91:1080?udp=true#US%20Home".into(),
+                ),
+                yaml: None,
+                proxy: None,
+                expected_revision: Some(0),
+            },
+            reply: tx,
+        },
+    );
+    let created = rx.blocking_recv().unwrap().unwrap();
+    assert!(created.created);
+    assert!(created.node_id.starts_with("nd_"));
+    assert_eq!(created.revision, 1);
+    let node_id = created.node_id.clone();
+    let created_fp = created.node["content_fp"].as_str().unwrap().to_owned();
+    assert_eq!(created.node["effective_name"], "US Home");
+    assert_eq!(created.node["proxy"]["password"], "[REDACTED]");
+    assert!(
+        !serde_json::to_string(&created)
+            .unwrap()
+            .contains("pass-v1-secret")
+    );
+
+    // 2. Reference the manual node from the profile pipeline, then DISABLE that pipeline.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PipelineUpsertStep {
+            auth: auth.clone(),
+            scope: "profile".into(),
+            profile_id: Some(profile_id.as_str().into()),
+            step: serde_json::json!({
+                "id": "stp-us-home",
+                "name": "Inject US Home via JP Relay",
+                "enabled": true,
+                "op": "proxy-node",
+                "with": {
+                    "target": { "node-id": node_id },
+                    "dialer": "JP-Relay",
+                    "groups": ["Proxy"],
+                    "position": "prepend"
+                }
+            }),
+            position: None,
+            expected_revision: None,
+            reply: tx,
+        },
+    );
+    rx.blocking_recv().unwrap().unwrap();
+
+    backend
+        .profiles
+        .set_profile_merge_enabled(&profile_id, false)
+        .unwrap();
+    assert!(!backend.profiles.profile_merge_enabled(&profile_id));
+
+    // 3. Delete reference guard MUST block deletion even when the referencing pipeline is DISABLED!
+    let direct_err = backend
+        .profiles
+        .delete_manual_node(&node_id, None)
+        .unwrap_err();
+    assert_eq!(direct_err.code, ErrorCode::Conflict);
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeDelete {
+            auth: auth.clone(),
+            node_id: node_id.clone(),
+            expected_revision: Some(1),
+            confirmed: true,
+            reply: tx,
+        },
+    );
+    let blocked = rx.blocking_recv().unwrap().unwrap();
+    assert!(!blocked.deleted);
+    assert!(blocked.blocked_by_references);
+    assert_eq!(blocked.references.len(), 1);
+    assert_eq!(blocked.references[0].scope, "profile:sub_main");
+    assert!(!blocked.references[0].pipeline_enabled);
+    assert_eq!(blocked.references[0].step_id, "stp-us-home");
+    assert!(
+        blocked
+            .suggested_action
+            .as_deref()
+            .unwrap_or_default()
+            .contains("verge_node_set_hidden")
+    );
+
+    // 4. Re-enable pipeline, verify compilation uses pass-v1, then rotate password preserving node_id & display_name.
+    backend
+        .profiles
+        .set_profile_merge_enabled(&profile_id, true)
+        .unwrap();
+    let compiled_v1 = backend.profiles.merged_yaml(&profile_id).unwrap();
+    assert!(compiled_v1.contains("US Home"));
+    assert!(compiled_v1.contains("pass-v1-secret"));
+    assert!(compiled_v1.contains("dialer-proxy: JP-Relay"));
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeUpsert {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpNodeUpsertInput {
+                node_id: Some(node_id.clone()),
+                display_name: None,
+                tags: None,
+                uri: Some("socks5://alice:pass-v2-rotated@104.28.41.91:1080?udp=true".into()),
+                yaml: None,
+                proxy: None,
+                expected_revision: Some(1),
+            },
+            reply: tx,
+        },
+    );
+    let rotated = rx.blocking_recv().unwrap().unwrap();
+    assert!(!rotated.created);
+    assert_eq!(rotated.node_id, node_id);
+    assert_eq!(rotated.revision, 2);
+    assert_eq!(rotated.node["effective_name"], "US Home");
+    let rotated_fp = rotated.node["content_fp"].as_str().unwrap().to_owned();
+    assert_ne!(created_fp, rotated_fp);
+    assert!(
+        !serde_json::to_string(&rotated)
+            .unwrap()
+            .contains("pass-v2-rotated")
+    );
+
+    let compiled_v2 = backend.profiles.merged_yaml(&profile_id).unwrap();
+    assert!(compiled_v2.contains("pass-v2-rotated"));
+    assert!(!compiled_v2.contains("pass-v1-secret"));
+
+    // 5. Destination-bound placeholder restore on NodeUpsert: same destination succeeds, changed server fails closed.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeUpsert {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpNodeUpsertInput {
+                node_id: Some(node_id.clone()),
+                display_name: None,
+                tags: None,
+                uri: None,
+                yaml: None,
+                proxy: Some(serde_json::json!({
+                    "type": "socks5",
+                    "server": "104.28.41.91",
+                    "port": 1080,
+                    "username": "alice",
+                    "password": "[REDACTED]",
+                    "udp": false
+                })),
+                expected_revision: Some(2),
+            },
+            reply: tx,
+        },
+    );
+    let restored_ok = rx.blocking_recv().unwrap().unwrap();
+    assert_eq!(restored_ok.revision, 3);
+    assert_eq!(
+        backend.profiles.nodes().get(&node_id).unwrap().proxy["password"].as_str(),
+        Some("pass-v2-rotated")
+    );
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeUpsert {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpNodeUpsertInput {
+                node_id: Some(node_id.clone()),
+                display_name: None,
+                tags: None,
+                uri: None,
+                yaml: None,
+                proxy: Some(serde_json::json!({
+                    "type": "socks5",
+                    "server": "evil.attacker.invalid",
+                    "port": 1080,
+                    "username": "alice",
+                    "password": "[REDACTED]"
+                })),
+                expected_revision: Some(3),
+            },
+            reply: tx,
+        },
+    );
+    let exfil_err = rx.blocking_recv().unwrap().unwrap_err();
+    assert_eq!(exfil_err.code, ErrorCode::ValidationFailed);
+
+    // 6. List unified nodes (manual + subscription), verify redaction, hide both, and verify filtering + undo.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodesList {
+            source: "all".into(),
+            profile_id: None,
+            include_hidden: false,
+            reply: tx,
+        },
+    );
+    let list_all = rx.blocking_recv().unwrap().unwrap();
+    assert_eq!(list_all.total_count, 2);
+    let list_json = serde_json::to_string(&list_all).unwrap();
+    assert!(!list_json.contains("pass-v2-rotated"));
+    assert!(!list_json.contains("sub-relay-secret-xyz"));
+    let sub_node = list_all
+        .nodes
+        .iter()
+        .find(|n| n.origin == "subscription")
+        .expect("subscription node");
+    let sub_ref = sub_node.node_ref.clone();
+    assert!(sub_ref.starts_with("sub:sub_main:sha256:"));
+    assert!(sub_node.read_only);
+
+    // Hide manual node + subscription node_ref.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeSetHidden {
+            auth: auth.clone(),
+            node_id: Some(node_id.clone()),
+            node_ref: None,
+            hidden: true,
+            expected_revision: Some(3),
+            reply: tx,
+        },
+    );
+    let hide_manual = rx.blocking_recv().unwrap().unwrap();
+    assert!(hide_manual.changed);
+    assert_eq!(hide_manual.revision, 4);
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeSetHidden {
+            auth: auth.clone(),
+            node_id: None,
+            node_ref: Some(sub_ref.clone()),
+            hidden: true,
+            expected_revision: Some(4),
+            reply: tx,
+        },
+    );
+    let hide_sub = rx.blocking_recv().unwrap().unwrap();
+    assert!(hide_sub.changed);
+    let hide_sub_undo = hide_sub.undo_snapshot_id.expect("undo id");
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodesList {
+            source: "all".into(),
+            profile_id: None,
+            include_hidden: false,
+            reply: tx,
+        },
+    );
+    let filtered = rx.blocking_recv().unwrap().unwrap();
+    assert_eq!(filtered.total_count, 0);
+    assert_eq!(filtered.hidden_filtered_count, 2);
+
+    // Undo hiding the subscription node via UndoRing v2.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth: auth.clone(),
+            snapshot_id: Some(hide_sub_undo),
+            reply: tx,
+        },
+    );
+    rx.blocking_recv().unwrap().unwrap();
+    assert!(!backend.profiles.nodes().is_ref_hidden(&sub_ref));
+
+    // 7. Remove pipeline reference -> NodeDelete soft-confirms first, then deletes, then Undo restores it!
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PipelineRemoveStep {
+            auth: auth.clone(),
+            scope: "profile".into(),
+            profile_id: Some(profile_id.as_str().into()),
+            step_id: "stp-us-home".into(),
+            expected_revision: None,
+            reply: tx,
+        },
+    );
+    rx.blocking_recv().unwrap().unwrap();
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeDelete {
+            auth: auth.clone(),
+            node_id: node_id.clone(),
+            expected_revision: None,
+            confirmed: false,
+            reply: tx,
+        },
+    );
+    let preview_del = rx.blocking_recv().unwrap().unwrap();
+    assert!(!preview_del.deleted);
+    assert!(preview_del.needs_confirmation);
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeDelete {
+            auth: auth.clone(),
+            node_id: node_id.clone(),
+            expected_revision: None,
+            confirmed: true,
+            reply: tx,
+        },
+    );
+    let deleted = rx.blocking_recv().unwrap().unwrap();
+    assert!(deleted.deleted);
+    assert!(backend.profiles.nodes().get(&node_id).is_none());
+    let del_undo = deleted.undo_snapshot_id.expect("delete undo id");
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth,
+            snapshot_id: Some(del_undo),
+            reply: tx,
+        },
+    );
+    rx.blocking_recv().unwrap().unwrap();
+    assert!(backend.profiles.nodes().get(&node_id).is_some());
+}
+
+#[test]
+fn phase2_pipeline_nine_ops_targets_cycles_chain_provider_and_mcp_redaction() {
+    let (mut backend, dir) = super::tests::test_backend("p2-nine-ops-e2e");
+    backend.config.binary = super::tests::test_validator_binary(&dir, true);
+    let profile_id = ProfileId::parse("chain_sub").unwrap();
+    let base_yaml = r#"mixed-port: 7897
+proxies:
+  - name: Entry-JP
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-128-gcm
+    password: entry-secret
+  - name: Static-US
+    type: socks5
+    server: 198.51.100.2
+    port: 1080
+    username: static_u
+    password: static-password-01
+proxy-providers:
+  hk-provider:
+    type: file
+    path: ./hk.yaml
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - Entry-JP
+      - Static-US
+      - DIRECT
+rules:
+  - MATCH,Proxy
+"#;
+    backend
+        .profiles
+        .import(
+            crate::domain::Profile {
+                id: profile_id.clone(),
+                name: "Chain Sub".into(),
+                source: ProfileSource::Local,
+                update_policy: UpdatePolicy::Manual,
+                updated_at: 200,
+                next_update_at: None,
+                consecutive_failures: 0,
+                last_error: None,
+                user_agent: None,
+            },
+            base_yaml,
+        )
+        .unwrap();
+    backend.profiles.select(&profile_id).unwrap();
+
+    // Create a manual node for target.node-id.
+    let imported =
+        crate::config::parse_proxy_uri("socks5://pool_u:pool-secret-1@203.0.113.50:1080#Pool-Exit")
+            .unwrap();
+    let pool_node = backend
+        .profiles
+        .upsert_manual_node(imported.into(), None, 200)
+        .unwrap();
+
+    // Pipeline exercising all 4 `proxy-node` targets + `chain-provider`.
+    let pipeline_yaml = format!(
+        r#"version: 1
+steps:
+  - id: stp-node-id
+    name: Pool Node Target
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        node-id: {node_id}
+      dialer: Entry-JP
+      groups:
+        - Proxy
+  - id: stp-static-proxy
+    name: Static Proxy Target
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        proxy: Static-US
+      dialer: Entry-JP
+  - id: stp-inline
+    name: Inline Target
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        inline:
+          type: socks5
+          server: 203.0.113.51
+          port: 1081
+          username: inl_u
+          password: inline-super-secret
+      alias: Inline-Exit
+      dialer: Entry-JP
+      groups:
+        - Proxy
+  - id: stp-uri
+    name: URI Target
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        uri: "socks5://uri_u:uri-super-secret@203.0.113.52:1082#URI-Exit"
+      dialer: Entry-JP
+      groups:
+        - Proxy
+  - id: stp-chain-prov
+    name: Chain HK Provider
+    enabled: true
+    op: chain-provider
+    with:
+      provider: hk-provider
+      dialer: Entry-JP
+      override-expr: "name contains 'IEPL'"
+"#,
+        node_id = pool_node.node_id
+    );
+
+    backend
+        .profiles
+        .set_profile_merge_yaml(&profile_id, &pipeline_yaml)
+        .unwrap();
+
+    let effective = backend.profiles.effective_value(&profile_id).unwrap();
+    let proxies = effective["proxies"].as_sequence().unwrap();
+    let find_proxy = |name: &str| {
+        proxies
+            .iter()
+            .find(|p| p["name"].as_str() == Some(name))
+            .unwrap_or_else(|| panic!("missing proxy {name}"))
+    };
+    assert_eq!(
+        find_proxy("Pool-Exit")["dialer-proxy"].as_str(),
+        Some("Entry-JP")
+    );
+    assert_eq!(
+        find_proxy("Pool-Exit")["password"].as_str(),
+        Some("pool-secret-1")
+    );
+    assert_eq!(
+        find_proxy("Static-US")["dialer-proxy"].as_str(),
+        Some("Entry-JP")
+    );
+    assert_eq!(
+        find_proxy("Inline-Exit")["dialer-proxy"].as_str(),
+        Some("Entry-JP")
+    );
+    assert_eq!(
+        find_proxy("Inline-Exit")["password"].as_str(),
+        Some("inline-super-secret")
+    );
+    assert_eq!(
+        find_proxy("URI-Exit")["dialer-proxy"].as_str(),
+        Some("Entry-JP")
+    );
+    assert_eq!(
+        find_proxy("URI-Exit")["password"].as_str(),
+        Some("uri-super-secret")
+    );
+
+    assert_eq!(
+        effective["proxy-providers"]["hk-provider"]["override"]["dialer-proxy"].as_str(),
+        Some("Entry-JP")
+    );
+    assert_eq!(
+        effective["proxy-providers"]["hk-provider"]["override"]["override-expr"]
+            .as_sequence()
+            .and_then(|seq| seq.first())
+            .and_then(serde_yaml::Value::as_str),
+        Some("name contains 'IEPL'")
+    );
+
+    // Reject conflicting inline.dialer-proxy + with.dialer.
+    let conflict_pipeline = r#"version: 1
+steps:
+  - id: stp-bad
+    name: Conflict
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        inline:
+          type: socks5
+          server: 203.0.113.55
+          port: 1080
+          dialer-proxy: Entry-JP
+      dialer: Static-US
+"#;
+    let err = backend
+        .profiles
+        .preview_profile_merge(&profile_id, conflict_pipeline)
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ValidationFailed);
+
+    // Reject DFS cycle (Entry-JP -> Proxy group containing Entry-JP).
+    let cycle_pipeline = r#"version: 1
+steps:
+  - id: stp-cycle
+    name: Cycle via Group
+    enabled: true
+    op: proxy-node
+    with:
+      target:
+        proxy: Entry-JP
+      dialer: Proxy
+"#;
+    let err = backend
+        .profiles
+        .preview_profile_merge(&profile_id, cycle_pipeline)
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ValidationFailed);
+
+    // Verify MCP PipelineGet redacts target.inline and target.uri secrets, and
+    // PipelineUpsertStep restores destination-bound placeholders cleanly.
+    let socket = unique_sock("p2-nine-ops-mcp");
+    let (server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let mut tray_state = tray::TrayState::new();
+    let (event_tx, _event_rx) = mpsc::channel();
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            event_tx.clone(),
+        )));
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port: pick_free_port(),
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let token = backend.mcp.snapshot().static_token.unwrap();
+    let auth = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token)
+        .unwrap();
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PipelineGet {
+            scope: "profile".into(),
+            profile_id: Some(profile_id.as_str().into()),
+            reply: tx,
+        },
+    );
+    let got = rx.blocking_recv().unwrap().unwrap();
+    let got_str = serde_json::to_string(&got).unwrap();
+    assert!(!got_str.contains("inline-super-secret"));
+    assert!(!got_str.contains("uri-super-secret"));
+
+    // Round-trip redacted inline step with updated alias on same destination -> succeeds and preserves real password.
+    let mut inline_step = got.pipeline["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "stp-inline")
+        .unwrap()
+        .clone();
+    inline_step["with"]["alias"] = serde_json::json!("Inline-Exit-Renamed");
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PipelineUpsertStep {
+            auth: auth.clone(),
+            scope: "profile".into(),
+            profile_id: Some(profile_id.as_str().into()),
+            step: inline_step.clone(),
+            position: None,
+            expected_revision: Some(got.revision),
+            reply: tx,
+        },
+    );
+    rx.blocking_recv().unwrap().unwrap();
+    let effective_after = backend.profiles.effective_value(&profile_id).unwrap();
+    let renamed = effective_after["proxies"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"].as_str() == Some("Inline-Exit-Renamed"))
+        .expect("renamed inline proxy");
+    assert_eq!(renamed["password"].as_str(), Some("inline-super-secret"));
+
+    // Attempting to redirect redacted inline step to a different server fails closed.
+    inline_step["with"]["target"]["inline"]["server"] = serde_json::json!("evil.example.invalid");
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::PipelineUpsertStep {
+            auth,
+            scope: "profile".into(),
+            profile_id: Some(profile_id.as_str().into()),
+            step: inline_step,
+            position: None,
+            expected_revision: None,
+            reply: tx,
+        },
+    );
+    let err = rx.blocking_recv().unwrap().unwrap_err();
+    assert_eq!(err.code, ErrorCode::ValidationFailed);
+}
+
+#[cfg(unix)]
+#[test]
+fn phase2_subscription_refresh_lock_diff_auto_reselect_and_live_provider_nodes() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    let mut nonce = [0u8; 4];
+    getrandom::fill(&mut nonce).unwrap();
+    let dir = PathBuf::from(format!("/tmp/vp2-{}", hex::encode(nonce)));
+    fs::create_dir_all(&dir).unwrap();
+    let config = super::BackendConfig {
+        channel: crate::identity::AppChannel::Stable,
+        binary: super::tests::test_validator_binary(&dir, true),
+        manifest: dir.join("missing-manifest.json"),
+        controller: SocketAddr::from(([127, 0, 0, 1], pick_free_port())),
+        secret: "secret".into(),
+        services: vec!["Wi-Fi".into()],
+        recovery_path: dir.join("recovery.json"),
+        helper_socket: dir.join("helper.sock"),
+        data_dir: dir.clone(),
+    };
+    fs::create_dir_all(config.internal_socket().parent().unwrap()).unwrap();
+    let dummy_runtime = dir.join("runtime.yaml");
+    fs::write(&dummy_runtime, "mode: rule\n").unwrap();
+    let mut backend = Backend::new(config.clone()).unwrap();
+    let profile_id = ProfileId::parse("airport").unwrap();
+    let yaml_v1 = r#"mixed-port: 7897
+proxies:
+  - name: JP-Old
+    type: socks5
+    server: 198.51.100.3
+    port: 1080
+    username: jp
+    password: jp-secret-unique
+  - name: Dup-A
+    type: ss
+    server: 203.0.113.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: same-dup-password
+  - name: Dup-B
+    type: ss
+    server: 203.0.113.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: same-dup-password
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [JP-Old, DIRECT]
+  - name: Ambiguous
+    type: select
+    proxies: [Dup-A, Dup-B, DIRECT]
+rules:
+  - MATCH,Proxy
+"#;
+    let yaml_v2 = r#"mixed-port: 7897
+proxies:
+  - name: JP-New
+    type: SOCKS5
+    server: 198.51.100.3
+    port: 1080
+    username: jp
+    password: jp-secret-unique
+  - name: Dup-New-1
+    type: ss
+    server: 203.0.113.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: same-dup-password
+  - name: Dup-New-2
+    type: ss
+    server: 203.0.113.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: same-dup-password
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [JP-New, DIRECT]
+  - name: Ambiguous
+    type: select
+    proxies: [Dup-New-1, Dup-New-2, DIRECT]
+rules:
+  - MATCH,Proxy
+"#;
+
+    backend
+        .profiles
+        .import(
+            crate::domain::Profile {
+                id: profile_id.clone(),
+                name: "Airport".into(),
+                source: ProfileSource::Remote {
+                    url: "https://example.invalid/sub.yaml".into(),
+                },
+                update_policy: UpdatePolicy::Manual,
+                updated_at: 1000,
+                next_update_at: None,
+                consecutive_failures: 0,
+                last_error: None,
+                user_agent: None,
+            },
+            yaml_v1,
+        )
+        .unwrap();
+    backend.profiles.select(&profile_id).unwrap();
+
+    // Attach mock Mihomo controller on the internal unix socket.
+    let mihomo_cfg = crate::mihomo::MihomoConfig {
+        binary: config.binary.clone(),
+        working_dir: dir.clone(),
+        controller: config.controller,
+        secret: config.secret.clone(),
+        max_restarts: 1,
+        restart_backoff: Duration::from_millis(50),
+        stop_timeout: Duration::from_secs(1),
+        log_capacity: 64,
+    };
+    let supervisor = crate::mihomo::CoreSupervisor::new(mihomo_cfg, dummy_runtime).unwrap();
+    let runtime = config.build_runtime().unwrap();
+    backend.engine = Some(Engine {
+        supervisor,
+        runtime,
+    });
+
+    let listener = UnixListener::bind(config.internal_socket()).unwrap();
+    let recorded_puts = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let puts_srv = recorded_puts.clone();
+
+    // Serve 4 deterministic Mihomo REST calls:
+    // 1) GET /proxies (before refresh)
+    // 2) GET /proxies (after refresh)
+    // 3) PUT /proxies/Proxy (unique auto-reselect -> JP-New)
+    // 4) GET /providers/proxies (live read-only provider listing)
+    let server_thread = std::thread::spawn(move || {
+        let mut get_proxies_calls = 0usize;
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_len = rest.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if content_len > 0 {
+                reader.read_exact(&mut body).unwrap();
+            }
+            let body_str = String::from_utf8_lossy(&body).into_owned();
+            let parts: Vec<&str> = request_line.split_whitespace().collect();
+            let (method, path) = (parts[0], parts[1]);
+
+            let (status, resp_body) = match (method, path) {
+                ("GET", "/proxies") => {
+                    get_proxies_calls += 1;
+                    if get_proxies_calls == 1 {
+                        (
+                            "200 OK",
+                            r#"{"proxies":{
+                                "Proxy":{"type":"Selector","now":"JP-Old","all":["JP-Old","DIRECT"]},
+                                "Ambiguous":{"type":"Selector","now":"Dup-A","all":["Dup-A","Dup-B","DIRECT"]},
+                                "JP-Old":{"type":"Socks5"},
+                                "Dup-A":{"type":"Shadowsocks"},
+                                "Dup-B":{"type":"Shadowsocks"},"DIRECT":{"type":"Direct"}
+                            }}"#,
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"proxies":{
+                                "Proxy":{"type":"Selector","now":"DIRECT","all":["JP-New","DIRECT"]},
+                                "Ambiguous":{"type":"Selector","now":"DIRECT","all":["Dup-New-1","Dup-New-2","DIRECT"]},
+                                "JP-New":{"type":"Socks5"},
+                                "Dup-New-1":{"type":"Shadowsocks"},
+                                "Dup-New-2":{"type":"Shadowsocks"},"DIRECT":{"type":"Direct"}
+                            }}"#,
+                        )
+                    }
+                }
+                ("PUT", p) => {
+                    puts_srv.lock().unwrap().push((p.to_owned(), body_str));
+                    ("204 No Content", "")
+                }
+                ("GET", "/providers/proxies") => (
+                    "200 OK",
+                    r#"{"providers":{
+                        "default":{"vehicleType":"Compatible","proxies":[{"name":"JP-New","type":"Socks5"}]},
+                        "hk-provider":{"vehicleType":"HTTP","proxies":[{"name":"HK-IEPL-01","type":"Vless","udp":true,"history":[{"delay":31}]}]}
+                    }}"#,
+                ),
+                other => panic!("unexpected mock Mihomo request: {other:?}"),
+            };
+
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    // 1. Snapshot pre-refresh selections.
+    let pre_selections = backend.snapshot_select_group_selections();
+    assert_eq!(
+        pre_selections.get("Proxy").map(String::as_str),
+        Some("JP-Old")
+    );
+    assert_eq!(
+        pre_selections.get("Ambiguous").map(String::as_str),
+        Some("Dup-A")
+    );
+
+    // 2. Rotate previous.yaml, write source.yaml + minimal lock.json.
+    backend
+        .profiles
+        .replace_yaml(&profile_id, yaml_v2, 2000)
+        .unwrap();
+
+    // Verify minimal lock.json on disk (ONLY version, source_sha256, refreshed_at).
+    let lock_path = backend
+        .profiles
+        .paths()
+        .profile_lock_file(profile_id.as_str());
+    let lock_raw: serde_json::Value =
+        serde_json::from_slice(&fs::read(&lock_path).unwrap()).unwrap();
+    let lock_obj = lock_raw.as_object().unwrap();
+    assert_eq!(lock_obj.len(), 3);
+    assert_eq!(lock_obj["version"], 1);
+    assert_eq!(lock_obj["refreshed_at"], 2000);
+    assert_eq!(
+        lock_obj["source_sha256"].as_str(),
+        Some(crate::config::lock::sha256_hex(yaml_v2.as_bytes()).as_str())
+    );
+
+    // Verify on-demand diff classifies unique rename + ambiguous duplicate.
+    let diff = backend
+        .profiles
+        .profile_subscription_diff(&profile_id)
+        .unwrap()
+        .expect("previous.yaml exists");
+    assert_eq!(diff.renamed.len(), 1);
+    assert_eq!(diff.renamed[0].old_name, "JP-Old");
+    assert_eq!(diff.renamed[0].new_name, "JP-New");
+    assert_eq!(diff.ambiguous_fingerprints.len(), 1);
+
+    // 3. Apply auto-reselections: ONLY Proxy -> JP-New fires; Ambiguous is skipped + warned!
+    let applied = backend.apply_subscription_refresh_reselections(&profile_id, &pre_selections);
+    assert_eq!(applied.len(), 1);
+    assert_eq!(applied[0].group, "Proxy");
+    assert_eq!(applied[0].next_selected, "JP-New");
+    assert!(
+        backend
+            .app_log_buffer
+            .iter()
+            .any(|ev| ev.level == "warning" && ev.payload.contains("ambiguous duplicate"))
+    );
+
+    // 4. Verify MCP verge_nodes_list(source="provider") returns live read-only provider node
+    // without faking content_fp/proxy, skipping Compatible default provider!
+    let socket = unique_sock("p2-provider-list");
+    let (ipc_server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let mut tray_state = tray::TrayState::new();
+    let (event_tx, _event_rx) = mpsc::channel();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &ipc_server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodesList {
+            source: "provider".into(),
+            profile_id: None,
+            include_hidden: false,
+            reply: tx,
+        },
+    );
+    let provider_list = rx.blocking_recv().unwrap().unwrap();
+    assert_eq!(provider_list.total_count, 1);
+    let pnode = &provider_list.nodes[0];
+    assert_eq!(pnode.origin, "provider");
+    assert_eq!(pnode.provider.as_deref(), Some("hk-provider"));
+    assert_eq!(pnode.name, "HK-IEPL-01");
+    assert_eq!(pnode.node_ref, "provider:airport:hk-provider:HK-IEPL-01");
+    assert!(pnode.read_only);
+    assert!(pnode.content_fp.is_none());
+    assert!(pnode.endpoint_fp.is_none());
+    assert!(pnode.proxy.is_none());
+    assert_eq!(pnode.delay_ms, Some(31));
+
+    server_thread.join().unwrap();
+    let puts = recorded_puts.lock().unwrap();
+    assert_eq!(puts.len(), 1);
+    assert_eq!(puts[0].0, "/proxies/Proxy");
+    assert!(puts[0].1.contains("\"JP-New\""));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_undo_node_pool_blocks_removing_referenced_node_across_enabled_and_disabled_pipelines() {
+    let mut nonce = [0u8; 4];
+    getrandom::fill(&mut nonce).unwrap();
+    let dir = PathBuf::from(format!("/tmp/vp2-undo-guard-{}", hex::encode(nonce)));
+    fs::create_dir_all(&dir).unwrap();
+    let config = super::BackendConfig {
+        channel: crate::identity::AppChannel::Stable,
+        binary: super::tests::test_validator_binary(&dir, true),
+        manifest: dir.join("missing-manifest.json"),
+        controller: SocketAddr::from(([127, 0, 0, 1], pick_free_port())),
+        secret: "secret".into(),
+        services: vec!["Wi-Fi".into()],
+        recovery_path: dir.join("recovery.json"),
+        helper_socket: dir.join("helper.sock"),
+        data_dir: dir.clone(),
+    };
+    let mut backend = Backend::new(config).unwrap();
+    let profile_id = ProfileId::parse("prof-guard").unwrap();
+    backend
+        .profiles
+        .import(
+            crate::domain::Profile {
+                id: profile_id.clone(),
+                name: "Guard Profile".into(),
+                source: ProfileSource::Local,
+                update_policy: UpdatePolicy::Manual,
+                updated_at: 1000,
+                next_update_at: None,
+                consecutive_failures: 0,
+                last_error: None,
+                user_agent: None,
+            },
+            "mixed-port: 7890\nproxies:\n  - name: Entry-JP\n    type: socks5\n    server: 198.51.100.1\n    port: 1080\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies: [Entry-JP, DIRECT]\nrules:\n  - MATCH,Proxy\n",
+        )
+        .unwrap();
+    backend.profiles.select(&profile_id).unwrap();
+
+    let socket = unique_sock("p2-undo-ref-guard");
+    let (ipc_server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let mut tray_state = tray::TrayState::new();
+    let (event_tx, _event_rx) = mpsc::channel();
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            event_tx.clone(),
+        )));
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port: pick_free_port(),
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let token = backend.mcp.snapshot().static_token.unwrap();
+    let auth = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token)
+        .unwrap();
+
+    // 1. Add a manual node via MCP (pushes a NodePool undo snapshot whose previous_nodes is empty).
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &ipc_server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::NodeUpsert {
+            auth: auth.clone(),
+            input: crate::mcp::backend::McpNodeUpsertInput {
+                node_id: None,
+                display_name: Some("US-Guarded".into()),
+                tags: None,
+                uri: None,
+                yaml: None,
+                proxy: Some(serde_json::json!({
+                    "type": "socks5",
+                    "server": "203.0.113.55",
+                    "port": 1080,
+                    "password": "pw-guarded"
+                })),
+                expected_revision: None,
+            },
+            reply: tx,
+        },
+    );
+    let upsert_out = rx.blocking_recv().unwrap().unwrap();
+    let node_id = upsert_out.node_id.clone();
+
+    // 2. Reference that node in a DISABLED profile pipeline step (even disabled steps must block!).
+    let ref_pipeline = format!(
+        r#"version: 1
+steps:
+  - id: stp-disabled-ref
+    name: Disabled ref to US-Guarded
+    enabled: false
+    op: proxy-node
+    with:
+      target:
+        node-id: {node_id}
+      groups: [Proxy]
+"#
+    );
+    backend
+        .profiles
+        .set_profile_merge_yaml(&profile_id, &ref_pipeline)
+        .unwrap();
+
+    // 3. Attempting MCP revert on the NodePool snapshot MUST fail with ErrorCode::Conflict!
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &ipc_server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth: auth.clone(),
+            snapshot_id: None,
+            reply: tx,
+        },
+    );
+    let conflict = rx
+        .blocking_recv()
+        .unwrap()
+        .expect_err("undo removing referenced manual node must reject with Conflict");
+    assert_eq!(conflict.code, ErrorCode::Conflict);
+    assert!(conflict.message.contains("stp-disabled-ref"));
+    assert!(conflict.message.contains(&node_id));
+    assert!(
+        backend.profiles.nodes().get(&node_id).is_some(),
+        "manual node must remain intact after rejected undo"
+    );
+
+    // 4. After clearing the pipeline reference, revert succeeds cleanly.
+    backend
+        .profiles
+        .set_profile_merge_yaml(&profile_id, "version: 1\nsteps: []\n")
+        .unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_task(
+        &mut backend,
+        &ipc_server,
+        &mut tray_state,
+        &event_tx,
+        super::mcp::DaemonMcpTask::RevertLastChange {
+            auth,
+            snapshot_id: None,
+            reply: tx,
+        },
+    );
+    let reverted = rx.blocking_recv().unwrap().unwrap();
+    assert!(reverted.reverted);
+    assert!(backend.profiles.nodes().get(&node_id).is_none());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn selector_auto_reselection_runs_only_on_subscription_refresh_not_local_yaml_edits() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    let mut nonce = [0u8; 4];
+    getrandom::fill(&mut nonce).unwrap();
+    let dir = PathBuf::from(format!("/tmp/vp2-reselect-{}", hex::encode(nonce)));
+    fs::create_dir_all(&dir).unwrap();
+    let mixed_port = pick_free_port();
+    let fake_core = dir.join("fake-core.sh");
+    fs::write(
+        &fake_core,
+        format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do if [ \"$arg\" = \"-t\" ]; then exit 0; fi; done\nexec python3 -c \"import socket,signal,time,sys\ns=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind(('127.0.0.1',{mixed_port}));s.listen(5)\nsignal.signal(signal.SIGTERM,lambda *_:sys.exit(0))\nwhile True:time.sleep(1)\"\n"
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&fake_core, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let config = super::BackendConfig {
+        channel: crate::identity::AppChannel::Stable,
+        binary: fake_core,
+        manifest: dir.join("missing-manifest.json"),
+        controller: SocketAddr::from(([127, 0, 0, 1], pick_free_port())),
+        secret: "secret".into(),
+        services: vec!["Wi-Fi".into()],
+        recovery_path: dir.join("recovery.json"),
+        helper_socket: dir.join("helper.sock"),
+        data_dir: dir.clone(),
+    };
+    fs::create_dir_all(config.internal_socket().parent().unwrap()).unwrap();
+    let dummy_runtime = dir.join("runtime.yaml");
+    fs::write(&dummy_runtime, "mode: rule\n").unwrap();
+    let mut backend = Backend::new(config.clone()).unwrap();
+    let profile_id = ProfileId::parse("remote-sub").unwrap();
+
+    let yaml_v1 = format!(
+        r#"mixed-port: {mixed_port}
+proxies:
+  - name: JP-Old
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+    password: secret-jp
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [JP-Old, DIRECT]
+rules:
+  - MATCH,Proxy
+"#
+    );
+    let yaml_local_edit = format!(
+        r#"mixed-port: {mixed_port}
+proxies:
+  - name: JP-Local-Renamed
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+    password: secret-jp
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [JP-Local-Renamed, DIRECT]
+rules:
+  - MATCH,Proxy
+"#
+    );
+    let yaml_remote_refresh = format!(
+        r#"mixed-port: {mixed_port}
+proxies:
+  - name: JP-Remote-Refreshed
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+    password: secret-jp
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [JP-Remote-Refreshed, DIRECT]
+rules:
+  - MATCH,Proxy
+"#
+    );
+
+    backend
+        .profiles
+        .import(
+            crate::domain::Profile {
+                id: profile_id.clone(),
+                name: "Remote Sub".into(),
+                source: ProfileSource::Remote {
+                    url: "https://example.com/sub.yaml".into(),
+                },
+                update_policy: UpdatePolicy::Manual,
+                updated_at: 1000,
+                next_update_at: None,
+                consecutive_failures: 0,
+                last_error: None,
+                user_agent: None,
+            },
+            &yaml_v1,
+        )
+        .unwrap();
+    backend.profiles.select(&profile_id).unwrap();
+
+    let (event_tx, _event_rx) = mpsc::channel();
+    backend
+        .mcp
+        .attach_backend(Arc::new(super::mcp::DaemonMcpBackend::new(
+            event_tx.clone(),
+        )));
+    backend
+        .execute_profile(AppCommand::UpdateMcpSettings {
+            settings: McpSettings {
+                enabled: true,
+                port: pick_free_port(),
+                access_mode: McpAccessMode::ReadWrite,
+                static_token_enabled: true,
+            },
+        })
+        .unwrap();
+    let token = backend.mcp.snapshot().static_token.unwrap();
+    let auth = backend
+        .mcp
+        .shared_state()
+        .authenticate_bearer(&token)
+        .unwrap();
+
+    let mihomo_cfg = crate::mihomo::MihomoConfig {
+        binary: config.binary.clone(),
+        working_dir: dir.clone(),
+        controller: config.controller,
+        secret: config.secret.clone(),
+        max_restarts: 1,
+        restart_backoff: Duration::from_millis(50),
+        stop_timeout: Duration::from_secs(1),
+        log_capacity: 64,
+    };
+    let mut supervisor = crate::mihomo::CoreSupervisor::new(mihomo_cfg, dummy_runtime).unwrap();
+    supervisor.set_internal_socket(config.internal_socket());
+    let runtime = config.build_runtime().unwrap();
+    backend.engine = Some(Engine {
+        supervisor,
+        runtime,
+    });
+
+    let listener = UnixListener::bind(config.internal_socket()).unwrap();
+    let recorded_proxy_puts = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let puts_srv = recorded_proxy_puts.clone();
+    let get_proxies_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let get_proxies_srv = get_proxies_calls.clone();
+    let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = stop_flag.clone();
+    listener.set_nonblocking(true).unwrap();
+
+    let configs_json = format!(r#"{{"mode":"rule","mixed-port":{mixed_port}}}"#);
+    let server_thread = std::thread::spawn(move || {
+        while !stop_srv.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_len = rest.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if content_len > 0 {
+                reader.read_exact(&mut body).unwrap();
+            }
+            let body_str = String::from_utf8_lossy(&body).into_owned();
+            let parts: Vec<&str> = request_line.split_whitespace().collect();
+            let (method, path) = (parts[0], parts[1]);
+
+            let (status, resp_body): (&str, String) = match (method, path) {
+                ("GET", "/version") => ("200 OK", r#"{"version":"v1.19.36"}"#.into()),
+                ("GET", "/configs") => ("200 OK", configs_json.clone()),
+                ("PUT", p) if p.starts_with("/configs") => ("204 No Content", String::new()),
+                ("GET", "/proxies") => {
+                    let call_no =
+                        get_proxies_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    if call_no == 1 {
+                        (
+                            "200 OK",
+                            r#"{"proxies":{"Proxy":{"type":"Selector","now":"JP-Local-Renamed","all":["JP-Local-Renamed","DIRECT"]},"JP-Local-Renamed":{"type":"Socks5"},"DIRECT":{"type":"Direct"}}}"#
+                                .into(),
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"proxies":{"Proxy":{"type":"Selector","now":"DIRECT","all":["JP-Remote-Refreshed","DIRECT"]},"JP-Remote-Refreshed":{"type":"Socks5"},"DIRECT":{"type":"Direct"}}}"#
+                                .into(),
+                        )
+                    }
+                }
+                ("PUT", p) if p.starts_with("/proxies/") => {
+                    puts_srv.lock().unwrap().push((p.to_owned(), body_str));
+                    ("204 No Content", String::new())
+                }
+                other => panic!("unexpected mock Mihomo request: {other:?}"),
+            };
+
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    // 1. Generic local UpdateProfileYaml MUST NOT query /proxies or trigger selector auto-reselection!
+    backend
+        .execute_profile(AppCommand::UpdateProfileYaml {
+            id: profile_id.clone(),
+            yaml: yaml_local_edit,
+        })
+        .unwrap();
+    assert_eq!(
+        get_proxies_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "local UpdateProfileYaml must NOT snapshot/diff selectors for auto-reselection"
+    );
+    assert!(
+        recorded_proxy_puts.lock().unwrap().is_empty(),
+        "local UpdateProfileYaml must NOT auto-reselect proxy groups"
+    );
+
+    // 2. MCP async remote subscription refresh (`DaemonMcpCommit::UpdateProfileYaml`) MUST auto-reselect!
+    let socket = unique_sock("p2-reselect-mcp");
+    let (ipc_server, _incoming) = IpcServer::bind(&socket).unwrap();
+    let mut tray_state = tray::TrayState::new();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    super::mcp::handle_commit(
+        &mut backend,
+        &ipc_server,
+        &mut tray_state,
+        super::mcp::DaemonMcpCommit::UpdateProfileYaml {
+            auth,
+            profile_id: profile_id.clone(),
+            profile_name: "Remote Sub".into(),
+            yaml: yaml_remote_refresh,
+            reply: tx,
+        },
+    );
+    rx.blocking_recv().unwrap().unwrap();
+
+    if let Some(engine) = &mut backend.engine {
+        let _ = engine.supervisor.stop();
+    }
+    stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    server_thread.join().unwrap();
+
+    let puts = recorded_proxy_puts.lock().unwrap();
+    assert_eq!(
+        puts.len(),
+        1,
+        "remote subscription refresh via MCP commit must auto-reselect unique rename"
+    );
+    assert_eq!(puts[0].0, "/proxies/Proxy");
+    assert!(puts[0].1.contains("\"JP-Remote-Refreshed\""));
+
+    let _ = fs::remove_dir_all(&dir);
+}

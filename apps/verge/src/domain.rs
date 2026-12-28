@@ -1169,6 +1169,18 @@ pub struct ProviderSummary {
     pub item_count: usize,
 }
 
+/// Strictly read-only live proxy node returned by Mihomo `GET /providers/proxies`.
+/// Never fabricates credentials, server/port, or `content_fp`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct LiveProviderNode {
+    pub provider: String,
+    pub vehicle: String,
+    pub name: String,
+    pub protocol: String,
+    pub udp: Option<bool>,
+    pub delay: Option<u32>,
+}
+
 impl ProviderSummary {
     pub fn is_updatable(&self) -> bool {
         self.vehicle.eq_ignore_ascii_case("HTTP") || self.vehicle.eq_ignore_ascii_case("File")

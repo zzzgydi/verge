@@ -290,6 +290,7 @@ pub trait RuntimeControl {
     fn proxy_groups(&mut self) -> Result<ProxySnapshot, AppError>;
     fn rules(&mut self) -> Result<Vec<RuleEntry>, AppError>;
     fn providers(&mut self) -> Result<Vec<ProviderSummary>, AppError>;
+    fn proxy_provider_nodes(&mut self) -> Result<Vec<crate::domain::LiveProviderNode>, AppError>;
     fn update_provider(&mut self, kind: ProviderKind, name: &str) -> Result<(), AppError>;
     fn connections(&mut self) -> Result<ConnectionSnapshot, AppError>;
     fn network_settings(&mut self) -> Result<NetworkSettings, AppError>;
@@ -402,6 +403,10 @@ impl<T: ControllerTransport> RuntimeControl for MihomoRuntime<T> {
 
     fn providers(&mut self) -> Result<Vec<ProviderSummary>, AppError> {
         self.client.providers()
+    }
+
+    fn proxy_provider_nodes(&mut self) -> Result<Vec<crate::domain::LiveProviderNode>, AppError> {
+        self.client.proxy_provider_nodes()
     }
 
     fn update_provider(&mut self, kind: ProviderKind, name: &str) -> Result<(), AppError> {
@@ -1512,6 +1517,171 @@ impl<'a, C: CoreControl> ConfigCommandHandler<'a, C> {
     }
 
     /// 新配置已应用但健康检查失败时的回退:先恢复 merge 配置与启用覆盖标记,再重新应用旧运行配置。
+    /// Upsert a manual node in `NodeStore`. If the active profile's enabled
+    /// pipelines reference this `node_id`, recompile, validate with `verge-mihomo -t`,
+    /// reload Mihomo, and verify health — atomically rolling back `NodeStore` (and
+    /// reloading the previous runtime config if needed) on any failure.
+    ///
+    /// Returns `(saved_record, reloaded_core)`.
+    pub fn upsert_manual_node(
+        &mut self,
+        input: crate::config::UpsertManualNodeInput,
+        expected_revision: Option<u64>,
+        now: i64,
+    ) -> Result<(crate::config::ManualNodeRecord, bool), CommandFailure> {
+        let previous_nodes = self.profiles.nodes().snapshot_file();
+        let record = self
+            .profiles
+            .upsert_manual_node(input, expected_revision, now)
+            .map_err(no_recovery)?;
+
+        // Compile-check every profile whose enabled pipeline references this node so
+        // broken proxy parameters are caught before committing.
+        let profile_ids: Vec<ProfileId> =
+            self.profiles.list().iter().map(|p| p.id.clone()).collect();
+        for pid in &profile_ids {
+            let refs_global = crate::config::pipeline::referenced_node_ids(self.profiles.merge())
+                .into_iter()
+                .any(|(_, _, enabled, ref_id)| enabled && ref_id == record.node_id);
+            let refs_profile =
+                crate::config::pipeline::referenced_node_ids(&self.profiles.profile_merge(pid))
+                    .into_iter()
+                    .any(|(_, _, enabled, ref_id)| enabled && ref_id == record.node_id);
+            if (refs_global || refs_profile)
+                && let Err(cause) = self.profiles.merged_yaml(pid)
+            {
+                return Err(self.restore_nodes_file_only(cause, previous_nodes));
+            }
+        }
+
+        if !self
+            .profiles
+            .active_profile_references_node(&record.node_id)
+        {
+            return Ok((record, false));
+        }
+
+        let Some(selected) = self.profiles.selected().cloned() else {
+            return Ok((record, false));
+        };
+        let source = self
+            .profiles
+            .yaml(&selected)
+            .map_err(|cause| self.restore_nodes_file_only(cause, previous_nodes.clone()))?;
+        let candidate = match &self.runtime_credentials {
+            Some(credentials) => self.profiles.prepare_runtime_candidate(
+                &selected,
+                &source,
+                credentials.controller,
+                &credentials.secret,
+            ),
+            None => self.profiles.prepare_merge_candidate(&selected),
+        }
+        .map_err(|cause| self.restore_nodes_file_only(cause, previous_nodes.clone()))?;
+        if let Err(cause) = self.core.validate_candidate(candidate.path()) {
+            return Err(self.restore_nodes_file_only(cause, previous_nodes));
+        }
+        let active_path = self
+            .active_path(&selected)
+            .map_err(|cause| self.restore_nodes_file_only(cause, previous_nodes.clone()))?;
+        if let Err(cause) = self.core.apply_config(&active_path) {
+            return Err(self.recover_nodes(cause, &selected, previous_nodes));
+        }
+        if let Err(cause) = self.core.health() {
+            return Err(self.recover_nodes(cause, &selected, previous_nodes));
+        }
+        Ok((record, true))
+    }
+
+    /// Restore manual node pool contents (for MCP UndoRing v2) and reload Mihomo
+    /// if the active profile's compiled configuration changed, rolling back on error.
+    pub fn restore_nodes_contents(
+        &mut self,
+        nodes: Vec<crate::config::ManualNodeRecord>,
+        hidden_refs: Vec<String>,
+    ) -> Result<(u64, bool), CommandFailure> {
+        let previous_nodes = self.profiles.nodes().snapshot_file();
+        let selected = self.profiles.selected().cloned();
+        let before_compiled = selected
+            .as_ref()
+            .and_then(|id| self.profiles.merged_yaml(id).ok());
+
+        let revision = self
+            .profiles
+            .restore_nodes_contents(nodes, hidden_refs)
+            .map_err(no_recovery)?;
+
+        let Some(selected) = selected else {
+            return Ok((revision, false));
+        };
+        let after_compiled = match self.profiles.merged_yaml(&selected) {
+            Ok(yaml) => yaml,
+            Err(cause) => return Err(self.restore_nodes_file_only(cause, previous_nodes)),
+        };
+        if before_compiled.as_deref() == Some(after_compiled.as_str()) {
+            return Ok((revision, false));
+        }
+
+        let source = self
+            .profiles
+            .yaml(&selected)
+            .map_err(|cause| self.restore_nodes_file_only(cause, previous_nodes.clone()))?;
+        let candidate = match &self.runtime_credentials {
+            Some(credentials) => self.profiles.prepare_runtime_candidate(
+                &selected,
+                &source,
+                credentials.controller,
+                &credentials.secret,
+            ),
+            None => self.profiles.prepare_merge_candidate(&selected),
+        }
+        .map_err(|cause| self.restore_nodes_file_only(cause, previous_nodes.clone()))?;
+        if let Err(cause) = self.core.validate_candidate(candidate.path()) {
+            return Err(self.restore_nodes_file_only(cause, previous_nodes));
+        }
+        let active_path = self
+            .active_path(&selected)
+            .map_err(|cause| self.restore_nodes_file_only(cause, previous_nodes.clone()))?;
+        if let Err(cause) = self.core.apply_config(&active_path) {
+            return Err(self.recover_nodes(cause, &selected, previous_nodes));
+        }
+        if let Err(cause) = self.core.health() {
+            return Err(self.recover_nodes(cause, &selected, previous_nodes));
+        }
+        Ok((revision, true))
+    }
+
+    fn restore_nodes_file_only(
+        &mut self,
+        cause: AppError,
+        previous_nodes: crate::config::NodesFile,
+    ) -> CommandFailure {
+        let recovery = match self.profiles.rollback_nodes_file(previous_nodes) {
+            Ok(()) => RecoveryStatus::Restored,
+            Err(error) => RecoveryStatus::Failed { error },
+        };
+        CommandFailure { cause, recovery }
+    }
+
+    fn recover_nodes(
+        &mut self,
+        cause: AppError,
+        selected: &ProfileId,
+        previous_nodes: crate::config::NodesFile,
+    ) -> CommandFailure {
+        let recovery = self
+            .profiles
+            .rollback_nodes_file(previous_nodes)
+            .and_then(|()| {
+                let path = self.active_path(selected)?;
+                self.core.apply_config(&path)?;
+                self.core.health()
+            })
+            .map(|()| RecoveryStatus::Restored)
+            .unwrap_or_else(|error| RecoveryStatus::Failed { error });
+        CommandFailure { cause, recovery }
+    }
+
     fn recover_merge(
         &mut self,
         cause: AppError,
@@ -5136,6 +5306,13 @@ mod tests {
 
         fn providers(&mut self) -> Result<Vec<ProviderSummary>, AppError> {
             self.calls.push("providers".into());
+            self.failure.take().map_or(Ok(Vec::new()), Err)
+        }
+
+        fn proxy_provider_nodes(
+            &mut self,
+        ) -> Result<Vec<crate::domain::LiveProviderNode>, AppError> {
+            self.calls.push("proxy_provider_nodes".into());
             self.failure.take().map_or(Ok(Vec::new()), Err)
         }
 

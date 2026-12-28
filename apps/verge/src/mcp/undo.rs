@@ -74,6 +74,10 @@ pub enum McpUndoPayload {
     TapRuleset {
         previous_ruleset: crate::tap::TapRuleset,
     },
+    NodePool {
+        previous_nodes: Vec<crate::config::ManualNodeRecord>,
+        previous_hidden_refs: Vec<String>,
+    },
 }
 
 impl McpUndoPayload {
@@ -192,6 +196,24 @@ impl McpUndoPayload {
                         .map(|bp| bp.id.len() + bp.pattern.len() + bp.stage.len() + 24)
                         .sum::<usize>()
                     + 128
+            }
+            Self::NodePool {
+                previous_nodes,
+                previous_hidden_refs,
+            } => {
+                let nodes_bytes: usize = previous_nodes
+                    .iter()
+                    .map(|n| {
+                        n.node_id.len()
+                            + n.display_name.as_ref().map_or(0, String::len)
+                            + n.content_fp.len()
+                            + n.tags.iter().map(String::len).sum::<usize>()
+                            + serde_json::to_vec(&n.proxy).map_or(256, |b| b.len())
+                            + 64
+                    })
+                    .sum();
+                let refs_bytes: usize = previous_hidden_refs.iter().map(String::len).sum();
+                nodes_bytes + refs_bytes + 128
             }
         }
     }

@@ -439,6 +439,127 @@ pub struct McpPipelinePreviewOutput {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpNodeReference {
+    pub scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_name: Option<String>,
+    pub pipeline_enabled: bool,
+    pub step_id: String,
+    pub step_name: String,
+    pub step_enabled: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpNodePoolEntry {
+    /// Node source origin: `"manual"`, `"subscription"`, or `"provider"`.
+    pub origin: String,
+    /// Stable opaque manual node ID (`nd_...`); only present for `"manual"` nodes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    /// Canonical node reference (`manual:<node_id>`, `sub:<profile_id>:<content_fp>`, or `provider:<profile_id>:<provider>:<name>`).
+    pub node_ref: String,
+    /// Effective display name (or runtime `PROTO · server:port` fallback for unnamed manual nodes).
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub protocol: String,
+    pub hidden: bool,
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Canonical SHA-256 content fingerprint (present for `manual` and `subscription`, NEVER fabricated for `provider`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_fp: Option<String>,
+    /// Advisory `(protocol, server, port)` grouping key (NEVER fabricated for `provider`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint_fp: Option<String>,
+    /// Credential-redacted proxy mapping (NEVER fabricated for `provider`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<McpNodeReference>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpNodesListOutput {
+    pub revision: u64,
+    pub source: String,
+    pub include_hidden: bool,
+    pub total_count: usize,
+    pub hidden_filtered_count: usize,
+    pub nodes: Vec<McpNodePoolEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct McpNodeUpsertInput {
+    pub node_id: Option<String>,
+    pub display_name: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub uri: Option<String>,
+    pub yaml: Option<String>,
+    pub proxy: Option<serde_json::Value>,
+    pub expected_revision: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpNodeUpsertOutput {
+    pub node_id: String,
+    pub revision: u64,
+    pub created: bool,
+    pub reloaded_core: bool,
+    pub node: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undo_snapshot_id: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpNodeSetHiddenOutput {
+    pub target: String,
+    pub hidden: bool,
+    pub changed: bool,
+    pub revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undo_snapshot_id: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpNodeDeleteOutput {
+    pub deleted: bool,
+    pub blocked_by_references: bool,
+    pub needs_confirmation: bool,
+    pub node_id: String,
+    pub effective_name: String,
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<McpNodeReference>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impact_warning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undo_snapshot_id: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct McpMergeApplyOutput {
     pub applied: bool,
     pub summary: String,
@@ -1510,6 +1631,32 @@ pub trait McpBackend: Send + Sync + 'static {
         pipeline_yaml: Option<String>,
         steps: Option<Vec<serde_json::Value>>,
     ) -> BoxFutureResult<McpPipelinePreviewOutput>;
+    fn nodes_list(
+        &self,
+        source: String,
+        profile_id: Option<String>,
+        include_hidden: bool,
+    ) -> BoxFutureResult<McpNodesListOutput>;
+    fn node_upsert(
+        &self,
+        auth: AuthContext,
+        input: McpNodeUpsertInput,
+    ) -> BoxFutureResult<McpNodeUpsertOutput>;
+    fn node_set_hidden(
+        &self,
+        auth: AuthContext,
+        node_id: Option<String>,
+        node_ref: Option<String>,
+        hidden: bool,
+        expected_revision: Option<u64>,
+    ) -> BoxFutureResult<McpNodeSetHiddenOutput>;
+    fn node_delete(
+        &self,
+        auth: AuthContext,
+        node_id: String,
+        expected_revision: Option<u64>,
+        confirmed: bool,
+    ) -> BoxFutureResult<McpNodeDeleteOutput>;
     fn get_profile_detail(
         &self,
         profile_id: Option<String>,

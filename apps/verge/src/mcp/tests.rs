@@ -28,12 +28,13 @@ use super::{
         McpExternalControllerSummary, McpFailoverPolicy, McpGlobalLayersOutput, McpGroupDelayItem,
         McpGroupDelayOutput, McpHelperStatus, McpLogItem, McpLogsOutput, McpMergeApplyOutput,
         McpMergeKeyChange, McpMergePreviewOutput, McpMergedProfilePreviewOutput,
-        McpNetworkSceneStatus, McpNetworkSettingsSummary, McpPipelineGetOutput,
-        McpPipelineMutationOutput, McpPipelinePreviewOutput, McpPreviewScriptOutput,
-        McpProfileDetailOutput, McpProfileSummary, McpProfilesOutput, McpProxiesOutput,
-        McpProxyGroupSummary, McpProxyNodeSummary, McpProxyProtocolStatus, McpRevertChangeOutput,
-        McpRevertFailoverOutput, McpRuleCountBucket, McpRuleItem, McpRulesOutput,
-        McpRulesSummaryOutput, McpScriptDiffSummary, McpSelectFastestProxyOutput,
+        McpNetworkSceneStatus, McpNetworkSettingsSummary, McpNodeDeleteOutput,
+        McpNodeSetHiddenOutput, McpNodeUpsertInput, McpNodeUpsertOutput, McpNodesListOutput,
+        McpPipelineGetOutput, McpPipelineMutationOutput, McpPipelinePreviewOutput,
+        McpPreviewScriptOutput, McpProfileDetailOutput, McpProfileSummary, McpProfilesOutput,
+        McpProxiesOutput, McpProxyGroupSummary, McpProxyNodeSummary, McpProxyProtocolStatus,
+        McpRevertChangeOutput, McpRevertFailoverOutput, McpRuleCountBucket, McpRuleItem,
+        McpRulesOutput, McpRulesSummaryOutput, McpScriptDiffSummary, McpSelectFastestProxyOutput,
         McpSelectProxyOutput, McpSetModeOutput, McpSetScriptOutput, McpStatusOutput,
         McpSwitchProfileOutput, McpSystemProxyOutput, McpSystemProxyServiceStatus,
         McpSystemProxySettingsSummary, McpSystemProxyStateSummary, McpTailscaleSettingsSummary,
@@ -829,6 +830,93 @@ impl McpBackend for MockBackend {
                 warnings: vec![],
                 pipeline: serde_json::json!({ "version": 1, "steps": [] }),
                 note: "Redacted preview".into(),
+            })
+        })
+    }
+
+    fn nodes_list(
+        &self,
+        source: String,
+        _profile_id: Option<String>,
+        include_hidden: bool,
+    ) -> BoxFutureResult<McpNodesListOutput> {
+        Box::pin(async move {
+            Ok(McpNodesListOutput {
+                revision: 1,
+                source,
+                include_hidden,
+                total_count: 0,
+                hidden_filtered_count: 0,
+                nodes: Vec::new(),
+                warnings: Vec::new(),
+            })
+        })
+    }
+
+    fn node_upsert(
+        &self,
+        _auth: AuthContext,
+        input: McpNodeUpsertInput,
+    ) -> BoxFutureResult<McpNodeUpsertOutput> {
+        Box::pin(async move {
+            let created = input.node_id.is_none();
+            let node_id = input.node_id.unwrap_or_else(|| "nd_mock0001".into());
+            Ok(McpNodeUpsertOutput {
+                node_id: node_id.clone(),
+                revision: 2,
+                created,
+                reloaded_core: false,
+                node: serde_json::json!({ "node_id": node_id }),
+                undo_snapshot_id: Some("undo_mock_node_1".into()),
+                summary: "Manual node upserted".into(),
+            })
+        })
+    }
+
+    fn node_set_hidden(
+        &self,
+        _auth: AuthContext,
+        node_id: Option<String>,
+        node_ref: Option<String>,
+        hidden: bool,
+        _expected_revision: Option<u64>,
+    ) -> BoxFutureResult<McpNodeSetHiddenOutput> {
+        Box::pin(async move {
+            let target = node_id
+                .map(|id| format!("manual:{id}"))
+                .or(node_ref)
+                .unwrap_or_default();
+            Ok(McpNodeSetHiddenOutput {
+                target,
+                hidden,
+                changed: true,
+                revision: 3,
+                undo_snapshot_id: Some("undo_mock_node_2".into()),
+                summary: "Node hidden updated".into(),
+            })
+        })
+    }
+
+    fn node_delete(
+        &self,
+        _auth: AuthContext,
+        node_id: String,
+        _expected_revision: Option<u64>,
+        confirmed: bool,
+    ) -> BoxFutureResult<McpNodeDeleteOutput> {
+        Box::pin(async move {
+            Ok(McpNodeDeleteOutput {
+                deleted: confirmed,
+                blocked_by_references: false,
+                needs_confirmation: !confirmed,
+                node_id,
+                effective_name: "Mock Node".into(),
+                revision: 4,
+                references: Vec::new(),
+                suggested_action: None,
+                impact_warning: (!confirmed).then(|| "confirm delete".into()),
+                undo_snapshot_id: confirmed.then(|| "undo_mock_node_3".into()),
+                summary: "Mock delete".into(),
             })
         })
     }
@@ -1980,8 +2068,12 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     assert_eq!(tools_resp.status(), 200);
     let tools_json = resp_json(tools_resp);
     let tools = tools_json["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 60);
-    for ro_pipeline_tool in ["verge_pipeline_get", "verge_pipeline_preview"] {
+    assert_eq!(tools.len(), 64);
+    for ro_pipeline_tool in [
+        "verge_pipeline_get",
+        "verge_pipeline_preview",
+        "verge_nodes_list",
+    ] {
         let found = tools
             .iter()
             .find(|tool| tool["name"] == ro_pipeline_tool)
@@ -1995,6 +2087,9 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
         "verge_pipeline_upsert_step",
         "verge_pipeline_remove_step",
         "verge_pipeline_reorder",
+        "verge_node_upsert",
+        "verge_node_set_hidden",
+        "verge_node_delete",
     ] {
         let found = tools
             .iter()

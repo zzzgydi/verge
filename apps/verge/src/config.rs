@@ -9,11 +9,23 @@ pub use mcp::{
     RegisteredOAuthClient, StoredOAuthToken, generate_static_token,
     validate_registered_client_bounds,
 };
+pub mod lock;
 mod network;
 pub mod network_test;
+pub mod nodes;
 pub mod paths;
 pub mod pipeline;
 mod preview;
+pub use lock::{
+    PROFILE_LOCK_VERSION, ProfileLock, RenamedProxy, SelectorReselection, SubscriptionDiff,
+    compute_selector_reselections, diff_subscription_yamls, load_profile_lock, save_profile_lock,
+};
+pub use nodes::{
+    ImportedProxy, ManualNodeRecord, NodePipelineReference, NodeStore, NodesFile,
+    UpsertManualNodeInput, compute_auto_name, compute_endpoint_fingerprint,
+    compute_proxy_content_fingerprint, parse_proxy_uri, parse_proxy_yaml,
+    redact_manual_node_for_mcp, validate_agent_proxy_mapping,
+};
 pub use paths::DataPaths;
 pub use pipeline::{
     AGENT_ALLOWED_PIPELINE_KEYS, DANGEROUS_AGENT_INBOUND_CONTROL_KEYS, PINNED_ROUTES_STEP_ID,
@@ -52,7 +64,6 @@ pub struct ProxySnapshotMetadata {
 
 const MANIFEST_VERSION: u32 = 1;
 const SETTINGS_VERSION: u32 = 1;
-const PROFILE_LOCK_VERSION: u32 = 1;
 // Includes JSON escaping of the permitted 64 KiB PAC script.
 const SETTINGS_FILE_LIMIT: usize = 1024 * 1024;
 pub const EMPTY_PIPELINE_YAML: &str = "version: 1\nsteps: []\n";
@@ -160,12 +171,22 @@ pub fn apply_merge(
     source: &serde_yaml::Value,
     pipeline_cfg: &PipelineConfig,
 ) -> Result<serde_yaml::Value, AppError> {
-    let out = pipeline::apply_pipeline_to_value(source, pipeline_cfg, |_code, _val, step_id| {
+    let uri_parser = |raw_uri: &str| -> Result<pipeline::ResolvedPipelineNode, AppError> {
+        let imported = nodes::parse_proxy_uri(raw_uri)?;
+        Ok(pipeline::ResolvedPipelineNode {
+            effective_name: imported.effective_display_name(),
+            proxy: imported.proxy,
+        })
+    };
+    let mut js_runner = |_code: &str, _val: serde_yaml::Value, step_id: &str| {
         Err(AppError::new(
             ErrorCode::ValidationFailed,
             format!("js step '{step_id}' requires Boa sandbox context"),
         ))
-    })?;
+    };
+    let mut ctx =
+        pipeline::PipelineCompileContext::new(&mut js_runner).with_uri_parser(&uri_parser);
+    let out = pipeline::apply_pipeline_with_context(source, pipeline_cfg, &mut ctx)?;
     Ok(out.value)
 }
 
@@ -248,9 +269,33 @@ pub(crate) fn is_sensitive_preview_key(key: &str) -> bool {
             | "tlscryptkey"
             | "shortid"
             | "obfspassword"
+            | "encryption"
+            | "overrideexpr"
             | "url"
             | "urls"
     )
+}
+
+pub(crate) fn should_redact_preview_entry(key: &str, value: &serde_yaml::Value) -> bool {
+    if !is_sensitive_preview_key(key) {
+        return false;
+    }
+    let compact: String = key
+        .bytes()
+        .filter(|byte| !matches!(byte, b'-' | b'_' | b' '))
+        .map(|byte| byte.to_ascii_lowercase() as char)
+        .collect();
+    if compact == "encryption" {
+        return match unwrap_yaml_tagged(value) {
+            serde_yaml::Value::Null => false,
+            serde_yaml::Value::String(s) => {
+                let trimmed = s.trim();
+                !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none")
+            }
+            _ => true,
+        };
+    }
+    true
 }
 
 fn yaml_key_as_str(key: &serde_yaml::Value) -> Option<&str> {
@@ -363,11 +408,12 @@ fn redact_yaml_value_in_context(value: &serde_yaml::Value, dns_context: bool) ->
                 let next_key = redact_yaml_value_in_context(key, dns_context);
                 let child_dns_context =
                     dns_context || key_name.is_some_and(|name| name.eq_ignore_ascii_case("dns"));
-                let next_val = if key_name.is_some_and(is_sensitive_preview_key) {
-                    serde_yaml::Value::String("[REDACTED]".into())
-                } else {
-                    redact_yaml_value_in_context(val, child_dns_context)
-                };
+                let next_val =
+                    if key_name.is_some_and(|name| should_redact_preview_entry(name, val)) {
+                        serde_yaml::Value::String("[REDACTED]".into())
+                    } else {
+                        redact_yaml_value_in_context(val, child_dns_context)
+                    };
                 redacted.insert(next_key, next_val);
             }
             serde_yaml::Value::Mapping(redacted)
@@ -881,7 +927,7 @@ fn render_redacted_preview_for_key(
     secret: &str,
     extra_sensitive: &[&str],
 ) -> String {
-    if is_sensitive_preview_key(key) {
+    if should_redact_preview_entry(key, value) {
         return "[REDACTED]".into();
     }
     render_redacted_preview_value(value, secret, extra_sensitive)
@@ -1051,13 +1097,6 @@ impl FileSettingsStore {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-struct ProfileLockFile {
-    version: u32,
-    source_sha256: String,
-    refreshed_at: i64,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct Manifest {
     version: u32,
     selected: Option<ProfileId>,
@@ -1094,10 +1133,39 @@ impl Default for Manifest {
     }
 }
 
+/// Detailed pipeline reference to a manual node (used for delete guard & MCP).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DetailedNodeReference {
+    pub scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_name: Option<String>,
+    pub pipeline_enabled: bool,
+    pub step_id: String,
+    pub step_name: String,
+    pub step_enabled: bool,
+}
+
+/// Static proxy node parsed from a profile's `source.yaml` (`proxies[]`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubscriptionNodeEntry {
+    pub node_ref: String,
+    pub profile_id: String,
+    pub profile_name: String,
+    pub name: String,
+    pub protocol: String,
+    pub content_fp: String,
+    pub endpoint_fp: Option<String>,
+    pub hidden: bool,
+    pub proxy: serde_yaml::Value,
+}
+
 #[derive(Clone, Debug)]
 pub struct FileProfileStore {
     root: PathBuf,
     manifest: Manifest,
+    nodes: NodeStore,
     merge: PipelineConfig,
     merge_draft: PipelineConfig,
     merge_raw: Option<String>,
@@ -1201,6 +1269,7 @@ impl FileProfileStore {
                 profile_merge_raws.insert(key, content);
             }
         }
+        let nodes = NodeStore::open(&paths)?;
         let network = network::load(&root, keychain_service.as_deref())?;
         let mut profile_instances = BTreeMap::new();
         let mut next_profile_instance = 0u64;
@@ -1214,6 +1283,7 @@ impl FileProfileStore {
         Ok(Self {
             root,
             manifest,
+            nodes,
             merge,
             merge_draft,
             merge_raw,
@@ -1301,7 +1371,271 @@ impl FileProfileStore {
         Ok(hex::encode(Sha256::digest(payload)))
     }
 
-    /// Execute a `PipelineConfig` with Verge's Boa 0.22 sandbox for `op: js` steps.
+    pub fn nodes(&self) -> &NodeStore {
+        &self.nodes
+    }
+
+    pub fn upsert_manual_node(
+        &mut self,
+        input: UpsertManualNodeInput,
+        expected_revision: Option<u64>,
+        now: i64,
+    ) -> Result<ManualNodeRecord, AppError> {
+        self.nodes.upsert(input, expected_revision, now)
+    }
+
+    pub fn set_manual_node_hidden(
+        &mut self,
+        node_id: &str,
+        hidden: bool,
+        expected_revision: Option<u64>,
+        now: i64,
+    ) -> Result<ManualNodeRecord, AppError> {
+        self.nodes
+            .set_manual_hidden(node_id, hidden, expected_revision, now)
+    }
+
+    pub fn set_node_ref_hidden(
+        &mut self,
+        node_ref: &str,
+        hidden: bool,
+        expected_revision: Option<u64>,
+    ) -> Result<bool, AppError> {
+        self.nodes
+            .set_ref_hidden(node_ref, hidden, expected_revision)
+    }
+
+    pub fn rollback_nodes_file(&mut self, previous: NodesFile) -> Result<(), AppError> {
+        self.nodes.rollback_file(previous)
+    }
+
+    pub fn restore_nodes_contents(
+        &mut self,
+        nodes: Vec<ManualNodeRecord>,
+        hidden_refs: Vec<String>,
+    ) -> Result<u64, AppError> {
+        let next_ids: HashSet<&str> = nodes.iter().map(|node| node.node_id.as_str()).collect();
+        let mut blocking = Vec::new();
+        for existing in self.nodes.list() {
+            if !next_ids.contains(existing.node_id.as_str()) {
+                let references = self.find_node_references(&existing.node_id);
+                if !references.is_empty() {
+                    let details: Vec<String> = references
+                        .iter()
+                        .map(|r| {
+                            let state = if r.step_enabled {
+                                "enabled"
+                            } else {
+                                "disabled"
+                            };
+                            format!(
+                                "{}: step \'{}\' (\"{}\", {state})",
+                                r.scope, r.step_id, r.step_name
+                            )
+                        })
+                        .collect();
+                    blocking.push(format!(
+                        "'{}' referenced by [{}]",
+                        existing.node_id,
+                        details.join("; ")
+                    ));
+                }
+            }
+        }
+        if !blocking.is_empty() {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "cannot restore node pool snapshot because it would remove manual node(s) still referenced by pipeline steps: {}",
+                    blocking.join(", ")
+                ),
+            ));
+        }
+        self.nodes.restore_contents(nodes, hidden_refs)
+    }
+
+    /// Scan `profiles/global-pipeline.yaml` and EVERY `profiles/<id>/pipeline.yaml`
+    /// (both enabled AND disabled pipelines and steps) for references to `node_id`.
+    pub fn find_detailed_node_references(&self, node_id: &str) -> Vec<DetailedNodeReference> {
+        let mut refs = Vec::new();
+        let global_enabled = self.global_merge_enabled();
+        for (step_id, step_name, step_enabled, ref_id) in
+            pipeline::referenced_node_ids(&self.merge_draft)
+        {
+            if ref_id == node_id {
+                refs.push(DetailedNodeReference {
+                    scope: "global".to_owned(),
+                    profile_id: None,
+                    profile_name: None,
+                    pipeline_enabled: global_enabled,
+                    step_id,
+                    step_name,
+                    step_enabled,
+                });
+            }
+        }
+        for profile in &self.manifest.profiles {
+            let Some(draft) = self.profile_merge_drafts.get(profile.id.as_str()) else {
+                continue;
+            };
+            let pipeline_enabled = self.profile_merge_enabled(&profile.id);
+            for (step_id, step_name, step_enabled, ref_id) in pipeline::referenced_node_ids(draft) {
+                if ref_id == node_id {
+                    refs.push(DetailedNodeReference {
+                        scope: format!("profile:{}", profile.id.as_str()),
+                        profile_id: Some(profile.id.as_str().to_owned()),
+                        profile_name: Some(profile.name.clone()),
+                        pipeline_enabled,
+                        step_id,
+                        step_name,
+                        step_enabled,
+                    });
+                }
+            }
+        }
+        refs
+    }
+
+    /// Scan `profiles/global-pipeline.yaml` and EVERY `profiles/<id>/pipeline.yaml`
+    /// (enabled AND disabled) returning [`NodePipelineReference`] entries for the
+    /// delete reference guard.
+    pub fn find_node_references(&self, node_id: &str) -> Vec<NodePipelineReference> {
+        self.find_detailed_node_references(node_id)
+            .into_iter()
+            .map(|r| NodePipelineReference {
+                scope: r.scope,
+                step_id: r.step_id,
+                step_name: r.step_name,
+                step_enabled: r.step_enabled,
+            })
+            .collect()
+    }
+
+    /// Returns true if the currently selected profile's enabled global or profile
+    /// pipeline has at least one enabled step referencing `node_id`.
+    pub fn active_profile_references_node(&self, node_id: &str) -> bool {
+        let Some(selected) = self.selected() else {
+            return false;
+        };
+        let in_global = pipeline::referenced_node_ids(&self.merge)
+            .into_iter()
+            .any(|(_, _, enabled, ref_id)| enabled && ref_id == node_id);
+        if in_global {
+            return true;
+        }
+        let profile_pipeline = self.profile_merge(selected);
+        pipeline::referenced_node_ids(&profile_pipeline)
+            .into_iter()
+            .any(|(_, _, enabled, ref_id)| enabled && ref_id == node_id)
+    }
+
+    /// Delete a manual node after enforcing the full enabled + disabled pipeline
+    /// delete reference guard.
+    pub fn delete_manual_node(
+        &mut self,
+        node_id: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<(), AppError> {
+        let references = self.find_node_references(node_id);
+        self.nodes.delete(node_id, &references, expected_revision)
+    }
+
+    /// Load minimal `profiles/<id>/lock.json` metadata for `id`.
+    pub fn profile_lock(&self, id: &ProfileId) -> Result<Option<lock::ProfileLock>, AppError> {
+        self.require_profile(id)?;
+        lock::load_profile_lock(&self.paths().profile_lock_file(id.as_str()))
+    }
+
+    /// Compute on-demand [`SubscriptionDiff`] between `previous.yaml` and
+    /// `source.yaml` using canonical proxy content fingerprints.
+    /// Returns `Ok(None)` when `previous.yaml` does not exist yet.
+    pub fn profile_subscription_diff(
+        &self,
+        id: &ProfileId,
+    ) -> Result<Option<lock::SubscriptionDiff>, AppError> {
+        self.require_profile(id)?;
+        let previous = match fs::read_to_string(self.snapshot_path(id)) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(storage_error(error)),
+        };
+        let current = self.yaml(id)?;
+        let diff = lock::diff_subscription_yamls(
+            &previous,
+            &current,
+            &nodes::compute_proxy_content_fingerprint,
+        )?;
+        Ok(Some(diff))
+    }
+
+    /// List static proxy nodes parsed from `profiles/<id>/source.yaml` across
+    /// one or all profiles, computing `content_fp`, `endpoint_fp`, and checking
+    /// `nodes.json`'s `hidden_refs`.
+    pub fn subscription_nodes(
+        &self,
+        profile_id: Option<&ProfileId>,
+    ) -> Result<Vec<SubscriptionNodeEntry>, AppError> {
+        let targets: Vec<&Profile> = if let Some(pid) = profile_id {
+            let idx = self.profile_index(pid)?;
+            vec![&self.manifest.profiles[idx]]
+        } else {
+            self.manifest.profiles.iter().collect()
+        };
+
+        let mut entries = Vec::new();
+        for profile in targets {
+            let Ok(raw_yaml) = fs::read_to_string(self.profile_path(&profile.id)) else {
+                continue;
+            };
+            let cleaned = raw_yaml.strip_prefix('\u{FEFF}').unwrap_or(&raw_yaml);
+            let Ok(root) = serde_yaml::from_str::<serde_yaml::Value>(cleaned) else {
+                continue;
+            };
+            let Some(proxies) = root.get("proxies").and_then(serde_yaml::Value::as_sequence) else {
+                continue;
+            };
+            for item in proxies {
+                let Some(map) = item.as_mapping() else {
+                    continue;
+                };
+                let Some(name) = map
+                    .get(serde_yaml::Value::String("name".to_owned()))
+                    .and_then(serde_yaml::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let protocol = map
+                    .get(serde_yaml::Value::String("type".to_owned()))
+                    .and_then(serde_yaml::Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "unknown".to_owned());
+                let content_fp = nodes::compute_proxy_content_fingerprint(map);
+                let endpoint_fp = nodes::compute_endpoint_fingerprint(map);
+                let node_ref = format!("sub:{}:{content_fp}", profile.id.as_str());
+                let hidden = self.nodes.is_ref_hidden(&node_ref);
+                entries.push(SubscriptionNodeEntry {
+                    node_ref,
+                    profile_id: profile.id.as_str().to_owned(),
+                    profile_name: profile.name.clone(),
+                    name: name.to_owned(),
+                    protocol,
+                    content_fp,
+                    endpoint_fp,
+                    hidden,
+                    proxy: item.clone(),
+                });
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Execute a `PipelineConfig` with Verge's real 9-op compiler context
+    /// (NodeStore `node-id` resolver, URI parser, optional cross-stage `ManagedProxyRegistry`,
+    /// and Boa 0.22 sandbox for `op: js`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_pipeline_with_boa(
         &self,
         id: &ProfileId,
@@ -1310,6 +1644,7 @@ impl FileProfileStore {
         pipeline_cfg: &PipelineConfig,
         scripts_root: Option<&Path>,
         redact_js_input: bool,
+        managed_registry: Option<&mut pipeline::ManagedProxyRegistry>,
     ) -> Result<
         (
             serde_yaml::Value,
@@ -1319,23 +1654,97 @@ impl FileProfileStore {
         AppError,
     > {
         let mut logs = Vec::new();
-        let output = pipeline::apply_pipeline_to_value_with_root(
-            source,
-            pipeline_cfg,
-            scripts_root,
-            |code, value, _step_id| {
-                let input = if redact_js_input {
-                    redact_yaml_value(&value)
-                } else {
-                    value
-                };
-                let step =
-                    crate::script::transform(id, profile_name, &input, vec![code.to_owned()])?;
-                logs.extend(step.logs);
-                serde_yaml::from_str::<serde_yaml::Value>(&step.yaml).map_err(storage_error)
-            },
-        )?;
+        let node_resolver = |node_id: &str| -> Result<pipeline::ResolvedPipelineNode, AppError> {
+            let record = self.nodes.get(node_id).ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::NotFound,
+                    format!("manual node '{node_id}' not found"),
+                )
+            })?;
+            let proxy = record.proxy_mapping().cloned().ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::StorageFailed,
+                    format!("manual node '{node_id}' has non-mapping proxy definition"),
+                )
+            })?;
+            Ok(pipeline::ResolvedPipelineNode {
+                effective_name: record.effective_name(),
+                proxy,
+            })
+        };
+        let uri_parser = |raw_uri: &str| -> Result<pipeline::ResolvedPipelineNode, AppError> {
+            let imported = nodes::parse_proxy_uri(raw_uri)?;
+            Ok(pipeline::ResolvedPipelineNode {
+                effective_name: imported.effective_display_name(),
+                proxy: imported.proxy,
+            })
+        };
+        let mut js_runner = |code: &str, value: serde_yaml::Value, _step_id: &str| {
+            let input = if redact_js_input {
+                redact_yaml_value(&value)
+            } else {
+                value
+            };
+            let step = crate::script::transform(id, profile_name, &input, vec![code.to_owned()])?;
+            logs.extend(step.logs);
+            serde_yaml::from_str::<serde_yaml::Value>(&step.yaml).map_err(storage_error)
+        };
+        let mut ctx = pipeline::PipelineCompileContext::new(&mut js_runner)
+            .with_scripts_root(scripts_root)
+            .with_node_resolver(&node_resolver)
+            .with_uri_parser(&uri_parser);
+        if let Some(registry) = managed_registry {
+            ctx = ctx.with_managed_registry(registry);
+        }
+        let output = pipeline::apply_pipeline_with_context(source, pipeline_cfg, &mut ctx)?;
         Ok((output.value, logs, output.warnings))
+    }
+
+    /// Execute Global Pipeline followed by Profile Pipeline sharing a single
+    /// [`pipeline::ManagedProxyRegistry`] so a `node-id` referenced in both stages
+    /// updates one single runtime proxy while keeping `inline`/`uri` step-ids scoped
+    /// per pipeline file.
+    pub(crate) fn apply_global_and_profile_pipelines(
+        &self,
+        id: &ProfileId,
+        profile_name: &str,
+        source: &serde_yaml::Value,
+        global_merge: &PipelineConfig,
+        profile_merge: &PipelineConfig,
+        redact_js_input: bool,
+    ) -> Result<
+        (
+            serde_yaml::Value,
+            Vec<String>,
+            Vec<pipeline::PipelineWarning>,
+        ),
+        AppError,
+    > {
+        let paths = self.paths();
+        let global_root = paths.profiles_dir();
+        let profile_root = paths.profile_dir(id.as_str());
+        let mut registry = pipeline::ManagedProxyRegistry::default();
+        let (after_global, mut logs, mut warnings) = self.apply_pipeline_with_boa(
+            id,
+            profile_name,
+            source,
+            global_merge,
+            Some(&global_root),
+            redact_js_input,
+            Some(&mut registry),
+        )?;
+        let (value, profile_logs, profile_warnings) = self.apply_pipeline_with_boa(
+            id,
+            profile_name,
+            &after_global,
+            profile_merge,
+            Some(&profile_root),
+            redact_js_input,
+            Some(&mut registry),
+        )?;
+        logs.extend(profile_logs);
+        warnings.extend(profile_warnings);
+        Ok((value, logs, warnings))
     }
 
     /// 判断全局处理链（Global Pipeline）是否处于启用状态。
@@ -1673,23 +2082,12 @@ impl FileProfileStore {
         let profile_pipeline = parse_merge_yaml(yaml)?;
         let source: serde_yaml::Value =
             serde_yaml::from_str(&self.yaml(id)?).map_err(storage_error)?;
-        let paths = self.paths();
-        let global_root = paths.profiles_dir();
-        let profile_root = paths.profile_dir(id.as_str());
-        let (after_global, _, _) = self.apply_pipeline_with_boa(
+        let (after_profile, _, _) = self.apply_global_and_profile_pipelines(
             id,
             &profile.name,
             &source,
             &self.merge,
-            Some(&global_root),
-            false,
-        )?;
-        let (after_profile, _, _) = self.apply_pipeline_with_boa(
-            id,
-            &profile.name,
-            &after_global,
             &profile_pipeline,
-            Some(&profile_root),
             false,
         )?;
         Ok(after_profile)
@@ -1924,6 +2322,7 @@ impl FileProfileStore {
             &self.merge,
             Some(&global_root),
             false,
+            None,
         )?;
         if let Some(global_script) = self.script(None)?.active {
             let transformed = crate::script::transform(id, name, &merged, vec![global_script])?;
@@ -1937,6 +2336,7 @@ impl FileProfileStore {
             &self.merge,
             Some(&global_root),
             false,
+            None,
         )?;
         let baseline_after_network = self.apply_network(empty_merged)?;
         ensure_no_dangerous_inbound_keys_mutated(
@@ -2413,15 +2813,8 @@ impl FileProfileStore {
     }
 
     fn write_profile_lock(&self, id: &ProfileId, yaml: &str, now: i64) -> Result<(), AppError> {
-        use sha2::{Digest, Sha256};
-        let lock = ProfileLockFile {
-            version: PROFILE_LOCK_VERSION,
-            source_sha256: hex::encode(Sha256::digest(yaml.as_bytes())),
-            refreshed_at: now,
-        };
-        let bytes = serde_json::to_vec_pretty(&lock).map_err(storage_error)?;
-        atomic_write_private(&self.paths().profile_lock_file(id.as_str()), &bytes)
-            .map_err(storage_error)
+        let lock = lock::ProfileLock::for_source(yaml.as_bytes(), now);
+        lock::save_profile_lock(&self.paths().profile_lock_file(id.as_str()), &lock)
     }
 
     pub fn import(&mut self, profile: Profile, yaml: &str) -> Result<(), AppError> {
