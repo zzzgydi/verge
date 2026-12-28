@@ -358,11 +358,6 @@ fn handle_request(
             Err(failure) => failure_response(failure),
         },
         HelperRequest::LeaseTun { .. } => unreachable!("handled by lease connection"),
-        HelperRequest::EnableTun { .. } => HelperResponse::Error {
-            code: "unsupported".into(),
-            message: "legacy enable_tun is disabled; use lease_tun for connection-bound TUN leases"
-                .into(),
-        },
         HelperRequest::DisableTun { device } => {
             let result = match &device {
                 Some(device) => parse_utun_unit(device)
@@ -1663,24 +1658,9 @@ mod tests {
     }
 
     #[test]
-    fn legacy_enable_tun_is_rejected_and_disable_tun_dispatches() {
+    fn disable_tun_dispatches() {
         let fixture = fake_backend(true);
         let uid = current_uid();
-        assert!(matches!(
-            exchange(
-                &HelperRequest::EnableTun {
-                    config: TunConfig {
-                        routes: vec!["0.0.0.0/0".into()],
-                        ..TunConfig::verge_default()
-                    },
-                },
-                uid,
-                &fixture.tun,
-            ),
-            HelperResponse::Error { code, message }
-                if code == "unsupported" && message.contains("lease_tun")
-        ));
-        assert!(fixture.calls.lock().unwrap().is_empty());
         assert_eq!(
             exchange(
                 &HelperRequest::DisableTun { device: None },

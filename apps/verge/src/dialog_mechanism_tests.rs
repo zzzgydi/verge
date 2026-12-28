@@ -5832,7 +5832,7 @@ fn settings_s1_full_bleed_rail_search_narrow_and_corner_mask(cx: &mut TestAppCon
                 system_proxy_unified: true,
             });
             v.state.helper_status = Some(HelperStatus::Ready {
-                protocol_version: 2,
+                protocol_version: verge_helper_protocol::PROTOCOL_VERSION,
             });
             v.state.mihomo_version = Some("v1.19.0".into());
             v.sync_form_inputs(window, cx);
@@ -7773,7 +7773,7 @@ fn network_and_system_settings_r5_regressions(cx: &mut TestAppContext) {
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
             v.state.helper_status = Some(HelperStatus::Ready {
-                protocol_version: 1,
+                protocol_version: verge_helper_protocol::PROTOCOL_VERSION,
             });
             cx.notify();
         });
@@ -7971,7 +7971,7 @@ fn sidebar_spacing_home_proxy_gap_and_helper_uninstall_entry(cx: &mut TestAppCon
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
             v.state.helper_status = Some(HelperStatus::Ready {
-                protocol_version: 2,
+                protocol_version: verge_helper_protocol::PROTOCOL_VERSION,
             });
             cx.notify();
         });

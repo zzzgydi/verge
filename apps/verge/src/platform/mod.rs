@@ -37,7 +37,6 @@ use crate::domain::{AutoProxyState, ProxyProtocolState, SystemProxyServiceState}
 use verge_helper_protocol::MAX_REQUEST_BYTES;
 #[cfg(target_os = "macos")]
 use verge_helper_protocol::SystemProxyProtocolPatch;
-pub use verge_helper_protocol::TunConfig;
 use verge_helper_protocol::{
     HelperRequest, HelperResponse, PROTOCOL_VERSION, SystemProxyServicePatch,
 };
@@ -323,20 +322,6 @@ impl MacHelperClient {
         }
     }
 
-    /// 请 helper 创建并配置 TUN 设备，返回实际设备名。
-    pub fn enable_tun(&self, config: &TunConfig) -> Result<String, AppError> {
-        match self.exchange(&HelperRequest::EnableTun {
-            config: config.clone(),
-        }) {
-            Ok(HelperResponse::TunEnabled { device }) => Ok(device),
-            Ok(HelperResponse::Error { code, message }) => Err(helper_call_error(&code, &message)),
-            Ok(response) => Err(platform_error(format!(
-                "unexpected helper response: {response:?}"
-            ))),
-            Err(error) => Err(platform_io_error(error)),
-        }
-    }
-
     /// 拆除 helper 管理的 TUN 设备；None 表示全部拆除。
     pub fn disable_tun(&self, device: Option<&str>) -> Result<(), AppError> {
         match self.exchange(&HelperRequest::DisableTun {
@@ -612,7 +597,6 @@ fn exchange_windows_pipe(
 pub trait HelperControl {
     fn status(&self) -> HelperStatus;
     fn tun_supported(&self) -> Result<bool, AppError>;
-    fn enable_tun(&self, config: &TunConfig) -> Result<String, AppError>;
     fn disable_tun(&self, device: Option<&str>) -> Result<(), AppError>;
 }
 
@@ -623,10 +607,6 @@ impl HelperControl for MacHelperClient {
 
     fn tun_supported(&self) -> Result<bool, AppError> {
         Ok(self.capabilities()?.tun_lifecycle)
-    }
-
-    fn enable_tun(&self, config: &TunConfig) -> Result<String, AppError> {
-        MacHelperClient::enable_tun(self, config)
     }
 
     fn disable_tun(&self, device: Option<&str>) -> Result<(), AppError> {
@@ -2387,7 +2367,7 @@ mod tests {
         let uid = unsafe { libc::getuid() };
         let server = std::thread::spawn(move || {
             let tun = verge_helper::shared_tun_backend(FakeTun { fd: source.into() });
-            for stream in listener.incoming().take(5) {
+            for stream in listener.incoming().take(4) {
                 verge_helper::serve_connection(stream.unwrap(), uid, &tun).unwrap();
             }
         });
@@ -2397,10 +2377,6 @@ mod tests {
         assert_eq!(capabilities.protocol_version, PROTOCOL_VERSION);
         assert!(capabilities.tun_lifecycle);
         assert!(capabilities.tun_fd_lease);
-
-        let legacy_error = client.enable_tun(&TunConfig::verge_default()).unwrap_err();
-        assert_eq!(legacy_error.code, ErrorCode::PlatformFailed);
-        assert!(legacy_error.message.contains("lease_tun"));
 
         let mut lease = TunLease::prepare(&socket, false).unwrap();
         assert_eq!(lease.device, "utun4");

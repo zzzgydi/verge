@@ -3,7 +3,7 @@ pub mod descriptor;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const MAX_REQUEST_BYTES: u64 = 16 * 1024;
 /// Total wait for the Helper backend and macOS network preferences locks.
 pub const SYSTEM_PROXY_LOCK_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
@@ -113,9 +113,6 @@ pub enum HelperRequest {
     LeaseTun {
         ipv6: bool,
     },
-    EnableTun {
-        config: TunConfig,
-    },
     /// device 为 None 时拆除 helper 当前管理的全部 TUN 设备。
     DisableTun {
         device: Option<String>,
@@ -177,15 +174,8 @@ mod tests {
     #[test]
     fn tun_requests_and_responses_round_trip() {
         let requests = [
-            HelperRequest::EnableTun {
-                config: TunConfig::verge_default(),
-            },
-            HelperRequest::EnableTun {
-                config: TunConfig {
-                    device: Some("utun7".into()),
-                    ..TunConfig::verge_default()
-                },
-            },
+            HelperRequest::LeaseTun { ipv6: false },
+            HelperRequest::LeaseTun { ipv6: true },
             HelperRequest::DisableTun {
                 device: Some("utun7".into()),
             },
@@ -268,7 +258,7 @@ mod tests {
             }
         );
         let windows_caps = HelperResponse::Capabilities {
-            protocol_version: 2,
+            protocol_version: PROTOCOL_VERSION,
             tun_lifecycle: false,
             tun_fd_lease: false,
             system_proxy: false,
@@ -307,8 +297,8 @@ mod tests {
     }
 
     #[test]
-    fn protocol_version_is_v2() {
-        assert_eq!(PROTOCOL_VERSION, 2);
+    fn protocol_version_is_v3() {
+        assert_eq!(PROTOCOL_VERSION, 3);
     }
 
     #[test]
