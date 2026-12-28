@@ -150,7 +150,7 @@ fn group_filter_locate_selection_and_global_layout(cx: &mut TestAppContext) {
     assert!(name.bottom() <= first.bottom() - px(4.));
     let test_button = cx.debug_bounds("delay-0-0").unwrap();
     assert!((test_button.center().y - first.center().y).abs() < px(1.5));
-    assert!((test_button.size.width - px(super::rows::DELAY_BUTTON_WIDTH)).abs() < px(0.5));
+    assert!(test_button.size.width < px(60.));
     assert!((test_button.size.height - px(super::rows::DELAY_BUTTON_HEIGHT)).abs() < px(0.5));
     cx.update(|window, cx| {
         let search = page.read(cx).search.clone();
@@ -2443,7 +2443,7 @@ fn trailing_toolbar_actions_match_exact_width_and_edges_in_both_languages(cx: &m
 }
 
 #[gpui_kit::test]
-fn delay_button_keeps_spinner_signal_icon_and_label_unclipped_in_both_languages(
+fn delay_button_fits_text_and_spinner_and_keeps_right_edge_in_both_languages(
     cx: &mut TestAppContext,
 ) {
     use crate::domain::{ApplicationSettings, ApplicationSettingsSnapshot};
@@ -2495,165 +2495,39 @@ fn delay_button_keeps_spinner_signal_icon_and_label_unclipped_in_both_languages(
         });
         cx.run_until_parked();
 
-        let member_selectors = [
-            (
-                "delay-0-0",
-                "delay-content-0-0",
-                "delay-label-0-0",
-                "delay-icon-0-0",
-            ),
-            (
-                "delay-0-1",
-                "delay-content-0-1",
-                "delay-label-0-1",
-                "delay-icon-0-1",
-            ),
-            (
-                "delay-0-2",
-                "delay-content-0-2",
-                "delay-label-0-2",
-                "delay-icon-0-2",
-            ),
-            (
-                "delay-0-3",
-                "delay-content-0-3",
-                "delay-label-0-3",
-                "delay-icon-0-3",
-            ),
-            (
-                "delay-0-4",
-                "delay-content-0-4",
-                "delay-label-0-4",
-                "delay-icon-0-4",
-            ),
+        let selectors = [
+            ("delay-0-0", "delay-label-0-0", "delay-icon-0-0"),
+            ("delay-0-1", "delay-label-0-1", "delay-icon-0-1"),
+            ("delay-0-2", "delay-label-0-2", "delay-icon-0-2"),
+            ("delay-0-3", "delay-label-0-3", "delay-icon-0-3"),
+            ("delay-0-4", "delay-label-0-4", "delay-icon-0-4"),
         ];
-        let mut expected_width = None;
-        for (member, (button_sel, content_sel, label_sel, icon_sel)) in
-            member_selectors.into_iter().enumerate()
-        {
-            let button = cx
-                .debug_bounds(button_sel)
-                .unwrap_or_else(|| panic!("{language}: missing delay button for member {member}"));
-            let content = cx
-                .debug_bounds(content_sel)
-                .unwrap_or_else(|| panic!("{language}: missing delay content for member {member}"));
-            let label = cx
-                .debug_bounds(label_sel)
-                .unwrap_or_else(|| panic!("{language}: missing delay label for member {member}"));
-
+        for (member, (button, label, icon)) in selectors.into_iter().enumerate() {
+            let button = cx.debug_bounds(button).unwrap();
+            let label = cx.debug_bounds(label).unwrap();
+            assert!(cx.debug_bounds(icon).is_none());
+            assert!((button.size.height - px(super::rows::DELAY_BUTTON_HEIGHT)).abs() < px(0.5));
+            let left = label.left() - button.left();
+            let right = button.right() - label.right();
             assert!(
-                button.size.width <= px(60.5),
-                "{language}: member {member} delay button width {:?} must stay compact (<= 60px)",
-                button.size.width
+                (px(2.)..=px(5.)).contains(&right),
+                "{language} {member}: {right:?}"
             );
-            assert!(
-                (button.size.width - px(super::rows::DELAY_BUTTON_WIDTH)).abs() < px(0.5),
-                "{language}: member {member} delay button width {:?} must equal fixed {}px",
-                button.size.width,
-                super::rows::DELAY_BUTTON_WIDTH
-            );
-            if let Some(width) = expected_width {
-                assert!(
-                    (button.size.width - width).abs() < px(0.5),
-                    "{language}: member {member} delay button width {:?} must match other states {:?}",
-                    button.size.width,
-                    width
-                );
+            if member == 0 {
+                assert!(left >= px(14.), "pending spinner needs space");
             } else {
-                expected_width = Some(button.size.width);
-            }
-            assert!(
-                (button.size.height - px(super::rows::DELAY_BUTTON_HEIGHT)).abs() < px(0.5),
-                "{language}: member {member} delay button height {:?} must match compact {}px",
-                button.size.height,
-                super::rows::DELAY_BUTTON_HEIGHT
-            );
-            assert!(
-                content.right() <= button.right() - px(0.5),
-                "{language}: member {member} content right {:?} clipped inside button right {:?}",
-                content.right(),
-                button.right()
-            );
-            assert!(
-                label.right() <= button.right() - px(0.5),
-                "{language}: member {member} label right {:?} clipped inside button right {:?}",
-                label.right(),
-                button.right()
-            );
-
-            match member {
-                0 => {
-                    assert!(
-                        cx.debug_bounds(icon_sel).is_none(),
-                        "{language}: pending delay button uses Button spinner, not static icon"
-                    );
-                    assert!(
-                        label.left() >= button.left() + px(16.5),
-                        "{language}: pending spinner needs full left room before label ({:?} vs {:?})",
-                        label.left(),
-                        button.left()
-                    );
-                }
-                1 | 2 | 4 => {
-                    assert!(
-                        cx.debug_bounds(icon_sel).is_none(),
-                        "{language}: member {member} numeric/untested delay must render text only without leading icon"
-                    );
-                    assert!(
-                        label.left() >= button.left() + px(6.),
-                        "{language}: member {member} label left {:?} clipped inside button left {:?}",
-                        label.left(),
-                        button.left()
-                    );
-                    let signal_bars: &[&'static str] = match member {
-                        1 => &[
-                            "delay-signal-bar-0-1-0",
-                            "delay-signal-bar-0-1-1",
-                            "delay-signal-bar-0-1-2",
-                            "delay-signal-bar-0-1-3",
-                        ],
-                        2 => &[
-                            "delay-signal-bar-0-2-0",
-                            "delay-signal-bar-0-2-1",
-                            "delay-signal-bar-0-2-2",
-                            "delay-signal-bar-0-2-3",
-                        ],
-                        _ => &[],
-                    };
-                    for &bar_sel in signal_bars {
-                        assert!(
-                            cx.debug_bounds(bar_sel).is_none(),
-                            "{language}: normal numeric latency must not render signal bar {bar_sel}"
-                        );
-                    }
-                }
-                3 => {
-                    let icon = cx.debug_bounds(icon_sel).unwrap_or_else(|| {
-                        panic!("{language}: timeout delay button must keep alert icon")
-                    });
-                    assert!(
-                        icon.left() >= button.left() + px(1.5),
-                        "{language}: member {member} icon left {:?} clipped inside button left {:?}",
-                        icon.left(),
-                        button.left()
-                    );
-                    assert!(
-                        icon.size.width >= px(12.5),
-                        "{language}: member {member} icon box {:?} must include 1px horizontal breathing room",
-                        icon.size.width
-                    );
-                    assert!(
-                        icon.right() <= label.left() + px(0.5),
-                        "{language}: member {member} icon {:?} must not overlap label {:?}",
-                        icon.right(),
-                        label.left()
-                    );
-                }
-                _ => unreachable!(),
+                assert!(
+                    (px(2.)..=px(5.)).contains(&left),
+                    "{language} {member}: {left:?}"
+                );
             }
         }
+        assert!(
+            cx.debug_bounds("delay-0-4").unwrap().size.width
+                < cx.debug_bounds("delay-0-2").unwrap().size.width
+        );
 
-        // Switching a measured node into testing must not shift its delay button horizontally.
+        // Keep the same right edge when the spinner changes the content width.
         let idle_bounds = cx.debug_bounds("delay-0-1").unwrap();
         cx.update(|_, cx| {
             page.update(cx, |page, cx| {
@@ -2664,10 +2538,8 @@ fn delay_button_keeps_spinner_signal_icon_and_label_unclipped_in_both_languages(
         cx.run_until_parked();
         let testing_bounds = cx.debug_bounds("delay-0-1").unwrap();
         assert!(
-            (testing_bounds.left() - idle_bounds.left()).abs() < px(0.5)
-                && (testing_bounds.right() - idle_bounds.right()).abs() < px(0.5)
-                && (testing_bounds.size.width - idle_bounds.size.width).abs() < px(0.5),
-            "{language}: idle delay bounds {:?} must match testing bounds {:?} with zero shift",
+            (testing_bounds.right() - idle_bounds.right()).abs() < px(0.5),
+            "{language}: right edge moved from {:?} to {:?}",
             idle_bounds,
             testing_bounds
         );
@@ -2905,9 +2777,7 @@ fn r13b2_spectrum_summary_includes_subgroups_and_leaf_nodes_in_total(cx: &mut Te
 }
 
 #[gpui_kit::test]
-fn direct_mode_centers_description_and_rule_action(
-    cx: &mut TestAppContext,
-) {
+fn direct_mode_centers_description_and_rule_action(cx: &mut TestAppContext) {
     use crate::{
         appearance::metrics,
         domain::{ApplicationSettings, ApplicationSettingsSnapshot},
@@ -2954,7 +2824,10 @@ fn direct_mode_centers_description_and_rule_action(
             let desc = cx.debug_bounds("empty-state-description").unwrap();
             let button = cx.debug_bounds("direct-switch-rule").unwrap();
             let gap = button.top() - desc.bottom();
-            assert!((px(16.)..=px(20.5)).contains(&gap), "{language} at {width}: {gap:?}");
+            assert!(
+                (px(16.)..=px(20.5)).contains(&gap),
+                "{language} at {width}: {gap:?}"
+            );
             let center = (icon.top() + button.bottom()) * 0.5;
             assert!((center - body.center().y).abs() <= px(2.));
             for bounds in [icon, desc, button] {
@@ -2963,7 +2836,10 @@ fn direct_mode_centers_description_and_rule_action(
                 assert!(bounds.right() <= body.right() - px(metrics::PAGE_INSET - 1.));
             }
             if language == "en" {
-                assert!(desc.size.height > px(24.), "English description should wrap");
+                assert!(
+                    desc.size.height > px(24.),
+                    "English description should wrap"
+                );
             }
         }
     }

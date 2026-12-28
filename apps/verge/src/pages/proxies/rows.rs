@@ -9,7 +9,7 @@ use crate::{
     ui::UiAction,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     menu::{ContextMenuExt as _, PopupMenuItem},
@@ -236,7 +236,7 @@ pub(super) fn render_group_nav_row(
             .h(px(20.))
             .items_center()
             .justify_end()
-            .text_size(px(11.))
+            .text_size(px(DELAY_TEXT_SIZE))
             .font_semibold()
             .font_features(appearance::tabular_nums())
             .text_color(color)
@@ -708,9 +708,6 @@ fn card(group: usize, member: usize, page: &ProxyPage, cx: &mut Context<ProxyPag
                 .debug_selector(move || format!("delay-{group}-{member}"))
                 .accessibility_label(format!("{}: {}", proxy, delay_view.label))
                 .xsmall()
-                .w(px(DELAY_BUTTON_WIDTH))
-                .min_w(px(DELAY_BUTTON_WIDTH))
-                .max_w(px(DELAY_BUTTON_WIDTH))
                 .h(px(DELAY_BUTTON_HEIGHT))
                 .px(px(DELAY_BUTTON_PADDING_X))
                 .justify_center()
@@ -719,7 +716,7 @@ fn card(group: usize, member: usize, page: &ProxyPage, cx: &mut Context<ProxyPag
                 .custom(delay_view.button_style(cx))
                 // Keep the foreground on the content as well: pointer/disabled styles
                 // must never replace the color of a newly received measurement.
-                .child(delay_view.content(effective_pending, group, member, cx))
+                .child(delay_view.content(group, member))
                 .when(detail.is_some() && !effective_pending, |button| {
                     button.cursor_pointer()
                 })
@@ -795,9 +792,9 @@ fn selection_color(cx: &App) -> Hsla {
     cx.theme().primary
 }
 
-pub(super) const DELAY_BUTTON_WIDTH: f32 = 60.0;
-pub(super) const DELAY_BUTTON_HEIGHT: f32 = 24.0;
-const DELAY_BUTTON_PADDING_X: f32 = 1.0;
+pub(super) const DELAY_BUTTON_HEIGHT: f32 = 20.0;
+const DELAY_BUTTON_PADDING_X: f32 = 3.0;
+const DELAY_TEXT_SIZE: f32 = 11.0;
 
 pub(super) fn delay_button_hover_bg(cx: &App) -> Hsla {
     let dark = cx.theme().is_dark();
@@ -817,8 +814,7 @@ pub(super) fn delay_button_active_bg(cx: &App) -> Hsla {
 pub(super) struct DelayPresentation {
     pub(super) label: String,
     pub(super) color: Hsla,
-    pub(super) icon: Option<gpui_kit::assets::IconName>,
-    pub(super) numeric: bool,
+    text_size: f32,
 }
 
 impl DelayPresentation {
@@ -830,95 +826,51 @@ impl DelayPresentation {
         cx: &App,
     ) -> Self {
         let neutral = crate::appearance::delay_neutral(cx);
-        let (label, color, icon, numeric) = if pending {
-            (tr(lang, "proxies.testing").into(), neutral, None, false)
+        let (key, color) = if pending {
+            ("proxies.testing", neutral)
         } else if let Some(error) = error {
-            (
-                tr(
-                    lang,
-                    if error.code == crate::domain::ErrorCode::RequestTimeout {
-                        "proxies.timeout"
-                    } else {
-                        "proxies.delay_failed"
-                    },
-                )
-                .into(),
-                cx.theme().danger,
-                Some(gpui_kit::assets::IconName::CircleAlert),
-                false,
-            )
+            let key = if error.code == crate::domain::ErrorCode::RequestTimeout {
+                "proxies.timeout"
+            } else {
+                "proxies.delay_failed"
+            };
+            (key, cx.theme().danger)
         } else {
             match delay {
-                Some(0) => (
-                    tr(lang, "proxies.timeout").into(),
-                    cx.theme().danger,
-                    Some(gpui_kit::assets::IconName::CircleAlert),
-                    false,
-                ),
-                Some(ms) => (
-                    format!("{ms} ms"),
-                    crate::appearance::delay_color(ms, cx),
-                    None,
-                    true,
-                ),
-                None => (tr(lang, "proxies.test_delay").into(), neutral, None, false),
+                Some(0) => ("proxies.timeout", cx.theme().danger),
+                Some(ms) => {
+                    return Self {
+                        label: format!("{ms} ms"),
+                        color: appearance::delay_color(ms, cx),
+                        text_size: DELAY_TEXT_SIZE,
+                    };
+                }
+                None => ("proxies.test_delay", neutral),
             }
         };
+        let label = tr(lang, key);
         Self {
-            label,
+            label: label.into(),
             color,
-            icon,
-            numeric,
+            text_size: if label.is_ascii() && label.len() > 6 {
+                10.
+            } else {
+                DELAY_TEXT_SIZE
+            },
         }
     }
 
-    pub(super) fn content(
-        &self,
-        pending: bool,
-        group: usize,
-        member: usize,
-        cx: &App,
-    ) -> AnyElement {
-        let color = self.color;
-        let numeric = self.numeric;
-        h_flex()
-            .debug_selector(move || format!("delay-content-{group}-{member}"))
+    fn content(&self, group: usize, member: usize) -> Div {
+        div()
+            .debug_selector(move || format!("delay-label-{group}-{member}"))
             .flex_shrink_0()
-            .gap(px(1.5))
-            .items_center()
-            .justify_center()
-            .when_some(self.icon.filter(|_| !pending), |row, glyph| {
-                row.child(
-                    h_flex()
-                        .debug_selector(move || format!("delay-icon-{group}-{member}"))
-                        .flex_shrink_0()
-                        .px(px(1.))
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            Icon::new(glyph)
-                                .size(px(11.))
-                                .flex_shrink_0()
-                                .text_color(color),
-                        ),
-                )
-            })
-            .child(
-                div()
-                    .debug_selector(move || format!("delay-label-{group}-{member}"))
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .text_size(px(10.))
-                    .line_height(px(14.))
-                    .font_semibold()
-                    .when(numeric, |label| {
-                        label.font_family(cx.theme().mono_font_family.clone())
-                    })
-                    .font_features(appearance::tabular_nums())
-                    .text_color(color)
-                    .child(self.label.clone()),
-            )
-            .into_any_element()
+            .whitespace_nowrap()
+            .text_size(px(self.text_size))
+            .line_height(px(14.))
+            .font_semibold()
+            .font_features(appearance::tabular_nums())
+            .text_color(self.color)
+            .child(self.label.clone())
     }
 
     pub(super) fn button_style(&self, cx: &App) -> ButtonCustomVariant {
@@ -1000,7 +952,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn delay_presentation_keeps_icons_only_for_failures_and_uses_distinct_hover_fills(
+    fn delay_presentation_uses_compact_long_labels_and_distinct_hover_fills(
         cx: &mut TestAppContext,
     ) {
         use gpui_kit::component::theme::ThemeMode;
@@ -1011,28 +963,20 @@ mod tests {
                 crate::appearance::apply(mode, cx);
                 let normal = DelayPresentation::new(false, Some(76), None, Lang::En, cx);
                 assert_eq!(normal.label, "76 ms");
-                assert_eq!(normal.icon, None);
-                assert!(normal.numeric);
-
-                let untested = DelayPresentation::new(false, None, None, Lang::ZhCn, cx);
-                assert_eq!(untested.icon, None);
-                assert!(!untested.numeric);
-
-                let pending = DelayPresentation::new(true, Some(76), None, Lang::En, cx);
-                assert_eq!(pending.icon, None);
-                assert!(!pending.numeric);
-
+                assert_eq!(normal.text_size, DELAY_TEXT_SIZE);
                 let timeout = DelayPresentation::new(false, Some(0), None, Lang::ZhCn, cx);
-                assert_eq!(timeout.icon, Some(gpui_kit::assets::IconName::CircleAlert));
-                assert!(!timeout.numeric);
+                assert_eq!(timeout.text_size, normal.text_size);
+                assert_eq!(timeout.color, cx.theme().danger);
+                let english = DelayPresentation::new(false, Some(0), None, Lang::En, cx);
+                assert!(english.text_size < normal.text_size);
 
                 let failed_err = AppError::new(
                     crate::domain::ErrorCode::ProxyDelayFailed,
                     "connection refused",
                 );
                 let failed = DelayPresentation::new(false, None, Some(&failed_err), Lang::En, cx);
-                assert_eq!(failed.icon, Some(gpui_kit::assets::IconName::CircleAlert));
-                assert!(!failed.numeric);
+                assert_eq!(failed.label, "Failed");
+                assert_eq!(failed.color, cx.theme().danger);
 
                 let hover = delay_button_hover_bg(cx);
                 let active = delay_button_active_bg(cx);
