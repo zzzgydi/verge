@@ -29,7 +29,7 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use super::components::{PageHeader, full_bleed_topbar, status_pill};
 use crate::appearance::{self, metrics};
-use crate::domain::{TapCaptureConfig, TapScopeMode, TapSessionStatus};
+use crate::domain::{MitmUiPrefs, TapCaptureConfig, TapScopeMode, TapSessionStatus};
 use crate::i18n::{self, Lang, tr};
 use crate::tap::{
     self, TapBodyChunk, TapCertificateInfo, TapCommand, TapCommandOutput, TapFlowDetail,
@@ -218,7 +218,6 @@ impl Drop for MitmPageState {
         if let Some(flag) = self.stream_stop.take() {
             flag.store(true, Ordering::SeqCst);
         }
-        self.flows_ui.flush_dirty_prefs();
     }
 }
 
@@ -400,8 +399,8 @@ impl MitmPageState {
         }
     }
 
-    pub(crate) fn ensure_ui_prefs_loaded(&mut self, data_dir: Option<&str>) {
-        self.flows_ui.ensure_ui_prefs_loaded(data_dir);
+    pub(crate) fn sync_ui_prefs(&mut self, prefs: Option<MitmUiPrefs>) {
+        self.flows_ui.sync_ui_prefs(prefs);
     }
 
     pub fn sync_placeholders(&self, lang: Lang, window: &mut Window, cx: &mut App) {
@@ -1384,14 +1383,14 @@ impl MainView {
     pub(crate) fn sync_mitm_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let status = self.state.tap_status.clone();
         let exported = self.state.tap_last_exported_path.clone();
-        let data_dir = self
+        let mitm_ui_prefs = self
             .state
             .application_settings
             .as_ref()
-            .map(|settings| settings.data_directory.clone());
+            .map(|snapshot| snapshot.settings.mitm_ui_prefs);
         let lang = self.lang();
         let session_changed = self.mitm_page.update(cx, |page, cx| {
-            page.ensure_ui_prefs_loaded(data_dir.as_deref());
+            page.sync_ui_prefs(mitm_ui_prefs);
             page.sync_with_status(&status, exported.as_deref(), lang, window, cx)
         });
         if session_changed && !status.running {
@@ -1405,6 +1404,19 @@ impl MainView {
                 self.load_mitm_rules(cx);
             }
         }
+    }
+
+    pub(crate) fn persist_mitm_ui_prefs(&mut self, prefs: MitmUiPrefs, cx: &mut Context<Self>) {
+        let normalized = prefs.normalized();
+        let Some(snapshot) = self.state.application_settings.as_mut() else {
+            return;
+        };
+        if snapshot.settings.mitm_ui_prefs == normalized {
+            return;
+        }
+        snapshot.settings.mitm_ui_prefs = normalized;
+        let settings = snapshot.settings.clone();
+        self.dispatch(UiAction::UpdateSettings(settings), cx);
     }
 
     pub(crate) fn load_mitm_rules(&mut self, cx: &mut Context<Self>) {
@@ -1611,13 +1623,13 @@ impl MainView {
 }
 
 pub fn render(view: &MainView, window: &mut Window, cx: &mut Context<MainView>) -> AnyElement {
-    let data_dir = view
+    let mitm_ui_prefs = view
         .state
         .application_settings
         .as_ref()
-        .map(|settings| settings.data_directory.clone());
+        .map(|snapshot| snapshot.settings.mitm_ui_prefs);
     let trigger_quick_add = view.mitm_page.update(cx, |page, cx| {
-        page.ensure_ui_prefs_loaded(data_dir.as_deref());
+        page.sync_ui_prefs(mitm_ui_prefs);
         page.flush_pending_editor_syncs(window, cx);
         std::mem::take(&mut page.pending_routing_quick_add)
     });

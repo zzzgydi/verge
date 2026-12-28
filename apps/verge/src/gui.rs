@@ -582,7 +582,7 @@ pub fn run() {
                                 if view.state.connection_notice.take().is_some() {
                                     window.push_notification(Notification::info(tr(view.lang(), "connection.recovered")).autohide(false), cx);
                                 }
-                                view.apply_initial_snapshot(initial, window, cx);
+                                view.apply_initial_snapshot(*initial, window, cx);
                                 set_app_menus(view.lang(), cx);
                                 // 增量补齐：RefreshHome 同时建立实时订阅，
                                 // 后续变更全部走 Response / RealtimeBatch。
@@ -672,8 +672,17 @@ pub fn run() {
                                         } => Some(*paused),
                                         _ => None,
                                     };
+                                    let network_test_write_failed = matches!(
+                                        &envelope.response,
+                                        UiResponse::NetworkTest {
+                                            request: crate::domain::NetworkTestCommand::AddCustomSite { .. }
+                                                | crate::domain::NetworkTestCommand::RemoveCustomSite { .. }
+                                                | crate::domain::NetworkTestCommand::UpdateIpProvider { .. },
+                                            result: Err(_),
+                                        }
+                                    );
                                     let response_request_id = envelope.request_id;
-                                    view.state.apply_response_envelope(envelope);
+                                    view.state.apply_response_envelope(*envelope);
                                     if let Some((target, automatic, true)) = check {
                                         view.update_check_finished(target, automatic, window, cx);
                                     }
@@ -699,6 +708,9 @@ pub fn run() {
                                     );
                                     if optimization_finished { view.dispatch(UiAction::RefreshHome, cx); }
                                     if refresh_settings { view.dispatch(UiAction::RefreshSettings, cx); }
+                                    if network_test_write_failed {
+                                        view.dispatch(UiAction::LoadNetworkTestConfig, cx);
+                                    }
                                     if view.lang() != lang { set_app_menus(view.lang(), cx); }
                                     if import_preview_failed {
                                         view.fail_import_preview();
@@ -1347,6 +1359,10 @@ fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
                 Some(fail(error))
             }
             Err(_) => None,
+        },
+        UiResponse::NetworkTest { result, .. } => match result {
+            Ok(_) => None,
+            Err(error) => Some(fail(error)),
         },
         UiResponse::Realtime(_) => None,
         UiResponse::Optimization { .. } => None,

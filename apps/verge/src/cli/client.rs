@@ -133,7 +133,7 @@ impl DaemonClient {
         Ok(Self {
             reader,
             writer,
-            initial,
+            initial: *initial,
             next_id: 1,
         })
     }
@@ -176,7 +176,7 @@ impl DaemonClient {
             },
             request,
         };
-        frame::write_message(&mut self.writer, &DaemonMessage::Request(envelope)).map_err(|e| {
+        frame::write_message(&mut self.writer, &DaemonMessage::Request(Box::new(envelope))).map_err(|e| {
             AppError::new(ErrorCode::CoreUnavailable, format!("IPC write failed: {e}"))
         })?;
 

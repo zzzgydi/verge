@@ -1,10 +1,6 @@
 use std::collections::BTreeMap;
-use std::io::Write as _;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
-
-use serde::{Deserialize, Serialize};
 
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
@@ -31,9 +27,13 @@ use crate::pages::{EmptyState, selectable_text};
 use crate::tap::{TapBreakpointEdit, TapComposeRequest, TapFlowDetail, TapFlowSummary};
 use crate::view::MainView;
 
-pub(super) const SPLIT_RATIO_DEFAULT: f32 = 0.44;
-pub(super) const SPLIT_RATIO_MIN: f32 = 0.28;
-pub(super) const SPLIT_RATIO_MAX: f32 = 0.72;
+pub(crate) use crate::domain::{MitmFlowColumnVisibility as FlowColumnVisibility, MitmUiPrefs};
+
+pub(super) const SPLIT_RATIO_DEFAULT: f32 = crate::domain::MITM_SPLIT_RATIO_DEFAULT;
+#[cfg(test)]
+pub(super) const SPLIT_RATIO_MIN: f32 = crate::domain::MITM_SPLIT_RATIO_MIN;
+#[cfg(test)]
+pub(super) const SPLIT_RATIO_MAX: f32 = crate::domain::MITM_SPLIT_RATIO_MAX;
 
 pub(super) const BODY_PREVIEW_BYTES: usize = 8 * 1024;
 pub(super) const BODY_PREVIEW_MAX_LINES: usize = 120;
@@ -278,34 +278,6 @@ impl FlowColumn {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub(crate) struct FlowColumnVisibility {
-    pub(crate) method: bool,
-    pub(crate) status: bool,
-    pub(crate) protocol: bool,
-    pub(crate) content_type: bool,
-    pub(crate) rules: bool,
-    pub(crate) duration: bool,
-    pub(crate) size: bool,
-    pub(crate) started_at: bool,
-}
-
-impl Default for FlowColumnVisibility {
-    fn default() -> Self {
-        Self {
-            method: true,
-            status: true,
-            protocol: false,
-            content_type: false,
-            rules: false,
-            duration: true,
-            size: true,
-            started_at: false,
-        }
-    }
-}
-
 impl FlowColumnVisibility {
     pub(crate) const fn is_visible(self, column: FlowColumn) -> bool {
         match column {
@@ -358,70 +330,6 @@ impl FlowColumnVisibility {
             .filter(|&col| self.is_visible(col))
             .count()
     }
-}
-
-pub(crate) const MITM_UI_PREFS_FILENAME: &str = "mitm-ui-prefs.json";
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub(crate) struct MitmUiPrefs {
-    pub(crate) columns: FlowColumnVisibility,
-    pub(crate) split_ratio: f32,
-}
-
-impl Default for MitmUiPrefs {
-    fn default() -> Self {
-        Self {
-            columns: FlowColumnVisibility::default(),
-            split_ratio: SPLIT_RATIO_DEFAULT,
-        }
-    }
-}
-
-impl MitmUiPrefs {
-    pub(crate) fn normalized(mut self) -> Self {
-        self.split_ratio = clamp_split_ratio(self.split_ratio);
-        self
-    }
-}
-
-pub(crate) fn prefs_file_path(data_dir: &Path) -> PathBuf {
-    data_dir.join(MITM_UI_PREFS_FILENAME)
-}
-
-pub(crate) fn load_ui_prefs(data_dir: &Path) -> Option<MitmUiPrefs> {
-    let raw = std::fs::read_to_string(prefs_file_path(data_dir)).ok()?;
-    serde_json::from_str::<MitmUiPrefs>(&raw)
-        .ok()
-        .map(MitmUiPrefs::normalized)
-}
-
-pub(crate) fn save_ui_prefs(data_dir: &Path, prefs: MitmUiPrefs) -> std::io::Result<()> {
-    std::fs::create_dir_all(data_dir)?;
-    let path = prefs_file_path(data_dir);
-    let normalized = prefs.normalized();
-    let bytes = serde_json::to_vec_pretty(&normalized)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    let unique = format!(
-        ".{MITM_UI_PREFS_FILENAME}.{}.{}.tmp",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
-    let tmp_path = data_dir.join(unique);
-    let write_result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp_path)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&tmp_path, &path)?;
-        Ok(())
-    })();
-    if write_result.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-    write_result
 }
 
 fn col_width(column: FlowColumn) -> Pixels {
@@ -972,7 +880,7 @@ pub(super) struct FlowsUiState {
     pub(super) status_filter: FlowStatusFilter,
     pub(super) sort: FlowSort,
     pub(crate) columns: FlowColumnVisibility,
-    prefs_dir: Option<PathBuf>,
+    synced_prefs: Option<MitmUiPrefs>,
     prefs_loaded: bool,
     split_ratio_dirty: bool,
     flow_list_scroll: UniformListScrollHandle,
@@ -992,7 +900,7 @@ impl Default for FlowsUiState {
             status_filter: FlowStatusFilter::All,
             sort: FlowSort::Default,
             columns: FlowColumnVisibility::default(),
-            prefs_dir: None,
+            synced_prefs: None,
             prefs_loaded: false,
             split_ratio_dirty: false,
             flow_list_scroll: UniformListScrollHandle::new(),
@@ -1006,17 +914,16 @@ impl Default for FlowsUiState {
 }
 
 impl FlowsUiState {
-    pub(crate) fn ensure_ui_prefs_loaded(&mut self, data_dir: Option<&str>) {
-        let Some(raw) = data_dir.map(str::trim).filter(|s| !s.is_empty()) else {
+    pub(crate) fn sync_ui_prefs(&mut self, prefs: Option<MitmUiPrefs>) {
+        let Some(prefs) = prefs.map(MitmUiPrefs::normalized) else {
             return;
         };
-        let dir = PathBuf::from(raw);
-        if self.prefs_loaded && self.prefs_dir.as_deref() == Some(dir.as_path()) {
+        if self.prefs_loaded && self.synced_prefs == Some(prefs) {
             return;
         }
-        self.prefs_dir = Some(dir.clone());
         self.prefs_loaded = true;
-        if let Some(prefs) = load_ui_prefs(&dir) {
+        self.synced_prefs = Some(prefs);
+        if !self.split_ratio_dirty {
             self.columns = prefs.columns;
             self.split_ratio = clamp_split_ratio(prefs.split_ratio);
         }
@@ -1029,18 +936,27 @@ impl FlowsUiState {
         }
     }
 
-    pub(crate) fn persist_ui_prefs(&mut self) {
+    pub(crate) fn take_dirty_prefs(&mut self) -> Option<MitmUiPrefs> {
+        if !self.split_ratio_dirty {
+            return None;
+        }
         self.split_ratio_dirty = false;
-        let Some(dir) = self.prefs_dir.as_deref() else {
-            return;
-        };
-        let _ = save_ui_prefs(dir, self.snapshot_prefs());
+        let next = self.snapshot_prefs();
+        if self.synced_prefs == Some(next) {
+            return None;
+        }
+        self.synced_prefs = Some(next);
+        Some(next)
     }
 
-    pub(super) fn flush_dirty_prefs(&mut self) {
-        if self.split_ratio_dirty {
-            self.persist_ui_prefs();
+    pub(crate) fn commit_ui_prefs(&mut self) -> Option<MitmUiPrefs> {
+        self.split_ratio_dirty = false;
+        let next = self.snapshot_prefs();
+        if self.synced_prefs == Some(next) {
+            return None;
         }
+        self.synced_prefs = Some(next);
+        Some(next)
     }
 
     pub(super) fn set_split_ratio(&mut self, ratio: f32) {
@@ -1210,10 +1126,7 @@ impl FlowsUiState {
 }
 
 pub(super) fn clamp_split_ratio(ratio: f32) -> f32 {
-    if !ratio.is_finite() {
-        return SPLIT_RATIO_DEFAULT;
-    }
-    ratio.clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX)
+    crate::domain::clamp_mitm_split_ratio(ratio)
 }
 
 pub(super) fn split_ratio_from_pointer(
@@ -1524,24 +1437,33 @@ pub(super) fn render(view: &MainView, cx: &mut Context<MainView>) -> AnyElement 
                 },
             ))
             .on_drop::<FlowsSplitDrag>(cx.listener(|this, _: &FlowsSplitDrag, _, cx| {
-                this.mitm_page.update(cx, |page, _| {
-                    page.flows_ui.flush_dirty_prefs();
-                });
+                let pending = this
+                    .mitm_page
+                    .update(cx, |page, _| page.flows_ui.take_dirty_prefs());
+                if let Some(prefs) = pending {
+                    this.persist_mitm_ui_prefs(prefs, cx);
+                }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.mitm_page.update(cx, |page, _| {
-                        page.flows_ui.flush_dirty_prefs();
-                    });
+                    let pending = this
+                        .mitm_page
+                        .update(cx, |page, _| page.flows_ui.take_dirty_prefs());
+                    if let Some(prefs) = pending {
+                        this.persist_mitm_ui_prefs(prefs, cx);
+                    }
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.mitm_page.update(cx, |page, _| {
-                        page.flows_ui.flush_dirty_prefs();
-                    });
+                    let pending = this
+                        .mitm_page
+                        .update(cx, |page, _| page.flows_ui.take_dirty_prefs());
+                    if let Some(prefs) = pending {
+                        this.persist_mitm_ui_prefs(prefs, cx);
+                    }
                 }),
             )
             .child(render_flow_list(view, hairline, split_ratio, cx))
@@ -1601,11 +1523,15 @@ fn render_split_divider(hairline: Hsla, cx: &mut Context<MainView>) -> AnyElemen
         .on_drag(FlowsSplitDrag, |drag, _, _, cx| cx.new(|_| drag.clone()))
         .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
             if event.click_count() >= 2 {
-                this.mitm_page.update(cx, |page, cx| {
+                let pending = this.mitm_page.update(cx, |page, cx| {
                     page.flows_ui.reset_split_ratio();
-                    page.flows_ui.persist_ui_prefs();
+                    let prefs = page.flows_ui.commit_ui_prefs();
                     cx.notify();
+                    prefs
                 });
+                if let Some(prefs) = pending {
+                    this.persist_mitm_ui_prefs(prefs, cx);
+                }
             }
         }))
         .child(
@@ -1633,11 +1559,15 @@ fn build_columns_menu(
                 .checked(columns.is_visible(col))
                 .on_click(move |_, _, cx| {
                     let _ = item_entity.update(cx, |this, cx| {
-                        this.mitm_page.update(cx, |page, cx| {
+                        let pending = this.mitm_page.update(cx, |page, cx| {
                             page.flows_ui.toggle_column(col);
-                            page.flows_ui.persist_ui_prefs();
+                            let prefs = page.flows_ui.commit_ui_prefs();
                             cx.notify();
+                            prefs
                         });
+                        if let Some(prefs) = pending {
+                            this.persist_mitm_ui_prefs(prefs, cx);
+                        }
                         cx.notify();
                     });
                 }),
@@ -1649,11 +1579,15 @@ fn build_columns_menu(
             .disabled(columns.is_default())
             .on_click(move |_, _, cx| {
                 let _ = reset_entity.update(cx, |this, cx| {
-                    this.mitm_page.update(cx, |page, cx| {
+                    let pending = this.mitm_page.update(cx, |page, cx| {
                         page.flows_ui.reset_columns();
-                        page.flows_ui.persist_ui_prefs();
+                        let prefs = page.flows_ui.commit_ui_prefs();
                         cx.notify();
+                        prefs
                     });
+                    if let Some(prefs) = pending {
+                        this.persist_mitm_ui_prefs(prefs, cx);
+                    }
                     cx.notify();
                 });
             }),

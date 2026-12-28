@@ -28,8 +28,9 @@ use crate::domain::{
     MAX_SITE_NAME_BYTES, MultiSourceProbe, NETWORK_TEST_CACHE_TTL_MS, NetworkTestCacheFingerprint,
     NetworkTestCacheFreshness, NetworkTestCacheSnapshot, NetworkTestSite, OutboundIpPair,
     ProfileId, ProxySnapshot, RouteProbeResult, RuleEntry, RunMode, SITE_PROBE_HISTORY_LIMIT,
-    SiteProbeResult, SiteRouteKind, active_proxy_node_label, classify_route, country_flag_emoji,
-    format_endpoint_location, merged_network_test_sites, site_host, site_initial,
+    SiteProbeResult, SiteRouteKind, active_proxy_node_label, builtin_network_test_sites,
+    classify_route, country_flag_emoji, format_endpoint_location, merged_network_test_sites,
+    next_custom_site_id, normalize_ip_provider_settings, site_host, site_initial,
     validate_custom_site_input, validate_ip_provider_settings,
 };
 use crate::i18n::{self, Lang, tr};
@@ -115,6 +116,7 @@ pub struct TestPageState {
     synced_rules_revision: u64,
     synced_proxy_revision: u64,
     synced_cache_revision: u64,
+    synced_config_revision: u64,
     synced_proxy_url: Option<String>,
     synced_once: bool,
     last_seen_page: Option<Page>,
@@ -130,15 +132,8 @@ pub struct TestPageState {
 
 impl TestPageState {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        #[cfg(test)]
         let custom_sites = Vec::new();
-        #[cfg(not(test))]
-        let custom_sites = crate::config::network_test::load_custom_sites().unwrap_or_default();
-        #[cfg(test)]
         let ip_provider = IpProviderSettings::default();
-        #[cfg(not(test))]
-        let ip_provider =
-            crate::config::network_test::load_ip_provider_settings().unwrap_or_default();
 
         let probe_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(Lang::En, "test.probe.placeholder"))
@@ -186,6 +181,7 @@ impl TestPageState {
             synced_rules_revision: 0,
             synced_proxy_revision: 0,
             synced_cache_revision: 0,
+            synced_config_revision: 0,
             synced_proxy_url: None,
             synced_once: false,
             last_seen_page: None,
@@ -561,6 +557,28 @@ impl TestPageState {
         self.last_seen_page = Some(ui_state.page);
 
         let mut changed = false;
+        if self.synced_config_revision != ui_state.network_test_config_revision {
+            self.synced_config_revision = ui_state.network_test_config_revision;
+            if self.custom_sites != ui_state.network_test_sites {
+                let valid_ids: HashSet<&str> = ui_state
+                    .network_test_sites
+                    .iter()
+                    .map(|site| site.id.as_str())
+                    .collect();
+                let builtin_ids: HashSet<String> = builtin_network_test_sites()
+                    .into_iter()
+                    .map(|site| site.id)
+                    .collect();
+                self.site_results
+                    .retain(|id, _| builtin_ids.contains(id) || valid_ids.contains(id.as_str()));
+                self.custom_sites = ui_state.network_test_sites.clone();
+                changed = true;
+            }
+            if self.ip_provider != ui_state.ip_provider_settings {
+                self.ip_provider = ui_state.ip_provider_settings.clone();
+                changed = true;
+            }
+        }
         if !self.synced_once {
             self.synced_once = true;
             self.synced_profile = ui_state.selected_profile.clone();
@@ -1262,12 +1280,14 @@ impl MainView {
             return;
         }
         next.active = kind;
-        match crate::config::network_test::save_ip_provider_settings(&next) {
+        match normalize_ip_provider_settings(&next) {
             Ok(saved) => {
+                self.state.ip_provider_settings = saved.clone();
                 self.test_page.update(cx, |page, cx| {
-                    page.ip_provider = saved;
+                    page.ip_provider = saved.clone();
                     cx.notify();
                 });
+                self.dispatch(UiAction::UpdateIpProviderSettings(saved), cx);
                 self.trigger_test_page_outbound_ip_probe(cx);
             }
             Err(error) => {
@@ -1371,17 +1391,19 @@ impl MainView {
                         });
                         return false;
                     }
-                    match crate::config::network_test::save_ip_provider_settings(&next) {
+                    match normalize_ip_provider_settings(&next) {
                         Ok(saved) => {
                             draft.update(cx, |item, cx| {
                                 item.error = None;
                                 cx.notify();
                             });
                             view.update(cx, |this, cx| {
+                                this.state.ip_provider_settings = saved.clone();
                                 this.test_page.update(cx, |page, cx| {
-                                    page.ip_provider = saved;
+                                    page.ip_provider = saved.clone();
                                     cx.notify();
                                 });
+                                this.dispatch(UiAction::UpdateIpProviderSettings(saved), cx);
                                 this.trigger_test_page_outbound_ip_probe(cx);
                             });
                             true
@@ -1645,32 +1667,34 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         let lang = self.lang();
-        match crate::config::network_test::remove_custom_site(&site_id) {
-            Ok(remaining) => {
-                self.test_page.update(cx, |page, cx| {
-                    page.custom_sites = remaining;
-                    page.site_results.remove(&site_id);
-                    page.in_flight_sites.remove(&site_id);
-                    page.site_gen.remove(&site_id);
-                    page.single_site_tasks.remove(&site_id);
-                    if page.hovered_site_id.as_deref() == Some(site_id.as_str()) {
-                        page.hovered_site_id = None;
-                    }
-                    cx.notify();
-                });
-                window.push_notification(
-                    Notification::success(i18n::fmt(
-                        lang,
-                        "test.sites.removed",
-                        &[("name", &site_name)],
-                    )),
-                    cx,
-                );
-            }
-            Err(error) => {
-                window.push_notification(Notification::error(error.message), cx);
-            }
+        let mut remaining = self.test_page.read(cx).custom_sites.clone();
+        let original_len = remaining.len();
+        remaining.retain(|site| site.id != site_id);
+        if remaining.len() == original_len {
+            window.push_notification(Notification::error("custom test site not found"), cx);
+            return;
         }
+        self.state.network_test_sites = remaining.clone();
+        self.test_page.update(cx, |page, cx| {
+            page.custom_sites = remaining;
+            page.site_results.remove(&site_id);
+            page.in_flight_sites.remove(&site_id);
+            page.site_gen.remove(&site_id);
+            page.single_site_tasks.remove(&site_id);
+            if page.hovered_site_id.as_deref() == Some(site_id.as_str()) {
+                page.hovered_site_id = None;
+            }
+            cx.notify();
+        });
+        self.dispatch(UiAction::RemoveCustomTestSite { site_id }, cx);
+        window.push_notification(
+            Notification::success(i18n::fmt(
+                lang,
+                "test.sites.removed",
+                &[("name", &site_name)],
+            )),
+            cx,
+        );
     }
 
     pub(crate) fn open_add_test_site_dialog(
@@ -1717,29 +1741,49 @@ impl MainView {
                         );
                         return false;
                     }
-                    if validate_custom_site_input(&name, &url).is_err() {
+                    let Ok((clean_name, clean_url)) = validate_custom_site_input(&name, &url)
+                    else {
                         window.push_notification(
                             Notification::error(tr(lang, "test.modal.invalid_url")),
                             cx,
                         );
                         return false;
+                    };
+                    let mut updated_list = view.read(cx).test_page.read(cx).custom_sites.clone();
+                    if updated_list.len() >= MAX_CUSTOM_TEST_SITES {
+                        window.push_notification(
+                            Notification::error(i18n::fmt(
+                                lang,
+                                "test.modal.limit_reached",
+                                &[("max", &MAX_CUSTOM_TEST_SITES.to_string())],
+                            )),
+                            cx,
+                        );
+                        return false;
                     }
-                    match crate::config::network_test::add_custom_site(&name, &url) {
-                        Ok((added, updated_list)) => {
-                            view.update(cx, |this, cx| {
-                                this.test_page.update(cx, |page, cx| {
-                                    page.custom_sites = updated_list;
-                                    cx.notify();
-                                });
-                                this.trigger_test_page_single_site(added, cx);
-                            });
-                            true
-                        }
-                        Err(error) => {
-                            window.push_notification(Notification::error(error.message), cx);
-                            false
-                        }
-                    }
+                    let added = NetworkTestSite {
+                        id: next_custom_site_id(&updated_list),
+                        name: clean_name.clone(),
+                        url: clean_url.clone(),
+                        custom: true,
+                    };
+                    updated_list.push(added.clone());
+                    view.update(cx, |this, cx| {
+                        this.state.network_test_sites = updated_list.clone();
+                        this.test_page.update(cx, |page, cx| {
+                            page.custom_sites = updated_list;
+                            cx.notify();
+                        });
+                        this.dispatch(
+                            UiAction::AddCustomTestSite {
+                                name: clean_name,
+                                url: clean_url,
+                            },
+                            cx,
+                        );
+                        this.trigger_test_page_single_site(added, cx);
+                    });
+                    true
                 })
             };
             let save_click = save.clone();

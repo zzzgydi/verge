@@ -234,7 +234,7 @@ impl Backend {
         if self.engine.is_none() {
             return Ok(None);
         }
-        fs::read(self.config.data_dir.join("profiles/runtime-config.yaml"))
+        fs::read(self.config.paths().runtime_config_yaml())
             .map(Some)
             .map_err(|e| AppError::new(ErrorCode::StorageFailed, e.to_string()))
     }
@@ -243,7 +243,7 @@ impl Backend {
         if let Some(bytes) = previous
             && let Some(engine) = self.engine.as_mut()
         {
-            let path = self.config.data_dir.join("profiles/runtime-config.yaml");
+            let path = self.config.paths().runtime_config_yaml();
             crate::config::restore_runtime_artifact(&path, &bytes)?;
             let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
             core.apply_config(&path)?;

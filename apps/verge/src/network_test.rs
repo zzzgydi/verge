@@ -1202,9 +1202,8 @@ fn probe_http_latency_detailed_with_timeout(
 fn fetch_live_mihomo_connections() -> Option<Vec<Connection>> {
     #[cfg(all(unix, not(test)))]
     {
-        let socket = crate::daemon::data_directory()
-            .ok()?
-            .join("control/mihomo.sock");
+        let socket = crate::config::DataPaths::new(crate::daemon::data_directory().ok()?)
+            .mihomo_control_socket();
         if !socket.exists() {
             return None;
         }

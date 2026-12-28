@@ -6,7 +6,8 @@ use std::sync::Arc;
 use crate::domain::{
     AppCommand, AppCommandOutput, AppCommandResult, AppError, AppUpdateStatus, ApplicationSettings,
     ApplicationSettingsSnapshot, CommandContext, CommandRisk, ConnectionSnapshot, ErrorCode,
-    HelperStatus, LogEvent, LogSource, MemoryEvent, NetworkSettings, Profile, ProfileId,
+    HelperStatus, IpProviderSettings, LogEvent, LogSource, MemoryEvent, NetworkSettings,
+    NetworkTestCommand, NetworkTestCommandOutput, NetworkTestSite, Profile, ProfileId,
     ProfileSource, ProviderKind, ProviderSummary, ProxySnapshot, RealtimeEvent, RealtimeTopic,
     RuleEntry, RunMode, RuntimeCommand, RuntimeCommandOutput, RuntimeCommandResult,
     RuntimeSettings, SettingsImportPreview, SettingsScope, SystemProxyCommand,
@@ -222,6 +223,7 @@ pub enum CoreStatus {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum UiRequest {
     Optimization(crate::optimization::Command),
+    NetworkTest(NetworkTestCommand),
     Profile(AppCommand),
     Runtime(RuntimeCommand),
     SystemProxy(SystemProxyCommand),
@@ -233,6 +235,7 @@ impl UiRequest {
         match self {
             Self::Optimization(crate::optimization::Command::GetState) => CommandRisk::ReadOnly,
             Self::Optimization(_) => CommandRisk::LowRiskWrite,
+            Self::NetworkTest(command) => command.risk(),
             Self::Profile(command) => command.risk(),
             Self::Runtime(command) => command.risk(),
             Self::SystemProxy(command) => command.risk(),
@@ -262,6 +265,10 @@ pub enum UiResponse {
     Optimization {
         command: crate::optimization::Command,
         result: Result<crate::optimization::Snapshot, AppError>,
+    },
+    NetworkTest {
+        request: NetworkTestCommand,
+        result: Result<NetworkTestCommandOutput, AppError>,
     },
     Profile {
         request: AppCommand,
@@ -470,6 +477,15 @@ pub enum UiAction {
     UpdateTapCore(String),
     LoadNetworkTestCache,
     SaveNetworkTestCache(Box<crate::domain::NetworkTestCacheSnapshot>),
+    LoadNetworkTestConfig,
+    AddCustomTestSite {
+        name: String,
+        url: String,
+    },
+    RemoveCustomTestSite {
+        site_id: String,
+    },
+    UpdateIpProviderSettings(IpProviderSettings),
 }
 
 impl UiAction {
@@ -840,6 +856,21 @@ impl UiAction {
                     snapshot,
                 })]
             }
+            Self::LoadNetworkTestConfig => {
+                vec![UiRequest::NetworkTest(NetworkTestCommand::GetState)]
+            }
+            Self::AddCustomTestSite { name, url } => {
+                vec![UiRequest::NetworkTest(NetworkTestCommand::AddCustomSite {
+                    name,
+                    url,
+                })]
+            }
+            Self::RemoveCustomTestSite { site_id } => vec![UiRequest::NetworkTest(
+                NetworkTestCommand::RemoveCustomSite { site_id },
+            )],
+            Self::UpdateIpProviderSettings(settings) => vec![UiRequest::NetworkTest(
+                NetworkTestCommand::UpdateIpProvider { settings },
+            )],
         }
     }
 }
@@ -956,6 +987,12 @@ pub struct UiState {
     pub network_test_cache: Option<Option<crate::domain::NetworkTestCacheSnapshot>>,
     /// 每次收到 `GetNetworkTestCache`/`SaveNetworkTestCache` 响应（或查询失败回退）时递增。
     pub network_test_cache_revision: u64,
+    /// 守护进程持久化的网络测试自定义站点清单（由 `InitialSnapshot` 与 `UiResponse::NetworkTest` 同步）。
+    pub network_test_sites: Vec<NetworkTestSite>,
+    /// 守护进程持久化的 IP/ASN 检测源设置（由 `InitialSnapshot` 与 `UiResponse::NetworkTest` 同步）。
+    pub ip_provider_settings: IpProviderSettings,
+    /// 每次测试页自定义站点或 IP 检测源配置从守护进程同步时递增。
+    pub network_test_config_revision: u64,
     pub tap_status: TapSessionStatus,
     pub tap_busy: bool,
     pub tap_last_exported_path: Option<String>,
@@ -1138,6 +1175,7 @@ impl UiState {
                     | RuntimeCommand::ListProviders
                     | RuntimeCommand::StartRealtime { .. }
             ) | UiRequest::SystemProxy(SystemProxyCommand::GetState)
+                | UiRequest::NetworkTest(NetworkTestCommand::GetState)
                 | UiRequest::Tap(
                     TapCommand::GetStatus | TapCommand::GetLogs | TapCommand::GetRules
                 )
@@ -1759,6 +1797,30 @@ impl UiState {
         self.apply_response_with_origin(response, false);
     }
 
+    fn apply_network_test(
+        &mut self,
+        request: &NetworkTestCommand,
+        output: NetworkTestCommandOutput,
+    ) {
+        self.pending
+            .remove(request_key(&UiRequest::NetworkTest(request.clone())));
+        match output {
+            NetworkTestCommandOutput::State(snapshot) => {
+                self.network_test_sites = snapshot.custom_sites;
+                self.ip_provider_settings = snapshot.ip_provider;
+            }
+            NetworkTestCommandOutput::CustomSiteAdded { custom_sites, .. }
+            | NetworkTestCommandOutput::CustomSiteRemoved { custom_sites, .. } => {
+                self.network_test_sites = custom_sites;
+            }
+            NetworkTestCommandOutput::IpProviderUpdated(settings) => {
+                self.ip_provider_settings = settings;
+            }
+        }
+        self.network_test_config_revision = self.network_test_config_revision.wrapping_add(1);
+        self.clear_transient_read_error();
+    }
+
     fn apply_response_with_origin(&mut self, response: UiResponse, is_connect_refresh: bool) {
         match response {
             UiResponse::Optimization { result, .. } => match result {
@@ -1767,6 +1829,14 @@ impl UiState {
                 }
                 Err(error) => self.optimization.error = Some(error.message),
                 _ => {}
+            },
+            UiResponse::NetworkTest { request, result } => match result {
+                Ok(output) => self.apply_network_test(&request, output),
+                Err(error) => self.fail_with_origin(
+                    &UiRequest::NetworkTest(request),
+                    error,
+                    is_connect_refresh,
+                ),
             },
             UiResponse::Profile { request, result } => match result {
                 Ok(result) => self.apply_profile(&request, result),
@@ -1868,6 +1938,7 @@ impl UiState {
 fn response_request(response: &UiResponse) -> Option<UiRequest> {
     match response {
         UiResponse::Optimization { command, .. } => Some(UiRequest::Optimization(command.clone())),
+        UiResponse::NetworkTest { request, .. } => Some(UiRequest::NetworkTest(request.clone())),
         UiResponse::Profile { request, .. } => Some(UiRequest::Profile(request.clone())),
         UiResponse::Runtime { request, .. } => Some(UiRequest::Runtime(request.clone())),
         UiResponse::SystemProxy { request, .. } => Some(UiRequest::SystemProxy(request.clone())),
@@ -1951,6 +2022,8 @@ fn request_key(request: &UiRequest) -> &'static str {
     match request {
         UiRequest::Optimization(crate::optimization::Command::GetState) => "optimization_state",
         UiRequest::Optimization(_) => "optimization_write",
+        UiRequest::NetworkTest(NetworkTestCommand::GetState) => "network_test_config",
+        UiRequest::NetworkTest(_) => "network_test_config_write",
         UiRequest::Profile(AppCommand::GetRuntimeSettings) => "runtime_settings",
         UiRequest::Profile(AppCommand::CheckTailscale) => "tailscale_check",
         UiRequest::Profile(AppCommand::GetCoreNetworkSettings) => "core_network",
@@ -3811,5 +3884,75 @@ mod tests {
             }),
         });
         assert!(state.tun_failure_alert.is_none());
+    }
+
+    #[test]
+    fn network_test_config_actions_and_responses_update_ui_state_and_revision() {
+        let mut state = UiState::default();
+        assert_eq!(state.network_test_config_revision, 0);
+        assert!(state.network_test_sites.is_empty());
+
+        assert_eq!(
+            UiAction::LoadNetworkTestConfig.requests(),
+            vec![UiRequest::NetworkTest(NetworkTestCommand::GetState)]
+        );
+        assert_eq!(
+            UiRequest::NetworkTest(NetworkTestCommand::GetState).risk(),
+            CommandRisk::ReadOnly
+        );
+        assert_eq!(
+            UiRequest::NetworkTest(NetworkTestCommand::AddCustomSite {
+                name: "Claude".into(),
+                url: "https://claude.ai".into(),
+            })
+            .risk(),
+            CommandRisk::LowRiskWrite
+        );
+
+        let added = NetworkTestSite {
+            id: "custom-1".into(),
+            name: "Claude".into(),
+            url: "https://claude.ai".into(),
+            custom: true,
+        };
+        state.apply_response(UiResponse::NetworkTest {
+            request: NetworkTestCommand::AddCustomSite {
+                name: "Claude".into(),
+                url: "https://claude.ai".into(),
+            },
+            result: Ok(NetworkTestCommandOutput::CustomSiteAdded {
+                added: added.clone(),
+                custom_sites: vec![added.clone()],
+            }),
+        });
+        assert_eq!(state.network_test_sites, vec![added]);
+        assert_eq!(state.network_test_config_revision, 1);
+
+        let next_provider = IpProviderSettings {
+            active: crate::domain::IpProviderKind::Cloudflare,
+            custom: crate::domain::CustomIpProviderConfig::default(),
+        };
+        state.apply_response(UiResponse::NetworkTest {
+            request: NetworkTestCommand::UpdateIpProvider {
+                settings: next_provider.clone(),
+            },
+            result: Ok(NetworkTestCommandOutput::IpProviderUpdated(
+                next_provider.clone(),
+            )),
+        });
+        assert_eq!(state.ip_provider_settings, next_provider);
+        assert_eq!(state.network_test_config_revision, 2);
+
+        state.apply_response(UiResponse::NetworkTest {
+            request: NetworkTestCommand::RemoveCustomSite {
+                site_id: "custom-1".into(),
+            },
+            result: Ok(NetworkTestCommandOutput::CustomSiteRemoved {
+                site_id: "custom-1".into(),
+                custom_sites: Vec::new(),
+            }),
+        });
+        assert!(state.network_test_sites.is_empty());
+        assert_eq!(state.network_test_config_revision, 3);
     }
 }

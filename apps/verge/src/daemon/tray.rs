@@ -258,7 +258,7 @@ pub(super) fn send_response(server: &IpcServer, response: UiResponse) {
     if let Some(primary) = server.primary() {
         let _ = server.send(
             primary,
-            ClientMessage::Response(UiResponseEnvelope::realtime(response)),
+            ClientMessage::Response(Box::new(UiResponseEnvelope::realtime(response))),
         );
     }
 }
@@ -481,6 +481,7 @@ pub(super) fn changes_menu(request: &UiRequest) -> bool {
         UiRequest::Optimization(crate::optimization::Command::Apply { .. }) => true,
         UiRequest::Optimization(crate::optimization::Command::RevertFailover { .. }) => true,
         UiRequest::Optimization(_) => false,
+        UiRequest::NetworkTest(_) => false,
         UiRequest::SystemProxy(command) => !matches!(command, SystemProxyCommand::GetState),
         UiRequest::Runtime(command) => matches!(
             command,

@@ -84,7 +84,7 @@ impl Context {
             let Some((addr, _)) = self.controller else {
                 return Err(error("optimization.stale"));
             };
-            let runtime_path = self.data_dir.join("profiles/runtime-config.yaml");
+            let runtime_path = crate::config::DataPaths::new(&self.data_dir).runtime_config_yaml();
             let runtime_modified = std::fs::metadata(&runtime_path)
                 .ok()
                 .and_then(|meta| meta.modified().ok())

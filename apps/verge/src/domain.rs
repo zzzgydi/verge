@@ -626,6 +626,136 @@ pub struct ApplicationSettings {
     /// MitM 抓包范围与本地缓存配置（按需启动 verge-tapd 时生效）。
     #[serde(default)]
     pub tap: TapCaptureConfig,
+    /// MitM 流量列表列显隐与主从分栏比例（经 Daemon 随 `settings.json` 持久化）。
+    #[serde(default)]
+    pub mitm_ui_prefs: MitmUiPrefs,
+}
+
+pub const MITM_SPLIT_RATIO_DEFAULT: f32 = 0.44;
+pub const MITM_SPLIT_RATIO_MIN: f32 = 0.28;
+pub const MITM_SPLIT_RATIO_MAX: f32 = 0.72;
+
+pub fn clamp_mitm_split_ratio(ratio: f32) -> f32 {
+    if !ratio.is_finite() {
+        return MITM_SPLIT_RATIO_DEFAULT;
+    }
+    ratio.clamp(MITM_SPLIT_RATIO_MIN, MITM_SPLIT_RATIO_MAX)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MitmFlowColumnVisibility {
+    pub method: bool,
+    pub status: bool,
+    pub protocol: bool,
+    pub content_type: bool,
+    pub rules: bool,
+    pub duration: bool,
+    pub size: bool,
+    pub started_at: bool,
+}
+
+impl Default for MitmFlowColumnVisibility {
+    fn default() -> Self {
+        Self {
+            method: true,
+            status: true,
+            protocol: false,
+            content_type: false,
+            rules: false,
+            duration: true,
+            size: true,
+            started_at: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MitmUiPrefs {
+    pub columns: MitmFlowColumnVisibility,
+    pub split_ratio: f32,
+}
+
+impl Default for MitmUiPrefs {
+    fn default() -> Self {
+        Self {
+            columns: MitmFlowColumnVisibility::default(),
+            split_ratio: MITM_SPLIT_RATIO_DEFAULT,
+        }
+    }
+}
+
+impl PartialEq for MitmUiPrefs {
+    fn eq(&self, other: &Self) -> bool {
+        self.columns == other.columns
+            && clamp_mitm_split_ratio(self.split_ratio).to_bits()
+                == clamp_mitm_split_ratio(other.split_ratio).to_bits()
+    }
+}
+
+impl Eq for MitmUiPrefs {}
+
+impl MitmUiPrefs {
+    pub fn normalized(mut self) -> Self {
+        self.split_ratio = clamp_mitm_split_ratio(self.split_ratio);
+        self
+    }
+
+    pub fn validate(&self) -> Result<(), AppError> {
+        if !self.split_ratio.is_finite()
+            || !(MITM_SPLIT_RATIO_MIN..=MITM_SPLIT_RATIO_MAX).contains(&self.split_ratio)
+        {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "mitm split_ratio must be finite and within valid bounds",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NetworkTestCommand {
+    GetState,
+    AddCustomSite { name: String, url: String },
+    RemoveCustomSite { site_id: String },
+    UpdateIpProvider { settings: IpProviderSettings },
+}
+
+impl NetworkTestCommand {
+    pub fn risk(&self) -> CommandRisk {
+        match self {
+            Self::GetState => CommandRisk::ReadOnly,
+            Self::AddCustomSite { .. }
+            | Self::RemoveCustomSite { .. }
+            | Self::UpdateIpProvider { .. } => CommandRisk::LowRiskWrite,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NetworkTestConfigSnapshot {
+    #[serde(default)]
+    pub custom_sites: Vec<NetworkTestSite>,
+    #[serde(default)]
+    pub ip_provider: IpProviderSettings,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum NetworkTestCommandOutput {
+    State(NetworkTestConfigSnapshot),
+    CustomSiteAdded {
+        added: NetworkTestSite,
+        custom_sites: Vec<NetworkTestSite>,
+    },
+    CustomSiteRemoved {
+        site_id: String,
+        custom_sites: Vec<NetworkTestSite>,
+    },
+    IpProviderUpdated(IpProviderSettings),
 }
 
 impl Default for ApplicationSettings {
@@ -642,6 +772,7 @@ impl Default for ApplicationSettings {
             network_scenes: Vec::new(),
             tailremote_targets: Vec::new(),
             tap: TapCaptureConfig::default(),
+            mitm_ui_prefs: MitmUiPrefs::default(),
         }
     }
 }
@@ -667,6 +798,7 @@ impl ApplicationSettings {
         validate_network_scenes(&self.network_scenes)?;
         validate_tailremote_targets(&self.tailremote_targets)?;
         self.tap.validate()?;
+        self.mitm_ui_prefs.validate()?;
         Ok(())
     }
 

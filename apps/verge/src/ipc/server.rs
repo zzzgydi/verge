@@ -43,7 +43,7 @@ pub enum IpcServerEvent {
     },
     Request {
         conn_id: u64,
-        envelope: UiRequestEnvelope,
+        envelope: Box<UiRequestEnvelope>,
     },
     Disconnected {
         conn_id: u64,
@@ -650,7 +650,7 @@ mod tests {
         let envelope = UiResponseEnvelope::realtime(UiResponse::Realtime(RealtimeEvent::Traffic(
             TrafficEvent { up: 0, down: 0 },
         )));
-        let message = ClientMessage::Response(envelope.clone());
+        let message = ClientMessage::Response(Box::new(envelope.clone()));
         let mut buffer = Vec::new();
         frame::write_message(&mut buffer, &message).unwrap();
         let decoded: ClientMessage =

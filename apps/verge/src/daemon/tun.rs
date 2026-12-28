@@ -298,7 +298,8 @@ pub(super) fn deferred_while_in_flight(event: &DaemonEvent) -> bool {
                     | AppCommand::GetCoreNetworkSettings
                     | AppCommand::GetMcpSnapshot
                     | AppCommand::GetNetworkTestCache
-            ) | UiRequest::Optimization(crate::optimization::Command::GetState)
+            ) | UiRequest::NetworkTest(crate::domain::NetworkTestCommand::GetState)
+                | UiRequest::Optimization(crate::optimization::Command::GetState)
                 | UiRequest::Runtime(
                     RuntimeCommand::StartRealtime { .. }
                         | RuntimeCommand::StopRealtime
@@ -1364,7 +1365,7 @@ impl Backend {
                 "Save DNS and IPv6 settings before enabling TUN",
             ));
         }
-        let path = self.config.data_dir.join("profiles/runtime-config.yaml");
+        let path = self.config.paths().runtime_config_yaml();
         let previous = self.profiles.runtime_bytes()?;
         let probe_device = if cfg!(windows) { "Verge" } else { "utun0" };
         // Compile and validate all constraints before asking the helper for a device.
@@ -2315,7 +2316,7 @@ mod tests {
         let make_ipc = |request: UiRequest| {
             DaemonEvent::Ipc(IpcServerEvent::Request {
                 conn_id: 1,
-                envelope: UiRequestEnvelope {
+                envelope: Box::new(UiRequestEnvelope {
                     request_id: 1,
                     operation_id: 1,
                     operation_index: 0,
@@ -2325,7 +2326,7 @@ mod tests {
                         approval: None,
                     },
                     request,
-                },
+                }),
             })
         };
 

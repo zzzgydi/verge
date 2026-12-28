@@ -87,10 +87,11 @@ mod tests {
         let response: ClientMessage = frame::read_message(&mut stream).unwrap();
         assert!(matches!(
             response,
-            ClientMessage::Response(UiResponseEnvelope {
-                response: UiResponse::Optimization { result: Err(_), .. },
-                ..
-            })
+            ClientMessage::Response(envelope)
+                if matches!(
+                    envelope.response,
+                    UiResponse::Optimization { result: Err(_), .. }
+                )
         ));
         server.shutdown();
         drop(stream);

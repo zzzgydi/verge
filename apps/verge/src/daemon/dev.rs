@@ -89,7 +89,7 @@ pub fn stop_dev_daemon() -> Result<(), AppError> {
     }
     frame::write_message(
         &mut writer,
-        &DaemonMessage::Request(crate::gui::quit_request()),
+        &DaemonMessage::Request(Box::new(crate::gui::quit_request())),
     )
     .map_err(stop_error)?;
     loop {
@@ -156,7 +156,7 @@ mod tests {
         .unwrap();
         frame::write_message(
             &mut stream,
-            &DaemonMessage::Request(crate::gui::quit_request()),
+            &DaemonMessage::Request(Box::new(crate::gui::quit_request())),
         )
         .unwrap();
         let IpcServerEvent::Connected { conn_id, .. } =
@@ -244,7 +244,7 @@ mod tests {
         assert_eq!(server.primary(), Some(primary));
         frame::write_message(
             &mut maintenance,
-            &DaemonMessage::Request(crate::gui::quit_request()),
+            &DaemonMessage::Request(Box::new(crate::gui::quit_request())),
         )
         .unwrap();
         let request = loop {

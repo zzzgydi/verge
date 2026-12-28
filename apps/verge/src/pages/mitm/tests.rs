@@ -7,12 +7,11 @@ use super::{
     flows::{
         BODY_PAGE_BYTES, BODY_PRETTY_PRINT_MAX_BYTES, BODY_PREVIEW_BYTES, BODY_PREVIEW_MAX_LINES,
         FlowColumn, FlowColumnVisibility, FlowMethodFilter, FlowSort, FlowSortColumn,
-        FlowSortDirection, FlowStatusFilter, FlowsRevision, FlowsUiState, MITM_UI_PREFS_FILENAME,
-        MitmUiPrefs, SPLIT_RATIO_DEFAULT, SPLIT_RATIO_MAX, SPLIT_RATIO_MIN, build_body_preview,
+        FlowSortDirection, FlowStatusFilter, FlowsRevision, FlowsUiState, MitmUiPrefs,
+        SPLIT_RATIO_DEFAULT, SPLIT_RATIO_MAX, SPLIT_RATIO_MIN, build_body_preview,
         clamp_split_ratio, compute_body_page_ranges, filter_and_sort_indices,
         format_content_type_short, format_created_at_local, format_protocol_short,
-        format_rules_badge, format_started_at, load_ui_prefs, prefs_file_path, save_ui_prefs,
-        split_ratio_from_pointer, truncate_body_preview,
+        format_rules_badge, format_started_at, split_ratio_from_pointer, truncate_body_preview,
     },
     format_body_for_display, format_duration_ms, format_headers_for_edit, format_line_list,
     parse_header_lines, parse_line_list,
@@ -1197,74 +1196,67 @@ fn system_proxy_and_tap_bypass_conflict_matching_handles_exact_wildcards_and_non
 }
 
 #[test]
-fn mitm_ui_prefs_round_trip_persists_columns_and_split_ratio_in_temp_dir() {
-    let unique = format!(
-        "verge-mitm-ui-prefs-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
-    let temp_dir = std::env::temp_dir().join(unique);
-    let _ = std::fs::remove_dir_all(&temp_dir);
-
-    // Missing file returns None without creating anything.
-    assert_eq!(load_ui_prefs(&temp_dir), None);
-
-    // Direct save/load round-trip clamps out-of-range split_ratio and preserves columns.
+fn mitm_ui_prefs_round_trip_through_application_settings_and_flows_ui_state() {
     let mut columns = FlowColumnVisibility::default();
     columns.toggle(FlowColumn::Protocol);
     columns.toggle(FlowColumn::StartedAt);
     columns.toggle(FlowColumn::Size);
 
-    save_ui_prefs(
-        &temp_dir,
-        MitmUiPrefs {
+    // Normalization clamps out-of-range split_ratio and preserves column visibility.
+    let normalized = MitmUiPrefs {
+        columns,
+        split_ratio: 0.99,
+    }
+    .normalized();
+    assert_eq!(normalized.columns, columns);
+    assert!((normalized.split_ratio - SPLIT_RATIO_MAX).abs() < 1e-6);
+
+    // ApplicationSettings persists mitm_ui_prefs via JSON and validates bounds.
+    let settings = crate::domain::ApplicationSettings {
+        mitm_ui_prefs: normalized,
+        ..Default::default()
+    };
+    settings.validate().expect("normalized prefs validate");
+    let wire = serde_json::to_string(&settings).expect("serialize settings");
+    let decoded: crate::domain::ApplicationSettings =
+        serde_json::from_str(&wire).expect("deserialize settings");
+    assert_eq!(decoded.mitm_ui_prefs, normalized);
+
+    let invalid = crate::domain::ApplicationSettings {
+        mitm_ui_prefs: MitmUiPrefs {
             columns,
             split_ratio: 0.99,
         },
-    )
-    .expect("save prefs");
+        ..Default::default()
+    };
+    assert!(invalid.validate().is_err());
 
-    let expected_path = prefs_file_path(&temp_dir);
-    assert_eq!(
-        expected_path.file_name().and_then(|n| n.to_str()),
-        Some(MITM_UI_PREFS_FILENAME)
-    );
-    assert!(expected_path.is_file());
-
-    let loaded = load_ui_prefs(&temp_dir).expect("load saved prefs");
-    assert_eq!(loaded.columns, columns);
-    assert!((loaded.split_ratio - SPLIT_RATIO_MAX).abs() < 1e-6);
-
-    // FlowsUiState lifecycle: load from temp_dir, mutate, persist, reload into fresh state.
-    let dir_str = temp_dir.to_string_lossy().to_string();
+    // FlowsUiState lifecycle: hydrate from settings snapshot, mutate, emit IPC payload, rehydrate.
     let mut ui = FlowsUiState::default();
-    ui.ensure_ui_prefs_loaded(Some("   ")); // blank dir is a safe no-op
+    ui.sync_ui_prefs(None);
     assert_eq!(ui.columns, FlowColumnVisibility::default());
     assert!((ui.split_ratio - SPLIT_RATIO_DEFAULT).abs() < 1e-6);
 
-    ui.ensure_ui_prefs_loaded(Some(&dir_str));
+    ui.sync_ui_prefs(Some(decoded.mitm_ui_prefs));
     assert_eq!(ui.columns, columns);
     assert!((ui.split_ratio - SPLIT_RATIO_MAX).abs() < 1e-6);
+    assert_eq!(ui.take_dirty_prefs(), None);
 
     ui.toggle_column(FlowColumn::Rules);
     ui.set_split_ratio(0.55);
-    ui.persist_ui_prefs();
+    let dirty = ui
+        .take_dirty_prefs()
+        .expect("dirty split_ratio emits prefs");
+    assert!(dirty.columns.is_visible(FlowColumn::Rules));
+    assert!((dirty.split_ratio - 0.55).abs() < 1e-6);
+    assert_eq!(ui.take_dirty_prefs(), None);
 
     let mut restarted = FlowsUiState::default();
-    restarted.ensure_ui_prefs_loaded(Some(&dir_str));
+    restarted.sync_ui_prefs(Some(dirty));
     assert!(restarted.columns.is_visible(FlowColumn::Rules));
     assert!(restarted.columns.is_visible(FlowColumn::Protocol));
     assert!(!restarted.columns.is_visible(FlowColumn::Size));
     assert!((restarted.split_ratio - 0.55).abs() < 1e-6);
-
-    // Corrupt JSON falls back gracefully to None.
-    std::fs::write(&expected_path, "{ not valid json").expect("write corrupt prefs");
-    assert_eq!(load_ui_prefs(&temp_dir), None);
-
-    let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
 #[test]

@@ -8,7 +8,9 @@ pub use mcp::{
 };
 mod network;
 pub mod network_test;
+pub mod paths;
 mod preview;
+pub use paths::DataPaths;
 mod scripts;
 mod tailscale;
 mod tap;
@@ -1419,11 +1421,10 @@ pub(crate) fn with_settings_file<T>(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let lock = options
-        .open(directory.join("settings.lock"))
-        .map_err(storage_error)?;
+    let paths = DataPaths::new(directory);
+    let lock = options.open(paths.settings_lock()).map_err(storage_error)?;
     lock.lock_exclusive().map_err(storage_error)?;
-    let path = directory.join("settings.json");
+    let path = paths.settings_file();
     let mut file = SettingsFile::load(&path)?;
     update(&mut file, &path)
 }
@@ -1470,7 +1471,7 @@ pub struct FileSettingsStore {
 
 impl FileSettingsStore {
     pub fn open(data_directory: impl AsRef<Path>) -> Result<Self, AppError> {
-        let path = data_directory.as_ref().join("settings.json");
+        let path = DataPaths::new(data_directory.as_ref()).settings_file();
         let file = SettingsFile::load(&path)?;
         Ok(Self {
             path,
@@ -2498,7 +2499,7 @@ impl FileProfileStore {
             )?
             .0;
         let runtime = self.render_compiled_runtime(&compiled, controller, secret)?;
-        let path = self.root.join("runtime-config.yaml");
+        let path = self.runtime_config_path();
         atomic_write_private(&path, runtime.as_bytes()).map_err(storage_error)?;
         Ok(path)
     }

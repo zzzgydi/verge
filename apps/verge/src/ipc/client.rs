@@ -35,9 +35,9 @@ pub enum ClientEvent {
     /// 握手成功（connect 已同步返回，此事件保证在事件流最前）。
     Welcome {
         protocol_version: u32,
-        initial: InitialSnapshot,
+        initial: Box<InitialSnapshot>,
     },
-    Response(crate::ui::UiResponseEnvelope),
+    Response(Box<crate::ui::UiResponseEnvelope>),
     RealtimeBatch(Vec<RealtimeEvent>),
     ActivateWindow,
     HideWindow,
@@ -193,7 +193,7 @@ impl IpcClient {
                 if !connected.load(Ordering::Acquire) {
                     break;
                 }
-                if frame::write_message(&mut writer, &DaemonMessage::Request(envelope)).is_err() {
+                if frame::write_message(&mut writer, &DaemonMessage::Request(Box::new(envelope))).is_err() {
                     break;
                 }
             }
@@ -283,7 +283,7 @@ mod tests {
                     &mut writer,
                     &ClientMessage::Welcome {
                         protocol_version: PROTOCOL_VERSION,
-                        initial: test_snapshot(),
+                        initial: Box::new(test_snapshot()),
                     },
                 )
                 .unwrap();
@@ -384,7 +384,7 @@ mod tests {
             &socket,
             ClientMessage::Welcome {
                 protocol_version: PROTOCOL_VERSION,
-                initial: test_snapshot(),
+                initial: Box::new(test_snapshot()),
             },
         );
         let client = IpcClient::connect(&socket, "test").unwrap();
@@ -405,7 +405,7 @@ mod tests {
                 &socket,
                 ClientMessage::Welcome {
                     protocol_version: version,
-                    initial: test_snapshot(),
+                    initial: Box::new(test_snapshot()),
                 },
             );
             let error = IpcClient::connect(&socket, "test").unwrap_err();
@@ -445,7 +445,7 @@ mod tests {
                 &mut writer,
                 &ClientMessage::Welcome {
                     protocol_version: PROTOCOL_VERSION,
-                    initial: test_snapshot(),
+                    initial: Box::new(test_snapshot()),
                 },
             )
             .unwrap();
@@ -529,7 +529,7 @@ mod tests {
                             conn_id,
                             ClientMessage::Welcome {
                                 protocol_version: PROTOCOL_VERSION,
-                                initial: test_snapshot(),
+                                initial: Box::new(test_snapshot()),
                             },
                         );
                     }

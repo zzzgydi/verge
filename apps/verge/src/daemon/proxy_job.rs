@@ -226,7 +226,7 @@ pub(super) fn respond(
                 );
                 let _ = server.send(
                     conn_id,
-                    ClientMessage::Response(UiResponseEnvelope::for_request(&envelope, response)),
+                    ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(&envelope, response))),
                 );
             }
         }
@@ -346,7 +346,7 @@ mod tests {
     fn request(request: UiRequest, operation_id: u64) -> DaemonEvent {
         DaemonEvent::Ipc(IpcServerEvent::Request {
             conn_id: 1,
-            envelope: UiRequestEnvelope {
+            envelope: Box::new(UiRequestEnvelope {
                 request_id: 1,
                 operation_id,
                 operation_index: 0,
@@ -356,7 +356,7 @@ mod tests {
                     approval: None,
                 },
                 request,
-            },
+            }),
         })
     }
 
@@ -439,7 +439,7 @@ mod tests {
         ) {
             DaemonEvent::Ipc(IpcServerEvent::Request { conn_id, envelope }) => Origin::Ipc {
                 conn_id,
-                envelope: Box::new(envelope),
+                envelope,
             },
             _ => unreachable!(),
         };

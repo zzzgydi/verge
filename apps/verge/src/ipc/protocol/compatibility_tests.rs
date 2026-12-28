@@ -91,7 +91,7 @@ fn future_error_code_keeps_the_response_and_does_not_mark_core_offline() {
     assert_eq!(envelope.operation_id, Some(9));
     let mut state = UiState::default();
     state.core_status = CoreStatus::Running;
-    state.apply_response_envelope(envelope);
+    state.apply_response_envelope(*envelope);
     let error = state.last_error.unwrap();
     assert_eq!(error.code, ErrorCode::Unknown);
     assert_eq!(error.message, "Retry shortly");
@@ -659,5 +659,66 @@ fn initial_snapshot_and_tun_recovery_events_stay_backward_and_forward_compatible
         serde_json::from_value::<crate::domain::TunFailureReason>(json!("future_tun_reason"))
             .unwrap(),
         crate::domain::TunFailureReason::Unknown
+    );
+}
+
+#[test]
+fn initial_snapshot_and_network_test_commands_remain_additive_in_v12() {
+    let legacy_snapshot = json!({
+        "capabilities": [],
+        "profiles": [],
+        "selected_profile": null,
+        "application_settings": {
+            "settings": {},
+            "data_directory": "/tmp/verge"
+        },
+        "runtime_settings": null
+    });
+    let decoded_legacy: InitialSnapshot = serde_json::from_value(legacy_snapshot).unwrap();
+    assert!(decoded_legacy.network_test_sites.is_empty());
+    assert_eq!(
+        decoded_legacy.ip_provider_settings,
+        crate::domain::IpProviderSettings::default()
+    );
+    assert_eq!(
+        decoded_legacy.application_settings.settings.mitm_ui_prefs,
+        crate::domain::MitmUiPrefs::default()
+    );
+
+    let site = crate::domain::NetworkTestSite {
+        id: "custom-1".into(),
+        name: "Claude".into(),
+        url: "https://claude.ai".into(),
+        custom: true,
+    };
+    let provider = crate::domain::IpProviderSettings {
+        active: crate::domain::IpProviderKind::Cloudflare,
+        custom: crate::domain::CustomIpProviderConfig::default(),
+    };
+    let add_cmd = crate::domain::NetworkTestCommand::AddCustomSite {
+        name: site.name.clone(),
+        url: site.url.clone(),
+    };
+    let add_wire = serde_json::to_value(&add_cmd).unwrap();
+    assert_eq!(
+        serde_json::from_value::<crate::domain::NetworkTestCommand>(add_wire).unwrap(),
+        add_cmd
+    );
+    let update_cmd = crate::domain::NetworkTestCommand::UpdateIpProvider {
+        settings: provider.clone(),
+    };
+    let update_wire = serde_json::to_value(&update_cmd).unwrap();
+    assert_eq!(
+        serde_json::from_value::<crate::domain::NetworkTestCommand>(update_wire).unwrap(),
+        update_cmd
+    );
+    let out = crate::domain::NetworkTestCommandOutput::CustomSiteAdded {
+        added: site.clone(),
+        custom_sites: vec![site],
+    };
+    let out_wire = serde_json::to_value(&out).unwrap();
+    assert_eq!(
+        serde_json::from_value::<crate::domain::NetworkTestCommandOutput>(out_wire).unwrap(),
+        out
     );
 }

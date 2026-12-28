@@ -5,8 +5,9 @@
 //! 订阅、窗口激活、重复实例）与批量实时事件转发。
 
 use crate::domain::{
-    ApplicationSettingsSnapshot, ClosedConnectionEntry, LogEvent, Profile, ProfileId,
-    RealtimeEvent, RuntimeSettings, TrafficEvent, TunFailureAlert,
+    ApplicationSettingsSnapshot, ClosedConnectionEntry, IpProviderSettings, LogEvent,
+    NetworkTestSite, Profile, ProfileId, RealtimeEvent, RuntimeSettings, TrafficEvent,
+    TunFailureAlert,
 };
 use crate::ui::{UiRequestEnvelope, UiResponseEnvelope};
 use serde::{Deserialize, Serialize};
@@ -53,7 +54,7 @@ pub enum DaemonMessage {
     /// 常规请求，语义与单进程时代 `UiRequestEnvelope` 完全一致。
     /// 实时订阅复用 `RuntimeCommand::StartRealtime` / `StopRealtime`，
     /// 守护进程在处理它们时同步维护按连接的订阅表。
-    Request(UiRequestEnvelope),
+    Request(Box<UiRequestEnvelope>),
 }
 
 /// Daemon → GUI 的消息。
@@ -62,10 +63,10 @@ pub enum ClientMessage {
     /// 握手成功；`initial` 是一次拉全的领域状态快照，GUI 用于首帧渲染。
     Welcome {
         protocol_version: u32,
-        initial: InitialSnapshot,
+        initial: Box<InitialSnapshot>,
     },
     /// 请求响应，语义与单进程时代 `UiResponseEnvelope` 完全一致。
-    Response(UiResponseEnvelope),
+    Response(Box<UiResponseEnvelope>),
     /// 聚合后的实时事件批量（100ms 一帧），避免逐条推送撑爆 socket。
     RealtimeBatch(Vec<RealtimeEvent>),
     /// 唤醒已有窗口（守护进程要求 GUI 显示/激活主窗口）。
@@ -118,6 +119,10 @@ pub struct InitialSnapshot {
     pub recent_logs: Vec<LogEvent>,
     #[serde(default)]
     pub tun_failure_alert: Option<TunFailureAlert>,
+    #[serde(default)]
+    pub network_test_sites: Vec<NetworkTestSite>,
+    #[serde(default)]
+    pub ip_provider_settings: IpProviderSettings,
 }
 
 impl Default for InitialSnapshot {
@@ -147,6 +152,8 @@ impl Default for InitialSnapshot {
             closed_connections: Vec::new(),
             recent_logs: Vec::new(),
             tun_failure_alert: None,
+            network_test_sites: Vec::new(),
+            ip_provider_settings: IpProviderSettings::default(),
         }
     }
 }

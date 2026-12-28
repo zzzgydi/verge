@@ -1452,6 +1452,10 @@ impl MainView {
         self.state.runtime_settings = initial.runtime_settings;
         self.state.tun_failure_alert = initial.tun_failure_alert;
         self.state.mihomo_version = initial.mihomo_version;
+        self.state.network_test_sites = initial.network_test_sites;
+        self.state.ip_provider_settings = initial.ip_provider_settings;
+        self.state.network_test_config_revision =
+            self.state.network_test_config_revision.wrapping_add(1);
         if let Some(enabled) = initial.global_script_enabled {
             self.profiles_page.script_enabled.insert(None, enabled);
         }

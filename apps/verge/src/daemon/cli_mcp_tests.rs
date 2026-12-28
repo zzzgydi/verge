@@ -190,7 +190,7 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
                         buses.entry(conn_id).or_default(),
                         &tx,
                         conn_id,
-                        envelope,
+                        *envelope,
                         &mut isolated_jobs,
                     );
                 }
@@ -287,7 +287,7 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
     for (idx, req) in forbidden_requests.into_iter().enumerate() {
         frame::write_message(
             &mut raw_agent,
-            &DaemonMessage::Request(UiRequestEnvelope {
+            &DaemonMessage::Request(Box::new(UiRequestEnvelope {
                 request_id: (idx + 1) as u64,
                 operation_id: (idx + 1) as u64,
                 operation_index: 0,
@@ -299,7 +299,7 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
                     }),
                 },
                 request: req,
-            }),
+            })),
         )
         .unwrap();
         let ClientMessage::Response(env) = frame::read_message(&mut raw_agent).unwrap() else {
@@ -318,7 +318,7 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
     // Controlled write without approval grant on agent connection must also be rejected by CommandBus.
     frame::write_message(
         &mut raw_agent,
-        &DaemonMessage::Request(UiRequestEnvelope {
+        &DaemonMessage::Request(Box::new(UiRequestEnvelope {
             request_id: 99,
             operation_id: 99,
             operation_index: 0,
@@ -330,7 +330,7 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
             request: UiRequest::Profile(AppCommand::UpdateMergeConfig {
                 yaml: "rules:\n  - key: tcp-concurrent\n    op: override\n    value: true\n".into(),
             }),
-        }),
+        })),
     )
     .unwrap();
     let ClientMessage::Response(env) = frame::read_message(&mut raw_agent).unwrap() else {
@@ -344,7 +344,7 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
     // Invalid Merge payload must be rejected with ValidationFailed without clearing saved rules.
     frame::write_message(
         &mut raw_agent,
-        &DaemonMessage::Request(UiRequestEnvelope {
+        &DaemonMessage::Request(Box::new(UiRequestEnvelope {
             request_id: 100,
             operation_id: 100,
             operation_index: 0,
@@ -358,7 +358,7 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
             request: UiRequest::Profile(AppCommand::UpdateMergeConfig {
                 yaml: "rules: 123\n".into(),
             }),
-        }),
+        })),
     )
     .unwrap();
     let ClientMessage::Response(env) = frame::read_message(&mut raw_agent).unwrap() else {
@@ -380,7 +380,7 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
     ] {
         frame::write_message(
             &mut raw_agent,
-            &DaemonMessage::Request(UiRequestEnvelope {
+            &DaemonMessage::Request(Box::new(UiRequestEnvelope {
                 request_id: req_id,
                 operation_id: req_id,
                 operation_index: 0,
@@ -392,7 +392,7 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
                     }),
                 },
                 request: UiRequest::Profile(AppCommand::UpdateMergeConfig { yaml: yaml.into() }),
-            }),
+            })),
         )
         .unwrap();
         let ClientMessage::Response(env) = frame::read_message(&mut raw_agent).unwrap() else {
@@ -421,7 +421,7 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
     ] {
         frame::write_message(
             &mut raw_agent,
-            &DaemonMessage::Request(UiRequestEnvelope {
+            &DaemonMessage::Request(Box::new(UiRequestEnvelope {
                 request_id: req_id,
                 operation_id: req_id,
                 operation_index: 0,
@@ -433,7 +433,7 @@ fn agent_connection_coexists_with_primary_gui_and_blocks_high_risk_commands() {
                     }),
                 },
                 request: UiRequest::Profile(AppCommand::UpdateMergeConfig { yaml: yaml.into() }),
-            }),
+            })),
         )
         .unwrap();
         let ClientMessage::Response(env) = frame::read_message(&mut raw_agent).unwrap() else {
@@ -4665,7 +4665,7 @@ fn agent_ipc_cannot_read_tap_status_or_ui_token_and_mcp_errors_are_sanitized() {
         },
         request: UiRequest::Tap(crate::domain::TapCommand::GetStatus),
     };
-    frame::write_message(&mut agent_stream, &DaemonMessage::Request(req_envelope)).unwrap();
+    frame::write_message(&mut agent_stream, &DaemonMessage::Request(Box::new(req_envelope))).unwrap();
     let IpcServerEvent::Request { conn_id, envelope } =
         incoming.recv_timeout(Duration::from_secs(3)).unwrap()
     else {
@@ -4680,7 +4680,7 @@ fn agent_ipc_cannot_read_tap_status_or_ui_token_and_mcp_errors_are_sanitized() {
         &mut bus,
         &tx,
         conn_id,
-        envelope,
+        *envelope,
         &mut isolated_jobs,
     );
 

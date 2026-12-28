@@ -45,7 +45,7 @@ const fn default_ip_provider_version() -> u32 {
 }
 
 pub fn network_test_sites_path() -> Result<PathBuf, AppError> {
-    Ok(crate::daemon::data_directory()?.join(NETWORK_TEST_SITES_FILE))
+    Ok(super::DataPaths::new(crate::daemon::data_directory()?).network_test_sites_file())
 }
 
 pub fn load_custom_sites() -> Result<Vec<NetworkTestSite>, AppError> {
@@ -154,7 +154,7 @@ pub fn remove_custom_site_from(
 }
 
 pub fn ip_provider_settings_path() -> Result<PathBuf, AppError> {
-    Ok(crate::daemon::data_directory()?.join(IP_PROVIDER_SETTINGS_FILE))
+    Ok(super::DataPaths::new(crate::daemon::data_directory()?).ip_provider_file())
 }
 
 pub fn load_ip_provider_settings() -> Result<IpProviderSettings, AppError> {

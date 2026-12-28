@@ -22,14 +22,16 @@ use crate::application::{
     SystemProxyCommandHandler, SystemProxyControl, download_mihomo_candidate,
 };
 use crate::config::{
-    FileProfileStore, FileSettingsStore, ProfileUpdateJob, UpdateScheduler, UpdateTrigger,
+    DataPaths, FileProfileStore, FileSettingsStore, ProfileUpdateJob, UpdateScheduler,
+    UpdateTrigger,
 };
 use crate::domain::{
     AppCommand, AppCommandOutput, AppCommandResult, AppError, ApplicationSettings,
     ApplicationSettingsSnapshot, ClosedConnectionEntry, Connection, ConnectionSnapshot, ErrorCode,
-    LogEvent, NetworkTestCacheSnapshot, Profile, ProfileId, RealtimeEvent, RuntimeCommand,
-    RuntimeCommandOutput, RuntimeSettings, SystemProxyCommand, SystemProxyCommandResult,
-    TrafficEvent,
+    IpProviderSettings, LogEvent, NetworkTestCacheSnapshot, NetworkTestCommand,
+    NetworkTestCommandOutput, NetworkTestConfigSnapshot, NetworkTestSite, Profile, ProfileId,
+    RealtimeEvent, RuntimeCommand, RuntimeCommandOutput, RuntimeSettings, SystemProxyCommand,
+    SystemProxyCommandResult, TrafficEvent,
 };
 use crate::ipc::{
     ClientMessage, InitialSnapshot, IpcServer, IpcServerEvent, PROTOCOL_VERSION, ServerError,
@@ -123,8 +125,12 @@ struct BackendConfig {
 }
 
 impl BackendConfig {
+    fn paths(&self) -> DataPaths {
+        DataPaths::new(&self.data_dir)
+    }
+
     fn internal_socket(&self) -> PathBuf {
-        self.data_dir.join("control/mihomo.sock")
+        self.paths().mihomo_control_socket()
     }
 
     fn controller_endpoint(&self) -> (crate::mihomo::ControllerEndpoint, String) {
@@ -232,7 +238,7 @@ impl BackendConfig {
             controller,
             secret,
             services,
-            recovery_path: data_dir.join("system-proxy-recovery.json"),
+            recovery_path: DataPaths::new(&data_dir).system_proxy_recovery_file(),
             helper_socket: env::var_os("VERGE_HELPER_SOCKET")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(HELPER_SOCKET_PATH)),
@@ -350,6 +356,10 @@ struct Backend {
     closed_connections: std::collections::VecDeque<ClosedConnectionEntry>,
     /// 测试页（IP 与站点连通性）在守护进程内持有的智能缓存快照，关闭/重开 GUI 窗口后仍保留。
     network_test_cache: Option<NetworkTestCacheSnapshot>,
+    /// 守护进程唯一管理的网络测试自定义站点清单（权威文件 `network-test-sites.json`）。
+    network_test_sites: Vec<NetworkTestSite>,
+    /// 守护进程唯一管理的 IP/ASN 检测源设置（权威文件 `ip-provider.json`）。
+    ip_provider_settings: IpProviderSettings,
     /// 全局快捷键注册同步请求通道（守护主线程消费；测试中 None 表示未接线）。
     hotkey_sync: Option<Sender<Option<String>>>,
     /// 应用自身运行事件的有界缓冲（引擎状态、IPC、错误等），
@@ -380,13 +390,13 @@ impl Backend {
             Arc<crate::platform::WindowsProxyWatchController>,
         >,
     ) -> Result<Self, AppError> {
+        let paths = config.paths();
         #[cfg(unix)]
         let mut profiles =
-            FileProfileStore::open_for_channel(config.data_dir.join("profiles"), config.channel)?;
+            FileProfileStore::open_for_channel(paths.profiles_dir(), config.channel)?;
         #[cfg(not(unix))]
-        let profiles =
-            FileProfileStore::open_for_channel(config.data_dir.join("profiles"), config.channel)?;
-        let control_dir = config.data_dir.join("control");
+        let profiles = FileProfileStore::open_for_channel(paths.profiles_dir(), config.channel)?;
+        let control_dir = paths.mihomo_control_dir();
         fs::create_dir_all(&control_dir)
             .map_err(|e| AppError::new(ErrorCode::StorageFailed, e.to_string()))?;
         #[cfg(unix)]
@@ -398,6 +408,24 @@ impl Backend {
         }
         let settings = FileSettingsStore::open(&config.data_dir)?;
         let mcp_store = crate::config::FileMcpStore::open(&config.data_dir)?;
+        let network_test_sites =
+            crate::config::network_test::load_custom_sites_from(&paths.network_test_sites_file())
+                .unwrap_or_else(|error| {
+                    eprintln!(
+                        "[verge] failed to load custom network test sites: {}",
+                        error.message
+                    );
+                    Vec::new()
+                });
+        let ip_provider_settings =
+            crate::config::network_test::load_ip_provider_settings_from(&paths.ip_provider_file())
+                .unwrap_or_else(|error| {
+                    eprintln!(
+                        "[verge] failed to load IP provider settings: {}",
+                        error.message
+                    );
+                    IpProviderSettings::default()
+                });
         let (proxy_log_tx, proxy_log_rx) = mpsc::sync_channel(DAEMON_LOG_WINDOW_CAPACITY);
         let mut platform = MacSystemProxy::system_with_helper(
             config.recovery_path.clone(),
@@ -483,6 +511,8 @@ impl Backend {
             last_active_connections: Vec::new(),
             closed_connections: std::collections::VecDeque::with_capacity(CLOSED_CONNECTIONS_CAP),
             network_test_cache: None,
+            network_test_sites,
+            ip_provider_settings,
             hotkey_sync: None,
             app_log_buffer: std::collections::VecDeque::new(),
             proxy_log_tx,
@@ -507,7 +537,7 @@ impl Backend {
         let manifest = SidecarManifest::load(&config.manifest)?;
         let target = manifest.target(sidecar_target()?)?;
         target.verify_executable(&config.binary)?;
-        let working_dir = config.data_dir.join("mihomo");
+        let working_dir = config.paths().mihomo_work_dir();
         fs::create_dir_all(&working_dir)
             .map_err(|error| AppError::new(ErrorCode::StorageFailed, error.to_string()))?;
         let runtime_config =
@@ -796,6 +826,7 @@ impl Backend {
             && !matches!(
                 request,
                 UiRequest::Optimization(_)
+                    | UiRequest::NetworkTest(_)
                     | UiRequest::Profile(
                         AppCommand::QuitApplication | AppCommand::SaveNetworkTestCache { .. }
                     )
@@ -810,6 +841,7 @@ impl Backend {
             && !matches!(
                 request,
                 UiRequest::Optimization(_)
+                    | UiRequest::NetworkTest(_)
                     | UiRequest::Profile(AppCommand::SaveNetworkTestCache { .. })
             )
         {
@@ -902,9 +934,59 @@ impl Backend {
                 let result = self.execute_system_proxy(request.clone());
                 UiResponse::SystemProxy { request, result }
             }
+            UiRequest::NetworkTest(request) => {
+                let result = self.execute_network_test(request.clone());
+                UiResponse::NetworkTest { request, result }
+            }
             UiRequest::Tap(request) => {
                 let result = self.execute_tap(request.clone());
                 UiResponse::Tap { request, result }
+            }
+        }
+    }
+
+    fn execute_network_test(
+        &mut self,
+        command: NetworkTestCommand,
+    ) -> Result<NetworkTestCommandOutput, AppError> {
+        let paths = self.config.paths();
+        match command {
+            NetworkTestCommand::GetState => {
+                Ok(NetworkTestCommandOutput::State(NetworkTestConfigSnapshot {
+                    custom_sites: self.network_test_sites.clone(),
+                    ip_provider: self.ip_provider_settings.clone(),
+                }))
+            }
+            NetworkTestCommand::AddCustomSite { name, url } => {
+                let (added, custom_sites) = crate::config::network_test::add_custom_site_to(
+                    &paths.network_test_sites_file(),
+                    &name,
+                    &url,
+                )?;
+                self.network_test_sites = custom_sites.clone();
+                Ok(NetworkTestCommandOutput::CustomSiteAdded {
+                    added,
+                    custom_sites,
+                })
+            }
+            NetworkTestCommand::RemoveCustomSite { site_id } => {
+                let custom_sites = crate::config::network_test::remove_custom_site_from(
+                    &paths.network_test_sites_file(),
+                    &site_id,
+                )?;
+                self.network_test_sites = custom_sites.clone();
+                Ok(NetworkTestCommandOutput::CustomSiteRemoved {
+                    site_id,
+                    custom_sites,
+                })
+            }
+            NetworkTestCommand::UpdateIpProvider { settings } => {
+                let saved = crate::config::network_test::save_ip_provider_settings_to(
+                    &paths.ip_provider_file(),
+                    &settings,
+                )?;
+                self.ip_provider_settings = saved.clone();
+                Ok(NetworkTestCommandOutput::IpProviderUpdated(saved))
             }
         }
     }
@@ -2568,9 +2650,10 @@ impl Backend {
         if self.engine.is_none() {
             return Err(self.runtime_unavailable());
         }
-        let directory = self.config.data_dir.join("mihomo");
+        let paths = self.config.paths();
+        let directory = paths.mihomo_work_dir();
         let (asset, _) = crate::application::geodata::geo_asset(kind, &directory)?;
-        let staging = self.config.data_dir.join("updates/geodata");
+        let staging = paths.updates_dir().join("geodata");
         let mut fetcher = geo_download_fetcher(self.local_proxy_url())?;
         let (candidate, digest) =
             crate::application::geodata::download_geo_candidate(&mut fetcher, asset, &staging)?;
@@ -2596,7 +2679,7 @@ impl Backend {
             return Err(self.runtime_unavailable());
         }
         let (current_asset, active) =
-            crate::application::geodata::geo_asset(kind, &self.config.data_dir.join("mihomo"))?;
+            crate::application::geodata::geo_asset(kind, &self.config.paths().mihomo_work_dir())?;
         if current_asset != asset {
             return Err(AppError::new(
                 ErrorCode::Conflict,
@@ -2630,7 +2713,7 @@ impl Backend {
         version: String,
     ) -> Result<String, AppError> {
         let old_manifest = self.config.manifest.clone();
-        let manifest = self.config.data_dir.join("bin/mihomo-manifest.json");
+        let manifest = self.config.paths().bin_dir().join("mihomo-manifest.json");
         let restart = self.engine.is_some();
         let managed_binary = managed_sidecar_path(&self.config.data_dir);
         let old_binary = self.config.binary.clone();
@@ -2726,7 +2809,7 @@ impl Backend {
         self.log_app("info", "开始下载并校验应用更新…");
         let mut archiver = DittoArchiver::new(ProcessRunner);
         let mut signer = MacCodesign;
-        let staging = self.config.data_dir.join("updates/app");
+        let staging = self.config.paths().updates_dir().join("app");
         let staged = stage_application_update(
             &mut self.app_fetcher,
             &mut archiver,
@@ -3179,6 +3262,8 @@ impl Backend {
             closed_connections: self.closed_connections.iter().cloned().collect(),
             recent_logs: self.recent_logs.iter().cloned().collect(),
             tun_failure_alert: self.tun_failure_alert.clone(),
+            network_test_sites: self.network_test_sites.clone(),
+            ip_provider_settings: self.ip_provider_settings.clone(),
         };
         if self.config.channel.is_dev() {
             snapshot.capabilities.push("dev_instance_v1".into());
@@ -3570,7 +3655,7 @@ fn run_daemon_backend(
                     command_buses.entry(conn_id).or_default(),
                     &event_tx,
                     conn_id,
-                    envelope,
+                    *envelope,
                     &mut isolated_jobs,
                 );
                 if let Some(state) = proxy_state {
@@ -3621,7 +3706,7 @@ fn run_daemon_backend(
                 );
                 let _ = server.send(
                     conn_id,
-                    ClientMessage::Response(UiResponseEnvelope::for_request(&envelope, response)),
+                    ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(&envelope, response))),
                 );
             }
             DaemonEvent::TapDownloaded {
@@ -3930,7 +4015,7 @@ fn run_daemon_backend(
                 );
                 let _ = server.send(
                     conn_id,
-                    ClientMessage::Response(UiResponseEnvelope::for_request(&envelope, *response)),
+                    ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(&envelope, *response))),
                 );
             }
             DaemonEvent::ProviderUpdateDone {
@@ -4090,7 +4175,7 @@ fn run_daemon_backend(
                         if server
                             .send(
                                 conn,
-                                ClientMessage::Response(UiResponseEnvelope::realtime(response)),
+                                ClientMessage::Response(Box::new(UiResponseEnvelope::realtime(response))),
                             )
                             .is_ok()
                         {
@@ -4307,7 +4392,7 @@ fn handle_daemon_connected(
         conn_id,
         ClientMessage::Welcome {
             protocol_version: PROTOCOL_VERSION,
-            initial,
+            initial: Box::new(initial),
         },
     );
 }
@@ -4414,7 +4499,7 @@ fn handle_daemon_request(
             );
             let _ = server.send(
                 conn_id,
-                ClientMessage::Response(UiResponseEnvelope::for_request(&envelope, response)),
+                ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(&envelope, response))),
             );
             return None;
         }
@@ -4424,7 +4509,7 @@ fn handle_daemon_request(
             let response = failed_response(envelope.request.clone(), error);
             let _ = server.send(
                 conn_id,
-                ClientMessage::Response(UiResponseEnvelope::for_request(&envelope, response)),
+                ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(&envelope, response))),
             );
             return None;
         }
@@ -4443,7 +4528,7 @@ fn handle_daemon_request(
             );
             let _ = server.send(
                 conn_id,
-                ClientMessage::Response(UiResponseEnvelope::for_request(&envelope, response)),
+                ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(&envelope, response))),
             );
             return None;
         }
@@ -4460,7 +4545,11 @@ fn handle_daemon_request(
         && risk != crate::domain::CommandRisk::ReadOnly
         && !matches!(
             request,
-            UiRequest::Optimization(_) | UiRequest::Profile(AppCommand::QuitApplication)
+            UiRequest::Optimization(_)
+                | UiRequest::NetworkTest(_)
+                | UiRequest::Profile(
+                    AppCommand::QuitApplication | AppCommand::SaveNetworkTestCache { .. }
+                )
         )
     {
         let response = failed_response(
@@ -4469,7 +4558,7 @@ fn handle_daemon_request(
         );
         let _ = server.send(
             conn_id,
-            ClientMessage::Response(UiResponseEnvelope::for_request(&envelope, response)),
+            ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(&envelope, response))),
         );
         return None;
     }
@@ -4489,7 +4578,7 @@ fn handle_daemon_request(
                 }
                 crate::application::geodata::geo_asset(
                     kind,
-                    &backend.config.data_dir.join("mihomo"),
+                    &backend.config.paths().mihomo_work_dir(),
                 )
             });
         match prepare {
@@ -4497,15 +4586,15 @@ fn handle_daemon_request(
                 command_bus.complete(envelope.operation_id, risk, false, last_in_operation);
                 let _ = server.send(
                     conn_id,
-                    ClientMessage::Response(UiResponseEnvelope::for_request(
+                    ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(
                         &envelope,
                         failed_response(request, error),
-                    )),
+                    ))),
                 );
             }
             Ok((asset, _)) => {
                 backend.geo_job_running = true;
-                let staging = backend.config.data_dir.join("updates/geodata");
+                let staging = backend.config.paths().updates_dir().join("geodata");
                 let local_proxy = backend.local_proxy_url();
                 let tx = event_tx.clone();
                 std::thread::spawn(move || {
@@ -4543,10 +4632,10 @@ fn handle_daemon_request(
                 command_bus.complete(envelope.operation_id, risk, false, last_in_operation);
                 let _ = server.send(
                     conn_id,
-                    ClientMessage::Response(UiResponseEnvelope::for_request(
+                    ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(
                         &envelope,
                         failed_response(request, error),
-                    )),
+                    ))),
                 );
             }
             Ok(job) => {
@@ -4604,10 +4693,10 @@ fn handle_daemon_request(
                 command_bus.complete(envelope.operation_id, risk, false, last_in_operation);
                 let _ = server.send(
                     conn_id,
-                    ClientMessage::Response(UiResponseEnvelope::for_request(
+                    ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(
                         &envelope,
                         failed_response(request, error),
-                    )),
+                    ))),
                 );
             }
             Ok(()) => {
@@ -4645,10 +4734,10 @@ fn handle_daemon_request(
                 command_bus.complete(envelope.operation_id, risk, false, last_in_operation);
                 let _ = server.send(
                     conn_id,
-                    ClientMessage::Response(UiResponseEnvelope::for_request(
+                    ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(
                         &envelope,
                         failed_response(request, error),
-                    )),
+                    ))),
                 );
             }
             Ok(()) => {
@@ -4698,10 +4787,10 @@ fn handle_daemon_request(
                 command_bus.complete(envelope.operation_id, risk, false, last_in_operation);
                 let _ = server.send(
                     conn_id,
-                    ClientMessage::Response(UiResponseEnvelope::for_request(
+                    ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(
                         &envelope,
                         failed_response(request, error),
-                    )),
+                    ))),
                 );
             }
             Ok(()) => {
@@ -4770,10 +4859,10 @@ fn handle_daemon_request(
                 command_bus.complete(envelope.operation_id, risk, false, last_in_operation);
                 let _ = server.send(
                     conn_id,
-                    ClientMessage::Response(UiResponseEnvelope::for_request(
+                    ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(
                         &envelope,
                         failed_response(request, error),
-                    )),
+                    ))),
                 );
             }
             Ok(bundle) => {
@@ -4785,7 +4874,7 @@ fn handle_daemon_request(
                         .entry((conn_id, envelope.operation_id))
                         .or_default();
                 }
-                let staging = backend.config.data_dir.join("updates/app");
+                let staging = backend.config.paths().updates_dir().join("app");
                 let version = version.clone();
                 let worker_bundle = bundle.clone();
                 let worker_staging = staging.clone();
@@ -4832,7 +4921,7 @@ fn handle_daemon_request(
             command_bus.complete(envelope.operation_id, risk, false, last_in_operation);
             let _ = server.send(
                 conn_id,
-                ClientMessage::Response(UiResponseEnvelope::for_request(&envelope, response)),
+                ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(&envelope, response))),
             );
             return None;
         }
@@ -4847,7 +4936,7 @@ fn handle_daemon_request(
                 command_bus.complete(envelope.operation_id, risk, false, last_in_operation);
                 let _ = server.send(
                     conn_id,
-                    ClientMessage::Response(UiResponseEnvelope::for_request(&envelope, response)),
+                    ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(&envelope, response))),
                 );
                 return None;
             }
@@ -4884,7 +4973,7 @@ fn handle_daemon_request(
             command_bus.complete(envelope.operation_id, risk, false, last_in_operation);
             let _ = server.send(
                 conn_id,
-                ClientMessage::Response(UiResponseEnvelope::for_request(&envelope, response)),
+                ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(&envelope, response))),
             );
             return None;
         }
@@ -4898,7 +4987,7 @@ fn handle_daemon_request(
                 command_bus.complete(envelope.operation_id, risk, false, last_in_operation);
                 let _ = server.send(
                     conn_id,
-                    ClientMessage::Response(UiResponseEnvelope::for_request(&envelope, response)),
+                    ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(&envelope, response))),
                 );
                 return None;
             }
@@ -4958,10 +5047,10 @@ fn handle_daemon_request(
             command_bus.complete(envelope.operation_id, risk, false, last_in_operation);
             let _ = server.send(
                 conn_id,
-                ClientMessage::Response(UiResponseEnvelope::for_request(
+                ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(
                     &envelope,
                     failed_response(request, error),
-                )),
+                ))),
             );
         }
         return None;
@@ -5027,7 +5116,7 @@ fn handle_daemon_request(
     };
     let _ = server.send(
         conn_id,
-        ClientMessage::Response(UiResponseEnvelope::for_request(&envelope, response)),
+        ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(&envelope, response))),
     );
     if reverted_failover && backend.engine.is_some() {
         let mut proxies_response =
@@ -5486,7 +5575,7 @@ fn finish_queued_ipc_operation(
     );
     let _ = server.send(
         conn_id,
-        ClientMessage::Response(UiResponseEnvelope::for_request(&envelope, response)),
+        ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(&envelope, response))),
     );
     for follow_up in queued {
         let _ = handle_daemon_request(
@@ -5517,6 +5606,7 @@ fn execute_isolated_runtime(
 
 fn response_succeeded(response: &UiResponse) -> bool {
     match response {
+        UiResponse::NetworkTest { result, .. } => result.is_ok(),
         UiResponse::Profile { result, .. } => result.is_ok(),
         UiResponse::Runtime { result, .. } => result.is_ok(),
         UiResponse::SystemProxy { result, .. } => result.is_ok(),
@@ -5588,6 +5678,10 @@ fn failed_response(request: UiRequest, error: AppError) -> UiResponse {
     match request {
         UiRequest::Optimization(command) => UiResponse::Optimization {
             command,
+            result: Err(error),
+        },
+        UiRequest::NetworkTest(request) => UiResponse::NetworkTest {
+            request,
             result: Err(error),
         },
         UiRequest::Profile(request) => UiResponse::Profile {
@@ -7595,6 +7689,80 @@ mod tests {
             }
         ));
 
+        let _ = fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn daemon_manages_network_test_sites_and_ip_provider_via_ipc_and_initial_snapshot() {
+        let (mut backend, data_dir) = test_backend("network-test-ipc");
+        let paths = DataPaths::new(&data_dir);
+
+        let initial = backend.initial_snapshot();
+        assert!(initial.network_test_sites.is_empty());
+        assert_eq!(initial.ip_provider_settings, IpProviderSettings::default());
+
+        let added_resp =
+            backend.execute(UiRequest::NetworkTest(NetworkTestCommand::AddCustomSite {
+                name: "Claude".into(),
+                url: "https://claude.ai".into(),
+            }));
+        let UiResponse::NetworkTest {
+            result:
+                Ok(NetworkTestCommandOutput::CustomSiteAdded {
+                    added,
+                    custom_sites,
+                }),
+            ..
+        } = added_resp
+        else {
+            panic!("expected CustomSiteAdded response");
+        };
+        assert_eq!(custom_sites.len(), 1);
+        assert_eq!(added.name, "Claude");
+        assert!(paths.network_test_sites_file().is_file());
+
+        let next_provider = IpProviderSettings {
+            active: crate::domain::IpProviderKind::Cloudflare,
+            custom: crate::domain::CustomIpProviderConfig::default(),
+        };
+        let provider_resp = backend.execute(UiRequest::NetworkTest(
+            NetworkTestCommand::UpdateIpProvider {
+                settings: next_provider.clone(),
+            },
+        ));
+        assert!(matches!(
+            provider_resp,
+            UiResponse::NetworkTest {
+                result: Ok(NetworkTestCommandOutput::IpProviderUpdated(saved)),
+                ..
+            } if saved == next_provider
+        ));
+        assert!(paths.ip_provider_file().is_file());
+
+        let hydrated = backend.initial_snapshot();
+        assert_eq!(hydrated.network_test_sites, custom_sites);
+        assert_eq!(hydrated.ip_provider_settings, next_provider);
+
+        let mut reopened = Backend::new(backend.config.clone()).unwrap();
+        let reopened_snapshot = reopened.initial_snapshot();
+        assert_eq!(reopened_snapshot.network_test_sites, custom_sites);
+        assert_eq!(reopened_snapshot.ip_provider_settings, next_provider);
+
+        let removed_resp = reopened.execute(UiRequest::NetworkTest(
+            NetworkTestCommand::RemoveCustomSite {
+                site_id: added.id.clone(),
+            },
+        ));
+        assert!(matches!(
+            removed_resp,
+            UiResponse::NetworkTest {
+                result: Ok(NetworkTestCommandOutput::CustomSiteRemoved { custom_sites, .. }),
+                ..
+            } if custom_sites.is_empty()
+        ));
+
+        drop(reopened);
+        drop(backend);
         let _ = fs::remove_dir_all(data_dir);
     }
 }

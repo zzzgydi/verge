@@ -133,7 +133,7 @@ impl FileProfileStore {
     }
 
     pub(crate) fn runtime_config_path(&self) -> PathBuf {
-        self.root.join("runtime-config.yaml")
+        DataPaths::runtime_config_yaml_in_profiles_dir(&self.root)
     }
 
     pub(crate) fn runtime_bytes(&self) -> Result<Vec<u8>, AppError> {
