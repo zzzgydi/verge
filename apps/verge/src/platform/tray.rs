@@ -13,8 +13,8 @@ use muda::{
 };
 use objc2::{AnyThread, MainThreadMarker, rc::Retained};
 use objc2_app_kit::{
-    NSCellImagePosition, NSImage, NSMenu, NSStatusBar, NSStatusBarButton, NSStatusItem,
-    NSVariableStatusItemLength,
+    NSApplication, NSApplicationActivationPolicy, NSCellImagePosition, NSImage, NSMenu,
+    NSStatusBar, NSStatusBarButton, NSStatusItem, NSVariableStatusItemLength,
 };
 use objc2_foundation::{NSData, NSSize, NSString};
 
@@ -679,6 +679,15 @@ impl Drop for TrayService {
 }
 
 impl TrayService {
+    // Reopening the bundle can promote the daemon to a regular app, leaving
+    // its menu tracking clicks behind another app's full-screen Space.
+    pub(crate) fn ensure_accessory_policy(app: &NSApplication) {
+        let accessory = NSApplicationActivationPolicy::Accessory;
+        if app.activationPolicy() != accessory && !app.setActivationPolicy(accessory) {
+            eprintln!("[verge] failed to restore tray accessory policy");
+        }
+    }
+
     pub fn bind(
         self,
         on_command: impl Fn(TrayCommand) + Send + Sync + 'static,
@@ -702,10 +711,7 @@ impl TrayService {
         bound: &Arc<dispatch2::MainThreadBound<Self>>,
         marker: objc2::MainThreadMarker,
     ) {
-        use objc2_app_kit::{
-            NSApplication, NSApplicationActivationPolicy, NSMenuDidBeginTrackingNotification,
-            NSMenuDidEndTrackingNotification,
-        };
+        use objc2_app_kit::{NSMenuDidBeginTrackingNotification, NSMenuDidEndTrackingNotification};
         use objc2_foundation::{NSNotification, NSNotificationCenter};
 
         for (name, begin) in unsafe {
@@ -735,15 +741,7 @@ impl TrayService {
                     }
                     if begin {
                         tray.tracking.borrow_mut().begin();
-                        // The daemon can become a regular app after launch. Its menu then
-                        // tracks clicks but can render behind another app's full-screen Space.
-                        let app = NSApplication::sharedApplication(marker);
-                        let accessory = NSApplicationActivationPolicy::Accessory;
-                        if app.activationPolicy() != accessory
-                            && !app.setActivationPolicy(accessory)
-                        {
-                            eprintln!("[verge] failed to restore tray accessory policy");
-                        }
+                        Self::ensure_accessory_policy(&NSApplication::sharedApplication(marker));
                         Self::animate_click(&bound);
                     } else {
                         let generation = tray.tracking.borrow().generation;
