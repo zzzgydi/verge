@@ -1004,6 +1004,66 @@ pub fn probe_exit_ip_via_proxy(
     Ok(result)
 }
 
+/// Measure HTTP round-trip delay in milliseconds strictly through `proxy_url`.
+///
+/// Safety invariants:
+/// - Builds a strict explicit-proxy `reqwest::blocking::Client` (`.no_proxy()`
+///   plus `reqwest::Proxy::all(proxy_url)?.no_proxy(None)`) with no redirects
+///   and no retries — never inherits OS/env proxy settings or falls back to direct.
+/// - Validates HTTP/HTTPS `test_url` and `timeout_ms` in `1..=60_000`.
+/// - Redacts any credentials from `proxy_url` out of returned error messages.
+pub fn probe_delay_via_proxy(
+    proxy_url: &str,
+    test_url: &str,
+    timeout_ms: u32,
+) -> Result<u32, AppError> {
+    let trimmed_url = test_url.trim();
+    if !(trimmed_url.starts_with("http://") || trimmed_url.starts_with("https://"))
+        || trimmed_url.chars().any(char::is_control)
+        || url::Url::parse(trimmed_url).is_err()
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "delay test URL must be a valid HTTP or HTTPS URL",
+        ));
+    }
+    if !(1..=60_000).contains(&timeout_ms) {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "delay test timeout must be between 1 and 60000 ms",
+        ));
+    }
+
+    let trimmed_proxy = proxy_url.trim();
+    let parsed_proxy = validate_explicit_proxy_url(trimmed_proxy)?;
+    let redactor = ProxyCredentialRedactor::from_proxy_url(trimmed_proxy, Some(&parsed_proxy));
+    let timeout = Duration::from_millis(u64::from(timeout_ms));
+    let client = build_strict_explicit_proxy_client(trimmed_proxy, timeout, &redactor)?;
+
+    let started = Instant::now();
+    let response = client.get(trimmed_url).send().map_err(|error| {
+        let code = if error.is_timeout() {
+            ErrorCode::RequestTimeout
+        } else {
+            ErrorCode::ProxyDelayFailed
+        };
+        AppError::new(code, redactor.redact(&sanitize_reqwest_error(error)))
+    })?;
+    let status = response.status().as_u16();
+    if !(200..400).contains(&status) {
+        let code = if status == 504 {
+            ErrorCode::RequestTimeout
+        } else {
+            ErrorCode::ProxyDelayFailed
+        };
+        return Err(AppError::new(
+            code,
+            format!("Proxy delay test returned HTTP {status}"),
+        ));
+    }
+    Ok(elapsed_ms(started))
+}
+
 fn current_unix_timestamp() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -4107,5 +4167,88 @@ utun5: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
             .expect("expected ipv4_error when explicit proxy is unreachable");
         assert!(!err_msg.contains("proxy_user"));
         assert!(!err_msg.contains("proxy_pass"));
+    }
+
+    #[test]
+    fn probe_delay_via_proxy_routes_through_explicit_proxy_handles_errors_and_redacts_creds() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        assert_eq!(
+            probe_delay_via_proxy("http://127.0.0.1:8080", "ftp://example.com", 5_000)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            probe_delay_via_proxy("http://127.0.0.1:8080", "https://example.com", 0)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            probe_delay_via_proxy("http://127.0.0.1:8080", "https://example.com", 60_001)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for response in [
+                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let read = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..read]);
+                assert!(req.contains("GET http://probe.invalid/generate_204 HTTP/1.1"));
+                assert!(req.to_ascii_lowercase().contains("proxy-authorization:"));
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let proxy_url = format!("http://delay_user:delay_secret@{proxy_addr}");
+        let delay = probe_delay_via_proxy(
+            &proxy_url,
+            "http://probe.invalid/generate_204",
+            5_000,
+        )
+        .unwrap();
+        assert!(delay >= 1);
+
+        let timeout_err = probe_delay_via_proxy(
+            &proxy_url,
+            "http://probe.invalid/generate_204",
+            5_000,
+        )
+        .unwrap_err();
+        assert_eq!(timeout_err.code, ErrorCode::RequestTimeout);
+
+        let bad_gw_err = probe_delay_via_proxy(
+            &proxy_url,
+            "http://probe.invalid/generate_204",
+            5_000,
+        )
+        .unwrap_err();
+        assert_eq!(bad_gw_err.code, ErrorCode::ProxyDelayFailed);
+        server.join().unwrap();
+
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let err = probe_delay_via_proxy(
+            &format!("http://delay_user:delay_secret@{closed_addr}"),
+            "http://probe.invalid/generate_204",
+            2_000,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ProxyDelayFailed);
+        assert!(!err.message.contains("delay_user"));
+        assert!(!err.message.contains("delay_secret"));
     }
 }

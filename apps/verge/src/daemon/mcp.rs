@@ -10628,3 +10628,332 @@ fn commit_node_probe_telemetry(
         summary,
     })
 }
+
+pub(super) const MAX_NODE_DELAY_BATCH: usize = MAX_NODE_PROBE_BATCH;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PreparedProviderDelayTarget {
+    pub node_ref: String,
+    pub provider: String,
+    pub proxy: String,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct PreparedNodeDelayBatch {
+    pub url: String,
+    pub timeout_ms: u32,
+    pub ephemeral_targets: Vec<crate::mihomo::probe::ProbeTargetSpec>,
+    pub provider_targets: Vec<PreparedProviderDelayTarget>,
+    pub immediate_errors: Vec<crate::domain::NodeDelayCompletedItem>,
+    pub requested_count: usize,
+}
+
+/// Encapsulated static-subscription proxy resolver for delay testing.
+/// Temporarily addresses by exact proxy `name` (`sub:<profile_id>:<name>`) first
+/// so multiple entries sharing a `content_fp` remain uniquely addressable, with
+/// `content_fp` fallback for compatibility.
+fn resolve_subscription_delay_target<'a>(
+    mappings: &'a [serde_yaml::Mapping],
+    selector: &str,
+) -> Option<&'a serde_yaml::Mapping> {
+    mappings
+        .iter()
+        .find(|map| {
+            map.get("name")
+                .and_then(serde_yaml::Value::as_str)
+                .map(str::trim)
+                == Some(selector)
+        })
+        .or_else(|| {
+            mappings
+                .iter()
+                .find(|map| crate::config::compute_proxy_content_fingerprint(map) == selector)
+        })
+}
+
+/// Validate and partition a node-pool delay test batch into:
+/// - `ephemeral_targets`: manual & static subscription nodes probed via isolated
+///   [`crate::mihomo::probe::EphemeralProbeCore`] (works even with no active profile);
+/// - `provider_targets`: live read-only provider nodes tested via Mihomo's native
+///   `GET /providers/proxies/{provider}/{proxy}/healthcheck` endpoint;
+/// - `immediate_errors`: per-target resolution failures that should not abort other targets.
+pub(super) fn prepare_node_delay_batch(
+    profiles: &crate::config::FileProfileStore,
+    node_refs: &[String],
+    url: &str,
+    timeout_ms: u32,
+    core_running: bool,
+) -> Result<PreparedNodeDelayBatch, AppError> {
+    let trimmed_url = url.trim();
+    if !(trimmed_url.starts_with("http://") || trimmed_url.starts_with("https://"))
+        || trimmed_url.chars().any(char::is_control)
+        || url::Url::parse(trimmed_url).is_err()
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "delay test URL must be a valid HTTP or HTTPS URL",
+        ));
+    }
+    if !(1..=60_000).contains(&timeout_ms) {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "delay test timeout must be between 1 and 60000 ms",
+        ));
+    }
+    if node_refs.is_empty() {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "at least one node_ref is required for node delay test",
+        ));
+    }
+
+    let mut seen_refs: BTreeSet<String> = BTreeSet::new();
+    let mut parsed_targets: Vec<(String, crate::domain::NodeDelayTargetRef)> =
+        Vec::with_capacity(node_refs.len());
+    for raw in node_refs {
+        let trimmed = raw.trim();
+        let parsed = crate::domain::parse_node_delay_ref(trimmed)?;
+        if seen_refs.insert(trimmed.to_owned()) {
+            parsed_targets.push((trimmed.to_owned(), parsed));
+        }
+    }
+    if parsed_targets.len() > MAX_NODE_DELAY_BATCH {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!(
+                "batch size {} exceeds the maximum of {MAX_NODE_DELAY_BATCH} targets per node delay test",
+                parsed_targets.len()
+            ),
+        ));
+    }
+
+    let needs_manual_context = parsed_targets
+        .iter()
+        .any(|(_, target)| matches!(target, crate::domain::NodeDelayTargetRef::Manual { .. }));
+    let active_compiled = if needs_manual_context {
+        profiles
+            .selected()
+            .map(|active_id| profiles.compiled_proxies_for_probe(active_id))
+    } else {
+        None
+    };
+
+    struct CachedSourceProxies {
+        mappings: Vec<serde_yaml::Mapping>,
+        indexed: BTreeMap<String, serde_yaml::Mapping>,
+        groups: std::collections::HashSet<String>,
+    }
+
+    let mut source_cache: BTreeMap<String, Result<CachedSourceProxies, AppError>> = BTreeMap::new();
+    let mut ephemeral_targets = Vec::new();
+    let mut provider_targets = Vec::new();
+    let mut immediate_errors = Vec::new();
+
+    for (raw_ref, parsed) in parsed_targets {
+        match parsed {
+            crate::domain::NodeDelayTargetRef::Manual { node_id } => {
+                let Some(record) = profiles.nodes().get(&node_id) else {
+                    immediate_errors.push(crate::domain::NodeDelayCompletedItem {
+                        node_ref: raw_ref,
+                        delay_ms: None,
+                        error: Some(AppError::new(
+                            ErrorCode::NotFound,
+                            format!("manual node '{node_id}' not found"),
+                        )),
+                    });
+                    continue;
+                };
+                let display_name = record.effective_name();
+                let resolved: Result<(String, Vec<serde_yaml::Mapping>), AppError> = (|| {
+                    if let Some(Ok(compiled)) = &active_compiled
+                        && let Some(runtime_name) = compiled.registry.node_ids.get(&record.node_id)
+                        && let Some(compiled_proxy) = compiled.proxies.get(runtime_name)
+                    {
+                        let closure = extract_chain_with_group_hint(
+                            compiled_proxy,
+                            &compiled.proxies,
+                            &compiled.groups,
+                        )?;
+                        return Ok((runtime_name.clone(), closure));
+                    }
+                    let mut proxy_map = record.proxy_mapping().cloned().ok_or_else(|| {
+                        AppError::new(
+                            ErrorCode::StorageFailed,
+                            format!("manual node '{node_id}' has non-mapping proxy definition"),
+                        )
+                    })?;
+                    proxy_map.insert(
+                        serde_yaml::Value::String("name".to_owned()),
+                        serde_yaml::Value::String(display_name.clone()),
+                    );
+                    let dialer = proxy_map
+                        .get(serde_yaml::Value::String("dialer-proxy".to_owned()))
+                        .and_then(serde_yaml::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let closure = match (&active_compiled, dialer) {
+                        (Some(Ok(compiled)), Some(_)) => extract_chain_with_group_hint(
+                            &proxy_map,
+                            &compiled.proxies,
+                            &compiled.groups,
+                        )?,
+                        (Some(Err(err)), Some(dialer_name)) => {
+                            return Err(AppError::new(
+                                ErrorCode::ValidationFailed,
+                                format!(
+                                    "manual node '{node_id}' specifies dialer-proxy '{dialer_name}', but active profile failed to compile: {}",
+                                    err.message
+                                ),
+                            ));
+                        }
+                        (None, Some(dialer_name)) => {
+                            return Err(AppError::new(
+                                ErrorCode::ValidationFailed,
+                                format!(
+                                    "manual node '{node_id}' specifies dialer-proxy '{dialer_name}'; activate a profile providing that dialer chain to test it"
+                                ),
+                            ));
+                        }
+                        (_, None) => vec![proxy_map],
+                    };
+                    Ok((display_name, closure))
+                })();
+                match resolved {
+                    Ok((target_proxy_name, closure)) => {
+                        ephemeral_targets.push(crate::mihomo::probe::ProbeTargetSpec {
+                            id: raw_ref,
+                            target_proxy_name,
+                            proxies: closure,
+                        });
+                    }
+                    Err(error) => {
+                        immediate_errors.push(crate::domain::NodeDelayCompletedItem {
+                            node_ref: raw_ref,
+                            delay_ms: None,
+                            error: Some(error),
+                        });
+                    }
+                }
+            }
+            crate::domain::NodeDelayTargetRef::Subscription {
+                profile_id,
+                selector,
+            } => {
+                let key = profile_id.as_str().to_owned();
+                if !source_cache.contains_key(&key) {
+                    let loaded =
+                        profiles
+                            .source_proxies_for_probe(&profile_id)
+                            .and_then(|(mappings, groups)| {
+                                let indexed = crate::mihomo::probe::index_proxies_by_name(&mappings)?;
+                                Ok(CachedSourceProxies {
+                                    mappings,
+                                    indexed,
+                                    groups,
+                                })
+                            });
+                    source_cache.insert(key.clone(), loaded);
+                }
+                let resolved: Result<(String, Vec<serde_yaml::Mapping>), AppError> = (|| {
+                    let cached = match source_cache.get(&key).expect("cached") {
+                        Ok(cached) => cached,
+                        Err(error) => return Err(error.clone()),
+                    };
+                    let target_map =
+                        resolve_subscription_delay_target(&cached.mappings, &selector).ok_or_else(
+                            || {
+                                AppError::new(
+                                    ErrorCode::NotFound,
+                                    format!(
+                                        "subscription node '{selector}' not found in profile '{}'",
+                                        profile_id.as_str()
+                                    ),
+                                )
+                            },
+                        )?;
+                    let target_proxy_name = target_map
+                        .get(serde_yaml::Value::String("name".to_owned()))
+                        .and_then(serde_yaml::Value::as_str)
+                        .filter(|name| !name.trim().is_empty())
+                        .ok_or_else(|| {
+                            AppError::new(
+                                ErrorCode::ValidationFailed,
+                                format!(
+                                    "subscription node '{selector}' in profile '{}' has no valid name",
+                                    profile_id.as_str()
+                                ),
+                            )
+                        })?
+                        .to_owned();
+                    let closure =
+                        extract_chain_with_group_hint(target_map, &cached.indexed, &cached.groups)?;
+                    Ok((target_proxy_name, closure))
+                })();
+                match resolved {
+                    Ok((target_proxy_name, closure)) => {
+                        ephemeral_targets.push(crate::mihomo::probe::ProbeTargetSpec {
+                            id: raw_ref,
+                            target_proxy_name,
+                            proxies: closure,
+                        });
+                    }
+                    Err(error) => {
+                        immediate_errors.push(crate::domain::NodeDelayCompletedItem {
+                            node_ref: raw_ref,
+                            delay_ms: None,
+                            error: Some(error),
+                        });
+                    }
+                }
+            }
+            crate::domain::NodeDelayTargetRef::Provider {
+                profile_id,
+                provider,
+                proxy,
+            } => {
+                if !core_running {
+                    immediate_errors.push(crate::domain::NodeDelayCompletedItem {
+                        node_ref: raw_ref,
+                        delay_ms: None,
+                        error: Some(AppError::new(
+                            ErrorCode::CoreUnavailable,
+                            "Mihomo runtime is not running",
+                        )),
+                    });
+                    continue;
+                }
+                if profiles.selected() != Some(&profile_id) {
+                    immediate_errors.push(crate::domain::NodeDelayCompletedItem {
+                        node_ref: raw_ref,
+                        delay_ms: None,
+                        error: Some(AppError::new(
+                            ErrorCode::Conflict,
+                            format!(
+                                "provider node belongs to inactive profile '{}'",
+                                profile_id.as_str()
+                            ),
+                        )),
+                    });
+                    continue;
+                }
+                provider_targets.push(PreparedProviderDelayTarget {
+                    node_ref: raw_ref,
+                    provider,
+                    proxy,
+                });
+            }
+        }
+    }
+
+    let requested_count =
+        ephemeral_targets.len() + provider_targets.len() + immediate_errors.len();
+    Ok(PreparedNodeDelayBatch {
+        url: trimmed_url.to_owned(),
+        timeout_ms,
+        ephemeral_targets,
+        provider_targets,
+        immediate_errors,
+        requested_count,
+    })
+}

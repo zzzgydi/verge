@@ -383,6 +383,12 @@ pub enum AppCommand {
         #[serde(default)]
         timeout_secs: Option<u64>,
     },
+    TestNodeDelay {
+        #[serde(default)]
+        node_refs: Vec<String>,
+        url: String,
+        timeout_ms: u32,
+    },
     ComposeProfile {
         #[serde(default)]
         id: Option<ProfileId>,
@@ -654,6 +660,10 @@ pub enum AppCommandOutput {
         summary: String,
     },
     NodeProbeStarted {
+        requested: usize,
+        summary: String,
+    },
+    NodeDelayStarted {
         requested: usize,
         summary: String,
     },
@@ -1475,6 +1485,135 @@ pub enum RealtimeEvent {
         revision: u64,
         items: Vec<NodeProbeCompletedItem>,
     },
+    NodeDelayCompleted {
+        items: Vec<NodeDelayCompletedItem>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeDelayCompletedItem {
+    pub node_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<AppError>,
+}
+
+/// Parsed target reference for independent node-pool delay testing.
+///
+/// Static subscriptions temporarily use `sub:<profile_id>:<name>` for precise
+/// addressing (disambiguating nodes that share a `content_fp` within the same
+/// profile); keep formatting and parsing encapsulated here for future changes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NodeDelayTargetRef {
+    Manual {
+        node_id: String,
+    },
+    Subscription {
+        profile_id: ProfileId,
+        selector: String,
+    },
+    Provider {
+        profile_id: ProfileId,
+        provider: String,
+        proxy: String,
+    },
+}
+
+/// Build the delay-testing addressing key for a static subscription node.
+/// Encapsulated so future addressing changes only require updating one helper.
+pub fn format_subscription_delay_ref(profile_id: &str, name: &str) -> String {
+    format!("sub:{}:{}", profile_id.trim(), name.trim())
+}
+
+/// Parse a canonical node-pool delay target reference:
+/// - `manual:<node_id>`
+/// - `sub:<profile_id>:<name|content_fp>`
+/// - `provider:<profile_id>:<provider>:<name>`
+pub fn parse_node_delay_ref(raw: &str) -> Result<NodeDelayTargetRef, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "node_ref must not be empty or contain control characters",
+        ));
+    }
+    if let Some(rest) = trimmed.strip_prefix("manual:") {
+        let node_id = rest.trim();
+        if node_id.is_empty() {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "manual node_ref must include a non-empty node_id",
+            ));
+        }
+        return Ok(NodeDelayTargetRef::Manual {
+            node_id: node_id.to_owned(),
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("sub:") {
+        let Some((pid_raw, selector)) = rest.split_once(':') else {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "invalid subscription node_ref '{trimmed}'; expected 'sub:<profile_id>:<name>'"
+                ),
+            ));
+        };
+        let selector = selector.trim();
+        if pid_raw.trim().is_empty() || selector.is_empty() {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "invalid subscription node_ref '{trimmed}'; expected 'sub:<profile_id>:<name>'"
+                ),
+            ));
+        }
+        let profile_id = ProfileId::parse(pid_raw.trim())?;
+        return Ok(NodeDelayTargetRef::Subscription {
+            profile_id,
+            selector: selector.to_owned(),
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("provider:") {
+        let Some((pid_raw, after_pid)) = rest.split_once(':') else {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "invalid provider node_ref '{trimmed}'; expected 'provider:<profile_id>:<provider>:<name>'"
+                ),
+            ));
+        };
+        let Some((provider, proxy)) = after_pid.split_once(':') else {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "invalid provider node_ref '{trimmed}'; expected 'provider:<profile_id>:<provider>:<name>'"
+                ),
+            ));
+        };
+        let provider = provider.trim();
+        let proxy = proxy.trim();
+        if pid_raw.trim().is_empty() || provider.is_empty() || proxy.is_empty() {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "invalid provider node_ref '{trimmed}'; expected 'provider:<profile_id>:<provider>:<name>'"
+                ),
+            ));
+        }
+        let profile_id = ProfileId::parse(pid_raw.trim())?;
+        return Ok(NodeDelayTargetRef::Provider {
+            profile_id,
+            provider: provider.to_owned(),
+            proxy: proxy.to_owned(),
+        });
+    }
+    Err(AppError::new(
+        ErrorCode::InvalidInput,
+        format!(
+            "unsupported node_ref '{trimmed}'; expected 'manual:<node_id>', 'sub:<profile_id>:<name>', or 'provider:<profile_id>:<provider>:<name>'"
+        ),
+    ))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1740,6 +1879,7 @@ impl AppCommand {
             | Self::SetNodeHidden { .. }
             | Self::DeleteManualNode { .. }
             | Self::ProbeNodeIp { .. }
+            | Self::TestNodeDelay { .. }
             | Self::ComposeProfile { .. }
             | Self::RegenerateComposedProfile { .. }
             | Self::SavePipelineConfig { .. } => CommandRisk::LowRiskWrite,
@@ -2144,6 +2284,54 @@ mod tests {
             },
         ] {
             assert_eq!(command.risk(), CommandRisk::LowRiskWrite);
+        }
+    }
+
+    #[test]
+    fn node_delay_ref_parses_all_three_origins_and_preserves_colons_in_names() {
+        assert_eq!(
+            format_subscription_delay_ref("airport_main", "HK:01 · 443"),
+            "sub:airport_main:HK:01 · 443"
+        );
+        assert_eq!(
+            parse_node_delay_ref("manual:nd_abc123").unwrap(),
+            NodeDelayTargetRef::Manual {
+                node_id: "nd_abc123".into(),
+            }
+        );
+        assert_eq!(
+            parse_node_delay_ref("sub:airport_main:HK:01 · 443").unwrap(),
+            NodeDelayTargetRef::Subscription {
+                profile_id: ProfileId::parse("airport_main").unwrap(),
+                selector: "HK:01 · 443".into(),
+            }
+        );
+        assert_eq!(
+            parse_node_delay_ref("provider:airport_main:hk-pool:HK:01").unwrap(),
+            NodeDelayTargetRef::Provider {
+                profile_id: ProfileId::parse("airport_main").unwrap(),
+                provider: "hk-pool".into(),
+                proxy: "HK:01".into(),
+            }
+        );
+        for invalid in [
+            "",
+            "   ",
+            "manual:",
+            "sub:airport_main",
+            "sub:airport_main:",
+            "sub:bad/id:HK",
+            "provider:airport_main:hk-pool",
+            "provider:airport_main:hk-pool:",
+            "provider:airport_main::HK",
+            "unknown:abc",
+            "manual:nd_1\n",
+        ] {
+            assert_eq!(
+                parse_node_delay_ref(invalid).unwrap_err().code,
+                ErrorCode::InvalidInput,
+                "invalid ref should be rejected: {invalid:?}"
+            );
         }
     }
 }

@@ -644,6 +644,82 @@ impl<T: ControllerTransport> MihomoClient<T> {
         Ok(response.delay)
     }
 
+    /// Test delay of a single read-only proxy node inside a Mihomo proxy provider
+    /// via `GET /providers/proxies/{provider}/{proxy}/healthcheck`.
+    /// Never modifies production proxy groups or selectors.
+    pub fn provider_proxy_delay(
+        &mut self,
+        provider: &str,
+        proxy: &str,
+        test_url: &str,
+        timeout_ms: u32,
+    ) -> Result<u32, AppError> {
+        #[derive(Deserialize)]
+        struct DelayResponse {
+            delay: u32,
+        }
+        if provider.trim().is_empty() || provider.chars().any(char::is_control) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "provider name is empty or contains control characters",
+            ));
+        }
+        if proxy.trim().is_empty() || proxy.chars().any(char::is_control) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "provider proxy name is empty or contains control characters",
+            ));
+        }
+        if !(test_url.starts_with("http://") || test_url.starts_with("https://")) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "delay test URL must use HTTP or HTTPS",
+            ));
+        }
+        if !(1..=60_000).contains(&timeout_ms) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "delay test timeout must be between 1 and 60000 ms",
+            ));
+        }
+        let provider = encode_path_segment(provider);
+        let proxy = encode_path_segment(proxy);
+        let url = utf8_percent_encode(test_url, NON_ALPHANUMERIC);
+        let path = format!(
+            "/providers/proxies/{provider}/{proxy}/healthcheck?timeout={timeout_ms}&url={url}"
+        );
+        let response = self.transport.send(ControllerRequest {
+            method: "GET",
+            path,
+            body: None,
+            // Allow Mihomo to finish its provider node test and return the result (including timeout).
+            response_timeout: Some(
+                Duration::from_millis(u64::from(timeout_ms)) + Duration::from_secs(2),
+            ),
+        })?;
+        if !(200..300).contains(&response.status) {
+            return Err(AppError::new(
+                if response.status == 504 {
+                    ErrorCode::RequestTimeout
+                } else {
+                    ErrorCode::ProxyDelayFailed
+                },
+                format!(
+                    "Provider proxy delay test returned HTTP {}: {}",
+                    response.status,
+                    response.body.trim()
+                ),
+            ));
+        }
+        let response: DelayResponse = serde_json::from_str(&response.body).map_err(|error| {
+            AppError::new(
+                ErrorCode::ProxyDelayFailed,
+                format!("Invalid provider proxy delay response: {error}"),
+            )
+        })?;
+        Ok(response.delay)
+    }
+
     pub fn close_all_connections(&mut self) -> Result<(), AppError> {
         self.empty("DELETE", "/connections", None)
     }
@@ -1334,5 +1410,76 @@ mod tests {
         assert_eq!(nodes[1].name, "HK-IEPL-02");
         assert_eq!(nodes[2].provider, "local-file");
         assert_eq!(nodes[2].name, "JP-File-01");
+    }
+
+    #[test]
+    fn provider_proxy_delay_uses_native_provider_healthcheck_contract() {
+        let transport = FakeTransport::new([
+            response(200, r#"{"delay":73}"#),
+            response(504, r#"{"message":"Timeout"}"#),
+            response(404, r#"{"message":"Proxy not found"}"#),
+        ]);
+        let mut client = MihomoClient::new(transport);
+
+        let delay = client
+            .provider_proxy_delay(
+                "hk / pool",
+                "HK:01 专线",
+                "https://www.gstatic.com/generate_204",
+                5_000,
+            )
+            .unwrap();
+        assert_eq!(delay, 73);
+        let req = &client.transport.requests[0];
+        assert_eq!(req.method, "GET");
+        assert_eq!(
+            req.path,
+            format!(
+                "/providers/proxies/{}/{}/healthcheck?timeout=5000&url={}",
+                encode_path_segment("hk / pool"),
+                encode_path_segment("HK:01 专线"),
+                utf8_percent_encode("https://www.gstatic.com/generate_204", NON_ALPHANUMERIC)
+            )
+        );
+        assert_eq!(req.response_timeout, Some(Duration::from_secs(7)));
+
+        let timeout_err = client
+            .provider_proxy_delay("hk", "HK-01", "https://www.gstatic.com/generate_204", 5_000)
+            .unwrap_err();
+        assert_eq!(timeout_err.code, ErrorCode::RequestTimeout);
+
+        let missing_err = client
+            .provider_proxy_delay("hk", "Missing", "https://www.gstatic.com/generate_204", 5_000)
+            .unwrap_err();
+        assert_eq!(missing_err.code, ErrorCode::ProxyDelayFailed);
+
+        assert_eq!(
+            client
+                .provider_proxy_delay("", "HK-01", "https://www.gstatic.com/generate_204", 5_000)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            client
+                .provider_proxy_delay("hk", "", "https://www.gstatic.com/generate_204", 5_000)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            client
+                .provider_proxy_delay("hk", "HK-01", "ftp://example.com", 5_000)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            client
+                .provider_proxy_delay("hk", "HK-01", "https://www.gstatic.com/generate_204", 0)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
     }
 }

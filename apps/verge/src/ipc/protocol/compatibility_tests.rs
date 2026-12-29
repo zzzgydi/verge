@@ -692,3 +692,69 @@ fn initial_snapshot_and_network_test_commands_remain_additive_in_v12() {
         out
     );
 }
+
+#[test]
+fn node_delay_command_output_and_realtime_event_wire_round_trip() {
+    let cmd = crate::domain::AppCommand::TestNodeDelay {
+        node_refs: vec![
+            "manual:nd_us".into(),
+            "sub:airport:Tokyo-SS".into(),
+            "provider:airport:hk:HK-01".into(),
+        ],
+        url: "https://www.gstatic.com/generate_204".into(),
+        timeout_ms: 5_000,
+    };
+    let cmd_wire = serde_json::to_value(&cmd).unwrap();
+    assert_eq!(cmd_wire["type"], json!("test_node_delay"));
+    assert_eq!(
+        serde_json::from_value::<crate::domain::AppCommand>(cmd_wire).unwrap(),
+        cmd
+    );
+
+    let out = crate::domain::AppCommandOutput::NodeDelayStarted {
+        requested: 3,
+        summary: "Started delay test for 3 node(s)".into(),
+    };
+    let out_wire = serde_json::to_value(&out).unwrap();
+    assert_eq!(out_wire["type"], json!("node_delay_started"));
+    assert_eq!(
+        serde_json::from_value::<crate::domain::AppCommandOutput>(out_wire).unwrap(),
+        out
+    );
+
+    let event = crate::domain::RealtimeEvent::NodeDelayCompleted {
+        items: vec![
+            crate::domain::NodeDelayCompletedItem {
+                node_ref: "manual:nd_us".into(),
+                delay_ms: Some(42),
+                error: None,
+            },
+            crate::domain::NodeDelayCompletedItem {
+                node_ref: "sub:airport:Tokyo-SS".into(),
+                delay_ms: None,
+                error: Some(crate::domain::AppError::new(
+                    ErrorCode::RequestTimeout,
+                    "timed out",
+                )),
+            },
+        ],
+    };
+    let mut bytes = Vec::new();
+    frame::write_message(&mut bytes, &ClientMessage::Event(event.clone())).unwrap();
+    let ClientMessage::Event(decoded_event) = frame::read_message(&mut bytes.as_slice()).unwrap()
+    else {
+        panic!("expected realtime event message");
+    };
+    assert_eq!(decoded_event, event);
+
+    let forward_item: crate::domain::NodeDelayCompletedItem = serde_json::from_value(json!({
+        "node_ref": "provider:airport:hk:HK-01",
+        "delay_ms": 18,
+        "error": null,
+        "future_extra_metric": 99
+    }))
+    .unwrap();
+    assert_eq!(forward_item.node_ref, "provider:airport:hk:HK-01");
+    assert_eq!(forward_item.delay_ms, Some(18));
+    assert!(forward_item.error.is_none());
+}

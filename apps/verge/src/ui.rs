@@ -519,6 +519,11 @@ pub enum UiAction {
         node_refs: Vec<String>,
         timeout_secs: Option<u64>,
     },
+    TestNodeDelay {
+        node_refs: Vec<String>,
+        url: String,
+        timeout_ms: u32,
+    },
     ComposeProfile {
         name: String,
         recipe: crate::domain::ComposedRecipe,
@@ -1002,6 +1007,15 @@ impl UiAction {
                 node_refs,
                 timeout_secs,
             })],
+            Self::TestNodeDelay {
+                node_refs,
+                url,
+                timeout_ms,
+            } => vec![UiRequest::Profile(AppCommand::TestNodeDelay {
+                node_refs,
+                url,
+                timeout_ms,
+            })],
             Self::ComposeProfile { name, recipe } => vec![
                 UiRequest::Profile(AppCommand::ComposeProfile {
                     id: None,
@@ -1156,6 +1170,12 @@ pub struct UiState {
     pub nodes_loading: bool,
     pub node_probe_pending: bool,
     pub node_probe_failed_batch_count: Option<usize>,
+    /// 节点池按 `node_ref` 独立缓存的延迟结果（严禁按显示名混用，与代理页 `delays` 隔离）。
+    pub node_delays: HashMap<String, u32>,
+    pub node_delay_errors: HashMap<String, AppError>,
+    /// 节点池正在测速的 `node_ref` 集合。
+    pub node_delay_pending: HashSet<String>,
+    node_delay_pending_counts: HashMap<String, usize>,
     /// 当前处理链（Global 或 Profile Pipeline）原始 YAML（保留注释）。
     pub pipeline_yaml: Option<String>,
     pub pipeline_steps: Vec<serde_json::Value>,
@@ -1242,6 +1262,35 @@ impl UiState {
         self.proxy_revision = self.proxy_revision.wrapping_add(1);
     }
 
+    fn clear_node_delay_ref(&mut self, node_ref: &str) {
+        self.node_delays.remove(node_ref);
+        self.node_delay_errors.remove(node_ref);
+        self.node_delay_pending.remove(node_ref);
+        self.node_delay_pending_counts.remove(node_ref);
+    }
+
+    fn clear_node_delay_prefix(&mut self, prefix: &str) {
+        self.node_delays.retain(|key, _| !key.starts_with(prefix));
+        self.node_delay_errors
+            .retain(|key, _| !key.starts_with(prefix));
+        self.node_delay_pending
+            .retain(|key| !key.starts_with(prefix));
+        self.node_delay_pending_counts
+            .retain(|key, _| !key.starts_with(prefix));
+    }
+
+    fn finish_node_delay_pending(&mut self, node_ref: &str) {
+        if let Some(count) = self.node_delay_pending_counts.get_mut(node_ref) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.node_delay_pending_counts.remove(node_ref);
+                self.node_delay_pending.remove(node_ref);
+            }
+        } else {
+            self.node_delay_pending.remove(node_ref);
+        }
+    }
+
     pub fn system_proxy_switching(&self) -> bool {
         !self.pending_proxy_writes.is_empty()
     }
@@ -1300,6 +1349,8 @@ impl UiState {
         self.latest_requests.clear();
         self.latest_delay_requests.clear();
         self.delay_pending.clear();
+        self.node_delay_pending.clear();
+        self.node_delay_pending_counts.clear();
         self.nodes_loading = false;
         self.node_probe_pending = false;
         self.core_status = CoreStatus::Offline;
@@ -1397,6 +1448,21 @@ impl UiState {
             self.delay_pending.insert(proxy.clone());
             self.delay_errors.remove(proxy);
         }
+        if let UiRequest::Profile(AppCommand::TestNodeDelay { node_refs, .. }) = request {
+            let mut seen = HashSet::new();
+            for node_ref in node_refs {
+                let trimmed = node_ref.trim();
+                if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                    let key = trimmed.to_owned();
+                    *self
+                        .node_delay_pending_counts
+                        .entry(key.clone())
+                        .or_insert(0) += 1;
+                    self.node_delay_pending.insert(key.clone());
+                    self.node_delay_errors.remove(&key);
+                }
+            }
+        }
         if !matches!(
             request,
             UiRequest::Tap(TapCommand::GetLogs | TapCommand::GetRules)
@@ -1461,6 +1527,21 @@ impl UiState {
             }
             self.proxy_revision = self.proxy_revision.wrapping_add(1);
             // A node's timeout/rejection says nothing about the health of the core.
+            if error.code != ErrorCode::CoreUnavailable {
+                return;
+            }
+        }
+        if let UiRequest::Profile(AppCommand::TestNodeDelay { node_refs, .. }) = request {
+            let mut seen = HashSet::new();
+            for node_ref in node_refs {
+                let trimmed = node_ref.trim();
+                if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                    self.finish_node_delay_pending(trimmed);
+                    self.node_delays.remove(trimmed);
+                    self.node_delay_errors
+                        .insert(trimmed.to_owned(), error.clone());
+                }
+            }
             if error.code != ErrorCode::CoreUnavailable {
                 return;
             }
@@ -1776,18 +1857,30 @@ impl UiState {
             }
             AppCommandOutput::ManualNodeUpserted(out) => {
                 self.nodes_revision = self.nodes_revision.max(out.revision);
+                if !out.node_id.is_empty() {
+                    self.clear_node_delay_ref(&format!("manual:{}", out.node_id));
+                }
+                for id in &out.node_ids {
+                    if !id.is_empty() {
+                        self.clear_node_delay_ref(&format!("manual:{id}"));
+                    }
+                }
             }
             AppCommandOutput::NodeHiddenUpdated(out) => {
                 self.nodes_revision = self.nodes_revision.max(out.revision);
             }
-            AppCommandOutput::ManualNodeDeleted { revision, .. } => {
+            AppCommandOutput::ManualNodeDeleted {
+                node_id, revision, ..
+            } => {
                 self.nodes_revision = self.nodes_revision.max(revision);
                 self.node_probe_pending = false;
+                self.clear_node_delay_ref(&format!("manual:{node_id}"));
             }
             AppCommandOutput::NodeProbeStarted { .. } => {
                 self.node_probe_pending = true;
                 self.node_probe_failed_batch_count = None;
             }
+            AppCommandOutput::NodeDelayStarted { .. } => {}
             AppCommandOutput::CompositionReview { .. } => {}
             AppCommandOutput::ComposedProfile(result) => {
                 self.nodes_revision = self.nodes_revision.max(result.revision);
@@ -1847,6 +1940,7 @@ impl UiState {
                         self.last_pinned_profile = None;
                     }
                     self.clear_all_delay_caches();
+                    self.clear_node_delay_prefix("provider:");
                 } else if matches!(
                     request,
                     AppCommand::UpdateMergeConfig { .. }
@@ -1863,6 +1957,13 @@ impl UiState {
                         if self.selected_profile.as_ref() == Some(id)
                 ) {
                     self.clear_all_delay_caches();
+                }
+                if let AppCommand::UpdateProfileYaml { id, .. }
+                | AppCommand::UpdateRemoteProfile { id, .. }
+                | AppCommand::DeleteProfile { id } = request
+                {
+                    self.clear_node_delay_prefix(&format!("sub:{}:", id.as_str()));
+                    self.clear_node_delay_prefix(&format!("provider:{}:", id.as_str()));
                 }
                 if let AppCommand::SetMergeEnabled { enabled } = request {
                     self.merge_config_enabled = Some(*enabled);
@@ -2050,6 +2151,24 @@ impl UiState {
                     }
                 }
             }
+            RealtimeEvent::NodeDelayCompleted { items } => {
+                for item in items {
+                    self.finish_node_delay_pending(&item.node_ref);
+                    if let Some(delay_ms) = item.delay_ms.filter(|ms| *ms > 0) {
+                        self.node_delay_errors.remove(&item.node_ref);
+                        self.node_delays.insert(item.node_ref, delay_ms);
+                    } else {
+                        self.node_delays.remove(&item.node_ref);
+                        let err = item.error.unwrap_or_else(|| {
+                            AppError::new(
+                                ErrorCode::ProxyDelayFailed,
+                                "Delay test returned no valid latency",
+                            )
+                        });
+                        self.node_delay_errors.insert(item.node_ref, err);
+                    }
+                }
+            }
         }
     }
 
@@ -2159,6 +2278,11 @@ impl UiState {
                         .latest_delay_requests
                         .get(proxy)
                         .is_some_and(|latest| *latest != request_id)
+            } else if matches!(
+                &request,
+                UiRequest::Profile(AppCommand::TestNodeDelay { .. })
+            ) {
+                false
             } else {
                 self.latest_requests
                     .get(key)
@@ -2350,6 +2474,7 @@ fn request_key(request: &UiRequest) -> &'static str {
         UiRequest::Profile(AppCommand::GetRecentLogs { .. }) => "recent_logs",
         UiRequest::Profile(AppCommand::GetNodeYaml { .. }) => "node_yaml",
         UiRequest::Profile(AppCommand::ListNodes { .. }) => "nodes",
+        UiRequest::Profile(AppCommand::TestNodeDelay { .. }) => "node_delay",
         UiRequest::Profile(
             AppCommand::UpsertManualNode { .. }
             | AppCommand::SetNodeHidden { .. }
@@ -4225,5 +4350,206 @@ mod tests {
         });
         assert!(state.network_test_sites.is_empty());
         assert_eq!(state.network_test_config_revision, 3);
+    }
+
+    #[test]
+    fn node_delay_state_caches_by_node_ref_isolates_proxies_page_and_tracks_loading_errors() {
+        let mut state = UiState::default();
+        let url = "https://www.gstatic.com/generate_204".to_owned();
+
+        // Action mapping & risk classification.
+        let manual_ref = "manual:nd_hk".to_owned();
+        let sub_ref = "sub:p1:HK-01".to_owned();
+        let prov_ref = "provider:p1:hk:HK-01".to_owned();
+        let batch_cmd = AppCommand::TestNodeDelay {
+            node_refs: vec![manual_ref.clone(), sub_ref.clone()],
+            url: url.clone(),
+            timeout_ms: 5_000,
+        };
+        assert_eq!(
+            UiAction::TestNodeDelay {
+                node_refs: vec![manual_ref.clone(), sub_ref.clone()],
+                url: url.clone(),
+                timeout_ms: 5_000,
+            }
+            .requests(),
+            vec![UiRequest::Profile(batch_cmd.clone())]
+        );
+        assert_eq!(
+            UiRequest::Profile(batch_cmd.clone()).risk(),
+            CommandRisk::LowRiskWrite
+        );
+
+        // Proxies page TestDelay remains completely isolated in `delays` / `delay_pending`.
+        let proxy_req = UiRequest::Runtime(RuntimeCommand::TestProxyDelay {
+            proxy: "HK-01".into(),
+            url: url.clone(),
+            timeout_ms: 5_000,
+        });
+        state.begin(&proxy_req);
+        assert!(state.delay_pending.contains("HK-01"));
+        assert!(state.node_delay_pending.is_empty());
+        state.apply_response(UiResponse::Runtime {
+            request: RuntimeCommand::TestProxyDelay {
+                proxy: "HK-01".into(),
+                url: url.clone(),
+                timeout_ms: 5_000,
+            },
+            result: Ok(RuntimeCommandResult {
+                output: RuntimeCommandOutput::Delay(999),
+                summary: "999ms".into(),
+            }),
+        });
+        assert_eq!(state.delays.get("HK-01"), Some(&999));
+        assert!(state.node_delays.is_empty());
+
+        // Parallel overlapping TestNodeDelay requests use refcounted pending and are NOT dropped as stale.
+        let env1 = UiRequestEnvelope {
+            request_id: 10,
+            operation_id: 10,
+            operation_index: 0,
+            operation_len: 1,
+            context: CommandContext {
+                actor: crate::domain::CommandActor::UserInterface,
+                approval: None,
+            },
+            request: UiRequest::Profile(batch_cmd.clone()),
+        };
+        let second_cmd = AppCommand::TestNodeDelay {
+            node_refs: vec![manual_ref.clone(), prov_ref.clone()],
+            url: url.clone(),
+            timeout_ms: 5_000,
+        };
+        let env2 = UiRequestEnvelope {
+            request_id: 11,
+            operation_id: 11,
+            operation_index: 0,
+            operation_len: 1,
+            context: CommandContext {
+                actor: crate::domain::CommandActor::UserInterface,
+                approval: None,
+            },
+            request: UiRequest::Profile(second_cmd.clone()),
+        };
+        state.begin_envelope(&env1);
+        state.begin_envelope(&env2);
+        assert!(state.node_delay_pending.contains(&manual_ref));
+        assert!(state.node_delay_pending.contains(&sub_ref));
+        assert!(state.node_delay_pending.contains(&prov_ref));
+
+        // Even if env1 fails after env2 started, env1 is NOT dropped as stale: sub_ref gets the error,
+        // while manual_ref stays pending because env2 is still in flight.
+        state.apply_response_envelope(UiResponseEnvelope::for_request(
+            &env1,
+            UiResponse::Profile {
+                request: batch_cmd,
+                result: Err(AppError::new(ErrorCode::Conflict, "busy")),
+            },
+        ));
+        assert!(state.node_delay_pending.contains(&manual_ref));
+        assert!(!state.node_delay_pending.contains(&sub_ref));
+        assert_eq!(
+            state.node_delay_errors.get(&sub_ref).map(|e| e.code),
+            Some(ErrorCode::Conflict)
+        );
+
+        // env2 acknowledges NodeDelayStarted (keeps pending until realtime event arrives).
+        state.apply_response_envelope(UiResponseEnvelope::for_request(
+            &env2,
+            UiResponse::Profile {
+                request: second_cmd,
+                result: Ok(AppCommandResult {
+                    output: AppCommandOutput::NodeDelayStarted {
+                        requested: 2,
+                        summary: "started".into(),
+                    },
+                    summary: "started".into(),
+                }),
+            },
+        ));
+        assert!(state.node_delay_pending.contains(&manual_ref));
+        assert!(state.node_delay_pending.contains(&prov_ref));
+
+        // Realtime completion: manual succeeds (45ms), provider reports 0ms (treated as error).
+        state.apply_realtime(RealtimeEvent::NodeDelayCompleted {
+            items: vec![
+                crate::domain::NodeDelayCompletedItem {
+                    node_ref: manual_ref.clone(),
+                    delay_ms: Some(45),
+                    error: None,
+                },
+                crate::domain::NodeDelayCompletedItem {
+                    node_ref: prov_ref.clone(),
+                    delay_ms: Some(0),
+                    error: None,
+                },
+            ],
+        });
+        assert!(!state.node_delay_pending.contains(&manual_ref));
+        assert!(!state.node_delay_pending.contains(&prov_ref));
+        assert_eq!(state.node_delays.get(&manual_ref), Some(&45));
+        assert!(!state.node_delays.contains_key(&sub_ref));
+        assert!(!state.node_delays.contains_key(&prov_ref));
+        assert_eq!(
+            state.node_delay_errors.get(&prov_ref).map(|e| e.code),
+            Some(ErrorCode::ProxyDelayFailed)
+        );
+        // Proxies page cache stayed untouched.
+        assert_eq!(state.delays.get("HK-01"), Some(&999));
+
+        // SelectProfile clears provider: cache only, preserving manual & sub entries.
+        state.node_delays.insert(sub_ref.clone(), 66);
+        state.node_delays.insert(prov_ref.clone(), 22);
+        let p2 = ProfileId::parse("p2").unwrap();
+        state.apply_response(UiResponse::Profile {
+            request: AppCommand::SelectProfile { id: p2 },
+            result: Ok(AppCommandResult {
+                output: AppCommandOutput::None,
+                summary: "selected".into(),
+            }),
+        });
+        assert_eq!(state.node_delays.get(&manual_ref), Some(&45));
+        assert_eq!(state.node_delays.get(&sub_ref), Some(&66));
+        assert!(!state.node_delays.contains_key(&prov_ref));
+        assert!(!state.node_delay_errors.contains_key(&prov_ref));
+
+        // ManualNodeDeleted clears that manual node's cached delay.
+        state.apply_response(UiResponse::Profile {
+            request: AppCommand::DeleteManualNode {
+                node_id: "nd_hk".into(),
+                expected_revision: None,
+            },
+            result: Ok(AppCommandResult {
+                output: AppCommandOutput::ManualNodeDeleted {
+                    node_id: "nd_hk".into(),
+                    revision: 2,
+                    summary: "deleted".into(),
+                },
+                summary: "deleted".into(),
+            }),
+        });
+        assert!(!state.node_delays.contains_key(&manual_ref));
+        assert_eq!(state.node_delays.get(&sub_ref), Some(&66));
+
+        // DeleteProfile clears sub:<id>: cache for that profile.
+        let p1 = ProfileId::parse("p1").unwrap();
+        state.apply_response(UiResponse::Profile {
+            request: AppCommand::DeleteProfile { id: p1.clone() },
+            result: Ok(AppCommandResult {
+                output: AppCommandOutput::None,
+                summary: "deleted".into(),
+            }),
+        });
+        assert!(!state.node_delays.contains_key(&sub_ref));
+
+        // Disconnect clears in-flight node delay pending markers.
+        state.begin(&UiRequest::Profile(AppCommand::TestNodeDelay {
+            node_refs: vec![manual_ref.clone()],
+            url,
+            timeout_ms: 5_000,
+        }));
+        assert!(state.node_delay_pending.contains(&manual_ref));
+        state.disconnect();
+        assert!(state.node_delay_pending.is_empty());
     }
 }

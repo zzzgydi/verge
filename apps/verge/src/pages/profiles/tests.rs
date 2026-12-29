@@ -4019,14 +4019,29 @@ fn nodepool_subscription_nodes_remain_selectable_probable_and_delay_testable_whi
     cx.run_until_parked();
     let delay_req = rx
         .try_recv()
-        .expect("TestProxyDelay must be dispatched for subscription node");
+        .expect("TestNodeDelay must be dispatched for subscription node");
     assert!(matches!(
         delay_req.request,
-        UiRequest::Runtime(crate::domain::RuntimeCommand::TestProxyDelay { ref proxy, .. })
-            if proxy == "Tokyo-SS"
+        UiRequest::Profile(AppCommand::TestNodeDelay { ref node_refs, .. })
+            if node_refs == &["sub:sub_main:Tokyo-SS"]
     ));
 
-    // Provider node (row 1) remains strictly read-only: no Probe IP button, checkbox ignores clicks.
+    // Provider node (row 1) allows native provider delay testing when core is online,
+    // while remaining strictly read-only for Probe IP and batch selection.
+    let prov_delay = cx
+        .debug_bounds("nodepool-delay-1")
+        .expect("provider node must expose Delay test button");
+    cx.simulate_click(prov_delay.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let prov_delay_req = rx
+        .try_recv()
+        .expect("TestNodeDelay must be dispatched for online provider node");
+    assert!(matches!(
+        prov_delay_req.request,
+        UiRequest::Profile(AppCommand::TestNodeDelay { ref node_refs, .. })
+            if node_refs == &["provider:airport:hk:HK-01"]
+    ));
+
     assert!(
         cx.debug_bounds("nodepool-probe-row-1").is_none(),
         "provider node must not render Probe IP button"
@@ -4574,4 +4589,137 @@ fn pipeline_editor_rebuilds_expanded_step_form_after_raw_yaml_edit(cx: &mut Test
 {final_yaml}"
         );
     });
+}
+
+#[gpui_kit::test]
+fn nodepool_delay_test_works_offline_for_manual_and_sub_skips_offline_provider_and_isolates_same_names(
+    cx: &mut TestAppContext,
+) {
+    let (view, rx, cx) = setup(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(760.)));
+
+    // Three nodes from different origins sharing the exact same display name "HK-01".
+    let manual_hk = sample_node_entry("manual", Some("nd_hk"), "manual:nd_hk", "HK-01", "socks5");
+    let mut sub_hk = sample_node_entry(
+        "subscription",
+        None,
+        "sub:p1:sha256:dup",
+        "HK-01",
+        "ss",
+    );
+    sub_hk.profile_id = Some("p1".into());
+    let mut prov_hk = sample_node_entry(
+        "provider",
+        None,
+        "provider:p1:hk:HK-01",
+        "HK-01",
+        "trojan",
+    );
+    prov_hk.profile_id = Some("p1".into());
+
+    // Start with core offline and NO active profile.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.page = crate::ui::Page::Profiles;
+            v.profiles_page.sub_tab = super::ProfilesSubTab::NodePool;
+            v.state.core_status = crate::ui::CoreStatus::Offline;
+            v.state.selected_profile = None;
+            v.state.nodes = vec![manual_hk, sub_hk, prov_hk];
+            v.state.nodes_revision = 9;
+            // Seed Proxies page delay cache under the same display name "HK-01" to prove isolation.
+            v.state.delays.insert("HK-01".into(), 999);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+
+    // 1) Offline single-row clicks: manual and static subscription dispatch TestNodeDelay;
+    //    provider delay button is disabled while offline.
+    let manual_btn = cx.debug_bounds("nodepool-delay-0").unwrap();
+    cx.simulate_click(manual_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let req0 = rx.try_recv().expect("manual delay dispatched offline");
+    assert!(matches!(
+        req0.request,
+        UiRequest::Profile(AppCommand::TestNodeDelay { ref node_refs, .. })
+            if node_refs == &["manual:nd_hk"]
+    ));
+
+    let sub_btn = cx.debug_bounds("nodepool-delay-1").unwrap();
+    cx.simulate_click(sub_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let req1 = rx.try_recv().expect("subscription delay dispatched offline");
+    assert!(matches!(
+        req1.request,
+        UiRequest::Profile(AppCommand::TestNodeDelay { ref node_refs, .. })
+            if node_refs == &["sub:p1:HK-01"]
+    ));
+
+    let prov_btn = cx.debug_bounds("nodepool-delay-2").unwrap();
+    cx.simulate_click(prov_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        rx.try_recv().is_err(),
+        "provider delay button must be disabled while core is offline"
+    );
+
+    // 2) Offline batch delay dispatches ONE TestNodeDelay with manual + sub (skipping offline provider).
+    let batch_btn = cx.debug_bounds("nodepool-batch-delay").unwrap();
+    cx.simulate_click(batch_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let batch_offline = rx.try_recv().expect("offline batch delay dispatched");
+    assert!(matches!(
+        batch_offline.request,
+        UiRequest::Profile(AppCommand::TestNodeDelay { ref node_refs, .. })
+            if node_refs == &["manual:nd_hk", "sub:p1:HK-01"]
+    ));
+    assert!(rx.try_recv().is_err(), "batch delay must dispatch a single command");
+
+    // 3) Realtime results keyed strictly by node_ref never bleed across identical display names
+    //    or into the Proxies page `delays` cache.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state
+                .apply_realtime(crate::domain::RealtimeEvent::NodeDelayCompleted {
+                    items: vec![
+                        crate::domain::NodeDelayCompletedItem {
+                            node_ref: "manual:nd_hk".into(),
+                            delay_ms: Some(38),
+                            error: None,
+                        },
+                        crate::domain::NodeDelayCompletedItem {
+                            node_ref: "sub:p1:HK-01".into(),
+                            delay_ms: None,
+                            error: Some(crate::domain::AppError::new(
+                                crate::domain::ErrorCode::RequestTimeout,
+                                "timed out",
+                            )),
+                        },
+                    ],
+                });
+            assert_eq!(v.state.node_delays.get("manual:nd_hk"), Some(&38));
+            assert!(!v.state.node_delays.contains_key("sub:p1:HK-01"));
+            assert!(v.state.node_delay_errors.contains_key("sub:p1:HK-01"));
+            assert!(!v.state.node_delays.contains_key("provider:p1:hk:HK-01"));
+            assert_eq!(v.state.delays.get("HK-01"), Some(&999));
+            // Turn core online for step 4.
+            v.state.core_status = crate::ui::CoreStatus::Running;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+
+    // 4) Online batch delay includes all three distinct node_refs (no display-name deduplication).
+    let batch_btn = cx.debug_bounds("nodepool-batch-delay").unwrap();
+    cx.simulate_click(batch_btn.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let batch_online = rx.try_recv().expect("online batch delay dispatched");
+    assert!(matches!(
+        batch_online.request,
+        UiRequest::Profile(AppCommand::TestNodeDelay { ref node_refs, .. })
+            if node_refs == &["manual:nd_hk", "sub:p1:HK-01", "provider:p1:hk:HK-01"]
+    ));
 }

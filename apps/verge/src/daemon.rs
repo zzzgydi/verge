@@ -303,6 +303,7 @@ struct PinnedRuleUndo {
 
 struct Backend {
     probes: crate::mihomo::probe::ProbeSupervisor,
+    active_node_delay_jobs: Arc<std::sync::atomic::AtomicUsize>,
     optimization: crate::optimization::Service,
     optimization_connections: std::collections::HashMap<u64, u64>,
     agent_connections: std::collections::HashSet<u64>,
@@ -457,6 +458,7 @@ impl Backend {
         let initial_network_context = network_context.current();
         let mut backend = Self {
             probes: Default::default(),
+            active_node_delay_jobs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             optimization: crate::optimization::Service::new(config.data_dir.clone()),
             optimization_connections: Default::default(),
             agent_connections: Default::default(),
@@ -1462,6 +1464,114 @@ impl Backend {
         Ok(AppCommandOutput::NodeProbeStarted { requested, summary })
     }
 
+    fn execute_test_node_delay(
+        &mut self,
+        node_refs: Vec<String>,
+        url: String,
+        timeout_ms: u32,
+    ) -> Result<AppCommandOutput, AppError> {
+        let prepared = mcp::prepare_node_delay_batch(
+            &self.profiles,
+            &node_refs,
+            &url,
+            timeout_ms,
+            self.engine.is_some(),
+        )?;
+        let requested = prepared.requested_count;
+        let summary =
+            format!("Started delay test for {requested} node(s) (timeout {timeout_ms}ms)");
+        if let Some(event_tx) = self.event_tx.clone() {
+            let job_guard = try_acquire_node_delay_slot(&self.active_node_delay_jobs)?;
+            let worker = self.probes.worker.clone();
+            let binary = self.config.binary.clone();
+            let compiled_dir = self.config.paths().compiled_dir();
+            let config = self.config.clone();
+            let test_url = prepared.url;
+            let timeout_ms = prepared.timeout_ms;
+            let immediate_errors = prepared.immediate_errors;
+            let provider_targets = prepared.provider_targets;
+            let ephemeral_targets = prepared.ephemeral_targets;
+            std::thread::spawn(move || {
+                let _guard = job_guard;
+                if !immediate_errors.is_empty() {
+                    let _ = event_tx.send(DaemonEvent::NodeDelayCompleted {
+                        items: immediate_errors,
+                    });
+                }
+                if !provider_targets.is_empty() {
+                    let items = run_provider_delay_batch(
+                        &provider_targets,
+                        crate::mihomo::probe::MAX_CONCURRENT_PROBE_REQUESTS,
+                        |target| {
+                            match config.build_runtime().and_then(|mut runtime| {
+                                crate::application::RuntimeControl::provider_proxy_delay(
+                                    &mut runtime,
+                                    &target.provider,
+                                    &target.proxy,
+                                    &test_url,
+                                    timeout_ms,
+                                )
+                            }) {
+                                Ok(delay_ms) => crate::domain::NodeDelayCompletedItem {
+                                    node_ref: target.node_ref.clone(),
+                                    delay_ms: Some(delay_ms),
+                                    error: None,
+                                },
+                                Err(error) => crate::domain::NodeDelayCompletedItem {
+                                    node_ref: target.node_ref.clone(),
+                                    delay_ms: None,
+                                    error: Some(error),
+                                },
+                            }
+                        },
+                    );
+                    let _ = event_tx.send(DaemonEvent::NodeDelayCompleted { items });
+                }
+                for chunk in ephemeral_targets
+                    .chunks(crate::mihomo::probe::MAX_TARGETS_PER_EPHEMERAL_CORE)
+                {
+                    let batch_result = crate::mihomo::probe::run_probe_batch(
+                        &worker,
+                        &binary,
+                        &compiled_dir,
+                        chunk,
+                        |endpoint| {
+                            match crate::network_test::probe_delay_via_proxy(
+                                &endpoint.proxy_url,
+                                &test_url,
+                                timeout_ms,
+                            ) {
+                                Ok(delay_ms) => crate::domain::NodeDelayCompletedItem {
+                                    node_ref: endpoint.target_id.clone(),
+                                    delay_ms: Some(delay_ms),
+                                    error: None,
+                                },
+                                Err(error) => crate::domain::NodeDelayCompletedItem {
+                                    node_ref: endpoint.target_id.clone(),
+                                    delay_ms: None,
+                                    error: Some(error),
+                                },
+                            }
+                        },
+                    );
+                    let items = match batch_result {
+                        Ok(items) => items,
+                        Err(error) => chunk
+                            .iter()
+                            .map(|spec| crate::domain::NodeDelayCompletedItem {
+                                node_ref: spec.id.clone(),
+                                delay_ms: None,
+                                error: Some(error.clone()),
+                            })
+                            .collect(),
+                    };
+                    let _ = event_tx.send(DaemonEvent::NodeDelayCompleted { items });
+                }
+            });
+        }
+        Ok(AppCommandOutput::NodeDelayStarted { requested, summary })
+    }
+
     fn commit_active_composed_transaction<C, F, T>(
         profiles: &mut FileProfileStore,
         core: &mut C,
@@ -1938,6 +2048,18 @@ impl Backend {
                 return Ok(AppCommandResult {
                     output,
                     summary: "Node IP probe started".into(),
+                });
+            }
+            AppCommand::TestNodeDelay {
+                node_refs,
+                url,
+                timeout_ms,
+            } => {
+                let output =
+                    self.execute_test_node_delay(node_refs.clone(), url.clone(), *timeout_ms)?;
+                return Ok(AppCommandResult {
+                    output,
+                    summary: "Node delay test started".into(),
                 });
             }
             AppCommand::ComposeProfile { id, name, recipe } => {
@@ -5475,6 +5597,9 @@ fn run_daemon_backend(
                 server
                     .broadcast_gui_realtime(RealtimeEvent::NodeProbeCompleted { revision, items });
             }
+            DaemonEvent::NodeDelayCompleted { items } => {
+                server.broadcast_gui_realtime(RealtimeEvent::NodeDelayCompleted { items });
+            }
             DaemonEvent::McpActivity(entry) => {
                 server.broadcast_gui_realtime(RealtimeEvent::McpActivity(entry));
             }
@@ -6869,6 +6994,9 @@ enum DaemonEvent {
     NodeProbeCompleted {
         items: Vec<crate::domain::NodeProbeCompletedItem>,
     },
+    NodeDelayCompleted {
+        items: Vec<crate::domain::NodeDelayCompletedItem>,
+    },
     McpActivity(crate::domain::McpAuditEntry),
     McpAuthPending(crate::domain::PendingMcpAuthRequest),
     McpClientsUpdated(Vec<crate::domain::McpClientGrant>),
@@ -6919,6 +7047,84 @@ impl scenes::SceneActionTarget for Backend {
     fn is_dev_channel(&self) -> bool {
         self.config.channel.is_dev()
     }
+}
+
+const MAX_CONCURRENT_NODE_DELAY_JOBS: usize = 8;
+
+struct ActiveNodeDelayJobGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for ActiveNodeDelayJobGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_node_delay_slot(
+    counter: &Arc<std::sync::atomic::AtomicUsize>,
+) -> Result<ActiveNodeDelayJobGuard, AppError> {
+    use std::sync::atomic::Ordering;
+    counter
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            (current < MAX_CONCURRENT_NODE_DELAY_JOBS).then_some(current + 1)
+        })
+        .map_err(|_| {
+            AppError::new(
+                ErrorCode::Conflict,
+                "too many node delay tests are already running",
+            )
+        })?;
+    Ok(ActiveNodeDelayJobGuard(Arc::clone(counter)))
+}
+
+/// Runs `probe_fn` across provider delay targets using at most `max_concurrency`
+/// scoped worker threads (bounded by `MAX_CONCURRENT_PROBE_REQUESTS`), returning
+/// results in exact input order.
+fn run_provider_delay_batch<T, F>(
+    targets: &[mcp::PreparedProviderDelayTarget],
+    max_concurrency: usize,
+    probe_fn: F,
+) -> Vec<T>
+where
+    T: Send,
+    F: Fn(&mcp::PreparedProviderDelayTarget) -> T + Sync,
+{
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let worker_count = max_concurrency.clamp(1, targets.len());
+    if worker_count == 1 {
+        return targets.iter().map(probe_fn).collect();
+    }
+
+    let next_index = AtomicUsize::new(0);
+    let slots: Mutex<Vec<Option<T>>> = Mutex::new((0..targets.len()).map(|_| None).collect());
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                loop {
+                    let idx = next_index.fetch_add(1, Ordering::Relaxed);
+                    if idx >= targets.len() {
+                        break;
+                    }
+                    let output = probe_fn(&targets[idx]);
+                    slots
+                        .lock()
+                        .expect("provider delay result slot mutex poisoned")[idx] = Some(output);
+                }
+            });
+        }
+    });
+
+    slots
+        .into_inner()
+        .expect("provider delay result slot mutex poisoned")
+        .into_iter()
+        .map(|slot| slot.expect("every provider delay target produced a result"))
+        .collect()
 }
 
 fn is_isolated_runtime_request(request: &UiRequest) -> bool {

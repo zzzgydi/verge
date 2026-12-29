@@ -276,32 +276,41 @@ pub(crate) fn open_compose_drawer_from_selection(view: &mut MainView, cx: &mut C
     cx.notify();
 }
 
+/// Encapsulated node-pool delay cache & addressing key.
+/// Static subscriptions temporarily use `sub:<profile_id>:<name>` for precise
+/// addressing; manual (`manual:<node_id>`) and provider
+/// (`provider:<profile_id>:<provider>:<name>`) use `node.node_ref`.
+pub(crate) fn node_delay_ref(node: &McpNodePoolEntry) -> String {
+    if node.origin == "subscription"
+        && let Some(profile_id) = node
+            .profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && !node.name.trim().is_empty()
+    {
+        return crate::domain::format_subscription_delay_ref(profile_id, node.name.trim());
+    }
+    node.node_ref.clone()
+}
+
 pub(crate) fn trigger_batch_delay_test(
     view: &mut MainView,
     window: &mut Window,
     cx: &mut Context<MainView>,
 ) {
     let lang = view.lang();
-    if view.state.core_status == CoreStatus::Offline {
-        window.push_notification(
-            Notification::warning(tr(lang, "profiles.nodepool.core_offline_notice")),
-            cx,
-        );
-        return;
-    }
-
+    let core_online = view.state.core_status != CoreStatus::Offline;
     let filter = view.profiles_page.node_pool.source_filter;
     let include_hidden = view.state.nodes_include_hidden;
     let selected_refs = &view.profiles_page.node_pool.selected_refs;
 
     let mut targets: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut skipped_offline_provider = false;
 
     let use_selection = !selected_refs.is_empty();
     for node in &view.state.nodes {
-        if is_provider_readonly(node) {
-            continue;
-        }
         if use_selection {
             if !selected_refs.contains(&node.node_ref) {
                 continue;
@@ -314,9 +323,13 @@ pub(crate) fn trigger_batch_delay_test(
                 continue;
             }
         }
-        let name = node.name.trim();
-        if !name.is_empty() && seen.insert(name.to_owned()) {
-            targets.push(name.to_owned());
+        if is_provider_readonly(node) && !core_online {
+            skipped_offline_provider = true;
+            continue;
+        }
+        let delay_ref = node_delay_ref(node);
+        if !delay_ref.trim().is_empty() && seen.insert(delay_ref.clone()) {
+            targets.push(delay_ref);
             if targets.len() >= BATCH_DELAY_MAX_TARGETS {
                 break;
             }
@@ -324,24 +337,24 @@ pub(crate) fn trigger_batch_delay_test(
     }
 
     if targets.is_empty() {
-        window.push_notification(
-            Notification::info(tr(lang, "profiles.nodepool.batch_delay_empty")),
-            cx,
-        );
+        let notice = if skipped_offline_provider && !core_online {
+            Notification::warning(tr(lang, "profiles.nodepool.core_offline_notice"))
+        } else {
+            Notification::info(tr(lang, "profiles.nodepool.batch_delay_empty"))
+        };
+        window.push_notification(notice, cx);
         return;
     }
 
     let count = targets.len();
-    for proxy in targets {
-        view.dispatch(
-            UiAction::TestDelay {
-                proxy,
-                url: DELAY_TEST_URL.into(),
-                timeout_ms: DELAY_TEST_TIMEOUT_MS,
-            },
-            cx,
-        );
-    }
+    view.dispatch(
+        UiAction::TestNodeDelay {
+            node_refs: targets,
+            url: DELAY_TEST_URL.into(),
+            timeout_ms: DELAY_TEST_TIMEOUT_MS,
+        },
+        cx,
+    );
     window.push_notification(
         Notification::info(i18n::fmt(
             lang,
@@ -2329,12 +2342,20 @@ fn render_delay_column(
     view: &MainView,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
-    let pending = view.state.delay_pending.contains(&node.name);
-    let error = view.state.delay_errors.get(&node.name);
-    let delay = view.state.delays.get(&node.name).copied().or(node.delay_ms);
-    let readonly = is_provider_readonly(node);
-    let can_test = !readonly && !pending && view.state.core_status != CoreStatus::Offline;
-    let proxy_name = node.name.clone();
+    let delay_ref = node_delay_ref(node);
+    let pending = view.state.node_delay_pending.contains(&delay_ref);
+    let error = view.state.node_delay_errors.get(&delay_ref);
+    let delay = if error.is_some() {
+        None
+    } else {
+        view.state
+            .node_delays
+            .get(&delay_ref)
+            .copied()
+            .or(node.delay_ms)
+    };
+    let is_provider = is_provider_readonly(node);
+    let can_test = !pending && (!is_provider || view.state.core_status != CoreStatus::Offline);
     let error_tip = error.map(|e| e.message.clone());
 
     let (label, color, is_error) = if let Some(ms) = delay {
@@ -2388,8 +2409,8 @@ fn render_delay_column(
         )
         .on_click(cx.listener(move |this, _, _, cx| {
             this.dispatch(
-                UiAction::TestDelay {
-                    proxy: proxy_name.clone(),
+                UiAction::TestNodeDelay {
+                    node_refs: vec![delay_ref.clone()],
                     url: DELAY_TEST_URL.into(),
                     timeout_ms: DELAY_TEST_TIMEOUT_MS,
                 },

@@ -1109,6 +1109,7 @@ impl MainView {
                     node_probe_completed = true;
                     true
                 }
+                crate::domain::RealtimeEvent::NodeDelayCompleted { .. } => true,
                 _ => false,
             };
             self.state.apply_realtime(event);

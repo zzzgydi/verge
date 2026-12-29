@@ -9466,3 +9466,324 @@ proxies:
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn prepare_node_delay_batch_handles_manual_without_profile_sub_name_disambiguation_dialer_chain_and_providers()
+{
+    let (mut backend, dir) = super::tests::test_backend("node-delay-prep");
+    backend.config.binary = super::tests::test_validator_binary(&dir, true);
+
+    // 1. No active profile + core offline: standalone manual node still prepares cleanly.
+    assert!(backend.profiles.selected().is_none());
+    let imported =
+        crate::config::parse_proxy_uri("socks5://user:pass@104.28.41.91:1080?udp=true#US%20Home")
+            .unwrap();
+    let manual = backend
+        .profiles
+        .upsert_manual_node(imported.into(), None, 100)
+        .unwrap();
+    let manual_ref = format!("manual:{}", manual.node_id);
+
+    let manual_only = super::mcp::prepare_node_delay_batch(
+        &backend.profiles,
+        std::slice::from_ref(&manual_ref),
+        "https://www.gstatic.com/generate_204",
+        5_000,
+        false,
+    )
+    .unwrap();
+    assert_eq!(manual_only.requested_count, 1);
+    assert_eq!(manual_only.ephemeral_targets.len(), 1);
+    assert!(manual_only.provider_targets.is_empty());
+    assert!(manual_only.immediate_errors.is_empty());
+    assert_eq!(manual_only.ephemeral_targets[0].id, manual_ref);
+    assert_eq!(manual_only.ephemeral_targets[0].proxies.len(), 1);
+
+    // 2. Import a local profile (still NOT selected!) containing:
+    //    - Dup-A & Dup-B with identical endpoint/credentials (identical content_fp),
+    //      where Dup-B chains through Entry-JP via dialer-proxy;
+    //    - Group-Chain pointing its dialer-proxy at proxy-group `Proxy` (must reject).
+    let profile_id = ProfileId::parse("p_delay").unwrap();
+    let profile_yaml = "\
+mixed-port: 7897
+mode: rule
+proxies:
+  - name: Entry-JP
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+    password: entry-secret
+  - name: Dup-A
+    type: socks5
+    server: 198.51.100.20
+    port: 1080
+    password: same-secret
+  - name: Dup-B
+    type: socks5
+    server: 198.51.100.20
+    port: 1080
+    password: same-secret
+    dialer-proxy: Entry-JP
+  - name: Group-Chain
+    type: socks5
+    server: 198.51.100.30
+    port: 1080
+    dialer-proxy: Proxy
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [Entry-JP, Dup-A, DIRECT]
+rules:
+  - MATCH,Proxy
+";
+    backend
+        .profiles
+        .import(
+            crate::domain::Profile {
+                id: profile_id.clone(),
+                name: "Delay Test Profile".into(),
+                source: ProfileSource::Local,
+                update_policy: UpdatePolicy::Manual,
+                updated_at: 100,
+                next_update_at: None,
+                consecutive_failures: 0,
+                last_error: None,
+                user_agent: None,
+            },
+            profile_yaml,
+        )
+        .unwrap();
+    assert!(backend.profiles.selected().is_none());
+
+    let sub_a_ref = crate::domain::format_subscription_delay_ref(profile_id.as_str(), "Dup-A");
+    let sub_b_ref = crate::domain::format_subscription_delay_ref(profile_id.as_str(), "Dup-B");
+    let sub_group_ref =
+        crate::domain::format_subscription_delay_ref(profile_id.as_str(), "Group-Chain");
+    let provider_ref = format!("provider:{}:hk-prov:HK:01", profile_id.as_str());
+
+    // Offline mixed batch: manual + Dup-A + Dup-B succeed as ephemeral targets, while
+    // Group-Chain and offline provider land in immediate_errors without aborting the batch.
+    let mixed_offline = super::mcp::prepare_node_delay_batch(
+        &backend.profiles,
+        &[
+            manual_ref.clone(),
+            sub_a_ref.clone(),
+            sub_b_ref.clone(),
+            sub_group_ref.clone(),
+            provider_ref.clone(),
+            sub_a_ref.clone(), // duplicate ref deduplicated
+        ],
+        "https://www.gstatic.com/generate_204",
+        4_000,
+        false,
+    )
+    .unwrap();
+    assert_eq!(mixed_offline.requested_count, 5);
+    assert_eq!(mixed_offline.ephemeral_targets.len(), 3);
+    assert!(mixed_offline.provider_targets.is_empty());
+    assert_eq!(mixed_offline.immediate_errors.len(), 2);
+
+    let target_a = mixed_offline
+        .ephemeral_targets
+        .iter()
+        .find(|t| t.id == sub_a_ref)
+        .expect("Dup-A prepared");
+    assert_eq!(target_a.target_proxy_name, "Dup-A");
+    assert_eq!(target_a.proxies.len(), 1);
+
+    let target_b = mixed_offline
+        .ephemeral_targets
+        .iter()
+        .find(|t| t.id == sub_b_ref)
+        .expect("Dup-B prepared");
+    assert_eq!(target_b.target_proxy_name, "Dup-B");
+    assert_eq!(target_b.proxies.len(), 2);
+    assert_eq!(
+        target_b.proxies[0]["dialer-proxy"].as_str(),
+        Some("Entry-JP")
+    );
+
+    let group_err = mixed_offline
+        .immediate_errors
+        .iter()
+        .find(|e| e.node_ref == sub_group_ref)
+        .expect("group dialer error");
+    assert_eq!(
+        group_err.error.as_ref().unwrap().code,
+        ErrorCode::ValidationFailed
+    );
+    let prov_offline_err = mixed_offline
+        .immediate_errors
+        .iter()
+        .find(|e| e.node_ref == provider_ref)
+        .expect("offline provider error");
+    assert_eq!(
+        prov_offline_err.error.as_ref().unwrap().code,
+        ErrorCode::CoreUnavailable
+    );
+
+    // 3. Provider with core running but profile inactive -> Conflict in immediate_errors.
+    let prov_inactive = super::mcp::prepare_node_delay_batch(
+        &backend.profiles,
+        std::slice::from_ref(&provider_ref),
+        "https://www.gstatic.com/generate_204",
+        5_000,
+        true,
+    )
+    .unwrap();
+    assert!(prov_inactive.provider_targets.is_empty());
+    assert_eq!(prov_inactive.immediate_errors.len(), 1);
+    assert_eq!(
+        prov_inactive.immediate_errors[0].error.as_ref().unwrap().code,
+        ErrorCode::Conflict
+    );
+
+    // 4. Select profile -> provider target prepares with colons preserved in proxy name.
+    backend.profiles.select(&profile_id).unwrap();
+    let prov_active = super::mcp::prepare_node_delay_batch(
+        &backend.profiles,
+        std::slice::from_ref(&provider_ref),
+        "https://www.gstatic.com/generate_204",
+        5_000,
+        true,
+    )
+    .unwrap();
+    assert_eq!(prov_active.provider_targets.len(), 1);
+    assert_eq!(prov_active.provider_targets[0].node_ref, provider_ref);
+    assert_eq!(prov_active.provider_targets[0].provider, "hk-prov");
+    assert_eq!(prov_active.provider_targets[0].proxy, "HK:01");
+
+    // 5. Batch limit, empty input, and timeout validation.
+    let too_many: Vec<String> = (0..=super::mcp::MAX_NODE_DELAY_BATCH)
+        .map(|i| format!("manual:nd_{i}"))
+        .collect();
+    assert_eq!(
+        super::mcp::prepare_node_delay_batch(
+            &backend.profiles,
+            &too_many,
+            "https://www.gstatic.com/generate_204",
+            5_000,
+            false,
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::ValidationFailed
+    );
+    assert_eq!(
+        super::mcp::prepare_node_delay_batch(
+            &backend.profiles,
+            &[],
+            "https://www.gstatic.com/generate_204",
+            5_000,
+            false,
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::InvalidInput
+    );
+    assert_eq!(
+        super::mcp::prepare_node_delay_batch(
+            &backend.profiles,
+            std::slice::from_ref(&manual_ref),
+            "https://www.gstatic.com/generate_204",
+            0,
+            false,
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::InvalidInput
+    );
+
+    // 6. Production profile YAML / proxy-groups remain completely untouched.
+    assert_eq!(backend.profiles.yaml(&profile_id).unwrap(), profile_yaml);
+
+    backend.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn node_delay_concurrency_guard_provider_batch_bounds_and_offline_execute() {
+    // 1. Concurrency slot guard caps active jobs at MAX_CONCURRENT_NODE_DELAY_JOBS.
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut guards = Vec::new();
+    for _ in 0..super::MAX_CONCURRENT_NODE_DELAY_JOBS {
+        guards.push(super::try_acquire_node_delay_slot(&counter).unwrap());
+    }
+    assert_eq!(
+        super::try_acquire_node_delay_slot(&counter).unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    guards.pop();
+    assert!(super::try_acquire_node_delay_slot(&counter).is_ok());
+    drop(guards);
+    assert_eq!(counter.load(Ordering::Acquire), 0);
+
+    // 2. Provider delay batch bounds worker concurrency and preserves exact output order.
+    let targets: Vec<super::mcp::PreparedProviderDelayTarget> = (0..7)
+        .map(|idx| super::mcp::PreparedProviderDelayTarget {
+            node_ref: format!("provider:p1:hk:HK-{idx}"),
+            provider: "hk".into(),
+            proxy: format!("HK-{idx}"),
+        })
+        .collect();
+    let active = std::sync::atomic::AtomicUsize::new(0);
+    let max_active = std::sync::atomic::AtomicUsize::new(0);
+    let results = super::run_provider_delay_batch(
+        &targets,
+        crate::mihomo::probe::MAX_CONCURRENT_PROBE_REQUESTS,
+        |target| {
+            let now = active.fetch_add(1, Ordering::AcqRel) + 1;
+            max_active.fetch_max(now, Ordering::AcqRel);
+            thread::sleep(Duration::from_millis(10));
+            active.fetch_sub(1, Ordering::AcqRel);
+            target.node_ref.clone()
+        },
+    );
+    assert!(
+        max_active.load(Ordering::Acquire) <= crate::mihomo::probe::MAX_CONCURRENT_PROBE_REQUESTS
+    );
+    assert_eq!(
+        results,
+        targets
+            .iter()
+            .map(|t| t.node_ref.clone())
+            .collect::<Vec<_>>()
+    );
+
+    // 3. execute_profile(AppCommand::TestNodeDelay) returns NodeDelayStarted and streams
+    //    DaemonEvent::NodeDelayCompleted even when no profile is active and core is offline.
+    let (mut backend, dir) = super::tests::test_backend("node-delay-exec");
+    let (event_tx, event_rx) = mpsc::channel();
+    backend.event_tx = Some(event_tx);
+
+    let result = backend
+        .execute_profile(AppCommand::TestNodeDelay {
+            node_refs: vec!["provider:p1:hk:HK-01".into()],
+            url: "https://www.gstatic.com/generate_204".into(),
+            timeout_ms: 5_000,
+        })
+        .unwrap();
+    assert!(matches!(
+        result.output,
+        AppCommandOutput::NodeDelayStarted { requested: 1, .. }
+    ));
+
+    let event = event_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("NodeDelayCompleted event delivered");
+    match event {
+        DaemonEvent::NodeDelayCompleted { items } => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].node_ref, "provider:p1:hk:HK-01");
+            assert_eq!(items[0].delay_ms, None);
+            assert_eq!(
+                items[0].error.as_ref().unwrap().code,
+                ErrorCode::CoreUnavailable
+            );
+        }
+        other => panic!("expected NodeDelayCompleted, got {other:?}"),
+    }
+
+    backend.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}

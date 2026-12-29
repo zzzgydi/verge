@@ -297,6 +297,13 @@ pub trait RuntimeControl {
     fn set_network_settings(&mut self, settings: &NetworkSettings) -> Result<(), AppError>;
     fn select_proxy(&mut self, group: &str, proxy: &str) -> Result<(), AppError>;
     fn delay(&mut self, proxy: &str, url: &str, timeout_ms: u32) -> Result<u32, AppError>;
+    fn provider_proxy_delay(
+        &mut self,
+        provider: &str,
+        proxy: &str,
+        url: &str,
+        timeout_ms: u32,
+    ) -> Result<u32, AppError>;
     fn close_connection(&mut self, id: &str) -> Result<(), AppError>;
     fn close_all_connections(&mut self) -> Result<(), AppError>;
     fn start_realtime(&mut self, topics: &[RealtimeTopic]) -> Result<(), AppError>;
@@ -431,6 +438,17 @@ impl<T: ControllerTransport> RuntimeControl for MihomoRuntime<T> {
 
     fn delay(&mut self, proxy: &str, url: &str, timeout_ms: u32) -> Result<u32, AppError> {
         self.client.delay(proxy, url, timeout_ms)
+    }
+
+    fn provider_proxy_delay(
+        &mut self,
+        provider: &str,
+        proxy: &str,
+        url: &str,
+        timeout_ms: u32,
+    ) -> Result<u32, AppError> {
+        self.client
+            .provider_proxy_delay(provider, proxy, url, timeout_ms)
     }
 
     fn close_connection(&mut self, id: &str) -> Result<(), AppError> {
@@ -3357,6 +3375,7 @@ impl<'a, C: CoreControl> ProfileCommandHandler<'a, C> {
             | AppCommand::SetNodeHidden { .. }
             | AppCommand::DeleteManualNode { .. }
             | AppCommand::ProbeNodeIp { .. }
+            | AppCommand::TestNodeDelay { .. }
             | AppCommand::ComposeProfile { .. }
             | AppCommand::RegenerateComposedProfile { .. }
             | AppCommand::GetPipelineConfig { .. }
@@ -5605,6 +5624,19 @@ mod tests {
         fn delay(&mut self, proxy: &str, url: &str, timeout_ms: u32) -> Result<u32, AppError> {
             self.calls.push(format!("delay:{proxy}:{url}:{timeout_ms}"));
             self.failure.take().map_or(Ok(42), Err)
+        }
+
+        fn provider_proxy_delay(
+            &mut self,
+            provider: &str,
+            proxy: &str,
+            url: &str,
+            timeout_ms: u32,
+        ) -> Result<u32, AppError> {
+            self.calls.push(format!(
+                "provider_proxy_delay:{provider}:{proxy}:{url}:{timeout_ms}"
+            ));
+            self.failure.take().map_or(Ok(57), Err)
         }
 
         fn close_all_connections(&mut self) -> Result<(), AppError> {
