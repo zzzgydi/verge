@@ -86,7 +86,10 @@ fn resolve_script_files<'a>(
 }
 
 fn has_pipeline_js(global: &PipelineConfig, local: &PipelineConfig) -> bool {
-    global.steps.iter().chain(&local.steps)
+    global
+        .steps
+        .iter()
+        .chain(&local.steps)
         .any(|step| step.enabled && matches!(step.op, PipelineOp::Js(_)))
 }
 
@@ -621,7 +624,9 @@ impl FileProfileStore {
         let paths = self.paths();
         let global_merge = resolve_script_files(global_merge, &paths.profiles_dir())?;
         let profile_merge = resolve_script_files(profile_merge, &paths.profile_dir(id.as_str()))?;
-        if !redact_js_input && (!scripts.is_empty() || has_pipeline_js(&global_merge, &profile_merge)) {
+        if !redact_js_input
+            && (!scripts.is_empty() || has_pipeline_js(&global_merge, &profile_merge))
+        {
             let hash = self.script_compilation_cache_hash(
                 &profile.name,
                 source,
@@ -812,7 +817,10 @@ impl FileProfileStore {
                     false,
                 )?;
                 let (yaml, logs) = if scripts.is_empty() {
-                    (serde_yaml::to_string(&value).map_err(storage_error)?, Vec::new())
+                    (
+                        serde_yaml::to_string(&value).map_err(storage_error)?,
+                        Vec::new(),
+                    )
                 } else {
                     let result = crate::script::transform(id, &profile.name, &value, scripts)
                         .map_err(|error| {
@@ -827,7 +835,12 @@ impl FileProfileStore {
                         })?;
                     (result.yaml, result.logs)
                 };
-                let compiled = CachedScriptCompilation { yaml, logs, pipeline_logs, warnings };
+                let compiled = CachedScriptCompilation {
+                    yaml,
+                    logs,
+                    pipeline_logs,
+                    warnings,
+                };
                 (compiled, None)
             }
         };

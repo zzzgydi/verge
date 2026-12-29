@@ -6002,7 +6002,10 @@ mod tests {
         assert_eq!(core.validated_yaml.len(), 1);
         assert_eq!(core.applied_yaml.len(), 1);
         assert_eq!(core.validated_yaml[0], core.applied_yaml[0]);
-        assert_eq!(fs::read_to_string(&runtime_path).unwrap(), core.applied_yaml[0]);
+        assert_eq!(
+            fs::read_to_string(&runtime_path).unwrap(),
+            core.applied_yaml[0]
+        );
         assert_ne!(core.applied_yaml[0], initial_runtime);
 
         let before_failed_update = fs::read_to_string(&runtime_path).unwrap();
@@ -6018,7 +6021,10 @@ mod tests {
         assert_eq!(err.recovery, RecoveryStatus::Restored);
         assert_eq!(core.validated_yaml[0], core.applied_yaml[0]);
         assert_eq!(core.applied_yaml[1], before_failed_update);
-        assert_eq!(fs::read_to_string(&runtime_path).unwrap(), before_failed_update);
+        assert_eq!(
+            fs::read_to_string(&runtime_path).unwrap(),
+            before_failed_update
+        );
 
         // 2. Profile switch: validation failure leaves runtime untouched; success applies exact validated bytes;
         //    health failure restores exact previous runtime bytes.
@@ -6033,7 +6039,10 @@ mod tests {
             .select_profile(&second, 12)
             .is_err()
         );
-        assert_eq!(fs::read_to_string(&runtime_path).unwrap(), before_failed_update);
+        assert_eq!(
+            fs::read_to_string(&runtime_path).unwrap(),
+            before_failed_update
+        );
         assert!(core.applied_yaml.is_empty());
 
         let mut core = FakeCore::default();
@@ -6048,14 +6057,20 @@ mod tests {
         assert_eq!(err.recovery, RecoveryStatus::Restored);
         assert_eq!(core.validated_yaml[0], core.applied_yaml[0]);
         assert_eq!(core.applied_yaml[1], before_failed_update);
-        assert_eq!(fs::read_to_string(&runtime_path).unwrap(), before_failed_update);
+        assert_eq!(
+            fs::read_to_string(&runtime_path).unwrap(),
+            before_failed_update
+        );
 
         let mut core = FakeCore::default();
         ConfigCommandHandler::with_runtime_credentials(&mut store, &mut core, credentials.clone())
             .select_profile(&second, 14)
             .unwrap();
         assert_eq!(core.validated_yaml[0], core.applied_yaml[0]);
-        assert_eq!(fs::read_to_string(&runtime_path).unwrap(), core.applied_yaml[0]);
+        assert_eq!(
+            fs::read_to_string(&runtime_path).unwrap(),
+            core.applied_yaml[0]
+        );
 
         // 3. Global pipeline update & enable toggle: validated == applied, rollback restores exact bytes.
         let before_merge = fs::read_to_string(&runtime_path).unwrap();
@@ -6080,7 +6095,10 @@ mod tests {
             .update_merge_config(global_v2, 16)
             .unwrap();
         assert_eq!(core.validated_yaml[0], core.applied_yaml[0]);
-        assert_eq!(fs::read_to_string(&runtime_path).unwrap(), core.applied_yaml[0]);
+        assert_eq!(
+            fs::read_to_string(&runtime_path).unwrap(),
+            core.applied_yaml[0]
+        );
 
         let before_toggle = fs::read_to_string(&runtime_path).unwrap();
         let mut core = FakeCore::default();
@@ -6105,11 +6123,15 @@ mod tests {
             .update_profile_merge_config(&second, profile_v1, 18)
             .unwrap();
         assert_eq!(core.validated_yaml[0], core.applied_yaml[0]);
-        assert_eq!(fs::read_to_string(&runtime_path).unwrap(), core.applied_yaml[0]);
+        assert_eq!(
+            fs::read_to_string(&runtime_path).unwrap(),
+            core.applied_yaml[0]
+        );
 
         let before_profile_toggle = fs::read_to_string(&runtime_path).unwrap();
         let mut core = FakeCore::default();
-        core.health.push_back(Err(failure("profile toggle unhealthy")));
+        core.health
+            .push_back(Err(failure("profile toggle unhealthy")));
         assert!(
             ConfigCommandHandler::with_runtime_credentials(
                 &mut store,
@@ -6220,7 +6242,10 @@ mod tests {
         .unwrap();
         assert!(reloaded);
         assert_eq!(core.validated_yaml[0], core.applied_yaml[0]);
-        assert_eq!(fs::read_to_string(&runtime_path).unwrap(), core.applied_yaml[0]);
+        assert_eq!(
+            fs::read_to_string(&runtime_path).unwrap(),
+            core.applied_yaml[0]
+        );
 
         // Restoring only hidden_refs (no referenced node changed) must skip reload completely.
         let current_nodes = store.nodes().snapshot_file().nodes;
@@ -6260,18 +6285,18 @@ mod tests {
         );
 
         let mut core = FakeCore::default();
-        let (_, reloaded) = ConfigCommandHandler::with_runtime_credentials(
-            &mut store,
-            &mut core,
-            credentials,
-        )
-        .restore_nodes_contents(
-            snapshot_before_node_edit.nodes,
-            snapshot_before_node_edit.hidden_refs,
-        )
-        .unwrap();
+        let (_, reloaded) =
+            ConfigCommandHandler::with_runtime_credentials(&mut store, &mut core, credentials)
+                .restore_nodes_contents(
+                    snapshot_before_node_edit.nodes,
+                    snapshot_before_node_edit.hidden_refs,
+                )
+                .unwrap();
         assert!(reloaded);
         assert_eq!(core.validated_yaml[0], core.applied_yaml[0]);
-        assert_eq!(fs::read_to_string(&runtime_path).unwrap(), core.applied_yaml[0]);
+        assert_eq!(
+            fs::read_to_string(&runtime_path).unwrap(),
+            core.applied_yaml[0]
+        );
     }
 }

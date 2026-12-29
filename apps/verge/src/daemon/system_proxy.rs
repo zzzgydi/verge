@@ -74,11 +74,15 @@ impl Backend {
         &self,
         selected: &ProfileId,
     ) -> Result<crate::domain::ProxyEndpoint, AppError> {
-        let ports = self.profiles.listener_settings(selected, self.engine.is_some())?;
-        let port = ports.mixed().ok_or_else(|| AppError::new(
-            ErrorCode::ValidationFailed,
-            "unified system proxy requires a mixed-port; save a proxy port in Network settings",
-        ))?;
+        let ports = self
+            .profiles
+            .listener_settings(selected, self.engine.is_some())?;
+        let port = ports.mixed().ok_or_else(|| {
+            AppError::new(
+                ErrorCode::ValidationFailed,
+                "unified system proxy requires a mixed-port; save a proxy port in Network settings",
+            )
+        })?;
         crate::domain::ProxyEndpoint::new("127.0.0.1", port)
     }
 

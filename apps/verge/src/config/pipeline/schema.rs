@@ -7,8 +7,8 @@
 use std::{
     borrow::Cow,
     fs,
-    sync::LazyLock,
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 
 use schemars::{JsonSchema, Schema, SchemaGenerator};

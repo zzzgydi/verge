@@ -1006,7 +1006,8 @@ impl Backend {
             let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
             core.apply_config(&runtime_path)
                 .and_then(|()| core.health())
-        }.and_then(|()| self.synchronize_owned_proxy());
+        }
+        .and_then(|()| self.synchronize_owned_proxy());
         if let Err(error) = applied {
             if let Ok(Some(restored_path)) =
                 self.profiles.restore_runtime_snapshot(previous.as_deref())

@@ -1181,8 +1181,8 @@ fn collect_protected_step_positions<'a>(
         .iter()
         .enumerate()
         .filter_map(|(idx, step)| {
-            let is_protected = restricted_raw.contains_key(&step.id)
-                || restricted_inline.contains_key(&step.id);
+            let is_protected =
+                restricted_raw.contains_key(&step.id) || restricted_inline.contains_key(&step.id);
             is_protected.then_some((idx, step.id.as_str()))
         })
         .collect()

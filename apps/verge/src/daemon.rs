@@ -576,7 +576,8 @@ impl Backend {
         runtime.set_sensitive_values(self.profiles.list().iter().filter_map(|profile| {
             match &profile.source {
                 crate::domain::ProfileSource::Remote { url } => Some(url.clone()),
-                crate::domain::ProfileSource::Local | crate::domain::ProfileSource::Composed { .. } => None,
+                crate::domain::ProfileSource::Local
+                | crate::domain::ProfileSource::Composed { .. } => None,
             }
         }));
         Ok(Engine {
@@ -1105,7 +1106,11 @@ impl Backend {
                 }
 
                 // Fresh random IDs cannot be referenced by an existing pipeline.
-                let saved_nodes = self.profiles.upsert_manual_nodes_batch(upsert_inputs, expected_revision, now)?;
+                let saved_nodes = self.profiles.upsert_manual_nodes_batch(
+                    upsert_inputs,
+                    expected_revision,
+                    now,
+                )?;
                 self.refresh_sensitive_values();
                 return Ok(build_node_upsert_output(
                     &saved_nodes,
@@ -1502,56 +1507,52 @@ impl Backend {
                     let items = run_provider_delay_batch(
                         &provider_targets,
                         crate::mihomo::probe::MAX_CONCURRENT_PROBE_REQUESTS,
-                        |target| {
-                            match config.build_runtime().and_then(|mut runtime| {
-                                crate::application::RuntimeControl::provider_proxy_delay(
-                                    &mut runtime,
-                                    &target.provider,
-                                    &target.proxy,
-                                    &test_url,
-                                    timeout_ms,
-                                )
-                            }) {
-                                Ok(delay_ms) => crate::domain::NodeDelayCompletedItem {
-                                    node_ref: target.node_ref.clone(),
-                                    delay_ms: Some(delay_ms),
-                                    error: None,
-                                },
-                                Err(error) => crate::domain::NodeDelayCompletedItem {
-                                    node_ref: target.node_ref.clone(),
-                                    delay_ms: None,
-                                    error: Some(error),
-                                },
-                            }
+                        |target| match config.build_runtime().and_then(|mut runtime| {
+                            crate::application::RuntimeControl::provider_proxy_delay(
+                                &mut runtime,
+                                &target.provider,
+                                &target.proxy,
+                                &test_url,
+                                timeout_ms,
+                            )
+                        }) {
+                            Ok(delay_ms) => crate::domain::NodeDelayCompletedItem {
+                                node_ref: target.node_ref.clone(),
+                                delay_ms: Some(delay_ms),
+                                error: None,
+                            },
+                            Err(error) => crate::domain::NodeDelayCompletedItem {
+                                node_ref: target.node_ref.clone(),
+                                delay_ms: None,
+                                error: Some(error),
+                            },
                         },
                     );
                     let _ = event_tx.send(DaemonEvent::NodeDelayCompleted { items });
                 }
-                for chunk in ephemeral_targets
-                    .chunks(crate::mihomo::probe::MAX_TARGETS_PER_EPHEMERAL_CORE)
+                for chunk in
+                    ephemeral_targets.chunks(crate::mihomo::probe::MAX_TARGETS_PER_EPHEMERAL_CORE)
                 {
                     let batch_result = crate::mihomo::probe::run_probe_batch(
                         &worker,
                         &binary,
                         &compiled_dir,
                         chunk,
-                        |endpoint| {
-                            match crate::network_test::probe_delay_via_proxy(
-                                &endpoint.proxy_url,
-                                &test_url,
-                                timeout_ms,
-                            ) {
-                                Ok(delay_ms) => crate::domain::NodeDelayCompletedItem {
-                                    node_ref: endpoint.target_id.clone(),
-                                    delay_ms: Some(delay_ms),
-                                    error: None,
-                                },
-                                Err(error) => crate::domain::NodeDelayCompletedItem {
-                                    node_ref: endpoint.target_id.clone(),
-                                    delay_ms: None,
-                                    error: Some(error),
-                                },
-                            }
+                        |endpoint| match crate::network_test::probe_delay_via_proxy(
+                            &endpoint.proxy_url,
+                            &test_url,
+                            timeout_ms,
+                        ) {
+                            Ok(delay_ms) => crate::domain::NodeDelayCompletedItem {
+                                node_ref: endpoint.target_id.clone(),
+                                delay_ms: Some(delay_ms),
+                                error: None,
+                            },
+                            Err(error) => crate::domain::NodeDelayCompletedItem {
+                                node_ref: endpoint.target_id.clone(),
+                                delay_ms: None,
+                                error: Some(error),
+                            },
                         },
                     );
                     let items = match batch_result {
@@ -1671,7 +1672,9 @@ impl Backend {
             crate::config::compose_profile_yaml(&recipe, self.profiles.nodes(), &self.profiles)?;
 
         if !output.warnings.is_empty() {
-            if context.actor == crate::domain::CommandActor::UserInterface && context.approval.is_none() {
+            if context.actor == crate::domain::CommandActor::UserInterface
+                && context.approval.is_none()
+            {
                 return Ok(AppCommandResult {
                     summary: "Review the composition before saving".into(),
                     output: AppCommandOutput::CompositionReview {
@@ -1686,7 +1689,9 @@ impl Backend {
                     "Composition has unresolved warnings. Preview the recipe and correct it before saving.",
                 ));
             }
-            recipe.fixed_nodes.retain(|node| !output.missing_node_ids.contains(&node.node_id));
+            recipe
+                .fixed_nodes
+                .retain(|node| !output.missing_node_ids.contains(&node.node_id));
         }
         let is_active_existing =
             existing.is_some() && self.engine.is_some() && self.profiles.selected() == Some(&id);
@@ -1711,7 +1716,11 @@ impl Backend {
                 .persist_composed_profile(id, name, recipe, output, now)?
         };
         self.refresh_sensitive_values();
-        let summary = format!("Composed profile '{}' ({}) saved", profile.name, profile.id.as_str());
+        let summary = format!(
+            "Composed profile '{}' ({}) saved",
+            profile.name,
+            profile.id.as_str()
+        );
         let result = crate::domain::ComposedProfileResult {
             id: profile.id,
             name: profile.name,
@@ -2049,17 +2058,29 @@ impl Backend {
             }
             AppCommand::ComposeProfile { id, name, recipe } => {
                 return self.execute_compose_profile(
-                    id.clone(), name.clone(), (**recipe).clone(), command_context, now,
+                    id.clone(),
+                    name.clone(),
+                    (**recipe).clone(),
+                    command_context,
+                    now,
                 );
             }
             AppCommand::RegenerateComposedProfile { id } => {
-                let existing = self.profiles.list().iter().find(|profile| &profile.id == id)
+                let existing = self
+                    .profiles
+                    .list()
+                    .iter()
+                    .find(|profile| &profile.id == id)
                     .ok_or_else(|| AppError::new(ErrorCode::NotFound, "Profile not found"))?;
                 let recipe = existing.composed_recipe().ok_or_else(|| {
                     AppError::new(ErrorCode::InvalidInput, "Profile is not composed")
                 })?;
                 return self.execute_compose_profile(
-                    Some(id.clone()), existing.name.clone(), recipe.clone(), command_context, now,
+                    Some(id.clone()),
+                    existing.name.clone(),
+                    recipe.clone(),
+                    command_context,
+                    now,
                 );
             }
             AppCommand::GetPipelineConfig { id } => {
@@ -3381,10 +3402,18 @@ impl Backend {
         let current = engine.runtime.network_settings()?;
         self.profiles.preserve_runtime_tun(current.tun_enabled);
         let selected = self.profiles.selected().cloned();
-        let ports = selected.as_ref().and_then(|id| self.profiles.listener_settings(id, true).ok());
+        let ports = selected
+            .as_ref()
+            .and_then(|id| self.profiles.listener_settings(id, true).ok());
         let loopback = |port| crate::domain::ProxyEndpoint::new("127.0.0.1", port).ok();
-        let mut old_http = ports.as_ref().and_then(|ports| ports.http()).and_then(loopback);
-        let mut old_socks = ports.as_ref().and_then(|ports| ports.socks()).and_then(loopback);
+        let mut old_http = ports
+            .as_ref()
+            .and_then(|ports| ports.http())
+            .and_then(loopback);
+        let mut old_socks = ports
+            .as_ref()
+            .and_then(|ports| ports.socks())
+            .and_then(loopback);
         let proxy_host = self.settings.get().system_proxy.host.clone();
         if let Some(crate::domain::SystemProxyTarget::Manual { endpoint, .. }) =
             &self.proxy_session.target
@@ -3416,9 +3445,15 @@ impl Backend {
                 return Ok(());
             }
             if let (Some(id), Some(old)) = (&selected, &old_http) {
-                let port = profiles.listener_settings(id, true)?.http().ok_or_else(|| {
-                    AppError::new(ErrorCode::ValidationFailed, "Missing HTTP proxy port after reload")
-                })?;
+                let port = profiles
+                    .listener_settings(id, true)?
+                    .http()
+                    .ok_or_else(|| {
+                        AppError::new(
+                            ErrorCode::ValidationFailed,
+                            "Missing HTTP proxy port after reload",
+                        )
+                    })?;
                 let new = crate::domain::ProxyEndpoint::new(proxy_host.clone(), port)?;
                 if &new != old || old_socks.as_ref().is_some_and(|s| s != &new) {
                     proxy.remap_endpoints(&services, old, old_socks.as_ref(), &new)?;
@@ -4307,7 +4342,8 @@ impl Backend {
             .iter()
             .filter_map(|profile| match &profile.source {
                 crate::domain::ProfileSource::Remote { url } => Some(url.clone()),
-                crate::domain::ProfileSource::Local | crate::domain::ProfileSource::Composed { .. } => None,
+                crate::domain::ProfileSource::Local
+                | crate::domain::ProfileSource::Composed { .. } => None,
             })
             .collect::<Vec<_>>();
         if let Some(settings) = self.profiles.network_override() {
@@ -4688,10 +4724,17 @@ impl Backend {
     fn runtime_settings_snapshot(&self) -> Option<RuntimeSettings> {
         let selected = self.profiles.selected()?;
         let system_proxy = &self.settings.get().system_proxy;
-        let ports = self.profiles.listener_settings(selected, self.engine.is_some()).ok()?;
+        let ports = self
+            .profiles
+            .listener_settings(selected, self.engine.is_some())
+            .ok()?;
         let system_proxy_unified = ports.mixed().is_some();
-        let http_endpoint = ports.http().and_then(|port| system_proxy.endpoint(port).ok());
-        let socks_endpoint = ports.socks().and_then(|port| system_proxy.endpoint(port).ok());
+        let http_endpoint = ports
+            .http()
+            .and_then(|port| system_proxy.endpoint(port).ok());
+        let socks_endpoint = ports
+            .socks()
+            .and_then(|port| system_proxy.endpoint(port).ok());
         if http_endpoint.is_none() && socks_endpoint.is_none() {
             return None;
         }

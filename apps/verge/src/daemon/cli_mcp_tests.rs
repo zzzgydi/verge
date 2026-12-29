@@ -7658,7 +7658,11 @@ fn phase4_node_pool_gui_commands_end_to_end() {
         name: listed.nodes[0].name.clone(),
     };
     assert!(!is_agent_allowed(&UiRequest::Profile(reveal.clone())));
-    assert!(!serde_json::to_string(&listed).unwrap().contains("pass-secret"));
+    assert!(
+        !serde_json::to_string(&listed)
+            .unwrap()
+            .contains("pass-secret")
+    );
     let AppCommandOutput::NodeYaml(yaml) = backend.execute_profile(reveal).unwrap().output else {
         panic!("expected full node configuration");
     };
@@ -7869,7 +7873,11 @@ rules:
         })
         .unwrap();
     let reopened = crate::config::FileProfileStore::open(&dir).unwrap();
-    let renamed = reopened.list().iter().find(|p| p.id == composed_id).unwrap();
+    let renamed = reopened
+        .list()
+        .iter()
+        .find(|p| p.id == composed_id)
+        .unwrap();
     assert_eq!(renamed.name, "Renamed");
     assert_eq!(renamed.composed_recipe(), stored.composed_recipe());
 
@@ -7887,17 +7895,26 @@ rules:
     assert_eq!(fs::read_to_string(&composed_path).unwrap(), first_yaml);
 
     // Explicit regenerate reports the missing node, prunes it from the recipe, and rotates previous.yaml.
-    let regenerate = AppCommand::RegenerateComposedProfile { id: composed_id.clone() };
+    let regenerate = AppCommand::RegenerateComposedProfile {
+        id: composed_id.clone(),
+    };
     let review = backend.execute_profile(regenerate.clone()).unwrap();
-    assert!(matches!(review.output, AppCommandOutput::CompositionReview { node_count: 1, .. }));
+    assert!(matches!(
+        review.output,
+        AppCommandOutput::CompositionReview { node_count: 1, .. }
+    ));
     assert_eq!(fs::read_to_string(&composed_path).unwrap(), first_yaml);
-    let regenerated = backend.execute_profile_with_context(
-        regenerate,
-        CommandContext {
-            actor: CommandActor::UserInterface,
-            approval: Some(CommandApproval { max_risk: crate::domain::CommandRisk::Destructive }),
-        },
-        ).unwrap();
+    let regenerated = backend
+        .execute_profile_with_context(
+            regenerate,
+            CommandContext {
+                actor: CommandActor::UserInterface,
+                approval: Some(CommandApproval {
+                    max_risk: crate::domain::CommandRisk::Destructive,
+                }),
+            },
+        )
+        .unwrap();
     let AppCommandOutput::ComposedProfile(regenerated) = regenerated.output else {
         panic!("expected composed profile output");
     };
@@ -9142,10 +9159,7 @@ fn manual_node_yaml_batch_import_ui_and_mcp_atomic_revision_undo_and_guards() {
     assert_ne!(ui_out.node_ids[0], ui_out.node_ids[2]);
     assert_eq!(ui_out.nodes[0]["effective_name"], "Batch-Dup");
     assert_eq!(ui_out.nodes[1]["effective_name"], "Batch-Dup");
-    assert_eq!(
-        ui_out.nodes[0]["content_fp"],
-        ui_out.nodes[1]["content_fp"]
-    );
+    assert_eq!(ui_out.nodes[0]["content_fp"], ui_out.nodes[1]["content_fp"]);
     assert_eq!(
         ui_out.nodes[2]["effective_name"],
         "VLESS · jp.example.com:443"
@@ -9447,7 +9461,7 @@ proxies:
 
 #[test]
 fn prepare_node_delay_batch_handles_manual_without_profile_sub_name_disambiguation_dialer_chain_and_providers()
-{
+ {
     let (mut backend, dir) = super::tests::test_backend("node-delay-prep");
     backend.config.binary = super::tests::test_validator_binary(&dir, true);
 
@@ -9533,7 +9547,10 @@ rules:
         .unwrap();
     assert!(backend.profiles.selected().is_none());
 
-    let rows = backend.profiles.subscription_nodes(Some(&profile_id)).unwrap();
+    let rows = backend
+        .profiles
+        .subscription_nodes(Some(&profile_id))
+        .unwrap();
     let a = rows.iter().find(|node| node.name == "Dup-A").unwrap();
     let b = rows.iter().find(|node| node.name == "Dup-B").unwrap();
     assert_eq!(a.content_fp, b.content_fp);
@@ -9617,7 +9634,11 @@ rules:
     assert!(prov_inactive.provider_targets.is_empty());
     assert_eq!(prov_inactive.immediate_errors.len(), 1);
     assert_eq!(
-        prov_inactive.immediate_errors[0].error.as_ref().unwrap().code,
+        prov_inactive.immediate_errors[0]
+            .error
+            .as_ref()
+            .unwrap()
+            .code,
         ErrorCode::Conflict
     );
 
@@ -9693,7 +9714,9 @@ fn node_delay_concurrency_guard_provider_batch_bounds_and_offline_execute() {
         guards.push(super::try_acquire_node_delay_slot(&counter).unwrap());
     }
     assert_eq!(
-        super::try_acquire_node_delay_slot(&counter).unwrap_err().code,
+        super::try_acquire_node_delay_slot(&counter)
+            .unwrap_err()
+            .code,
         ErrorCode::Conflict
     );
     guards.pop();

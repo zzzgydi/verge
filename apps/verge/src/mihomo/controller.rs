@@ -1449,7 +1449,12 @@ mod tests {
         assert_eq!(timeout_err.code, ErrorCode::RequestTimeout);
 
         let missing_err = client
-            .provider_proxy_delay("hk", "Missing", "https://www.gstatic.com/generate_204", 5_000)
+            .provider_proxy_delay(
+                "hk",
+                "Missing",
+                "https://www.gstatic.com/generate_204",
+                5_000,
+            )
             .unwrap_err();
         assert_eq!(missing_err.code, ErrorCode::ProxyDelayFailed);
 

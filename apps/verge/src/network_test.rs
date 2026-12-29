@@ -4213,28 +4213,18 @@ utun5: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
         });
 
         let proxy_url = format!("http://delay_user:delay_secret@{proxy_addr}");
-        let delay = probe_delay_via_proxy(
-            &proxy_url,
-            "http://probe.invalid/generate_204",
-            5_000,
-        )
-        .unwrap();
+        let delay =
+            probe_delay_via_proxy(&proxy_url, "http://probe.invalid/generate_204", 5_000).unwrap();
         assert!(delay >= 1);
 
-        let timeout_err = probe_delay_via_proxy(
-            &proxy_url,
-            "http://probe.invalid/generate_204",
-            5_000,
-        )
-        .unwrap_err();
+        let timeout_err =
+            probe_delay_via_proxy(&proxy_url, "http://probe.invalid/generate_204", 5_000)
+                .unwrap_err();
         assert_eq!(timeout_err.code, ErrorCode::RequestTimeout);
 
-        let bad_gw_err = probe_delay_via_proxy(
-            &proxy_url,
-            "http://probe.invalid/generate_204",
-            5_000,
-        )
-        .unwrap_err();
+        let bad_gw_err =
+            probe_delay_via_proxy(&proxy_url, "http://probe.invalid/generate_204", 5_000)
+                .unwrap_err();
         assert_eq!(bad_gw_err.code, ErrorCode::ProxyDelayFailed);
         server.join().unwrap();
 

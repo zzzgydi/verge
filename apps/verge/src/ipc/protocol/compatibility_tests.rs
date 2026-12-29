@@ -740,8 +740,13 @@ fn node_delay_command_output_and_realtime_event_wire_round_trip() {
         ],
     };
     let mut bytes = Vec::new();
-    frame::write_message(&mut bytes, &ClientMessage::RealtimeBatch(vec![event.clone()])).unwrap();
-    let ClientMessage::RealtimeBatch(decoded_events) = frame::read_message(&mut bytes.as_slice()).unwrap()
+    frame::write_message(
+        &mut bytes,
+        &ClientMessage::RealtimeBatch(vec![event.clone()]),
+    )
+    .unwrap();
+    let ClientMessage::RealtimeBatch(decoded_events) =
+        frame::read_message(&mut bytes.as_slice()).unwrap()
     else {
         panic!("expected realtime event message");
     };

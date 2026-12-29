@@ -673,7 +673,8 @@ mod tests {
         }
 
         let directory = crate::config::tests::TestDir::new("daemon-script-pipeline-js");
-        let (mut backend, data_dir) = super::super::tests::test_backend("daemon-script-pipeline-js");
+        let (mut backend, data_dir) =
+            super::super::tests::test_backend("daemon-script-pipeline-js");
         backend.config.binary = super::super::tests::test_validator_binary(&directory.0, true);
         let id = ProfileId::parse("main").unwrap();
         backend
@@ -727,9 +728,15 @@ mod tests {
         // 2. On health failure, rollback restores the exact prior runtime artifact without re-running JS.
         let before_failed_apply = fs::read(&runtime_path).unwrap();
         assert_eq!(before_failed_apply, initial_bytes);
-        let updated = backend.profiles.profile_merge_yaml(&id).unwrap()
+        let updated = backend
+            .profiles
+            .profile_merge_yaml(&id)
+            .unwrap()
             .replace("c.nonce=", "c.revision=2;c.nonce=");
-        backend.profiles.set_profile_merge_yaml(&id, &updated).unwrap();
+        backend
+            .profiles
+            .set_profile_merge_yaml(&id, &updated)
+            .unwrap();
         let (_, candidate2) = backend
             .validate_scoped_profiles(Some(&id), Some(&id))
             .unwrap()

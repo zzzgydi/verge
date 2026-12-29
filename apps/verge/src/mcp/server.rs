@@ -2994,7 +2994,10 @@ mod pipeline_schema_tests {
         assert!(upsert_required.iter().any(|v| v.as_str() == Some("step")));
         let upsert_defs = upsert_schema["$defs"].as_object().unwrap();
         assert_eq!(
-            upsert_defs["pipelineStep"]["oneOf"].as_array().unwrap().len(),
+            upsert_defs["pipelineStep"]["oneOf"]
+                .as_array()
+                .unwrap()
+                .len(),
             9
         );
         assert_eq!(

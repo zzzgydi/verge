@@ -3287,7 +3287,10 @@ fn schemars_pipeline_step_and_config_handle_refs_and_inline_subschemas() {
     assert!(!refs07.is_empty());
     for reference in refs07 {
         let key = reference.strip_prefix("#/definitions/").unwrap();
-        assert!(defs07.contains_key(key), "missing definitions entry '{key}'");
+        assert!(
+            defs07.contains_key(key),
+            "missing definitions entry '{key}'"
+        );
     }
 
     // 3) inline_subschemas = true (no remaining $ref)

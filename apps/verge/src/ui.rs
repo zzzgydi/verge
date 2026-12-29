@@ -410,7 +410,10 @@ pub enum UiAction {
     UndoLastPinnedRule,
     LoadMergedYaml(ProfileId),
     LoadRuntimeConfigYaml,
-    LoadNodeYaml { node_ref: String, name: String },
+    LoadNodeYaml {
+        node_ref: String,
+        name: String,
+    },
     RevealRuntimeConfig,
     PreviewMergeConfig {
         id: ProfileId,
@@ -799,7 +802,10 @@ impl UiAction {
                 vec![UiRequest::Profile(AppCommand::GetMergedProfileYaml { id })]
             }
             Self::LoadNodeYaml { node_ref, name } => {
-                vec![UiRequest::Profile(AppCommand::GetNodeYaml { node_ref, name })]
+                vec![UiRequest::Profile(AppCommand::GetNodeYaml {
+                    node_ref,
+                    name,
+                })]
             }
             Self::LoadRuntimeConfigYaml => {
                 vec![UiRequest::Profile(AppCommand::GetRuntimeConfigYaml)]

@@ -1150,7 +1150,12 @@ pub struct DetailedNodeReference {
     pub step_enabled: bool,
 }
 
-pub(crate) fn subscription_ref(profile: &str, name: &str, fingerprint: &str, unique: bool) -> String {
+pub(crate) fn subscription_ref(
+    profile: &str,
+    name: &str,
+    fingerprint: &str,
+    unique: bool,
+) -> String {
     let selector = if unique { fingerprint } else { name };
     format!("sub:{profile}:{selector}")
 }
@@ -1643,7 +1648,10 @@ impl FileProfileStore {
             let mut proxy = record.proxy.clone();
             proxy["name"] = serde_yaml::Value::String(record.effective_name());
             proxy
-        } else if let Some((profile, _)) = node_ref.strip_prefix("sub:").and_then(|s| s.split_once(':')) {
+        } else if let Some((profile, _)) = node_ref
+            .strip_prefix("sub:")
+            .and_then(|s| s.split_once(':'))
+        {
             let id = ProfileId::parse(profile)?;
             self.subscription_nodes(Some(&id))?
                 .into_iter()
@@ -1651,7 +1659,10 @@ impl FileProfileStore {
                 .ok_or_else(missing)?
                 .proxy
         } else {
-            return Err(AppError::new(ErrorCode::InvalidInput, "No local proxy definition"));
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "No local proxy definition",
+            ));
         };
         serde_yaml::to_string(&proxy).map_err(storage_error)
     }
@@ -1719,7 +1730,12 @@ impl FileProfileStore {
             }
             for entry in &mut entries[start..] {
                 // A shared endpoint can be routed via several distinct dialers.
-                entry.node_ref = subscription_ref(&entry.profile_id, &entry.name, &entry.content_fp, counts[&entry.content_fp] == 1);
+                entry.node_ref = subscription_ref(
+                    &entry.profile_id,
+                    &entry.name,
+                    &entry.content_fp,
+                    counts[&entry.content_fp] == 1,
+                );
                 entry.hidden = self.nodes.is_ref_hidden(&entry.node_ref);
             }
         }
@@ -1785,7 +1801,10 @@ impl FileProfileStore {
                     if redact_js_input {
                         error
                     } else {
-                        AppError::new(error.code, format!("JavaScript failed in pipeline step '{step_id}'"))
+                        AppError::new(
+                            error.code,
+                            format!("JavaScript failed in pipeline step '{step_id}'"),
+                        )
                     }
                 })?;
             logs.extend(step.logs);
@@ -2355,8 +2374,14 @@ impl FileProfileStore {
         pipeline::validate_agent_pipeline_update(&current_pipeline, next_pipeline)?;
         let current_value = self.effective_value_ephemeral(id)?;
         let next_value = self.apply_network(
-            self.compile(id, &self.yaml(id)?, &self.merge, next_pipeline, CompileMode::MergePreview)?
-                .0,
+            self.compile(
+                id,
+                &self.yaml(id)?,
+                &self.merge,
+                next_pipeline,
+                CompileMode::MergePreview,
+            )?
+            .0,
         )?;
         pipeline::ensure_no_dangerous_inbound_keys_mutated(
             &current_value,
@@ -2877,7 +2902,11 @@ impl FileProfileStore {
     }
 
     /// Read only listener ports when the running core has a committed configuration.
-    pub(crate) fn listener_settings(&self, id: &ProfileId, running: bool) -> Result<ListenerSettings, AppError> {
+    pub(crate) fn listener_settings(
+        &self,
+        id: &ProfileId,
+        running: bool,
+    ) -> Result<ListenerSettings, AppError> {
         if running && let Some(bytes) = self.snapshot_runtime_artifact()? {
             return serde_yaml::from_slice(&bytes).map_err(storage_error);
         }
@@ -3114,9 +3143,7 @@ impl FileProfileStore {
 
         let result = (|| -> Result<(), AppError> {
             DataPaths::ensure_private_dir(&profile_dir).map_err(storage_error)?;
-            if should_rotate_previous
-                && let Some(prev_content) = old_source_bytes.as_deref()
-            {
+            if should_rotate_previous && let Some(prev_content) = old_source_bytes.as_deref() {
                 atomic_write_private(&previous_path, prev_content).map_err(storage_error)?;
                 wrote_previous = true;
             }
@@ -3136,10 +3163,18 @@ impl FileProfileStore {
             for (path, backup, changed) in [
                 (&lock_path, old_lock_bytes.as_deref(), wrote_lock),
                 (&source_path, old_source_bytes.as_deref(), wrote_source),
-                (&previous_path, old_previous_bytes.as_deref(), wrote_previous),
+                (
+                    &previous_path,
+                    old_previous_bytes.as_deref(),
+                    wrote_previous,
+                ),
             ] {
                 if changed && let Err(failure) = restore_optional_bytes(path, backup) {
-                    error.message.push_str(&format!(" (failed to restore {}: {})", path.display(), failure.message));
+                    error.message.push_str(&format!(
+                        " (failed to restore {}: {})",
+                        path.display(),
+                        failure.message
+                    ));
                 }
             }
             return Err(error);
@@ -3167,7 +3202,10 @@ impl FileProfileStore {
         // Never adopt or truncate it while importing a fresh ID.
         fs::create_dir(&profile_dir).map_err(|err| {
             if err.kind() == io::ErrorKind::AlreadyExists {
-                AppError::new(ErrorCode::StorageFailed, format!("Profile directory '{key}' already exists. Choose a different ID."))
+                AppError::new(
+                    ErrorCode::StorageFailed,
+                    format!("Profile directory '{key}' already exists. Choose a different ID."),
+                )
             } else {
                 storage_error(err)
             }
@@ -3181,7 +3219,8 @@ impl FileProfileStore {
         let result = (|| -> Result<(), AppError> {
             DataPaths::ensure_private_dir(&profile_dir).map_err(storage_error)?;
             pipeline::ensure_pipeline_schema_file(&profile_dir)?;
-            atomic_write_private(&self.profile_path(&profile.id), yaml.as_bytes()).map_err(storage_error)?;
+            atomic_write_private(&self.profile_path(&profile.id), yaml.as_bytes())
+                .map_err(storage_error)?;
             self.write_profile_lock(&profile.id, yaml, created_at)?;
 
             previous_merge_flag = self.manifest.profile_pipeline_enabled.remove(&key);
@@ -3206,7 +3245,9 @@ impl FileProfileStore {
                 }
             }
             if let Err(cleanup) = fs::remove_dir_all(&profile_dir) {
-                error.message.push_str(&format!(" (failed to clean up profile '{key}': {cleanup})"));
+                error
+                    .message
+                    .push_str(&format!(" (failed to clean up profile '{key}': {cleanup})"));
             }
             return Err(error);
         }
@@ -5831,7 +5872,11 @@ proxy-groups:
         assert!(v1_err.message.contains("expected 2"));
 
         // Unknown future version fails with an explicit version error.
-        fs::write(&v1_path, r#"{ "version": 99, "selected": null, "profiles": [] }"#).unwrap();
+        fs::write(
+            &v1_path,
+            r#"{ "version": 99, "selected": null, "profiles": [] }"#,
+        )
+        .unwrap();
         let future_err = FileProfileStore::open(&v1_dir.0).unwrap_err();
         assert_eq!(future_err.code, ErrorCode::StorageFailed);
         assert!(
@@ -5874,7 +5919,11 @@ proxy-groups:
         assert!(opened.list().is_empty());
         assert!(opened.selected().is_none());
         assert_eq!(opened.merge(), &PipelineConfig::default());
-        assert!(!DataPaths::new(&legacy_layout.0).profiles_manifest_file().exists());
+        assert!(
+            !DataPaths::new(&legacy_layout.0)
+                .profiles_manifest_file()
+                .exists()
+        );
     }
 
     #[test]

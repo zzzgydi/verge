@@ -14,8 +14,8 @@ use gpui_kit::*;
 use crate::assets::Assets;
 
 use crate::domain::{
-    AppCommand, AppCommandOutput, CommandActor, CommandApproval, CommandContext, CommandRisk, RunMode,
-    RuntimeCommand, SystemProxyCommand, SystemProxyState, UpdateTarget,
+    AppCommand, AppCommandOutput, CommandActor, CommandApproval, CommandContext, CommandRisk,
+    RunMode, RuntimeCommand, SystemProxyCommand, SystemProxyState, UpdateTarget,
 };
 use crate::i18n::{self, Lang, tr};
 use crate::ipc::{ClientEvent, ConnectError, IpcClient};
@@ -1234,7 +1234,10 @@ fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
                 AppCommand::UpdateProfileMergeConfig { .. } => {
                     Some(tr(lang, "toast.profile_merge_saved"))
                 }
-                AppCommand::ComposeProfile { .. } | AppCommand::RegenerateComposedProfile { .. } => Some(tr(lang, "profiles.compose.saved")),
+                AppCommand::ComposeProfile { .. }
+                | AppCommand::RegenerateComposedProfile { .. } => {
+                    Some(tr(lang, "profiles.compose.saved"))
+                }
                 AppCommand::PinConnectionRule { .. } => Some(tr(lang, "toast.rule_pinned")),
                 AppCommand::UndoLastPinnedRule => Some(tr(lang, "toast.rule_pin_undone")),
                 AppCommand::UpdateCoreNetworkSettings { .. } => Some(tr(lang, "network.saved")),
@@ -1275,8 +1278,22 @@ fn toast_for(lang: Lang, response: &UiResponse) -> Option<Notification> {
             };
             match result {
                 Ok(cmd_result) => match request {
-                    _ if matches!(cmd_result.output, AppCommandOutput::CompositionReview { .. }) => None,
-                    AppCommand::PinConnectionRule { .. } if matches!(cmd_result.output, AppCommandOutput::PinnedRule { enabled: Some(false), .. }) => {
+                    _ if matches!(
+                        cmd_result.output,
+                        AppCommandOutput::CompositionReview { .. }
+                    ) =>
+                    {
+                        None
+                    }
+                    AppCommand::PinConnectionRule { .. }
+                        if matches!(
+                            cmd_result.output,
+                            AppCommandOutput::PinnedRule {
+                                enabled: Some(false),
+                                ..
+                            }
+                        ) =>
+                    {
                         Some(Notification::warning(tr(lang, "toast.rule_saved_disabled")))
                     }
                     AppCommand::PinConnectionRule { .. }

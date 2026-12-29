@@ -191,16 +191,19 @@ pub fn extract_proxy_chain_closure(
 
     for proxy_map in &chain {
         if let Some(kind) = proxy_map.get("type").and_then(serde_yaml::Value::as_str)
-                && matches!(
-                    kind.trim().to_ascii_lowercase().as_str(),
-                    "direct" | "reject" | "reject-drop"
-                )
-            {
-                return Err(AppError::new(
-                    ErrorCode::ValidationFailed,
-                    format!("cannot probe non-proxy adapter '{}' of type '{kind}'", proxy_name(proxy_map)?),
-                ));
-            }
+            && matches!(
+                kind.trim().to_ascii_lowercase().as_str(),
+                "direct" | "reject" | "reject-drop"
+            )
+        {
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                format!(
+                    "cannot probe non-proxy adapter '{}' of type '{kind}'",
+                    proxy_name(proxy_map)?
+                ),
+            ));
+        }
     }
     Ok(chain)
 }
