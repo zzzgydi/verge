@@ -1532,7 +1532,7 @@ pub fn format_subscription_delay_ref(profile_id: &str, name: &str) -> String {
 /// - `provider:<profile_id>:<provider>:<name>`
 pub fn parse_node_delay_ref(raw: &str) -> Result<NodeDelayTargetRef, AppError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+    if trimmed.is_empty() || raw.chars().any(char::is_control) {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
             "node_ref must not be empty or contain control characters",

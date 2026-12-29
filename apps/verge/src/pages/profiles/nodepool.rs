@@ -1968,7 +1968,7 @@ pub(crate) fn split_import_input(raw: &str) -> (Option<String>, Option<String>) 
     if looks_like_uri {
         (Some(trimmed.to_owned()), None)
     } else {
-        (None, Some(trimmed.to_owned()))
+        (None, Some(raw.to_owned()))
     }
 }
 
