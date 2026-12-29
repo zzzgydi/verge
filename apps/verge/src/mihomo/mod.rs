@@ -29,6 +29,7 @@ mod port_guard;
 pub(crate) use port_guard::check_proxy_port_available;
 pub mod probe;
 mod realtime;
+pub(crate) mod rule_readiness;
 mod sidecar;
 mod tailscale;
 pub(crate) use tailscale::AuthMonitor;
@@ -177,6 +178,16 @@ impl WindowsProcessJob {
         }
         Ok(())
     }
+}
+
+pub(crate) fn ensure_rule_sets(
+    binary: &Path,
+    working_dir: &Path,
+    path: &Path,
+) -> Result<(), AppError> {
+    let yaml = std::fs::read_to_string(path).map_err(core_io_error)?;
+    rule_readiness::ensure_ready(binary, working_dir, &yaml)
+        .map_err(|error| AppError::new(ErrorCode::RuleSetsUnavailable, error.message))
 }
 
 pub fn validate_config_file(
@@ -594,6 +605,10 @@ impl CoreSupervisor {
 
     pub fn validate_candidate(&self, candidate: &Path) -> Result<(), AppError> {
         validate_config_file(&self.config.binary, &self.config.working_dir, candidate)
+    }
+
+    pub(crate) fn ensure_rule_sets(&self, path: &Path) -> Result<(), AppError> {
+        ensure_rule_sets(&self.config.binary, &self.config.working_dir, path)
     }
 
     pub fn apply_config(&mut self, config_path: &Path) -> Result<(), AppError> {
