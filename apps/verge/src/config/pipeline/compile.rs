@@ -2050,7 +2050,7 @@ fn apply_js_step(
     Ok(())
 }
 
-fn load_js_file_safely(
+pub(crate) fn load_js_file_safely(
     step_id: &str,
     rel_path: &str,
     scripts_root: Option<&Path>,

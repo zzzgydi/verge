@@ -62,66 +62,27 @@ impl io::Write for Sha256Writer<'_> {
     }
 }
 
-fn update_len_prefixed(hasher: &mut Sha256, tag: &[u8], bytes: &[u8]) {
-    hasher.update(tag);
-    hasher.update((bytes.len() as u64).to_le_bytes());
-    hasher.update(bytes);
-}
-
-fn hash_pipeline_js_files(
-    hasher: &mut Sha256,
-    stage: u8,
-    scripts_root: &Path,
-    pipeline_cfg: &PipelineConfig,
-) -> bool {
-    let mut canonical_base: Option<PathBuf> = None;
-    let mut file_cache: Vec<(&str, [u8; 32])> = Vec::new();
-    for step in &pipeline_cfg.steps {
-        if !step.enabled {
-            continue;
-        }
-        let PipelineOp::Js(js_op) = &step.op else {
-            continue;
-        };
-        let Some(rel_path) = js_op.file.as_deref() else {
-            continue;
-        };
-        if pipeline::validate_safe_relative_js_path(rel_path).is_err() {
-            return false;
-        }
-        let digest = if let Some((_, existing)) =
-            file_cache.iter().find(|(path, _)| *path == rel_path)
+/// Snapshot file steps once so the cache key and Boa see identical source.
+/// Inline-only pipelines borrow their existing configuration.
+fn resolve_script_files<'a>(
+    pipeline: &'a PipelineConfig,
+    root: &Path,
+) -> Result<std::borrow::Cow<'a, PipelineConfig>, AppError> {
+    let mut resolved = std::borrow::Cow::Borrowed(pipeline);
+    for (index, step) in pipeline.steps.iter().enumerate() {
+        if step.enabled
+            && let PipelineOp::Js(js) = &step.op
+            && let Some(path) = &js.file
         {
-            *existing
-        } else {
-            if canonical_base.is_none() {
-                match fs::canonicalize(scripts_root) {
-                    Ok(base) => canonical_base = Some(base),
-                    Err(_) => return false,
-                }
-            }
-            let base = canonical_base
-                .as_deref()
-                .expect("canonical base initialized above");
-            let canonical_target = match fs::canonicalize(base.join(rel_path)) {
-                Ok(target) if target.starts_with(base) => target,
-                _ => return false,
-            };
-            let bytes = match read_bounded(&canonical_target, pipeline::PIPELINE_JS_CODE_LIMIT) {
-                Ok(bytes) => bytes,
-                Err(_) => return false,
-            };
-            let digest: [u8; 32] = Sha256::digest(&bytes).into();
-            file_cache.push((rel_path, digest));
-            digest
-        };
-        hasher.update(b"\0PF:");
-        hasher.update([stage]);
-        update_len_prefixed(hasher, b"I:", step.id.as_bytes());
-        update_len_prefixed(hasher, b"R:", rel_path.as_bytes());
-        hasher.update(digest);
+            js.validate()?;
+            let code = pipeline::compile::load_js_file_safely(&step.id, path, Some(root))?;
+            resolved.to_mut().steps[index].op = PipelineOp::Js(pipeline::JsOp {
+                code: Some(code),
+                file: None,
+            });
+        }
     }
-    true
+    Ok(resolved)
 }
 
 fn compute_script_revision(published: Option<&str>, draft: Option<&str>) -> String {
@@ -600,50 +561,29 @@ impl FileProfileStore {
         )
     }
 
-    /// Computes the content-addressed compilation cache key for independent script
-    /// runs, streaming large inputs directly into SHA-256 and including byte digests
-    /// of any enabled `op: js` `with.file` scripts referenced by Global or Profile
-    /// pipelines. Returns `Ok(None)` if a referenced file cannot be validated/read so
-    /// callers fall through to pipeline execution (or skip pinning) with canonical errors.
     fn script_compilation_cache_hash(
         &self,
-        id: &ProfileId,
         profile_name: &str,
         source: &str,
         global_merge: &PipelineConfig,
         profile_merge: &PipelineConfig,
         scripts: &[String],
-    ) -> Result<Option<String>, AppError> {
+    ) -> Result<String, AppError> {
         let mut hasher = Sha256::new();
         hasher.update(SCRIPT_CACHE_VERSION);
-        update_len_prefixed(&mut hasher, b"S:", source.as_bytes());
-        update_len_prefixed(&mut hasher, b"N:", profile_name.as_bytes());
-        hasher.update(b"\0SC:");
-        hasher.update((scripts.len() as u64).to_le_bytes());
-        for script in scripts {
-            update_len_prefixed(&mut hasher, b"J:", script.as_bytes());
-        }
-        hasher.update(b"\0ND:");
-        serde_json::to_writer(Sha256Writer(&mut hasher), self.nodes.list())
-            .map_err(storage_error)?;
-        hasher.update(b"\0GM:");
-        serde_json::to_writer(Sha256Writer(&mut hasher), global_merge).map_err(storage_error)?;
-        hasher.update(b"\0PM:");
-        serde_json::to_writer(Sha256Writer(&mut hasher), profile_merge).map_err(storage_error)?;
-
-        let paths = DataPaths::new(&self.root);
-        if !hash_pipeline_js_files(&mut hasher, 0, &paths.profiles_dir(), global_merge) {
-            return Ok(None);
-        }
-        if !hash_pipeline_js_files(
-            &mut hasher,
-            1,
-            &paths.profile_dir(id.as_str()),
-            profile_merge,
-        ) {
-            return Ok(None);
-        }
-        Ok(Some(hex::encode(hasher.finalize())))
+        serde_json::to_writer(
+            Sha256Writer(&mut hasher),
+            &(
+                profile_name,
+                source,
+                global_merge,
+                profile_merge,
+                scripts,
+                self.nodes.list(),
+            ),
+        )
+        .map_err(storage_error)?;
+        Ok(hex::encode(hasher.finalize()))
     }
 
     pub(super) fn compile_ephemeral_with_warnings_inner(
@@ -673,17 +613,17 @@ impl FileProfileStore {
                 scripts.push(script_src);
             }
         }
-        if !scripts.is_empty()
-            && !redact_js_input
-            && let Some(hash) = self.script_compilation_cache_hash(
-                id,
+        let paths = self.paths();
+        let global_merge = resolve_script_files(global_merge, &paths.profiles_dir())?;
+        let profile_merge = resolve_script_files(profile_merge, &paths.profile_dir(id.as_str()))?;
+        if !scripts.is_empty() && !redact_js_input {
+            let hash = self.script_compilation_cache_hash(
                 &profile.name,
                 source,
-                global_merge,
-                profile_merge,
+                &global_merge,
+                &profile_merge,
                 &scripts,
-            )?
-        {
+            )?;
             let directory = self.compiled_dir(id);
             let cached = fs::read(directory.join(format!("{hash}.json"))).or_else(|e| {
                 if e.kind() == io::ErrorKind::NotFound {
@@ -713,8 +653,8 @@ impl FileProfileStore {
             id,
             &profile.name,
             &parsed,
-            global_merge,
-            profile_merge,
+            &global_merge,
+            &profile_merge,
             redact_js_input,
         )?;
         if scripts.is_empty() {
@@ -820,12 +760,14 @@ impl FileProfileStore {
             return Ok((value, pipeline_logs));
         }
 
-        let cache_hash = self.script_compilation_cache_hash(
-            id,
+        let paths = self.paths();
+        let global_merge = resolve_script_files(global_merge, &paths.profiles_dir())?;
+        let profile_merge = resolve_script_files(profile_merge, &paths.profile_dir(id.as_str()))?;
+        let hash = self.script_compilation_cache_hash(
             &profile.name,
             source,
-            global_merge,
-            profile_merge,
+            &global_merge,
+            &profile_merge,
             &scripts,
         )?;
         let directory = self.compiled_dir(id);
@@ -834,24 +776,18 @@ impl FileProfileStore {
 
         // An enabled version reuses the preview artifact when inputs still match,
         // skipping YAML parsing and both pipeline/script Boa executions on cache hit.
-        let (cached, path_and_write) = if let Some(hash) = &cache_hash {
-            let path = directory.join(format!("{hash}.{extension}"));
-            let other_path = directory.join(format!(
-                "{hash}.{}",
-                if preview { "json" } else { "preview" }
-            ));
-            match fs::read(&path) {
-                Ok(bytes) => (Some(bytes), Some((path, false))),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::read(&other_path) {
-                    Ok(bytes) => (Some(bytes), Some((path, true))),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => (None, Some((path, true))),
-                    Err(e) => return Err(storage_error(e)),
-                },
-                Err(e) => return Err(storage_error(e)),
-            }
-        } else {
-            (None, None)
+        let path = directory.join(format!("{hash}.{extension}"));
+        let other_extension = if preview { "json" } else { "preview" };
+        let read_cache = |path: &Path| match fs::read(path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(storage_error(e)),
         };
+        let mut cached = read_cache(&path)?;
+        let needs_write = cached.is_none();
+        if needs_write {
+            cached = read_cache(&directory.join(format!("{hash}.{other_extension}")))?;
+        }
 
         let (result, cached_raw_bytes) = match cached {
             Some(bytes) => {
@@ -866,8 +802,8 @@ impl FileProfileStore {
                     id,
                     &profile.name,
                     &parsed,
-                    global_merge,
-                    profile_merge,
+                    &global_merge,
+                    &profile_merge,
                     false,
                 )?;
                 let script_result =
@@ -893,9 +829,7 @@ impl FileProfileStore {
             }
         };
 
-        if let Some((path, needs_write)) = path_and_write
-            && needs_write
-        {
+        if needs_write {
             DataPaths::ensure_private_dir(&directory).map_err(storage_error)?;
             let serialized = match cached_raw_bytes {
                 Some(bytes) => bytes,
@@ -940,17 +874,16 @@ impl FileProfileStore {
         }
         let source = self.yaml(id)?;
         let profile_merge = self.profile_merge(id);
-        let Some(hash) = self.script_compilation_cache_hash(
-            id,
-            &profile.name,
-            &source,
-            &self.merge,
-            &profile_merge,
-            &scripts,
-        )?
-        else {
+        // A missing hook must not prevent saving a corrected pipeline.
+        let paths = self.paths();
+        let (Ok(global), Ok(local)) = (
+            resolve_script_files(&self.merge, &paths.profiles_dir()),
+            resolve_script_files(&profile_merge, &paths.profile_dir(id.as_str())),
+        ) else {
             return Ok(());
         };
+        let hash =
+            self.script_compilation_cache_hash(&profile.name, &source, &global, &local, &scripts)?;
         let directory = self.compiled_dir(id);
         // Do not replace a last-good pin with an uncompiled, failed version.
         if directory.join(format!("{hash}.json")).is_file() {
