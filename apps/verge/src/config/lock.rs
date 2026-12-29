@@ -348,7 +348,15 @@ fn extract_proxy_fingerprints(
         else {
             continue;
         };
-        extracted.insert(name.to_owned(), fingerprint_fn(proxy));
+        if extracted
+            .insert(name.to_owned(), fingerprint_fn(proxy))
+            .is_some()
+        {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                format!("{label} subscription has duplicate proxy name '{name}'"),
+            ));
+        }
     }
     Ok(extracted)
 }
@@ -357,8 +365,8 @@ fn extract_proxy_fingerprints(
 /// `fingerprint_fn` to compute each proxy's canonical content fingerprint.
 ///
 /// A rename is emitted ONLY when a `content_fp` appears exactly once in
-/// removed candidates, exactly once in added candidates, and does not also
-/// belong to any `unchanged` or `modified_same_name` proxy.
+/// removed candidates and exactly once in added candidates after matching
+/// unchanged names. Same-name parameter changes require a new identity.
 pub fn diff_subscription_yamls(
     previous_yaml: &str,
     current_yaml: &str,
@@ -375,7 +383,7 @@ fn diff_proxy_fingerprints(
 ) -> SubscriptionDiff {
     let mut unchanged = Vec::new();
     let mut modified_same_name = Vec::new();
-    let mut retained_name_fps = BTreeSet::new();
+    let mut modified_name_fps = BTreeSet::new();
     let mut removed_by_fp: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut added_by_fp: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
@@ -383,11 +391,10 @@ fn diff_proxy_fingerprints(
         if let Some(curr_fp) = current.get(name) {
             if prev_fp == curr_fp {
                 unchanged.push(name.clone());
-                retained_name_fps.insert(prev_fp.clone());
             } else {
                 modified_same_name.push(name.clone());
-                retained_name_fps.insert(prev_fp.clone());
-                retained_name_fps.insert(curr_fp.clone());
+                modified_name_fps.insert(prev_fp.clone());
+                modified_name_fps.insert(curr_fp.clone());
             }
         } else {
             removed_by_fp
@@ -421,7 +428,7 @@ fn diff_proxy_fingerprints(
         let rem: &[String] = removed_by_fp.get(fp).map_or(&[], Vec::as_slice);
         let add: &[String] = added_by_fp.get(fp).map_or(&[], Vec::as_slice);
 
-        if rem.len() == 1 && add.len() == 1 && !retained_name_fps.contains(fp) {
+        if rem.len() == 1 && add.len() == 1 && !modified_name_fps.contains(fp) {
             renamed.push(RenamedProxy {
                 old_name: rem[0].clone(),
                 new_name: add[0].clone(),
@@ -887,11 +894,20 @@ proxies:
         let diff =
             diff_subscription_yamls(previous, current, &default_proxy_content_fingerprint).unwrap();
 
-        assert!(diff.renamed.is_empty());
+        assert_eq!(diff.renamed.len(), 1);
+        assert_eq!(diff.renamed[0].old_name, "Keep-Clone-Old");
+        assert_eq!(diff.renamed[0].new_name, "Keep-Clone-New");
         assert_eq!(diff.unchanged, vec!["Keep-Orig"]);
-        assert_eq!(diff.removed, vec!["Dup-A", "Dup-B", "Keep-Clone-Old"]);
-        assert_eq!(diff.added, vec!["Dup-New-1", "Dup-New-2", "Keep-Clone-New"]);
-        assert_eq!(diff.ambiguous_fingerprints.len(), 2);
+        assert_eq!(diff.removed, vec!["Dup-A", "Dup-B"]);
+        assert_eq!(diff.added, vec!["Dup-New-1", "Dup-New-2"]);
+        assert_eq!(diff.ambiguous_fingerprints.len(), 1);
+        let conflict = "proxies: [{name: A, port: 1}, {name: ' A ', port: 2}]";
+        assert_eq!(
+            diff_subscription_yamls(previous, conflict, &default_proxy_content_fingerprint)
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
 
         // Also refuse renaming when the matching fingerprint appears in `modified_same_name`.
         let prev_mod = r#"
@@ -1240,8 +1256,8 @@ proxies:
         assert_eq!(ids_v2["JP-New"], ids_v1["JP-Old"]);
         // Parameter change with same name -> brand-new ID.
         assert_ne!(ids_v2["US-Rotate"], ids_v1["US-Rotate"]);
-        // Ambiguous rename (shares fp with unchanged Dup-A) -> brand-new ID.
-        assert_ne!(ids_v2["Dup-B-Renamed"], ids_v1["Dup-B"]);
+        // Once Dup-A is matched, only one rename remains.
+        assert_eq!(ids_v2["Dup-B-Renamed"], ids_v1["Dup-B"]);
         // All IDs valid, unique, and collision-free.
         assert_eq!(ids_v2.values().collect::<HashSet<_>>().len(), 6);
         for id in ids_v2.values() {

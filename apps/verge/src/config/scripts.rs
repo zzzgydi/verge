@@ -578,11 +578,17 @@ impl FileProfileStore {
         scripts: &[String],
     ) -> Result<String, AppError> {
         let mut referenced_sub_ids = std::collections::BTreeSet::new();
+        let mut referenced_manual = BTreeMap::new();
         for (_, _, enabled, node_id) in pipeline::referenced_node_ids(global_merge)
             .into_iter()
             .chain(pipeline::referenced_node_ids(profile_merge))
         {
-            if enabled && self.nodes.get(&node_id).is_none() {
+            if !enabled {
+                continue;
+            }
+            if let Some(node) = self.nodes.get(&node_id) {
+                referenced_manual.insert(node_id, (node.effective_name(), &node.proxy));
+            } else {
                 referenced_sub_ids.insert(node_id);
             }
         }
@@ -616,7 +622,7 @@ impl FileProfileStore {
                 global_merge,
                 profile_merge,
                 scripts,
-                self.nodes.list(),
+                &referenced_manual,
                 &referenced_sub_nodes,
             ),
         )
