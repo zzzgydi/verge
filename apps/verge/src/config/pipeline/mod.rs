@@ -57,16 +57,23 @@ pub const PINNED_ROUTES_STEP_ID: &str = "verge-pinned-routes";
 pub const PINNED_ROUTES_STEP_NAME: &str = "Pinned Routes";
 
 /// Reserved built-in proxy/policy names that cannot be used as custom proxy group names.
-pub(crate) const RESERVED_GROUP_NAMES: [&str; 5] =
-    ["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"];
-
-/// Reserved built-in and system-managed proxy/policy names that managed `proxy-node`
-/// entries must never collide with or target directly.
-pub(crate) const RESERVED_PROXY_NAMES: [&str; 8] = [
+pub(crate) const RESERVED_GROUP_NAMES: [&str; 6] = [
     "DIRECT",
     "REJECT",
     "REJECT-DROP",
     "PASS",
+    "PASS-RULE",
+    "COMPATIBLE",
+];
+
+/// Reserved built-in and system-managed proxy/policy names that managed `proxy-node`
+/// entries must never collide with or target directly.
+pub(crate) const RESERVED_PROXY_NAMES: [&str; 9] = [
+    "DIRECT",
+    "REJECT",
+    "REJECT-DROP",
+    "PASS",
+    "PASS-RULE",
     "COMPATIBLE",
     "GLOBAL",
     "Verge-Tailscale",
@@ -456,14 +463,17 @@ impl UpsertGroupOp {
         if let Some(providers) = &self.use_providers {
             validate_member_list("upsert-group", &self.group, "use", providers)?;
         }
-        if let Some(pattern) = &self.include_regex
-            && !pattern.is_empty()
+        for pattern in [&self.include_regex, &self.exclude_regex]
+            .into_iter()
+            .flatten()
         {
-            compile::validate_regex(pattern)?;
-        }
-        if let Some(pattern) = &self.exclude_regex
-            && !pattern.is_empty()
-        {
+            // Group filters are also compiled by Mihomo's regexp2 engine.
+            if pattern.contains("(?P<") {
+                return Err(AppError::new(
+                    ErrorCode::ValidationFailed,
+                    "Use (?<name>...) for named captures in Mihomo group filters",
+                ));
+            }
             compile::validate_regex(pattern)?;
         }
         Ok(())

@@ -277,7 +277,7 @@ pub fn canonical_full_rule_key(rule: &str) -> String {
     normalized.join(",")
 }
 
-fn split_rule_tokens(rule: &str) -> Vec<&str> {
+pub(crate) fn split_rule_tokens(rule: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
     let mut depth = 0usize;
     let mut start = 0usize;

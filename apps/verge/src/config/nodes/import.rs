@@ -12,23 +12,12 @@ use super::fingerprint::{
     compute_auto_name, extract_proxy_port, normalize_protocol, normalize_server,
 };
 use crate::{
-    config::RESERVED_PIPELINE_KEYS,
+    config::{RESERVED_PIPELINE_KEYS, pipeline::is_reserved_proxy_name},
     domain::{AppError, ErrorCode},
 };
 
 const MAX_PROXY_YAML_DEPTH: usize = 32;
 const MAX_DISPLAY_NAME_LEN: usize = 128;
-
-/// Built-in / system reserved names that cannot be assigned as a proxy display name.
-const RESERVED_PROXY_NAMES: [&str; 7] = [
-    "DIRECT",
-    "REJECT",
-    "REJECT-DROP",
-    "PASS",
-    "COMPATIBLE",
-    "Verge-Tailscale",
-    "Verge-Tap",
-];
 
 /// A validated, normalized proxy entry parsed from a URI or Mihomo YAML snippet.
 ///
@@ -243,12 +232,6 @@ pub(super) fn validate_optional_display_name(
         )));
     }
     Ok(Some(trimmed.to_owned()))
-}
-
-fn is_reserved_proxy_name(name: &str) -> bool {
-    RESERVED_PROXY_NAMES
-        .iter()
-        .any(|reserved| name.eq_ignore_ascii_case(reserved))
 }
 
 fn parse_socks5_uri(uri: &str) -> Result<ImportedProxy, AppError> {

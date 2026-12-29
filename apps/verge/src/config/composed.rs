@@ -407,9 +407,10 @@ fn read_dynamic_proxies(
         .filter(|protocol| !protocol.is_empty())
         .collect();
 
-    let selected = source.selected_names.as_ref().map(|names|
-        names.iter().map(String::as_str).collect::<HashSet<_>>()
-    );
+    let selected = source
+        .selected_names
+        .as_ref()
+        .map(|names| names.iter().map(String::as_str).collect::<HashSet<_>>());
     let mut matched = Vec::new();
     let mut all_proxy_names = HashSet::new();
     for item in proxies {
@@ -482,9 +483,24 @@ fn validate_dialer_proxies(
 ) -> Result<(), AppError> {
     let mut dialer_edges: BTreeMap<String, String> = BTreeMap::new();
     for proxy in collected.iter_mut() {
-        let Some(raw_value) = proxy.mapping.get(yaml_key("dialer-proxy")) else {
+        let mut dialer_keys = proxy
+            .mapping
+            .keys()
+            .filter_map(Value::as_str)
+            .filter(|key| {
+                key.eq_ignore_ascii_case("dialer-proxy") || key.eq_ignore_ascii_case("dialer_proxy")
+            });
+        let Some(key) = dialer_keys.next() else {
             continue;
         };
+        if dialer_keys.next().is_some() {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!("proxy '{}' has conflicting dialer-proxy fields", proxy.name),
+            ));
+        }
+        let key = key.to_owned();
+        let raw_value = &proxy.mapping[&key];
         if raw_value.is_null() {
             continue;
         }
@@ -502,7 +518,8 @@ fn validate_dialer_proxies(
         if dialer.is_empty() {
             continue;
         }
-        if raw_str != dialer {
+        if raw_str != dialer || key != "dialer-proxy" {
+            proxy.mapping.remove(yaml_key(&key));
             proxy
                 .mapping
                 .insert(yaml_key("dialer-proxy"), Value::String(dialer.clone()));
@@ -716,7 +733,10 @@ pub fn compose_profile_yaml(
         if let Some(names) = &source.selected_names {
             for name in names {
                 if !read.all_proxy_names.contains(name) {
-                    push_warning(&mut warnings, format!("{} / {name}: selected node missing", read.profile_id));
+                    push_warning(
+                        &mut warnings,
+                        format!("{} / {name}: selected node missing", read.profile_id),
+                    );
                 }
             }
         }
@@ -828,6 +848,23 @@ pub fn compose_profile_yaml(
         &mut warnings,
     )?;
     let rules = build_rules(recipe, &primary_group, &mut warnings)?;
+    for rule in &recipe.rule_suite.custom_rules {
+        let tokens = crate::config::pipeline::compile::split_rule_tokens(rule);
+        if let [kind, _, target, ..] = tokens.as_slice()
+            && !kind.trim().eq_ignore_ascii_case("MATCH")
+        {
+            let target = target.trim();
+            if !group_names.contains(target)
+                && !seen_proxies.contains_key(target)
+                && !is_reserved_proxy_name(target)
+            {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    format!("custom rule references missing proxy or group '{target}'"),
+                ));
+            }
+        }
+    }
     let proxies: Vec<Value> = collected
         .into_iter()
         .map(|proxy| Value::Mapping(proxy.mapping))
@@ -890,8 +927,14 @@ impl FileProfileStore {
         self.manifest.profiles[index] = snapshot.profile.clone();
         // Attempt all restores, retaining the first failure.
         restore_optional_bytes(&self.profile_path(id), snapshot.source_bytes.as_deref())
-            .and(restore_optional_bytes(&self.paths().profile_lock_file(id.as_str()), snapshot.lock_bytes.as_deref()))
-            .and(restore_optional_bytes(&self.snapshot_path(id), snapshot.previous_bytes.as_deref()))
+            .and(restore_optional_bytes(
+                &self.paths().profile_lock_file(id.as_str()),
+                snapshot.lock_bytes.as_deref(),
+            ))
+            .and(restore_optional_bytes(
+                &self.snapshot_path(id),
+                snapshot.previous_bytes.as_deref(),
+            ))
             .and(self.restore_runtime_snapshot(snapshot.runtime_bytes.as_deref()))
             .and(self.save_manifest())
     }
@@ -1140,7 +1183,11 @@ mod tests {
     #[test]
     fn exact_selection_does_not_expand_or_interpret_pattern_characters() {
         let (_dir, mut store) = store("selected-names");
-        import_source(&mut store, "sub", "proxies:\n  - {name: 'HK.*', type: http, server: a, port: 80}\n  - {name: HK2, type: http, server: b, port: 80}\n");
+        import_source(
+            &mut store,
+            "sub",
+            "proxies:\n  - {name: 'HK.*', type: http, server: a, port: 80}\n  - {name: HK2, type: http, server: b, port: 80}\n",
+        );
         let mut recipe = ComposedRecipe {
             dynamic_sources: vec![ComposedDynamicSource {
                 profile_id: "sub".into(),
@@ -1219,10 +1266,7 @@ rules:
         let root = value.as_mapping().unwrap();
         assert!(!root.contains_key(yaml_key("dns")));
         assert!(!out.yaml.contains("\ndns:"));
-        assert_eq!(
-            proxy_names(&value),
-            vec!["HK Alias", "HK-Alpha", "HK-Beta"]
-        );
+        assert_eq!(proxy_names(&value), vec!["HK Alias", "HK-Alpha", "HK-Beta"]);
         let group = root
             .get(yaml_key("proxy-groups"))
             .and_then(Value::as_sequence)
@@ -1350,8 +1394,8 @@ rules:
         let (_dir, mut store) = store("empty-and-manual");
 
         // Zero nodes -> generation blocked (no silent DIRECT fallback).
-        let err = compose_profile_yaml(&ComposedRecipe::default(), store.nodes(), &store)
-            .unwrap_err();
+        let err =
+            compose_profile_yaml(&ComposedRecipe::default(), store.nodes(), &store).unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidInput);
 
         let manual = add_manual(&mut store, "Home-Exit", 1080);
