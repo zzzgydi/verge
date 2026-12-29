@@ -1585,10 +1585,10 @@ impl Backend {
                     },
                 });
             }
-            if context.actor == crate::domain::CommandActor::Agent && !output.missing_node_ids.is_empty() {
+            if context.actor == crate::domain::CommandActor::Agent {
                 return Err(AppError::new(
                     ErrorCode::Conflict,
-                    "Missing fixed nodes. Preview the recipe and remove missing references before saving.",
+                    "Composition has unresolved warnings. Preview the recipe and correct it before saving.",
                 ));
             }
             recipe.fixed_nodes.retain(|node| !output.missing_node_ids.contains(&node.node_id));
