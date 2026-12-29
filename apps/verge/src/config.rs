@@ -1164,6 +1164,28 @@ pub struct SubscriptionNodeEntry {
     pub proxy: serde_yaml::Value,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) struct ListenerSettings {
+    mixed_port: Option<u16>,
+    port: Option<u16>,
+    socks_port: Option<u16>,
+}
+
+impl ListenerSettings {
+    pub(crate) fn mixed(&self) -> Option<u16> {
+        self.mixed_port.filter(|port| *port > 0)
+    }
+
+    pub(crate) fn http(&self) -> Option<u16> {
+        self.mixed().or(self.port.filter(|port| *port > 0))
+    }
+
+    pub(crate) fn socks(&self) -> Option<u16> {
+        self.mixed().or(self.socks_port.filter(|port| *port > 0))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FileProfileStore {
     root: PathBuf,
@@ -2843,17 +2865,12 @@ impl FileProfileStore {
         Self::mixed_endpoint_from_value(&self.effective_value(id)?)
     }
 
-    pub fn runtime_system_proxy_mixed_endpoint(&self) -> Result<Option<ProxyEndpoint>, AppError> {
-        let Some(bytes) = self.snapshot_runtime_artifact()? else {
-            return Ok(None);
-        };
-        let value: serde_yaml::Value = serde_yaml::from_slice(&bytes).map_err(|error| {
-            AppError::new(
-                ErrorCode::ValidationFailed,
-                format!("invalid runtime-config.yaml: {error}"),
-            )
-        })?;
-        Self::mixed_endpoint_from_value(&value).map(Some)
+    /// Read only listener ports when the running core has a committed configuration.
+    pub(crate) fn listener_settings(&self, id: &ProfileId, running: bool) -> Result<ListenerSettings, AppError> {
+        if running && let Some(bytes) = self.snapshot_runtime_artifact()? {
+            return serde_yaml::from_slice(&bytes).map_err(storage_error);
+        }
+        serde_yaml::from_value(self.effective_value(id)?).map_err(storage_error)
     }
 
     pub fn system_proxy_endpoint(&self, id: &ProfileId) -> Result<ProxyEndpoint, AppError> {

@@ -3396,12 +3396,10 @@ impl Backend {
         let current = engine.runtime.network_settings()?;
         self.profiles.preserve_runtime_tun(current.tun_enabled);
         let selected = self.profiles.selected().cloned();
-        let mut old_http = selected
-            .as_ref()
-            .and_then(|id| self.profiles.system_proxy_endpoint(id).ok());
-        let mut old_socks = selected
-            .as_ref()
-            .and_then(|id| self.profiles.system_proxy_socks_endpoint(id).ok().flatten());
+        let ports = selected.as_ref().and_then(|id| self.profiles.listener_settings(id, true).ok());
+        let loopback = |port| crate::domain::ProxyEndpoint::new("127.0.0.1", port).ok();
+        let mut old_http = ports.as_ref().and_then(|ports| ports.http()).and_then(loopback);
+        let mut old_socks = ports.as_ref().and_then(|ports| ports.socks()).and_then(loopback);
         let proxy_host = self.settings.get().system_proxy.host.clone();
         if let Some(crate::domain::SystemProxyTarget::Manual { endpoint, .. }) =
             &self.proxy_session.target
@@ -3433,8 +3431,10 @@ impl Backend {
                 return Ok(());
             }
             if let (Some(id), Some(old)) = (&selected, &old_http) {
-                let mut new = profiles.system_proxy_endpoint(id)?;
-                new.host = proxy_host.clone();
+                let port = profiles.listener_settings(id, true)?.http().ok_or_else(|| {
+                    AppError::new(ErrorCode::ValidationFailed, "Missing HTTP proxy port after reload")
+                })?;
+                let new = crate::domain::ProxyEndpoint::new(proxy_host.clone(), port)?;
                 if &new != old || old_socks.as_ref().is_some_and(|s| s != &new) {
                     proxy.remap_endpoints(&services, old, old_socks.as_ref(), &new)?;
                 }
@@ -4703,18 +4703,10 @@ impl Backend {
     fn runtime_settings_snapshot(&self) -> Option<RuntimeSettings> {
         let selected = self.profiles.selected()?;
         let system_proxy = &self.settings.get().system_proxy;
-        let system_proxy_unified = self.profiles.system_proxy_mixed_endpoint(selected).is_ok();
-        let http_endpoint = self
-            .profiles
-            .system_proxy_endpoint(selected)
-            .ok()
-            .and_then(|endpoint| system_proxy.endpoint(endpoint.port).ok());
-        let socks_endpoint = self
-            .profiles
-            .system_proxy_socks_endpoint(selected)
-            .ok()
-            .flatten()
-            .and_then(|endpoint| system_proxy.endpoint(endpoint.port).ok());
+        let ports = self.profiles.listener_settings(selected, self.engine.is_some()).ok()?;
+        let system_proxy_unified = ports.mixed().is_some();
+        let http_endpoint = ports.http().and_then(|port| system_proxy.endpoint(port).ok());
+        let socks_endpoint = ports.socks().and_then(|port| system_proxy.endpoint(port).ok());
         if http_endpoint.is_none() && socks_endpoint.is_none() {
             return None;
         }

@@ -70,16 +70,16 @@ impl Backend {
         engine.supervisor.verify_proxy_port(host, port, lang)
     }
 
-    fn active_system_proxy_mixed_endpoint(
+    pub(super) fn active_system_proxy_mixed_endpoint(
         &self,
         selected: &ProfileId,
     ) -> Result<crate::domain::ProxyEndpoint, AppError> {
-        if self.engine.is_some()
-            && let Some(endpoint) = self.profiles.runtime_system_proxy_mixed_endpoint()?
-        {
-            return Ok(endpoint);
-        }
-        self.profiles.system_proxy_mixed_endpoint(selected)
+        let ports = self.profiles.listener_settings(selected, self.engine.is_some())?;
+        let port = ports.mixed().ok_or_else(|| AppError::new(
+            ErrorCode::ValidationFailed,
+            "unified system proxy requires a mixed-port; save a proxy port in Network settings",
+        ))?;
+        crate::domain::ProxyEndpoint::new("127.0.0.1", port)
     }
 
     pub(super) fn proxy_target(
