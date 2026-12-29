@@ -2153,6 +2153,9 @@ impl UiState {
             }
             RealtimeEvent::NodeDelayCompleted { items } => {
                 for item in items {
+                    if !self.node_delay_pending.contains(&item.node_ref) {
+                        continue;
+                    }
                     self.finish_node_delay_pending(&item.node_ref);
                     if let Some(delay_ms) = item.delay_ms.filter(|ms| *ms > 0) {
                         self.node_delay_errors.remove(&item.node_ref);

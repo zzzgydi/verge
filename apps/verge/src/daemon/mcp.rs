@@ -9714,7 +9714,7 @@ pub(super) fn handle_nodes_list(
             let telemetry = backend
                 .profiles
                 .telemetry()
-                .latest_for_node(&node_ref)
+                .get(&node_ref, "direct")
                 .map(|entry| to_mcp_node_telemetry(entry, &record.content_fp));
             nodes.push(McpNodePoolEntry {
                 source: "manual".to_owned(),
@@ -9744,21 +9744,30 @@ pub(super) fn handle_nodes_list(
     }
 
     if matches!(normalized.as_str(), "all" | "subscription") {
-        for entry in backend
-            .profiles
-            .subscription_nodes(filter_profile.as_ref())?
-        {
+        let entries = backend.profiles.subscription_nodes(filter_profile.as_ref())?;
+        let telemetry = backend.profiles.telemetry();
+        let mut chains = BTreeMap::new();
+        for entry in entries {
             if entry.hidden && !include_hidden {
                 hidden_filtered_count += 1;
                 continue;
             }
             let redacted_proxy = crate::config::redact_yaml_value(&entry.proxy);
             let proxy_json = serde_json::to_value(redacted_proxy).ok();
-            let telemetry = backend
-                .profiles
-                .telemetry()
-                .latest_for_node(&entry.node_ref)
-                .map(|item| to_mcp_node_telemetry(item, &entry.content_fp));
+            let observation = if entry.proxy.get("dialer-proxy").is_none() {
+                telemetry.get(&entry.node_ref, "direct")
+            } else if telemetry.latest_for_node(&entry.node_ref).is_some() {
+                let target = RawProbeTarget::Subscription {
+                    profile_id: ProfileId::parse(&entry.profile_id)?,
+                    selector: entry.name.clone(),
+                };
+                resolve_probe_target(&backend.profiles, target, None, &mut chains)
+                    .ok()
+                    .and_then(|target| telemetry.get(&entry.node_ref, &target.chain_fingerprint))
+            } else {
+                None
+            };
+            let telemetry = observation.map(|item| to_mcp_node_telemetry(item, &entry.content_fp));
             nodes.push(McpNodePoolEntry {
                 source: "subscription".to_owned(),
                 source_label: "Subscription".to_owned(),
@@ -9804,12 +9813,7 @@ pub(super) fn handle_nodes_list(
             match backend.live_provider_nodes() {
                 Ok(live_nodes) => {
                     for item in live_nodes {
-                        let node_ref = format!(
-                            "provider:{}:{}:{}",
-                            active.id.as_str(),
-                            item.provider,
-                            item.name
-                        );
+                        let node_ref = crate::domain::provider_node_ref(&active.id, &item.provider, &item.name);
                         let hidden = backend.profiles.nodes().is_ref_hidden(&node_ref);
                         if hidden && !include_hidden {
                             hidden_filtered_count += 1;
@@ -10276,6 +10280,142 @@ fn extract_chain_with_group_hint(
     })
 }
 
+struct CachedSourceProxies {
+    indexed: BTreeMap<String, serde_yaml::Mapping>,
+    by_fp: BTreeMap<String, Option<String>>,
+    groups: std::collections::HashSet<String>,
+}
+
+impl CachedSourceProxies {
+    fn load(profiles: &crate::config::FileProfileStore, id: &ProfileId) -> Result<Self, AppError> {
+        let (mappings, groups) = profiles.source_proxies_for_probe(id)?;
+        let indexed = crate::mihomo::probe::index_proxies_by_name(&mappings)?;
+        let mut by_fp = BTreeMap::new();
+        for (name, proxy) in &indexed {
+            by_fp.entry(crate::config::compute_proxy_content_fingerprint(proxy))
+                .and_modify(|unique| *unique = None).or_insert_with(|| Some(name.clone()));
+        }
+        Ok(Self {indexed, by_fp, groups})
+    }
+}
+
+fn resolve_probe_target(
+    profiles: &crate::config::FileProfileStore,
+    raw_target: RawProbeTarget,
+    context_profile: Option<&crate::config::CompiledProbeProxies>,
+    source_cache: &mut BTreeMap<String, Result<CachedSourceProxies, AppError>>,
+) -> Result<PreparedProbeTarget, AppError> {
+    Ok(match raw_target {
+            RawProbeTarget::ManualId(node_id) => {
+                let record = profiles.nodes().get(&node_id).ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::NotFound,
+                        format!("manual node '{node_id}' not found"),
+                    )
+                })?;
+                let node_ref = format!("manual:{}", record.node_id);
+                let node_revision = record.content_fp.clone();
+                let display_name = record.effective_name();
+
+                let (target_proxy_name, closure) = if let Some(compiled) = context_profile
+                    && let Some(runtime_name) = compiled.registry.node_ids.get(&record.node_id)
+                    && let Some(compiled_proxy) = compiled.proxies.get(runtime_name)
+                {
+                    let closure = extract_chain_with_group_hint(
+                        compiled_proxy,
+                        &compiled.proxies,
+                        &compiled.groups,
+                    )?;
+                    (runtime_name.clone(), closure)
+                } else {
+                    let mut proxy_map = record.proxy_mapping().cloned().ok_or_else(|| {
+                        AppError::new(
+                            ErrorCode::StorageFailed,
+                            format!("manual node '{node_id}' has non-mapping proxy definition"),
+                        )
+                    })?;
+                    proxy_map.insert(
+                        serde_yaml::Value::String("name".to_owned()),
+                        serde_yaml::Value::String(display_name.clone()),
+                    );
+                    let dialer = proxy_map
+                        .get(serde_yaml::Value::String("dialer-proxy".to_owned()))
+                        .and_then(serde_yaml::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let closure = match (context_profile, dialer) {
+                        (Some(compiled), Some(_)) => extract_chain_with_group_hint(
+                            &proxy_map,
+                            &compiled.proxies,
+                            &compiled.groups,
+                        )?,
+                        (None, Some(dialer_name)) => {
+                            return Err(AppError::new(
+                                ErrorCode::ValidationFailed,
+                                format!(
+                                    "manual node '{node_id}' specifies dialer-proxy '{dialer_name}'; pass 'profile_id' to resolve its dialer chain"
+                                ),
+                            ));
+                        }
+                        (_, None) => vec![proxy_map],
+                    };
+                    (display_name.clone(), closure)
+                };
+
+                let chain_fingerprint = compute_chain_fingerprint(&closure);
+                PreparedProbeTarget {
+                    spec: crate::mihomo::probe::ProbeTargetSpec {
+                        id: node_ref.clone(),
+                        target_proxy_name,
+                        proxies: closure,
+                    },
+                    node_ref,
+                    node_id: Some(record.node_id.clone()),
+                    name: display_name,
+                    node_revision,
+                    chain_fingerprint,
+                }
+            }
+            RawProbeTarget::Subscription {
+                profile_id,
+                selector,
+            } => {
+                let cached = source_cache.entry(profile_id.as_str().to_owned())
+                    .or_insert_with(|| CachedSourceProxies::load(profiles, &profile_id))
+                    .as_ref().map_err(Clone::clone)?;
+                let target_proxy_name = match cached.by_fp.get(&selector) {
+                    Some(Some(name)) => name.clone(),
+                    Some(None) => return Err(AppError::new(ErrorCode::Conflict,
+                        "Multiple subscription nodes share this fingerprint. Select a node by name.")),
+                    None => selector,
+                };
+                let target_map = cached.indexed.get(&target_proxy_name).ok_or_else(||
+                    AppError::new(ErrorCode::NotFound, format!("subscription node '{target_proxy_name}' not found in profile '{}'",profile_id.as_str()))
+                )?;
+                let content_fp = crate::config::compute_proxy_content_fingerprint(target_map);
+                let unique = cached.by_fp[&content_fp].is_some();
+                let node_ref = crate::config::subscription_ref(profile_id.as_str(), &target_proxy_name, &content_fp, unique);
+                let closure =
+                    extract_chain_with_group_hint(target_map, &cached.indexed, &cached.groups)?;
+                let chain_fingerprint = compute_chain_fingerprint(&closure);
+
+                PreparedProbeTarget {
+                    spec: crate::mihomo::probe::ProbeTargetSpec {
+                        id: node_ref.clone(),
+                        target_proxy_name: target_proxy_name.clone(),
+                        proxies: closure,
+                    },
+                    node_ref,
+                    node_id: None,
+                    name: target_proxy_name.trim().to_owned(),
+                    node_revision: content_fp,
+                    chain_fingerprint,
+                }
+            }
+        })
+}
+
 pub(super) fn prepare_node_probe_batch(
     profiles: &crate::config::FileProfileStore,
     input: &McpNodeProbeIpInput,
@@ -10396,165 +10536,12 @@ pub(super) fn prepare_node_probe_batch(
         _ => None,
     };
 
-    struct CachedSourceProxies {
-        mappings: Vec<serde_yaml::Mapping>,
-        indexed: BTreeMap<String, serde_yaml::Mapping>,
-        groups: std::collections::HashSet<String>,
-    }
-
-    let mut source_cache: BTreeMap<String, CachedSourceProxies> = BTreeMap::new();
-
+    let mut source_cache = BTreeMap::new();
     let mut seen_keys: BTreeSet<(String, String)> = BTreeSet::new();
     let mut prepared_targets = Vec::with_capacity(raw_targets.len());
 
     for raw_target in raw_targets {
-        let prepared = match raw_target {
-            RawProbeTarget::ManualId(node_id) => {
-                let record = profiles.nodes().get(&node_id).ok_or_else(|| {
-                    AppError::new(
-                        ErrorCode::NotFound,
-                        format!("manual node '{node_id}' not found"),
-                    )
-                })?;
-                let node_ref = format!("manual:{}", record.node_id);
-                let node_revision = record.content_fp.clone();
-                let display_name = record.effective_name();
-
-                let (target_proxy_name, closure) = if let Some(compiled) = &context_profile
-                    && let Some(runtime_name) = compiled.registry.node_ids.get(&record.node_id)
-                    && let Some(compiled_proxy) = compiled.proxies.get(runtime_name)
-                {
-                    let closure = extract_chain_with_group_hint(
-                        compiled_proxy,
-                        &compiled.proxies,
-                        &compiled.groups,
-                    )?;
-                    (runtime_name.clone(), closure)
-                } else {
-                    let mut proxy_map = record.proxy_mapping().cloned().ok_or_else(|| {
-                        AppError::new(
-                            ErrorCode::StorageFailed,
-                            format!("manual node '{node_id}' has non-mapping proxy definition"),
-                        )
-                    })?;
-                    proxy_map.insert(
-                        serde_yaml::Value::String("name".to_owned()),
-                        serde_yaml::Value::String(display_name.clone()),
-                    );
-                    let dialer = proxy_map
-                        .get(serde_yaml::Value::String("dialer-proxy".to_owned()))
-                        .and_then(serde_yaml::Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned);
-                    let closure = match (&context_profile, dialer) {
-                        (Some(compiled), Some(_)) => extract_chain_with_group_hint(
-                            &proxy_map,
-                            &compiled.proxies,
-                            &compiled.groups,
-                        )?,
-                        (None, Some(dialer_name)) => {
-                            return Err(AppError::new(
-                                ErrorCode::ValidationFailed,
-                                format!(
-                                    "manual node '{node_id}' specifies dialer-proxy '{dialer_name}'; pass 'profile_id' to resolve its dialer chain"
-                                ),
-                            ));
-                        }
-                        (_, None) => vec![proxy_map],
-                    };
-                    (display_name.clone(), closure)
-                };
-
-                let chain_fingerprint = compute_chain_fingerprint(&closure);
-                PreparedProbeTarget {
-                    spec: crate::mihomo::probe::ProbeTargetSpec {
-                        id: node_ref.clone(),
-                        target_proxy_name,
-                        proxies: closure,
-                    },
-                    node_ref,
-                    node_id: Some(record.node_id.clone()),
-                    name: display_name,
-                    node_revision,
-                    chain_fingerprint,
-                }
-            }
-            RawProbeTarget::Subscription {
-                profile_id,
-                selector,
-            } => {
-                let key = profile_id.as_str().to_owned();
-                if !source_cache.contains_key(&key) {
-                    let (mappings, groups) = profiles.source_proxies_for_probe(&profile_id)?;
-                    let indexed = crate::mihomo::probe::index_proxies_by_name(&mappings)?;
-                    source_cache.insert(
-                        key.clone(),
-                        CachedSourceProxies {
-                            mappings,
-                            indexed,
-                            groups,
-                        },
-                    );
-                }
-                let cached = source_cache.get(&key).expect("cached");
-                let target_map = cached
-                    .mappings
-                    .iter()
-                    .find(|map| crate::config::compute_proxy_content_fingerprint(map) == selector)
-                    .or_else(|| {
-                        cached.mappings.iter().find(|map| {
-                            map.get("name")
-                                .and_then(serde_yaml::Value::as_str)
-                                .map(str::trim)
-                                == Some(selector.as_str())
-                        })
-                    })
-                    .ok_or_else(|| {
-                        AppError::new(
-                            ErrorCode::NotFound,
-                            format!(
-                                "subscription node '{selector}' not found in profile '{}'",
-                                profile_id.as_str()
-                            ),
-                        )
-                    })?;
-
-                let target_proxy_name = target_map
-                    .get(serde_yaml::Value::String("name".to_owned()))
-                    .and_then(serde_yaml::Value::as_str)
-                    .filter(|name| !name.trim().is_empty())
-                    .ok_or_else(|| {
-                        AppError::new(
-                            ErrorCode::ValidationFailed,
-                            format!(
-                                "subscription node '{selector}' in profile '{}' has no valid name",
-                                profile_id.as_str()
-                            ),
-                        )
-                    })?
-                    .to_owned();
-                let content_fp = crate::config::compute_proxy_content_fingerprint(target_map);
-                let node_ref = format!("sub:{}:{content_fp}", profile_id.as_str());
-                let closure =
-                    extract_chain_with_group_hint(target_map, &cached.indexed, &cached.groups)?;
-                let chain_fingerprint = compute_chain_fingerprint(&closure);
-
-                PreparedProbeTarget {
-                    spec: crate::mihomo::probe::ProbeTargetSpec {
-                        id: node_ref.clone(),
-                        target_proxy_name: target_proxy_name.clone(),
-                        proxies: closure,
-                    },
-                    node_ref,
-                    node_id: None,
-                    name: target_proxy_name.trim().to_owned(),
-                    node_revision: content_fp,
-                    chain_fingerprint,
-                }
-            }
-        };
-
+        let prepared = resolve_probe_target(profiles, raw_target, context_profile.as_ref(), &mut source_cache)?;
         let dedup_key = (
             prepared.node_ref.clone(),
             prepared.chain_fingerprint.clone(),
@@ -10658,29 +10645,6 @@ pub(super) struct PreparedNodeDelayBatch {
     pub requested_count: usize,
 }
 
-/// Encapsulated static-subscription proxy resolver for delay testing.
-/// Temporarily addresses by exact proxy `name` (`sub:<profile_id>:<name>`) first
-/// so multiple entries sharing a `content_fp` remain uniquely addressable, with
-/// `content_fp` fallback for compatibility.
-fn resolve_subscription_delay_target<'a>(
-    mappings: &'a [serde_yaml::Mapping],
-    selector: &str,
-) -> Option<&'a serde_yaml::Mapping> {
-    mappings
-        .iter()
-        .find(|map| {
-            map.get("name")
-                .and_then(serde_yaml::Value::as_str)
-                .map(str::trim)
-                == Some(selector)
-        })
-        .or_else(|| {
-            mappings
-                .iter()
-                .find(|map| crate::config::compute_proxy_content_fingerprint(map) == selector)
-        })
-}
-
 /// Validate and partition a node-pool delay test batch into:
 /// - `ephemeral_targets`: manual & static subscription nodes probed via isolated
 ///   [`crate::mihomo::probe::EphemeralProbeCore`] (works even with no active profile);
@@ -10722,7 +10686,7 @@ pub(super) fn prepare_node_delay_batch(
         Vec::with_capacity(node_refs.len());
     for raw in node_refs {
         let trimmed = raw.trim();
-        let parsed = crate::domain::parse_node_delay_ref(trimmed)?;
+        let parsed = crate::domain::parse_node_delay_ref(raw)?;
         if seen_refs.insert(trimmed.to_owned()) {
             parsed_targets.push((trimmed.to_owned(), parsed));
         }
@@ -10737,186 +10701,15 @@ pub(super) fn prepare_node_delay_batch(
         ));
     }
 
-    let needs_manual_context = parsed_targets
-        .iter()
-        .any(|(_, target)| matches!(target, crate::domain::NodeDelayTargetRef::Manual { .. }));
-    let active_compiled = if needs_manual_context {
-        profiles
-            .selected()
-            .map(|active_id| profiles.compiled_proxies_for_probe(active_id))
-    } else {
-        None
-    };
-
-    struct CachedSourceProxies {
-        mappings: Vec<serde_yaml::Mapping>,
-        indexed: BTreeMap<String, serde_yaml::Mapping>,
-        groups: std::collections::HashSet<String>,
-    }
-
-    let mut source_cache: BTreeMap<String, Result<CachedSourceProxies, AppError>> = BTreeMap::new();
+    let mut source_cache = BTreeMap::new();
     let mut ephemeral_targets = Vec::new();
     let mut provider_targets = Vec::new();
     let mut immediate_errors = Vec::new();
 
     for (raw_ref, parsed) in parsed_targets {
-        match parsed {
-            crate::domain::NodeDelayTargetRef::Manual { node_id } => {
-                let Some(record) = profiles.nodes().get(&node_id) else {
-                    immediate_errors.push(crate::domain::NodeDelayCompletedItem {
-                        node_ref: raw_ref,
-                        delay_ms: None,
-                        error: Some(AppError::new(
-                            ErrorCode::NotFound,
-                            format!("manual node '{node_id}' not found"),
-                        )),
-                    });
-                    continue;
-                };
-                let display_name = record.effective_name();
-                let resolved: Result<(String, Vec<serde_yaml::Mapping>), AppError> = (|| {
-                    if let Some(Ok(compiled)) = &active_compiled
-                        && let Some(runtime_name) = compiled.registry.node_ids.get(&record.node_id)
-                        && let Some(compiled_proxy) = compiled.proxies.get(runtime_name)
-                    {
-                        let closure = extract_chain_with_group_hint(
-                            compiled_proxy,
-                            &compiled.proxies,
-                            &compiled.groups,
-                        )?;
-                        return Ok((runtime_name.clone(), closure));
-                    }
-                    let mut proxy_map = record.proxy_mapping().cloned().ok_or_else(|| {
-                        AppError::new(
-                            ErrorCode::StorageFailed,
-                            format!("manual node '{node_id}' has non-mapping proxy definition"),
-                        )
-                    })?;
-                    proxy_map.insert(
-                        serde_yaml::Value::String("name".to_owned()),
-                        serde_yaml::Value::String(display_name.clone()),
-                    );
-                    let dialer = proxy_map
-                        .get(serde_yaml::Value::String("dialer-proxy".to_owned()))
-                        .and_then(serde_yaml::Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned);
-                    let closure = match (&active_compiled, dialer) {
-                        (Some(Ok(compiled)), Some(_)) => extract_chain_with_group_hint(
-                            &proxy_map,
-                            &compiled.proxies,
-                            &compiled.groups,
-                        )?,
-                        (Some(Err(err)), Some(dialer_name)) => {
-                            return Err(AppError::new(
-                                ErrorCode::ValidationFailed,
-                                format!(
-                                    "manual node '{node_id}' specifies dialer-proxy '{dialer_name}', but active profile failed to compile: {}",
-                                    err.message
-                                ),
-                            ));
-                        }
-                        (None, Some(dialer_name)) => {
-                            return Err(AppError::new(
-                                ErrorCode::ValidationFailed,
-                                format!(
-                                    "manual node '{node_id}' specifies dialer-proxy '{dialer_name}'; activate a profile providing that dialer chain to test it"
-                                ),
-                            ));
-                        }
-                        (_, None) => vec![proxy_map],
-                    };
-                    Ok((display_name, closure))
-                })();
-                match resolved {
-                    Ok((target_proxy_name, closure)) => {
-                        ephemeral_targets.push(crate::mihomo::probe::ProbeTargetSpec {
-                            id: raw_ref,
-                            target_proxy_name,
-                            proxies: closure,
-                        });
-                    }
-                    Err(error) => {
-                        immediate_errors.push(crate::domain::NodeDelayCompletedItem {
-                            node_ref: raw_ref,
-                            delay_ms: None,
-                            error: Some(error),
-                        });
-                    }
-                }
-            }
-            crate::domain::NodeDelayTargetRef::Subscription {
-                profile_id,
-                selector,
-            } => {
-                let key = profile_id.as_str().to_owned();
-                if !source_cache.contains_key(&key) {
-                    let loaded =
-                        profiles
-                            .source_proxies_for_probe(&profile_id)
-                            .and_then(|(mappings, groups)| {
-                                let indexed = crate::mihomo::probe::index_proxies_by_name(&mappings)?;
-                                Ok(CachedSourceProxies {
-                                    mappings,
-                                    indexed,
-                                    groups,
-                                })
-                            });
-                    source_cache.insert(key.clone(), loaded);
-                }
-                let resolved: Result<(String, Vec<serde_yaml::Mapping>), AppError> = (|| {
-                    let cached = match source_cache.get(&key).expect("cached") {
-                        Ok(cached) => cached,
-                        Err(error) => return Err(error.clone()),
-                    };
-                    let target_map =
-                        resolve_subscription_delay_target(&cached.mappings, &selector).ok_or_else(
-                            || {
-                                AppError::new(
-                                    ErrorCode::NotFound,
-                                    format!(
-                                        "subscription node '{selector}' not found in profile '{}'",
-                                        profile_id.as_str()
-                                    ),
-                                )
-                            },
-                        )?;
-                    let target_proxy_name = target_map
-                        .get(serde_yaml::Value::String("name".to_owned()))
-                        .and_then(serde_yaml::Value::as_str)
-                        .filter(|name| !name.trim().is_empty())
-                        .ok_or_else(|| {
-                            AppError::new(
-                                ErrorCode::ValidationFailed,
-                                format!(
-                                    "subscription node '{selector}' in profile '{}' has no valid name",
-                                    profile_id.as_str()
-                                ),
-                            )
-                        })?
-                        .to_owned();
-                    let closure =
-                        extract_chain_with_group_hint(target_map, &cached.indexed, &cached.groups)?;
-                    Ok((target_proxy_name, closure))
-                })();
-                match resolved {
-                    Ok((target_proxy_name, closure)) => {
-                        ephemeral_targets.push(crate::mihomo::probe::ProbeTargetSpec {
-                            id: raw_ref,
-                            target_proxy_name,
-                            proxies: closure,
-                        });
-                    }
-                    Err(error) => {
-                        immediate_errors.push(crate::domain::NodeDelayCompletedItem {
-                            node_ref: raw_ref,
-                            delay_ms: None,
-                            error: Some(error),
-                        });
-                    }
-                }
-            }
+        let target = match parsed {
+            crate::domain::NodeDelayTargetRef::Manual { node_id } => RawProbeTarget::ManualId(node_id),
+            crate::domain::NodeDelayTargetRef::Subscription {profile_id,selector} => RawProbeTarget::Subscription {profile_id,selector},
             crate::domain::NodeDelayTargetRef::Provider {
                 profile_id,
                 provider,
@@ -10952,7 +10745,12 @@ pub(super) fn prepare_node_delay_batch(
                     provider,
                     proxy,
                 });
+                continue;
             }
+        };
+        match resolve_probe_target(profiles, target, None, &mut source_cache) {
+            Ok(prepared) => ephemeral_targets.push(crate::mihomo::probe::ProbeTargetSpec { id: raw_ref, ..prepared.spec }),
+            Err(error) => immediate_errors.push(crate::domain::NodeDelayCompletedItem { node_ref: raw_ref, delay_ms: None, error: Some(error) }),
         }
     }
 

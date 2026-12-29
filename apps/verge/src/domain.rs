@@ -1529,6 +1529,11 @@ pub fn format_subscription_delay_ref(profile_id: &str, name: &str) -> String {
     format!("sub:{}:{}", profile_id.trim(), name.trim())
 }
 
+pub(crate) fn provider_node_ref(profile: &ProfileId, provider: &str, name: &str) -> String {
+    let provider = provider.replace('%', "%25").replace(':', "%3A");
+    format!("provider:{}:{provider}:{name}", profile.as_str())
+}
+
 /// Parse a canonical node-pool delay target reference:
 /// - `manual:<node_id>`
 /// - `sub:<profile_id>:<name|content_fp>`
@@ -1607,7 +1612,7 @@ pub fn parse_node_delay_ref(raw: &str) -> Result<NodeDelayTargetRef, AppError> {
         let profile_id = ProfileId::parse(pid_raw.trim())?;
         return Ok(NodeDelayTargetRef::Provider {
             profile_id,
-            provider: provider.to_owned(),
+            provider: provider.replace("%3A", ":").replace("%25", "%"),
             proxy: proxy.to_owned(),
         });
     }

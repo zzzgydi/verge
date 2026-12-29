@@ -189,6 +189,19 @@ pub fn extract_proxy_chain_closure(
         chain.push(ancestor_map);
     }
 
+    for proxy_map in &chain {
+        if let Some(kind) = proxy_map.get("type").and_then(serde_yaml::Value::as_str)
+                && matches!(
+                    kind.trim().to_ascii_lowercase().as_str(),
+                    "direct" | "reject" | "reject-drop"
+                )
+            {
+                return Err(AppError::new(
+                    ErrorCode::ValidationFailed,
+                    format!("cannot probe non-proxy adapter '{}' of type '{kind}'", proxy_name(proxy_map)?),
+                ));
+            }
+    }
     Ok(chain)
 }
 
@@ -330,17 +343,6 @@ fn build_ephemeral_probe_yaml_with(
         let mut local_rename: HashMap<String, String> = HashMap::with_capacity(chain.len());
         for mut proxy_map in chain.into_iter().rev() {
             let orig_name = proxy_name(&proxy_map)?.to_owned();
-            if let Some(kind) = proxy_map.get("type").and_then(serde_yaml::Value::as_str)
-                && matches!(
-                    kind.trim().to_ascii_lowercase().as_str(),
-                    "direct" | "reject" | "reject-drop"
-                )
-            {
-                return Err(AppError::new(
-                    ErrorCode::ValidationFailed,
-                    format!("cannot probe non-proxy adapter '{orig_name}' of type '{kind}'"),
-                ));
-            }
             if let Some(orig_dialer) = proxy_dialer_name(&proxy_map)?.map(str::to_owned) {
                 let resolved_dialer = local_rename.get(&orig_dialer).cloned().ok_or_else(|| {
                     AppError::new(

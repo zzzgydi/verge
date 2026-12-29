@@ -9533,8 +9533,13 @@ rules:
         .unwrap();
     assert!(backend.profiles.selected().is_none());
 
-    let sub_a_ref = crate::domain::format_subscription_delay_ref(profile_id.as_str(), "Dup-A");
-    let sub_b_ref = crate::domain::format_subscription_delay_ref(profile_id.as_str(), "Dup-B");
+    let rows = backend.profiles.subscription_nodes(Some(&profile_id)).unwrap();
+    let a = rows.iter().find(|node| node.name == "Dup-A").unwrap();
+    let b = rows.iter().find(|node| node.name == "Dup-B").unwrap();
+    assert_eq!(a.content_fp, b.content_fp);
+    assert_ne!(a.node_ref, b.node_ref);
+    let sub_a_ref = a.node_ref.clone();
+    let sub_b_ref = b.node_ref.clone();
     let sub_group_ref =
         crate::domain::format_subscription_delay_ref(profile_id.as_str(), "Group-Chain");
     let provider_ref = format!("provider:{}:hk-prov:HK:01", profile_id.as_str());

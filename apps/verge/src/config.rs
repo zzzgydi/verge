@@ -1150,6 +1150,11 @@ pub struct DetailedNodeReference {
     pub step_enabled: bool,
 }
 
+pub(crate) fn subscription_ref(profile: &str, name: &str, fingerprint: &str, unique: bool) -> String {
+    let selector = if unique { fingerprint } else { name };
+    format!("sub:{profile}:{selector}")
+}
+
 /// Static proxy node parsed from a profile's `source.yaml` (`proxies[]`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubscriptionNodeEntry {
@@ -1677,6 +1682,8 @@ impl FileProfileStore {
             let Some(proxies) = root.get("proxies").and_then(serde_yaml::Value::as_sequence) else {
                 continue;
             };
+            let start = entries.len();
+            let mut counts = BTreeMap::new();
             for item in proxies {
                 let Some(map) = item.as_mapping() else {
                     continue;
@@ -1697,19 +1704,23 @@ impl FileProfileStore {
                     .unwrap_or_else(|| "unknown".to_owned());
                 let content_fp = nodes::compute_proxy_content_fingerprint(map);
                 let endpoint_fp = nodes::compute_endpoint_fingerprint(map);
-                let node_ref = format!("sub:{}:{content_fp}", profile.id.as_str());
-                let hidden = self.nodes.is_ref_hidden(&node_ref);
+                *counts.entry(content_fp.clone()).or_insert(0usize) += 1;
                 entries.push(SubscriptionNodeEntry {
-                    node_ref,
+                    node_ref: String::new(),
                     profile_id: profile.id.as_str().to_owned(),
                     profile_name: profile.name.clone(),
                     name: name.to_owned(),
                     protocol,
                     content_fp,
                     endpoint_fp,
-                    hidden,
+                    hidden: false,
                     proxy: item.clone(),
                 });
+            }
+            for entry in &mut entries[start..] {
+                // A shared endpoint can be routed via several distinct dialers.
+                entry.node_ref = subscription_ref(&entry.profile_id, &entry.name, &entry.content_fp, counts[&entry.content_fp] == 1);
+                entry.hidden = self.nodes.is_ref_hidden(&entry.node_ref);
             }
         }
         Ok(entries)
