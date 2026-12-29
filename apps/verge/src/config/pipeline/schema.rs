@@ -1,16 +1,208 @@
 //! JSON Schema Draft 2020-12 generator for `pipeline.yaml` v1.
 //!
-//! Used to emit `pipeline.schema.json` for editor IntelliSense (VS Code YAML
-//! language server) and MCP tool input schema validation.
+//! Used to emit `pipeline.schema.json` in `profiles/` and each profile
+//! subdirectory for editor IntelliSense (VS Code YAML language server), and to
+//! provide `schemars::JsonSchema` implementations reused by MCP tool inputs.
 
-use serde_json::{Value, json};
+use std::{
+    borrow::Cow,
+    fs,
+    sync::LazyLock,
+    path::{Path, PathBuf},
+};
+
+use schemars::{JsonSchema, Schema, SchemaGenerator};
+use serde_json::{Map, Value, json};
+
+use crate::domain::{AppError, ErrorCode};
 
 use super::{
     PIPELINE_GROUP_NAME_LIMIT, PIPELINE_JS_CODE_LIMIT, PIPELINE_JS_FILE_PATH_LIMIT,
     PIPELINE_NODE_ID_LIMIT, PIPELINE_OVERRIDE_EXPR_LIMIT, PIPELINE_PROXY_URI_LIMIT,
     PIPELINE_RAW_YAML_LIMIT, PIPELINE_SCHEMA_VERSION, PIPELINE_STEP_ID_LIMIT, PIPELINE_STEP_LIMIT,
-    PIPELINE_STEP_NAME_LIMIT,
+    PIPELINE_STEP_NAME_LIMIT, PipelineConfig, PipelineStep,
 };
+
+/// Filename written alongside `global-pipeline.yaml` (`profiles/pipeline.schema.json`)
+/// and each profile's `pipeline.yaml` (`profiles/<id>/pipeline.schema.json`).
+pub const PIPELINE_SCHEMA_FILENAME: &str = "pipeline.schema.json";
+
+/// Render [`pipeline_json_schema`] as pretty-printed JSON with a trailing newline.
+pub fn pipeline_json_schema_pretty() -> String {
+    let mut rendered = serde_json::to_string_pretty(&pipeline_json_schema())
+        .expect("pipeline JSON schema serialization cannot fail");
+    rendered.push('\n');
+    rendered
+}
+
+/// Ensure `<dir>/pipeline.schema.json` exists and matches the current
+/// `pipeline.yaml` v1 Draft 2020-12 JSON Schema.
+///
+/// Writes atomically only when missing, stale, or not a regular file (such as a
+/// symlink), so repeated `open()` calls perform zero unnecessary writes.
+pub fn ensure_pipeline_schema_file(dir: &Path) -> Result<PathBuf, AppError> {
+    let path = dir.join(PIPELINE_SCHEMA_FILENAME);
+    static SCHEMA: LazyLock<String> = LazyLock::new(pipeline_json_schema_pretty);
+    let bytes = SCHEMA.as_bytes();
+    let up_to_date = fs::symlink_metadata(&path)
+        .ok()
+        .is_some_and(|meta| meta.file_type().is_file())
+        && fs::read(&path).is_ok_and(|existing| existing == bytes);
+    if up_to_date {
+        return Ok(path);
+    }
+    crate::config::atomic_write_private(&path, bytes).map_err(|error| {
+        AppError::new(
+            ErrorCode::StorageFailed,
+            format!(
+                "failed to write pipeline schema '{}': {error}",
+                path.display()
+            ),
+        )
+    })?;
+    Ok(path)
+}
+
+impl JsonSchema for PipelineStep {
+    fn schema_name() -> Cow<'static, str> {
+        "pipelineStep".into()
+    }
+
+    fn schema_id() -> Cow<'static, str> {
+        concat!(module_path!(), "::PipelineStep").into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let Value::Object(mut defs) = defs_schema() else {
+            unreachable!("pipeline $defs schema must be an object");
+        };
+        if generator.settings().inline_subschemas {
+            let mut step_schema = defs
+                .get("pipelineStep")
+                .cloned()
+                .expect("pipelineStep definition must exist");
+            inline_local_refs(&mut step_schema, &defs);
+            return Schema::try_from(step_schema)
+                .expect("inlined pipelineStep schema must be an object");
+        }
+
+        let ref_prefix = generator_ref_prefix(generator);
+        let mut step_schema = defs
+            .remove("pipelineStep")
+            .expect("pipelineStep definition must exist");
+        for (name, mut def_val) in defs {
+            rewrite_ref_prefix(&mut def_val, &ref_prefix);
+            generator.definitions_mut().entry(name).or_insert(def_val);
+        }
+        rewrite_ref_prefix(&mut step_schema, &ref_prefix);
+        Schema::try_from(step_schema).expect("pipelineStep schema must be an object")
+    }
+}
+
+impl JsonSchema for PipelineConfig {
+    fn schema_name() -> Cow<'static, str> {
+        "PipelineConfig".into()
+    }
+
+    fn schema_id() -> Cow<'static, str> {
+        concat!(module_path!(), "::PipelineConfig").into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let step_schema = generator.subschema_for::<PipelineStep>();
+        let value = json!({
+            "title": "Verge Pipeline Configuration (v1)",
+            "description": "Structured kebab-case Clash/Mihomo compilation pipeline for Verge v0.2.0.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["version", "steps"],
+            "properties": {
+                "version": {
+                    "type": "integer",
+                    "const": PIPELINE_SCHEMA_VERSION,
+                    "description": "Pipeline schema version (must be 1)."
+                },
+                "steps": {
+                    "type": "array",
+                    "maxItems": PIPELINE_STEP_LIMIT,
+                    "description": "Ordered list of deterministic transformation steps.",
+                    "items": step_schema
+                }
+            }
+        });
+        Schema::try_from(value).expect("PipelineConfig schema must be an object")
+    }
+}
+
+fn generator_ref_prefix(generator: &SchemaGenerator) -> String {
+    let path = generator.settings().definitions_path.as_ref();
+    let path = path.strip_prefix('#').unwrap_or(path);
+    let path = path.strip_suffix('/').unwrap_or(path);
+    if path.starts_with('/') {
+        format!("#{path}/")
+    } else {
+        format!("#/{path}/")
+    }
+}
+
+fn rewrite_ref_prefix(value: &mut Value, ref_prefix: &str) {
+    if ref_prefix == "#/$defs/" {
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::String(reference)) = map.get_mut("$ref")
+                && let Some(def_name) = reference.strip_prefix("#/$defs/")
+            {
+                *reference = format!("{ref_prefix}{def_name}");
+            }
+            for child in map.values_mut() {
+                rewrite_ref_prefix(child, ref_prefix);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                rewrite_ref_prefix(item, ref_prefix);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn inline_local_refs(value: &mut Value, defs: &Map<String, Value>) {
+    if let Value::Object(map) = value
+        && let Some(reference) = map.get("$ref").and_then(Value::as_str)
+        && let Some(def_name) = reference.strip_prefix("#/$defs/")
+        && let Some(target) = defs.get(def_name)
+    {
+        let mut resolved = target.clone();
+        inline_local_refs(&mut resolved, defs);
+        if let Value::Object(mut resolved_map) = resolved {
+            for (k, v) in map.iter() {
+                if k != "$ref" {
+                    let mut sibling = v.clone();
+                    inline_local_refs(&mut sibling, defs);
+                    resolved_map.insert(k.clone(), sibling);
+                }
+            }
+            *value = Value::Object(resolved_map);
+            return;
+        }
+    }
+    match value {
+        Value::Object(map) => {
+            for child in map.values_mut() {
+                inline_local_refs(child, defs);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                inline_local_refs(item, defs);
+            }
+        }
+        _ => {}
+    }
+}
 
 /// Build the JSON Schema Draft 2020-12 document describing `pipeline.yaml` v1
 /// (`version: 1`, `steps[]`, and all 9 orthogonal `kebab-case` operations).
@@ -386,7 +578,7 @@ fn js_with_schema() -> Value {
                 "type": "string",
                 "minLength": 1,
                 "maxLength": PIPELINE_JS_FILE_PATH_LIMIT,
-                "description": "Safe relative path under the profiles directory (no '..' or absolute prefix)."
+                "description": "Safe relative path under the pipeline scripts root (`profiles/` for global pipeline, `profiles/<profile_id>/` for profile pipeline; no '..' or absolute prefix)."
             }
         }
     })

@@ -290,7 +290,8 @@ struct PipelineUpsertStepArgs {
     scope: String,
     /// Target profile ID when scope is "profile" (defaults to the active profile if omitted; must be omitted when scope is "global").
     profile_id: Option<String>,
-    /// Structured pipeline.yaml v1 step object (`{ id, name, enabled, [on-missing], op, with }`) using kebab-case ops (`proxy-node`, `chain-provider`, `upsert-group`, `filter-group`, `prepend-rules`, `append-rules`, `remove-rules`, `raw-yaml`; agents cannot mutate `js` steps).
+    /// Structured pipeline.yaml v1 step object (`{ id, name, enabled, [on-missing], op, with }`) using kebab-case ops (`proxy-node`, `chain-provider`, `upsert-group`, `filter-group`, `prepend-rules`, `append-rules`, `remove-rules`, `raw-yaml`, `js` with `code` or existing scoped `file`).
+    #[schemars(with = "crate::config::pipeline::PipelineStep")]
     step: Value,
     /// Optional 0-based target index to insert or move the step to.
     position: Option<usize>,
@@ -334,6 +335,7 @@ struct PipelinePreviewArgs {
     /// Candidate `pipeline.yaml` v1 document (mutually exclusive with `steps`).
     pipeline_yaml: Option<String>,
     /// Candidate ordered array of `pipeline.yaml` v1 step objects (mutually exclusive with `pipeline_yaml`).
+    #[schemars(with = "Option<Vec<crate::config::pipeline::PipelineStep>>")]
     steps: Option<Vec<Value>>,
 }
 
@@ -925,21 +927,21 @@ fn build_tools() -> Vec<Tool> {
         .annotate(read_annotations("Get Pipeline Config", false)),
         Tool::new(
             "verge_pipeline_upsert_step",
-            "Insert or update a single structured `pipeline.yaml` v1 step by `id` with optional `expected_revision` CAS guard. Enforces the 12-key `AGENT_ALLOWED_PIPELINE_KEYS` allowlist (excluding `global-client-fingerprint`), protects `verge-pinned-routes` op/uniqueness and protected network keys, blocks `js` step mutation, validates with `mihomo -t`, reloads core if active, and records an UndoRing v2 snapshot.",
+            "Insert or update a single structured `pipeline.yaml` v1 step by `id` (all 9 ops including `js` with inline `code` or existing scoped `file`) with optional `expected_revision` CAS guard. Enforces the 12-key `AGENT_ALLOWED_PIPELINE_KEYS` allowlist (excluding `global-client-fingerprint`), protects `verge-pinned-routes` op/uniqueness and protected network/control-plane keys, validates `js` steps in the Boa 0.22 sandbox within existing scripts-root path scoping (`profiles/` for global, `profiles/<id>/` for profile; no arbitrary file writes), restores unchanged `[REDACTED JS: ...]` placeholders on toggle/rename, validates with `mihomo -t`, reloads core if active, and records an UndoRing v2 snapshot.",
             schema_for_type::<PipelineUpsertStepArgs>(),
         )
         .with_output_schema::<McpPipelineMutationOutput>()
         .annotate(write_annotations("Upsert Pipeline Step", false, true, false)),
         Tool::new(
             "verge_pipeline_remove_step",
-            "Remove a `pipeline.yaml` v1 step by `step_id` with optional `expected_revision` CAS guard. Blocks removing user-authored `js` or restricted `raw-yaml` steps, validates with `mihomo -t`, reloads core if active, and records an UndoRing v2 snapshot.",
+            "Remove a `pipeline.yaml` v1 step by `step_id` (including `js` steps) with optional `expected_revision` CAS guard. Blocks removing restricted `raw-yaml` or restricted inline `proxy-node` steps, validates with `mihomo -t`, reloads core if active, and records an UndoRing v2 snapshot.",
             schema_for_type::<PipelineRemoveStepArgs>(),
         )
         .with_output_schema::<McpPipelineMutationOutput>()
         .annotate(write_annotations("Remove Pipeline Step", false, true, false)),
         Tool::new(
             "verge_pipeline_reorder",
-            "Reorder all steps in the global or per-profile `pipeline.yaml` v1 by exact step ID permutation with optional `expected_revision` CAS guard. Validates with `mihomo -t`, reloads core if active, and records an UndoRing v2 snapshot.",
+            "Reorder all steps in the global or per-profile `pipeline.yaml` v1 (including `js` steps) by exact step ID permutation with optional `expected_revision` CAS guard. Validates with `mihomo -t`, reloads core if active, and records an UndoRing v2 snapshot.",
             schema_for_type::<PipelineReorderArgs>(),
         )
         .with_output_schema::<McpPipelineMutationOutput>()
@@ -1350,7 +1352,7 @@ impl ServerHandler for VergeMcpHandler {
             .with_instructions(
                 "Verge local proxy diagnostics and configuration MCP server. Follow these operating rules:\n\
 1. Always inspect first (`verge_status`, `verge_profiles`, `verge_get_profile_detail`, `verge_get_global_layers`, `verge_get_system_proxy`, `verge_get_automation`, `verge_get_app_settings`) to check redacted configuration and runtime state. When troubleshooting unavailable TUN mode, check `verge_status.helper_status` first. Before editing DNS overrides, read the existing persisted `dns_yaml` via `verge_get_global_layers`.\n\
-2. Choose the right editing layer: edit `local` profiles directly via `verge_update_profile_yaml` (keep `[REDACTED]` / `[REDACTED_URL]` on existing nodes/providers/keys so Verge auto-preserves their real credentials on disk, and supply real credentials only for newly added or renamed nodes/providers); for `remote` subscriptions prefer `verge_set_profile_script` so subscription refreshes never overwrite user changes; for independent residential/landing nodes use the Node Pool (`verge_nodes_list`, `verge_node_upsert`, `verge_node_set_hidden`, `verge_node_delete`, `verge_node_probe_ip`); for reproducible recipe-based profiles use `verge_compose_profile` (preview with `dry_run: true` first; never emits a `dns:` key and deep-copies fixed/dynamic nodes); for structured 9-op transforms (`proxy-node`, `chain-provider`, `upsert-group`, `filter-group`, `prepend-rules`, `append-rules`, `remove-rules`, `raw-yaml`) use `verge_pipeline_get`, `verge_pipeline_preview`, `verge_pipeline_upsert_step`, `verge_pipeline_remove_step`, `verge_pipeline_reorder` (prefer `expected_revision` CAS), `verge_add_rule`, `verge_merge_apply`, or `verge_set_global_script`.\n\
+2. Choose the right editing layer: edit `local` profiles directly via `verge_update_profile_yaml` (keep `[REDACTED]` / `[REDACTED_URL]` on existing nodes/providers/keys so Verge auto-preserves their real credentials on disk, and supply real credentials only for newly added or renamed nodes/providers); for `remote` subscriptions prefer `verge_set_profile_script` so subscription refreshes never overwrite user changes; for independent residential/landing nodes use the Node Pool (`verge_nodes_list`, `verge_node_upsert`, `verge_node_set_hidden`, `verge_node_delete`, `verge_node_probe_ip`); for reproducible recipe-based profiles use `verge_compose_profile` (preview with `dry_run: true` first; never emits a `dns:` key and deep-copies fixed/dynamic nodes); for structured 9-op transforms (`proxy-node`, `chain-provider`, `upsert-group`, `filter-group`, `prepend-rules`, `append-rules`, `remove-rules`, `raw-yaml`, `js` with `code` or existing scoped `file`) use `verge_pipeline_get`, `verge_pipeline_preview`, `verge_pipeline_upsert_step`, `verge_pipeline_remove_step`, `verge_pipeline_reorder` (prefer `expected_revision` CAS; keep `[REDACTED JS: ...]` intact on unchanged inline JS when toggling/renaming), `verge_add_rule`, `verge_merge_apply`, or `verge_set_global_script`.\n\
 3. Prefer incremental, non-destructive tools when adjusting lists: for system proxy bypass edits, call `verge_get_system_proxy` then `verge_update_system_proxy` with `add_bypass`/`remove_bypass` so existing user entries are never accidentally cleared; for Wi-Fi network scenes and smart failover, use `verge_get_automation` + `verge_update_automation` (`upsert_scene` / `delete_scene_id`) and `verge_revert_failover`.\n\
 4. Always validate JS transforms with `verge_preview_script` (Boa sandbox + `mihomo -t` + redacted diff) before calling `verge_set_profile_script` or `verge_set_global_script`.\n\
 5. For destructive or connectivity-affecting changes (`verge_delete_profile`, high-impact `verge_update_network_settings`, high-impact `verge_update_system_proxy`, high-impact `verge_update_tailscale_settings`, `verge_update_geodata`, or remote YAML overwrite), call first without `confirmed: true` / `allow_remote_overwrite: true` to inspect the structured impact preview (`needs_confirmation: true`), explain the exact changes and potential disconnect or irreversibility risk to the user in chat, and only re-call with `confirmed: true` / `allow_remote_overwrite: true` after explicit user approval.\n\
@@ -2936,4 +2938,82 @@ fn normalize_pipeline_scope(
         ));
     }
     Ok((scope, profile_id))
+}
+
+#[cfg(test)]
+mod pipeline_schema_tests {
+    use super::*;
+
+    fn collect_refs(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(reference) = map.get("$ref").and_then(Value::as_str) {
+                    out.push(reference.to_owned());
+                }
+                for child in map.values() {
+                    collect_refs(child, out);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    collect_refs(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn assert_all_local_refs_resolve(schema: &Value) {
+        let defs = schema
+            .get("$defs")
+            .and_then(Value::as_object)
+            .expect("schema must contain $defs");
+        let mut refs = Vec::new();
+        collect_refs(schema, &mut refs);
+        assert!(!refs.is_empty(), "expected typed $ref entries in schema");
+        for reference in refs {
+            let target = reference
+                .strip_prefix("#/$defs/")
+                .unwrap_or_else(|| panic!("unexpected non-local $ref '{reference}'"));
+            assert!(
+                defs.contains_key(target),
+                "dangling $ref '{reference}' not found in $defs"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_pipeline_tool_input_schemas_reuse_typed_pipeline_step_and_resolve_all_refs() {
+        let upsert_schema = Value::Object((*schema_for_type::<PipelineUpsertStepArgs>()).clone());
+        assert_all_local_refs_resolve(&upsert_schema);
+        assert_eq!(
+            upsert_schema["properties"]["step"]["$ref"].as_str(),
+            Some("#/$defs/pipelineStep")
+        );
+        let upsert_required = upsert_schema["required"].as_array().unwrap();
+        assert!(upsert_required.iter().any(|v| v.as_str() == Some("step")));
+        let upsert_defs = upsert_schema["$defs"].as_object().unwrap();
+        assert_eq!(
+            upsert_defs["pipelineStep"]["oneOf"].as_array().unwrap().len(),
+            9
+        );
+        assert_eq!(
+            upsert_defs["jsStep"]["properties"]["op"]["const"].as_str(),
+            Some("js")
+        );
+        assert!(upsert_defs["jsWith"]["properties"].get("code").is_some());
+        assert!(upsert_defs["jsWith"]["properties"].get("file").is_some());
+
+        let preview_schema = Value::Object((*schema_for_type::<PipelinePreviewArgs>()).clone());
+        assert_all_local_refs_resolve(&preview_schema);
+        assert_eq!(
+            preview_schema["properties"]["steps"]["items"]["$ref"].as_str(),
+            Some("#/$defs/pipelineStep")
+        );
+        let preview_required = preview_schema["required"].as_array().unwrap();
+        assert!(
+            !preview_required.iter().any(|v| v.as_str() == Some("steps")),
+            "PipelinePreviewArgs::steps must remain optional"
+        );
+    }
 }

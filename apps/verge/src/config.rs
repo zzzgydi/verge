@@ -1230,6 +1230,7 @@ impl FileProfileStore {
         } else {
             Manifest::default()
         };
+        pipeline::ensure_pipeline_schema_file(&paths.profiles_dir())?;
         let global_pipeline_path = paths.global_pipeline_file();
         let (merge_draft, merge_raw) = if global_pipeline_path.exists() {
             let raw = fs::read_to_string(&global_pipeline_path).map_err(storage_error)?;
@@ -1255,6 +1256,10 @@ impl FileProfileStore {
         let mut profile_merge_drafts = BTreeMap::new();
         let mut profile_merge_raws = BTreeMap::new();
         for profile in &manifest.profiles {
+            let profile_dir = paths.profile_dir(profile.id.as_str());
+            if profile_dir.is_dir() {
+                pipeline::ensure_pipeline_schema_file(&profile_dir)?;
+            }
             let pipeline_file = paths.profile_pipeline_file(profile.id.as_str());
             if pipeline_file.exists() {
                 let content = fs::read_to_string(&pipeline_file).map_err(storage_error)?;
@@ -3041,6 +3046,7 @@ impl FileProfileStore {
         let profile_dir = paths.profile_dir(profile.id.as_str());
         DataPaths::ensure_private_dir(&profile_dir).map_err(storage_error)?;
 
+        pipeline::ensure_pipeline_schema_file(&profile_dir)?;
         let snapshot_path = self.snapshot_path(&profile.id);
         match fs::remove_file(snapshot_path) {
             Ok(()) => {}

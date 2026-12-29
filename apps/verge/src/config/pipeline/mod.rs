@@ -34,7 +34,10 @@ pub use redact::{
     restore_and_validate_pipeline_for_agent, restore_pipeline_placeholders,
     validate_agent_pipeline_update,
 };
-pub use schema::pipeline_json_schema;
+pub use schema::{
+    PIPELINE_SCHEMA_FILENAME, ensure_pipeline_schema_file, pipeline_json_schema,
+    pipeline_json_schema_pretty,
+};
 
 pub const PIPELINE_SCHEMA_VERSION: u32 = 1;
 pub const PIPELINE_STEP_LIMIT: usize = 64;

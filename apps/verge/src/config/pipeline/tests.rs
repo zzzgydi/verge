@@ -831,7 +831,7 @@ fn pinned_routes_upsert_remove_and_reserved_step_crud_guards() {
 }
 
 #[test]
-fn agent_security_guard_enforces_12_key_allowlist_and_blocks_global_client_fingerprint_and_js() {
+fn agent_security_guard_enforces_12_key_allowlist_blocks_global_client_fingerprint_and_allows_js() {
     assert_eq!(AGENT_ALLOWED_PIPELINE_KEYS.len(), 12);
     assert!(!AGENT_ALLOWED_PIPELINE_KEYS.contains(&"global-client-fingerprint"));
     assert_eq!(RESERVED_PIPELINE_KEYS.len(), 5);
@@ -929,7 +929,8 @@ steps:
         );
     }
 
-    // Untrusted Agent cannot add `op: js`, but untouched user `op: js` is preserved.
+    // Agent can add, modify, toggle, and preserve `op: js` steps (runtime Boa sandbox
+    // and control-plane/network key invariants are enforced during compile validation).
     let user_with_js = parse_pipeline_yaml(
         r#"
 version: 1
@@ -943,17 +944,17 @@ steps:
 "#,
     )
     .unwrap();
-    assert_eq!(
-        validate_agent_pipeline_update(&current, &user_with_js)
-            .unwrap_err()
-            .code,
-        ErrorCode::PermissionDenied
-    );
+    assert!(validate_agent_pipeline_update(&current, &user_with_js).is_ok());
 
     let mut agent_adds_rule_keeping_js = user_with_js.clone();
     upsert_pinned_rule_in_pipeline(&mut agent_adds_rule_keeping_js, "DOMAIN,ok.example,DIRECT")
         .unwrap();
     assert!(validate_agent_pipeline_update(&user_with_js, &agent_adds_rule_keeping_js).is_ok());
+
+    let mut agent_toggles_js = user_with_js.clone();
+    agent_toggles_js.steps[0].enabled = false;
+    assert!(validate_agent_pipeline_update(&user_with_js, &agent_toggles_js).is_ok());
+    assert!(validate_agent_pipeline_update(&user_with_js, &PipelineConfig::default()).is_ok());
 
     // Placeholder restoration restores credentials by step ID + proxy name and fails closed on mismatch.
     let current_with_secret = PipelineConfig {
@@ -1399,7 +1400,7 @@ fn redacted_proxy_credential_restoration_is_bound_to_destination_and_rejects_dup
 }
 
 #[test]
-fn validate_agent_pipeline_update_refuses_reordering_restricted_raw_yaml_or_js_steps() {
+fn validate_agent_pipeline_update_refuses_reordering_restricted_raw_yaml_but_allows_js_reorder() {
     let step_rule = PipelineStep {
         id: "stp-rule".into(),
         name: "Allowlisted rule".into(),
@@ -1448,7 +1449,7 @@ fn validate_agent_pipeline_update_refuses_reordering_restricted_raw_yaml_or_js_s
         ],
     };
 
-    // Swapping restricted raw-yaml and js steps must be rejected.
+    // Swapping across a restricted raw-yaml step (shifting its index) must be rejected.
     let swap_protected = PipelineConfig {
         version: 1,
         steps: vec![
@@ -1465,7 +1466,7 @@ fn validate_agent_pipeline_update_refuses_reordering_restricted_raw_yaml_or_js_s
         ErrorCode::PermissionDenied
     );
 
-    // Moving an ordinary step across a protected step must be rejected.
+    // Moving an ordinary step across a restricted raw-yaml step must be rejected.
     let cross_protected = PipelineConfig {
         version: 1,
         steps: vec![
@@ -1482,7 +1483,7 @@ fn validate_agent_pipeline_update_refuses_reordering_restricted_raw_yaml_or_js_s
         ErrorCode::PermissionDenied
     );
 
-    // Inserting a new step before a protected step (shifting its index) must be rejected.
+    // Inserting a new step before a restricted raw-yaml step (shifting its index) must be rejected.
     let insert_before_protected = PipelineConfig {
         version: 1,
         steps: vec![
@@ -1507,6 +1508,18 @@ fn validate_agent_pipeline_update_refuses_reordering_restricted_raw_yaml_or_js_s
             .code,
         ErrorCode::PermissionDenied
     );
+
+    // Reordering `op: js` relative to allowlisted steps after restricted raw-yaml succeeds.
+    let reorder_js_after_protected = PipelineConfig {
+        version: 1,
+        steps: vec![
+            step_rule.clone(),
+            step_restricted.clone(),
+            step_tail.clone(),
+            step_js.clone(),
+        ],
+    };
+    assert!(validate_agent_pipeline_update(&current, &reorder_js_after_protected).is_ok());
 
     // Appending an allowlisted step after all protected steps preserves exact order and succeeds.
     let append_after_protected = PipelineConfig {
@@ -3172,4 +3185,221 @@ proxy-groups:
     )
     .unwrap();
     assert!(validate_proxy_graph_acyclic(&excluded_backtick).is_ok());
+}
+
+#[test]
+fn ensure_pipeline_schema_file_writes_atomically_is_idempotent_and_replaces_stale_or_symlink() {
+    let base = std::env::temp_dir().join(format!(
+        "verge-pipeline-schema-file-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&base).unwrap();
+
+    let path = ensure_pipeline_schema_file(&base).unwrap();
+    assert_eq!(path, base.join(PIPELINE_SCHEMA_FILENAME));
+    let expected = pipeline_json_schema_pretty();
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(written, expected);
+    let parsed: serde_json::Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(parsed, pipeline_json_schema());
+
+    // Calling again when already up to date succeeds without altering contents.
+    let path_again = ensure_pipeline_schema_file(&base).unwrap();
+    assert_eq!(path_again, path);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+
+    // Stale file is overwritten with fresh schema.
+    std::fs::write(&path, "{}\n").unwrap();
+    ensure_pipeline_schema_file(&base).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+
+    #[cfg(unix)]
+    {
+        let decoy = base.join("decoy.json");
+        std::fs::write(&decoy, "do-not-overwrite").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&decoy, &path).unwrap();
+        ensure_pipeline_schema_file(&base).unwrap();
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        assert_eq!(std::fs::read_to_string(&decoy).unwrap(), "do-not-overwrite");
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn schemars_pipeline_step_and_config_handle_refs_and_inline_subschemas() {
+    fn collect_refs(value: &serde_json::Value, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                if let Some(reference) = map.get("$ref").and_then(serde_json::Value::as_str) {
+                    out.push(reference.to_owned());
+                }
+                for child in map.values() {
+                    collect_refs(child, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    collect_refs(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 1) Draft 2020-12 ($defs)
+    let draft2020_val = serde_json::to_value(
+        schemars::generate::SchemaSettings::draft2020_12()
+            .into_generator()
+            .into_root_schema_for::<PipelineConfig>(),
+    )
+    .unwrap();
+    let defs2020 = draft2020_val["$defs"].as_object().unwrap();
+    let mut refs2020 = Vec::new();
+    collect_refs(&draft2020_val, &mut refs2020);
+    assert!(!refs2020.is_empty());
+    for reference in refs2020 {
+        let key = reference.strip_prefix("#/$defs/").unwrap();
+        assert!(defs2020.contains_key(key), "missing $defs entry '{key}'");
+    }
+    assert_eq!(
+        draft2020_val["properties"]["steps"]["items"]["$ref"].as_str(),
+        Some("#/$defs/pipelineStep")
+    );
+
+    // 2) Draft 07 (definitions)
+    let draft07_val = serde_json::to_value(
+        schemars::generate::SchemaSettings::draft07()
+            .into_generator()
+            .into_root_schema_for::<PipelineStep>(),
+    )
+    .unwrap();
+    let defs07 = draft07_val["definitions"].as_object().unwrap();
+    let mut refs07 = Vec::new();
+    collect_refs(&draft07_val, &mut refs07);
+    assert!(!refs07.is_empty());
+    for reference in refs07 {
+        let key = reference.strip_prefix("#/definitions/").unwrap();
+        assert!(defs07.contains_key(key), "missing definitions entry '{key}'");
+    }
+
+    // 3) inline_subschemas = true (no remaining $ref)
+    let mut inline_settings = schemars::generate::SchemaSettings::draft2020_12();
+    inline_settings.inline_subschemas = true;
+    let inlined_val = serde_json::to_value(
+        inline_settings
+            .into_generator()
+            .into_root_schema_for::<PipelineStep>(),
+    )
+    .unwrap();
+    let mut refs_inlined = Vec::new();
+    collect_refs(&inlined_val, &mut refs_inlined);
+    assert!(
+        refs_inlined.is_empty(),
+        "inline_subschemas=true must not leave $ref entries: {refs_inlined:?}"
+    );
+    assert_eq!(inlined_val["oneOf"].as_array().unwrap().len(), 9);
+}
+
+#[test]
+fn js_placeholder_roundtrip_restores_code_and_rejects_mismatched_or_fabricated_placeholders() {
+    let real_code = "function main(config) {\n  return config;\n}";
+    let current = PipelineConfig {
+        version: 1,
+        steps: vec![PipelineStep {
+            id: "stp-js".into(),
+            name: "Transform".into(),
+            enabled: true,
+            on_missing: OnMissing::Error,
+            op: PipelineOp::Js(JsOp {
+                code: Some(real_code.into()),
+                file: None,
+            }),
+        }],
+    };
+
+    // 1) Round-trip toggle/rename keeping exact redacted placeholder restores real code.
+    let mut roundtrip = redact_pipeline_config_for_mcp(&current);
+    roundtrip.steps[0].enabled = false;
+    roundtrip.steps[0].name = "Transform (disabled)".into();
+    let PipelineOp::Js(ref js_redacted) = roundtrip.steps[0].op else {
+        panic!("expected js op");
+    };
+    assert!(
+        js_redacted
+            .code
+            .as_deref()
+            .unwrap()
+            .starts_with("[REDACTED JS:")
+    );
+    restore_and_validate_pipeline_for_agent(&current, &mut roundtrip).unwrap();
+    let PipelineOp::Js(ref js_restored) = roundtrip.steps[0].op else {
+        panic!("expected js op");
+    };
+    assert_eq!(js_restored.code.as_deref(), Some(real_code));
+
+    // 2) Mismatched placeholder (wrong line/byte counts or wrong step ID) fails closed.
+    let mut wrong_placeholder = current.clone();
+    wrong_placeholder.steps[0].op = PipelineOp::Js(JsOp {
+        code: Some("[REDACTED JS: 99 lines, 999 bytes]".into()),
+        file: None,
+    });
+    assert_eq!(
+        restore_and_validate_pipeline_for_agent(&current, &mut wrong_placeholder)
+            .unwrap_err()
+            .code,
+        ErrorCode::ValidationFailed
+    );
+
+    let mut new_step_with_placeholder = PipelineConfig {
+        version: 1,
+        steps: vec![PipelineStep {
+            id: "stp-other-js".into(),
+            name: "Fabricated".into(),
+            enabled: true,
+            on_missing: OnMissing::Error,
+            op: PipelineOp::Js(JsOp {
+                code: Some(format!(
+                    "[REDACTED JS: {} lines, {} bytes]",
+                    real_code.lines().count(),
+                    real_code.len()
+                )),
+                file: None,
+            }),
+        }],
+    };
+    assert_eq!(
+        restore_and_validate_pipeline_for_agent(&current, &mut new_step_with_placeholder)
+            .unwrap_err()
+            .code,
+        ErrorCode::ValidationFailed
+    );
+
+    // 3) Placeholder inside `file` also fails closed.
+    let mut redacted_file = PipelineConfig {
+        version: 1,
+        steps: vec![PipelineStep {
+            id: "stp-js-file".into(),
+            name: "Bad File".into(),
+            enabled: true,
+            on_missing: OnMissing::Error,
+            op: PipelineOp::Js(JsOp {
+                code: None,
+                file: Some("[REDACTED]".into()),
+            }),
+        }],
+    };
+    assert_eq!(
+        restore_and_validate_pipeline_for_agent(&current, &mut redacted_file)
+            .unwrap_err()
+            .code,
+        ErrorCode::ValidationFailed
+    );
 }

@@ -113,9 +113,11 @@ pub fn raw_yaml_effective_target_key(key: &str) -> &str {
 
 /// Enforce untrusted Agent security policy on a `pipeline.yaml` update:
 ///
-/// 1. `next` must pass full schema and reserved-key validation.
-/// 2. Untrusted Agents cannot add, modify, toggle, or remove `op: js` steps
-///    (existing user-authored `op: js` steps must remain unchanged).
+/// 1. `next` must pass full schema, path-scoping, and reserved-key validation
+///    (including `op: js` `code` XOR `file`, 256 KiB limit, and safe relative path).
+/// 2. Agents may add, modify, toggle, remove, and reorder `op: js` steps (`code` / `file`);
+///    runtime execution remains gated by Boa 0.22 sandboxing, existing scripts-root path
+///    scoping, and effective control-plane/network key invariants.
 /// 3. In `op: raw-yaml` steps, Agents may only add, modify, toggle, or remove
 ///    keys whose effective target is in `AGENT_ALLOWED_PIPELINE_KEYS` (12 keys;
 ///    `global-client-fingerprint`, network/DNS/TUN/listener/controller keys are rejected).
@@ -125,23 +127,6 @@ pub fn validate_agent_pipeline_update(
     next: &PipelineConfig,
 ) -> Result<(), AppError> {
     next.validate()?;
-
-    let current_js: Vec<&PipelineStep> = current
-        .steps
-        .iter()
-        .filter(|step| matches!(step.op, PipelineOp::Js(_)))
-        .collect();
-    let next_js: Vec<&PipelineStep> = next
-        .steps
-        .iter()
-        .filter(|step| matches!(step.op, PipelineOp::Js(_)))
-        .collect();
-    if current_js != next_js {
-        return Err(AppError::new(
-            ErrorCode::PermissionDenied,
-            "agent pipeline writes are not permitted to add, modify, toggle, or remove 'js' steps",
-        ));
-    }
 
     let current_restricted = collect_restricted_raw_yaml_entries(current)?;
     let next_restricted = collect_restricted_raw_yaml_entries(next)?;
@@ -170,8 +155,8 @@ pub fn validate_agent_pipeline_update(
         return Err(AppError::new(ErrorCode::PermissionDenied, detail));
     }
 
-    // Preserve exact step index and relative step ordering around every protected
-    // step (`op: js`, `op: raw-yaml` touching non-allowlisted keys, or `op: proxy-node`
+    // Preserve exact step index and relative step ordering around every restricted
+    // step (`op: raw-yaml` touching non-allowlisted keys, or `op: proxy-node`
     // inline steps carrying user-authored restricted keys) so an Agent cannot alter
     // restricted-step execution semantics by reordering steps.
     let current_protected =
@@ -181,7 +166,7 @@ pub fn validate_agent_pipeline_update(
     if current_protected != next_protected {
         return Err(AppError::new(
             ErrorCode::PermissionDenied,
-            "agent pipeline writes are not permitted to reorder or shift restricted raw-yaml or 'js' steps",
+            "agent pipeline writes are not permitted to reorder or shift restricted raw-yaml or inline proxy-node steps",
         ));
     }
     if !current_protected.is_empty() {
@@ -448,6 +433,50 @@ pub fn restore_pipeline_placeholders(
                     ));
                 }
             }
+            PipelineOp::Js(js_op) => {
+                if let Some(cand_code) = &mut js_op.code {
+                    let orig_code = match orig_step {
+                        Some(PipelineStep {
+                            op:
+                                PipelineOp::Js(JsOp {
+                                    code: Some(existing),
+                                    ..
+                                }),
+                            ..
+                        }) => Some(existing),
+                        _ => None,
+                    };
+                    if orig_code.is_some_and(|existing| cand_code == existing) {
+                        continue;
+                    }
+                    if let Some(existing) = orig_code
+                        && cand_code.trim() == redact_js_code_placeholder(existing)
+                    {
+                        *cand_code = existing.clone();
+                        continue;
+                    }
+                    if contains_redacted_js_or_secret_placeholder(cand_code) {
+                        return Err(AppError::new(
+                            ErrorCode::ValidationFailed,
+                            format!(
+                                "js step '{}' contains an unresolved redaction placeholder in 'code'; keep the exact redacted placeholder unchanged to preserve existing source, or supply real JavaScript source",
+                                step.id
+                            ),
+                        ));
+                    }
+                }
+                if let Some(cand_file) = &js_op.file
+                    && contains_redacted_js_or_secret_placeholder(cand_file)
+                {
+                    return Err(AppError::new(
+                        ErrorCode::ValidationFailed,
+                        format!(
+                            "js step '{}' contains an unresolved redaction placeholder in 'file'",
+                            step.id
+                        ),
+                    ));
+                }
+            }
             _ => {}
         }
     }
@@ -512,11 +541,16 @@ fn redact_raw_yaml_strip_comments(raw: &str) -> String {
     serde_yaml::to_string(&redacted).unwrap_or_else(|_| "[REDACTED: raw-yaml]".to_owned())
 }
 
+fn redact_js_code_placeholder(source: &str) -> String {
+    let lines = source.lines().count();
+    format!("[REDACTED JS: {lines} lines, {} bytes]", source.len())
+}
+
 fn redact_js_op_for_mcp(op: &JsOp) -> JsOp {
-    let code = op.code.as_ref().map(|source| {
-        let lines = source.lines().count();
-        format!("[REDACTED JS: {lines} lines, {} bytes]", source.len())
-    });
+    let code = op
+        .code
+        .as_ref()
+        .map(|source| redact_js_code_placeholder(source));
     JsOp {
         code,
         file: op.file.clone(),
@@ -1147,8 +1181,7 @@ fn collect_protected_step_positions<'a>(
         .iter()
         .enumerate()
         .filter_map(|(idx, step)| {
-            let is_protected = matches!(step.op, PipelineOp::Js(_))
-                || restricted_raw.contains_key(&step.id)
+            let is_protected = restricted_raw.contains_key(&step.id)
                 || restricted_inline.contains_key(&step.id);
             is_protected.then_some((idx, step.id.as_str()))
         })
@@ -1220,6 +1253,10 @@ fn is_redacted_placeholder_str(text: &str) -> bool {
         || text.contains("[REDACTED_URL]")
         || text.contains("[REDACTED_SECRET]")
         || text.contains("[REDACTED TAILSCALE CREDENTIAL]")
+}
+
+fn contains_redacted_js_or_secret_placeholder(text: &str) -> bool {
+    is_redacted_placeholder_str(text) || text.contains("[REDACTED JS:")
 }
 
 fn is_redacted_placeholder_value(value: &serde_yaml::Value) -> bool {
