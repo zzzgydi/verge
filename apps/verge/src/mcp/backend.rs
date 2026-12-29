@@ -452,6 +452,40 @@ pub struct McpNodeReference {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpIpFamilyObservation {
+    pub ip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub city: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_type: Option<String>,
+    pub probed_at: i64,
+    pub provider_id: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpNodeTelemetrySummary {
+    pub chain_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv4: Option<McpIpFamilyObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6: Option<McpIpFamilyObservation>,
+    pub probed_at: i64,
+    /// True when the cached observation was probed against a different `content_fp`
+    /// than the node's current revision (for example after rotating credentials).
+    pub revision_stale: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct McpNodePoolEntry {
     /// Node source origin: `"manual"`, `"subscription"`, or `"provider"`.
     pub origin: String,
@@ -486,6 +520,10 @@ pub struct McpNodePoolEntry {
     pub proxy: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delay_ms: Option<u32>,
+    /// Permanent cached exit IP/ASN telemetry from `profiles/node-telemetry.json`, if probed.
+    /// Never populated for read-only `provider` nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<McpNodeTelemetrySummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<McpNodeReference>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -556,6 +594,45 @@ pub struct McpNodeDeleteOutput {
     pub impact_warning: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub undo_snapshot_id: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct McpNodeProbeIpInput {
+    pub node_ids: Option<Vec<String>>,
+    pub node_refs: Option<Vec<String>>,
+    pub profile_id: Option<String>,
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpNodeProbeResultItem {
+    pub node_ref: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    pub name: String,
+    pub node_revision: String,
+    pub chain_fingerprint: String,
+    pub provider_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv4: Option<McpIpFamilyObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6: Option<McpIpFamilyObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv4_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6_error: Option<String>,
+    pub probed_at: i64,
+    pub telemetry_saved: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpNodeProbeIpOutput {
+    pub probed_count: usize,
+    pub succeeded_count: usize,
+    pub timeout_secs: u64,
+    pub provider: String,
+    pub results: Vec<McpNodeProbeResultItem>,
     pub summary: String,
 }
 
@@ -1657,6 +1734,11 @@ pub trait McpBackend: Send + Sync + 'static {
         expected_revision: Option<u64>,
         confirmed: bool,
     ) -> BoxFutureResult<McpNodeDeleteOutput>;
+    fn node_probe_ip(
+        &self,
+        auth: AuthContext,
+        input: McpNodeProbeIpInput,
+    ) -> BoxFutureResult<McpNodeProbeIpOutput>;
     fn get_profile_detail(
         &self,
         profile_id: Option<String>,

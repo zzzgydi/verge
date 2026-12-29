@@ -1359,6 +1359,7 @@ impl MainView {
             city_path_input,
             org_path_input,
             asn_path_input,
+            ip_type_path: current.mapping.ip_type_path.clone(),
             error: None,
         });
         let observation = std::rc::Rc::new(cx.observe(&draft, |_, _, cx| cx.notify()));
@@ -2336,14 +2337,9 @@ fn render_ip_outbound_section(
         .into_any_element()
 }
 
-fn format_interface_label(
-    wifi_ssid: Option<&str>,
-    interface_name: Option<&str>,
-) -> Option<String> {
+fn format_interface_label(wifi_ssid: Option<&str>, interface_name: Option<&str>) -> Option<String> {
     match (
-        wifi_ssid
-            .map(str::trim)
-            .filter(|value| !value.is_empty()),
+        wifi_ssid.map(str::trim).filter(|value| !value.is_empty()),
         interface_name
             .map(str::trim)
             .filter(|value| !value.is_empty()),
@@ -2441,9 +2437,9 @@ fn render_local_network_card(
         .as_ref()
         .map(|iface| iface.name.clone())
         .filter(|name| !name.is_empty());
-    let iface_badge = active_iface.as_ref().and_then(|iface| {
-        format_interface_label(iface.wifi_ssid.as_deref(), Some(&iface.name))
-    });
+    let iface_badge = active_iface
+        .as_ref()
+        .and_then(|iface| format_interface_label(iface.wifi_ssid.as_deref(), Some(&iface.name)));
 
     let right_control: Option<AnyElement> = if interfaces.len() > 1 {
         let badge_text = iface_badge
@@ -2936,6 +2932,7 @@ struct CustomIpProviderDraft {
     city_path_input: Entity<InputState>,
     org_path_input: Entity<InputState>,
     asn_path_input: Entity<InputState>,
+    ip_type_path: Option<String>,
     error: Option<String>,
 }
 
@@ -2955,6 +2952,7 @@ impl CustomIpProviderDraft {
                     city_path: self.city_path_input.read(cx).value().trim().to_owned(),
                     org_path: self.org_path_input.read(cx).value().trim().to_owned(),
                     asn_path: self.asn_path_input.read(cx).value().trim().to_owned(),
+                    ip_type_path: self.ip_type_path.clone(),
                 },
             },
         }
@@ -4913,9 +4911,7 @@ mod tests {
         let filter_group = cx
             .debug_bounds("test-site-filter-group")
             .expect("site filter segmented control group must mount");
-        assert!(
-            (filter_group.size.height - px(metrics::TOOLBAR_CONTROL_HEIGHT)).abs() < px(0.5)
-        );
+        assert!((filter_group.size.height - px(metrics::TOOLBAR_CONTROL_HEIGHT)).abs() < px(0.5));
 
         // 4-column site grid alignment: row 0 (4 cards) and row 1 (4 cards) form a full 2x4 grid.
         let grid = cx.debug_bounds("test-sites-grid").unwrap();
@@ -5490,7 +5486,8 @@ mod tests {
             "left vertical accent bar must be removed from Local Network header"
         );
         assert!(
-            cx.debug_bounds("test-local-network-iface-selector").is_none(),
+            cx.debug_bounds("test-local-network-iface-selector")
+                .is_none(),
             "single interface must not render dropdown selector"
         );
 
@@ -5571,7 +5568,8 @@ mod tests {
         cx.run_until_parked();
 
         assert!(
-            cx.debug_bounds("test-local-network-iface-selector").is_some(),
+            cx.debug_bounds("test-local-network-iface-selector")
+                .is_some(),
             "multi-NIC snapshot must mount interface dropdown selector"
         );
         let copy_v4_en1 = cx.debug_bounds("test-local-net-copy-v4").unwrap();
@@ -5585,8 +5583,14 @@ mod tests {
         });
 
         // Auto preset label must not include "(默认)" / "(Default)".
-        assert_eq!(ip_provider_preset_label(IpProviderKind::Auto, Lang::ZhCn), "自动");
-        assert_eq!(ip_provider_preset_label(IpProviderKind::Auto, Lang::En), "Auto");
+        assert_eq!(
+            ip_provider_preset_label(IpProviderKind::Auto, Lang::ZhCn),
+            "自动"
+        );
+        assert_eq!(
+            ip_provider_preset_label(IpProviderKind::Auto, Lang::En),
+            "Auto"
+        );
 
         cx.update(|_, cx| {
             view.update(cx, |v, cx| {

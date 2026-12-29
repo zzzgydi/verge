@@ -75,7 +75,14 @@ pub(super) enum TunPollAction {
     LaunchRecoveryAttempt,
 }
 
-type AttemptResult = Result<(crate::platform::TunLease, NetworkSettings, Option<RuntimeBaseline>), AppError>;
+type AttemptResult = Result<
+    (
+        crate::platform::TunLease,
+        NetworkSettings,
+        Option<RuntimeBaseline>,
+    ),
+    AppError,
+>;
 
 pub(super) struct TunRecoveryCompletion {
     pub generation: u64,
@@ -312,10 +319,7 @@ pub(super) fn deferred_while_in_flight(event: &DaemonEvent) -> bool {
 
 fn check_cancelled(cancel: &AtomicBool) -> Result<(), AppError> {
     if cancel.load(Ordering::SeqCst) {
-        Err(AppError::new(
-            ErrorCode::Conflict,
-            "TUN recovery cancelled",
-        ))
+        Err(AppError::new(ErrorCode::Conflict, "TUN recovery cancelled"))
     } else {
         Ok(())
     }
@@ -330,7 +334,9 @@ fn run_tun_recovery_attempt(
     lang: crate::i18n::Lang,
     cancel: Arc<AtomicBool>,
 ) -> (Engine, AttemptResult) {
-    let TunSessionContext { settings, baseline, .. } = session;
+    let TunSessionContext {
+        settings, baseline, ..
+    } = session;
     let result = (|| {
         check_cancelled(&cancel)?;
         match helper_status_for_config(&config) {
@@ -356,12 +362,7 @@ fn run_tun_recovery_attempt(
         let probe_device = if cfg!(windows) { "Verge" } else { "utun0" };
         profiles.set_tun_device(Some((probe_device.into(), settings.ipv6_enabled)));
         let candidate = profiles.yaml(&selected).and_then(|yaml| {
-            profiles.prepare_runtime_candidate(
-                &selected,
-                &yaml,
-                config.controller,
-                &config.secret,
-            )
+            profiles.prepare_runtime_candidate(&selected, &yaml, config.controller, &config.secret)
         });
         profiles.set_tun_device(None);
         let candidate = candidate.map_err(|error| localize_tun_config_error(lang, error))?;
@@ -740,7 +741,9 @@ impl Backend {
                 .logs()
                 .into_iter()
                 .rev()
-                .find(|line| !line.message.trim().is_empty() && !line.message.contains("level=info"))
+                .find(|line| {
+                    !line.message.trim().is_empty() && !line.message.contains("level=info")
+                })
                 .map(|line| line.message);
         }
         let helper_note = match helper {
@@ -774,10 +777,7 @@ impl Backend {
             .or_else(|| self.tun_session.as_ref().map(|ctx| ctx.device.clone()))
             .unwrap_or_else(|| if cfg!(windows) { "Verge" } else { "utun0" }.into());
         let mut context = self.tun_session.clone().unwrap_or_else(|| {
-            let ipv6_enabled = self
-                .profiles
-                .network_override_ref()
-                .is_some_and(|n| n.ipv6);
+            let ipv6_enabled = self.profiles.network_override_ref().is_some_and(|n| n.ipv6);
             TunSessionContext {
                 settings: NetworkSettings {
                     tun_enabled: true,
@@ -921,7 +921,10 @@ impl Backend {
             let engine = self.build_engine(&retry_profile);
             let message = match &engine {
                 Ok(_) => format!("Cannot start TUN recovery worker: {error}"),
-                Err(cause) => format!("Cannot start TUN recovery worker: {error}. {}", cause.message),
+                Err(cause) => format!(
+                    "Cannot start TUN recovery worker: {error}. {}",
+                    cause.message
+                ),
             };
             let _ = events.send(DaemonEvent::TunRecoveryAttemptDone(Box::new(
                 TunRecoveryCompletion {
@@ -953,7 +956,8 @@ impl Backend {
             }
             false
         });
-        let stale = interrupted || self.quit_requested
+        let stale = interrupted
+            || self.quit_requested
             || self.restart_requested
             || self
                 .tun_recovery
@@ -1059,7 +1063,9 @@ impl Backend {
         }
 
         // Fall back to standard non-TUN core (no Kill Switch; traffic may go direct).
-        let fallback_error = self.restore_non_tun_core(active.context.baseline.clone()).err();
+        let fallback_error = self
+            .restore_non_tun_core(active.context.baseline.clone())
+            .err();
         let redacted_fallback_error = fallback_error
             .as_ref()
             .map(|err| sanitize_single_line(&self.redact_tun_text(&err.message)));
@@ -1215,13 +1221,14 @@ impl Backend {
         let alert = alert.clone();
         std::thread::spawn(move || {
             if let Err(error) = notify_tun_failure(
-                |title, body| {
-                    crate::platform::MacNotifier::new(ProcessRunner).notify(title, body)
-                },
+                |title, body| crate::platform::MacNotifier::new(ProcessRunner).notify(title, body),
                 &language,
                 &alert,
             ) {
-                eprintln!("[verge] TUN recovery failure notification: {}", error.message);
+                eprintln!(
+                    "[verge] TUN recovery failure notification: {}",
+                    error.message
+                );
             }
         });
     }
@@ -1621,10 +1628,7 @@ mod tests {
         fn tun_fd_lease_supported(&self) -> bool {
             true
         }
-        fn descriptor(
-            &self,
-            _: &str,
-        ) -> Result<std::os::fd::OwnedFd, verge_helper::HelperFailure> {
+        fn descriptor(&self, _: &str) -> Result<std::os::fd::OwnedFd, verge_helper::HelperFailure> {
             use std::os::fd::AsFd as _;
             Ok(self.fd.as_fd().try_clone_to_owned().unwrap())
         }
@@ -1747,15 +1751,15 @@ mod tests {
     #[cfg(unix)]
     fn tun_quiet_recovery_follows_1_3_5_second_nonblocking_backoff_and_succeeds_quietly() {
         let (mut backend, dir) = super::super::tests::test_backend("tun-backoff-succeed");
-        backend.config.helper_socket =
-            super::super::tests::temp_socket_dir().join(format!(
-                "verge-tun-backoff-ok-{}.sock",
-                std::process::id()
-            ));
+        backend.config.helper_socket = super::super::tests::temp_socket_dir()
+            .join(format!("verge-tun-backoff-ok-{}.sock", std::process::id()));
         backend.tun_lease = Some(prepare_disconnected_lease(&backend.config.helper_socket));
 
         let t0 = Instant::now();
-        assert_eq!(backend.poll_at(t0).unwrap(), TunPollAction::RecoveryScheduled);
+        assert_eq!(
+            backend.poll_at(t0).unwrap(),
+            TunPollAction::RecoveryScheduled
+        );
         assert!(backend.tun_lease.is_none(), "broken lease must be released");
         assert!(
             backend.tun_failure_alert.is_none(),
@@ -1901,10 +1905,8 @@ mod tests {
         // 2. ManagedCoreExited (helper is Ready, lease connected, but supervisor is Stopped/not Running)
         {
             let (mut backend, dir) = super::super::tests::test_backend("tun-reason-core");
-            backend.config.helper_socket = super::super::tests::temp_socket_dir().join(format!(
-                "verge-tun-reason-core-{}.sock",
-                std::process::id()
-            ));
+            backend.config.helper_socket = super::super::tests::temp_socket_dir()
+                .join(format!("verge-tun-reason-core-{}.sock", std::process::id()));
             // 2 calls for prepare_active_lease (capabilities + lease) + 2 calls for helper_status (status + capabilities)
             let (_calls, worker) = bind_fake_helper(&backend.config.helper_socket, 4);
             backend.tun_lease = Some(prepare_active_lease(&backend.config.helper_socket));
@@ -1925,10 +1927,8 @@ mod tests {
         // 3. StateVerificationFailed (lease connected, supervisor Running, controller reports tun.enable=false)
         {
             let (mut backend, dir) = super::super::tests::test_backend("tun-reason-verify");
-            let short_dir = super::super::tests::temp_socket_dir().join(format!(
-                "verge-tun-v-{}",
-                std::process::id()
-            ));
+            let short_dir = super::super::tests::temp_socket_dir()
+                .join(format!("verge-tun-v-{}", std::process::id()));
             let _ = fs::remove_dir_all(&short_dir);
             fs::create_dir_all(&short_dir).unwrap();
             backend.config.data_dir = short_dir.clone();
@@ -1941,8 +1941,11 @@ mod tests {
 
             // Create a running sleep child via CoreSupervisor and a mock Unix controller returning tun.enable=false.
             let script = dir.join("sleep-core.sh");
-            fs::write(&script, "#!/bin/sh\ntrap 'exit 0' TERM\nwhile true; do sleep 1; done\n")
-                .unwrap();
+            fs::write(
+                &script,
+                "#!/bin/sh\ntrap 'exit 0' TERM\nwhile true; do sleep 1; done\n",
+            )
+            .unwrap();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
@@ -2036,11 +2039,8 @@ mod tests {
     fn tun_recovery_exhaustion_redacts_secrets_and_notifies_bilingually() {
         let (mut backend, dir) = super::super::tests::test_backend("tun-exhaust-redact");
         backend.config.secret = "ctrl-top-secret-xyz".into();
-        backend.config.helper_socket =
-            super::super::tests::temp_socket_dir().join(format!(
-                "verge-tun-exhaust-{}.sock",
-                std::process::id()
-            ));
+        backend.config.helper_socket = super::super::tests::temp_socket_dir()
+            .join(format!("verge-tun-exhaust-{}.sock", std::process::id()));
 
         let remote_url = "https://sub.example.invalid/feed?token=sub-secret-999";
         let pid = ProfileId::parse("remote-sub").unwrap();
@@ -2077,7 +2077,10 @@ mod tests {
         backend.log_app("error", leaky_error.clone());
 
         let t0 = Instant::now();
-        assert_eq!(backend.poll_at(t0).unwrap(), TunPollAction::RecoveryScheduled);
+        assert_eq!(
+            backend.poll_at(t0).unwrap(),
+            TunPollAction::RecoveryScheduled
+        );
 
         // Exhaust all 3 attempts: 1s, 3s, 5s.
         let mut cursor = t0;
@@ -2139,18 +2142,34 @@ mod tests {
 
         // Verify thorough redaction in diagnostics and alert fields.
         for field in [&alert.initial_detail, &alert.last_error, &alert.diagnostics] {
-            assert!(!field.contains("ctrl-top-secret-xyz"), "leaked controller secret: {field}");
-            assert!(!field.contains("ext-ctrl-secret-777"), "leaked ext secret: {field}");
-            assert!(!field.contains("sub-secret-999"), "leaked sub token: {field}");
+            assert!(
+                !field.contains("ctrl-top-secret-xyz"),
+                "leaked controller secret: {field}"
+            );
+            assert!(
+                !field.contains("ext-ctrl-secret-777"),
+                "leaked ext secret: {field}"
+            );
+            assert!(
+                !field.contains("sub-secret-999"),
+                "leaked sub token: {field}"
+            );
             assert!(!field.contains(remote_url), "leaked remote URL: {field}");
-            assert!(!field.contains("bearer-leak-555"), "leaked bearer token: {field}");
+            assert!(
+                !field.contains("bearer-leak-555"),
+                "leaked bearer token: {field}"
+            );
             assert!(!field.contains(&data_dir_str), "leaked data_dir: {field}");
             if !home.is_empty() && home != "/" {
                 assert!(!field.contains(&home), "leaked HOME path: {field}");
             }
         }
         assert!(alert.diagnostics.contains("reason: helper_disconnected"));
-        assert!(alert.diagnostics.contains("recovery_attempts: 3 (backoff_seconds: 1, 3, 5)"));
+        assert!(
+            alert
+                .diagnostics
+                .contains("recovery_attempts: 3 (backoff_seconds: 1, 3, 5)")
+        );
         assert!(alert.diagnostics.contains("no Kill Switch"));
         assert!(alert.diagnostics.contains("suggested_action_en:"));
         assert!(alert.diagnostics.contains("suggested_action_zh:"));
@@ -2173,9 +2192,18 @@ mod tests {
             )
             .unwrap();
             let (_title, body) = captured.unwrap();
-            assert!(body.contains(expected_reason), "missing reason in {lang}: {body}");
-            assert!(body.contains(expected_direct), "missing direct warning in {lang}: {body}");
-            assert!(body.contains('3'), "missing attempt count in {lang}: {body}");
+            assert!(
+                body.contains(expected_reason),
+                "missing reason in {lang}: {body}"
+            );
+            assert!(
+                body.contains(expected_direct),
+                "missing direct warning in {lang}: {body}"
+            );
+            assert!(
+                body.contains('3'),
+                "missing attempt count in {lang}: {body}"
+            );
         }
 
         // Dismissing clears the persistent alert in Backend and InitialSnapshot.
@@ -2198,7 +2226,10 @@ mod tests {
             ));
             backend.tun_lease = Some(prepare_disconnected_lease(&backend.config.helper_socket));
             let t0 = Instant::now();
-            assert_eq!(backend.poll_at(t0).unwrap(), TunPollAction::RecoveryScheduled);
+            assert_eq!(
+                backend.poll_at(t0).unwrap(),
+                TunPollAction::RecoveryScheduled
+            );
             assert!(backend.tun_recovery_active());
 
             backend.stop_tun_for_helper_uninstall().unwrap();
@@ -2214,13 +2245,14 @@ mod tests {
         // 2. QuitApplication during scheduled backoff cancels recovery and poll never launches.
         {
             let (mut backend, dir) = super::super::tests::test_backend("tun-cancel-quit");
-            backend.config.helper_socket = super::super::tests::temp_socket_dir().join(format!(
-                "verge-tun-cancel-quit-{}.sock",
-                std::process::id()
-            ));
+            backend.config.helper_socket = super::super::tests::temp_socket_dir()
+                .join(format!("verge-tun-cancel-quit-{}.sock", std::process::id()));
             backend.tun_lease = Some(prepare_disconnected_lease(&backend.config.helper_socket));
             let t0 = Instant::now();
-            assert_eq!(backend.poll_at(t0).unwrap(), TunPollAction::RecoveryScheduled);
+            assert_eq!(
+                backend.poll_at(t0).unwrap(),
+                TunPollAction::RecoveryScheduled
+            );
 
             backend
                 .execute_profile(AppCommand::QuitApplication)
@@ -2244,7 +2276,10 @@ mod tests {
             ));
             backend.tun_lease = Some(prepare_disconnected_lease(&backend.config.helper_socket));
             let t0 = Instant::now();
-            assert_eq!(backend.poll_at(t0).unwrap(), TunPollAction::RecoveryScheduled);
+            assert_eq!(
+                backend.poll_at(t0).unwrap(),
+                TunPollAction::RecoveryScheduled
+            );
             assert_eq!(
                 backend.poll_at(t0 + Duration::from_secs(1)).unwrap(),
                 TunPollAction::LaunchRecoveryAttempt
@@ -2292,20 +2327,30 @@ mod tests {
     fn interrupt_keeps_engine_handoff_pending_until_the_worker_returns() {
         let (mut backend, dir) = super::super::tests::test_backend("tun-handoff");
         let now = Instant::now();
-        backend.begin_tun_recovery(TunFailureReason::HelperDisconnected, "disconnected".into(), now);
+        backend.begin_tun_recovery(
+            TunFailureReason::HelperDisconnected,
+            "disconnected".into(),
+            now,
+        );
         let (generation, attempt_index, cancel) = simulate_in_flight_attempt(&mut backend);
         backend.interrupt_tun_attempt();
         assert!(cancel.load(Ordering::SeqCst));
         assert!(backend.tun_recovery_in_flight());
-        let outcome = backend.finish_tun_recovery_attempt(TunRecoveryCompletion {
-            generation,
-            attempt_index,
-            engine: None,
-            result: Err(check_cancelled(&cancel).unwrap_err()),
-        }, now);
+        let outcome = backend.finish_tun_recovery_attempt(
+            TunRecoveryCompletion {
+                generation,
+                attempt_index,
+                engine: None,
+                result: Err(check_cancelled(&cancel).unwrap_err()),
+            },
+            now,
+        );
         assert!(matches!(outcome, TunRecoveryOutcome::None));
         assert!(!backend.tun_recovery_in_flight());
-        assert_eq!(backend.poll_at(now + Duration::from_secs(60)).unwrap(), TunPollAction::None);
+        assert_eq!(
+            backend.poll_at(now + Duration::from_secs(60)).unwrap(),
+            TunPollAction::None
+        );
         assert!(backend.tun_failure_alert.is_none());
         backend.cancel_tun_recovery();
         let _ = fs::remove_dir_all(dir);
@@ -2403,7 +2448,9 @@ mod tests {
         let mut final_alert = None;
         for (idx, delay) in TUN_RECOVERY_BACKOFFS.iter().enumerate() {
             assert_eq!(
-                backend.poll_at(cursor + *delay - Duration::from_millis(1)).unwrap(),
+                backend
+                    .poll_at(cursor + *delay - Duration::from_millis(1))
+                    .unwrap(),
                 TunPollAction::None
             );
             cursor += *delay;
@@ -2420,7 +2467,10 @@ mod tests {
                     engine: None,
                     result: Err(AppError::new(
                         ErrorCode::CoreUnavailable,
-                        format!("attempt {} failed: Authorization: Bearer tok-789\nline2", idx + 1),
+                        format!(
+                            "attempt {} failed: Authorization: Bearer tok-789\nline2",
+                            idx + 1
+                        ),
                     )),
                 },
                 cursor,

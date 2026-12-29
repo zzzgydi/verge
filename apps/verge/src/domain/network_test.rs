@@ -122,6 +122,8 @@ pub struct CustomIpFieldMapping {
     pub city_path: String,
     pub org_path: String,
     pub asn_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_type_path: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -729,6 +731,13 @@ pub fn normalize_ip_provider_settings(
     let city_path = validate_optional_dot_path(&settings.custom.mapping.city_path, "city_path")?;
     let org_path = validate_optional_dot_path(&settings.custom.mapping.org_path, "org_path")?;
     let asn_path = validate_optional_dot_path(&settings.custom.mapping.asn_path, "asn_path")?;
+    let ip_type_path = match settings.custom.mapping.ip_type_path.as_deref() {
+        Some(raw) => {
+            let cleaned = validate_optional_dot_path(raw, "ip_type_path")?;
+            (!cleaned.is_empty()).then_some(cleaned)
+        }
+        None => None,
+    };
 
     Ok(IpProviderSettings {
         active: settings.active,
@@ -744,6 +753,7 @@ pub fn normalize_ip_provider_settings(
                 city_path,
                 org_path,
                 asn_path,
+                ip_type_path,
             },
         },
     })
@@ -1633,6 +1643,7 @@ mod tests {
                     city_path: " data.city ".into(),
                     org_path: " data.org ".into(),
                     asn_path: " data.asn ".into(),
+                    ip_type_path: Some(" data.company.type ".into()),
                 },
             },
         };
@@ -1641,6 +1652,62 @@ mod tests {
         assert_eq!(normalized.custom.ipv4_url, "https://api.example.com/v4");
         assert_eq!(normalized.custom.ipv6_url, "https://api.example.com/v6");
         assert_eq!(normalized.custom.mapping.ip_path, "data.ip");
+        assert_eq!(
+            normalized.custom.mapping.ip_type_path.as_deref(),
+            Some("data.company.type")
+        );
+
+        let blank_ip_type_path = IpProviderSettings {
+            active: IpProviderKind::Custom,
+            custom: CustomIpProviderConfig {
+                ipv4_url: "https://api.example.com/v4".into(),
+                format: CustomIpResponseFormat::Json,
+                mapping: CustomIpFieldMapping {
+                    ip_path: "ip".into(),
+                    ip_type_path: Some("   ".into()),
+                    ..CustomIpFieldMapping::default()
+                },
+                ..CustomIpProviderConfig::default()
+            },
+        };
+        assert_eq!(
+            normalize_ip_provider_settings(&blank_ip_type_path)
+                .unwrap()
+                .custom
+                .mapping
+                .ip_type_path,
+            None
+        );
+
+        let bad_ip_type_path = IpProviderSettings {
+            active: IpProviderKind::Custom,
+            custom: CustomIpProviderConfig {
+                ipv4_url: "https://api.example.com/v4".into(),
+                format: CustomIpResponseFormat::Json,
+                mapping: CustomIpFieldMapping {
+                    ip_path: "ip".into(),
+                    ip_type_path: Some("data..type".into()),
+                    ..CustomIpFieldMapping::default()
+                },
+                ..CustomIpProviderConfig::default()
+            },
+        };
+        assert!(validate_ip_provider_settings(&bad_ip_type_path).is_err());
+
+        let oversized_ip_type_path = IpProviderSettings {
+            active: IpProviderKind::Custom,
+            custom: CustomIpProviderConfig {
+                ipv4_url: "https://api.example.com/v4".into(),
+                format: CustomIpResponseFormat::Json,
+                mapping: CustomIpFieldMapping {
+                    ip_path: "ip".into(),
+                    ip_type_path: Some("a".repeat(MAX_IP_PROVIDER_PATH_CHARS + 1)),
+                    ..CustomIpFieldMapping::default()
+                },
+                ..CustomIpProviderConfig::default()
+            },
+        };
+        assert!(validate_ip_provider_settings(&oversized_ip_type_path).is_err());
     }
 
     #[test]
@@ -1731,6 +1798,7 @@ mod tests {
             city_path: "data.city".into(),
             org_path: "data.org".into(),
             asn_path: "data.asn".into(),
+            ip_type_path: None,
         };
         let parsed =
             parse_custom_ip_response(json_body, CustomIpResponseFormat::Json, &mapping).unwrap();
@@ -1748,6 +1816,7 @@ mod tests {
             city_path: "city".into(),
             org_path: "org".into(),
             asn_path: String::new(),
+            ip_type_path: None,
         };
         let parsed_ipinfo =
             parse_custom_ip_response(ipinfo_like, CustomIpResponseFormat::Json, &ipinfo_mapping)

@@ -869,7 +869,9 @@ impl UiAction {
                 NetworkTestCommand::RemoveCustomSite { site_id },
             )],
             Self::UpdateIpProviderSettings(settings) => vec![UiRequest::NetworkTest(
-                NetworkTestCommand::UpdateIpProvider { settings },
+                NetworkTestCommand::UpdateIpProvider {
+                    settings: Box::new(settings),
+                },
             )],
         }
     }
@@ -3917,7 +3919,7 @@ mod tests {
         };
         state.apply_response(UiResponse::NetworkTest {
             request: NetworkTestCommand::UpdateIpProvider {
-                settings: next_provider.clone(),
+                settings: Box::new(next_provider.clone()),
             },
             result: Ok(NetworkTestCommandOutput::IpProviderUpdated(
                 next_provider.clone(),

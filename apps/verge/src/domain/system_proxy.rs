@@ -228,11 +228,7 @@ pub(crate) fn translate_windows_bypass_entry(entry: &str) -> Result<Vec<String>,
                 if bits > 32 {
                     return Err(unsupported());
                 }
-                let mask = if bits == 0 {
-                    0
-                } else {
-                    !0u32 << (32 - bits)
-                };
+                let mask = if bits == 0 { 0 } else { !0u32 << (32 - bits) };
                 let net = (u32::from(v4) & mask).to_be_bytes();
                 match bits {
                     32 => Ok(vec![v4.to_string()]),
@@ -255,12 +251,7 @@ pub(crate) fn translate_windows_bypass_entry(entry: &str) -> Result<Vec<String>,
                         }
                         Ok((0..count)
                             .map(|offset| {
-                                format!(
-                                    "{}.{}.{}.*",
-                                    net[0],
-                                    net[1],
-                                    u32::from(net[2]) + offset
-                                )
+                                format!("{}.{}.{}.*", net[0], net[1], u32::from(net[2]) + offset)
                             })
                             .collect())
                     }
@@ -273,7 +264,9 @@ pub(crate) fn translate_windows_bypass_entry(entry: &str) -> Result<Vec<String>,
 }
 
 #[cfg(any(target_os = "windows", test))]
-pub(crate) fn translate_windows_bypass_entries(domains: &[String]) -> Result<Vec<String>, AppError> {
+pub(crate) fn translate_windows_bypass_entries(
+    domains: &[String],
+) -> Result<Vec<String>, AppError> {
     let mut out = Vec::new();
     for domain in domains {
         for translated in translate_windows_bypass_entry(domain)? {
@@ -404,7 +397,11 @@ mod tests {
 
         for bad in ["fe80::/10", "10.0.0.0/25", "0.0.0.0/0", "not-an-ip/16"] {
             let err = translate_windows_bypass_entries(&[bad.into()]).unwrap_err();
-            assert_eq!(err.code, ErrorCode::InvalidInput, "expected error for {bad}");
+            assert_eq!(
+                err.code,
+                ErrorCode::InvalidInput,
+                "expected error for {bad}"
+            );
         }
     }
     #[test]

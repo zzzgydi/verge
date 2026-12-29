@@ -337,7 +337,7 @@ impl FileProfileStore {
         Ok(())
     }
 
-    fn effective_published_script(
+    pub(super) fn effective_published_script(
         &self,
         id: Option<&ProfileId>,
     ) -> Result<Option<String>, AppError> {

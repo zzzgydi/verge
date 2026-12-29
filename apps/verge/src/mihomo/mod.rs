@@ -27,6 +27,7 @@ mod endpoint;
 pub use endpoint::ControllerEndpoint;
 mod port_guard;
 pub(crate) use port_guard::check_proxy_port_available;
+pub mod probe;
 mod realtime;
 mod sidecar;
 mod tailscale;
@@ -155,8 +156,7 @@ impl WindowsProcessJob {
     fn assign(&self, child: &mut Child) -> io::Result<()> {
         use std::os::windows::io::AsRawHandle as _;
         use windows_sys::Win32::{
-            Foundation::HANDLE,
-            System::JobObjects::AssignProcessToJobObject,
+            Foundation::HANDLE, System::JobObjects::AssignProcessToJobObject,
         };
 
         let assigned = unsafe {
@@ -557,9 +557,16 @@ impl CoreSupervisor {
         )
     }
 
-    fn verify_configured_proxy_listener(&self, listener: Option<port_guard::ConfiguredProxyListener>) -> Result<(), AppError> {
+    fn verify_configured_proxy_listener(
+        &self,
+        listener: Option<port_guard::ConfiguredProxyListener>,
+    ) -> Result<(), AppError> {
         if let Some(listener) = listener {
-            self.verify_proxy_port(&listener.bind_ip.to_string(), listener.port, self.error_lang)?;
+            self.verify_proxy_port(
+                &listener.bind_ip.to_string(),
+                listener.port,
+                self.error_lang,
+            )?;
         }
         Ok(())
     }
@@ -657,7 +664,9 @@ impl CoreSupervisor {
             return Ok(health);
         }
         let health = probe_health(self.config.controller, &self.config.secret, timeout)?;
-        self.verify_configured_proxy_listener(port_guard::configured_proxy_listener_from_file(&self.config_path)?)?;
+        self.verify_configured_proxy_listener(port_guard::configured_proxy_listener_from_file(
+            &self.config_path,
+        )?)?;
         Ok(health)
     }
 

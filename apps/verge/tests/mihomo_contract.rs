@@ -399,3 +399,184 @@ steps:
         .validate_candidate(&runtime_v2)
         .expect("Mihomo -t must accept rotated manual node config");
 }
+
+fn resolve_contract_mihomo_binary() -> Option<PathBuf> {
+    if let Some(explicit) = env::var_os("MIHOMO_BIN") {
+        let path = PathBuf::from(explicit);
+        assert!(
+            path.is_file(),
+            "MIHOMO_BIN was set to non-existent binary: {}",
+            path.display()
+        );
+        return Some(path);
+    }
+    let target = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "aarch64-apple-darwin"
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        "x86_64-apple-darwin"
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        "x86_64-pc-windows-msvc"
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        "x86_64-unknown-linux-gnu"
+    } else {
+        return None;
+    };
+    let bin_name = if cfg!(windows) {
+        "verge-mihomo.exe"
+    } else {
+        "verge-mihomo"
+    };
+    let cached = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.cache/mihomo")
+        .join(target)
+        .join(bin_name);
+    cached.is_file().then_some(cached)
+}
+
+#[test]
+fn real_mihomo_validates_ephemeral_probe_yaml_contract() {
+    let Some(binary) = resolve_contract_mihomo_binary() else {
+        eprintln!(
+            "skipping real_mihomo_validates_ephemeral_probe_yaml_contract: no MIHOMO_BIN or .cache/mihomo binary found"
+        );
+        return;
+    };
+
+    let socks5 = |name: &str, server: &str, port: u16, password: &str, dialer: Option<&str>| {
+        let mut map = serde_yaml::Mapping::new();
+        map.insert("name".into(), name.into());
+        map.insert("type".into(), "socks5".into());
+        map.insert("server".into(), server.into());
+        map.insert("port".into(), serde_yaml::Value::Number(port.into()));
+        map.insert("username".into(), "probe_user".into());
+        map.insert("password".into(), password.into());
+        map.insert("udp".into(), serde_yaml::Value::Bool(true));
+        if let Some(dialer_name) = dialer {
+            map.insert("dialer-proxy".into(), dialer_name.into());
+        }
+        map
+    };
+
+    // Target 1: direct standalone manual SOCKS5 node.
+    let direct_target = verge::mihomo::probe::ProbeTargetSpec {
+        id: "manual:nd_direct".into(),
+        target_proxy_name: "Direct-US".into(),
+        proxies: vec![socks5(
+            "Direct-US",
+            "198.51.100.10",
+            1080,
+            "pass-direct",
+            None,
+        )],
+    };
+
+    // Target 2: 2-hop chained node (Landing -> Relay-JP).
+    let relay_jp = socks5("Relay-JP", "198.51.100.20", 1080, "pass-relay", None);
+    let chained_target = verge::mihomo::probe::ProbeTargetSpec {
+        id: "manual:nd_chained".into(),
+        target_proxy_name: "US-Home".into(),
+        proxies: vec![
+            socks5(
+                "US-Home",
+                "203.0.113.40",
+                1081,
+                "pass-home",
+                Some("Relay-JP"),
+            ),
+            relay_jp,
+        ],
+    };
+
+    // Target 3: colliding proxy name with distinct server & SS protocol, proving
+    // disambiguated listener->proxy bindings pass real `verge-mihomo -t`.
+    let mut ss_proxy = serde_yaml::Mapping::new();
+    ss_proxy.insert("name".into(), "US-Home".into());
+    ss_proxy.insert("type".into(), "ss".into());
+    ss_proxy.insert("server".into(), "203.0.113.99".into());
+    ss_proxy.insert("port".into(), serde_yaml::Value::Number(8388u16.into()));
+    ss_proxy.insert("cipher".into(), "aes-128-gcm".into());
+    ss_proxy.insert("password".into(), "pass-ss-collision".into());
+    let sub_target = verge::mihomo::probe::ProbeTargetSpec {
+        id: "sub:airport:fp_collision".into(),
+        target_proxy_name: "US-Home".into(),
+        proxies: vec![ss_proxy],
+    };
+
+    let plan = verge::mihomo::probe::build_ephemeral_probe_yaml(&[
+        direct_target,
+        chained_target,
+        sub_target,
+    ])
+    .expect("build_ephemeral_probe_yaml must succeed for multi-target chained batch");
+    assert_eq!(plan.endpoints.len(), 3);
+    assert!(plan.yaml.contains("MATCH,REJECT"));
+    assert!(plan.yaml.contains("dialer-proxy: Relay-JP"));
+    assert!(plan.yaml.contains("listen: 127.0.0.1"));
+    assert!(plan.yaml.contains("users:"));
+
+    let dir = TestDir::new();
+    let probe_yaml_path = dir.0.join("probe.yaml");
+    fs::write(&probe_yaml_path, &plan.yaml).unwrap();
+
+    // Run real `verge-mihomo -t -d <dir> -f <probe.yaml>` directly!
+    let output = std::process::Command::new(&binary)
+        .arg("-t")
+        .arg("-d")
+        .arg(&dir.0)
+        .arg("-f")
+        .arg(&probe_yaml_path)
+        .output()
+        .expect("failed to execute real verge-mihomo -t");
+    assert!(
+        output.status.success(),
+        "real verge-mihomo -t rejected ephemeral probe YAML:\nstdout: {}\nstderr: {}\nyaml:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        plan.yaml
+    );
+
+    // Also verify real `EphemeralProbeCore::spawn` brings up all 3 authenticated
+    // loopback listeners cleanly and RAII Drop kills the child + removes the probe-* dir.
+    let compiled_dir = dir.0.join("compiled");
+    let core = verge::mihomo::probe::EphemeralProbeCore::spawn(
+        &binary,
+        &compiled_dir,
+        &[
+            verge::mihomo::probe::ProbeTargetSpec {
+                id: "manual:nd_live_1".into(),
+                target_proxy_name: "Direct-US".into(),
+                proxies: vec![socks5(
+                    "Direct-US",
+                    "198.51.100.10",
+                    1080,
+                    "pass-direct",
+                    None,
+                )],
+            },
+            verge::mihomo::probe::ProbeTargetSpec {
+                id: "manual:nd_live_2".into(),
+                target_proxy_name: "US-Home".into(),
+                proxies: vec![
+                    socks5(
+                        "US-Home",
+                        "203.0.113.40",
+                        1081,
+                        "pass-home",
+                        Some("Relay-JP"),
+                    ),
+                    socks5("Relay-JP", "198.51.100.20", 1080, "pass-relay", None),
+                ],
+            },
+        ],
+    )
+    .expect("real EphemeralProbeCore::spawn must start cleanly against pinned verge-mihomo");
+    assert_eq!(core.endpoints().len(), 2);
+    let probe_work_dir = core.working_dir().to_path_buf();
+    assert!(probe_work_dir.is_dir());
+    assert!(probe_work_dir.join("probe.yaml").is_file());
+    drop(core);
+    assert!(
+        !probe_work_dir.exists(),
+        "EphemeralProbeCore Drop must delete temporary probe-* directory"
+    );
+}

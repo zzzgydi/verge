@@ -226,7 +226,9 @@ pub(super) fn respond(
                 );
                 let _ = server.send(
                     conn_id,
-                    ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(&envelope, response))),
+                    ClientMessage::Response(Box::new(UiResponseEnvelope::for_request(
+                        &envelope, response,
+                    ))),
                 );
             }
         }
@@ -437,10 +439,9 @@ mod tests {
             UiRequest::SystemProxy(SystemProxyCommand::RecoverPending),
             1,
         ) {
-            DaemonEvent::Ipc(IpcServerEvent::Request { conn_id, envelope }) => Origin::Ipc {
-                conn_id,
-                envelope,
-            },
+            DaemonEvent::Ipc(IpcServerEvent::Request { conn_id, envelope }) => {
+                Origin::Ipc { conn_id, envelope }
+            }
             _ => unreachable!(),
         };
         let socket = super::super::tests::temp_socket_dir()

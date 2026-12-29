@@ -675,7 +675,7 @@ fn initial_snapshot_and_network_test_commands_remain_additive_in_v12() {
         add_cmd
     );
     let update_cmd = crate::domain::NetworkTestCommand::UpdateIpProvider {
-        settings: provider.clone(),
+        settings: Box::new(provider.clone()),
     };
     let update_wire = serde_json::to_value(&update_cmd).unwrap();
     assert_eq!(

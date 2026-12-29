@@ -28,13 +28,14 @@ use super::{
         McpExternalControllerSummary, McpFailoverPolicy, McpGlobalLayersOutput, McpGroupDelayItem,
         McpGroupDelayOutput, McpHelperStatus, McpLogItem, McpLogsOutput, McpMergeApplyOutput,
         McpMergeKeyChange, McpMergePreviewOutput, McpMergedProfilePreviewOutput,
-        McpNetworkSceneStatus, McpNetworkSettingsSummary, McpNodeDeleteOutput,
-        McpNodeSetHiddenOutput, McpNodeUpsertInput, McpNodeUpsertOutput, McpNodesListOutput,
-        McpPipelineGetOutput, McpPipelineMutationOutput, McpPipelinePreviewOutput,
-        McpPreviewScriptOutput, McpProfileDetailOutput, McpProfileSummary, McpProfilesOutput,
-        McpProxiesOutput, McpProxyGroupSummary, McpProxyNodeSummary, McpProxyProtocolStatus,
-        McpRevertChangeOutput, McpRevertFailoverOutput, McpRuleCountBucket, McpRuleItem,
-        McpRulesOutput, McpRulesSummaryOutput, McpScriptDiffSummary, McpSelectFastestProxyOutput,
+        McpNetworkSceneStatus, McpNetworkSettingsSummary, McpNodeDeleteOutput, McpNodeProbeIpInput,
+        McpNodeProbeIpOutput, McpNodeSetHiddenOutput, McpNodeUpsertInput, McpNodeUpsertOutput,
+        McpNodesListOutput, McpPipelineGetOutput, McpPipelineMutationOutput,
+        McpPipelinePreviewOutput, McpPreviewScriptOutput, McpProfileDetailOutput,
+        McpProfileSummary, McpProfilesOutput, McpProxiesOutput, McpProxyGroupSummary,
+        McpProxyNodeSummary, McpProxyProtocolStatus, McpRevertChangeOutput,
+        McpRevertFailoverOutput, McpRuleCountBucket, McpRuleItem, McpRulesOutput,
+        McpRulesSummaryOutput, McpScriptDiffSummary, McpSelectFastestProxyOutput,
         McpSelectProxyOutput, McpSetModeOutput, McpSetScriptOutput, McpStatusOutput,
         McpSwitchProfileOutput, McpSystemProxyOutput, McpSystemProxyServiceStatus,
         McpSystemProxySettingsSummary, McpSystemProxyStateSummary, McpTailscaleSettingsSummary,
@@ -917,6 +918,24 @@ impl McpBackend for MockBackend {
                 impact_warning: (!confirmed).then(|| "confirm delete".into()),
                 undo_snapshot_id: confirmed.then(|| "undo_mock_node_3".into()),
                 summary: "Mock delete".into(),
+            })
+        })
+    }
+
+    fn node_probe_ip(
+        &self,
+        _auth: AuthContext,
+        input: McpNodeProbeIpInput,
+    ) -> BoxFutureResult<McpNodeProbeIpOutput> {
+        Box::pin(async move {
+            let timeout_secs = input.timeout_secs.unwrap_or(15).clamp(5, 30);
+            Ok(McpNodeProbeIpOutput {
+                probed_count: 0,
+                succeeded_count: 0,
+                timeout_secs,
+                provider: "auto".into(),
+                results: Vec::new(),
+                summary: "Mock node probe".into(),
             })
         })
     }
@@ -2068,7 +2087,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
     assert_eq!(tools_resp.status(), 200);
     let tools_json = resp_json(tools_resp);
     let tools = tools_json["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 64);
+    assert_eq!(tools.len(), 65);
     for ro_pipeline_tool in [
         "verge_pipeline_get",
         "verge_pipeline_preview",
@@ -2090,6 +2109,7 @@ fn streamable_http_mcp_tools_resources_prompts_and_audit_end_to_end() {
         "verge_node_upsert",
         "verge_node_set_hidden",
         "verge_node_delete",
+        "verge_node_probe_ip",
     ] {
         let found = tools
             .iter()

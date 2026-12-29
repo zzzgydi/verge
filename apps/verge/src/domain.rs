@@ -730,7 +730,7 @@ pub enum NetworkTestCommand {
     GetState,
     AddCustomSite { name: String, url: String },
     RemoveCustomSite { site_id: String },
-    UpdateIpProvider { settings: IpProviderSettings },
+    UpdateIpProvider { settings: Box<IpProviderSettings> },
 }
 
 impl NetworkTestCommand {

@@ -357,6 +357,7 @@ mod tests {
                     city_path: " data.city ".into(),
                     org_path: " data.org ".into(),
                     asn_path: " data.asn ".into(),
+                    ip_type_path: Some(" data.company.type ".into()),
                 },
             },
         };
@@ -364,7 +365,74 @@ mod tests {
         assert_eq!(saved_custom.custom.name, "Self Hosted");
         assert_eq!(saved_custom.custom.ipv4_url, "https://geo.example.com/v4");
         assert_eq!(saved_custom.custom.mapping.ip_path, "data.ip");
+        assert_eq!(
+            saved_custom.custom.mapping.ip_type_path.as_deref(),
+            Some("data.company.type")
+        );
         assert_eq!(load_ip_provider_settings_from(&path).unwrap(), saved_custom);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn ip_type_path_is_backward_compatible_and_validated_on_save() {
+        use crate::domain::{
+            CustomIpFieldMapping, CustomIpResponseFormat, IpProviderKind,
+            MAX_IP_PROVIDER_PATH_CHARS,
+        };
+
+        let path = temp_ip_provider_path("ip-type-path");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        // Legacy file without `ip_type_path` must deserialize cleanly with `None`.
+        let legacy_json = r#"{
+            "version": 1,
+            "settings": {
+                "active": "custom",
+                "custom": {
+                    "name": "Legacy",
+                    "ipv4_url": "https://geo.example.com/v4",
+                    "ipv6_url": "",
+                    "format": "json",
+                    "mapping": {
+                        "ip_path": "ip",
+                        "country_path": "country",
+                        "region_path": "region",
+                        "city_path": "city",
+                        "org_path": "org",
+                        "asn_path": "asn"
+                    }
+                }
+            }
+        }"#;
+        atomic_write_private(&path, legacy_json.as_bytes()).unwrap();
+        let loaded = load_ip_provider_settings_from(&path).unwrap();
+        assert_eq!(loaded.custom.mapping.ip_type_path, None);
+
+        // Whitespace-only `ip_type_path` normalizes to `None` and is omitted from JSON.
+        let mut blank_type = loaded.clone();
+        blank_type.custom.mapping.ip_type_path = Some("   ".into());
+        let saved_blank = save_ip_provider_settings_to(&path, &blank_type).unwrap();
+        assert_eq!(saved_blank.custom.mapping.ip_type_path, None);
+        let raw_blank = fs::read_to_string(&path).unwrap();
+        assert!(!raw_blank.contains("ip_type_path"));
+
+        // Invalid `ip_type_path` values (oversized, empty dot segment, control chars) are rejected.
+        for bad in [
+            "a".repeat(MAX_IP_PROVIDER_PATH_CHARS + 1),
+            "data..type".to_owned(),
+            "data.\ntype".to_owned(),
+        ] {
+            let mut invalid = loaded.clone();
+            invalid.active = IpProviderKind::Custom;
+            invalid.custom.format = CustomIpResponseFormat::Json;
+            invalid.custom.mapping = CustomIpFieldMapping {
+                ip_path: "ip".into(),
+                ip_type_path: Some(bad),
+                ..CustomIpFieldMapping::default()
+            };
+            assert!(save_ip_provider_settings_to(&path, &invalid).is_err());
+        }
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }

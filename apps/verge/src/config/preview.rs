@@ -96,6 +96,7 @@ impl FileProfileStore {
         store.root = root;
         let preview_paths_init = store.paths();
         store.nodes.rebind_paths(&preview_paths_init);
+        store.telemetry.rebind_paths(&preview_paths_init);
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;

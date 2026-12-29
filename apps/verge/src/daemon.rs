@@ -302,6 +302,7 @@ struct PinnedRuleUndo {
 }
 
 struct Backend {
+    probes: crate::mihomo::probe::ProbeSupervisor,
     optimization: crate::optimization::Service,
     optimization_connections: std::collections::HashMap<u64, u64>,
     agent_connections: std::collections::HashSet<u64>,
@@ -399,6 +400,12 @@ impl Backend {
         paths
             .ensure_private_runtime_dir()
             .map_err(|e| AppError::new(ErrorCode::StorageFailed, e.to_string()))?;
+        if let Err(error) = crate::mihomo::probe::cleanup_stale_probe_dirs(&paths.compiled_dir()) {
+            eprintln!(
+                "[verge] failed to clean up stale probe directories: {}",
+                error.message
+            );
+        }
         #[cfg(unix)]
         {
             profiles.set_internal_socket(config.internal_socket());
@@ -447,6 +454,7 @@ impl Backend {
             Box::new(crate::platform::MacNetworkContextProvider);
         let initial_network_context = network_context.current();
         let mut backend = Self {
+            probes: Default::default(),
             optimization: crate::optimization::Service::new(config.data_dir.clone()),
             optimization_connections: Default::default(),
             agent_connections: Default::default(),
@@ -603,6 +611,7 @@ impl Backend {
 
     fn shutdown(&mut self) {
         let phase = Instant::now();
+        self.probes = Default::default();
         self.mcp.shutdown();
         self.optimization.shutdown();
         self.shutdown_tap();
@@ -8237,7 +8246,7 @@ mod tests {
         };
         let provider_resp = backend.execute(UiRequest::NetworkTest(
             NetworkTestCommand::UpdateIpProvider {
-                settings: next_provider.clone(),
+                settings: Box::new(next_provider.clone()),
             },
         ));
         assert!(matches!(

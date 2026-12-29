@@ -16,6 +16,7 @@ pub mod nodes;
 pub mod paths;
 pub mod pipeline;
 mod preview;
+pub mod telemetry;
 pub use lock::{
     PROFILE_LOCK_VERSION, ProfileLock, RenamedProxy, SelectorReselection, SubscriptionDiff,
     compute_selector_reselections, diff_subscription_yamls, load_profile_lock, save_profile_lock,
@@ -30,6 +31,10 @@ pub use paths::DataPaths;
 pub use pipeline::{
     AGENT_ALLOWED_PIPELINE_KEYS, DANGEROUS_AGENT_INBOUND_CONTROL_KEYS, PINNED_ROUTES_STEP_ID,
     PROTECTED_AGENT_NETWORK_KEYS, PipelineConfig, PipelineOp, PipelineStep, RESERVED_PIPELINE_KEYS,
+};
+pub use telemetry::{
+    IpFamilyObservation, MAX_TELEMETRY_ENTRIES, NODE_TELEMETRY_VERSION, NodeTelemetryEntry,
+    NodeTelemetryFile, NodeTelemetryKey, NodeTelemetryStore,
 };
 mod scripts;
 pub use scripts::ScriptState;
@@ -1166,6 +1171,7 @@ pub struct FileProfileStore {
     root: PathBuf,
     manifest: Manifest,
     nodes: NodeStore,
+    telemetry: NodeTelemetryStore,
     merge: PipelineConfig,
     merge_draft: PipelineConfig,
     merge_raw: Option<String>,
@@ -1270,6 +1276,7 @@ impl FileProfileStore {
             }
         }
         let nodes = NodeStore::open(&paths)?;
+        let telemetry = NodeTelemetryStore::open(&paths)?;
         let network = network::load(&root, keychain_service.as_deref())?;
         let mut profile_instances = BTreeMap::new();
         let mut next_profile_instance = 0u64;
@@ -1284,6 +1291,7 @@ impl FileProfileStore {
             root,
             manifest,
             nodes,
+            telemetry,
             merge,
             merge_draft,
             merge_raw,
@@ -1373,6 +1381,21 @@ impl FileProfileStore {
 
     pub fn nodes(&self) -> &NodeStore {
         &self.nodes
+    }
+
+    pub fn telemetry(&self) -> &NodeTelemetryStore {
+        &self.telemetry
+    }
+
+    pub(crate) fn record_observations_batch(
+        &mut self,
+        observations: Vec<NodeTelemetryEntry>,
+    ) -> Result<Vec<bool>, AppError> {
+        self.telemetry.record_observations_batch(observations)
+    }
+
+    pub fn remove_node_telemetry(&mut self, node_ref: &str) -> Result<usize, AppError> {
+        self.telemetry.remove_node(node_ref)
     }
 
     pub fn upsert_manual_node(
@@ -1530,14 +1553,22 @@ impl FileProfileStore {
     }
 
     /// Delete a manual node after enforcing the full enabled + disabled pipeline
-    /// delete reference guard.
+    /// delete reference guard, and remove any cached telemetry entries for it.
     pub fn delete_manual_node(
         &mut self,
         node_id: &str,
         expected_revision: Option<u64>,
     ) -> Result<(), AppError> {
         let references = self.find_node_references(node_id);
-        self.nodes.delete(node_id, &references, expected_revision)
+        self.nodes.delete(node_id, &references, expected_revision)?;
+        let node_ref = format!("manual:{node_id}");
+        if let Err(error) = self.telemetry.remove_node(&node_ref) {
+            eprintln!(
+                "[verge] warning: deleted {node_ref} but failed to remove its telemetry: {}",
+                error.message
+            );
+        }
+        Ok(())
     }
 
     /// Load minimal `profiles/<id>/lock.json` metadata for `id`.
@@ -1720,6 +1751,34 @@ impl FileProfileStore {
         ),
         AppError,
     > {
+        let (value, logs, warnings, _) = self.apply_global_and_profile_pipelines_with_registry(
+            id,
+            profile_name,
+            source,
+            global_merge,
+            profile_merge,
+            redact_js_input,
+        )?;
+        Ok((value, logs, warnings))
+    }
+
+    pub(crate) fn apply_global_and_profile_pipelines_with_registry(
+        &self,
+        id: &ProfileId,
+        profile_name: &str,
+        source: &serde_yaml::Value,
+        global_merge: &PipelineConfig,
+        profile_merge: &PipelineConfig,
+        redact_js_input: bool,
+    ) -> Result<
+        (
+            serde_yaml::Value,
+            Vec<String>,
+            Vec<pipeline::PipelineWarning>,
+            pipeline::ManagedProxyRegistry,
+        ),
+        AppError,
+    > {
         let paths = self.paths();
         let global_root = paths.profiles_dir();
         let profile_root = paths.profile_dir(id.as_str());
@@ -1744,7 +1803,65 @@ impl FileProfileStore {
         )?;
         logs.extend(profile_logs);
         warnings.extend(profile_warnings);
-        Ok((value, logs, warnings))
+        Ok((value, logs, warnings, registry))
+    }
+
+    /// Parse raw `proxies[]` mappings from `profiles/<id>/source.yaml` for
+    /// isolated exit-IP probing.
+    pub(crate) fn source_proxies_for_probe(
+        &self,
+        id: &ProfileId,
+    ) -> Result<(Vec<serde_yaml::Mapping>, HashSet<String>), AppError> {
+        let raw_yaml = self.yaml(id)?;
+        let cleaned = raw_yaml.strip_prefix('\u{FEFF}').unwrap_or(&raw_yaml);
+        let root: serde_yaml::Value = serde_yaml::from_str(cleaned).map_err(|error| {
+            AppError::new(
+                ErrorCode::ValidationFailed,
+                format!("profile '{}' has invalid YAML: {error}", id.as_str()),
+            )
+        })?;
+        Ok((
+            extract_yaml_proxy_mappings(&root),
+            extract_yaml_proxy_group_names(&root),
+        ))
+    }
+
+    /// Compile `id` with global/profile pipelines (and published JS scripts if enabled)
+    /// and return [`CompiledProbeProxies`] for resolving active `dialer-proxy` chains
+    /// during ephemeral exit-IP probing.
+    pub(crate) fn compiled_proxies_for_probe(
+        &self,
+        id: &ProfileId,
+    ) -> Result<CompiledProbeProxies, AppError> {
+        let profile = &self.manifest.profiles[self.profile_index(id)?];
+        let source = self.yaml(id)?;
+        let cleaned = source.strip_prefix('\u{FEFF}').unwrap_or(&source);
+        let parsed: serde_yaml::Value = serde_yaml::from_str(cleaned).map_err(storage_error)?;
+        let profile_merge = self.profile_merge(id);
+        let (after_pipelines, _, _, registry) = self
+            .apply_global_and_profile_pipelines_with_registry(
+                id,
+                &profile.name,
+                &parsed,
+                &self.merge,
+                &profile_merge,
+                false,
+            )?;
+        let has_scripts = self.effective_published_script(None)?.is_some()
+            || self.effective_published_script(Some(id))?.is_some();
+        let final_value = if has_scripts {
+            self.effective_value(id)?
+        } else {
+            after_pipelines
+        };
+        let mappings = extract_yaml_proxy_mappings(&final_value);
+        let proxies = crate::mihomo::probe::index_proxies_by_name(&mappings)?;
+        let groups = extract_yaml_proxy_group_names(&final_value);
+        Ok(CompiledProbeProxies {
+            proxies,
+            registry,
+            groups,
+        })
     }
 
     /// 判断全局处理链（Global Pipeline）是否处于启用状态。
@@ -3460,6 +3577,42 @@ fn storage_error(error: impl fmt::Display) -> AppError {
 }
 
 use std::fmt;
+
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledProbeProxies {
+    pub proxies: BTreeMap<String, serde_yaml::Mapping>,
+    pub registry: pipeline::ManagedProxyRegistry,
+    pub groups: HashSet<String>,
+}
+
+fn extract_yaml_proxy_mappings(root: &serde_yaml::Value) -> Vec<serde_yaml::Mapping> {
+    root.get("proxies")
+        .and_then(serde_yaml::Value::as_sequence)
+        .map(|seq| {
+            seq.iter()
+                .filter_map(|item| item.as_mapping().cloned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn extract_yaml_proxy_group_names(root: &serde_yaml::Value) -> HashSet<String> {
+    root.get("proxy-groups")
+        .and_then(serde_yaml::Value::as_sequence)
+        .map(|seq| {
+            seq.iter()
+                .filter_map(|item| item.as_mapping())
+                .filter_map(|map| {
+                    map.get(serde_yaml::Value::String("name".to_owned()))
+                        .and_then(serde_yaml::Value::as_str)
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 #[cfg(test)]
 pub(crate) mod tests {

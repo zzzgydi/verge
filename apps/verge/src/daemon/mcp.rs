@@ -31,17 +31,18 @@ use crate::{
         McpCreateLocalProfileOutput, McpDelayTestOutput, McpDeleteProfileOutput,
         McpDiagnosticsReportOutput, McpDoctorOutput, McpExplainRuleOutput,
         McpExternalControllerSummary, McpFailoverEventSummary, McpFailoverPolicy,
-        McpGlobalLayersOutput, McpGroupDelayItem, McpGroupDelayOutput, McpHelperStatus, McpLogItem,
-        McpLogsOutput, McpMergeApplyOutput, McpMergeKeyChange, McpMergePreviewOutput,
-        McpMergedProfilePreviewOutput, McpNetworkScene, McpNetworkSceneAction,
-        McpNetworkSceneMatcher, McpNetworkSceneStatus, McpNetworkSettingsSummary,
-        McpNodeDeleteOutput, McpNodePoolEntry, McpNodeReference, McpNodeSetHiddenOutput,
-        McpNodeUpsertInput, McpNodeUpsertOutput, McpNodesListOutput, McpPipelineGetOutput,
-        McpPipelineMutationOutput, McpPipelinePreviewOutput, McpPipelineWarning,
-        McpPreviewScriptOutput, McpProfileDetailOutput, McpProfileSummary, McpProfilesOutput,
-        McpProxiesOutput, McpProxyGroupSummary, McpProxyNodeSummary, McpProxyProtocolStatus,
-        McpRevertChangeOutput, McpRevertFailoverOutput, McpRuleItem, McpRulesOutput,
-        McpRulesSummaryOutput, McpRuntimeAuditSummary, McpScriptDiffSummary,
+        McpGlobalLayersOutput, McpGroupDelayItem, McpGroupDelayOutput, McpHelperStatus,
+        McpIpFamilyObservation, McpLogItem, McpLogsOutput, McpMergeApplyOutput, McpMergeKeyChange,
+        McpMergePreviewOutput, McpMergedProfilePreviewOutput, McpNetworkScene,
+        McpNetworkSceneAction, McpNetworkSceneMatcher, McpNetworkSceneStatus,
+        McpNetworkSettingsSummary, McpNodeDeleteOutput, McpNodePoolEntry, McpNodeProbeIpInput,
+        McpNodeProbeIpOutput, McpNodeProbeResultItem, McpNodeReference, McpNodeSetHiddenOutput,
+        McpNodeTelemetrySummary, McpNodeUpsertInput, McpNodeUpsertOutput, McpNodesListOutput,
+        McpPipelineGetOutput, McpPipelineMutationOutput, McpPipelinePreviewOutput,
+        McpPipelineWarning, McpPreviewScriptOutput, McpProfileDetailOutput, McpProfileSummary,
+        McpProfilesOutput, McpProxiesOutput, McpProxyGroupSummary, McpProxyNodeSummary,
+        McpProxyProtocolStatus, McpRevertChangeOutput, McpRevertFailoverOutput, McpRuleItem,
+        McpRulesOutput, McpRulesSummaryOutput, McpRuntimeAuditSummary, McpScriptDiffSummary,
         McpSelectFastestProxyOutput, McpSelectProxyOutput, McpSetModeOutput, McpSetScriptOutput,
         McpStatusOutput, McpSwitchProfileOutput, McpSystemProxyOutput, McpSystemProxyServiceStatus,
         McpSystemProxySettingsSummary, McpSystemProxyStateSummary, McpTailRemoteTarget,
@@ -225,6 +226,11 @@ pub(super) enum DaemonMcpTask {
         expected_revision: Option<u64>,
         confirmed: bool,
         reply: oneshot::Sender<Result<McpNodeDeleteOutput, AppError>>,
+    },
+    NodeProbeIp {
+        auth: AuthContext,
+        input: McpNodeProbeIpInput,
+        reply: oneshot::Sender<Result<McpNodeProbeIpOutput, AppError>>,
     },
     GetProfileDetail {
         profile_id: Option<String>,
@@ -434,6 +440,23 @@ pub(super) enum DaemonMcpCommit {
         result: Result<(), AppError>,
         reply: oneshot::Sender<Result<McpRevertChangeOutput, AppError>>,
     },
+    RecordNodeProbeTelemetry {
+        auth: AuthContext,
+        timeout_secs: u64,
+        provider: String,
+        items: Vec<CompletedNodeProbeItem>,
+        reply: oneshot::Sender<Result<McpNodeProbeIpOutput, AppError>>,
+    },
+}
+
+pub(super) struct CompletedNodeProbeItem {
+    pub(super) node_ref: String,
+    pub(super) node_id: Option<String>,
+    pub(super) name: String,
+    pub(super) node_revision: String,
+    pub(super) chain_fingerprint: String,
+    pub(super) probe: crate::network_test::NodeIpProbeResult,
+    pub(super) probed_at: i64,
 }
 
 pub(super) struct DaemonMcpBackend {
@@ -801,6 +824,14 @@ impl McpBackend for DaemonMcpBackend {
             confirmed,
             reply,
         })
+    }
+
+    fn node_probe_ip(
+        &self,
+        auth: AuthContext,
+        input: McpNodeProbeIpInput,
+    ) -> BoxFutureResult<McpNodeProbeIpOutput> {
+        self.dispatch(|reply| DaemonMcpTask::NodeProbeIp { auth, input, reply })
     }
 
     fn get_profile_detail(
@@ -2352,6 +2383,85 @@ pub(super) fn handle_task(
                 tray_state.invalidate();
             }
             let _ = reply.send(result);
+        }
+        DaemonMcpTask::NodeProbeIp { auth, input, reply } => {
+            if let Err(err) = backend.mcp.shared_state().revalidate_write(&auth) {
+                let _ = reply.send(Err(err));
+                return;
+            }
+            let probed_at = current_unix_timestamp();
+            let profiles = backend.profiles.clone();
+            let worker = backend.probes.worker.clone();
+            let binary = backend.config.binary.clone();
+            let compiled_dir = backend.config.paths().compiled_dir();
+            let provider_settings = backend.ip_provider_settings.clone();
+            let provider_label = ip_provider_kind_label(provider_settings.active).to_owned();
+            let commit_tx = event_tx.clone();
+            thread::spawn(move || {
+                let prepared = match prepare_node_probe_batch(&profiles, &input) {
+                    Ok(plan) => plan,
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                        return;
+                    }
+                };
+                drop(profiles);
+                let timeout_secs = prepared.timeout_secs;
+                let timeout = Duration::from_secs(timeout_secs);
+                let targets = prepared.targets;
+                let specs: Vec<crate::mihomo::probe::ProbeTargetSpec> =
+                    targets.iter().map(|target| target.spec.clone()).collect();
+                let provider_fallback = provider_label.clone();
+                let batch_result = crate::mihomo::probe::run_probe_batch(
+                    &worker,
+                    &binary,
+                    &compiled_dir,
+                    &specs,
+                    |endpoint| match crate::network_test::probe_exit_ip_via_proxy(
+                        &endpoint.proxy_url,
+                        &provider_settings,
+                        timeout,
+                    ) {
+                        Ok(result) => result,
+                        Err(error) => crate::network_test::NodeIpProbeResult {
+                            ipv4: None,
+                            ipv6: None,
+                            ipv4_error: Some(error.message.clone()),
+                            ipv6_error: Some(error.message),
+                            provider_id: provider_fallback.clone(),
+                        },
+                    },
+                );
+                match batch_result {
+                    Ok(observations) => {
+                        let items = targets
+                            .into_iter()
+                            .zip(observations)
+                            .map(|(target, probe)| CompletedNodeProbeItem {
+                                node_ref: target.node_ref,
+                                node_id: target.node_id,
+                                name: target.name,
+                                node_revision: target.node_revision,
+                                chain_fingerprint: target.chain_fingerprint,
+                                probe,
+                                probed_at,
+                            })
+                            .collect();
+                        let _ = commit_tx.send(DaemonEvent::McpCommit(Box::new(
+                            DaemonMcpCommit::RecordNodeProbeTelemetry {
+                                auth,
+                                timeout_secs,
+                                provider: provider_label,
+                                items,
+                                reply,
+                            },
+                        )));
+                    }
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                    }
+                }
+            });
         }
         DaemonMcpTask::GetProfileDetail {
             profile_id,
@@ -4615,6 +4725,17 @@ pub(super) fn handle_commit(
                     summary: "Reverted system proxy settings to previous snapshot".into(),
                 })
             })();
+            let _ = reply.send(outcome);
+        }
+        DaemonMcpCommit::RecordNodeProbeTelemetry {
+            auth,
+            timeout_secs,
+            provider,
+            items,
+            reply,
+        } => {
+            let outcome =
+                commit_node_probe_telemetry(backend, &auth, timeout_secs, provider, items);
             let _ = reply.send(outcome);
         }
     }
@@ -8740,7 +8861,7 @@ fn to_mcp_node_references(
         .collect()
 }
 
-fn handle_nodes_list(
+pub(super) fn handle_nodes_list(
     backend: &mut Backend,
     source: &str,
     profile_id: Option<&str>,
@@ -8796,10 +8917,16 @@ fn handle_nodes_list(
                     .profiles
                     .find_detailed_node_references(&record.node_id),
             );
+            let node_ref = format!("manual:{}", record.node_id);
+            let telemetry = backend
+                .profiles
+                .telemetry()
+                .latest_for_node(&node_ref)
+                .map(|entry| to_mcp_node_telemetry(entry, &record.content_fp));
             nodes.push(McpNodePoolEntry {
                 origin: "manual".to_owned(),
                 node_id: Some(record.node_id.clone()),
-                node_ref: format!("manual:{}", record.node_id),
+                node_ref,
                 name: record.effective_name(),
                 display_name: record.display_name.clone(),
                 protocol,
@@ -8813,6 +8940,7 @@ fn handle_nodes_list(
                 endpoint_fp: record.endpoint_fp(),
                 proxy: proxy_json,
                 delay_ms: None,
+                telemetry,
                 references,
                 created_at: Some(record.created_at),
                 updated_at: Some(record.updated_at),
@@ -8831,6 +8959,11 @@ fn handle_nodes_list(
             }
             let redacted_proxy = crate::config::redact_yaml_value(&entry.proxy);
             let proxy_json = serde_json::to_value(redacted_proxy).ok();
+            let telemetry = backend
+                .profiles
+                .telemetry()
+                .latest_for_node(&entry.node_ref)
+                .map(|item| to_mcp_node_telemetry(item, &entry.content_fp));
             nodes.push(McpNodePoolEntry {
                 origin: "subscription".to_owned(),
                 node_id: None,
@@ -8848,6 +8981,7 @@ fn handle_nodes_list(
                 endpoint_fp: entry.endpoint_fp,
                 proxy: proxy_json,
                 delay_ms: None,
+                telemetry,
                 references: Vec::new(),
                 created_at: None,
                 updated_at: None,
@@ -8903,6 +9037,7 @@ fn handle_nodes_list(
                             endpoint_fp: None,
                             proxy: None,
                             delay_ms: item.delay,
+                            telemetry: None,
                             references: Vec::new(),
                             created_at: None,
                             updated_at: None,
@@ -9328,5 +9463,482 @@ fn handle_node_delete(
         summary: format!(
             "Deleted manual node '{effective_name}' ({node_id}) (revision {new_revision})"
         ),
+    })
+}
+
+const MAX_NODE_PROBE_BATCH: usize = 24;
+const MIN_NODE_PROBE_TIMEOUT_SECS: u64 = 5;
+const MAX_NODE_PROBE_TIMEOUT_SECS: u64 = 30;
+const DEFAULT_NODE_PROBE_TIMEOUT_SECS: u64 = 15;
+
+pub(super) struct PreparedProbeTarget {
+    pub(super) node_ref: String,
+    pub(super) node_id: Option<String>,
+    pub(super) name: String,
+    pub(super) node_revision: String,
+    pub(super) chain_fingerprint: String,
+    pub(super) spec: crate::mihomo::probe::ProbeTargetSpec,
+}
+
+pub(super) struct PreparedNodeProbeBatch {
+    pub(super) timeout_secs: u64,
+    pub(super) targets: Vec<PreparedProbeTarget>,
+}
+
+enum RawProbeTarget {
+    ManualId(String),
+    Subscription {
+        profile_id: ProfileId,
+        selector: String,
+    },
+}
+
+fn provider_probe_rejected_error(raw: &str) -> AppError {
+    AppError::new(
+        ErrorCode::ValidationFailed,
+        format!(
+            "cannot probe provider node '{raw}': Provider nodes are strictly read-only runtime views and do not store local credentials for isolated ephemeral probing; use Mihomo provider delay tests instead"
+        ),
+    )
+}
+
+fn ip_provider_kind_label(kind: crate::domain::IpProviderKind) -> &'static str {
+    match kind {
+        crate::domain::IpProviderKind::Auto => "auto",
+        crate::domain::IpProviderKind::Cloudflare => "cloudflare",
+        crate::domain::IpProviderKind::IpSb => "ipsb",
+        crate::domain::IpProviderKind::IpInfo => "ipinfo",
+        crate::domain::IpProviderKind::IpApiCo => "ipapi_co",
+        crate::domain::IpProviderKind::Ipify => "ipify",
+        crate::domain::IpProviderKind::Custom => "custom",
+    }
+}
+
+fn to_mcp_ip_observation(obs: &crate::config::IpFamilyObservation) -> McpIpFamilyObservation {
+    McpIpFamilyObservation {
+        ip: obs.ip.clone(),
+        country: obs.country.clone(),
+        country_code: obs.country_code.clone(),
+        region: obs.region.clone(),
+        city: obs.city.clone(),
+        asn: obs.asn.clone(),
+        org: obs.org.clone(),
+        ip_type: obs.ip_type.clone(),
+        probed_at: obs.probed_at,
+        provider_id: obs.provider_id.clone(),
+    }
+}
+
+fn to_mcp_node_telemetry(
+    entry: &crate::config::NodeTelemetryEntry,
+    current_content_fp: &str,
+) -> McpNodeTelemetrySummary {
+    McpNodeTelemetrySummary {
+        chain_fingerprint: entry.chain_fingerprint.clone(),
+        ipv4: entry.ipv4.as_ref().map(to_mcp_ip_observation),
+        ipv6: entry.ipv6.as_ref().map(to_mcp_ip_observation),
+        probed_at: entry.probed_at,
+        revision_stale: entry.is_revision_stale(current_content_fp),
+    }
+}
+
+fn compute_chain_fingerprint(chain: &[serde_yaml::Mapping]) -> String {
+    if chain.len() <= 1 {
+        return "direct".to_owned();
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"verge-chain:v1\0");
+    for ancestor in &chain[1..] {
+        let fp = crate::config::compute_proxy_content_fingerprint(ancestor);
+        hasher.update((fp.len() as u64).to_le_bytes());
+        hasher.update(fp.as_bytes());
+    }
+    format!("sha256:{}", hex::encode(hasher.finalize()))
+}
+
+fn extract_chain_with_group_hint(
+    target_proxy: &serde_yaml::Mapping,
+    source_proxies: &BTreeMap<String, serde_yaml::Mapping>,
+    proxy_groups: &std::collections::HashSet<String>,
+) -> Result<Vec<serde_yaml::Mapping>, AppError> {
+    crate::mihomo::probe::extract_proxy_chain_closure(target_proxy, source_proxies).map_err(|err| {
+        if err.code == ErrorCode::ValidationFailed
+            && let Some(dialer) = target_proxy
+                .get(serde_yaml::Value::String("dialer-proxy".to_owned()))
+                .and_then(serde_yaml::Value::as_str)
+                .map(str::trim)
+            && proxy_groups.contains(dialer)
+        {
+            return AppError::new(
+                ErrorCode::ValidationFailed,
+                format!(
+                    "dialer-proxy '{dialer}' references a proxy group rather than a concrete proxy; ephemeral isolated probing only resolves concrete proxy chains"
+                ),
+            );
+        }
+        err
+    })
+}
+
+pub(super) fn prepare_node_probe_batch(
+    profiles: &crate::config::FileProfileStore,
+    input: &McpNodeProbeIpInput,
+) -> Result<PreparedNodeProbeBatch, AppError> {
+    let mut raw_targets = Vec::new();
+    if let Some(ids) = &input.node_ids {
+        for raw in ids {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "node_ids must not contain empty values",
+                ));
+            }
+            if trimmed.to_ascii_lowercase().starts_with("provider:") {
+                return Err(provider_probe_rejected_error(trimmed));
+            }
+            let id = trimmed.strip_prefix("manual:").unwrap_or(trimmed).trim();
+            if id.is_empty() {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "node_ids must not contain empty manual IDs",
+                ));
+            }
+            raw_targets.push(RawProbeTarget::ManualId(id.to_owned()));
+        }
+    }
+    if let Some(refs) = &input.node_refs {
+        for raw in refs {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "node_refs must not contain empty values",
+                ));
+            }
+            if trimmed.to_ascii_lowercase().starts_with("provider:") {
+                return Err(provider_probe_rejected_error(trimmed));
+            }
+            if let Some(id) = trimmed.strip_prefix("manual:") {
+                let id = id.trim();
+                if id.is_empty() {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "manual node_ref must include a non-empty node_id",
+                    ));
+                }
+                raw_targets.push(RawProbeTarget::ManualId(id.to_owned()));
+            } else if let Some(rest) = trimmed.strip_prefix("sub:") {
+                let Some((pid_raw, selector)) = rest.split_once(':') else {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        format!(
+                            "invalid subscription node_ref '{trimmed}'; expected 'sub:<profile_id>:<content_fp>' or 'sub:<profile_id>:<name>'"
+                        ),
+                    ));
+                };
+                let selector = selector.trim();
+                if pid_raw.trim().is_empty() || selector.is_empty() {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        format!(
+                            "invalid subscription node_ref '{trimmed}'; expected 'sub:<profile_id>:<content_fp>' or 'sub:<profile_id>:<name>'"
+                        ),
+                    ));
+                }
+                let profile_id = ProfileId::parse(pid_raw.trim())?;
+                raw_targets.push(RawProbeTarget::Subscription {
+                    profile_id,
+                    selector: selector.to_owned(),
+                });
+            } else {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "unsupported node_ref '{trimmed}'; expected 'manual:<node_id>' or 'sub:<profile_id>:<content_fp|name>'"
+                    ),
+                ));
+            }
+        }
+    }
+
+    if raw_targets.is_empty() {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "at least one target must be specified via 'node_ids' or 'node_refs'",
+        ));
+    }
+    if raw_targets.len() > MAX_NODE_PROBE_BATCH {
+        return Err(AppError::new(
+            ErrorCode::ValidationFailed,
+            format!(
+                "batch size {} exceeds the maximum of {MAX_NODE_PROBE_BATCH} targets per verge_node_probe_ip call",
+                raw_targets.len()
+            ),
+        ));
+    }
+
+    let timeout_secs = input
+        .timeout_secs
+        .unwrap_or(DEFAULT_NODE_PROBE_TIMEOUT_SECS)
+        .clamp(MIN_NODE_PROBE_TIMEOUT_SECS, MAX_NODE_PROBE_TIMEOUT_SECS);
+
+    let context_profile = match input
+        .profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw)
+            if raw_targets
+                .iter()
+                .any(|target| matches!(target, RawProbeTarget::ManualId(_))) =>
+        {
+            let pid = ProfileId::parse(raw)?;
+            Some(profiles.compiled_proxies_for_probe(&pid)?)
+        }
+        _ => None,
+    };
+
+    struct CachedSourceProxies {
+        mappings: Vec<serde_yaml::Mapping>,
+        indexed: BTreeMap<String, serde_yaml::Mapping>,
+        groups: std::collections::HashSet<String>,
+    }
+
+    let mut source_cache: BTreeMap<String, CachedSourceProxies> = BTreeMap::new();
+
+    let mut seen_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut prepared_targets = Vec::with_capacity(raw_targets.len());
+
+    for raw_target in raw_targets {
+        let prepared = match raw_target {
+            RawProbeTarget::ManualId(node_id) => {
+                let record = profiles.nodes().get(&node_id).ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::NotFound,
+                        format!("manual node '{node_id}' not found"),
+                    )
+                })?;
+                let node_ref = format!("manual:{}", record.node_id);
+                let node_revision = record.content_fp.clone();
+                let display_name = record.effective_name();
+
+                let (target_proxy_name, closure) = if let Some(compiled) = &context_profile
+                    && let Some(runtime_name) = compiled.registry.node_ids.get(&record.node_id)
+                    && let Some(compiled_proxy) = compiled.proxies.get(runtime_name)
+                {
+                    let closure = extract_chain_with_group_hint(
+                        compiled_proxy,
+                        &compiled.proxies,
+                        &compiled.groups,
+                    )?;
+                    (runtime_name.clone(), closure)
+                } else {
+                    let mut proxy_map = record.proxy_mapping().cloned().ok_or_else(|| {
+                        AppError::new(
+                            ErrorCode::StorageFailed,
+                            format!("manual node '{node_id}' has non-mapping proxy definition"),
+                        )
+                    })?;
+                    proxy_map.insert(
+                        serde_yaml::Value::String("name".to_owned()),
+                        serde_yaml::Value::String(display_name.clone()),
+                    );
+                    let dialer = proxy_map
+                        .get(serde_yaml::Value::String("dialer-proxy".to_owned()))
+                        .and_then(serde_yaml::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let closure = match (&context_profile, dialer) {
+                        (Some(compiled), Some(_)) => extract_chain_with_group_hint(
+                            &proxy_map,
+                            &compiled.proxies,
+                            &compiled.groups,
+                        )?,
+                        (None, Some(dialer_name)) => {
+                            return Err(AppError::new(
+                                ErrorCode::ValidationFailed,
+                                format!(
+                                    "manual node '{node_id}' specifies dialer-proxy '{dialer_name}'; pass 'profile_id' to resolve its dialer chain"
+                                ),
+                            ));
+                        }
+                        (_, None) => vec![proxy_map],
+                    };
+                    (display_name.clone(), closure)
+                };
+
+                let chain_fingerprint = compute_chain_fingerprint(&closure);
+                PreparedProbeTarget {
+                    spec: crate::mihomo::probe::ProbeTargetSpec {
+                        id: node_ref.clone(),
+                        target_proxy_name,
+                        proxies: closure,
+                    },
+                    node_ref,
+                    node_id: Some(record.node_id.clone()),
+                    name: display_name,
+                    node_revision,
+                    chain_fingerprint,
+                }
+            }
+            RawProbeTarget::Subscription {
+                profile_id,
+                selector,
+            } => {
+                let key = profile_id.as_str().to_owned();
+                if !source_cache.contains_key(&key) {
+                    let (mappings, groups) = profiles.source_proxies_for_probe(&profile_id)?;
+                    let indexed = crate::mihomo::probe::index_proxies_by_name(&mappings)?;
+                    source_cache.insert(
+                        key.clone(),
+                        CachedSourceProxies {
+                            mappings,
+                            indexed,
+                            groups,
+                        },
+                    );
+                }
+                let cached = source_cache.get(&key).expect("cached");
+                let target_map = cached
+                    .mappings
+                    .iter()
+                    .find(|map| crate::config::compute_proxy_content_fingerprint(map) == selector)
+                    .or_else(|| {
+                        cached.mappings.iter().find(|map| {
+                            map.get("name")
+                                .and_then(serde_yaml::Value::as_str)
+                                .map(str::trim)
+                                == Some(selector.as_str())
+                        })
+                    })
+                    .ok_or_else(|| {
+                        AppError::new(
+                            ErrorCode::NotFound,
+                            format!(
+                                "subscription node '{selector}' not found in profile '{}'",
+                                profile_id.as_str()
+                            ),
+                        )
+                    })?;
+
+                let target_proxy_name = target_map
+                    .get(serde_yaml::Value::String("name".to_owned()))
+                    .and_then(serde_yaml::Value::as_str)
+                    .filter(|name| !name.trim().is_empty())
+                    .ok_or_else(|| {
+                        AppError::new(
+                            ErrorCode::ValidationFailed,
+                            format!(
+                                "subscription node '{selector}' in profile '{}' has no valid name",
+                                profile_id.as_str()
+                            ),
+                        )
+                    })?
+                    .to_owned();
+                let content_fp = crate::config::compute_proxy_content_fingerprint(target_map);
+                let node_ref = format!("sub:{}:{content_fp}", profile_id.as_str());
+                let closure =
+                    extract_chain_with_group_hint(target_map, &cached.indexed, &cached.groups)?;
+                let chain_fingerprint = compute_chain_fingerprint(&closure);
+
+                PreparedProbeTarget {
+                    spec: crate::mihomo::probe::ProbeTargetSpec {
+                        id: node_ref.clone(),
+                        target_proxy_name: target_proxy_name.clone(),
+                        proxies: closure,
+                    },
+                    node_ref,
+                    node_id: None,
+                    name: target_proxy_name.trim().to_owned(),
+                    node_revision: content_fp,
+                    chain_fingerprint,
+                }
+            }
+        };
+
+        let dedup_key = (
+            prepared.node_ref.clone(),
+            prepared.chain_fingerprint.clone(),
+        );
+        if seen_keys.insert(dedup_key) {
+            prepared_targets.push(prepared);
+        }
+    }
+
+    Ok(PreparedNodeProbeBatch {
+        timeout_secs,
+        targets: prepared_targets,
+    })
+}
+
+fn commit_node_probe_telemetry(
+    backend: &mut Backend,
+    auth: &AuthContext,
+    timeout_secs: u64,
+    provider: String,
+    items: Vec<CompletedNodeProbeItem>,
+) -> Result<McpNodeProbeIpOutput, AppError> {
+    backend.mcp.shared_state().revalidate_write(auth)?;
+
+    let mut results = Vec::with_capacity(items.len());
+    let mut succeeded_count = 0usize;
+    let mut observations = Vec::new();
+    let mut result_indices = Vec::new();
+
+    for item in items {
+        let has_observation = item.probe.ipv4.is_some() || item.probe.ipv6.is_some();
+        if has_observation {
+            succeeded_count += 1;
+        }
+        let still_exists = match item.node_id.as_deref() {
+            Some(node_id) => backend.profiles.nodes().get(node_id).is_some(),
+            None => true,
+        };
+        if has_observation && still_exists {
+            result_indices.push(results.len());
+            observations.push(crate::config::NodeTelemetryEntry {
+                node_ref: item.node_ref.clone(),
+                node_revision: item.node_revision.clone(),
+                chain_fingerprint: item.chain_fingerprint.clone(),
+                ipv4: item.probe.ipv4.clone(),
+                ipv6: item.probe.ipv6.clone(),
+                probed_at: item.probed_at,
+            });
+        }
+
+        results.push(McpNodeProbeResultItem {
+            node_ref: item.node_ref,
+            node_id: item.node_id,
+            name: item.name,
+            node_revision: item.node_revision,
+            chain_fingerprint: item.chain_fingerprint,
+            provider_id: item.probe.provider_id,
+            ipv4: item.probe.ipv4.as_ref().map(to_mcp_ip_observation),
+            ipv6: item.probe.ipv6.as_ref().map(to_mcp_ip_observation),
+            ipv4_error: item.probe.ipv4_error,
+            ipv6_error: item.probe.ipv6_error,
+            probed_at: item.probed_at,
+            telemetry_saved: false,
+        });
+    }
+    let saved = backend.profiles.record_observations_batch(observations)?;
+    for (index, applied) in result_indices.into_iter().zip(saved) {
+        results[index].telemetry_saved = applied;
+    }
+
+    let probed_count = results.len();
+    let summary = format!(
+        "Probed {probed_count} node(s) via isolated ephemeral core ({succeeded_count} succeeded, provider={provider})"
+    );
+    Ok(McpNodeProbeIpOutput {
+        probed_count,
+        succeeded_count,
+        timeout_secs,
+        provider,
+        results,
+        summary,
     })
 }
