@@ -1834,7 +1834,14 @@ fn render_profile_overview(
                 .text_right()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
-                .child(tr(lang, if is_composed { "profiles.composed_badge" } else { "profiles.source.local_cfg" }))
+                .child(tr(
+                    lang,
+                    if is_composed {
+                        "profiles.composed_badge"
+                    } else {
+                        "profiles.source.local_cfg"
+                    },
+                ))
                 .into_any_element(),
             None,
         ),

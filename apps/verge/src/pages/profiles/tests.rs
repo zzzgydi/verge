@@ -3884,6 +3884,36 @@ fn nodepool_import_and_compose_dialogs_validate_and_close(cx: &mut TestAppContex
     assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
     assert!(rx.try_recv().is_err());
 
+    let input = cx.debug_bounds("nodepool-import-content").unwrap();
+    cx.simulate_click(input.center(), gpui_kit::Modifiers::default());
+    cx.simulate_input("invalid-yaml");
+    cx.run_until_parked();
+    for _ in 0..2 {
+        let button = cx.debug_bounds("nodepool-import-submit").unwrap();
+        cx.simulate_click(button.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        let request = rx.try_recv().unwrap();
+        assert!(
+            matches!(&request.request, UiRequest::Profile(AppCommand::UpsertManualNode { yaml: Some(value), .. }) if value == "invalid-yaml")
+        );
+        while rx.try_recv().is_ok() {}
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                deliver(
+                    v,
+                    response(
+                        &request,
+                        Err(AppError::new(ErrorCode::ValidationFailed, "Invalid YAML")),
+                    ),
+                    window,
+                    cx,
+                );
+            })
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("nodepool-dialog-error").is_some());
+    }
+
     let import_cancel = cx.debug_bounds("nodepool-import-cancel").unwrap();
     cx.simulate_click(import_cancel.center(), gpui_kit::Modifiers::default());
     cx.run_until_parked();
@@ -4146,7 +4176,10 @@ fn nodepool_pure_helpers_parse_uri_yaml_tags_and_search() {
         )
     );
     let yaml_list = "- name: A\n  type: ss\n  server: 1.1.1.1\n  port: 443\n- name: B\n  type: vless\n  server: 2.2.2.2\n  port: 443";
-    assert_eq!(split_import_input(yaml_list), (None, Some(yaml_list.into())));
+    assert_eq!(
+        split_import_input(yaml_list),
+        (None, Some(yaml_list.into()))
+    );
     assert_eq!(
         parse_tags_csv("residential, us， residential,  ai "),
         vec!["residential", "us", "ai"]
@@ -4882,21 +4915,10 @@ fn nodepool_delay_test_works_offline_for_manual_and_sub_skips_offline_provider_a
 
     // Three nodes from different origins sharing the exact same display name "HK-01".
     let manual_hk = sample_node_entry("manual", Some("nd_hk"), "manual:nd_hk", "HK-01", "socks5");
-    let mut sub_hk = sample_node_entry(
-        "subscription",
-        None,
-        "sub:p1:sha256:dup",
-        "HK-01",
-        "ss",
-    );
+    let mut sub_hk = sample_node_entry("subscription", None, "sub:p1:sha256:dup", "HK-01", "ss");
     sub_hk.profile_id = Some("p1".into());
-    let mut prov_hk = sample_node_entry(
-        "provider",
-        None,
-        "provider:p1:hk:HK-01",
-        "HK-01",
-        "trojan",
-    );
+    let mut prov_hk =
+        sample_node_entry("provider", None, "provider:p1:hk:HK-01", "HK-01", "trojan");
     prov_hk.profile_id = Some("p1".into());
 
     // Start with core offline and NO active profile.
@@ -4931,7 +4953,9 @@ fn nodepool_delay_test_works_offline_for_manual_and_sub_skips_offline_provider_a
     let sub_btn = cx.debug_bounds("nodepool-delay-1").unwrap();
     cx.simulate_click(sub_btn.center(), gpui_kit::Modifiers::default());
     cx.run_until_parked();
-    let req1 = rx.try_recv().expect("subscription delay dispatched offline");
+    let req1 = rx
+        .try_recv()
+        .expect("subscription delay dispatched offline");
     assert!(matches!(
         req1.request,
         UiRequest::Profile(AppCommand::TestNodeDelay { ref node_refs, .. })
@@ -4956,7 +4980,10 @@ fn nodepool_delay_test_works_offline_for_manual_and_sub_skips_offline_provider_a
         UiRequest::Profile(AppCommand::TestNodeDelay { ref node_refs, .. })
             if node_refs == &["manual:nd_hk", "sub:p1:HK-01"]
     ));
-    assert!(rx.try_recv().is_err(), "batch delay must dispatch a single command");
+    assert!(
+        rx.try_recv().is_err(),
+        "batch delay must dispatch a single command"
+    );
 
     // 3) Realtime results keyed strictly by node_ref never bleed across identical display names
     //    or into the Proxies page `delays` cache.

@@ -74,20 +74,28 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(request_id) = self.dispatch_sheet_request(UiAction::LoadNodeYaml { node_ref, name }, cx) else {
+        let Some(request_id) =
+            self.dispatch_sheet_request(UiAction::LoadNodeYaml { node_ref, name }, cx)
+        else {
             return;
         };
         let lang = self.lang();
-        let editor = cx.new(|cx| EditorState::new(window, cx)
-            .language("yaml")
-            .default_value(tr(lang, "sheet.yaml.loading")));
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("yaml")
+                .default_value(tr(lang, "sheet.yaml.loading"))
+        });
         // The dialog owns the plaintext. Closing it also drops any late reply.
         self.profiles_page.node_yaml_request = Some((request_id, editor.downgrade()));
         window.open_dialog(cx, move |dialog, window, _| {
             dialog
                 .title(tr(lang, "profiles.nodepool.full_yaml"))
                 .width(rems(36.).to_pixels(window.rem_size()))
-                .child(div().h(px(340.)).child(Editor::new(&editor).readonly(true).h_full()))
+                .child(
+                    div()
+                        .h(px(340.))
+                        .child(Editor::new(&editor).readonly(true).h_full()),
+                )
         });
     }
 
@@ -308,7 +316,12 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let UiResponse::Profile { request: AppCommand::GetNodeYaml { .. }, result } = &envelope.response {
+        self.finish_node_dialog(envelope, window, cx);
+        if let UiResponse::Profile {
+            request: AppCommand::GetNodeYaml { .. },
+            result,
+        } = &envelope.response
+        {
             if let Some((request_id, editor)) = &self.profiles_page.node_yaml_request
                 && Some(*request_id) == envelope.request_id
             {
@@ -329,9 +342,15 @@ impl MainView {
             result: Ok(res),
         } = &envelope.response
         {
-            if let AppCommandOutput::CompositionReview { node_count, warnings } = &res.output {
+            if let AppCommandOutput::CompositionReview {
+                node_count,
+                warnings,
+            } = &res.output
+            {
                 let action = match request {
-                    AppCommand::RegenerateComposedProfile { id } => UiAction::RegenerateComposedProfile { id: id.clone() },
+                    AppCommand::RegenerateComposedProfile { id } => {
+                        UiAction::RegenerateComposedProfile { id: id.clone() }
+                    }
                     AppCommand::ComposeProfile { name, recipe, .. } => UiAction::ComposeProfile {
                         name: name.clone(),
                         recipe: (**recipe).clone(),
@@ -339,20 +358,29 @@ impl MainView {
                     _ => return,
                 };
                 let lang = self.lang();
-                let title = i18n::fmt(lang, "profiles.compose.review", &[("count", &node_count.to_string())]);
-                let detail = warnings.join("
-");
+                let title = i18n::fmt(
+                    lang,
+                    "profiles.compose.review",
+                    &[("count", &node_count.to_string())],
+                );
+                let detail = warnings.join(
+                    "
+",
+                );
                 let view = cx.entity();
                 window.open_alert_dialog(cx, move |alert, _, _| {
                     let view = view.clone();
                     let action = action.clone();
-                    alert.confirm()
+                    alert
+                        .confirm()
                         .title(title.clone())
                         .description(detail.clone())
-                        .button_props(DialogButtonProps::default()
-                            .ok_text(tr(lang, "profiles.compose.continue"))
-                            .cancel_text(tr(lang, "common.cancel"))
-                            .show_cancel(true))
+                        .button_props(
+                            DialogButtonProps::default()
+                                .ok_text(tr(lang, "profiles.compose.continue"))
+                                .cancel_text(tr(lang, "common.cancel"))
+                                .show_cancel(true),
+                        )
                         .on_ok(move |_, _, cx| {
                             view.update(cx, |this, cx| this.dispatch_confirmed(action.clone(), cx));
                             true

@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use crate::appearance::{self, metrics};
 use crate::domain::{
-    ComposedDynamicSource, ComposedFixedNode, ComposedRecipe, ComposedRuleSuite,
-    IpProviderKind, IpProviderSettings,
+    ComposedDynamicSource, ComposedFixedNode, ComposedRecipe, ComposedRuleSuite, IpProviderKind,
+    IpProviderSettings,
 };
 use crate::format;
 use crate::i18n::{self, Lang, tr};
@@ -151,6 +151,7 @@ pub struct NodePoolState {
     pub source_filter: NodeSourceFilter,
     /// Selected non-provider `node_ref` entries.
     pub selected_refs: HashSet<String>,
+    pending_dialog: Option<(u64, WeakEntity<DialogSubmission>)>,
     /// Protocol filters for dynamic sources (empty means all protocols).
     pub compose_protocols: HashSet<String>,
     pub compose_preset: ComposedRulePreset,
@@ -191,11 +192,63 @@ impl NodePoolInputs {
     }
 }
 
+#[derive(Default)]
+struct DialogSubmission {
+    pending: bool,
+    error: Option<String>,
+}
+
+impl MainView {
+    fn submit_node_dialog(
+        &mut self,
+        action: UiAction,
+        state: &Entity<DialogSubmission>,
+        cx: &mut Context<Self>,
+    ) {
+        if state.read(cx).pending {
+            return;
+        }
+        let request_id = self.dispatch_sheet_request(action, cx);
+        if let Some(id) = request_id {
+            self.profiles_page.node_pool.pending_dialog = Some((id, state.downgrade()));
+        }
+        state.update(cx, |state, cx| {
+            state.pending = request_id.is_some();
+            state.error = self.state.last_error.as_ref().map(|e| e.message.clone());
+            cx.notify();
+        });
+    }
+
+    pub(super) fn finish_node_dialog(
+        &mut self,
+        envelope: &crate::ui::UiResponseEnvelope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pending = &mut self.profiles_page.node_pool.pending_dialog;
+        if let Some((id, _)) = pending
+            && Some(*id) == envelope.request_id
+            && let crate::ui::UiResponse::Profile { result, .. } = &envelope.response
+            && let Some((_, weak)) = pending.take()
+            && let Some(submit) = weak.upgrade()
+        {
+            match result {
+                Ok(_) => window.close_dialog(cx),
+                Err(error) => submit.update(cx, |state, cx| {
+                    state.pending = false;
+                    state.error = Some(error.message.clone());
+                    cx.notify();
+                }),
+            }
+        }
+    }
+}
+
 struct ImportNodeDialogState {
     content: Entity<TextareaState>,
     name: Entity<InputState>,
     tags: Entity<InputState>,
-    error: Option<String>,
+    submission: Entity<DialogSubmission>,
 }
 
 struct ComposeProfileDialogState {
@@ -209,7 +262,7 @@ struct ComposeProfileDialogState {
     preset: ComposedRulePreset,
     manual_nodes: Vec<(String, String)>,
     source_profiles: Vec<(String, String, bool)>,
-    error: Option<String>,
+    submission: Entity<DialogSubmission>,
 }
 
 pub(crate) fn open_import_node_dialog(
@@ -233,9 +286,13 @@ pub(crate) fn open_import_node_dialog(
             InputState::new(window, cx)
                 .placeholder(tr(lang, "profiles.nodepool.import.tags_placeholder"))
         }),
-        error: None,
+        submission: cx.new(|_| DialogSubmission::default()),
     });
-    let observation = Rc::new(cx.observe(&dialog_state, |_, _, cx| cx.notify()));
+    let submission = dialog_state.read(cx).submission.clone();
+    let observation = Rc::new((
+        cx.observe(&dialog_state, |_, _, cx| cx.notify()),
+        cx.observe(&submission, |_, _, cx| cx.notify()),
+    ));
     let initial_focus = Cell::new(true);
 
     window.open_dialog(cx, move |dialog, window, cx| {
@@ -247,7 +304,7 @@ pub(crate) fn open_import_node_dialog(
                 state.content.clone(),
                 state.name.clone(),
                 state.tags.clone(),
-                state.error.clone(),
+                state.submission.read(cx).error.clone(),
             )
         };
         if initial_focus.replace(false) {
@@ -341,10 +398,12 @@ pub(crate) fn open_import_node_dialog(
                             .child(
                                 Button::new("nodepool-import-submit")
                                     .debug_selector(|| "nodepool-import-submit".into())
+                                    .loading(submission.read(cx).pending)
+                                    .disabled(submission.read(cx).pending)
                                     .primary()
                                     .cursor_pointer()
                                     .label(tr(lang, "profiles.nodepool.import.submit"))
-                                    .on_click(move |_, window, cx| {
+                                    .on_click(move |_, _, cx| {
                                         let (raw, name_raw, tags_raw) = {
                                             let state = submit_state.read(cx);
                                             (
@@ -355,13 +414,19 @@ pub(crate) fn open_import_node_dialog(
                                         };
                                         let (uri, yaml) = split_import_input(&raw);
                                         if uri.is_none() && yaml.is_none() {
-                                            submit_state.update(cx, |state, cx| {
-                                                state.error = Some(
-                                                    tr(lang, "profiles.nodepool.import.error_empty")
+                                            submit_state.read(cx).submission.clone().update(
+                                                cx,
+                                                |state, cx| {
+                                                    state.error = Some(
+                                                        tr(
+                                                            lang,
+                                                            "profiles.nodepool.import.error_empty",
+                                                        )
                                                         .to_owned(),
-                                                );
-                                                cx.notify();
-                                            });
+                                                    );
+                                                    cx.notify();
+                                                },
+                                            );
                                             return;
                                         }
                                         let display_name =
@@ -369,7 +434,9 @@ pub(crate) fn open_import_node_dialog(
                                         let tags = parse_tags_csv(&tags_raw);
 
                                         submit_view.update(cx, |this, cx| {
-                                            this.dispatch(
+                                            let submission =
+                                                submit_state.read(cx).submission.clone();
+                                            this.submit_node_dialog(
                                                 UiAction::UpsertManualNode {
                                                     node_id: None,
                                                     display_name,
@@ -380,10 +447,10 @@ pub(crate) fn open_import_node_dialog(
                                                     expected_revision: None,
                                                     include_hidden: this.state.nodes_include_hidden,
                                                 },
+                                                &submission,
                                                 cx,
                                             );
                                         });
-                                        window.close_dialog(cx);
                                     }),
                             ),
                     ),
@@ -397,15 +464,7 @@ fn submit_compose_dialog(
     lang: Lang,
     cx: &mut App,
 ) -> bool {
-    let (
-        name,
-        include_raw,
-        exclude_raw,
-        fixed_node_ids,
-        source_profile_ids,
-        protocols_set,
-        preset,
-    ) = {
+    let (name, include_raw, exclude_raw, fixed_node_ids, source_profile_ids, protocols_set, preset) = {
         let state = state_entity.read(cx);
         (
             state.name.read(cx).value().trim().to_owned(),
@@ -419,10 +478,15 @@ fn submit_compose_dialog(
     };
 
     if name.is_empty() {
-        state_entity.update(cx, |state, cx| {
-            state.error = Some(tr(lang, "profiles.nodepool.compose.error_empty_name").to_owned());
-            cx.notify();
-        });
+        state_entity
+            .read(cx)
+            .submission
+            .clone()
+            .update(cx, |state, cx| {
+                state.error =
+                    Some(tr(lang, "profiles.nodepool.compose.error_empty_name").to_owned());
+                cx.notify();
+            });
         return false;
     }
 
@@ -464,10 +528,15 @@ fn submit_compose_dialog(
     }
 
     if fixed_nodes.is_empty() && dynamic_sources.is_empty() {
-        state_entity.update(cx, |state, cx| {
-            state.error = Some(tr(lang, "profiles.nodepool.compose.error_no_sources").to_owned());
-            cx.notify();
-        });
+        state_entity
+            .read(cx)
+            .submission
+            .clone()
+            .update(cx, |state, cx| {
+                state.error =
+                    Some(tr(lang, "profiles.nodepool.compose.error_no_sources").to_owned());
+                cx.notify();
+            });
         return false;
     }
 
@@ -484,9 +553,10 @@ fn submit_compose_dialog(
     view_entity.update(cx, |this, cx| {
         this.profiles_page.node_pool.compose_protocols = protocols_set;
         this.profiles_page.node_pool.compose_preset = preset;
-        this.dispatch(UiAction::ComposeProfile { name, recipe }, cx);
+        let submission = state_entity.read(cx).submission.clone();
+        this.submit_node_dialog(UiAction::ComposeProfile { name, recipe }, &submission, cx);
     });
-    true
+    false
 }
 
 pub(crate) fn open_compose_profile_dialog(
@@ -511,7 +581,10 @@ pub(crate) fn open_compose_profile_dialog(
         } else if node.origin == "subscription"
             && let Some(profile_id) = &node.profile_id
         {
-            selected_names.entry(profile_id.clone()).or_default().push(node.name.clone());
+            selected_names
+                .entry(profile_id.clone())
+                .or_default()
+                .push(node.name.clone());
         }
     }
 
@@ -558,9 +631,13 @@ pub(crate) fn open_compose_profile_dialog(
         preset: initial_preset,
         manual_nodes,
         source_profiles,
-        error: None,
+        submission: cx.new(|_| DialogSubmission::default()),
     });
-    let observation = Rc::new(cx.observe(&dialog_state, |_, _, cx| cx.notify()));
+    let submission = dialog_state.read(cx).submission.clone();
+    let observation = Rc::new((
+        cx.observe(&dialog_state, |_, _, cx| cx.notify()),
+        cx.observe(&submission, |_, _, cx| cx.notify()),
+    ));
     let initial_focus = Cell::new(true);
 
     window.open_dialog(cx, move |dialog, window, cx| {
@@ -589,20 +666,27 @@ pub(crate) fn open_compose_profile_dialog(
                 state.preset,
                 state.manual_nodes.clone(),
                 state.source_profiles.clone(),
-                state.error.clone(),
+                state.submission.read(cx).error.clone(),
             )
         };
         if initial_focus.replace(false) {
             name_input.focus_handle(cx).focus(window, cx);
         }
 
-        let exact_sources = dialog_state.read(cx).selected_names.iter()
+        let exact_sources = dialog_state
+            .read(cx)
+            .selected_names
+            .iter()
             .filter(|(id, _)| !source_profile_ids.contains(*id))
             .map(|(id, names)| {
-                let label = source_profiles.iter().find(|(pid, _, _)| pid == id)
-                    .map(|(_, name, _)| name).unwrap_or(id);
+                let label = source_profiles
+                    .iter()
+                    .find(|(pid, _, _)| pid == id)
+                    .map(|(_, name, _)| name)
+                    .unwrap_or(id);
                 format!("{label}  /  {}", names.join(", "))
-            }).collect::<Vec<_>>();
+            })
+            .collect::<Vec<_>>();
         let fixed_label = i18n::fmt(
             lang,
             "profiles.nodepool.compose.fixed_nodes",
@@ -723,54 +807,96 @@ pub(crate) fn open_compose_profile_dialog(
                                             .max_h(px(120.))
                                             .p_2()
                                             .overflow_y_scrollbar()
-                                            .child(h_flex().w_full().gap_1p5().flex_wrap().children(
-                                                manual_nodes.into_iter().map(|(node_id, node_name)| {
-                                                    let selected = fixed_node_ids.contains(&node_id);
-                                                    let toggle_id = node_id.clone();
-                                                    let state_fixed = dialog_state.clone();
-                                                    let btn_id = format!("nodepool-compose-fixed-{node_id}");
-                                                    Button::new(SharedString::from(btn_id))
-                                                        .xsmall()
-                                                        .h(px(24.))
-                                                        .px(px(8.))
-                                                        .outline()
-                                                        .cursor_pointer()
-                                                        .label(node_name)
-                                                        .when(selected, |b| {
-                                                            b.bg(cx.theme().accent)
-                                                                .border_color(cx.theme().list_active_border)
-                                                                .text_color(cx.theme().accent_foreground)
-                                                                .font_medium()
-                                                        })
-                                                        .on_click(move |_, _, cx| {
-                                                            state_fixed.update(cx, |state, cx| {
-                                                                if let Some(pos) = state
-                                                                    .fixed_node_ids
-                                                                    .iter()
-                                                                    .position(|id| id == &toggle_id)
-                                                                {
-                                                                    state.fixed_node_ids.remove(pos);
-                                                                } else {
-                                                                    state
-                                                                        .fixed_node_ids
-                                                                        .push(toggle_id.clone());
-                                                                }
-                                                                state.error = None;
-                                                                cx.notify();
-                                                            });
-                                                        })
-                                                }),
-                                            )),
+                                            .child(
+                                                h_flex().w_full().gap_1p5().flex_wrap().children(
+                                                    manual_nodes.into_iter().map(
+                                                        |(node_id, node_name)| {
+                                                            let selected =
+                                                                fixed_node_ids.contains(&node_id);
+                                                            let toggle_id = node_id.clone();
+                                                            let state_fixed = dialog_state.clone();
+                                                            let btn_id = format!(
+                                                                "nodepool-compose-fixed-{node_id}"
+                                                            );
+                                                            Button::new(SharedString::from(btn_id))
+                                                                .xsmall()
+                                                                .h(px(24.))
+                                                                .px(px(8.))
+                                                                .outline()
+                                                                .cursor_pointer()
+                                                                .label(node_name)
+                                                                .when(selected, |b| {
+                                                                    b.bg(cx.theme().accent)
+                                                                        .border_color(
+                                                                            cx.theme()
+                                                                                .list_active_border,
+                                                                        )
+                                                                        .text_color(
+                                                                            cx.theme()
+                                                                                .accent_foreground,
+                                                                        )
+                                                                        .font_medium()
+                                                                })
+                                                                .on_click(move |_, _, cx| {
+                                                                    state_fixed.update(
+                                                                        cx,
+                                                                        |state, cx| {
+                                                                            if let Some(pos) = state
+                                                                                .fixed_node_ids
+                                                                                .iter()
+                                                                                .position(|id| {
+                                                                                    id == &toggle_id
+                                                                                })
+                                                                            {
+                                                                                state
+                                                                                    .fixed_node_ids
+                                                                                    .remove(pos);
+                                                                            } else {
+                                                                                state
+                                                                                    .fixed_node_ids
+                                                                                    .push(
+                                                                                        toggle_id
+                                                                                            .clone(
+                                                                                            ),
+                                                                                    );
+                                                                            }
+                                                                            state
+                                                                                .submission
+                                                                                .update(
+                                                                                    cx,
+                                                                                    |state, _| {
+                                                                                        state
+                                                                                            .error =
+                                                                                            None
+                                                                                    },
+                                                                                );
+                                                                            cx.notify();
+                                                                        },
+                                                                    );
+                                                                })
+                                                        },
+                                                    ),
+                                                ),
+                                            ),
                                     )
                                     .into_any_element()
                             }),
                     )
                     .when(!exact_sources.is_empty(), |body| {
                         body.child(
-                            v_flex().gap_1()
-                                .child(div().text_xs().font_medium().child(tr(lang, "profiles.compose.selection")))
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .child(tr(lang, "profiles.compose.selection")),
+                                )
                                 .children(exact_sources.into_iter().map(|line| {
-                                    div().text_xs().text_color(cx.theme().muted_foreground).child(line)
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(line)
                                 })),
                         )
                     })
@@ -813,50 +939,74 @@ pub(crate) fn open_compose_profile_dialog(
                                             .max_h(px(120.))
                                             .p_2()
                                             .overflow_y_scrollbar()
-                                            .child(h_flex().w_full().gap_1p5().flex_wrap().children(
-                                                source_profiles.into_iter().map(|(pid, pname, remote)| {
-                                                    let selected = source_profile_ids.contains(&pid);
-                                                    let toggle_pid = pid.clone();
-                                                    let state_src = dialog_state.clone();
-                                                    let kind_tag = tr(
-                                                        lang,
-                                                        if remote {
-                                                            "profiles.source.remote"
-                                                        } else {
-                                                            "profiles.source.local"
+                                            .child(
+                                                h_flex().w_full().gap_1p5().flex_wrap().children(
+                                                    source_profiles.into_iter().map(
+                                                        |(pid, pname, remote)| {
+                                                            let selected =
+                                                                source_profile_ids.contains(&pid);
+                                                            let toggle_pid = pid.clone();
+                                                            let state_src = dialog_state.clone();
+                                                            let kind_tag = tr(
+                                                                lang,
+                                                                if remote {
+                                                                    "profiles.source.remote"
+                                                                } else {
+                                                                    "profiles.source.local"
+                                                                },
+                                                            );
+                                                            Button::new(SharedString::from(
+                                                                format!(
+                                                                    "nodepool-compose-src-{pid}"
+                                                                ),
+                                                            ))
+                                                            .xsmall()
+                                                            .h(px(24.))
+                                                            .px(px(8.))
+                                                            .outline()
+                                                            .cursor_pointer()
+                                                            .label(format!("{pname} · {kind_tag}"))
+                                                            .when(selected, |b| {
+                                                                b.bg(cx.theme().accent)
+                                                                    .border_color(
+                                                                        cx.theme()
+                                                                            .list_active_border,
+                                                                    )
+                                                                    .text_color(
+                                                                        cx.theme()
+                                                                            .accent_foreground,
+                                                                    )
+                                                                    .font_medium()
+                                                            })
+                                                            .on_click(move |_, _, cx| {
+                                                                state_src.update(
+                                                                    cx,
+                                                                    |state, cx| {
+                                                                        if !state
+                                                                            .source_profile_ids
+                                                                            .remove(&toggle_pid)
+                                                                        {
+                                                                            state
+                                                                                .source_profile_ids
+                                                                                .insert(
+                                                                                    toggle_pid
+                                                                                        .clone(),
+                                                                                );
+                                                                        }
+                                                                        state.submission.update(
+                                                                            cx,
+                                                                            |state, _| {
+                                                                                state.error = None
+                                                                            },
+                                                                        );
+                                                                        cx.notify();
+                                                                    },
+                                                                );
+                                                            })
                                                         },
-                                                    );
-                                                    Button::new(SharedString::from(format!(
-                                                        "nodepool-compose-src-{pid}"
-                                                    )))
-                                                    .xsmall()
-                                                    .h(px(24.))
-                                                    .px(px(8.))
-                                                    .outline()
-                                                    .cursor_pointer()
-                                                    .label(format!("{pname} · {kind_tag}"))
-                                                    .when(selected, |b| {
-                                                        b.bg(cx.theme().accent)
-                                                            .border_color(cx.theme().list_active_border)
-                                                            .text_color(cx.theme().accent_foreground)
-                                                            .font_medium()
-                                                    })
-                                                    .on_click(move |_, _, cx| {
-                                                        state_src.update(cx, |state, cx| {
-                                                            if !state
-                                                                .source_profile_ids
-                                                                .remove(&toggle_pid)
-                                                            {
-                                                                state
-                                                                    .source_profile_ids
-                                                                    .insert(toggle_pid.clone());
-                                                            }
-                                                            state.error = None;
-                                                            cx.notify();
-                                                        });
-                                                    })
-                                                }),
-                                            )),
+                                                    ),
+                                                ),
+                                            ),
                                     )
                                     .into_any_element()
                             })
@@ -916,14 +1066,16 @@ pub(crate) fn open_compose_profile_dialog(
                                                 .text_color(cx.theme().accent_foreground)
                                                 .font_medium()
                                         })
-                                        .on_click(move |_, _, cx| {
-                                            state_proto.update(cx, |state, cx| {
-                                                if !state.protocols.remove(proto) {
-                                                    state.protocols.insert(proto.to_owned());
-                                                }
-                                                cx.notify();
-                                            });
-                                        })
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                state_proto.update(cx, |state, cx| {
+                                                    if !state.protocols.remove(proto) {
+                                                        state.protocols.insert(proto.to_owned());
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            },
+                                        )
                                     })),
                             ),
                     )
@@ -978,18 +1130,18 @@ pub(crate) fn open_compose_profile_dialog(
                             .child(
                                 Button::new("nodepool-compose-submit")
                                     .debug_selector(|| "nodepool-compose-submit".into())
+                                    .loading(submission.read(cx).pending)
+                                    .disabled(submission.read(cx).pending)
                                     .primary()
                                     .cursor_pointer()
                                     .label(tr(lang, "profiles.nodepool.compose.submit"))
-                                    .on_click(move |_, window, cx| {
-                                        if submit_compose_dialog(
+                                    .on_click(move |_, _, cx| {
+                                        submit_compose_dialog(
                                             &state_submit,
                                             &view_submit,
                                             lang,
                                             cx,
-                                        ) {
-                                            window.close_dialog(cx);
-                                        }
+                                        );
                                     }),
                             ),
                     ),
@@ -1406,7 +1558,10 @@ pub(crate) fn open_node_detail_dialog(
                                                     yaml_text.clone(),
                                                 ));
                                                 window.push_notification(
-                                                    Notification::success(tr(lang, "common.copied")),
+                                                    Notification::success(tr(
+                                                        lang,
+                                                        "common.copied",
+                                                    )),
                                                     cx,
                                                 );
                                             }),
@@ -1510,11 +1665,7 @@ pub(crate) fn open_node_detail_dialog(
                                     .font_features(appearance::tabular_nums()),
                                 )
                             })
-                            .children(
-                                node.tags
-                                    .iter()
-                                    .map(|tag| tag_pill(tag.clone(), false, cx)),
-                            ),
+                            .children(node.tags.iter().map(|tag| tag_pill(tag.clone(), false, cx))),
                     )
                     .child(
                         v_flex()
@@ -1602,13 +1753,7 @@ fn detail_meta_row(label: &'static str, value: AnyElement, cx: &App) -> Div {
                 .text_color(cx.theme().muted_foreground)
                 .child(label),
         )
-        .child(
-            h_flex()
-                .flex_1()
-                .min_w_0()
-                .justify_end()
-                .child(value),
-        )
+        .child(h_flex().flex_1().min_w_0().justify_end().child(value))
 }
 
 fn render_detail_observation(
@@ -1840,9 +1985,12 @@ pub(crate) fn extract_node_address(node: &McpNodePoolEntry) -> Option<String> {
             .filter(|s| !s.is_empty())
     {
         let port = map.get("port").and_then(|v| {
-            v.as_u64()
-                .map(|p| p.to_string())
-                .or_else(|| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+            v.as_u64().map(|p| p.to_string()).or_else(|| {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
         });
         return Some(match port {
             Some(port) if server.contains(':') && !server.starts_with('[') => {
@@ -2027,8 +2175,8 @@ pub fn render_node_pool(
         metrics::SIDEBAR_EXPANDED_WIDTH
     };
     let chrome_inset = metrics::WINDOW_INSET + 2.;
-    let content_width = (f32::from(window.bounds().size.width) - sidebar_width - chrome_inset)
-        .max(0.);
+    let content_width =
+        (f32::from(window.bounds().size.width) - sidebar_width - chrome_inset).max(0.);
     let layout = table_layout_for_width(content_width);
 
     let inputs = window.use_keyed_state("profiles-nodepool-inputs", cx, |window, cx| {
