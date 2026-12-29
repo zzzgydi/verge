@@ -999,12 +999,8 @@ impl Backend {
             core.validate_candidate(candidate.path())?;
         }
 
-        let previous = self.profiles.runtime_bytes().ok();
-        let runtime_path = self.profiles.materialize_runtime(
-            &selected,
-            self.config.controller,
-            &self.config.secret,
-        )?;
+        let previous = self.profiles.snapshot_runtime_artifact()?;
+        let runtime_path = self.profiles.commit_runtime_candidate(candidate)?;
         let applied = {
             let engine = self.engine.as_mut().expect("engine checked above");
             let mut core = SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
@@ -1012,13 +1008,13 @@ impl Backend {
                 .and_then(|()| core.health())
         };
         if let Err(error) = applied {
-            if let Some(bytes) = previous
-                && crate::config::restore_runtime_artifact(&runtime_path, &bytes).is_ok()
+            if let Ok(Some(restored_path)) =
+                self.profiles.restore_runtime_snapshot(previous.as_deref())
                 && let Some(engine) = self.engine.as_mut()
             {
                 let mut core =
                     SupervisorControl::new(&mut engine.supervisor, Duration::from_secs(5));
-                let _ = core.apply_config(&runtime_path);
+                let _ = core.apply_config(&restored_path);
                 if let Some((mode, selections)) = baseline {
                     let _ = engine.runtime.set_mode(mode);
                     for (group, node) in selections {

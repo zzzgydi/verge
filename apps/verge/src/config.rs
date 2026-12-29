@@ -2823,13 +2823,29 @@ impl FileProfileStore {
         Ok(path)
     }
 
-    pub fn system_proxy_mixed_endpoint(&self, id: &ProfileId) -> Result<ProxyEndpoint, AppError> {
-        let value = self.effective_value(id)?;
+    fn mixed_endpoint_from_value(value: &serde_yaml::Value) -> Result<ProxyEndpoint, AppError> {
         let port = value.get("mixed-port").and_then(serde_yaml::Value::as_u64)
             .and_then(|port| u16::try_from(port).ok()).filter(|port| *port > 0)
             .ok_or_else(|| AppError::new(ErrorCode::ValidationFailed,
                 "unified system proxy requires a mixed-port; save a proxy port in Network settings"))?;
         ProxyEndpoint::new("127.0.0.1", port)
+    }
+
+    pub fn system_proxy_mixed_endpoint(&self, id: &ProfileId) -> Result<ProxyEndpoint, AppError> {
+        Self::mixed_endpoint_from_value(&self.effective_value(id)?)
+    }
+
+    pub fn runtime_system_proxy_mixed_endpoint(&self) -> Result<Option<ProxyEndpoint>, AppError> {
+        let Some(bytes) = self.snapshot_runtime_artifact()? else {
+            return Ok(None);
+        };
+        let value: serde_yaml::Value = serde_yaml::from_slice(&bytes).map_err(|error| {
+            AppError::new(
+                ErrorCode::ValidationFailed,
+                format!("invalid runtime-config.yaml: {error}"),
+            )
+        })?;
+        Self::mixed_endpoint_from_value(&value).map(Some)
     }
 
     pub fn system_proxy_endpoint(&self, id: &ProfileId) -> Result<ProxyEndpoint, AppError> {

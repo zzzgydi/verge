@@ -70,6 +70,18 @@ impl Backend {
         engine.supervisor.verify_proxy_port(host, port, lang)
     }
 
+    fn active_system_proxy_mixed_endpoint(
+        &self,
+        selected: &ProfileId,
+    ) -> Result<crate::domain::ProxyEndpoint, AppError> {
+        if self.engine.is_some()
+            && let Some(endpoint) = self.profiles.runtime_system_proxy_mixed_endpoint()?
+        {
+            return Ok(endpoint);
+        }
+        self.profiles.system_proxy_mixed_endpoint(selected)
+    }
+
     pub(super) fn proxy_target(
         &mut self,
         settings: &SystemProxySettings,
@@ -81,7 +93,7 @@ impl Backend {
             .profiles
             .selected()
             .ok_or_else(|| self.runtime_unavailable())?;
-        let port = self.profiles.system_proxy_mixed_endpoint(selected)?.port;
+        let port = self.active_system_proxy_mixed_endpoint(selected)?.port;
         settings.validate()?;
         if !settings.pac_mode {
             let _ = settings.endpoint(port)?;
@@ -196,7 +208,7 @@ impl Backend {
     pub(super) fn refresh_pac_script(&self) {
         if let Some(server) = &self.proxy_session.pac
             && let Some(selected) = self.profiles.selected()
-            && let Ok(endpoint) = self.profiles.system_proxy_mixed_endpoint(selected)
+            && let Ok(endpoint) = self.active_system_proxy_mixed_endpoint(selected)
         {
             server.set_script(self.settings.get().system_proxy.render_pac(endpoint.port));
         }
@@ -225,7 +237,7 @@ impl Backend {
             .profiles
             .selected()
             .ok_or_else(|| self.runtime_unavailable())
-            .and_then(|selected| self.profiles.system_proxy_mixed_endpoint(selected))
+            .and_then(|selected| self.active_system_proxy_mixed_endpoint(selected))
             .map(|endpoint| endpoint.port);
         let lang = crate::i18n::Lang::from_code(&self.settings.get().language);
         let unavailable = self.runtime_unavailable();
@@ -1156,5 +1168,83 @@ mod tests {
         drop(occupant);
         drop(backend);
         let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    fn active_proxy_sync_uses_committed_runtime_port_without_rerunning_js() {
+        let (mut backend, dir) = super::super::tests::test_backend("proxy-committed-port");
+        let occupant = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = occupant.local_addr().unwrap().port();
+        let id = ProfileId::parse("js").unwrap();
+        backend
+            .profiles
+            .import(
+                Profile::new(
+                    id.clone(),
+                    "JS",
+                    crate::domain::ProfileSource::Local,
+                    crate::domain::UpdatePolicy::Manual,
+                    100,
+                    None,
+                )
+                .unwrap(),
+                "mixed-port: 19999\nmode: rule\n",
+            )
+            .unwrap();
+        backend.profiles.select(&id).unwrap();
+        backend.profiles.set_profile_merge_yaml(&id, "version: 1\nsteps:\n  - id: b\n    name: B\n    op: js\n    with:\n      code: |\n        function main(){throw new Error('rerun')}\n").unwrap();
+        let rt = backend.profiles.runtime_config_path();
+        fs::create_dir_all(rt.parent().unwrap()).unwrap();
+        fs::write(&rt, format!("mixed-port: {port}\nmode: rule\n")).unwrap();
+        assert!(backend.profiles.system_proxy_mixed_endpoint(&id).is_err());
+        fs::write(&backend.config.binary, b"fixture").unwrap();
+        let mut sup = CoreSupervisor::new(
+            MihomoConfig {
+                binary: backend.config.binary.clone(),
+                working_dir: dir.clone(),
+                controller: backend.config.controller,
+                secret: backend.config.secret.clone(),
+                max_restarts: 0,
+                restart_backoff: Duration::from_millis(1),
+                stop_timeout: Duration::from_millis(1),
+                log_capacity: 8,
+            },
+            rt.clone(),
+        )
+        .unwrap();
+        sup.set_test_running_pid(std::process::id());
+        backend.engine = Some(Engine {
+            supervisor: sup,
+            runtime: MihomoRuntime::new(
+                MihomoClient::new(
+                    TcpControllerTransport::new(
+                        backend.config.controller,
+                        &backend.config.secret,
+                        Duration::from_secs(1),
+                    )
+                    .unwrap(),
+                ),
+                backend.config.controller,
+                backend.config.secret.clone(),
+                RealtimeOptions::default(),
+            )
+            .unwrap(),
+        });
+        let settings = (*backend.settings.get().system_proxy).clone();
+        assert_eq!(
+            backend.proxy_target(&settings).unwrap(),
+            SystemProxyTarget::Manual {
+                endpoint: crate::domain::ProxyEndpoint::new("127.0.0.1", port).unwrap(),
+                bypass: settings.effective_bypass()
+            }
+        );
+        fs::write(&rt, "port: 7890\nmode: rule\n").unwrap();
+        assert_eq!(
+            backend.proxy_target(&settings).unwrap_err().code,
+            ErrorCode::ValidationFailed
+        );
+        drop((occupant, backend));
+        let _ = fs::remove_dir_all(dir);
     }
 }
