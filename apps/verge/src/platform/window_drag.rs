@@ -142,3 +142,32 @@ fn drop_frame(current: NSRect, target: NSRect, mouse: NSPoint, grab: NSPoint) ->
     let intended = NSRect::new(origin, current.size);
     NSPointInRect(intended.mid(), target).then_some(intended)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_display_drop_preserves_the_native_frame_or_recovers_a_rejected_move() {
+        let target = NSRect::new(NSPoint::new(-1920., -98.), NSSize::new(1920., 1080.));
+        let size = NSSize::new(1100., 720.);
+        let original = NSRect::new(NSPoint::new(206., 148.), size);
+        let grab = NSPoint::new(900., 700.);
+        let mouse = NSPoint::new(-600., 640.);
+        let recovered = NSRect::new(NSPoint::new(-1500., -60.), size);
+        assert_eq!(drop_frame(original, target, mouse, grab), Some(recovered));
+
+        let snapped = NSRect::new(NSPoint::new(-1450., 0.), size);
+        assert_eq!(drop_frame(snapped, target, mouse, grab), Some(snapped));
+        // Crossing the seam with only the leading edge must not pull the entire window over.
+        assert_eq!(
+            drop_frame(
+                original,
+                target,
+                NSPoint::new(-10., 640.),
+                NSPoint::new(20., 700.)
+            ),
+            None
+        );
+    }
+}
